@@ -46,6 +46,9 @@ pub mod download;
 pub mod engine;
 mod grant;
 mod input;
+// The fixture fakes Unix process exit statuses and process groups.
+#[cfg(all(test, unix))]
+mod headless_tests;
 mod keyed_gates;
 pub mod managed_policy;
 #[cfg(test)]

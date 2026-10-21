@@ -60,7 +60,7 @@ pub struct UiaNode {
     pub help_text: Option<String>,
     pub actions: Vec<String>,
     /// Effective enabled state: the UIA-reported state, forced false under a
-    /// disabled ancestor. `None` when the state is unknown.
+    /// disabled ancestor in the same window. `None` when the state is unknown.
     pub enabled: Option<bool>,
     /// Toggle/selection state when the element exposes one of those patterns.
     pub selected: Option<bool>,
@@ -874,6 +874,7 @@ fn emit_cached_node(
     let automation_id = read_cached_bstr(element, UIA_AutomationIdPropertyId);
     let help_text = read_cached_bstr(element, UIA_HelpTextPropertyId);
     let enabled = effective_enabled(
+        &control_type,
         read_cached_bool(element, UIA_IsEnabledPropertyId),
         ancestors_enabled,
     );
@@ -958,9 +959,15 @@ fn emit_cached_node(
 }
 
 /// A control under a disabled ancestor cannot take input even when its own
-/// provider reports `IsEnabled=true`, so it is published disabled.
-fn effective_enabled(reported_enabled: Option<bool>, ancestors_enabled: bool) -> Option<bool> {
-    if !ancestors_enabled {
+/// provider reports `IsEnabled=true`, so it is published disabled. A `Window`
+/// starts its own scope: Win32 disables the owner while a modal is open, and
+/// UIA shows the owned dialog under it.
+fn effective_enabled(
+    control_type: &str,
+    reported_enabled: Option<bool>,
+    ancestors_enabled: bool,
+) -> Option<bool> {
+    if !ancestors_enabled && control_type != "Window" {
         return Some(false);
     }
     reported_enabled
@@ -1269,12 +1276,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_disabled_ancestor_disables_descendants() {
-        assert_eq!(effective_enabled(Some(true), false), Some(false));
-        assert_eq!(effective_enabled(None, false), Some(false));
-        assert_eq!(effective_enabled(None, true), None);
-        assert_eq!(effective_enabled(Some(false), true), Some(false));
-        assert_eq!(effective_enabled(Some(true), true), Some(true));
+    fn a_disabled_ancestor_disables_descendants_up_to_an_owned_window() {
+        assert_eq!(effective_enabled("Button", Some(true), false), Some(false));
+        assert_eq!(effective_enabled("Button", None, false), Some(false));
+        assert_eq!(effective_enabled("Button", None, true), None);
+        assert_eq!(effective_enabled("Button", Some(false), true), Some(false));
+        assert_eq!(effective_enabled("Button", Some(true), true), Some(true));
+        assert_eq!(effective_enabled("Window", Some(true), false), Some(true));
     }
 
     #[test]

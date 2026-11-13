@@ -143,6 +143,10 @@ pub(crate) fn driver_daemon_direct_capture_evidence_store() -> Option<DirectCapt
 /// window during later background work (CUA-1792). The probe wakes a display
 /// that is off before it lists content, since an off display is not listed.
 fn screen_recording_capturable() -> bool {
+    if crate::capture_owner::claim().is_err() {
+        // This process uses the fallback, so probe that route too.
+        return crate::capture::screenshot_display_image().is_ok();
+    }
     crate::capture::capture_probe_frame()
 }
 

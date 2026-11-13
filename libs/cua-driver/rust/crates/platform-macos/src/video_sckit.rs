@@ -154,6 +154,7 @@ pub struct SckitVideoBackend {
 
 impl SckitVideoBackend {
     fn start(output_path: &Path) -> anyhow::Result<Self> {
+        crate::capture_owner::claim()?;
         // SCRecordingOutput appends-or-fails on an existing file; match the
         // Swift impl by clearing any stale recording.mp4 from a prior run.
         match std::fs::remove_file(output_path) {

@@ -5074,6 +5074,33 @@ mod tests {
     }
 
     #[test]
+    fn element_help_survives_protocol_conformance() {
+        for help in [Some("  Open settings\n"), Some("Open"), Some(" \n\t"), None] {
+            let mut button = node(Some(0), "AXButton", Some("Open"), 1, None, None, vec![]);
+            button.description = Some("Open".into());
+            button.help = help.map(str::to_owned);
+            let wire = cua_driver_core::mcp_result::conforming_tool_result(
+                "get_window_state",
+                serde_json::json!({
+                    "content": [],
+                    "isError": false,
+                    "structuredContent": {
+                        "pid": 7,
+                        "window_id": 9,
+                        "elements": [button.row().element(None).unwrap()],
+                    }
+                }),
+            );
+            assert_eq!(wire["isError"], false, "{wire}");
+            let element = &wire["structuredContent"]["elements"][0];
+            match help.map(str::trim).filter(|value| !value.is_empty()) {
+                Some(expected) => assert_eq!(element["help"], expected),
+                None => assert!(element.get("help").is_none()),
+            }
+        }
+    }
+
+    #[test]
     fn search_field_names_and_send_guard_negatives_keep_distinct_identities() {
         let placeholder_only = {
             let mut field = node(Some(0), "AXTextField", None, 1, None, None, vec![]);

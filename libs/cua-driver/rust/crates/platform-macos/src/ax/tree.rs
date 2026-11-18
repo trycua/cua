@@ -331,6 +331,7 @@ impl AXNode {
             label,
             title: text(&self.title),
             description: text(&self.description),
+            help: text(&self.help),
             placeholder: text(&self.placeholder),
             subrole: text(&self.subrole),
             value: self.value_state.as_deref().or(value),

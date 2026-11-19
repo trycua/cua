@@ -60,6 +60,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PT_TOUCH, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL, WS_EX_NOACTIVATE,
 };
 
+/// How long the foreground window's thread gets to answer before a foreground
+/// swap skips attaching to it.
+const FOREGROUND_ANSWER_MS: u32 = 250;
+
 #[derive(Default)]
 struct ForegroundLockState {
     holders: usize,
@@ -118,8 +122,11 @@ impl Drop for ForegroundLockGuard {
 /// Bring `target` to the foreground using the AttachThreadInput trick, which
 /// inherits the current foreground thread's FG-lock token so the swap is
 /// honored even on a foreground-locked session without UIAccess (mirrors the
-/// `bring_to_front` tool). Single attach, no retry loop — bounded. Returns
-/// whether `target` actually became foreground.
+/// `bring_to_front` tool). Single attach, no retry loop — bounded. A
+/// foreground window whose thread does not answer within
+/// `FOREGROUND_ANSWER_MS` is not attached to, since attaching to a hung thread
+/// waits until it pumps again. Returns whether `target` actually became
+/// foreground.
 pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
     let cur = GetForegroundWindow();
     if cur == target {
@@ -128,7 +135,7 @@ pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
     let my_tid = GetCurrentThreadId();
     let mut pid = 0u32;
     let cur_tid = GetWindowThreadProcessId(cur, Some(&mut pid));
-    let attached = cur_tid != 0 && cur_tid != my_tid;
+    let attached = cur_tid != 0 && cur_tid != my_tid && answers_within(cur, FOREGROUND_ANSWER_MS);
     if attached {
         let _ = AttachThreadInput(my_tid, cur_tid, true);
     }

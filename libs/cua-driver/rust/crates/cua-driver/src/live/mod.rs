@@ -287,7 +287,9 @@ fn dispatched(direct: bool, data: &Value) -> bool {
 // SDK recovery advice can refer to arguments the live actor cannot send.
 // Translate only typed failures, never provider text or app content.
 fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
-    if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
+    if step["reason"] == "earlier_call_failed" {
+        Some("An earlier call may have taken effect. Check the target in the new view before another action.")
+    } else if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
         Some("background_unavailable. Only the host can grant foreground input.")
     } else if step["phase"] == "find" && step["code"] == "ambiguous" {
         Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
@@ -1405,6 +1407,15 @@ mod tests {
         step["phase"] = json!("action");
         assert_eq!(failure_hint(None, &step), None);
         assert_eq!(failure_hint(None, &json!({"message":"ambiguous"})), None);
+    }
+
+    #[test]
+    fn an_earlier_failed_call_is_not_reported_as_missing_foreground_input() {
+        let step = json!({"code":"background_unavailable","reason":"earlier_call_failed"});
+        assert_eq!(
+            failure_hint(Some("background_unavailable"), &step),
+            Some("An earlier call may have taken effect. Check the target in the new view before another action.")
+        );
     }
 
     #[test]

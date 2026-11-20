@@ -23,6 +23,79 @@ use super::impl_::{
     winui3_background_gesture, ToolState,
 };
 
+fn structured_code(result: &ToolResult) -> Option<String> {
+    result
+        .structured_content
+        .as_ref()
+        .and_then(|structured| structured["code"].as_str())
+        .map(str::to_owned)
+}
+
+fn unknown_effect_after_failed_calls(
+    failed_calls: &[ActionTransport],
+    cause_code: Option<&str>,
+    message: impl FnOnce(&str) -> String,
+) -> ToolResult {
+    let failed: Vec<String> = failed_calls
+        .iter()
+        .map(|call| format!("{call:?}"))
+        .collect();
+    let mut structured = json!({
+        "code": "background_unavailable",
+        "reason": "earlier_call_failed",
+        "effect": "unverifiable",
+        "verified": false,
+        "path": "ax",
+        "failed_calls": failed,
+    });
+    if let Some(cause) = cause_code {
+        structured["cause_code"] = json!(cause);
+    }
+    ToolResult::error(message(&failed.join(", "))).with_structured(structured)
+}
+
+fn background_click_refusal(
+    refusal: ToolResult,
+    failed_calls: &[ActionTransport],
+    idx: usize,
+) -> Box<ToolResult> {
+    if failed_calls.is_empty() {
+        return Box::new(refusal);
+    }
+    let cause = structured_code(&refusal);
+    let shown = cause.as_deref().unwrap_or("refusal");
+    Box::new(unknown_effect_after_failed_calls(
+        failed_calls,
+        cause.as_deref(),
+        |failed| {
+            format!(
+                "Element [{idx}] was refused ({shown}) after an earlier pattern call failed \
+                 ({failed}). No fallback input was sent. The click effect is unknown; read the \
+                 window and check the target before another action."
+            )
+        },
+    ))
+}
+
+fn background_send_failure(
+    reply: ToolResult,
+    failed_calls: &[ActionTransport],
+    idx: usize,
+) -> ToolResult {
+    if failed_calls.is_empty() {
+        return reply;
+    }
+    let cause = structured_code(&reply);
+    let shown = cause.as_deref().unwrap_or("send error");
+    unknown_effect_after_failed_calls(failed_calls, cause.as_deref(), |failed| {
+        format!(
+            "Element [{idx}]'s fallback click did not complete ({shown}) after an earlier \
+             pattern call failed ({failed}). The click effect is unknown; read the window and \
+             check the target before another action."
+        )
+    })
+}
+
 fn capture_admission_refusal(error: anyhow::Error) -> ToolResult {
     let code = cua_driver_core::capture_runtime::admission_error_code(&error);
     let hint = cua_driver_core::capture_runtime::admission_session_hint(&error);
@@ -392,12 +465,13 @@ fn click_element_patterns(
                 continue;
             }
             ElementPatternAction::NoResponse => {
-                return Ok(Some(BackgroundElementClick::Refused(Box::new(
-                    app_unresponsive_refusal(format!(
-                        "UIA provider for [{idx}] did not answer a {name} request within \
-                         {timeout_secs}s; nothing was sent."
-                    )),
-                ))));
+                let refusal = app_unresponsive_refusal(format!(
+                    "UIA provider for [{idx}] did not answer a {name} request within \
+                     {timeout_secs}s; nothing was sent."
+                ));
+                return Ok(Some(BackgroundElementClick::Refused(
+                    background_click_refusal(refusal, failed_calls, idx),
+                )));
             }
             ElementPatternAction::Done => {
                 format!("✅ Performed UIA {name} on [{idx}] (screen ({cx},{cy})).")
@@ -1282,7 +1356,9 @@ impl Tool for ClickTool {
                         ) {
                             Ok(point) => point,
                             Err(refusal) => {
-                                return Ok(BackgroundElementClick::Refused(Box::new(refusal)))
+                                return Ok(BackgroundElementClick::Refused(
+                                    background_click_refusal(refusal, &failed_calls, idx),
+                                ))
                             }
                         };
                         return Ok(BackgroundElementClick::Inject {
@@ -1300,7 +1376,9 @@ impl Tool for ClickTool {
                         ) {
                             Ok(point) => point,
                             Err(refusal) => {
-                                return Ok(BackgroundElementClick::Refused(Box::new(refusal)))
+                                return Ok(BackgroundElementClick::Refused(
+                                    background_click_refusal(refusal, &failed_calls, idx),
+                                ))
                             }
                         };
                         return Ok(BackgroundElementClick::Post { x, y, failed_calls });
@@ -1346,7 +1424,7 @@ impl Tool for ClickTool {
             };
             // A failed pattern or a scroll can also outlive the original owner state.
             if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "click") {
-                return refusal;
+                return *background_click_refusal(refusal, &failed_calls, idx);
             }
             let sent = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
@@ -1373,13 +1451,25 @@ impl Tool for ClickTool {
                     };
                     background_element_click_result(message, transport, failed_calls)
                 }
-                Ok(Err(error)) if inject => crate::input::delivery::background_injection_error(
-                    hwnd,
-                    EventKind::MouseClick,
-                    &error,
+                Ok(Err(error)) if inject => background_send_failure(
+                    crate::input::delivery::background_injection_error(
+                        hwnd,
+                        EventKind::MouseClick,
+                        &error,
+                    ),
+                    &failed_calls,
+                    idx,
                 ),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
+                Ok(Err(error)) => background_send_failure(
+                    ToolResult::error(error.to_string()),
+                    &failed_calls,
+                    idx,
+                ),
+                Err(error) => background_send_failure(
+                    ToolResult::error(format!("Task error: {error}")),
+                    &failed_calls,
+                    idx,
+                ),
             }
         } else if let (Some(mut px), Some(mut py)) = (x, y) {
             let from_zoom = args
@@ -1798,6 +1888,97 @@ mod pixel_click_transport_tests {
             .expect("serialize ActionResult");
         assert_eq!(public["route"], "synthetic_events");
         assert_eq!(public["delivery"]["mode"], "background");
+    }
+}
+
+#[cfg(test)]
+mod background_click_refusal_tests {
+    use super::{background_click_refusal, ActionTransport};
+    use cua_driver_core::protocol::{Content, ToolResult};
+    use serde_json::json;
+
+    fn refusal(code: &str) -> ToolResult {
+        ToolResult::error(format!(
+            "refused: {code}. Retry this action with delivery_mode:\"foreground\"."
+        ))
+        .with_structured(json!({
+            "status": "refused",
+            "code": code,
+            "effect": "refused",
+            "escalation": {"recommended": "foreground", "reason": "r"},
+        }))
+    }
+
+    fn assert_unknown_effect(result: &ToolResult, cause: &str, failed: serde_json::Value) {
+        let text: String = result
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!text.contains("foreground"), "{text}");
+        let structured = result
+            .structured_content
+            .as_ref()
+            .expect("structured reply");
+        assert!(
+            !structured.to_string().contains("foreground"),
+            "{structured}"
+        );
+        assert!(structured.get("escalation").is_none(), "{structured}");
+        assert!(structured.get("suggestion").is_none(), "{structured}");
+        assert_eq!(structured["code"], "background_unavailable");
+        assert_eq!(structured["reason"], "earlier_call_failed");
+        assert_eq!(structured["effect"], "unverifiable");
+        assert_eq!(structured["path"], "ax");
+        assert_eq!(structured["cause_code"], cause);
+        assert_eq!(structured["failed_calls"], failed);
+    }
+
+    #[test]
+    fn a_refusal_before_any_pattern_call_reaches_the_caller_unchanged() {
+        for code in ["app_unresponsive", "element_not_visible"] {
+            let carried = background_click_refusal(refusal(code), &[], 4);
+            assert_eq!(carried.structured_content, refusal(code).structured_content);
+        }
+    }
+
+    #[test]
+    fn a_refusal_after_a_failed_pattern_call_has_an_unknown_effect() {
+        for code in [
+            "app_unresponsive",
+            "element_not_visible",
+            "element_disabled",
+        ] {
+            let carried =
+                background_click_refusal(refusal(code), &[ActionTransport::WindowsUiaInvoke], 4);
+            assert_unknown_effect(&carried, code, json!(["WindowsUiaInvoke"]));
+        }
+    }
+
+    #[test]
+    fn a_failed_send_after_a_failed_pattern_call_has_an_unknown_effect() {
+        let kept = super::background_send_failure(refusal("background_occluded"), &[], 4);
+        assert_eq!(
+            kept.structured_content,
+            refusal("background_occluded").structured_content
+        );
+
+        let wrapped = super::background_send_failure(
+            refusal("background_occluded"),
+            &[
+                ActionTransport::WindowsUiaInvoke,
+                ActionTransport::WindowsUiaToggle,
+            ],
+            4,
+        );
+        assert_unknown_effect(
+            &wrapped,
+            "background_occluded",
+            json!(["WindowsUiaInvoke", "WindowsUiaToggle"]),
+        );
     }
 }
 

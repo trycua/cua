@@ -250,6 +250,9 @@ impl PrivateWorkerClient {
             command.env(variable.name, variable.value);
         }
 
+        #[cfg(target_os = "windows")]
+        crate::embedded::prevent_console_window(&mut command);
+
         let mut child = ManagedChild::builder()
             .reap_on_drop()
             .spawn(&mut command)

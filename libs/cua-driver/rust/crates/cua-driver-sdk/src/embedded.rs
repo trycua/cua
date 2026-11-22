@@ -653,7 +653,7 @@ impl EmbeddedCuaDriverHost {
             })
             .kill_on_drop(true);
         #[cfg(target_os = "windows")]
-        prevent_console_window(&mut command);
+        prevent_console_window(command.as_std_mut());
         for variable in safe_environment(&self.options.environment) {
             command.env(variable.name, variable.value);
         }
@@ -1429,7 +1429,7 @@ async fn finish_stderr_task(task: Option<JoinHandle<()>>) {
 /// A host without a console would open a console window for the daemon; a
 /// host with one shares it.
 #[cfg(target_os = "windows")]
-fn prevent_console_window(command: &mut Command) {
+pub(crate) fn prevent_console_window(command: &mut std::process::Command) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetConsoleCP() -> u32;
@@ -1437,7 +1437,7 @@ fn prevent_console_window(command: &mut Command) {
     if unsafe { GetConsoleCP() } == 0 {
         cua_driver_core::process::ManagedChild::builder()
             .no_window()
-            .configure(command.as_std_mut());
+            .configure(command);
     }
 }
 
@@ -2163,7 +2163,7 @@ mod tests {
                     .env(ROLE, host.replace("host-", "probe-"))
                     .env(HOST_PID, std::process::id().to_string())
                     .stdin(Stdio::null());
-                prevent_console_window(&mut probe);
+                prevent_console_window(probe.as_std_mut());
                 assert_probe_passed(probe.output().await.unwrap());
             }
             _ => {

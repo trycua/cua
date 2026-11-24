@@ -3426,21 +3426,22 @@ fn hold_unverified_tap(ms: u64) {
 /// and keeps the call's desktop lease until its X11 requests return.
 const ABANDONED_RELEASE_WAIT: Duration = Duration::from_secs(2);
 
-/// XTest presses this call queued, and whether each is still held. A route
-/// releases what is held on its own connection, even after a failure.
-/// Abandoning the call shuts that connection, so the releases it still owes
-/// cannot go out there: dropping this then sends them on a fresh connection
-/// from a thread that holds the call's [`action::Action`], and with it the
-/// desktop, until those releases are done. The drop waits for them at most
-/// [`ABANDONED_RELEASE_WAIT`]; past it the thread still holds the desktop.
-/// The server ignores a release for a key or button that is already up.
-struct Delivered<'a> {
-    conn: &'a RustConnection,
+/// XTest presses this call queued on `conn`, and whether each is still held.
+/// Dropping this releases on `conn` whatever is still held, so no exit from a
+/// route leaves a key or button down. Abandoning the call shuts that
+/// connection, so the releases it still owes cannot go out there: dropping
+/// this then sends them on a fresh connection from a thread that holds the
+/// call's [`action::Action`], and with it the desktop, until those releases
+/// are done. The drop waits for them at most [`ABANDONED_RELEASE_WAIT`]; past
+/// it the thread still holds the desktop. The server ignores a release for a
+/// key or button that is already up.
+pub(crate) struct Delivered<'c> {
+    conn: &'c RustConnection,
     presses: Vec<(u8, u8, bool)>,
 }
 
-impl<'a> Delivered<'a> {
-    fn new(conn: &'a RustConnection) -> Self {
+impl<'c> Delivered<'c> {
+    fn new(conn: &'c RustConnection) -> Self {
         Self {
             conn,
             presses: Vec::new(),
@@ -3497,13 +3498,24 @@ impl Drop for Delivered<'_> {
         if self.presses.is_empty() {
             return;
         }
-        let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
-            // A deadline or focus steal can veto the next press in a chord
-            // without closing the connection. Release the admitted prefix.
-            let _ = self.release_held();
+        let abandoned = || action::current().filter(|action| action.is_abandoned());
+        if self.presses.iter().any(|press| press.2) && abandoned().is_none() {
+            let released = self.release_held().and_then(|()| {
+                self.conn.get_input_focus()?.reply()?;
+                Ok(())
+            });
+            match released {
+                Ok(()) => self.confirmed(),
+                Err(error) => tracing::warn!("releasing held input failed: {error:#}"),
+            }
+        }
+        let Some(action) = abandoned() else {
             settle_synthetic_events(self.conn);
             return;
         };
+        if self.presses.is_empty() {
+            return;
+        }
         let presses: Vec<_> = self.presses.drain(..).collect();
         let release = move |conn: &RustConnection| -> Result<()> {
             use x11rb::protocol::xtest::ConnectionExt as _;

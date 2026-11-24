@@ -56,7 +56,6 @@ pub mod niri;
 pub mod overlay;
 mod pointer;
 pub(crate) mod portal;
-pub(crate) mod portal_route;
 #[cfg(feature = "portal-capture")]
 pub(crate) mod portal_screencast;
 pub mod portal_screenshot;

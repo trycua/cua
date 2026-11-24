@@ -461,10 +461,9 @@ impl Tool for TypeTextTool {
                             // text in there, replacing a selection the way a keystroke
                             // would (a Save dialog preselects the file name). When the
                             // selection is unreadable, append, and say so in the result.
-                            let current = vp
-                                .CurrentValue()
-                                .map(|value| value.to_string())
-                                .unwrap_or_default();
+                            // A value that cannot be read is never written: the write
+                            // would replace the whole document.
+                            let current = vp.CurrentValue().ok()?.to_string();
                             let split = read_text_selection_split(&elem);
                             let insertion = plan_value_insertion(
                                 &current,
@@ -474,7 +473,7 @@ impl Tool for TypeTextTool {
                                 &text_for_uia,
                             );
                             let status = vp.SetValue(&BSTR::from(insertion.value.as_str()));
-                            (current, insertion, status)
+                            Some((current, insertion, status))
                         })
                     });
                     std::mem::forget(elem);
@@ -487,12 +486,18 @@ impl Tool for TypeTextTool {
                     "UIA write task failed. The text may have been applied. Take a fresh snapshot before retrying.",
                 );
             };
-            if let Some(ValueWrite {
-                before,
-                insertion,
-                provider_failed,
-            }) = set_result
-            {
+            if let Some(attempt) = set_result {
+                let ValueAttempt::Written(ValueWrite {
+                    before,
+                    insertion,
+                    provider_failed,
+                }) = attempt
+                else {
+                    return crate::input::delivery::background_unavailable_error(
+                        hwnd,
+                        EventKind::TextInput,
+                    );
+                };
                 let ValueInsertion {
                     value: expected,
                     insertion_known,
@@ -1215,18 +1220,27 @@ struct ValueWrite {
     provider_failed: bool,
 }
 
+enum ValueAttempt {
+    Written(ValueWrite),
+    /// The field's current value could not be read, so nothing was written.
+    Unreadable,
+}
+
 // Only the absence of a writable pattern permits WM_CHAR fallback. A provider
 // can apply the write and then return a COM error, so every attempt needs a
-// fresh read-back.
+// fresh read-back. A dispatch that returns None wrote nothing: its field's value
+// was unreadable.
 fn attempt_value_write<P, E>(
     pattern: Option<P>,
-    dispatch: impl FnOnce(P) -> (String, ValueInsertion, Result<(), E>),
-) -> Option<ValueWrite> {
-    let (before, insertion, status) = dispatch(pattern?);
-    Some(ValueWrite {
-        before,
-        insertion,
-        provider_failed: status.is_err(),
+    dispatch: impl FnOnce(P) -> Option<(String, ValueInsertion, Result<(), E>)>,
+) -> Option<ValueAttempt> {
+    Some(match dispatch(pattern?) {
+        Some((before, insertion, status)) => ValueAttempt::Written(ValueWrite {
+            before,
+            insertion,
+            provider_failed: status.is_err(),
+        }),
+        None => ValueAttempt::Unreadable,
     })
 }
 
@@ -1428,9 +1442,12 @@ mod value_write_readback_tests {
             let before = field.clone();
             let insertion = plan_value_insertion(&before, Some(("100", "", "")), "Q");
             field.clone_from(&insertion.value);
-            (before, insertion, Err("E_FAIL"))
+            Some((before, insertion, Err("E_FAIL")))
         })
         .expect("an attempted SetValue must not fall through to WM_CHAR");
+        let super::ValueAttempt::Written(write) = write else {
+            panic!("a readable value is written");
+        };
         assert!(write.provider_failed);
         assert_eq!(field, "100Q");
         for (observed, expected) in [
@@ -1448,6 +1465,13 @@ mod value_write_readback_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn an_unreadable_value_is_never_written() {
+        let attempt = super::attempt_value_write::<(), ()>(Some(()), |()| None)
+            .expect("a pattern that exists never falls through to WM_CHAR");
+        assert!(matches!(attempt, super::ValueAttempt::Unreadable));
     }
 
     #[test]

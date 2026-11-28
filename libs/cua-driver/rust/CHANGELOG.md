@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.68.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.67.0...cua-driver-rs-v0.68.0) (2026-11-28)
+
+
+### Features
+
+* **cua-driver:** route Linux keyboard through LinuxRoutes ([#8474](https://github.com/trycua/cua/issues/8474)) ([0232eb6](https://github.com/trycua/cua/commit/0232eb61d54741790db57ab6f338c5ba5e160ad1))
+
+
+### Bug Fixes
+
+* **cua-driver:** run every OS through one main with platform hooks ([#8457](https://github.com/trycua/cua/issues/8457)) ([196de75](https://github.com/trycua/cua/commit/196de759126f16fe6ecfd5e2222574f94993eda2))
+
 ## [0.67.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.66.0...cua-driver-rs-v0.67.0) (2026-11-28)
 
 

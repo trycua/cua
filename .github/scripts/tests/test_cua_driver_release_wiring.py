@@ -348,6 +348,8 @@ fi
         self.assertIn('index("no-release") != null', workflow)
         self.assertIn('"$HEAD_REF" == release-please--branches--*', workflow)
         self.assertIn("labeled, unlabeled", workflow)
+        self.assertIn('--head-ref "$HEAD_REF"', workflow)
+        self.assertIn('--changed-path "$CHANGED_PATH"', workflow)
 
     def test_agent_and_human_guidance_explain_the_release_title_contract(self) -> None:
         """The release-title contract must be documented, and reachable from AGENTS.md.

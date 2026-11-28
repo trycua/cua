@@ -428,6 +428,60 @@ fn with_tab_screenshot(mut result: ToolResult, screenshot: BrowserTabScreenshot)
     result
 }
 
+fn format_bind_result(target_id: String, record: &super::store::TargetRecord) -> ToolResult {
+    use std::fmt::Write as _;
+
+    let tabs: Vec<Value> = record
+        .tabs
+        .values()
+        .map(|t| {
+            json!({
+                "tab_id": t.tab_id,
+                "title": t.title,
+                "url": t.url,
+                "active": t.active,
+            })
+        })
+        .collect();
+    let quality = match record.quality {
+        BindingQuality::Exact => "exact",
+        BindingQuality::Heuristic => "heuristic",
+    };
+    let binding_route = if record.cdp_window_id.is_some() {
+        "native_cdp_window"
+    } else {
+        "embedded_single_page"
+    };
+    let mut text = format!(
+        "bound target {target_id} ({quality}) with {} tab(s)",
+        tabs.len()
+    );
+    for tab in record.tabs.values() {
+        let active = match tab.active {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        let _ = write!(
+            text,
+            "\ntab_id={} active={active} title={:?}",
+            tab.tab_id, tab.title
+        );
+    }
+    ToolResult::text(text).with_structured(json!({
+        "status": "ok",
+        "mode": "bind",
+        "target_id": target_id,
+        "binding_quality": quality,
+        "binding_route": binding_route,
+        "endpoint_transport": record.endpoint_transport,
+        "endpoint_access_class": record.endpoint_access_class,
+        "mutation_allowed": record.quality == BindingQuality::Exact,
+        "native_title": record.native_title,
+        "tabs": tabs,
+    }))
+}
+
 // ── get_browser_state ────────────────────────────────────────────────────────
 
 pub struct GetBrowserStateTool {
@@ -728,45 +782,7 @@ impl Tool for GetBrowserStateTool {
             .bind_native(&session, transport_session.as_deref(), pid, window_id)
             .await
         {
-            Ok((target_id, record)) => {
-                let tabs: Vec<Value> = record
-                    .tabs
-                    .values()
-                    .map(|t| {
-                        json!({
-                            "tab_id": t.tab_id,
-                            "title": t.title,
-                            "url": t.url,
-                            "active": t.active,
-                        })
-                    })
-                    .collect();
-                let quality = match record.quality {
-                    BindingQuality::Exact => "exact",
-                    BindingQuality::Heuristic => "heuristic",
-                };
-                let binding_route = if record.cdp_window_id.is_some() {
-                    "native_cdp_window"
-                } else {
-                    "embedded_single_page"
-                };
-                ToolResult::text(format!(
-                    "bound target {target_id} ({quality}) with {} tab(s)",
-                    tabs.len()
-                ))
-                .with_structured(json!({
-                    "status": "ok",
-                    "mode": "bind",
-                    "target_id": target_id,
-                    "binding_quality": quality,
-                    "binding_route": binding_route,
-                    "endpoint_transport": record.endpoint_transport,
-                    "endpoint_access_class": record.endpoint_access_class,
-                    "mutation_allowed": record.quality == BindingQuality::Exact,
-                    "native_title": record.native_title,
-                    "tabs": tabs,
-                }))
-            }
+            Ok((target_id, record)) => format_bind_result(target_id, &record),
             Err(refusal) => refusal.to_tool_result(),
         }
     }
@@ -4878,5 +4894,106 @@ mod tests {
             0,
             "session end must clean the store"
         );
+    }
+
+    #[test]
+    fn bind_result_text_lists_tab_ids_active_state_and_titles() {
+        use crate::browser::types::{BindingQuality, Rect};
+        use indexmap::IndexMap;
+        use std::collections::HashMap;
+
+        let mut tabs = IndexMap::new();
+        tabs.insert(
+            "tab-1".into(),
+            crate::browser::store::TabRecord {
+                tab_id: "tab-1".into(),
+                cdp_target_id: "CDP1".into(),
+                title: "Home Page".into(),
+                url: "https://example.test/".into(),
+                active: Some(true),
+                generation: 0,
+                snapshots: HashMap::new(),
+            },
+        );
+        tabs.insert(
+            "tab-2".into(),
+            crate::browser::store::TabRecord {
+                tab_id: "tab-2".into(),
+                cdp_target_id: "CDP2".into(),
+                title: "Line\nBreak".into(),
+                url: "https://example.test/settings".into(),
+                active: Some(false),
+                generation: 0,
+                snapshots: HashMap::new(),
+            },
+        );
+        tabs.insert(
+            "tab-3".into(),
+            crate::browser::store::TabRecord {
+                tab_id: "tab-3".into(),
+                cdp_target_id: "CDP3".into(),
+                title: "Unknown Active".into(),
+                url: "https://example.test/other".into(),
+                active: None,
+                generation: 0,
+                snapshots: HashMap::new(),
+            },
+        );
+
+        let record = crate::browser::store::TargetRecord {
+            target_id: "bt-123".into(),
+            pid: 42,
+            window_id: 7,
+            ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
+            endpoint_owner_pid: 42,
+            endpoint_transport: crate::browser::types::EndpointTransport::DevToolsActivePort,
+            endpoint_access_class: crate::browser::types::EndpointAccessClass::EmbeddedApplication,
+            generation: 1,
+            transport_session: None,
+            fingerprint: ProcessFingerprint {
+                pid: 42,
+                start_time: Some(1),
+                executable: None,
+            },
+            native_title: "Home Page - Edge".into(),
+            native_bounds: Rect::new(0.0, 0.0, 1280.0, 800.0),
+            cdp_target_id: "CDP1".into(),
+            cdp_window_id: Some(5),
+            quality: BindingQuality::Exact,
+            tabs,
+        };
+
+        let result = format_bind_result("bt-123".into(), &record);
+        let text = match &result.content[0] {
+            Content::Text { text, .. } => text,
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_eq!(
+            text,
+            concat!(
+                "bound target bt-123 (exact) with 3 tab(s)\n",
+                "tab_id=tab-1 active=true title=\"Home Page\"\n",
+                "tab_id=tab-2 active=false title=\"Line\\nBreak\"\n",
+                "tab_id=tab-3 active=null title=\"Unknown Active\""
+            )
+        );
+        assert_eq!(
+            structured(&result)["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tab| tab["tab_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["tab-1", "tab-2", "tab-3"]
+        );
+
+        let mut empty_record = record;
+        empty_record.tabs.clear();
+        let empty_result = format_bind_result("bt-empty".into(), &empty_record);
+        let empty_text = match &empty_result.content[0] {
+            Content::Text { text, .. } => text,
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_eq!(empty_text, "bound target bt-empty (exact) with 0 tab(s)");
     }
 }

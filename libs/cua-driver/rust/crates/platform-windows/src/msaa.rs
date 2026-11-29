@@ -205,6 +205,7 @@ unsafe fn walk(
                 depth,
                 parent_element_index: parent_index,
                 in_web_content: false,
+                native_document: false,
             }
         } else {
             UiaNode {
@@ -226,6 +227,7 @@ unsafe fn walk(
                 depth,
                 parent_element_index: parent_index,
                 in_web_content: false,
+                native_document: false,
             }
         };
         // Track this node as the parent_index for its descendants only when

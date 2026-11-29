@@ -2528,6 +2528,23 @@ export type ElementPredicate = {
      */
     exists?: boolean,
     valueEquals?: string,
+    /**
+     * Assert that the element's published `value` contains this non-empty
+     * substring. Unlike `value_equals`, this is a substring check.
+     */
+    valueContains?: string,
+    /**
+     * Assert that the element's platform-reported accessible `name` contains
+     * this non-empty substring. The raw name is distinct from `label`, which
+     * may fall back to a value or automation identifier.
+     */
+    nameContains?: string,
+    /**
+     * Apply case-insensitive matching to `value_contains` and
+     * `name_contains`. It has no effect on exact comparisons and is invalid
+     * without at least one contains predicate.
+     */
+    caseInsensitive?: boolean,
     enabled?: boolean,
     selected?: boolean
 }
@@ -2556,6 +2573,9 @@ const FfiConverterTypeElementPredicate = (() => {
                 selector: FfiConverterTypeElementSelector.read(from),
                 exists: FfiConverterOptionalBoolean.read(from),
                 valueEquals: FfiConverterOptionalString.read(from),
+                valueContains: FfiConverterOptionalString.read(from),
+                nameContains: FfiConverterOptionalString.read(from),
+                caseInsensitive: FfiConverterOptionalBoolean.read(from),
                 enabled: FfiConverterOptionalBoolean.read(from),
                 selected: FfiConverterOptionalBoolean.read(from)
             };
@@ -2564,6 +2584,9 @@ const FfiConverterTypeElementPredicate = (() => {
             FfiConverterTypeElementSelector.write(value.selector, into);
             FfiConverterOptionalBoolean.write(value.exists, into);
             FfiConverterOptionalString.write(value.valueEquals, into);
+            FfiConverterOptionalString.write(value.valueContains, into);
+            FfiConverterOptionalString.write(value.nameContains, into);
+            FfiConverterOptionalBoolean.write(value.caseInsensitive, into);
             FfiConverterOptionalBoolean.write(value.enabled, into);
             FfiConverterOptionalBoolean.write(value.selected, into);
         }
@@ -2571,6 +2594,9 @@ const FfiConverterTypeElementPredicate = (() => {
             return FfiConverterTypeElementSelector.allocationSize(value.selector) +
              FfiConverterOptionalBoolean.allocationSize(value.exists) +
              FfiConverterOptionalString.allocationSize(value.valueEquals) +
+             FfiConverterOptionalString.allocationSize(value.valueContains) +
+             FfiConverterOptionalString.allocationSize(value.nameContains) +
+             FfiConverterOptionalBoolean.allocationSize(value.caseInsensitive) +
              FfiConverterOptionalBoolean.allocationSize(value.enabled) +
              FfiConverterOptionalBoolean.allocationSize(value.selected);
 
@@ -6451,6 +6477,12 @@ export type WindowElement = {
     depth: number,
     elementToken?: string,
     label?: string,
+    /**
+     * Platform-reported accessible name when the backend exposes it
+     * separately from `label` (Windows UIA `Name`). `label` remains the
+     * display fallback chain and may come from a value or identifier.
+     */
+    name?: string,
     value?: string,
     valueDescription?: string,
     enabled?: boolean,
@@ -6461,6 +6493,11 @@ export type WindowElement = {
      */
     isPassword?: boolean,
     inWebContent?: boolean,
+    /**
+     * Positive provider proof that a `Document` row is a native document
+     * control, not a web document. Absent never proves the inverse.
+     */
+    nativeDocument?: boolean,
     actions?: Array<string>,
     /**
      * macOS only: application-defined actions, with a readable name and the
@@ -6504,12 +6541,14 @@ const FfiConverterTypeWindowElement = (() => {
                 depth: FfiConverterUInt32.read(from),
                 elementToken: FfiConverterOptionalString.read(from),
                 label: FfiConverterOptionalString.read(from),
+                name: FfiConverterOptionalString.read(from),
                 value: FfiConverterOptionalString.read(from),
                 valueDescription: FfiConverterOptionalString.read(from),
                 enabled: FfiConverterOptionalBoolean.read(from),
                 selected: FfiConverterOptionalBoolean.read(from),
                 isPassword: FfiConverterOptionalBoolean.read(from),
                 inWebContent: FfiConverterOptionalBoolean.read(from),
+                nativeDocument: FfiConverterOptionalBoolean.read(from),
                 actions: FfiConverterOptionalSequenceString.read(from),
                 customActions: FfiConverterOptionalSequenceTypeElementCustomAction.read(from),
                 parentIndex: FfiConverterOptionalUInt64.read(from),
@@ -6525,12 +6564,14 @@ const FfiConverterTypeWindowElement = (() => {
             FfiConverterUInt32.write(value.depth, into);
             FfiConverterOptionalString.write(value.elementToken, into);
             FfiConverterOptionalString.write(value.label, into);
+            FfiConverterOptionalString.write(value.name, into);
             FfiConverterOptionalString.write(value.value, into);
             FfiConverterOptionalString.write(value.valueDescription, into);
             FfiConverterOptionalBoolean.write(value.enabled, into);
             FfiConverterOptionalBoolean.write(value.selected, into);
             FfiConverterOptionalBoolean.write(value.isPassword, into);
             FfiConverterOptionalBoolean.write(value.inWebContent, into);
+            FfiConverterOptionalBoolean.write(value.nativeDocument, into);
             FfiConverterOptionalSequenceString.write(value.actions, into);
             FfiConverterOptionalSequenceTypeElementCustomAction.write(value.customActions, into);
             FfiConverterOptionalUInt64.write(value.parentIndex, into);
@@ -6545,12 +6586,14 @@ const FfiConverterTypeWindowElement = (() => {
              FfiConverterUInt32.allocationSize(value.depth) +
              FfiConverterOptionalString.allocationSize(value.elementToken) +
              FfiConverterOptionalString.allocationSize(value.label) +
+             FfiConverterOptionalString.allocationSize(value.name) +
              FfiConverterOptionalString.allocationSize(value.value) +
              FfiConverterOptionalString.allocationSize(value.valueDescription) +
              FfiConverterOptionalBoolean.allocationSize(value.enabled) +
              FfiConverterOptionalBoolean.allocationSize(value.selected) +
              FfiConverterOptionalBoolean.allocationSize(value.isPassword) +
              FfiConverterOptionalBoolean.allocationSize(value.inWebContent) +
+             FfiConverterOptionalBoolean.allocationSize(value.nativeDocument) +
              FfiConverterOptionalSequenceString.allocationSize(value.actions) +
              FfiConverterOptionalSequenceTypeElementCustomAction.allocationSize(value.customActions) +
              FfiConverterOptionalUInt64.allocationSize(value.parentIndex) +

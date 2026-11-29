@@ -353,13 +353,27 @@ impl Tool for VerifyStateTool {
             samples,
             predicates: last_outcomes,
         };
-        let mut result = ToolResult::text(format!(
+        let mut text = format!(
             "verify_state: {} after {} sample(s) in {} ms",
             status_label(status),
             samples,
             elapsed_ms
-        ))
-        .with_structured(serde_json::to_value(&output).expect("VerifyStateOutput must serialize"));
+        );
+        for outcome in &output.predicates {
+            if outcome.status == VerificationStatus::Unknown {
+                if let Some(reason) = outcome.unknown_reason {
+                    text.push_str(&format!(
+                        "\n- predicate {}: {} — {}",
+                        outcome.index,
+                        snake_reason(reason),
+                        unknown_reason_hint(reason)
+                    ));
+                }
+            }
+        }
+        let mut result = ToolResult::text(text).with_structured(
+            serde_json::to_value(&output).expect("VerifyStateOutput must serialize"),
+        );
 
         if input.include_screenshot == Some(true) {
             if let Ok(evidence) = self
@@ -382,15 +396,29 @@ fn invalid_predicate_message(expect: &[StatePredicate]) -> Option<String> {
                     "verify_state predicate {index} element.exists=false is unsupported because element snapshots are not exhaustive"
                 ));
             }
-            for (name, value) in [
-                ("role", element.selector.role.as_deref()),
-                ("label_contains", element.selector.label_contains.as_deref()),
+            for (kind, name, value) in [
+                ("selector", "role", element.selector.role.as_deref()),
+                (
+                    "selector",
+                    "label_contains",
+                    element.selector.label_contains.as_deref(),
+                ),
+                ("field", "value_contains", element.value_contains.as_deref()),
+                ("field", "name_contains", element.name_contains.as_deref()),
             ] {
                 if value.is_some_and(|value| value.trim().is_empty()) {
                     return Some(format!(
-                        "verify_state predicate {index} selector {name} must not be empty"
+                        "verify_state predicate {index} {kind} {name} must not be empty"
                     ));
                 }
+            }
+            if element.case_insensitive.is_some()
+                && element.value_contains.is_none()
+                && element.name_contains.is_none()
+            {
+                return Some(format!(
+                    "verify_state predicate {index} case_insensitive requires value_contains or name_contains"
+                ));
             }
         }
     }
@@ -402,6 +430,38 @@ fn status_label(status: VerificationStatus) -> &'static str {
         VerificationStatus::Satisfied => "satisfied",
         VerificationStatus::Unsatisfied => "unsatisfied",
         VerificationStatus::Unknown => "unknown",
+    }
+}
+
+fn snake_reason(reason: UnknownReason) -> &'static str {
+    match reason {
+        UnknownReason::InvalidPredicate => "invalid_predicate",
+        UnknownReason::UnsupportedPredicate => "unsupported_predicate",
+        UnknownReason::UntrustedSource => "untrusted_source",
+        UnknownReason::MultiMatch => "multi_match",
+        UnknownReason::TargetMissing => "target_missing",
+        UnknownReason::ObservationUnavailable => "observation_unavailable",
+        UnknownReason::StabilityUnproven => "stability_unproven",
+    }
+}
+
+fn unknown_reason_hint(reason: UnknownReason) -> &'static str {
+    match reason {
+        UnknownReason::InvalidPredicate => "correct the predicate shape and retry",
+        UnknownReason::UnsupportedPredicate => {
+            "the element does not publish the asserted field; choose a published field"
+        }
+        UnknownReason::UntrustedSource => {
+            "the match is inside web content; use browser/page evidence instead"
+        }
+        UnknownReason::MultiMatch => "narrow the selector to one trusted element",
+        UnknownReason::TargetMissing => "refresh the exact window and confirm the target exists",
+        UnknownReason::ObservationUnavailable => {
+            "re-read the window; the accessibility observation was incomplete"
+        }
+        UnknownReason::StabilityUnproven => {
+            "allow more time or stable samples for the state to settle"
+        }
     }
 }
 
@@ -551,6 +611,17 @@ fn evaluate_element(
             .label_contains
             .as_deref()
             .is_some_and(|value| value.trim().is_empty())
+        || predicate
+            .value_contains
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        || predicate
+            .name_contains
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        || (predicate.case_insensitive.is_some()
+            && predicate.value_contains.is_none()
+            && predicate.name_contains.is_none())
     {
         return (
             VerificationStatus::Unknown,
@@ -643,6 +714,8 @@ fn evaluate_element(
     }
     if trusted_matches.len() > 1
         && (predicate.value_equals.is_some()
+            || predicate.value_contains.is_some()
+            || predicate.name_contains.is_some()
             || predicate.enabled.is_some()
             || predicate.selected.is_some())
     {
@@ -682,6 +755,34 @@ fn evaluate_element(
             );
         };
         if actual != &expected {
+            return (
+                VerificationStatus::Unsatisfied,
+                None,
+                Some(project_element(element)),
+            );
+        }
+    }
+    let case_insensitive = predicate.case_insensitive == Some(true);
+    for (field, needle) in [
+        ("value", predicate.value_contains.as_deref()),
+        ("name", predicate.name_contains.as_deref()),
+    ] {
+        let Some(needle) = needle else {
+            continue;
+        };
+        let Some(actual) = element.get(field).and_then(Value::as_str) else {
+            return (
+                VerificationStatus::Unknown,
+                Some(UnknownReason::UnsupportedPredicate),
+                Some(project_element(element)),
+            );
+        };
+        let contains = if case_insensitive {
+            actual.to_lowercase().contains(&needle.to_lowercase())
+        } else {
+            actual.contains(needle)
+        };
+        if !contains {
             return (
                 VerificationStatus::Unsatisfied,
                 None,
@@ -759,9 +860,15 @@ fn target_is_in_web_area(target: &Value, elements: &[Value]) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|role| {
                 let normalized = role.to_ascii_lowercase().replace(['_', ' '], "");
-                normalized.contains("webarea")
-                    || normalized.contains("document")
-                    || normalized == "embedded"
+                if normalized.contains("webarea") || normalized == "embedded" {
+                    return true;
+                }
+                // `Document` is ambiguous on Windows: browsers use it for a
+                // renderer-owned page, while native editors use the same UIA
+                // control type. A platform may positively prove the native
+                // case; without that proof keep the conservative web reading.
+                normalized.contains("document")
+                    && element.get("native_document").and_then(Value::as_bool) != Some(true)
             })
         {
             return true;
@@ -780,10 +887,12 @@ fn project_element(element: &Value) -> Value {
         "element_index",
         "role",
         "label",
+        "name",
         "value",
         "enabled",
         "selected",
         "display_only",
+        "native_document",
         "frame",
     ] {
         if let Some(value) = element.get(key) {
@@ -847,6 +956,9 @@ mod tests {
                 },
                 exists: Some(true),
                 value_equals: Some("1".into()),
+                value_contains: None,
+                name_contains: None,
+                case_insensitive: None,
                 enabled: None,
                 selected: None,
             }),
@@ -875,6 +987,9 @@ mod tests {
                 },
                 exists: None,
                 value_equals: Some(value.into()),
+                value_contains: None,
+                name_contains: None,
+                case_insensitive: None,
                 enabled: None,
                 selected: None,
             }),
@@ -1037,6 +1152,156 @@ mod tests {
         }
     }
 
+    fn document_predicate() -> ElementPredicate {
+        let mut predicate = element_predicate("text editor");
+        let element = predicate.element.as_mut().unwrap();
+        element.selector.role = Some("Document".into());
+        element.value_equals = Some(String::new());
+        predicate.element.unwrap()
+    }
+
+    #[test]
+    fn proven_native_document_value_is_verifiable() {
+        let predicate = document_predicate();
+        let document = json!({
+            "element_index": 0,
+            "role": "Document",
+            "label": "Text editor",
+            "name": "Text editor",
+            "value": "",
+            "native_document": true
+        });
+        let outcomes = evaluate_predicates(
+            &[StatePredicate {
+                window: None,
+                element: Some(predicate.clone()),
+            }],
+            &observed(vec![document.clone()]),
+        );
+        assert_eq!(outcomes[0].status, VerificationStatus::Satisfied);
+
+        let mut unproven = document;
+        unproven.as_object_mut().unwrap().remove("native_document");
+        let outcomes = evaluate_predicates(
+            &[StatePredicate {
+                window: None,
+                element: Some(predicate),
+            }],
+            &observed(vec![unproven]),
+        );
+        assert_eq!(outcomes[0].status, VerificationStatus::Unknown);
+        assert_eq!(
+            outcomes[0].unknown_reason,
+            Some(UnknownReason::UntrustedSource)
+        );
+    }
+
+    #[test]
+    fn value_and_name_contains_follow_case_mode() {
+        let mut predicate = element_predicate("updates");
+        let element = predicate.element.as_mut().unwrap();
+        element.value_equals = None;
+        element.value_contains = Some("mixedcase".into());
+        element.case_insensitive = Some(true);
+        let target = json!({
+            "element_index": 3,
+            "role": "checkbox",
+            "label": "Updates",
+            "name": "Update settings",
+            "value": "Hello MixedCase text"
+        });
+        let outcomes = evaluate_predicates(&[predicate], &observed(vec![target.clone()]));
+        assert_eq!(outcomes[0].status, VerificationStatus::Satisfied);
+
+        let mut sensitive = element_predicate("updates");
+        let element = sensitive.element.as_mut().unwrap();
+        element.value_equals = None;
+        element.value_contains = Some("mixedcase".into());
+        let outcomes = evaluate_predicates(&[sensitive], &observed(vec![target.clone()]));
+        assert_eq!(outcomes[0].status, VerificationStatus::Unsatisfied);
+
+        let mut by_name = element_predicate("updates");
+        let element = by_name.element.as_mut().unwrap();
+        element.value_equals = None;
+        element.name_contains = Some("SETTINGS".into());
+        element.case_insensitive = Some(true);
+        let outcomes = evaluate_predicates(&[by_name], &observed(vec![target]));
+        assert_eq!(outcomes[0].status, VerificationStatus::Satisfied);
+    }
+
+    #[test]
+    fn contains_predicates_require_their_published_target_field() {
+        let target = json!({
+            "element_index": 3,
+            "role": "checkbox",
+            "label": "Updates",
+            "value": "1"
+        });
+        let mut predicate = element_predicate("updates");
+        let element = predicate.element.as_mut().unwrap();
+        element.value_equals = None;
+        element.name_contains = Some("Updates".into());
+        let outcomes = evaluate_predicates(&[predicate], &observed(vec![target.clone()]));
+        assert_eq!(outcomes[0].status, VerificationStatus::Unknown);
+        assert_eq!(
+            outcomes[0].unknown_reason,
+            Some(UnknownReason::UnsupportedPredicate)
+        );
+
+        let mut no_value = element_predicate("updates");
+        let element = no_value.element.as_mut().unwrap();
+        element.value_equals = None;
+        element.value_contains = Some("2".into());
+        let mut without_value = target;
+        without_value.as_object_mut().unwrap().remove("value");
+        let outcomes = evaluate_predicates(&[no_value], &observed(vec![without_value]));
+        assert_eq!(outcomes[0].status, VerificationStatus::Unknown);
+        assert_eq!(
+            outcomes[0].unknown_reason,
+            Some(UnknownReason::UnsupportedPredicate)
+        );
+    }
+
+    #[test]
+    fn contains_predicates_are_multi_match_and_case_flag_is_validated() {
+        let target = json!({
+            "element_index": 3,
+            "role": "checkbox",
+            "label": "Updates",
+            "name": "Updates",
+            "value": "1"
+        });
+        let mut predicate = element_predicate("updates");
+        let element = predicate.element.as_mut().unwrap();
+        element.value_equals = None;
+        element.value_contains = Some("1".into());
+        let outcomes = evaluate_predicates(&[predicate], &observed(vec![target.clone(), target]));
+        assert_eq!(outcomes[0].status, VerificationStatus::Unknown);
+        assert_eq!(outcomes[0].unknown_reason, Some(UnknownReason::MultiMatch));
+
+        let mut invalid = element_predicate("updates");
+        let element = invalid.element.as_mut().unwrap();
+        element.value_equals = None;
+        element.case_insensitive = Some(true);
+        let outcomes = evaluate_predicates(&[invalid.clone()], &observed(vec![]));
+        assert_eq!(outcomes[0].status, VerificationStatus::Unknown);
+        assert_eq!(
+            outcomes[0].unknown_reason,
+            Some(UnknownReason::InvalidPredicate)
+        );
+        assert!(invalid_predicate_message(&[invalid])
+            .unwrap()
+            .contains("case_insensitive requires value_contains or name_contains"));
+
+        let mut empty_needle = element_predicate("updates");
+        let element = empty_needle.element.as_mut().unwrap();
+        element.value_equals = None;
+        element.value_contains = Some(" ".into());
+        assert!(invalid_predicate_message(&[empty_needle])
+            .unwrap()
+            .contains("field value_contains must not be empty"));
+    }
+
     fn labelled(label: &str, value_equals: Option<&str>) -> StatePredicate {
         StatePredicate {
             window: None,
@@ -1047,6 +1312,9 @@ mod tests {
                 },
                 exists: Some(true),
                 value_equals: value_equals.map(Into::into),
+                value_contains: None,
+                name_contains: None,
+                case_insensitive: None,
                 enabled: None,
                 selected: None,
             }),
@@ -1296,6 +1564,9 @@ mod tests {
                 },
                 exists: Some(false),
                 value_equals: None,
+                value_contains: None,
+                name_contains: None,
+                case_insensitive: None,
                 enabled: None,
                 selected: None,
             }),

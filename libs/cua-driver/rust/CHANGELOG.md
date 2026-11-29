@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.68.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.68.0...cua-driver-rs-v0.68.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **cua-driver:** focus a macOS text role on click instead of pressing it ([#8723](https://github.com/trycua/cua/issues/8723)) ([55e1a4b](https://github.com/trycua/cua/commit/55e1a4bd9892d2867fb59639579eafe5d599fbcf))
+
 ## [0.68.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.67.0...cua-driver-rs-v0.68.0) (2026-11-28)
 
 

@@ -230,6 +230,15 @@ pub enum Command {
     CursorTheme {
         args: Vec<String>,
     },
+    /// Offline permission policy validation and dry-run evaluation.
+    Policy {
+        subcommand: String,
+        policy_file: Option<String>,
+        managed_file: Option<String>,
+        tool: Option<String>,
+        args_json: Option<String>,
+        json: bool,
+    },
 }
 
 pub enum TelemetryCommand {
@@ -280,6 +289,10 @@ const VALUE_FLAGS: &[&str] = &[
     // `permissions vnc` options.
     "--server",
     "--label",
+    // `policy check` options.
+    "--managed",
+    "--tool",
+    "--args",
 ];
 
 /// Authorization selectors are trusted-daemon startup inputs. Direct MCP
@@ -414,6 +427,7 @@ fn finite_command_name_from_args(args: &[String]) -> Option<&'static str> {
         Some("extension") => Some("extension"),
         Some("perception") => Some("perception"),
         Some("cursor-theme") => Some("cursor_theme"),
+        Some("policy") => Some("policy"),
         Some("cursor") => Some("call"),
         Some("config") => Some("config"),
         Some(_) => Some("call"),
@@ -530,6 +544,10 @@ fn finite_operation_from_args(args: &[String]) -> &'static str {
         },
         Some("perception") => match subcommand.unwrap_or("") {
             "parse" => "parse",
+            _ => "other",
+        },
+        Some("policy") => match subcommand.unwrap_or("") {
+            "check" => "check",
             _ => "other",
         },
         Some("update") if args.iter().any(|arg| arg == "--apply") => "apply",
@@ -795,6 +813,13 @@ pub fn parse_command() -> Command {
         println!();
         println!("doctor options:");
         println!("  --json                  Emit the probe report as JSON for scripting.");
+        println!();
+        println!("policy options (offline, no daemon required):");
+        println!(
+            "  cua-driver policy check <policy-file> [--managed <managed-file>] [--tool <name> [--args <json>]] [--json]"
+        );
+        println!("                          Validate a YAML or Rego policy file, or dry-run a tool call against");
+        println!("                          single or intersected managed + user policy layers.");
         println!();
         println!("experimental options (default: off):");
         println!(
@@ -1192,6 +1217,17 @@ pub fn parse_command() -> Command {
                 args: args[index + 1..].to_vec(),
             }
         }
+        Some("policy") => {
+            let rest: Vec<&str> = pos.collect();
+            match parse_policy_command(&args, &rest) {
+                Ok(command) => command,
+                Err(message) => {
+                    eprintln!("{message}");
+                    eprintln!("{POLICY_USAGE}");
+                    process::exit(64);
+                }
+            }
+        }
         Some("cursor") => match pos.next() {
             Some("motion") => match cursor_motion_args(&args) {
                 Ok(json_args) => Command::Call {
@@ -1247,6 +1283,47 @@ pub fn parse_command() -> Command {
             }
         }
     }
+}
+
+const POLICY_USAGE: &str = "Usage: cua-driver policy check <policy-file> [--managed <managed-file>] [--tool <name> [--args <json>]] [--json]";
+
+fn parse_policy_command(args: &[String], rest_positionals: &[&str]) -> Result<Command, String> {
+    let Some(&subcommand) = rest_positionals.first() else {
+        return Err("Missing policy subcommand. Valid: check".to_owned());
+    };
+    if subcommand != "check" {
+        return Err(format!(
+            "Unknown policy subcommand '{subcommand}'. Valid: check"
+        ));
+    }
+    if rest_positionals.len() > 2 {
+        return Err("Unexpected extra argument to `cua-driver policy check`.".to_owned());
+    }
+    let Some(&policy_file) = rest_positionals.get(1) else {
+        return Err("Missing required <policy-file> argument.".to_owned());
+    };
+    let managed_file = flag_value(args, "--managed");
+    let tool = flag_value(args, "--tool");
+    let args_json = flag_value(args, "--args");
+    let json = args.iter().any(|arg| arg == "--json");
+
+    if let Some(ref tool_name) = tool {
+        if tool_name.trim().is_empty() {
+            return Err("`--tool` cannot be empty.".to_owned());
+        }
+    }
+    if args_json.is_some() && tool.is_none() {
+        return Err("`--args` requires `--tool <name>`.".to_owned());
+    }
+
+    Ok(Command::Policy {
+        subcommand: subcommand.to_owned(),
+        policy_file: Some(policy_file.to_owned()),
+        managed_file,
+        tool,
+        args_json,
+        json,
+    })
 }
 
 const CURSOR_MOTION_USAGE: &str = "Usage: cua-driver cursor motion --session <label> [--style <name>] [--timing native|fitts|fixed|relaxed|steady|calm|deliberate] [--effects trail=on,glow=off,...] [--glide-ms <ms>]";
@@ -2343,6 +2420,16 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--image", "type": "string", "description": "Local PNG path." },
                   { "name": "--capture", "type": "string", "description": "Local capture source metadata JSON path." },
                   { "name": "--json", "type": "flag", "description": "Required; emit canonical visual-regions JSON with local-input provenance." }
+              ] },
+            { "name": "policy",
+              "description": "Validate YAML or Rego permission policies and dry-run tool calls offline without contacting a daemon.",
+              "args": [
+                  { "name": "subcommand", "type": "positional-string", "description": "Only: check." },
+                  { "name": "policy-file", "type": "positional-string", "description": "Path to a YAML policy file, Rego file, or Rego directory." },
+                  { "name": "--managed", "type": "string", "description": "Optional administrator-owned managed policy path to intersect." },
+                  { "name": "--tool", "type": "string", "description": "Tool name to evaluate against the policy layer(s)." },
+                  { "name": "--args", "type": "string", "description": "JSON object of tool arguments for --tool evaluation (defaults to {})." },
+                  { "name": "--json", "type": "flag", "description": "Emit machine-readable validation or evaluation JSON." }
               ] }
         ]
     })
@@ -4612,6 +4699,7 @@ const HELP_SUBCOMMANDS: &[&str] = &[
     "history",
     "connect",
     "mcp-config",
+    "policy",
     "test",
 ];
 
@@ -5221,6 +5309,33 @@ fn cli_docs_literal() -> serde_json::Value {
                 ]
             },
             {
+                "name": "policy",
+                "abstract": "Validate YAML or Rego permission policies and dry-run tool calls offline.",
+                "discussion": "Runs completely offline without contacting a daemon. Validates syntax and rule constraints, and optionally evaluates a tool call against a single policy file or intersected managed and user policy layers.",
+                "arguments": no_args,
+                "options": no_options,
+                "flags": no_flags,
+                "subcommands": [
+                    {
+                        "name": "check",
+                        "abstract": "Validate a policy file or dry-run a tool call against one or two policy layers.",
+                        "discussion": "Without --tool, validates policy syntax and prints format, sha256, and rule counts. With --tool, evaluates the tool call against the policy layer(s) and exits 0 on ALLOW or 1 on DENY.",
+                        "arguments": [
+                            {"name":"policy-file","help":"Path to a YAML policy file, Rego file, or Rego directory.","type":"Path","is_optional":false}
+                        ],
+                        "options": [
+                            {"name":"managed","short_name":null,"help":"Optional administrator-owned managed policy path to intersect.","type":"Path","default_value":null,"is_optional":true},
+                            {"name":"tool","short_name":null,"help":"Tool name to evaluate against the policy layer(s).","type":"String","default_value":null,"is_optional":true},
+                            {"name":"args","short_name":null,"help":"JSON object of tool arguments for --tool evaluation (defaults to {}).","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable validation or evaluation JSON.","default_value":false}
+                        ],
+                        "subcommands": []
+                    }
+                ]
+            },
+            {
                 "name": "dump-docs",
                 "abstract": "Output machine-readable CLI and MCP documentation JSON.",
                 "discussion": "Used by the docs generator to keep reference pages in sync with the live binary.",
@@ -5379,6 +5494,14 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ("cursor-theme install", &[("cua-driver cursor-theme install my-cursor.cua-theme", "Install a theme")]),
     ("cursor-theme list", &[("cua-driver cursor-theme list --json", "List themes as JSON")]),
     ("cursor-theme uninstall", &[("cua-driver cursor-theme uninstall com.example.my-cursor", "Remove an installed theme")]),
+    ("policy", &[
+        ("cua-driver policy check policy.yaml", "Validate a YAML or Rego policy file offline"),
+        ("cua-driver policy check policy.yaml --tool browser_navigate --args '{\"url\":\"https://example.com\"}'", "Dry-run a tool call against a policy file"),
+    ]),
+    ("policy check", &[
+        ("cua-driver policy check policy.yaml", "Validate policy syntax and print its sha256 and rule counts"),
+        ("cua-driver policy check user.yaml --managed managed.yaml --tool browser_navigate --args '{\"url\":\"file:///etc/passwd\"}' --json", "Evaluate intersected managed and user policies as JSON"),
+    ]),
     ("dump-docs", &[("cua-driver dump-docs --type cli --pretty", "Print the CLI documentation JSON")]),
 ];
 
@@ -5970,6 +6093,189 @@ pub fn run_doctor_cmd(json: bool, fix: bool) {
 
     if report.has_errors() {
         process::exit(1);
+    }
+}
+
+/// `cua-driver policy check <policy-file> [--managed <managed-file>] [--tool <name> [--args <json>]] [--json]`
+///
+/// Offline policy syntax validation and tool-call dry-run evaluation. Never
+/// contacts a daemon and never mutates the process-global policy `OnceLock`.
+pub fn run_policy_cmd(
+    subcommand: &str,
+    policy_file: Option<&str>,
+    managed_file: Option<&str>,
+    tool: Option<&str>,
+    args_json: Option<&str>,
+    json: bool,
+) {
+    if subcommand != "check" {
+        eprintln!("Unknown policy subcommand '{subcommand}'. Valid: check");
+        eprintln!("{POLICY_USAGE}");
+        process::exit(64);
+    }
+    let Some(policy_file) = policy_file else {
+        eprintln!("Missing required <policy-file> argument.");
+        eprintln!("{POLICY_USAGE}");
+        process::exit(64);
+    };
+
+    let user_path = std::path::Path::new(policy_file);
+    let managed_path = managed_file.map(std::path::Path::new);
+
+    match tool {
+        None => {
+            if args_json.is_some() {
+                eprintln!("`--args` requires `--tool <name>`.");
+                eprintln!("{POLICY_USAGE}");
+                process::exit(64);
+            }
+            let mut layers = Vec::with_capacity(2);
+            if let Some(managed) = managed_path {
+                match cua_driver_core::policy::validate_policy_path(managed) {
+                    Ok(summary) => layers.push(("managed", summary)),
+                    Err(error) => {
+                        eprintln!("cua-driver policy check: managed policy: {error:#}");
+                        process::exit(1);
+                    }
+                }
+            }
+            match cua_driver_core::policy::validate_policy_path(user_path) {
+                Ok(summary) => layers.push(("user", summary)),
+                Err(error) => {
+                    eprintln!("cua-driver policy check: {error:#}");
+                    process::exit(1);
+                }
+            }
+
+            if json {
+                let layers_json: Vec<serde_json::Value> = layers
+                    .iter()
+                    .map(|(layer, summary)| {
+                        let mut value = serde_json::to_value(summary)
+                            .expect("PolicySummary serializes to JSON");
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert(
+                                "layer".to_owned(),
+                                serde_json::Value::String((*layer).to_owned()),
+                            );
+                        }
+                        value
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "status": "valid",
+                    "layers": layers_json,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).expect("serialize policy check output")
+                );
+            } else if layers.len() == 1 {
+                let (_, summary) = &layers[0];
+                println!(
+                    "VALID {} policy (sha256: {})",
+                    summary.format, summary.sha256
+                );
+                if let (Some(allow_tools), Some(allow_rules), Some(deny_tools), Some(deny_rules)) = (
+                    summary.allow_tools,
+                    summary.allow_rules,
+                    summary.deny_tools,
+                    summary.deny_rules,
+                ) {
+                    println!("  allow: {allow_tools} tools, {allow_rules} rules");
+                    println!("  deny:  {deny_tools} tools, {deny_rules} rules");
+                }
+            } else {
+                println!("VALID policy layers");
+                for (layer, summary) in &layers {
+                    if let (
+                        Some(allow_tools),
+                        Some(allow_rules),
+                        Some(deny_tools),
+                        Some(deny_rules),
+                    ) = (
+                        summary.allow_tools,
+                        summary.allow_rules,
+                        summary.deny_tools,
+                        summary.deny_rules,
+                    ) {
+                        println!(
+                            "  {layer:<7} {} (sha256: {}, allow: {allow_tools} tools / {allow_rules} rules, deny: {deny_tools} tools / {deny_rules} rules)",
+                            summary.format, summary.sha256
+                        );
+                    } else {
+                        println!(
+                            "  {layer:<7} {} (sha256: {})",
+                            summary.format, summary.sha256
+                        );
+                    }
+                }
+            }
+        }
+        Some(tool_name) => {
+            let args_value = match args_json {
+                Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+                    Ok(value) if value.is_object() => value,
+                    Ok(_) => {
+                        eprintln!("cua-driver policy check: `--args` must be a JSON object");
+                        process::exit(64);
+                    }
+                    Err(error) => {
+                        eprintln!("cua-driver policy check: invalid JSON in `--args`: {error}");
+                        process::exit(64);
+                    }
+                },
+                None => serde_json::json!({}),
+            };
+
+            let report = match cua_driver_core::policy::evaluate_policy_paths(
+                managed_path,
+                Some(user_path),
+                tool_name,
+                &args_value,
+            ) {
+                Ok(report) => report,
+                Err(error) => {
+                    eprintln!("cua-driver policy check: {error:#}");
+                    process::exit(1);
+                }
+            };
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).expect("serialize policy report")
+                );
+            } else {
+                match &report.decision {
+                    cua_driver_core::policy::PolicyDecision::Allow => println!("ALLOW"),
+                    cua_driver_core::policy::PolicyDecision::Deny(reason) => {
+                        println!("DENY: {reason}")
+                    }
+                    cua_driver_core::policy::PolicyDecision::Error(message) => {
+                        println!("ERROR: {message}")
+                    }
+                }
+                if report.layer_results.len() > 1 {
+                    for layer in &report.layer_results {
+                        let status = match &layer.decision {
+                            cua_driver_core::policy::PolicyDecision::Allow => "ALLOW".to_owned(),
+                            cua_driver_core::policy::PolicyDecision::Deny(reason) => {
+                                format!("DENY ({reason})")
+                            }
+                            cua_driver_core::policy::PolicyDecision::Error(message) => {
+                                format!("ERROR ({message})")
+                            }
+                        };
+                        println!("  {:<8} {status}", format!("{}:", layer.layer));
+                    }
+                }
+            }
+
+            if !report.allowed {
+                process::exit(1);
+            }
+        }
     }
 }
 
@@ -7357,5 +7663,63 @@ mod tests {
                 "subcommand missing args[]: {entry}"
             );
         }
+    }
+
+    #[test]
+    fn policy_check_parser_accepts_flags_and_rejects_usage_errors() {
+        let argv = args(&[
+            "policy",
+            "check",
+            "user.yaml",
+            "--managed",
+            "managed.yaml",
+            "--tool",
+            "browser_navigate",
+            "--args",
+            r#"{"url":"https://example.com"}"#,
+            "--json",
+        ]);
+        let positionals = positional_args(&argv);
+        assert_eq!(positionals, vec!["policy", "check", "user.yaml"]);
+        assert_eq!(finite_command_name_from_args(&argv), Some("policy"));
+        assert_eq!(finite_operation_from_args(&argv), "check");
+        assert!(check_options(&argv, &positionals).is_ok());
+
+        match parse_policy_command(&argv, &positionals[1..]).unwrap() {
+            Command::Policy {
+                subcommand,
+                policy_file,
+                managed_file,
+                tool,
+                args_json,
+                json,
+            } => {
+                assert_eq!(subcommand, "check");
+                assert_eq!(policy_file.as_deref(), Some("user.yaml"));
+                assert_eq!(managed_file.as_deref(), Some("managed.yaml"));
+                assert_eq!(tool.as_deref(), Some("browser_navigate"));
+                assert_eq!(
+                    args_json.as_deref(),
+                    Some(r#"{"url":"https://example.com"}"#)
+                );
+                assert!(json);
+            }
+            _ => panic!("expected Command::Policy"),
+        }
+
+        // Reject missing subcommand, unknown subcommand, missing file, and --args without --tool.
+        assert!(parse_policy_command(&args(&["policy"]), &[]).is_err());
+        assert!(parse_policy_command(&args(&["policy", "bogus"]), &["bogus"]).is_err());
+        assert!(parse_policy_command(&args(&["policy", "check"]), &["check"]).is_err());
+        assert!(parse_policy_command(
+            &args(&["policy", "check", "p.yaml", "--args", "{}"]),
+            &["check", "p.yaml"]
+        )
+        .is_err());
+
+        // Unknown flags on `policy check` are rejected by check_options.
+        let bad = args(&["policy", "check", "p.yaml", "--bogus"]);
+        let bad_pos = positional_args(&bad);
+        assert!(check_options(&bad, &bad_pos).is_err());
     }
 }

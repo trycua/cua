@@ -37,6 +37,8 @@ description: "Serve MCP and call tools from the shell; run the daemon; grant per
 | [`cua-driver permissions vnc shot`](#cua-driver-permissions-vnc-shot) | Save a PNG of the whole screen, readable only by you. |
 | [`cua-driver permissions vnc click`](#cua-driver-permissions-vnc-click) | Click at a pixel of the screenshot and log what the click approves. |
 | [`cua-driver permissions vnc type-env`](#cua-driver-permissions-vnc-type-env) | Type the value of an environment variable, then press Return. |
+| [`cua-driver policy`](#cua-driver-policy) | Validate YAML or Rego permission policies and dry-run tool calls offline. |
+| [`cua-driver policy check`](#cua-driver-policy-check) | Validate a policy file or dry-run a tool call against one or two policy layers. |
 | [`cua-driver kwin-capture`](#cua-driver-kwin-capture) | Turn exact KWin window capture and activation on or off (Linux). |
 | [`cua-driver kwin-capture status`](#cua-driver-kwin-capture-status) | Show the setting and the desktop entry. |
 | [`cua-driver kwin-capture on`](#cua-driver-kwin-capture-on) | Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks. |
@@ -659,6 +661,57 @@ cua-driver permissions vnc type-env [OPTIONS] <name>
 ```bash test="cli-shape" id="ref-cua-driver-permissions-vnc-type-env"
 # Type a password the owner gave you
 cua-driver permissions vnc type-env VM_PASSWORD
+```
+
+## `cua-driver policy`
+
+Validate YAML or Rego permission policies and dry-run tool calls offline.
+
+Runs completely offline without contacting a daemon. Validates syntax and rule constraints, and optionally evaluates a tool call against a single policy file or intersected managed and user policy layers.
+
+```text output
+cua-driver policy <COMMAND>
+```
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-policy"
+# Validate a YAML or Rego policy file offline
+cua-driver policy check policy.yaml
+
+# Dry-run a tool call against a policy file
+cua-driver policy check policy.yaml --tool browser_navigate --args '{"url":"https://example.com"}'
+```
+
+### `cua-driver policy check`
+
+Validate a policy file or dry-run a tool call against one or two policy layers.
+
+Without --tool, validates policy syntax and prints format, sha256, and rule counts. With --tool, evaluates the tool call against the policy layer(s) and exits 0 on ALLOW or 1 on DENY.
+
+```text output
+cua-driver policy check [OPTIONS] <policy-file>
+```
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<policy-file>` | path | required | Path to a YAML policy file, Rego file, or Rego directory. |
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-policy-check--managed"></span>`--managed` | path |  | Optional administrator-owned managed policy path to intersect. |
+| <span id="cua-driver-policy-check--tool"></span>`--tool` | string |  | Tool name to evaluate against the policy layer(s). |
+| <span id="cua-driver-policy-check--args"></span>`--args` | string |  | JSON object of tool arguments for --tool evaluation (defaults to &#123;&#125;). |
+| <span id="cua-driver-policy-check--json"></span>`--json` | boolean | `false` | Emit machine-readable validation or evaluation JSON. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-policy-check"
+# Validate policy syntax and print its sha256 and rule counts
+cua-driver policy check policy.yaml
+
+# Evaluate intersected managed and user policies as JSON
+cua-driver policy check user.yaml --managed managed.yaml --tool browser_navigate --args '{"url":"file:///etc/passwd"}' --json
 ```
 
 ## `cua-driver kwin-capture`

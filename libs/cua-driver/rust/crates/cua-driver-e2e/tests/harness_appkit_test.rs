@@ -119,6 +119,20 @@ impl Harness {
         .presented()
     }
 
+    /// Launch with the opt-in task controls, among them the Note field
+    /// (`txt-note`), recording their state at `state_path`.
+    fn launch_with_task_controls(state_path: &Path) -> Self {
+        let state_path = state_path.to_str().expect("UTF-8 task state path");
+        Self::spawn(
+            None,
+            None,
+            false,
+            None,
+            &[("CUA_APPKIT_TASK_STATE", state_path)],
+        )
+        .presented()
+    }
+
     /// Launch with the opt-in Save sheet button (`save_sheet` scenario).
     fn launch_with_save_sheet() -> Self {
         Self::spawn(None, None, false, None, &[("CUA_APPKIT_SAVE_SHEET", "1")]).presented()
@@ -1963,57 +1977,81 @@ fn harness_appkit_type_text_background() {
 #[test]
 #[ignore]
 fn harness_appkit_click_on_a_text_role_focuses_it() {
-    run_background_case(
-        "click_text_focus",
-        DriverRoute::MacosAxValue,
+    // The Note field is one of the opt-in task controls; an ordinary launch
+    // has only the one text field this case moves focus away from.
+    let state_dir = tempfile::tempdir().expect("create task state directory");
+    let state_path = state_dir.path().join("task-state.json");
+    run_case_with(
+        native_background_case(
+            "appkit",
+            "click_text_focus",
+            Targeting::Ax,
+            DriverRoute::MacosAxValue,
+        ),
+        || Harness::launch_with_task_controls(&state_path),
         |pid, wid, driver| {
-            let click_and_type = |driver: &mut McpDriver, identifier: &str, text: &str| {
-                let snapshot = snapshot_elements(driver, pid, wid);
-                let clicked = driver.call(
-                    "click",
-                    serde_json::json!({
-                        "pid": pid as i64,
-                        "window_id": wid,
-                        "element_token": element_token_by_id(&snapshot, identifier)
-                    }),
-                );
-                assert!(
-                    !clicked.is_error(),
-                    "click {identifier} failed: {}",
-                    clicked.text()
-                );
-                assert!(
-                    !clicked.text().contains("does not advertise"),
-                    "a text role still had an AXPress dispatched at it: {}",
-                    clicked.text()
-                );
-                assert_eq!(
-                    clicked.action_effect(),
-                    Some("confirmed"),
-                    "focusing {identifier} is confirmed by read-back: {}",
-                    clicked.raw
-                );
-                let typed = driver.call(
-                    "type_text",
-                    serde_json::json!({ "pid": pid as i64, "window_id": wid, "text": text }),
-                );
-                assert!(!typed.is_error(), "type_text failed: {}", typed.text());
-                std::thread::sleep(Duration::from_millis(250));
-            };
-            click_and_type(driver, "txt-note", "note-cua");
-            click_and_type(driver, "txt-input", "focus-cua");
+            let (_, passed) = run_with_background_oracles(
+                driver,
+                TargetWindow {
+                    pid,
+                    native_id: wid,
+                },
+                |driver| {
+                    let click_and_type = |driver: &mut McpDriver, identifier: &str, text: &str| {
+                        let snapshot = snapshot_elements(driver, pid, wid);
+                        let clicked = driver.call(
+                            "click",
+                            serde_json::json!({
+                                "pid": pid as i64,
+                                "window_id": wid,
+                                "element_token": element_token_by_id(&snapshot, identifier)
+                            }),
+                        );
+                        assert!(
+                            !clicked.is_error(),
+                            "click {identifier} failed: {}",
+                            clicked.text()
+                        );
+                        assert!(
+                            !clicked.text().contains("does not advertise"),
+                            "a text role still had an AXPress dispatched at it: {}",
+                            clicked.text()
+                        );
+                        assert_eq!(
+                            clicked.action_effect(),
+                            Some("confirmed"),
+                            "focusing {identifier} is confirmed by read-back: {}",
+                            clicked.raw
+                        );
+                        let typed = driver.call(
+                            "type_text",
+                            serde_json::json!({
+                                "pid": pid as i64,
+                                "window_id": wid,
+                                "text": text
+                            }),
+                        );
+                        assert!(!typed.is_error(), "type_text failed: {}", typed.text());
+                        std::thread::sleep(Duration::from_millis(250));
+                    };
+                    click_and_type(driver, "txt-note", "note-cua");
+                    click_and_type(driver, "txt-input", "focus-cua");
 
-            let after = snapshot_elements(driver, pid, wid);
-            let mirror = after
-                .tree_text()
-                .lines()
-                .find(|line| has_id(line, "lbl-input-mirror"))
-                .unwrap_or_else(|| panic!("no input mirror:\n{}", after.tree_text()));
-            assert!(
-                mirror.contains("focus-cua") && !mirror.contains("note-cua"),
-                "each click did not move focus to its own field; mirror: {mirror}\n{}",
-                after.tree_text()
-            );
+                    let after = snapshot_elements(driver, pid, wid);
+                    let mirror = after
+                        .tree_text()
+                        .lines()
+                        .find(|line| has_id(line, "lbl-input-mirror"))
+                        .unwrap_or_else(|| panic!("no input mirror:\n{}", after.tree_text()));
+                    assert!(
+                        mirror.contains("focus-cua") && !mirror.contains("note-cua"),
+                        "each click did not move focus to its own field; mirror: {mirror}\n{}",
+                        after.tree_text()
+                    );
+                },
+            )
+            .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            Observation::delivered_with_fixture_state(passed)
         },
     );
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.33](https://github.com/trycua/cua/compare/cua-spaces-v0.41.32...cua-spaces-v0.41.33) (2026-11-29)
+
+
+### Bug Fixes
+
+* **host:** roll back a first host setup that fails after registering ([#8879](https://github.com/trycua/cua/issues/8879)) ([e6c9f3c](https://github.com/trycua/cua/commit/e6c9f3cee5ae8eaff74909def7b0bad8c1cdc46d))
+
 ## [0.41.32](https://github.com/trycua/cua/compare/cua-spaces-v0.41.31...cua-spaces-v0.41.32) (2026-11-29)
 
 

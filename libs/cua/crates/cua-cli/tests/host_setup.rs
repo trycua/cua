@@ -187,7 +187,7 @@ async fn remote_refusals_stop_at_token_without_registering() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn default_uses_pkce_and_remote_reuses_an_existing_session() {
+async fn default_refuses_headless_sign_in_and_remote_reuses_an_existing_session() {
     let oidc = issuer(None).await;
     let relay = FakeHttp::start(|r| {
         assert_eq!(r.path, "/v1/machines");
@@ -196,15 +196,13 @@ async fn default_uses_pkce_and_remote_reuses_an_existing_session() {
     })
     .await;
     let h = home(&oidc, &relay);
+    // No terminal on stdin: the browser sign-in is refused before it starts.
     let o = setup(&h, &[]).await;
     assert_eq!(o.code, 6, "{o:?}");
     assert!(o.stderr.contains("host setup failed at token:"), "{o:?}");
-    assert!(
-        oidc.requests()
-            .iter()
-            .any(|r| r.path.starts_with("/authorize?"))
-    );
-    assert!(!oidc.requests().iter().any(|r| r.path == "/device"));
+    assert!(o.stderr.contains("cua host setup --pair <code>"), "{o:?}");
+    assert!(o.stderr.contains("cua host setup --remote"), "{o:?}");
+    assert!(oidc.requests().is_empty());
     assert!(relay.requests().is_empty());
     no_account_state(&h);
 

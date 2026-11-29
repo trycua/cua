@@ -1973,7 +1973,7 @@ fn harness_appkit_type_text_background() {
 /// A text control advertises no `AXPress`, so a click used to dispatch one
 /// anyway: the app answered `-25206` and nothing took focus (#3850). A click on
 /// a text role means "put the caret here". The proof is that unaddressed text
-/// typed next lands in the clicked field, after another field held focus.
+/// typed next lands in the clicked field, and only there.
 #[test]
 #[ignore]
 fn harness_appkit_click_on_a_text_role_focuses_it() {
@@ -2038,14 +2038,24 @@ fn harness_appkit_click_on_a_text_role_focuses_it() {
                     click_and_type(driver, "txt-input", "focus-cua");
 
                     let after = snapshot_elements(driver, pid, wid);
-                    let mirror = after
-                        .tree_text()
-                        .lines()
-                        .find(|line| has_id(line, "lbl-input-mirror"))
-                        .unwrap_or_else(|| panic!("no input mirror:\n{}", after.tree_text()));
+                    let field = |identifier: &str| {
+                        after
+                            .tree_text()
+                            .lines()
+                            .find(|line| has_id(line, identifier))
+                            .unwrap_or_else(|| {
+                                panic!("no {identifier} row:\n{}", after.tree_text())
+                            })
+                            .to_owned()
+                    };
+                    let (note, input) = (field("txt-note"), field("txt-input"));
                     assert!(
-                        mirror.contains("focus-cua") && !mirror.contains("note-cua"),
-                        "each click did not move focus to its own field; mirror: {mirror}\n{}",
+                        note.contains("note-cua")
+                            && !note.contains("focus-cua")
+                            && input.contains("focus-cua")
+                            && !input.contains("note-cua"),
+                        "each click did not move focus to its own field; note: {note}; \
+                         input: {input}\n{}",
                         after.tree_text()
                     );
                 },

@@ -168,6 +168,38 @@ def test_gate_results(rows, jobs, older_jobs, code, result):
     assert result in completed.stdout
 
 
+T0 = '2026-11-29T16:08:37Z'
+T1 = '2026-11-29T16:08:38Z'
+
+
+@pytest.mark.parametrize(('rows', 'jobs', 'code', 'result'), [
+    # #8869: the opened and labeled events started two runs of one workflow at the same second.
+    # GitHub cancelled the one with the higher id at creation (no jobs); the other was skipped.
+    (f'1\t12\tauto-merge\tcancelled\tcompleted\t{T0}\n1\t11\tauto-merge\tskipped\tcompleted\t{T0}',
+     '', 0, 'auto-merge: skipped'),
+    # A cancelled run with a newer, successful sibling is superseded.
+    (f'1\t11\tauto-merge\tcancelled\tcompleted\t{T0}\n1\t12\tauto-merge\tsuccess\tcompleted\t{T1}',
+     'test\tsuccess', 0, 'auto-merge: pass'),
+    # The sibling that supersedes it is judged: a failing one still fails the gate.
+    (f'1\t12\tauto-merge\tcancelled\tcompleted\t{T0}\n1\t11\tauto-merge\tfailure\tcompleted\t{T0}',
+     'test\tfailure', 1, 'auto-merge: fail'),
+    # A lone cancelled run is never a pass.
+    (f'1\t12\tauto-merge\tcancelled\tcompleted\t{T0}', '', 1, 'auto-merge: fail'),
+    # Only an older sibling: nothing superseded the cancelled run.
+    (f'1\t12\tauto-merge\tcancelled\tcompleted\t{T1}\n1\t11\tauto-merge\tsuccess\tcompleted\t{T0}',
+     '', 1, 'auto-merge: fail'),
+    # Two cancelled runs do not supersede each other.
+    (f'1\t12\tauto-merge\tcancelled\tcompleted\t{T0}\n1\t11\tauto-merge\tcancelled\tcompleted\t{T0}',
+     '', 1, 'auto-merge: fail'),
+    # Without creation times nothing can be proven superseded, so the cancelled run blocks.
+    ('1\t12\tauto-merge\tcancelled\tcompleted\n1\t11\tauto-merge\tskipped\tcompleted', '', 1, 'auto-merge: fail'),
+])
+def test_gate_ignores_runs_superseded_by_concurrency(rows, jobs, code, result):
+    completed = run_gate(rows, jobs)
+    assert completed.returncode == code, completed.stdout + completed.stderr
+    assert result in completed.stdout
+
+
 @pytest.mark.parametrize('rows', ['', '1\t11\tbuild\t\tin_progress'])
 def test_gate_waits_until_timeout_without_completed_runs(rows):
     completed = run_gate(rows)

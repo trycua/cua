@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+* **cua-driver:** add `value_contains`, `name_contains`, and contains-scoped `case_insensitive` element predicates to `verify_state`.
+
+### Bug Fixes
+
+* **cua-driver:** verify positively identified native Windows documents such as Win11 Notepad's RichEdit editor without weakening the untrusted-web-document boundary, and preserve empty ValuePattern text as observable state.
+
 ## [0.68.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.67.0...cua-driver-rs-v0.68.0) (2026-11-28)
 
 

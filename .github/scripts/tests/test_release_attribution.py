@@ -18,6 +18,7 @@ from release_attribution import (
     changelog_references_change,
     commits_in_range,
     find_previous_tag,
+    is_installer_bookkeeping_pr,
     is_perception_only_diff,
     linked_issue_numbers,
     load_changelog_addenda,
@@ -371,6 +372,28 @@ def test_published_installer_bump_subject_is_recognized_narrowly():
     assert not PUBLISHED_INSTALLER_BUMP_RE.match(
         "feat(cua-driver): advance published installer version to 0.19.3 [skip ci]"
     )
+
+
+def test_installer_bookkeeping_pr_passes_without_a_label_but_only_when_exact():
+    good = dict(
+        title="chore(cua-driver): advance published installer version to 0.19.3",
+        head_ref="post-publish-installer-123456-1",
+        head_repository="trycua/cua",
+        repository="trycua/cua",
+        changed_paths=[
+            ".github/release-state/cua-driver-rs-published-version",
+            "libs/cua-driver/scripts/_install-rust.sh",
+        ],
+    )
+    assert is_installer_bookkeeping_pr(**good)
+    for override in (
+        {"head_repository": "someone/cua"},
+        {"head_ref": "post-publish-installer-abc"},
+        {"title": "chore(cua-driver): tweak the sampler"},
+        {"changed_paths": []},
+        {"changed_paths": good["changed_paths"] + ["libs/cua-driver/rust/src/main.rs"]},
+    ):
+        assert not is_installer_bookkeeping_pr(**{**good, **override})
 
 
 def test_changelog_accepts_verified_commit_link_when_pr_suffix_is_missing():

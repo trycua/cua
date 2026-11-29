@@ -59,6 +59,7 @@ const X11_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(target_os = "linux")]
 const X11_COMPOSITOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+use crate::routes::{LinuxOverlay as _, Outcome, OverlayRoute};
 #[cfg(target_os = "linux")]
 use cursor_overlay::ZOrderEnforcer;
 use cursor_overlay::{
@@ -405,6 +406,9 @@ pub fn init(cfg: CursorConfig) {
                 CursorEvent::SelectMotion { session, motion } => {
                     (session, OverlayCommand::ApplyMotion(motion))
                 }
+                CursorEvent::SetSessionLabelVisible { session, visible } => {
+                    (session, OverlayCommand::SetSessionLabelVisible(visible))
+                }
             };
             send_command_for(session, cmd);
         },
@@ -434,27 +438,38 @@ fn try_send_command_for(key: CursorKey, cmd: OverlayCommand) -> bool {
     if !draws_cursor(&key) {
         return false;
     }
-    let msg = OverlayMsg::Cmd(KeyedOverlayCommand {
-        key: key.clone(),
-        cmd: cmd.clone(),
-    });
-    #[cfg(target_os = "linux")]
-    let native_wayland = crate::wayland::is_wayland();
-    let x11_overlay_allowed =
-        should_start_x11_overlay(crate::desktop::desktop() != crate::desktop::Desktop::X11);
-    let x11_queued = x11_overlay_allowed && try_send_x11_message(CMD_TX.get(), msg.clone());
-    if x11_overlay_allowed && !x11_queued {
-        tracing::warn!(
-            key = %key,
-            sender_missing = CMD_TX.get().is_none(),
-            "overlay: X11 channel rejected command (no sender or queue full)"
-        );
+    let msg = OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd });
+    crate::routes::routes().dispatch(&msg)
+}
+
+impl OverlayRoute {
+    /// Hand `msg` to this route's renderer. `Done` says whether a renderer
+    /// that fires `ARRIVAL_TX` accepted it.
+    pub(crate) fn run(self, msg: &OverlayMsg) -> Outcome<bool> {
+        match self {
+            OverlayRoute::X11Owner => {
+                let x11_queued = try_send_x11_message(CMD_TX.get(), msg.clone());
+                if !x11_queued {
+                    let key = match msg {
+                        OverlayMsg::Cmd(command) => command.key.as_str(),
+                        OverlayMsg::Remove(key) | OverlayMsg::Revive(key) => key.as_str(),
+                        OverlayMsg::Wake => "",
+                    };
+                    tracing::warn!(
+                        key = %key,
+                        sender_missing = CMD_TX.get().is_none(),
+                        "overlay: X11 channel rejected command (no sender or queue full)"
+                    );
+                }
+                Outcome::Done(x11_queued)
+            }
+            #[cfg(target_os = "linux")]
+            OverlayRoute::Wayland(backend) if wayland_overlay_backend() == backend => {
+                Outcome::Done(dispatch_wayland_overlay_message(backend, msg))
+            }
+            OverlayRoute::Wayland(_) => Outcome::NotApplicable,
+        }
     }
-    #[cfg(target_os = "linux")]
-    let layer_shell_queued = native_wayland && dispatch_wayland_overlay_message(&msg);
-    #[cfg(not(target_os = "linux"))]
-    let layer_shell_queued = false;
-    x11_queued || layer_shell_queued
 }
 
 /// How long a pointer action waits for the native Wayland glide to arrive
@@ -562,6 +577,64 @@ struct ShellHelperPoses {
 #[cfg(target_os = "linux")]
 static SHELL_HELPER_POSES: Mutex<Option<ShellHelperPoses>> = Mutex::new(None);
 
+/// Each session's label and whether it may show, for the GNOME helper,
+/// which paints its own badge outside the render map. Tracked for every
+/// session, not only the one drawing, so a session keeps its setting when
+/// it takes the helper's single cursor over.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ShellHelperLabels {
+    labels: HashMap<CursorKey, (Option<String>, bool)>,
+    /// The session whose label the helper paints now.
+    painted: Option<CursorKey>,
+}
+
+#[cfg(target_os = "linux")]
+impl ShellHelperLabels {
+    /// Record a label change carried by `msg`. Returns whether it changed
+    /// the label or its visibility for the command's session.
+    fn record(&mut self, msg: &OverlayMsg) -> bool {
+        let (key, cmd) = match msg {
+            OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }) => (key, cmd),
+            OverlayMsg::Remove(key) => {
+                self.labels.remove(key);
+                if self.painted.as_ref() == Some(key) {
+                    self.painted = None;
+                }
+                return false;
+            }
+            OverlayMsg::Revive(_) | OverlayMsg::Wake => return false,
+        };
+        match cmd {
+            OverlayCommand::SetSessionLabel(label) => {
+                self.labels.entry(key.clone()).or_insert((None, true)).0 =
+                    cursor_overlay::sanitize_session_label(label);
+                true
+            }
+            OverlayCommand::SetSessionLabelVisible(show) => {
+                self.labels.entry(key.clone()).or_insert((None, true)).1 = *show;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The text the helper should paint once a command from `key` reaches
+    /// it, or `None` when what it paints is already `key`'s. A session that
+    /// takes the cursor over always gets its own label sent.
+    fn paint(&mut self, key: &str, changed: bool, verbose: bool) -> Option<String> {
+        if !changed && self.painted.as_deref() == Some(key) {
+            return None;
+        }
+        self.painted = Some(key.to_owned());
+        let (label, show) = self.labels.get(key).cloned().unwrap_or((None, true));
+        Some(label.filter(|_| show && verbose).unwrap_or_default())
+    }
+}
+
+#[cfg(target_os = "linux")]
+static SHELL_HELPER_LABELS: Mutex<Option<ShellHelperLabels>> = Mutex::new(None);
+
 /// Whether the helper plays pose tracks. Checked once, like the backend.
 #[cfg(target_os = "linux")]
 fn shell_helper_plays_poses() -> bool {
@@ -638,16 +711,20 @@ fn schedule_shell_helper_arrival(key: CursorKey, wait: Duration, seq: u64) -> bo
         .is_ok()
 }
 
-/// Dispatch one message to the Wayland backend. Returns whether a renderer
+/// Dispatch one message to the Wayland `backend`. Returns whether a renderer
 /// will fire this command's arrival: the native layer-shell overlay, or the
 /// pose-playing shell helper for a move.
 #[cfg(target_os = "linux")]
-fn dispatch_wayland_overlay_message(msg: &OverlayMsg) -> bool {
-    let backend = wayland_overlay_backend();
+fn dispatch_wayland_overlay_message(backend: WaylandOverlayBackend, msg: &OverlayMsg) -> bool {
     match backend {
         WaylandOverlayBackend::SemanticShellHelper | WaylandOverlayBackend::LegacyShellHelper => {
             let semantic = backend == WaylandOverlayBackend::SemanticShellHelper;
             let now = Instant::now();
+            let label_changed = SHELL_HELPER_LABELS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .record(msg);
             let reach = shell_helper_surface_event(msg, now);
             let poses = (semantic && shell_helper_plays_poses()).then(|| {
                 // Read the launch template before taking the pose lock.
@@ -672,6 +749,20 @@ fn dispatch_wayland_overlay_message(msg: &OverlayMsg) -> bool {
                 return false;
             };
             dispatch_shell_helper_command(&command.key, &command.cmd, semantic, poses.as_ref());
+            if semantic {
+                // The helper has no hover reveal and draws one cursor, so the
+                // minimal badge never shows the name there.
+                let verbose =
+                    cursor_overlay::badge_mode::active() == cursor_overlay::BadgeMode::Verbose;
+                let label = SHELL_HELPER_LABELS
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(Default::default)
+                    .paint(&command.key, label_changed, verbose);
+                if let Some(label) = label {
+                    crate::wayland::shell_helper::set_session_label(&label);
+                }
+            }
             poses
                 .and_then(|update| update.arrival)
                 .is_some_and(|(wait, seq)| {
@@ -736,17 +827,6 @@ fn dispatch_shell_helper_command(
         OverlayCommand::EndAction(action) if semantic => {
             crate::wayland::shell_helper::set_cursor_state(action.as_str(), "", "", false);
         }
-        OverlayCommand::SetSessionLabel(label) if semantic => {
-            // The helper has no hover reveal and draws one cursor, so the
-            // minimal badge never shows the name there.
-            let shown = cursor_overlay::badge_mode::active() == cursor_overlay::BadgeMode::Verbose;
-            crate::wayland::shell_helper::set_session_label(
-                cursor_overlay::sanitize_session_label(label)
-                    .filter(|_| shown)
-                    .as_deref()
-                    .unwrap_or(""),
-            );
-        }
         OverlayCommand::SetEnabled(false) => crate::wayland::shell_helper::hide_cursor(),
         _ => {}
     }
@@ -782,6 +862,10 @@ pub fn current_position_for(key: &str) -> Option<(f64, f64)> {
 
 pub fn current_motion_for(key: &str) -> cursor_overlay::MotionConfig {
     read_render(|map| map.motion(key)).unwrap_or_default()
+}
+
+pub fn current_show_session_label_for(key: &str) -> bool {
+    read_render(|map| map.show_session_label(key)).unwrap_or(true)
 }
 
 pub fn current_theme_state_for(key: &str) -> Option<cursor_overlay::CursorThemeState> {
@@ -900,7 +984,7 @@ pub fn remove_cursor(key: CursorKey) {
     if crate::wayland::is_wayland() {
         // The Wayland renderer drops the cursor without an arrival.
         arrival_cancel(&key);
-        dispatch_wayland_overlay_message(&msg);
+        crate::routes::routes().dispatch(&msg);
     }
 }
 
@@ -913,7 +997,7 @@ pub fn revive_cursor(key: CursorKey) {
     let _ = try_send_x11_message(CMD_TX.get(), msg.clone());
     #[cfg(target_os = "linux")]
     if crate::wayland::is_wayland() {
-        dispatch_wayland_overlay_message(&msg);
+        crate::routes::routes().dispatch(&msg);
     }
 }
 
@@ -6815,6 +6899,35 @@ mod shell_helper_surface_tests {
             now
         ));
         assert!(shell_helper_surface_event(&cmd(b), now));
+    }
+
+    /// The helper paints one label. A session that takes its cursor over
+    /// gets its own label and visibility sent, so a hidden label stays
+    /// hidden and a shown one comes back as sessions alternate.
+    #[test]
+    fn shell_helper_label_follows_the_session_that_takes_the_cursor() {
+        let mut labels = ShellHelperLabels::default();
+        let label =
+            |key: &str, text: &str| keyed(key, OverlayCommand::SetSessionLabel(text.into()));
+        let visible = |key: &str, show| keyed(key, OverlayCommand::SetSessionLabelVisible(show));
+        let mut step = |msg: OverlayMsg| {
+            let changed = labels.record(&msg);
+            let OverlayMsg::Cmd(command) = &msg else {
+                return None;
+            };
+            labels.paint(&command.key, changed, true)
+        };
+
+        assert_eq!(step(label("a", "Agent A")), Some("Agent A".into()));
+        assert_eq!(step(visible("a", false)), Some(String::new()));
+        assert_eq!(step(cmd("a")), None);
+        assert_eq!(step(label("b", "Agent B")), Some("Agent B".into()));
+        assert_eq!(step(cmd("b")), None);
+        assert_eq!(step(cmd("a")), Some(String::new()));
+        assert_eq!(step(cmd("b")), Some("Agent B".into()));
+        assert_eq!(step(OverlayMsg::Remove("b".into())), None);
+        assert_eq!(step(cmd("b")), Some(String::new()));
+        assert_eq!(step(visible("a", true)), Some("Agent A".into()));
     }
 
     fn keyed(key: &str, cmd: OverlayCommand) -> OverlayMsg {

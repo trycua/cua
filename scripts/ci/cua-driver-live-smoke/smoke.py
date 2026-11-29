@@ -317,7 +317,16 @@ def run_checks(smoke):
     increment = find_row(tree(before), BUTTON, "Increment")
     click_args = {"pid": smoke.pid, "element_token": token(before, increment)}
     click = smoke.call("click", click_args)
-    after = smoke.wait_for_text("Count: 1")
+    # Wait for the click in another session: a read in this session would
+    # replace `before`, and a replaced snapshot is no longer a `since` base
+    # for check 4. Another session's reads never retire this session's.
+    watcher = Smoke(smoke.open_session(), smoke.out)
+    watcher.pid, watcher.window_id = smoke.pid, smoke.window_id
+    try:
+        after = watcher.wait_for_text("Count: 1")
+    finally:
+        smoke.calls.extend(watcher.calls)
+        watcher.mcp.close()
     if click.is_error:
         smoke.record("act by element_token (click) + fresh snapshot", "fail",
                      f"click {json.dumps(click_args)} -> {click.first_line()}")
@@ -329,7 +338,8 @@ def run_checks(smoke):
                      f"click element_token={click_args['element_token']} -> fresh snapshot "
                      f"{after.structured.get('snapshot_id')} shows 'Count: 1'")
 
-    # 4. since: diff against the pre-click snapshot, then `no change`.
+    # 4. since: diff against the pre-click snapshot, then `no change`. This is
+    # this session's first read since `before`, so `before` is still its base.
     since_id = before.structured["snapshot_id"]
     diff = smoke.read(since=since_id)
     d = diff.structured

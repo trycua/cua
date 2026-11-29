@@ -28,12 +28,12 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, ToggleState_Off, ToggleState_On,
     TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_RangeValuePatternId,
+    UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
 
@@ -95,9 +95,14 @@ pub struct UiaNode {
     /// `element_index` of the nearest actionable ancestor, if any.
     /// Mirrors the markdown's parent-of-this-row.
     pub parent_element_index: Option<usize>,
-    /// True when this node is below a UIA Document control. Browser-owned
-    /// consent chrome must never match renderer-controlled descendants.
+    /// True when this node sits below a renderer-owned document. Browser-owned
+    /// consent chrome must never match renderer-controlled descendants. The
+    /// document node itself is classified by its role plus `native_document`.
     pub in_web_content: bool,
+    /// Positive proof that a UIA `Document` control is a native editor
+    /// implementation rather than a web document. Absent/false is never proof
+    /// of the inverse: unidentified documents stay conservative.
+    pub native_document: bool,
 }
 
 pub struct UiaTreeResult {
@@ -801,6 +806,7 @@ unsafe fn node_cache_request(
         UIA_NamePropertyId,
         UIA_ValueValuePropertyId,
         UIA_AutomationIdPropertyId,
+        UIA_ClassNamePropertyId,
         UIA_HelpTextPropertyId,
         UIA_IsEnabledPropertyId,
         UIA_IsOffscreenPropertyId,
@@ -927,6 +933,21 @@ unsafe fn walk_native_level(
     Ok(())
 }
 
+/// Positive proof that a UIA `Document` is backed by a native RichEdit
+/// window class. Browser pages can influence the name, value and role of
+/// accessibility nodes, but not the Win32 window class of the document
+/// control. Unknown classes deliberately do not qualify: an unidentified
+/// document keeps the conservative web-content treatment it had before.
+fn is_proven_native_document(control_type: &str, class_name: Option<&str>) -> bool {
+    control_type.eq_ignore_ascii_case("Document")
+        && class_name.is_some_and(|class_name| {
+            class_name.eq_ignore_ascii_case("RichEditD2DPT")
+                || class_name.eq_ignore_ascii_case("RICHEDIT50W")
+                || class_name.eq_ignore_ascii_case("RichEdit20W")
+                || class_name.eq_ignore_ascii_case("RichEdit20A")
+        })
+}
+
 /// What [`emit_cached_node`] tells the walker about one element.
 struct Emitted {
     control_type: String,
@@ -950,6 +971,8 @@ fn emit_cached_node(
     let name = read_cached_bstr_name(element);
     let value = read_cached_bstr_value(element);
     let automation_id = read_cached_bstr(element, UIA_AutomationIdPropertyId);
+    let class_name = read_cached_bstr(element, UIA_ClassNamePropertyId);
+    let native_document = is_proven_native_document(&control_type, class_name.as_deref());
     let help_text = read_cached_bstr(element, UIA_HelpTextPropertyId);
     let enabled = read_cached_bool(element, UIA_IsEnabledPropertyId);
     let selected = read_cached_selected(element);
@@ -1010,6 +1033,7 @@ fn emit_cached_node(
                 depth,
                 parent_element_index: parent_index,
                 in_web_content,
+                native_document,
             }
         } else {
             UiaNode {
@@ -1031,6 +1055,7 @@ fn emit_cached_node(
                 depth,
                 parent_element_index: parent_index,
                 in_web_content,
+                native_document,
             }
         };
 
@@ -1097,7 +1122,19 @@ fn read_cached_bstr_name(element: &IUIAutomationElement) -> Option<String> {
 }
 
 fn read_cached_bstr_value(element: &IUIAutomationElement) -> Option<String> {
-    read_cached_bstr(element, UIA_ValueValuePropertyId)
+    unsafe {
+        // Without a ValuePattern an empty BSTR is only UIA's default property
+        // value, not document/control content. With the pattern, empty and
+        // whitespace-only values are real state and must remain observable:
+        // `value_equals:""`, and a mismatch against a space, are meaningful.
+        if element.GetCachedPattern(UIA_ValuePatternId).is_err() {
+            return None;
+        }
+        let variant = element
+            .GetCachedPropertyValue(UIA_ValueValuePropertyId)
+            .ok()?;
+        (variant.vt() == VT_BSTR).then(|| variant.Anonymous.Anonymous.Anonymous.bstrVal.to_string())
+    }
 }
 
 fn read_cached_bstr(
@@ -1383,6 +1420,7 @@ mod tests {
             depth: 0,
             parent_element_index: None,
             in_web_content: false,
+            native_document: false,
         };
         assert_eq!(
             format_node_line(&node),
@@ -1452,6 +1490,18 @@ mod tests {
             format_node_line(&item),
             "- ListItem \"Archived\" [id=itmArchived selected=true]"
         );
+    }
+
+    #[test]
+    fn native_document_requires_a_proven_richedit_class() {
+        assert!(is_proven_native_document("Document", Some("RichEditD2DPT")));
+        assert!(is_proven_native_document("Document", Some("RICHEDIT50W")));
+        assert!(!is_proven_native_document(
+            "Document",
+            Some("Chrome_RenderWidgetHostHWND")
+        ));
+        assert!(!is_proven_native_document("Document", None));
+        assert!(!is_proven_native_document("Edit", Some("RichEditD2DPT")));
     }
 
     #[test]

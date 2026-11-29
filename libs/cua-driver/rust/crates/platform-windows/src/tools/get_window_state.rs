@@ -36,6 +36,7 @@ mod get_window_state_actions_tests {
             depth: 0,
             parent_element_index: None,
             in_web_content: false,
+            native_document: false,
         }
     }
 
@@ -71,6 +72,19 @@ mod get_window_state_actions_tests {
         let n = node(Vec::new());
         let entry = build_element_entry(&n, None).unwrap();
         assert!(entry.get("actions").is_none());
+    }
+
+    #[test]
+    fn native_document_entry_keeps_raw_name_and_empty_value() {
+        let mut n = node(vec!["set_value".to_owned(), "text".to_owned()]);
+        n.control_type = "Document".to_owned();
+        n.name = Some("Text editor".to_owned());
+        n.value = Some(String::new());
+        n.native_document = true;
+        let entry = build_element_entry(&n, None).unwrap();
+        assert_eq!(entry["name"], json!("Text editor"));
+        assert_eq!(entry["value"], json!(""));
+        assert_eq!(entry["native_document"], json!(true));
     }
 
     #[test]
@@ -168,12 +182,18 @@ fn build_element_entry(
     if let Some(label) = label {
         entry["label"] = json!(label);
     }
+    if let Some(name) = n.name.clone() {
+        entry["name"] = json!(name);
+    }
+    if n.native_document {
+        entry["native_document"] = json!(true);
+    }
     // Surface the element's value separately from `label` (which collapses
     // name→value→automation_id→help): a control with both a name AND text
     // (a ValuePattern edit holding typed content) would otherwise hide the
-    // text from a caller reading the structured side. See the macOS
-    // get_window_state builder for the rationale.
-    if let Some(value) = n.value.clone().filter(|v| !v.is_empty()) {
+    // text from a caller reading the structured side. Empty text is real
+    // state once the provider proves a ValuePattern is present, so keep it.
+    if let Some(value) = n.value.clone() {
         entry["value"] = json!(value);
     }
     if let Some(enabled) = n.enabled {

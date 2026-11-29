@@ -582,6 +582,8 @@ For the full UIA subtree of a single window (with interactive element indices yo
 
 Deterministically verify bounded predicates against one exact window. The driver evaluates structured window/accessibility state and may return the final screenshot as uninterpreted visual evidence for a multimodal caller. Predicate results are satisfied, unsatisfied, or unknown; unknown never implies success. Accessibility projections are conservative: absence remains unknown unless the observed search domain is proven exhaustive.
 
+Element predicates support exact `value_equals` plus bounded substring checks: `value_contains` against the published `value` and `name_contains` against the platform-reported raw accessible `name` (currently published by Windows elements). `case_insensitive:true` applies only to those contains predicates and is invalid without one. An element that does not publish the asserted field makes the predicate `unknown`, never satisfied. On Windows, a native editor document positively identified by the provider (for example Win11 Notepad's RichEdit document) can be verified; browser or unidentified `Document` content remains `unknown` with `untrusted_source`.
+
 Effect: read-only. Platforms: macOS, Linux, Windows.
 
 | Parameter | Type | Default | Description |

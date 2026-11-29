@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.6](https://github.com/trycua/cua/compare/cua-sdk-v0.31.5...cua-sdk-v0.31.6) (2026-11-29)
+
+
+### Bug Fixes
+
+* **host:** fail fast when host setup needs a TTY, and never prompt sign-in with --pair ([#8870](https://github.com/trycua/cua/issues/8870)) ([1ed3cd8](https://github.com/trycua/cua/commit/1ed3cd837e8bec3b46eab87d33df6cd68518b8b6))
+
 ## [0.31.5](https://github.com/trycua/cua/compare/cua-sdk-v0.31.4...cua-sdk-v0.31.5) (2026-11-27)
 
 

@@ -1147,9 +1147,10 @@ impl ClickTool {
                 let selection_guard = element_guard.clone();
                 tokio::task::spawn_blocking(move || {
                     let ptr = selection_guard.as_ptr();
-                    crate::input::ax_actions::nearest_container_selection_state(ptr)
-                        .and_then(|_| nearest_selectable_container_center(ptr))
-                        .or_else(|| text_entry_center(ptr))
+                    match crate::input::ax_actions::nearest_container_selection_state(ptr) {
+                        Some(_) => nearest_selectable_container_center(ptr),
+                        None => text_entry_center(ptr),
+                    }
                 })
                 .await
                 .unwrap_or(None)
@@ -2437,10 +2438,13 @@ fn perform_ax_click(
 
         // Nothing selectable around this element. A text-entry role has no
         // AXPress: its click means "put the caret here", so focus it instead
-        // of pressing an action it does not have. The selection fallbacks
-        // above keep precedence, so clicking a Finder filename label still
-        // selects its row rather than entering rename mode.
-        if modifiers.is_empty() && is_text_entry_role(&role) {
+        // of pressing an action it does not have. Any selectable ancestor
+        // keeps the selection path, even when its pixel route was refused,
+        // so clicking a Finder filename label never enters rename mode.
+        if modifiers.is_empty()
+            && is_text_entry_role(&role)
+            && crate::input::ax_actions::nearest_container_selection_state(element_ptr).is_none()
+        {
             return focus_text_entry(
                 (element_ptr, idx),
                 (pid, window_id),

@@ -772,6 +772,23 @@ fn dispatch() -> i32 {
         cli::Command::CursorTheme { args } => {
             run_cursor_theme_command(&args);
         }
+        cli::Command::Policy {
+            subcommand,
+            policy_file,
+            managed_file,
+            tool,
+            args_json,
+            json,
+        } => {
+            cli::run_policy_cmd(
+                &subcommand,
+                policy_file.as_deref(),
+                managed_file.as_deref(),
+                tool.as_deref(),
+                args_json.as_deref(),
+                json,
+            );
+        }
         cli::Command::Config {
             subcommand,
             key,

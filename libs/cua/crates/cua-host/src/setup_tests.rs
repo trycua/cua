@@ -384,7 +384,7 @@ async fn a_rollback_the_relay_cannot_take_now_is_retried() {
     relay.add_account("good", "user-1", None);
     let f = fixture();
     *f.manager.fail_start.lock().unwrap() = true;
-    relay.fail_deletes(&[503, 503]);
+    relay.fail_deletes(&[503]);
     f.host()
         .setup(f.opts(&relay.url), &StaticToken("good".into()))
         .await

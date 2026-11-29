@@ -1629,22 +1629,21 @@ impl Host {
 
     /// Undoes what a failed first setup did ([`Self::setup_inner`]).
     async fn roll_back_setup(&self, progress: SetupProgress, account: &RemovalAccount<'_>) {
-        if let Some(runner) = progress.service {
-            if let Err(e) = self.manager(runner).uninstall() {
-                tracing::warn!("could not remove the host service of the failed setup: {e}");
-            }
+        if let Some(runner) = progress.service
+            && let Err(e) = self.manager(runner).uninstall()
+        {
+            tracing::warn!("could not remove the host service of the failed setup: {e}");
         }
-        if let Some(reg) = progress.registered {
-            if let Err(e) = reg.try_delete(Some(account)).await {
-                tracing::warn!(
-                    machine = %reg.machine_id,
-                    "could not take the failed setup off the relay; retried later: {e}"
-                );
-                let mut reg = reg;
-                reg.last_error = Some(e.to_string());
-                if let Err(e) = self.add_pending_removals(&[reg]) {
-                    tracing::warn!("could not save the pending relay removal: {e}");
-                }
+        if let Some(mut reg) = progress.registered
+            && let Err(e) = reg.try_delete(Some(account)).await
+        {
+            tracing::warn!(
+                machine = %reg.machine_id,
+                "could not take the failed setup off the relay; retried later: {e}"
+            );
+            reg.last_error = Some(e.to_string());
+            if let Err(e) = self.add_pending_removals(&[reg]) {
+                tracing::warn!("could not save the pending relay removal: {e}");
             }
         }
         for path in [

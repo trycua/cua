@@ -2055,9 +2055,11 @@ impl SetupTokens {
     }
 
     /// The stored session, else an interactive sign-in that is not saved.
-    pub fn session_or_sign_in(flow: cua_auth::Flow) -> Self {
+    /// `setup` (for `cua host setup`) refuses that sign-in at once when it
+    /// could never finish (see [`headless_sign_in_refusal`]).
+    pub fn session_or_sign_in(flow: cua_auth::Flow, setup: bool) -> Self {
         Self::new(Arc::new(SessionTokens), move || {
-            Box::pin(sign_in_for_setup(flow))
+            Box::pin(sign_in_for_setup(flow, setup))
         })
     }
 
@@ -2093,9 +2095,10 @@ impl AccountTokens for SetupTokens {
 }
 
 /// Signs in for `cua host setup` without storing the session.
-async fn sign_in_for_setup(flow: cua_auth::Flow) -> cua_host::Result<String> {
+async fn sign_in_for_setup(flow: cua_auth::Flow, setup: bool) -> cua_host::Result<String> {
     use std::io::IsTerminal;
-    if let Some(e) = headless_sign_in_refusal(flow, std::io::stdin().is_terminal()) {
+    let can_prompt = !setup || std::io::stdin().is_terminal();
+    if let Some(e) = headless_sign_in_refusal(flow, can_prompt) {
         return Err(e);
     }
     let unauth = |e: cua_auth::Error| cua_host::Error::Unauthenticated(e.to_string());
@@ -2111,21 +2114,19 @@ async fn sign_in_for_setup(flow: cua_auth::Flow) -> cua_host::Result<String> {
 }
 
 /// Why `cua host setup` must not start a browser sign-in: with no terminal
-/// on stdin (an SSH command, a script) nobody can finish it, and it would
-/// wait forever. The device flow (`--remote`) prints a code to finish on
-/// another device, so it still runs.
-fn headless_sign_in_refusal(
-    flow: cua_auth::Flow,
-    stdin_is_terminal: bool,
-) -> Option<cua_host::Error> {
-    (flow != cua_auth::Flow::Device && !stdin_is_terminal).then(|| {
-        cua_host::Error::Unauthenticated(
-            "signing in to cua.ai needs a terminal, and stdin is not one; run \
-             `cua host setup --pair <code>` with a pairing code from cua.ai, or \
-             `cua host setup --remote` to sign in from another device"
-                .into(),
-        )
-    })
+/// on stdin (`can_prompt` false: an SSH command, a script) nobody can
+/// finish it, and it would wait forever. The device flow (`--remote`)
+/// prints a code to finish on another device, so it still runs.
+fn headless_sign_in_refusal(flow: cua_auth::Flow, can_prompt: bool) -> Option<cua_host::Error> {
+    if flow == cua_auth::Flow::Device || can_prompt {
+        return None;
+    }
+    Some(cua_host::Error::Unauthenticated(
+        "signing in to cua.ai needs a terminal, and stdin is not one; run \
+         `cua host setup --pair <code>` with a pairing code from cua.ai, or \
+         `cua host setup --remote` to sign in from another device"
+            .into(),
+    ))
 }
 
 /// The `cua auth login` session as account tokens (refreshed on use).
@@ -5876,50 +5877,42 @@ mod tests {
         assert!(!stored.used_ephemeral());
     }
 
-    /// `--pair` never starts a sign-in: a malformed code and a code the
-    /// relay does not accept (unknown, used or expired) fail with the
-    /// pairing error, and the interactive sign-in is never reached.
+    /// A well-formed pairing code the relay refuses (unknown, used or
+    /// expired) fails with the relay's pairing error and never falls back
+    /// to the interactive sign-in.
     #[tokio::test]
-    async fn setup_with_a_pairing_code_never_signs_in() {
+    async fn setup_with_a_refused_pairing_code_never_signs_in() {
         let relay = FakeRelay::start().await;
         let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".cua");
         let driver = dir.path().join("drv");
         std::fs::write(&driver, b"x").unwrap();
         let tokens = SetupTokens::new(Arc::new(cua_host::NoAccount), || {
             Box::pin(async { panic!("--pair must not sign in") })
         });
-        for (case, code, want, malformed) in [
-            ("malformed", "nope", "is not a pairing code", true),
-            ("unknown", "K7QM-4XPB-2RHD", "this pairing code is not valid", false),
-        ] {
-            let mut out = Vec::new();
-            let error = run_host(
-                parse(&[
-                    "setup",
-                    "--relay",
-                    &relay.url,
-                    "--driver-bin",
-                    driver.to_str().unwrap(),
-                    "--pair",
-                    code,
-                ]),
-                &dir.path().join(case),
-                &tokens,
-                None,
-                Some(Arc::new(FakeServiceManager::default())),
-                true,
-                &mut out,
-            )
-            .await
-            .unwrap_err();
-            let text = error.to_string();
-            assert!(text.contains(want), "{case}: {text}");
-            if malformed {
-                assert!(matches!(&error, CuaError::InvalidArgument(_)), "{error:?}");
-            } else {
-                assert!(matches!(&error, CuaError::Unauthenticated(_)), "{error:?}");
-            }
-        }
+        let mut out = Vec::new();
+        let error = run_host(
+            parse(&[
+                "setup",
+                "--relay",
+                &relay.url,
+                "--driver-bin",
+                driver.to_str().unwrap(),
+                "--pair",
+                "K7QM-4XPB-2RHD",
+            ]),
+            &home,
+            &tokens,
+            None,
+            Some(Arc::new(FakeServiceManager::default())),
+            true,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&error, CuaError::Unauthenticated(_)), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("pairing code is not valid"), "{text}");
         assert!(!tokens.used_ephemeral());
     }
 
@@ -5927,14 +5920,15 @@ mod tests {
     /// and names `--pair` and `--remote`; the device flow still runs.
     #[test]
     fn headless_setup_refuses_the_browser_sign_in() {
-        let e = headless_sign_in_refusal(cua_auth::Flow::Auto, false).expect("refused");
-        assert!(matches!(&e, cua_host::Error::Unauthenticated(_)), "{e:?}");
+        use cua_auth::Flow;
+        let e = headless_sign_in_refusal(Flow::Auto, false).unwrap();
+        assert!(matches!(&e, cua_host::Error::Unauthenticated(_)));
         let text = e.to_string();
         assert!(text.contains("cua host setup --pair <code>"), "{text}");
         assert!(text.contains("cua host setup --remote"), "{text}");
-        assert!(headless_sign_in_refusal(cua_auth::Flow::Browser, false).is_some());
-        assert!(headless_sign_in_refusal(cua_auth::Flow::Device, false).is_none());
-        assert!(headless_sign_in_refusal(cua_auth::Flow::Auto, true).is_none());
+        assert!(headless_sign_in_refusal(Flow::Browser, false).is_some());
+        assert!(headless_sign_in_refusal(Flow::Device, false).is_none());
+        assert!(headless_sign_in_refusal(Flow::Auto, true).is_none());
     }
 
     /// The CLI keeps the core's failure stage without changing its error

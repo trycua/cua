@@ -227,7 +227,11 @@ jobs:
       - name: Run cua-driver unit tests
         if: matrix.shard == 3
         working-directory: libs/cua-driver/rust
-        run: cargo test -p cua-driver --bin cua-driver --locked
+        shell: pwsh
+        run: |
+          cargo test -p cua-driver --bin cua-driver --locked | Tee-Object -Variable unitLog
+          if ($LASTEXITCODE -ne 0) { throw "cua-driver unit tests failed with exit $LASTEXITCODE" }
+          if (-not ($unitLog -match 'pipe_shutdown_tests::shutdown_drains_open_connections_and_releases_proxy_sessions \.\.\. ok')) { throw "cua-driver unit tests did not run the pipe shutdown drain test" }
       - name: Run transport-independent authorization and SDK tests
         if: matrix.shard == 3
         working-directory: libs/cua-driver/rust

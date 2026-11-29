@@ -1595,8 +1595,8 @@ impl Host {
     }
 
     /// [`Self::setup_steps`], undone when it fails on a machine that was
-    /// not set up before: a setup that registered with the relay (or wrote
-    /// the machine token, the policy, the config or the service) and then
+    /// not set up before: a setup that registered with the relay (and then
+    /// wrote the machine token, the policy, the config or the service) and
     /// failed would otherwise leave a computer the relay lists, offline,
     /// while `host status` says it is not set up. The registration is
     /// deleted (or queued, when the relay cannot be told now, for
@@ -1614,7 +1614,9 @@ impl Host {
         let device_session = opts.device_session.clone();
         let mut progress = SetupProgress::default();
         let result = self.setup_steps(opts, tokens, stage, &mut progress).await;
-        if result.is_err() && fresh {
+        // Only a setup that registered: one that stopped before leaves the
+        // relay as it was, and files it did not write stay.
+        if result.is_err() && fresh && progress.registered.is_some() {
             self.roll_back_setup(
                 progress,
                 &RemovalAccount {
@@ -1651,7 +1653,6 @@ impl Host {
             self.paths.policy(),
             self.paths.machine_token(),
             self.paths.relay_jwks(),
-            self.paths.relay_token(),
         ] {
             let _ = std::fs::remove_file(path);
         }
@@ -1740,12 +1741,18 @@ impl Host {
             cua_home: setup_env("CUA_HOME"),
             ..Default::default()
         };
-        // On Linux the driver is installed before registering, so its
-        // shared libraries are checked before the relay is asked (a binary
-        // that cannot start would otherwise register a computer that never
-        // comes online).
-        let download_first =
-            (opts.download_first || cfg!(target_os = "linux")) && helper_launcher.is_none();
+        // A driver already on this machine (`--driver-bin`, CUA_SPACESD_BIN,
+        // one beside the CLI) has its shared libraries checked before the
+        // relay is asked: a binary that cannot start would register a
+        // computer that never comes online. A downloaded one is checked
+        // once it is installed (and a first setup it fails is rolled back).
+        if helper_launcher.is_none()
+            && let Ok(driver::DriverSource::Local(local)) =
+                driver::locate(opts.driver_bin.as_deref())
+        {
+            check_libraries(&local)?;
+        }
+        let download_first = opts.download_first && helper_launcher.is_none();
         if download_first {
             *stage = SetupStage::Download;
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
@@ -1892,8 +1899,8 @@ impl Host {
         self.choose_ports(&mut config, previous.as_ref(), manager.as_ref())
             .await?;
         write_json(&self.paths.config(), &config)?;
-        progress.service = Some(runner);
         manager.install(&self.service_spec(&config))?;
+        progress.service = Some(runner);
         manager.start()?;
         if let Err(e) = confirm_running(manager.as_ref(), &self.paths.log()).await {
             let _ = manager.stop();

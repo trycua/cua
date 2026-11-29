@@ -104,43 +104,49 @@ fn no_account_state(h: &Home) {
     }
 }
 
+/// A first setup that registers and then fails (here: the driver is
+/// missing) takes its registration off the relay again and keeps no
+/// credentials, so the relay lists no offline ghost and `host status` is
+/// right that nothing is set up; the retry registers the same computer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_sign_in_and_retry_keep_only_the_machine_credentials() {
+async fn remote_sign_in_and_a_failed_setup_leave_no_credentials_or_relay_machine() {
     let oidc = issuer(None).await;
     let registered = Arc::new(Mutex::new(None::<String>));
     let state = registered.clone();
     let relay = FakeHttp::start(move |r| {
-        assert_eq!(
-            (r.method.as_str(), r.path.as_str()),
-            ("POST", "/v1/machines")
-        );
-        assert_eq!(r.headers["authorization"], format!("Bearer {ACCESS}"));
-        let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
-        let id = body["id"].as_str().unwrap().to_string();
         let mut previous = state.lock().unwrap();
-        if let Some(old) = previous.as_ref() {
-            assert_eq!(&id, old, "retry must not create a second identity");
-            assert_eq!(
-                r.headers["x-cua-machine-authorization"],
-                "Bearer machine-token-1"
-            );
-        } else {
-            assert!(!r.headers.contains_key("x-cua-machine-authorization"));
+        match r.method.as_str() {
+            "POST" => {
+                assert_eq!(r.path, "/v1/machines");
+                assert_eq!(r.headers["authorization"], format!("Bearer {ACCESS}"));
+                // The failed attempt left no machine token to prove with.
+                assert!(!r.headers.contains_key("x-cua-machine-authorization"));
+                let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                let id = body["id"].as_str().unwrap().to_string();
+                if let Some(old) = previous.as_ref() {
+                    assert_eq!(&id, old, "retry must not create a second identity");
+                }
+                *previous = Some(id.clone());
+                (
+                    200,
+                    json!({"machine": {"id": id}, "machine_token": "machine-token-1"}),
+                )
+            }
+            "DELETE" => {
+                let id = previous.as_deref().expect("registered first");
+                assert_eq!(
+                    r.path.split('?').next().unwrap(),
+                    format!("/v1/machines/{id}")
+                );
+                assert_eq!(r.headers["authorization"], "Bearer machine-token-1");
+                (200, json!({}))
+            }
+            other => panic!("unexpected {other} {}", r.path),
         }
-        let token = if previous.is_some() {
-            "machine-token-2"
-        } else {
-            "machine-token-1"
-        };
-        *previous = Some(id.clone());
-        (200, json!({"machine": {"id": id}, "machine_token": token}))
     })
     .await;
     let h = home(&oidc, &relay);
-    for (args, token) in [
-        (vec!["--remote"], "machine-token-1"),
-        (vec!["--remote", "--json"], "machine-token-2"),
-    ] {
+    for args in [vec!["--remote"], vec!["--remote", "--json"]] {
         let o = setup(&h, &args).await;
         assert_eq!(o.code, 2, "{o:?}");
         assert!(
@@ -155,15 +161,13 @@ async fn remote_sign_in_and_retry_keep_only_the_machine_credentials() {
             !o.stderr.contains(ACCESS) && !o.stderr.contains(REFRESH),
             "{o:?}"
         );
-        assert_eq!(
-            std::fs::read_to_string(h.cua_home().join("host/machine-token"))
-                .unwrap()
-                .trim(),
-            token
-        );
+        for file in ["machine-token", "host.json", "config.json"] {
+            assert!(!h.cua_home().join("host").join(file).exists(), "{file}");
+        }
         no_account_state(&h);
     }
-    assert_eq!(relay.requests().len(), 2);
+    let methods: Vec<String> = relay.requests().iter().map(|r| r.method.clone()).collect();
+    assert_eq!(methods, ["POST", "DELETE", "POST", "DELETE"]);
     let requests = oidc.requests();
     assert_eq!(requests.iter().filter(|r| r.path == "/device").count(), 2);
     assert_eq!(requests.iter().filter(|r| r.path == "/token").count(), 2);

@@ -65,6 +65,16 @@ PUBLISHED_INSTALLER_BUMP_RE = re.compile(
     r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?: \[skip ci\])?(?: \(#\d+\))?$",
     re.IGNORECASE,
 )
+# The release workflow's post-publish bookkeeping PR: same-repository branch
+# `post-publish-installer-<run id>-<attempt>` that touches only these files.
+INSTALLER_BOOKKEEPING_BRANCH_RE = re.compile(r"^post-publish-installer-\d+-[1-5]$")
+INSTALLER_BOOKKEEPING_PATHS = frozenset(
+    {
+        ".github/release-state/cua-driver-rs-published-version",
+        "libs/cua-driver/scripts/_install-rust.sh",
+        "libs/cua-driver/scripts/install.ps1",
+    }
+)
 NOREPLY_RE = re.compile(
     r"^(?:\d+\+)?(?P<login>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?)@users\.noreply\.github\.com$",
     re.IGNORECASE,
@@ -442,6 +452,32 @@ def release_entries(
             for entry in entries
         ]
     return [entry for entry in entries if entry.change_type in allowed_types]
+
+
+def is_installer_bookkeeping_pr(
+    *,
+    title: str,
+    head_ref: str,
+    head_repository: str,
+    repository: str,
+    changed_paths: Sequence[str],
+) -> bool:
+    """Return whether this is the release workflow's installer-version bookkeeping PR.
+
+    The PR is opened before any label can exist (gh applies labels after the
+    create call, and the app's label event cannot re-run the opened check in
+    time), so the validator recognises it by what it is: a same-repository
+    branch with the workflow's name, the exact bookkeeping title and a diff
+    limited to the three installer-version files. All four must hold.
+    """
+    return (
+        bool(repository)
+        and head_repository == repository
+        and INSTALLER_BOOKKEEPING_BRANCH_RE.match(head_ref) is not None
+        and PUBLISHED_INSTALLER_BUMP_RE.match(title) is not None
+        and bool(changed_paths)
+        and set(changed_paths) <= INSTALLER_BOOKKEEPING_PATHS
+    )
 
 
 def validate_pr_title(
@@ -1353,6 +1389,29 @@ def extract_changelog_section(changelog: Path, version: str) -> str:
     return match.group(0).rstrip() + "\n"
 
 
+def load_changelog_addenda(path: Path | None, tag: str) -> dict[int, str]:
+    """Pull requests a reviewed file on main accepts as tagged but not in the changelog.
+
+    A pull request that merges after Release Please built its PR is in the tag
+    but not in the immutable changelog. The file lives in the release-control
+    checkout (main), never in the tag, so a reviewed PR is the only way to add
+    an entry. Each entry needs a reason. The release notes still list the pull
+    request because they come from git.
+    """
+    if path is None:
+        return {}
+    entry = json.loads(path.read_text()).get(tag) or {}
+    pulls = entry.get("pull_requests") or {}
+    if not isinstance(pulls, dict):
+        raise ReleaseError(f"{path}: {tag} pull_requests must map a number to a reason")
+    result: dict[int, str] = {}
+    for number, reason in pulls.items():
+        if not str(number).isdigit() or not isinstance(reason, str) or not reason.strip():
+            raise ReleaseError(f"{path}: {tag} needs a numeric pull request and a reason")
+        result[int(number)] = reason.strip()
+    return result
+
+
 def changelog_references_change(
     changelog_section: str,
     pull_number: int,
@@ -1396,6 +1455,7 @@ def build_manifest(
     release_metadata_paths: Sequence[str] = (),
     asset_dir: Path | None = None,
     channel: str = "stable",
+    changelog_addenda: Mapping[int, str] | None = None,
 ) -> dict[str, Any]:
     if channel not in {"stable", "nightly"}:
         raise ReleaseError(f"unsupported release channel: {channel}")
@@ -1502,7 +1562,8 @@ def build_manifest(
             {
                 int(change["pr"])
                 for change in changes
-                if not changelog_references_change(
+                if int(change["pr"]) not in (changelog_addenda or {})
+                and not changelog_references_change(
                     changelog_content,
                     int(change["pr"]),
                     pull_commits[int(change["pr"])],
@@ -1859,6 +1920,7 @@ def collect_command(args: argparse.Namespace) -> None:
         release_metadata_paths=args.release_metadata_path,
         asset_dir=args.asset_dir.resolve() if args.asset_dir else None,
         channel=args.channel,
+        changelog_addenda=load_changelog_addenda(args.changelog_addenda, args.tag),
     )
     write_json(args.output, manifest)
     print(f"wrote {args.output} with {len(manifest['changes'])} changes")
@@ -1995,6 +2057,10 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--title", required=True)
     validate.add_argument("--require-release", action="store_true")
     validate.add_argument("--allow-non-release", action="store_true")
+    validate.add_argument("--head-ref", default="")
+    validate.add_argument("--head-repository", default="")
+    validate.add_argument("--repository", default="")
+    validate.add_argument("--changed-path", action="append", default=[])
     validate.add_argument("--forbid-any-releasing-title", action="store_true")
     validate.add_argument("--pull-body", default="")
 
@@ -2028,6 +2094,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="version or changelog file a no-release release-control PR may edit",
     )
     collect.add_argument("--changelog", type=Path, required=True)
+    collect.add_argument(
+        "--changelog-addenda",
+        type=Path,
+        help="reviewed JSON on main naming pull requests a tag carries that its changelog lacks",
+    )
     collect.add_argument(
         "--config", type=Path, default=Path(".github/release-attribution-config.json")
     )
@@ -2066,7 +2137,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             validate_pr_title(
                 args.title,
                 require_release=args.require_release,
-                allow_non_release=args.allow_non_release,
+                allow_non_release=args.allow_non_release
+                or is_installer_bookkeeping_pr(
+                    title=args.title,
+                    head_ref=args.head_ref,
+                    head_repository=args.head_repository,
+                    repository=args.repository,
+                    changed_paths=args.changed_path,
+                ),
                 forbid_any_releasing_title=args.forbid_any_releasing_title,
                 pull_body=args.pull_body,
             )

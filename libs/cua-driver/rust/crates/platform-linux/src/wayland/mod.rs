@@ -8,11 +8,14 @@
 //! staging `ext_foreign_toplevel_list_v1`, captures per-output screenshots via
 //! `zwlr_screencopy_manager_v1` + `wl_shm` (native — `grim` remains a
 //! fallback), and synthesises pointer / scroll / drag input via
-//! `zwlr_virtual_pointer_v1`. Until identified per-toplevel capture is broadly
-//! available, window-scoped screenshots use output crops only for visible,
-//! compositor-attested surfaces and return a typed identity error otherwise.
+//! `zwlr_virtual_pointer_v1`. Window-scoped screenshots copy the toplevel
+//! itself where `ext_foreign_toplevel_image_capture_source_manager_v1` names
+//! it; otherwise they use output crops only for visible, compositor-attested
+//! surfaces and return a typed identity error.
 
 mod compositor_peer;
+mod cua_compositor_capture;
+mod dynamic_library;
 pub mod ext_screencopy;
 pub mod ext_toplevel;
 pub mod hyprland;
@@ -22,7 +25,9 @@ pub mod hyprland_input;
 pub mod kwin_access;
 pub mod kwin_capture;
 pub mod kwin_helper;
-pub(crate) mod kwin_layout;
+#[cfg(feature = "portal-input")]
+mod kwin_keystate;
+pub(crate) mod logical_layout;
 pub mod niri;
 pub use niri::keyboard::call_budget as niri_keyboard_budget;
 pub(crate) use niri::AimedPoint;
@@ -35,6 +40,8 @@ mod primary_seat;
 mod region_route;
 pub mod shell_helper;
 pub mod sway_ipc;
+mod text_keys;
+pub(crate) use text_keys::NOTHING_TYPED;
 mod virtual_keyboard;
 // RemoteDesktop/libei input is portable and ships in release binaries.
 #[cfg(feature = "portal-input")]
@@ -49,6 +56,7 @@ pub(crate) mod portal_screencast;
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 
+use cua_driver_core::action_record::ActionTransport;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -84,6 +92,9 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 /// Linux evdev BTN_LEFT — the button code the virtual-pointer protocol expects.
 const BTN_LEFT: u32 = 0x110;
 
+use crate::routes::{
+    DisplayRoute, KeyboardRoute, LinuxCapture as _, LinuxKeyboard as _, Outcome, WindowRoute,
+};
 use crate::x11::WindowInfo;
 
 thread_local! {
@@ -112,11 +123,10 @@ fn current_foreground_target() -> Option<(u32, u64)> {
     CURRENT_FOREGROUND_TARGET.with(std::cell::Cell::get)
 }
 
-/// Name of the opt-in env var that unlocks the experimental native-Wayland
-/// backend.
-pub const ENABLE_WAYLAND_ENV: &str = "CUA_DRIVER_RS_ENABLE_WAYLAND";
+pub use crate::desktop::ENABLE_WAYLAND_ENV;
 
-/// Whether the user has opted into the experimental native-Wayland backend.
+/// True when this is an opted-in Wayland desktop session
+/// ([`crate::desktop::Desktop::Wayland`]).
 ///
 /// The Wayland backend covers toplevel enumeration, per-output capture
 /// (native screencopy + a `grim` fallback), and virtual-pointer /
@@ -124,37 +134,17 @@ pub const ENABLE_WAYLAND_ENV: &str = "CUA_DRIVER_RS_ENABLE_WAYLAND";
 /// capture still depends on the staging `ext-image-copy-capture-v1`
 /// protocol, so the backend stays OFF by default and a pure-Wayland
 /// session is reported as unsupported unless the user explicitly sets
-/// `CUA_DRIVER_RS_ENABLE_WAYLAND=1`. Any value other than empty / `0` /
-/// `false` enables it.
-pub fn wayland_enabled() -> bool {
-    match std::env::var(ENABLE_WAYLAND_ENV) {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => false,
-    }
-}
-
-/// True when this is an opted-in Wayland desktop session.
+/// `CUA_DRIVER_RS_ENABLE_WAYLAND=1`.
 ///
 /// GNOME and KDE export `DISPLAY` for XWayland even when the target and the
-/// desktop are native Wayland. Treating that compatibility variable as proof
-/// of an X11 session routed native windows, capture, video, geometry, and focus
-/// through invalid XIDs. Backend selection below is capability based; the mere
-/// presence of `DISPLAY` must not disable Wayland.
+/// desktop are native Wayland, so `DISPLAY` never disables Wayland. Input
+/// chooses wlroots or libei/portal from live compositor capabilities inside
+/// the `wayland::*` input functions.
 pub fn is_wayland() -> bool {
-    wayland_enabled() && std::env::var_os("WAYLAND_DISPLAY").is_some()
-}
-
-/// True when input tools should attempt the Wayland input path (wlroots
-/// virtual-pointer, falling back to libei/portal via [`with_libei_fallback`]).
-///
-/// Input-specific alias retained to make dispatch intent explicit. The
-/// wlroots-vs-portal decision is made from live compositor capabilities inside
-/// the `wayland::*` input functions, not from XWayland's `DISPLAY` variable.
-pub fn wayland_input_enabled() -> bool {
-    wayland_enabled() && std::env::var_os("WAYLAND_DISPLAY").is_some()
+    matches!(
+        crate::desktop::desktop(),
+        crate::desktop::Desktop::Wayland(_)
+    )
 }
 
 /// Reason string when X11 input injection cannot possibly work, so callers
@@ -165,9 +155,10 @@ pub fn wayland_input_enabled() -> bool {
 /// (where `DISPLAY` is set) and X11 sessions return `None` and proceed normally.
 /// See #1921.
 pub fn wayland_input_unavailable_reason() -> Option<String> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && std::env::var_os("DISPLAY").is_none()
-        && !wayland_enabled()
+    if matches!(
+        crate::desktop::desktop(),
+        crate::desktop::Desktop::XWayland(_)
+    ) && std::env::var_os("DISPLAY").is_none()
     {
         Some(format!(
             "input cannot be delivered: pure Wayland session (no X11 DISPLAY) and \
@@ -231,6 +222,7 @@ pub fn ensure_nested_session() {
                     if let Some(sock) = wl_sockets(&xdg).difference(&before).min().cloned() {
                         std::env::set_var("WAYLAND_DISPLAY", &sock);
                         std::env::remove_var("DISPLAY");
+                        crate::desktop::reclassify();
                         // Publish the nested socket so external tools (e.g. a
                         // `grim` recorder) can target the same session we drive.
                         let _ = std::fs::write(format!("{xdg}/.cua-nested-display"), &sock);
@@ -1216,104 +1208,137 @@ fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
             window.visible,
         );
     }
-    // GNOME helpers before API 9 have no per-window capture, so the stage is
-    // cropped to the window's frame. GetRects proves geometry, not occlusion:
-    // a covering window shows in the crop. API 9+ helpers never reach this
-    // (see `screenshot_dispatch_for_pid`).
-    if let Some(window) = shell_helper::list_windows(None)
-        .and_then(|windows| windows.into_iter().find(|window| window.xid == xid))
-    {
-        return attested_wayland_crop(
-            xid,
-            window.x,
-            window.y,
-            window.width,
-            window.height,
-            window.is_on_screen,
-        );
-    }
     Err(surface_identity_unproven(
         xid,
         "no compositor-attested window geometry is available",
     ))
 }
 
-fn screenshot_window_bytes_with_dispatch(
-    wayland: bool,
+/// Copy the toplevel an ext-foreign-toplevel-list window_id names, or `None`
+/// when the window was not listed through that protocol.
+fn ext_toplevel_capture(xid: u64) -> Option<anyhow::Result<Vec<u8>>> {
+    let identifier = ext_toplevel::identifier_for(xid)?;
+    Some(ext_screencopy::screenshot_toplevel(&identifier))
+}
+
+/// The compositor's own copy of an ext-listed toplevel. No crop is needed,
+/// and a refused copy must not fall back to output pixels.
+fn ext_toplevel_window(xid: u64, capture: Option<anyhow::Result<Vec<u8>>>) -> Outcome<Vec<u8>> {
+    match capture {
+        Some(capture) => capture
+            .map_err(|error| {
+                surface_identity_unproven(xid, format!("ext toplevel capture: {error:#}"))
+            })
+            .into(),
+        None => Outcome::NotApplicable,
+    }
+}
+
+/// Crop the display capture to the window's compositor-attested geometry,
+/// failing closed before any capture when the geometry is unproven.
+fn crop_attested_window(
     xid: u64,
     wayland_crop: impl FnOnce(u64) -> anyhow::Result<WaylandWindowCrop>,
     display_capture: impl FnOnce() -> anyhow::Result<Vec<u8>>,
-    x11_capture: impl FnOnce(u64) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<Vec<u8>> {
-    if wayland {
-        let crop = wayland_crop(xid)?;
-        let output = display_capture()?;
-        return crop_png_to_rect(
-            &output,
-            crop.x,
-            crop.y,
-            crop.width,
-            crop.height,
-            &format!("Wayland window {xid}"),
-        );
-    }
-    x11_capture(xid)
+    let crop = wayland_crop(xid)?;
+    let output = display_capture()?;
+    crop_png_to_rect(
+        &output,
+        crop.x,
+        crop.y,
+        crop.width,
+        crop.height,
+        &format!("Wayland window {xid}"),
+    )
 }
 
-/// Window capture dispatcher. X11 uses its per-window capture path. Wayland
-/// crops output pixels only when compositor metadata proves that the requested
-/// surface is currently rendered; otherwise it fails closed. Output-level
-/// capture remains available through [`screenshot_display_dispatch`].
-pub fn screenshot_dispatch(xid: u64) -> anyhow::Result<Vec<u8>> {
-    screenshot_dispatch_for_pid(xid, None)
-}
-
-pub fn screenshot_dispatch_with_pid(xid: u64, pid: u32) -> anyhow::Result<Vec<u8>> {
-    screenshot_dispatch_for_pid(xid, Some(pid))
-}
-
-fn screenshot_dispatch_for_pid(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
-    if is_wayland() && kwin_capture::knows_window(xid) {
-        return kwin_capture::capture(xid, pid).map_err(|error| {
-            tracing::debug!("KWin window capture refused: {error:#}");
-            surface_identity_unproven(xid, "KWin could not capture this exact window")
-        });
-    }
-    if is_wayland() && hyprland::is_session() {
-        return hyprland::capture(xid, pid).map_err(|error| {
-            tracing::debug!("Hyprland target capture refused: {error:#}");
-            surface_identity_unproven(
-                xid,
-                "Hyprland target identity or toplevel export could not be verified",
-            )
-        });
-    }
-    if niri::is_session() {
-        return niri_window_capture(xid, pid);
-    }
-    if is_wayland() {
-        // A GNOME helper with API 9+ snapshots the window's own actor, so a
-        // covering window never shows. It is then the only GNOME route: a
-        // refused capture (minimized window, locked screen) must not fall
-        // back to a stage crop that could show another app.
-        match shell_helper::screenshot_window(xid, pid) {
-            shell_helper::WindowCapture::Png(png) => return Ok(png),
-            shell_helper::WindowCapture::Unavailable => {
-                return Err(surface_identity_unproven(
-                    xid,
-                    "the GNOME helper could not capture this window (minimized, closed, \
-                     or the screen is locked)",
-                ))
+impl WindowRoute {
+    /// Capture window `xid` on this route. Wayland crops output pixels only
+    /// when compositor metadata proves that the requested surface is
+    /// currently rendered; otherwise it fails closed.
+    pub(crate) fn run(self, xid: u64, pid: Option<u32>) -> Outcome<Vec<u8>> {
+        match self {
+            WindowRoute::KWin => {
+                if !kwin_capture::knows_window(xid) {
+                    return Outcome::NotApplicable;
+                }
+                kwin_capture::capture(xid, pid)
+                    .map_err(|error| {
+                        tracing::debug!("KWin window capture refused: {error:#}");
+                        surface_identity_unproven(xid, "KWin could not capture this exact window")
+                    })
+                    .into()
             }
-            shell_helper::WindowCapture::Unsupported => {}
+            WindowRoute::Hyprland => hyprland::capture(xid, pid)
+                .map_err(|error| {
+                    tracing::debug!("Hyprland target capture refused: {error:#}");
+                    surface_identity_unproven(
+                        xid,
+                        "Hyprland target identity or toplevel export could not be verified",
+                    )
+                })
+                .into(),
+            WindowRoute::Niri => {
+                if !niri::is_session() {
+                    return Outcome::NotApplicable;
+                }
+                niri_window_capture(xid, pid).into()
+            }
+            WindowRoute::CuaCompositor => cua_compositor_capture::capture(xid, pid)
+                .map_err(|error| {
+                    surface_identity_unproven(xid, format!("cua-compositor: {error:#}"))
+                })
+                .into(),
+            WindowRoute::GnomeHelper => {
+                match gnome_window_capture(xid, shell_helper::screenshot_window(xid, pid)) {
+                    Some(result) => result.into(),
+                    None => Outcome::NotApplicable,
+                }
+            }
+            WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid)),
+            WindowRoute::OutputCrop => crop_attested_window(xid, wayland_window_crop, || {
+                crate::routes::routes().capture_display()
+            })
+            .into(),
+            WindowRoute::X11 => crate::capture::screenshot_window_bytes(xid).into(),
         }
     }
-    screenshot_window_bytes_with_dispatch(
-        is_wayland(),
-        xid,
-        wayland_window_crop,
-        screenshot_display_dispatch,
-        crate::capture::screenshot_window_bytes,
+}
+
+/// A verified GNOME helper is the only GNOME window route: its `CaptureWindow`
+/// (API 9) snapshots the window's own actor, so a covering window never shows.
+/// An older helper and a refused capture both refuse; a stage crop would show
+/// whatever covers the window. `None` means no verified helper, so the caller
+/// takes another route.
+fn gnome_window_capture(
+    xid: u64,
+    capture: shell_helper::WindowCapture,
+) -> Option<anyhow::Result<Vec<u8>>> {
+    match capture {
+        shell_helper::WindowCapture::Png(png) => Some(Ok(png)),
+        shell_helper::WindowCapture::Unavailable => Some(Err(surface_identity_unproven(
+            xid,
+            "the GNOME helper could not capture this window (minimized, closed, \
+             or the screen is locked)",
+        ))),
+        shell_helper::WindowCapture::HelperTooOld { api } => Some(Err(surface_identity_unproven(
+            xid,
+            gnome_helper_too_old_reason(api),
+        ))),
+        shell_helper::WindowCapture::NoHelper => None,
+    }
+}
+
+fn gnome_helper_too_old_reason(api: Option<u32>) -> String {
+    let loaded = match api {
+        Some(api) => format!("the loaded GNOME helper is API {api}"),
+        None => "the loaded GNOME helper did not report its API version".to_owned(),
+    };
+    format!(
+        "{loaded}; window capture needs API {} or newer. Re-run the Cua Driver \
+         installer, then log out and back in so GNOME Shell loads the new helper",
+        shell_helper::WINDOW_CAPTURE_API_VERSION
     )
 }
 
@@ -1407,69 +1432,70 @@ fn crop_png_to_rect(
     Ok(cursor.into_inner())
 }
 
-/// Display-level capture dispatcher. Cascade:
-/// 1. Opt-in GNOME compositor helper. If available, capture failure is
-///    terminal rather than cascading into GNOME's portal implementation.
-/// 2. Native Wayland on wlroots: zwlr_screencopy_manager_v1 (fast, zero
-///    consent).
-/// 3. ext-image-copy-capture-v1 on supported compositors.
-/// 4. xdg-desktop-portal Screenshot via ashpd. Triggers a consent prompt on
-///    first use per session. A refusal from the portal is terminal; the
-///    request has a 30-second deadline, after which the cascade continues.
-/// 5. X11: existing root-window path.
-pub fn screenshot_display_dispatch() -> anyhow::Result<Vec<u8>> {
-    if niri::is_session() {
-        return niri_display_capture().map(|capture| capture.png);
-    }
-    if is_wayland() && hyprland::is_session() {
-        // The desktop action frame spans every powered output. The cascade
-        // below copies only the first output, so a multi-monitor layout is
-        // composed per output; a single output keeps the cascade.
-        if let Some(capture) = hyprland::composite_desktop_capture() {
-            return capture;
-        }
-    }
-    if is_wayland() {
-        // Tier 1: the opt-in GNOME compositor helper. It avoids probing
-        // wlroots-only protocols and captures the Shell stage without consent.
-        // If the helper is present but capture fails, do not fall through to
-        // GNOME's portal implementation: on GNOME 50 a malformed 0x0 cursor
-        // sprite can crash Shell in GNOME's unsafe stage-content capture path.
-        if let Some(result) = checked_shell_helper_capture(
-            shell_helper::available(),
-            shell_helper::screenshot_display,
-        ) {
-            return result;
-        }
-        // Tier 2: native wlroots screencopy (fast, zero consent).
-        match screenshot_bytes() {
-            Ok(bytes) => return orient_display_png(bytes),
-            Err(e) => {
-                tracing::debug!(
-                    "wlroots screencopy unavailable ({e}); trying ext-image-copy-capture-v1"
-                );
+impl DisplayRoute {
+    /// Capture the whole display on this route.
+    pub(crate) fn run(self) -> Outcome<Vec<u8>> {
+        match self {
+            DisplayRoute::Niri => {
+                if !niri::is_session() {
+                    return Outcome::NotApplicable;
+                }
+                niri_display_capture().map(|capture| capture.png).into()
             }
+            // The desktop action frame spans every powered output. The routes
+            // after this copy only the first output, so a multi-monitor layout
+            // is composed per output; a single output passes on.
+            DisplayRoute::HyprlandOutputs => match hyprland::composite_desktop_capture() {
+                Some(capture) => capture.into(),
+                None => Outcome::NotApplicable,
+            },
+            // The opt-in GNOME compositor helper avoids probing wlroots-only
+            // protocols and captures the Shell stage without consent. If the
+            // helper is present but capture fails, do not fall through to
+            // GNOME's portal implementation: on GNOME 50 a malformed 0x0 cursor
+            // sprite can crash Shell in GNOME's unsafe stage-content capture path.
+            DisplayRoute::GnomeHelper => match checked_shell_helper_capture(
+                shell_helper::available(),
+                shell_helper::screenshot_display,
+            ) {
+                Some(result) => result.into(),
+                None => Outcome::NotApplicable,
+            },
+            // Every output from KWin, with no portal request to wait on.
+            DisplayRoute::KWinWorkspace => match kwin_workspace_capture(
+                kwin_capture::may_be_session(),
+                kwin_access::allowed,
+                kwin_capture::capture_workspace,
+            ) {
+                Some(bytes) => Outcome::Done(bytes),
+                None => Outcome::NotApplicable,
+            },
+            // Native wlroots screencopy (fast, zero consent).
+            DisplayRoute::WlrScreencopy => match screenshot_bytes() {
+                Ok(bytes) => orient_display_png(bytes).into(),
+                Err(e) => {
+                    tracing::debug!(
+                        "wlroots screencopy unavailable ({e}); trying ext-image-copy-capture-v1"
+                    );
+                    Outcome::NotApplicable
+                }
+            },
+            // sway 1.10+, labwc 0.8+, hyprland, KDE 6.2+, GNOME 47+.
+            DisplayRoute::ExtImageCopy => match ext_screencopy::screenshot_via_ext_copy() {
+                Ok(bytes) => orient_display_png(bytes).into(),
+                Err(e) => {
+                    tracing::debug!(
+                        "ext-image-copy-capture-v1 unavailable ({e}); trying xdg-desktop-portal"
+                    );
+                    Outcome::NotApplicable
+                }
+            },
+            // GNOME, KDE, COSMIC fallback. Asks once and saves the answer; the
+            // request has a 30-second deadline, after which X11 is tried.
+            DisplayRoute::Portal => portal_route(portal_screenshot::screenshot_via_portal),
+            DisplayRoute::X11Root => crate::capture::screenshot_display_bytes_x11().into(),
         }
-        // Tier 3: ext-image-copy-capture-v1 (sway 1.10+, labwc 0.8+,
-        // hyprland, KDE 6.2+, GNOME 47+).
-        match ext_screencopy::screenshot_via_ext_copy() {
-            Ok(bytes) => return orient_display_png(bytes),
-            Err(e) => {
-                tracing::debug!(
-                    "ext-image-copy-capture-v1 unavailable ({e}); trying xdg-desktop-portal"
-                );
-            }
-        }
-        // Tier 4: xdg-desktop-portal (GNOME, KDE, COSMIC fallback), then X11.
-        return portal_or_x11(
-            portal_screenshot::screenshot_via_portal,
-            crate::capture::screenshot_display_bytes_x11,
-        );
     }
-    // Final fallback: X11 root window. Call the X11-only path explicitly
-    // so we don't re-enter screenshot_display_bytes (which routes back here
-    // on Wayland — would loop forever).
-    crate::capture::screenshot_display_bytes_x11()
 }
 
 /// Logical size of an output whose native mode is `mode` under wl_output
@@ -1535,24 +1561,31 @@ fn checked_shell_helper_capture(
         .then(|| capture().ok_or_else(|| anyhow::anyhow!("GNOME compositor helper capture failed")))
 }
 
-/// The cascade tail: the portal tier, then the X11 root window. A portal
-/// refusal (`Err`) ends the cascade; only an unavailable portal (`Ok(None)`)
-/// falls through to X11.
-fn portal_or_x11(
-    portal: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>,
-    x11: impl FnOnce() -> anyhow::Result<Vec<u8>>,
-) -> anyhow::Result<Vec<u8>> {
-    if let Some(bytes) = portal()? {
-        return Ok(bytes);
+/// The KWin tier. It never runs past the operator's switch, which also keeps a
+/// saved portal Deny: ScreenShot2 doesn't ask the portal, so skipping the switch
+/// would capture a desktop the user refused. A failure falls through to the
+/// tiers below.
+fn kwin_workspace_capture(
+    may_be_kwin: bool,
+    allowed: impl FnOnce() -> bool,
+    capture: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if !may_be_kwin || !allowed() {
+        return None;
     }
-    x11()
+    capture()
+        .inspect_err(|e| tracing::debug!("KWin workspace capture unavailable: {e:#}"))
+        .ok()
 }
 
-/// Per-window capture dispatcher. Kept as the explicit window-capture entry
-/// point for callers outside `get_window_state`; it shares the same fail-closed
-/// Wayland contract as [`screenshot_dispatch`].
-pub fn screenshot_window_dispatch(xid: u64) -> anyhow::Result<Vec<u8>> {
-    screenshot_dispatch(xid)
+/// The portal route: a refusal (`Err`) is terminal; only an unavailable
+/// portal (`Ok(None)`) passes on.
+fn portal_route(portal: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>) -> Outcome<Vec<u8>> {
+    match portal() {
+        Ok(Some(bytes)) => Outcome::Done(bytes),
+        Ok(None) => Outcome::NotApplicable,
+        Err(error) => Outcome::Refused(error),
+    }
 }
 
 // ── Input session helper ─────────────────────────────────────────────────────
@@ -1602,7 +1635,7 @@ fn libei_recovery<T>(
                 tracing::info!(
                     "wlroots virtual-pointer unavailable ({e}); falling back to libei/portal"
                 );
-                return fallback();
+                fallback()
             }
             #[cfg(not(feature = "portal-input"))]
             {
@@ -1740,7 +1773,7 @@ fn pointer_reaches(origin_x: i32, origin_y: i32, w: u32, h: u32, x: i32, y: i32)
 #[derive(Clone, Debug, Default)]
 pub struct DesktopInputSpace {
     snapshot: Option<hyprland::DesktopSnapshot>,
-    kwin_distorted: Option<kwin_layout::DistortedCapture>,
+    kwin_distorted: Option<logical_layout::DistortedCapture>,
 }
 
 impl DesktopInputSpace {
@@ -1757,9 +1790,9 @@ impl DesktopInputSpace {
                 kwin_distorted: None,
             });
         }
-        // KWin input goes through libei, which takes layout coordinates, so it
-        // has no virtual-pointer layout to qualify.
-        let Some(layout) = kwin_desktop_layout()? else {
+        // KWin and Mutter input goes through libei, which takes layout
+        // coordinates, so it has no virtual-pointer layout to qualify.
+        let Some(layout) = logical_desktop_layout()? else {
             return Ok(Self::default());
         };
         Ok(Self {
@@ -1860,21 +1893,21 @@ pub(crate) fn compositor_logical_frame() -> Option<anyhow::Result<(u32, u32)>> {
     if hyprland::is_session() {
         return Some(hyprland::screen_size().map(|(width, height, _scale)| (width, height)));
     }
-    kwin_desktop_layout()
+    logical_desktop_layout()
         .transpose()
         .map(|layout| layout.map(|layout| (layout.frame.width, layout.frame.height)))
 }
 
-/// KWin's desktop layout: its pointer input is logical while its screenshots
-/// are physical, so a screenshot pixel and a pointer coordinate only agree in
-/// this frame. `None` on any other compositor; a KWin that cannot report a
-/// usable layout is an error rather than a silent return to the mismatched
-/// physical frame.
-pub(crate) fn kwin_desktop_layout() -> anyhow::Result<Option<kwin_layout::DesktopLayout>> {
+/// The KWin or GNOME Mutter desktop layout: their pointer input is logical
+/// while their screenshots can be physical, so a screenshot pixel and a
+/// pointer coordinate only agree in this frame. `None` on any other
+/// compositor; one that cannot report a usable layout is an error rather than
+/// a silent return to the mismatched physical frame.
+pub(crate) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
     if !is_wayland() || hyprland::is_session() || niri::is_session() {
         return Ok(None);
     }
-    kwin_layout::desktop_layout()
+    logical_layout::desktop_layout()
 }
 
 /// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`, as
@@ -2669,12 +2702,20 @@ pub fn move_cursor_absolute(window_id: Option<u64>, x: i32, y: i32) -> anyhow::R
     )
 }
 
-/// Warp the cursor to a desktop-frame point (the `get_desktop_state` frame).
-pub fn move_cursor_desktop(space: &DesktopInputSpace, x: i32, y: i32) -> anyhow::Result<()> {
+/// Warp the cursor to a desktop-frame point (the `get_desktop_state` frame),
+/// returning the transport that moved it.
+pub fn move_cursor_desktop(
+    space: &DesktopInputSpace,
+    x: i32,
+    y: i32,
+) -> anyhow::Result<ActionTransport> {
     let (x, y) = space.input_layout(x, y)?;
     with_libei_fallback(
-        || move_cursor_absolute_vptr(None, x, y, Some(space)),
-        || libei_move_absolute(x, y),
+        || {
+            move_cursor_absolute_vptr(None, x, y, Some(space))
+                .map(|()| ActionTransport::LinuxWaylandVirtualPointer)
+        },
+        || libei_move_absolute(x, y).map(|()| ActionTransport::LinuxLibei),
     )
 }
 
@@ -2839,36 +2880,41 @@ pub fn type_text_focused(text: &str) -> anyhow::Result<()> {
     type_into(None, text)
 }
 
+/// [`type_text_focused`] one character at a time, `gap` after each. The whole
+/// text is checked and its line endings made line feeds first, so a character
+/// that can't be typed refuses it with nothing sent, and `\r\n` is one Return.
+pub fn type_text_focused_paced(text: &str, gap: std::time::Duration) -> anyhow::Result<()> {
+    let text = text_keys::typable_text(text)?;
+    let total = text.chars().count();
+    let mut buf = [0u8; 4];
+    for (done, ch) in text.chars().enumerate() {
+        match type_into(None, ch.encode_utf8(&mut buf)) {
+            Err(error) if done > 0 => return Err(stopped_after(done, total, &error)),
+            result => result?,
+        }
+        std::thread::sleep(gap);
+    }
+    Ok(())
+}
+
+/// A stop after `done` characters went out. A refusal of the next one loses its
+/// claim that nothing was typed, which held only for that character.
+fn stopped_after(done: usize, total: usize, error: &anyhow::Error) -> anyhow::Error {
+    let detail = format!("{error:#}");
+    let detail = detail
+        .strip_suffix(text_keys::NOTHING_TYPED)
+        .map_or(detail.as_str(), |rest| rest.trim_end_matches("; "));
+    anyhow::anyhow!("type_text stopped after {done} of {total} characters: {detail}")
+}
+
 /// [`type_text`] into `window`, activated first, or [`type_text_focused`].
 fn type_into(window: Option<u64>, text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
+    let text = &*text_keys::typable_text(text)?;
     window.map_or(Ok(()), activate_window_for_input)?;
-    if niri::is_session() {
-        return niri::keyboard::type_text(window.or_else(niri_expected_window), text);
-    }
-    // Lead with a no-op Shift_L tap: on a freshly-focused window under a headless
-    // seat (notably sway), the compositor needs the first virtual-keyboard event
-    // to wire up keyboard routing, and that first key is dropped. Sacrificing a
-    // modifier tap (no character) absorbs the drop so the real text lands intact;
-    // it's harmless where routing is already live (labwc).
-    let result = wtype_output(&["-k", "Shift_L", "--", text]);
-    match result {
-        Ok(out) if out.status.success() => Ok(()),
-        // `wtype` relies on `zwp_virtual_keyboard_v1`, which KWin/Plasma and
-        // Mutter/GNOME don't implement (and the binary may be missing wtype
-        // entirely). On a portal-input build, route typing through libei's
-        // `ei_text` interface instead. See #1982.
-        other => with_wtype_libei_fallback(
-            || {
-                libei_wait_keyboard_ready()?;
-                window.map_or(Ok(()), activate_window_for_input)?;
-                libei_type_text(text)
-            },
-            other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
-        ),
-    }
+    crate::routes::routes().type_text(window, text)
 }
 
 /// Type text and press one key while an outer exact-container focus guard is
@@ -2876,6 +2922,7 @@ fn type_into(window: Option<u64>, text: &str) -> anyhow::Result<()> {
 /// headless wlroots seat dropping the first event from a second `wtype`
 /// process after the text has landed.
 pub fn type_text_then_key_focused(text: &str, key: &str) -> anyhow::Result<()> {
+    let text = &*text_keys::typable_text(text)?;
     let keysym = key_to_keysym(key);
     if niri::is_session() {
         niri::keyboard::type_text(niri_expected_window(), text)?;
@@ -2912,35 +2959,13 @@ pub fn press_key(window_id: u64, key: &str) -> anyhow::Result<()> {
 
 /// Press one key while an outer exact-container focus guard is active.
 pub fn press_key_focused(key: &str) -> anyhow::Result<()> {
-    if is_inject_mode() {
-        let (pid, window_id) = inject_focused_target()?;
-        return inject_press_key(pid, window_id, key);
-    }
     press_into(None, key)
 }
 
 /// [`press_key`] into `window`, activated first, or [`press_key_focused`].
 fn press_into(window: Option<u64>, key: &str) -> anyhow::Result<()> {
     window.map_or(Ok(()), activate_window_for_input)?;
-    let keysym = key_to_keysym(key);
-    if niri::is_session() {
-        return niri::keyboard::press(window.or_else(niri_expected_window), &[], &keysym);
-    }
-    // Keep the sacrificial modifier and requested key in one virtual-keyboard
-    // lifetime. Starting a second wtype process creates a fresh protocol object,
-    // causing headless seats to drop the requested key as their first event.
-    let result = wtype_output(&["-k", "Shift_L", "-k", keysym.as_str()]);
-    match result {
-        Ok(out) if out.status.success() => Ok(()),
-        other => with_wtype_libei_fallback(
-            || {
-                libei_wait_keyboard_ready()?;
-                window.map_or(Ok(()), activate_window_for_input)?;
-                libei_press_key(key)
-            },
-            other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
-        ),
-    }
+    crate::routes::routes().press_key(window, key)
 }
 
 /// Press a key combination (modifiers + final key) via `wtype`. Each modifier
@@ -2954,49 +2979,158 @@ pub fn hotkey(window_id: u64, keys: &[String]) -> anyhow::Result<()> {
 
 /// Send a chord while an outer exact-container focus guard is active.
 pub fn hotkey_focused(keys: &[String]) -> anyhow::Result<()> {
-    if is_inject_mode() {
-        let (pid, window_id) = inject_focused_target()?;
-        return inject_hotkey(pid, window_id, keys);
-    }
     chord_into(None, keys)
 }
 
 /// [`hotkey`] into `window`, activated first, or [`hotkey_focused`].
 fn chord_into(window: Option<u64>, keys: &[String]) -> anyhow::Result<()> {
     window.map_or(Ok(()), activate_window_for_input)?;
-    let (mods, final_key) = partition_modifiers(keys)?;
-    if niri::is_session() {
-        let expected = window.or_else(niri_expected_window);
-        return niri::keyboard::press(expected, &mods, &chord_keysym(&final_key));
-    }
-    if let Ok(()) = virtual_keyboard::hotkey(&mods, &final_key) {
-        return Ok(());
-    }
-    let keysym = key_to_keysym(&final_key);
-    let args = wtype_hotkey_args(&mods, &keysym);
-    let result = wtype_output(&args);
-    match result {
-        Ok(out) if out.status.success() => Ok(()),
-        other => {
-            let stderr = other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned());
-            #[cfg(feature = "portal-input")]
-            {
-                return with_wtype_libei_fallback(
-                    || {
-                        libei::wait_keyboard_ready()?;
-                        window.map_or(Ok(()), activate_window_for_input)?;
-                        libei_hotkey(&mods, &final_key)
-                    },
-                    stderr,
-                );
+    crate::routes::routes().hotkey(window, keys)
+}
+
+impl KeyboardRoute {
+    /// Type `text` on this route.
+    pub(crate) fn type_text(self, window: Option<u64>, text: &str) -> Outcome<()> {
+        match self {
+            KeyboardRoute::Injected | KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
+            KeyboardRoute::Niri => {
+                if !niri::is_session() {
+                    return Outcome::NotApplicable;
+                }
+                niri::keyboard::type_text(window.or_else(niri_expected_window), text).into()
             }
-            #[cfg(not(feature = "portal-input"))]
-            {
-                anyhow::bail!(
-                    "wtype {} failed: {}",
-                    args.join(" "),
-                    stderr.unwrap_or_else(|_| "wtype unavailable".into())
-                );
+            KeyboardRoute::Wtype => {
+                // Lead with a no-op Shift_L tap: on a freshly-focused window under a headless
+                // seat (notably sway), the compositor needs the first virtual-keyboard event
+                // to wire up keyboard routing, and that first key is dropped. Sacrificing a
+                // modifier tap (no character) absorbs the drop so the real text lands intact;
+                // it's harmless where routing is already live (labwc).
+                let result = wtype_output(&["-k", "Shift_L", "--", text]);
+                match result {
+                    Ok(out) if out.status.success() => Outcome::Done(()),
+                    // `wtype` relies on `zwp_virtual_keyboard_v1`, which KWin/Plasma and
+                    // Mutter/GNOME don't implement (and the binary may be missing wtype
+                    // entirely). On a portal-input build, route typing through libei's
+                    // `ei_text` interface instead. See #1982.
+                    other => with_wtype_libei_fallback(
+                        || {
+                            libei_wait_keyboard_ready()?;
+                            window.map_or(Ok(()), activate_window_for_input)?;
+                            libei_type_text(text)
+                        },
+                        other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
+                    )
+                    .into(),
+                }
+            }
+        }
+    }
+
+    /// Press one key on this route.
+    pub(crate) fn press_key(self, window: Option<u64>, key: &str) -> Outcome<()> {
+        match self {
+            KeyboardRoute::Injected => {
+                if window.is_some() || !is_inject_mode() {
+                    return Outcome::NotApplicable;
+                }
+                inject_focused_target()
+                    .and_then(|(pid, window_id)| inject_press_key(pid, window_id, key))
+                    .into()
+            }
+            KeyboardRoute::Niri => {
+                if !niri::is_session() {
+                    return Outcome::NotApplicable;
+                }
+                let keysym = key_to_keysym(key);
+                niri::keyboard::press(window.or_else(niri_expected_window), &[], &keysym).into()
+            }
+            KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
+            KeyboardRoute::Wtype => {
+                let keysym = key_to_keysym(key);
+                // Keep the sacrificial modifier and requested key in one virtual-keyboard
+                // lifetime. Starting a second wtype process creates a fresh protocol object,
+                // causing headless seats to drop the requested key as their first event.
+                let result = wtype_output(&["-k", "Shift_L", "-k", keysym.as_str()]);
+                match result {
+                    Ok(out) if out.status.success() => Outcome::Done(()),
+                    other => with_wtype_libei_fallback(
+                        || {
+                            libei_wait_keyboard_ready()?;
+                            window.map_or(Ok(()), activate_window_for_input)?;
+                            libei_press_key(key)
+                        },
+                        other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
+                    )
+                    .into(),
+                }
+            }
+        }
+    }
+
+    /// Press the chord `keys` on this route. A chord with no final key is
+    /// refused by the first route past the injected one.
+    pub(crate) fn hotkey(self, window: Option<u64>, keys: &[String]) -> Outcome<()> {
+        match self {
+            KeyboardRoute::Injected => {
+                if window.is_some() || !is_inject_mode() {
+                    return Outcome::NotApplicable;
+                }
+                inject_focused_target()
+                    .and_then(|(pid, window_id)| inject_hotkey(pid, window_id, keys))
+                    .into()
+            }
+            route => match partition_modifiers(keys) {
+                Ok((mods, final_key)) => route.chord(window, &mods, &final_key),
+                Err(error) => Outcome::Refused(error),
+            },
+        }
+    }
+
+    /// Press `mods` with `final_key` on this route.
+    fn chord(self, window: Option<u64>, mods: &[String], final_key: &str) -> Outcome<()> {
+        match self {
+            KeyboardRoute::Injected => Outcome::NotApplicable,
+            KeyboardRoute::Niri => {
+                if !niri::is_session() {
+                    return Outcome::NotApplicable;
+                }
+                let expected = window.or_else(niri_expected_window);
+                niri::keyboard::press(expected, mods, &chord_keysym(final_key)).into()
+            }
+            KeyboardRoute::VirtualKeyboard => match virtual_keyboard::hotkey(mods, final_key) {
+                Ok(()) => Outcome::Done(()),
+                Err(_) => Outcome::NotApplicable,
+            },
+            KeyboardRoute::Wtype => {
+                let keysym = key_to_keysym(final_key);
+                let args = wtype_hotkey_args(mods, &keysym);
+                let result = wtype_output(&args);
+                match result {
+                    Ok(out) if out.status.success() => Outcome::Done(()),
+                    other => {
+                        let stderr = other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned());
+                        #[cfg(feature = "portal-input")]
+                        {
+                            with_wtype_libei_fallback(
+                                || {
+                                    libei::wait_keyboard_ready()?;
+                                    window.map_or(Ok(()), activate_window_for_input)?;
+                                    libei_hotkey(mods, final_key)
+                                },
+                                stderr,
+                            )
+                            .into()
+                        }
+                        #[cfg(not(feature = "portal-input"))]
+                        {
+                            Outcome::Refused(anyhow::anyhow!(
+                                "wtype {} failed: {}",
+                                args.join(" "),
+                                stderr.unwrap_or_else(|_| "wtype unavailable".into())
+                            ))
+                        }
+                    }
+                }
             }
         }
     }
@@ -3318,6 +3452,19 @@ fn libei_drag(
     Ok(())
 }
 
+/// The time the input route may spend between the parts of `text`, at most.
+pub(crate) fn text_pacing(text: &str) -> std::time::Duration {
+    #[cfg(feature = "portal-input")]
+    {
+        libei::text_pacing(text)
+    }
+    #[cfg(not(feature = "portal-input"))]
+    {
+        let _ = text;
+        std::time::Duration::ZERO
+    }
+}
+
 #[cfg(feature = "portal-input")]
 fn libei_type_text(text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
@@ -3538,40 +3685,34 @@ fn inject_focused_target() -> anyhow::Result<(u32, u64)> {
         })
 }
 
+fn inject_scroll_axis(direction: &str) -> anyhow::Result<(u32, f64)> {
+    match direction.to_ascii_lowercase().as_str() {
+        "up" => Ok((0, -15.0)),
+        "down" | "page" => Ok((0, 15.0)),
+        "left" => Ok((1, -15.0)),
+        "right" => Ok((1, 15.0)),
+        _ => anyhow::bail!("unsupported cua-compositor scroll direction {direction:?}"),
+    }
+}
+
+/// Desktop wheel lines for the nested compositor. The compositor hit-tests
+/// the point against its scene, the same as a desktop click; AT-SPI has no
+/// stacking order for this compositor, so the driver must not pick a window.
+fn inject_scroll_desktop_lines(
+    x: i32,
+    y: i32,
+    direction: &str,
+    amount: u32,
+) -> anyhow::Result<Vec<String>> {
+    let (axis, value) = inject_scroll_axis(direction)?;
+    Ok(vec![
+        format!("e {x} {y} {axis} {value:.1}");
+        amount.max(1) as usize
+    ])
+}
+
 fn inject_scroll_desktop(x: i32, y: i32, direction: &str, amount: u32) -> anyhow::Result<()> {
-    let windows = crate::atspi::list_windows(None);
-    let target = windows
-        .iter()
-        .filter(|window| {
-            window.is_on_screen
-                && x >= window.x
-                && y >= window.y
-                && x < window.x.saturating_add(window.width as i32)
-                && y < window.y.saturating_add(window.height as i32)
-        })
-        .max_by_key(|window| window.z_index.unwrap_or_default())
-        .or_else(|| {
-            let (pid, _) = inject_focused_target().ok()?;
-            windows.iter().find(|window| window.pid == Some(pid))
-        })
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "foreground_unavailable: no cua-compositor window contains desktop point ({x},{y})"
-            )
-        })?;
-    let pid = target.pid.ok_or_else(|| {
-        anyhow::anyhow!(
-            "foreground_unavailable: desktop point ({x},{y}) resolved to a window without a pid"
-        )
-    })?;
-    inject_scroll(
-        pid,
-        target.xid,
-        f64::from(x.saturating_sub(target.x)),
-        f64::from(y.saturating_sub(target.y)),
-        direction,
-        amount,
-    )
+    inject_send(&inject_scroll_desktop_lines(x, y, direction, amount)?)
 }
 
 /// Reject any character the nested compositor cannot type before it reaches the
@@ -3745,13 +3886,38 @@ fn inject_send(lines: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn parse_inject_geometry(line: &str) -> anyhow::Result<((i32, i32), (i32, i32))> {
+/// One `g <pid>` reply from the nested compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InjectGeometry {
+    /// Rebases AT-SPI `Window` coordinates into output coordinates.
+    accessibility_offset: (i32, i32),
+    /// Top-left of the window's root surface in the output.
+    origin: (i32, i32),
+    /// The xdg window geometry size. GTK's AT-SPI frame also counts its
+    /// client-side shadow, so only this size matches the captured window.
+    /// Compositor builds that predate it omit it.
+    size: Option<(u32, u32)>,
+}
+
+fn parse_inject_geometry(line: &str) -> anyhow::Result<InjectGeometry> {
     let fields = line.split_whitespace().collect::<Vec<_>>();
-    if fields.len() == 5 && fields[0] == "geometry" {
-        return Ok((
-            (fields[1].parse()?, fields[2].parse()?),
-            (fields[3].parse()?, fields[4].parse()?),
-        ));
+    if fields.first() == Some(&"geometry") && matches!(fields.len(), 5 | 7) {
+        let size = match fields.get(5..7) {
+            Some([width, height]) => {
+                let size: (u32, u32) = (width.parse()?, height.parse()?);
+                anyhow::ensure!(
+                    size.0 > 0 && size.1 > 0,
+                    "cua-compositor reported an empty window geometry"
+                );
+                Some(size)
+            }
+            _ => None,
+        };
+        return Ok(InjectGeometry {
+            accessibility_offset: (fields[1].parse()?, fields[2].parse()?),
+            origin: (fields[3].parse()?, fields[4].parse()?),
+            size,
+        });
     }
     if let Some(reason) = line.trim().strip_prefix("err") {
         anyhow::bail!("cua-compositor geometry query failed: {}", reason.trim());
@@ -3762,28 +3928,30 @@ fn parse_inject_geometry(line: &str) -> anyhow::Result<((i32, i32), (i32, i32))>
     )
 }
 
+fn inject_geometry(pid: u32) -> Option<InjectGeometry> {
+    if !is_inject_mode() || pid == 0 {
+        return None;
+    }
+    let replies = inject_exchange(&[format!("g {pid}")]).ok()?;
+    replies
+        .first()
+        .and_then(|line| parse_inject_geometry(line).ok())
+}
+
 /// Return the offset that rebases native Wayland accessibility coordinates into
 /// the nested compositor's root-surface/output coordinate space.
 pub fn inject_accessibility_offset(pid: u32) -> Option<(i32, i32)> {
-    if !is_inject_mode() || pid == 0 {
-        return None;
-    }
-    let replies = inject_exchange(&[format!("g {pid}")]).ok()?;
-    replies
-        .first()
-        .and_then(|line| parse_inject_geometry(line).ok())
-        .map(|geometry| geometry.0)
+    inject_geometry(pid).map(|geometry| geometry.accessibility_offset)
 }
 
-fn inject_window_origin(pid: u32) -> Option<(i32, i32)> {
-    if !is_inject_mode() || pid == 0 {
-        return None;
+/// Replace an AT-SPI window rectangle with the one the nested compositor
+/// places and captures.
+fn apply_inject_geometry(window: &mut WindowInfo, geometry: InjectGeometry) {
+    (window.x, window.y) = geometry.origin;
+    if let Some((width, height)) = geometry.size {
+        window.width = width;
+        window.height = height;
     }
-    let replies = inject_exchange(&[format!("g {pid}")]).ok()?;
-    replies
-        .first()
-        .and_then(|line| parse_inject_geometry(line).ok())
-        .map(|geometry| geometry.1)
 }
 
 /// Resolve a window_id to its xdg app_id via the stable identity registry that
@@ -3918,13 +4086,7 @@ pub fn inject_scroll(
     amount: u32,
 ) -> anyhow::Result<()> {
     let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    let (axis, value) = match direction.to_ascii_lowercase().as_str() {
-        "up" => (0, -15.0),
-        "down" | "page" => (0, 15.0),
-        "left" => (1, -15.0),
-        "right" => (1, 15.0),
-        _ => anyhow::bail!("unsupported cua-compositor scroll direction {direction:?}"),
-    };
+    let (axis, value) = inject_scroll_axis(direction)?;
     let mut lines = vec![format!("m {app} 0 {x:.1} {y:.1}")];
     lines.extend((0..amount.max(1)).map(|_| format!("a {app} 0 {axis} {value:.1}")));
     inject_send(&lines)
@@ -4087,9 +4249,8 @@ fn wayland_atspi_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     if is_inject_mode() {
         for window in &mut windows {
             if let Some(pid) = window.pid {
-                if let Some((window_x, window_y)) = inject_window_origin(pid) {
-                    window.x = window_x;
-                    window.y = window_y;
+                if let Some(geometry) = inject_geometry(pid) {
+                    apply_inject_geometry(window, geometry);
                 }
             }
         }
@@ -4124,6 +4285,35 @@ fn niri_window_info(window: niri::Window) -> WindowInfo {
     }
 }
 
+/// Windows listed through ext-foreign-toplevel-list when the compositor can
+/// also copy each one by its handle. Sway keeps its IPC-attested container
+/// ids and the cua compositor its own targets, so neither switches.
+fn ext_capture_listing() -> Option<Vec<WindowInfo>> {
+    if is_inject_mode() || sway_ipc::list_windows().is_some() {
+        return None;
+    }
+    let windows = match ext_toplevel::list_capturable_windows() {
+        Ok(windows) => windows?,
+        Err(error) => {
+            tracing::debug!("ext toplevel capture listing unavailable: {error:#}");
+            return None;
+        }
+    };
+    // wlroots activation still resolves a window by title and app_id.
+    for window in &windows {
+        remember_identity(
+            window.xid,
+            &Toplevel {
+                title: window.title.clone(),
+                app_id: window.app_name.clone(),
+                closed: false,
+                activated: false,
+            },
+        );
+    }
+    (!windows.is_empty()).then_some(windows)
+}
+
 fn apply_pid_filter(mut windows: Vec<WindowInfo>, filter_pid: Option<u32>) -> Vec<WindowInfo> {
     if let Some(pid) = filter_pid {
         windows.retain(|window| window.pid == Some(pid));
@@ -4133,7 +4323,7 @@ fn apply_pid_filter(mut windows: Vec<WindowInfo>, filter_pid: Option<u32>) -> Ve
 
 /// Window-enumeration dispatcher: native Wayland when available, else X11.
 pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
-    if wayland_enabled() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    if is_wayland() {
         if hyprland::is_session() {
             // Hyprland IPC already attests PID and full native identity. A
             // foreign-toplevel title join only makes that identity weaker.
@@ -4191,21 +4381,26 @@ pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
         if let Some(ws) = kwin_helper::list_window_infos() {
             return listed_windows(apply_pid_filter(ws, filter_pid));
         }
-        // Prefer the richer wlroots protocol when no trusted KWin helper is available.
-        // only consulted when wlroots yields no windows (including when its
-        // manager global is absent).
-        let native = match list_windows() {
-            Ok(ws) if !ws.is_empty() => Ok(enrich_native_windows(
-                ws,
-                wayland_atspi_windows(filter_pid),
-                is_inject_mode(),
-            )),
-            Ok(_) => ext_toplevel::list_windows(),
-            Err(wlr_error) => ext_toplevel::list_windows().map_err(|ext_error| {
-                anyhow::anyhow!(
-                    "wlr provider failed ({wlr_error}); ext provider failed ({ext_error})"
-                )
-            }),
+        // A compositor that copies toplevels by their ext handle gets ext
+        // window_ids, so window capture names the exact toplevel (#5327).
+        // Otherwise prefer the richer wlroots protocol; ext-foreign-toplevel
+        // is then only consulted when wlroots yields no windows (including
+        // when its manager global is absent).
+        let native = match ext_capture_listing() {
+            Some(ws) => Ok(ws),
+            None => match list_windows() {
+                Ok(ws) if !ws.is_empty() => Ok(enrich_native_windows(
+                    ws,
+                    wayland_atspi_windows(filter_pid),
+                    is_inject_mode(),
+                )),
+                Ok(_) => ext_toplevel::list_windows(),
+                Err(wlr_error) => ext_toplevel::list_windows().map_err(|ext_error| {
+                    anyhow::anyhow!(
+                        "wlr provider failed ({wlr_error}); ext provider failed ({ext_error})"
+                    )
+                }),
+            },
         };
         match native {
             Ok(ws) if !ws.is_empty() => {
@@ -4263,7 +4458,7 @@ pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     // the rare app owning BOTH an XWayland window and a separate native-Wayland
     // toplevel would list only the XWayland one.
     let mut ws = crate::x11::list_windows(filter_pid);
-    if wayland_enabled() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    if is_wayland() {
         let seen: std::collections::HashSet<u32> = ws.iter().filter_map(|w| w.pid).collect();
         // A specific pid already resolved via X11 needs no AT-SPI walk (a full
         // D-Bus enumeration of every registered app): it can only add duplicates.
@@ -4341,9 +4536,8 @@ fn enrich_native_windows(
         }
         if adopt_atspi_ids {
             if let Some(pid) = candidate.pid {
-                if let Some((window_x, window_y)) = inject_window_origin(pid) {
-                    window.x = window_x;
-                    window.y = window_y;
+                if let Some(geometry) = inject_geometry(pid) {
+                    apply_inject_geometry(window, geometry);
                 }
             }
         }
@@ -4555,6 +4749,28 @@ mod output_transform_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Paced text is refused whole, as unpaced text is, so a retry can't type
+    /// its start twice.
+    #[test]
+    fn paced_text_with_a_late_control_character_types_nothing() {
+        let error = super::type_text_focused_paced("abc\u{8}", std::time::Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "foreground_unavailable: control character U+0008 cannot be typed; nothing was typed"
+        );
+    }
+
+    #[test]
+    fn a_refusal_after_some_text_went_out_does_not_say_nothing_was_typed() {
+        let refusal = super::text_keys::refused("no keyboard for a line break");
+        assert_eq!(
+            super::stopped_after(1, 2, &refusal).to_string(),
+            "type_text stopped after 1 of 2 characters: foreground_unavailable: no keyboard for a line break"
+        );
+    }
+
     /// A point past the pointer space is clamped onto another pixel; the
     /// niri gate must see that rather than admit the clamped point.
     #[test]
@@ -5150,11 +5366,9 @@ mod tests {
     }
 
     #[test]
-    fn wayland_window_capture_fails_closed_without_using_x11_pixels() {
+    fn unproven_wayland_geometry_fails_closed_before_capture() {
         let display_called = std::cell::Cell::new(false);
-        let x11_called = std::cell::Cell::new(false);
-        let error = screenshot_window_bytes_with_dispatch(
-            true,
+        let error = crop_attested_window(
             0x2962,
             |xid| {
                 Err(surface_identity_unproven(
@@ -5166,36 +5380,46 @@ mod tests {
                 display_called.set(true);
                 Ok(vec![9, 9, 9])
             },
-            |_| {
-                x11_called.set(true);
-                Ok(vec![1, 2, 3])
-            },
         )
         .expect_err("Wayland output pixels cannot prove a window surface");
 
         assert!(is_surface_identity_unproven(&error));
         assert!(error.to_string().contains("window 10594"));
         assert!(!display_called.get());
-        assert!(!x11_called.get());
     }
 
     #[test]
-    fn x11_window_capture_keeps_the_existing_per_window_path() {
-        let captured_xid = std::cell::Cell::new(None);
-        let bytes = screenshot_window_bytes_with_dispatch(
-            false,
-            42,
-            |_| panic!("X11 must not resolve a Wayland crop"),
-            || panic!("X11 must not capture the Wayland output"),
-            |xid| {
-                captured_xid.set(Some(xid));
-                Ok(vec![1, 2, 3])
-            },
-        )
-        .expect("X11 per-window capture should remain available");
-
-        assert_eq!(captured_xid.get(), Some(42));
-        assert_eq!(bytes, vec![1, 2, 3]);
+    fn gnome_window_capture_refuses_helpers_below_api_9() {
+        for (api, loaded) in [
+            (Some(8), "the loaded GNOME helper is API 8;"),
+            (
+                None,
+                "the loaded GNOME helper did not report its API version;",
+            ),
+        ] {
+            let error =
+                gnome_window_capture(0x2962, shell_helper::WindowCapture::HelperTooOld { api })
+                    .expect("an older helper must not fall through to another route")
+                    .expect_err("an older helper has no per-window capture");
+            assert!(is_surface_identity_unproven(&error));
+            let message = error.to_string();
+            assert!(message.contains(loaded), "{message}");
+            assert!(message.contains("needs API 9 or newer"), "{message}");
+            assert!(
+                message.contains("Re-run the Cua Driver installer, then log out and back in"),
+                "{message}"
+            );
+        }
+        let refused = gnome_window_capture(0x2962, shell_helper::WindowCapture::Unavailable)
+            .expect("a refused capture must not fall through to another route")
+            .expect_err("a refused capture has no image");
+        assert!(is_surface_identity_unproven(&refused));
+        assert_eq!(
+            gnome_window_capture(0x2962, shell_helper::WindowCapture::Png(vec![1]))
+                .map(Result::unwrap),
+            Some(vec![1])
+        );
+        assert!(gnome_window_capture(0x2962, shell_helper::WindowCapture::NoHelper).is_none());
     }
 
     #[test]
@@ -5233,8 +5457,7 @@ mod tests {
         source
             .write_to(&mut encoded, image::ImageFormat::Png)
             .expect("encode fixture PNG");
-        let cropped = screenshot_window_bytes_with_dispatch(
-            true,
+        let cropped = crop_attested_window(
             42,
             |_| {
                 Ok(WaylandWindowCrop {
@@ -5245,11 +5468,43 @@ mod tests {
                 })
             },
             || Ok(encoded.into_inner()),
-            |_| panic!("Wayland must not use the X11 capture path"),
         )
         .expect("visible compositor-attested Wayland surface should capture");
         let decoded = image::load_from_memory(&cropped).expect("decode cropped PNG");
         assert_eq!((decoded.width(), decoded.height()), (3, 4));
+    }
+
+    #[test]
+    fn ext_toplevel_window_capture_returns_the_toplevel_copy_without_a_crop() {
+        let Outcome::Done(bytes) = ext_toplevel_window(0xF000_0000, Some(Ok(vec![7, 7, 7]))) else {
+            panic!("an ext-listed window should capture through its toplevel source");
+        };
+        assert_eq!(bytes, vec![7, 7, 7]);
+        assert!(
+            matches!(ext_toplevel_window(0x2962, None), Outcome::NotApplicable),
+            "a window not listed through ext-foreign-toplevel-list takes the next route"
+        );
+    }
+
+    #[test]
+    fn refused_ext_toplevel_copy_fails_closed_naming_the_cause() {
+        let Outcome::Refused(error) = ext_toplevel_window(
+            0xF000_0000,
+            Some(Err(anyhow::anyhow!(
+                "compositor does not expose \
+                 ext_foreign_toplevel_image_capture_source_manager_v1"
+            ))),
+        ) else {
+            panic!("a refused toplevel copy must not fall back to a crop");
+        };
+
+        assert!(is_surface_identity_unproven(&error));
+        assert_eq!(
+            error.to_string(),
+            "surface_identity_unproven: Wayland capture cannot prove pixels belong to window \
+             4026531840: ext toplevel capture: compositor does not expose \
+             ext_foreign_toplevel_image_capture_source_manager_v1"
+        );
     }
 
     #[test]
@@ -5283,6 +5538,23 @@ mod tests {
     }
 
     #[test]
+    fn kwin_desktop_capture_runs_only_on_kwin_with_the_switch_on() {
+        let unasked = || -> bool { panic!("the switch is not read") };
+        let uncaptured = || -> anyhow::Result<Vec<u8>> { panic!("KWin is not asked") };
+        assert_eq!(kwin_workspace_capture(false, unasked, uncaptured), None);
+        // Off, or on with a saved portal Deny: the portal tier decides.
+        assert_eq!(kwin_workspace_capture(true, || false, uncaptured), None);
+        let shot = || Ok(b"kwin".to_vec());
+        assert_eq!(
+            kwin_workspace_capture(true, || true, shot),
+            Some(b"kwin".to_vec())
+        );
+        // A KWin that refuses leaves the rest of the cascade to run.
+        let refused = || anyhow::bail!("not authorized");
+        assert_eq!(kwin_workspace_capture(true, || true, refused), None);
+    }
+
+    #[test]
     fn unavailable_shell_helper_does_not_attempt_capture() {
         let called = std::cell::Cell::new(false);
         let result = checked_shell_helper_capture(false, || {
@@ -5293,7 +5565,7 @@ mod tests {
         assert!(!called.get());
     }
 
-    /// Run the display cascade's portal-then-X11 tail with a portal request
+    /// Run the display routes' portal-then-X11 tail with a portal request
     /// that resolves to `outcome`, reporting whether X11 was captured. The
     /// refusal contract is owned by `tests/portal_screenshot_cascade.rs`,
     /// which drives the public capture path against a portal on D-Bus.
@@ -5305,16 +5577,22 @@ mod tests {
             .build()
             .unwrap();
         let x11_called = std::cell::Cell::new(false);
-        let result = portal_or_x11(
-            || {
-                rt.block_on(portal_screenshot::request_outcome(
-                    async { outcome },
-                    portal_screenshot::SCREENSHOT_TIMEOUT,
-                ))
-            },
-            || {
-                x11_called.set(true);
-                Ok(b"x11-root".to_vec())
+        let mut outcome = Some(outcome);
+        let result = crate::routes::first_route(
+            "display capture",
+            &[DisplayRoute::Portal, DisplayRoute::X11Root],
+            |route| match route {
+                DisplayRoute::Portal => portal_route(|| {
+                    rt.block_on(portal_screenshot::request_outcome(
+                        async { outcome.take().expect("one portal request") },
+                        portal_screenshot::SCREENSHOT_TIMEOUT,
+                    ))
+                }),
+                DisplayRoute::X11Root => {
+                    x11_called.set(true);
+                    Outcome::Done(b"x11-root".to_vec())
+                }
+                other => panic!("{other:?} is not in the tail"),
             },
         );
         (result, x11_called.get())
@@ -5431,6 +5709,59 @@ mod tests {
     }
 
     #[test]
+    fn compositor_geometry_replaces_the_shadowed_accessibility_frame() {
+        // GTK3's accessible frame on cua-compositor counts its 26x23 px
+        // client-side shadow; the compositor places and captures 560x757.
+        let mut window = WindowInfo {
+            xid: 1,
+            pid: Some(7),
+            app_name: "main.py".into(),
+            title: "CuaTestHarness GTK3".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 612,
+            height: 809,
+        };
+        let reply = parse_inject_geometry("geometry -26 -23 0 0 560 757").unwrap();
+        apply_inject_geometry(&mut window, reply);
+        assert_eq!(
+            (window.x, window.y, window.width, window.height),
+            (0, 0, 560, 757)
+        );
+
+        let older = parse_inject_geometry("geometry -26 -23 40 50").unwrap();
+        apply_inject_geometry(&mut window, older);
+        assert_eq!(
+            (window.x, window.y, window.width, window.height),
+            (40, 50, 560, 757)
+        );
+    }
+
+    #[test]
+    fn desktop_scroll_sends_one_compositor_hit_tested_wheel_line_per_tick() {
+        assert_eq!(
+            inject_scroll_desktop_lines(118, 740, "down", 3).unwrap(),
+            vec!["e 118 740 0 15.0"; 3]
+        );
+        assert_eq!(
+            inject_scroll_desktop_lines(5, 6, "LEFT", 0).unwrap(),
+            vec!["e 5 6 1 -15.0"]
+        );
+        assert_eq!(
+            inject_scroll_desktop_lines(5, 6, "up", 1).unwrap(),
+            vec!["e 5 6 0 -15.0"]
+        );
+        assert_eq!(
+            inject_scroll_desktop_lines(5, 6, "diagonal", 1)
+                .unwrap_err()
+                .to_string(),
+            "unsupported cua-compositor scroll direction \"diagonal\""
+        );
+    }
+
+    #[test]
     fn hello_reply_parses_exact_banner_and_rejects_mismatch() {
         parse_inject_hello("cua-inject v1\n").expect("verbatim banner is accepted");
         parse_inject_hello("  cua-inject v1  ").expect("surrounding whitespace is tolerated");
@@ -5453,9 +5784,24 @@ mod tests {
     fn geometry_reply_is_strict_and_signed() {
         assert_eq!(
             parse_inject_geometry("geometry -4 23 10 20\n").unwrap(),
-            ((-4, 23), (10, 20))
+            InjectGeometry {
+                accessibility_offset: (-4, 23),
+                origin: (10, 20),
+                size: None,
+            }
+        );
+        assert_eq!(
+            parse_inject_geometry("geometry -26 -23 0 0 560 757").unwrap(),
+            InjectGeometry {
+                accessibility_offset: (-26, -23),
+                origin: (0, 0),
+                size: Some((560, 757)),
+            }
         );
         assert!(parse_inject_geometry("geometry 1").is_err());
+        assert!(parse_inject_geometry("geometry -26 -23 0 0 560").is_err());
+        assert!(parse_inject_geometry("geometry -26 -23 0 0 0 757").is_err());
+        assert!(parse_inject_geometry("geometry -26 -23 0 0 -560 757").is_err());
         assert!(parse_inject_geometry("err target-not-found").is_err());
         assert!(parse_inject_geometry("ok").is_err());
     }

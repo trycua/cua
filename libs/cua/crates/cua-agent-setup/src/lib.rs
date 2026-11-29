@@ -206,20 +206,20 @@ impl HostEnv {
             let appdata = self
                 .var("APPDATA")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| self.home.join("AppData/Roaming"));
+                .unwrap_or_else(|| join_rel(&self.home, "AppData/Roaming"));
             vec![
-                self.home.join(".local/bin"),
+                join_rel(&self.home, ".local/bin"),
                 appdata.join("npm"),
-                self.home.join(".bun/bin"),
-                self.home.join(".cargo/bin"),
+                join_rel(&self.home, ".bun/bin"),
+                join_rel(&self.home, ".cargo/bin"),
             ]
         } else {
             vec![
-                self.home.join(".local/bin"),
-                self.home.join(".claude/local"),
-                self.home.join(".npm-global/bin"),
-                self.home.join(".bun/bin"),
-                self.home.join(".cargo/bin"),
+                join_rel(&self.home, ".local/bin"),
+                join_rel(&self.home, ".claude/local"),
+                join_rel(&self.home, ".npm-global/bin"),
+                join_rel(&self.home, ".bun/bin"),
+                join_rel(&self.home, ".cargo/bin"),
                 PathBuf::from("/opt/homebrew/bin"),
                 PathBuf::from("/usr/local/bin"),
             ]
@@ -339,6 +339,15 @@ impl HostEnv {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.home.join(self.channel.home_dir_name()))
     }
+}
+
+/// `base` plus a `/`-separated relative path, one component at a time, so
+/// the result uses the platform separator throughout. (`home.join("a/b")`
+/// on Windows leaves a mixed `home\a/b`, which then shows up in configs.)
+pub(crate) fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut p = base.to_path_buf();
+    p.extend(rel.split('/').filter(|c| !c.is_empty()));
+    p
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -1148,6 +1157,26 @@ impl AgentSetup {
 
     /// Configures `server` in the MCP config of each of `agents`.
     pub fn configure_mcp(&self, agents: &[String], server: &McpServer) -> Result<Vec<Outcome>> {
+        self.write_mcp(agents, server, true)
+    }
+
+    /// [`Self::configure_mcp`] without its removal of the retired
+    /// `cua-spaces` entry, so only `server` changes (`cua-driver connect
+    /// --replace`).
+    pub fn configure_mcp_only(
+        &self,
+        agents: &[String],
+        server: &McpServer,
+    ) -> Result<Vec<Outcome>> {
+        self.write_mcp(agents, server, false)
+    }
+
+    fn write_mcp(
+        &self,
+        agents: &[String],
+        server: &McpServer,
+        drop_legacy: bool,
+    ) -> Result<Vec<Outcome>> {
         if server.name.trim().is_empty() || server.command.trim().is_empty() {
             return Err(Error::InvalidArgument(
                 "the MCP server needs a name and a command".into(),
@@ -1189,7 +1218,10 @@ impl AgentSetup {
             // The old entry is the released app's to clean up. Local never
             // wrote it, and removing it would break a Stable setup that
             // still has it.
-            if server.name != LEGACY_SPACES_MCP_NAME && self.env.channel == CuaChannel::Stable {
+            if drop_legacy
+                && server.name != LEGACY_SPACES_MCP_NAME
+                && self.env.channel == CuaChannel::Stable
+            {
                 out.extend(self.drop_legacy_spaces_mcp(&mut state, a, m, &file));
             }
         }

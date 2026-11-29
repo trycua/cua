@@ -33,8 +33,15 @@ pub struct McpDriver {
     rx: Receiver<String>,
     next_id: u32,
     recording_dir: Option<PathBuf>,
-    recording_started: bool,
-    recording_started_at: Option<Instant>,
+    behavior_video: BehaviorVideo,
+}
+
+/// Where the per-cell behavioral clip is in its lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BehaviorVideo {
+    NotStarted,
+    Recording(Instant),
+    Stopped,
 }
 
 static RECORDING_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -47,7 +54,19 @@ const MIN_BEHAVIOR_RECORDING_DURATION: Duration = Duration::from_millis(750);
 // the recording controls themselves.
 const MACOS_RECORDED_CALL_TIMEOUT: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() * 3);
 
+// `browser_prepare` runs the driver's own bounded setup phases back to back:
+// native tab-topology stabilisation (3 s), new-tab creation (3 s), the setup
+// page becoming ready (12 s, longer on a loaded runner while a behavioural
+// recording captures the screen), the isolated-launch endpoint wait (20 s)
+// and the rollback that closes the setup tab. Their sum can pass the base
+// ceiling, so a slow but correct prepare was reported as a harness timeout
+// with no evidence instead of the driver's own bounded result.
+const BROWSER_PREPARE_CALL_TIMEOUT: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() * 3);
+
 fn call_timeout(recording_started: bool, tool: &str, is_macos: bool) -> Duration {
+    if tool == "browser_prepare" {
+        return BROWSER_PREPARE_CALL_TIMEOUT;
+    }
     let recording_meta_tool = matches!(
         tool,
         "start_recording" | "stop_recording" | "get_recording_state" | "replay_trajectory"
@@ -80,6 +99,14 @@ impl McpDriver {
     /// Spawn the driver with a stable recording label for artifact naming.
     pub fn spawn_named(recording_label: &str) -> Option<Self> {
         Self::spawn_internal(&[], &[], Some(recording_label), false, true)
+    }
+
+    /// Spawn the driver without allocating behavior artifacts, for a test
+    /// whose oracle is the driver's first accessibility snapshot: a
+    /// behavioral recording walks the tree on its own turns before the test
+    /// could take that snapshot.
+    pub fn spawn_unrecorded() -> Option<Self> {
+        Self::spawn_internal(&[], &[], None, false, false)
     }
 
     /// Spawn a named driver with the native cursor overlay enabled.
@@ -260,8 +287,7 @@ impl McpDriver {
             rx,
             next_id: 2,
             recording_dir: None,
-            recording_started: false,
-            recording_started_at: None,
+            behavior_video: BehaviorVideo::NotStarted,
         };
         d.initialize();
         if prepare_recording {
@@ -364,17 +390,30 @@ impl McpDriver {
     /// background posture have been established. The settle interval gives
     /// the video backend time to encode a visible baseline before dispatch.
     pub fn start_behavior_recording(&mut self) {
+        self.start_behavior_recording_with(true);
+    }
+
+    /// [`Self::start_behavior_recording`] without the per-turn accessibility
+    /// walks, for a fixture that publishes no accessibility tree. The
+    /// trajectory declares it, so the validator accepts turns whose state is
+    /// classified `state_capture_disabled`.
+    pub fn start_behavior_recording_without_accessibility_tree(&mut self) {
+        self.start_behavior_recording_with(false);
+    }
+
+    fn start_behavior_recording_with(&mut self, include_accessibility_tree: bool) {
         let Some(output_dir) = self.recording_dir.clone() else {
             return;
         };
-        if self.recording_started {
+        if self.behavior_video != BehaviorVideo::NotStarted {
             return;
         }
         let response = self.call(
             "start_recording",
             serde_json::json!({
                 "output_dir": output_dir.to_string_lossy(),
-                "record_video": true
+                "record_video": true,
+                "include_accessibility_tree": include_accessibility_tree
             }),
         );
         let video_active = response.structured()["video_active"]
@@ -388,8 +427,10 @@ impl McpDriver {
                 response.structured()
             );
         }
-        self.recording_started = true;
-        self.recording_started_at = Some(Instant::now());
+        self.behavior_video = BehaviorVideo::Recording(Instant::now());
+        if !include_accessibility_tree {
+            declare_accessibility_tree_disabled(&output_dir);
+        }
         update_behavior_video_status(&output_dir, "started");
         std::thread::sleep(Duration::from_millis(300));
         mark_behavior_video_baseline_ready(&output_dir);
@@ -399,22 +440,30 @@ impl McpDriver {
         );
     }
 
-    fn stop_e2e_recording(&mut self) {
-        let Some(output_dir) = self.recording_dir.clone() else {
-            return;
-        };
-        if !self.recording_started {
-            let message = "E2E behavioral video boundary was never reached; fixture setup or posture failed before capture";
-            eprintln!("[testkit] {message}");
-            let _ = std::fs::write(output_dir.join("recording-error.txt"), message);
-            return;
-        }
-        if let Some(started_at) = self.recording_started_at.take() {
-            let remaining = remaining_behavior_recording_time(started_at.elapsed());
-            if !remaining.is_zero() {
-                std::thread::sleep(remaining);
+    /// End the behavioral clip now, so the test can inspect the video it
+    /// recorded. Returns the finalized `recording.mp4`, or `None` when no clip
+    /// was recorded or it failed to finalize (`recording-error.txt` says why).
+    pub fn finish_behavior_recording(&mut self) -> Option<PathBuf> {
+        self.stop_e2e_recording()
+    }
+
+    fn stop_e2e_recording(&mut self) -> Option<PathBuf> {
+        let output_dir = self.recording_dir.clone()?;
+        let started_at = match self.behavior_video {
+            BehaviorVideo::Stopped => return None,
+            BehaviorVideo::NotStarted => {
+                let message = "E2E behavioral video boundary was never reached; fixture setup or posture failed before capture";
+                eprintln!("[testkit] {message}");
+                let _ = std::fs::write(output_dir.join("recording-error.txt"), message);
+                return None;
             }
+            BehaviorVideo::Recording(started_at) => started_at,
+        };
+        let remaining = remaining_behavior_recording_time(started_at.elapsed());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
         }
+        self.behavior_video = BehaviorVideo::Stopped;
         let response = self.call("stop_recording", serde_json::json!({}));
         let video_path = output_dir.join("recording.mp4");
         let valid_video = !response.is_error()
@@ -425,7 +474,7 @@ impl McpDriver {
         if valid_video {
             update_behavior_video_status(&output_dir, "finalized");
             eprintln!("[testkit] finalized E2E video at {}", video_path.display());
-            return;
+            return Some(video_path);
         }
 
         let message = format!(
@@ -437,6 +486,7 @@ impl McpDriver {
         update_behavior_video_status(&output_dir, "error");
         let _ = std::fs::create_dir_all(&output_dir);
         let _ = std::fs::write(output_dir.join("recording-error.txt"), message);
+        None
     }
 
     /// Mutable access to the child reaper, e.g. to launch a target app whose
@@ -479,7 +529,8 @@ impl McpDriver {
     pub fn call_raw(&mut self, tool: &str, args: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        let timeout = call_timeout(self.recording_started, tool, cfg!(target_os = "macos"));
+        let recording = matches!(self.behavior_video, BehaviorVideo::Recording(_));
+        let timeout = call_timeout(recording, tool, cfg!(target_os = "macos"));
         let args = crate::driver::with_full_window_state(tool, args);
         let request = serde_json::json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
@@ -554,7 +605,7 @@ fn daemon_socket_is_reachable(socket: &str) -> bool {
 
 impl Drop for McpDriver {
     fn drop(&mut self) {
-        self.stop_e2e_recording();
+        let _ = self.stop_e2e_recording();
     }
 }
 
@@ -617,6 +668,21 @@ fn update_behavior_video_status(output_dir: &std::path::Path, status: &str) {
     );
 }
 
+fn declare_accessibility_tree_disabled(output_dir: &std::path::Path) {
+    let path = output_dir.join("trajectory.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(mut manifest) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    manifest["accessibility_tree"] = Value::String("disabled".to_owned());
+    let _ = std::fs::write(
+        path,
+        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+    );
+}
+
 fn mark_behavior_video_baseline_ready(output_dir: &std::path::Path) {
     let path = output_dir.join("trajectory.json");
     let Ok(bytes) = std::fs::read(&path) else {
@@ -643,7 +709,7 @@ fn unix_ms() -> u64 {
 mod tests {
     use super::{
         call_timeout, recording_label, remaining_behavior_recording_time, timeout_error_message,
-        MACOS_RECORDED_CALL_TIMEOUT,
+        BROWSER_PREPARE_CALL_TIMEOUT, MACOS_RECORDED_CALL_TIMEOUT,
     };
     use crate::CALL_TIMEOUT;
     use std::time::Duration;
@@ -670,8 +736,7 @@ mod tests {
             rx,
             next_id: 2,
             recording_dir: Some(dir.path().to_owned()),
-            recording_started: false,
-            recording_started_at: None,
+            behavior_video: BehaviorVideo::NotStarted,
         };
         tx.send(
             serde_json::json!({"result": {"content": [
@@ -749,6 +814,19 @@ mod tests {
     }
 
     #[test]
+    fn browser_prepare_covers_the_drivers_sequential_setup_bounds() {
+        for is_macos in [false, true] {
+            for recording in [false, true] {
+                assert_eq!(
+                    call_timeout(recording, "browser_prepare", is_macos),
+                    BROWSER_PREPARE_CALL_TIMEOUT
+                );
+            }
+        }
+        assert!(BROWSER_PREPARE_CALL_TIMEOUT >= Duration::from_secs(3 + 3 + 12 + 20 + 4));
+    }
+
+    #[test]
     fn recording_controls_keep_the_base_timeout() {
         assert_eq!(call_timeout(true, "start_recording", true), CALL_TIMEOUT);
         assert_eq!(call_timeout(true, "stop_recording", true), CALL_TIMEOUT);
@@ -819,9 +897,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_proxy_with_reachable_socket_probes_once() {
-        let dir = std::env::temp_dir().join(format!("cua-proxy-ok-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("d.sock");
+        let dir = crate::socket_tempdir().unwrap();
+        let socket = dir.path().join("d.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
         let stderr = run_proxy_child(&socket);
@@ -829,7 +906,6 @@ mod tests {
         while listener.accept().is_ok() {
             probes += 1;
         }
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(probes, 1);
         assert!(!stderr.contains("not listening"));
     }

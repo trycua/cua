@@ -201,10 +201,12 @@ impl Tool for ScrollTool {
         // background CGEvents). Only the pixel-wheel path honors it; the
         // keystroke path is background-by-design and untouched.
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
-        // Electron/Chromium drop background wheel events and keystrokes; a
-        // background scroll there goes through accessibility instead (below).
-        let electron_background =
-            !delivery_mode.is_foreground() && crate::browser::ElectronJs::is_electron(pid);
+        // Chrome-family browsers (Chrome, Brave, Edge, Vivaldi, Opera): see
+        // `electron_background` below, once the window is known.
+        let chromium_browser = !delivery_mode.is_foreground()
+            && super::type_text::is_chromium_identity(
+                &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
+            );
         let direction = match args.require_str("direction") {
             Ok(v) => v,
             Err(e) => return e,
@@ -221,6 +223,16 @@ impl Tool for ScrollTool {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        // Chromium renderers drop background wheel events and keystrokes; a
+        // background scroll there goes through accessibility instead (below).
+        // Electron apps always took that route. A Chrome-family browser takes it
+        // unless the target window is the frontmost window: elsewhere the wheel
+        // is dropped and used to report "Sent" while the page never moved, but
+        // in front the wheel still works and also reaches content the
+        // accessibility route cannot reveal (canvas and virtualized pages).
+        let electron_background = !delivery_mode.is_foreground()
+            && (crate::browser::ElectronJs::is_electron(pid)
+                || (chromium_browser && !wheel_reaches_window(pid, window_id)));
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
 
         let mut _mutation_lease: Option<super::BackgroundMutationLease> = None;
@@ -471,6 +483,37 @@ impl Tool for ScrollTool {
         };
 
         if electron_background {
+            // A named element that cannot be placed on screen must not fall back
+            // to the window's center: that can scroll a different pane.
+            if pre_focus_ptr.is_some() && wheel_target.is_none() {
+                return ToolResult::error(
+                    "scroll: the element has no on-screen frame to scroll at; read the window \
+                     again with get_window_state and retry with a current element_token or x,y"
+                        .to_string(),
+                );
+            }
+            // The cursor shows where the scroll happens, as on the wheel route below.
+            if let Some(target) = wheel_target.as_ref() {
+                let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
+                if let Some(wid) = target.wid {
+                    crate::cursor::overlay::send_command(
+                        cursor_key.clone(),
+                        cursor_overlay::OverlayCommand::PinAbove(wid as u64),
+                    );
+                }
+                crate::cursor::overlay::animate_cursor_to_target(
+                    cursor_key.clone(),
+                    target.screen_x,
+                    target.screen_y,
+                    target.rect,
+                )
+                .await;
+                self.state.cursor_registry.update_position(
+                    &cursor_key,
+                    target.screen_x,
+                    target.screen_y,
+                );
+            }
             return electron_reveal_scroll(
                 pid,
                 window_id,
@@ -550,6 +593,21 @@ impl Tool for ScrollTool {
                 target.screen_x,
                 target.screen_y,
             );
+
+            // The cursor glide takes time; if the owner moved the browser out of
+            // the front meanwhile, the wheel would now be dropped.
+            if chromium_browser && !wheel_reaches_window(pid, target.wid) {
+                return electron_reveal_scroll(
+                    pid,
+                    window_id,
+                    Some((target.screen_x, target.screen_y)),
+                    &direction,
+                    (step.unsigned_abs() as usize * amount) as f64,
+                    pre_focus_ptr,
+                    &mut _mutation_lease,
+                )
+                .await;
+            }
 
             let prior_front = apps::frontmost_pid();
             let snapshot = WindowChangeDetector::snapshot(prior_front);
@@ -660,6 +718,29 @@ impl Tool for ScrollTool {
             }
         }
 
+        // The lease wait above takes time; a browser the owner moved out of the
+        // front meanwhile would drop these keystrokes. Without a point, the
+        // accessibility route scrolls at the window's center, so a call that
+        // named an element is refused instead (it may sit in another pane).
+        if chromium_browser && !wheel_reaches_window(pid, window_id) {
+            if pre_focus_ptr.is_some() {
+                return ToolResult::error(
+                    "scroll: the browser window left the front during the call; retry the scroll"
+                        .to_string(),
+                );
+            }
+            return electron_reveal_scroll(
+                pid,
+                window_id,
+                None,
+                &direction,
+                (step.unsigned_abs() as usize * amount) as f64,
+                pre_focus_ptr,
+                &mut _mutation_lease,
+            )
+            .await;
+        }
+
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
         // Scroll keystrokes (PageDown / arrow) into search-box autocomplete
         // can spawn floating helper windows; rare but real. Wrap for parity
@@ -711,6 +792,23 @@ impl Tool for ScrollTool {
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
+}
+
+/// Whether a wheel event posted to `pid` reaches window `window_id`: the app
+/// is frontmost and the window is its frontmost visible window (Chromium drops
+/// wheel events for every other window). Without a window, the app's front.
+fn wheel_reaches_window(pid: i32, window_id: Option<u32>) -> bool {
+    let frontmost = crate::apps::frontmost_pid();
+    let Some(window_id) = window_id else {
+        return frontmost == Some(pid);
+    };
+    let mut windows = crate::windows::visible_windows_without_spaces();
+    windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
+    crate::cursor::overlay::target_is_frontmost_visible_window(
+        u64::from(window_id),
+        frontmost,
+        &windows,
+    )
 }
 
 /// Background scroll for Electron/Chromium windows, which drop background
@@ -770,15 +868,35 @@ async fn electron_reveal_scroll(
     let window_rect = window.map(|b| [b.x, b.y, b.width, b.height]);
     let direction_owned = direction.to_owned();
     let outcome = tokio::task::spawn_blocking(move || unsafe {
-        crate::ax::reveal_scroll::reveal_scroll(pid, point, window_rect, &direction_owned, distance)
+        crate::ax::reveal_scroll::reveal_scroll(
+            pid,
+            window_id,
+            point,
+            window_rect,
+            &direction_owned,
+            distance,
+        )
     })
     .await;
     match outcome {
+        Ok(Some(outcome)) if !outcome.confirmed => ToolResult::text(format!(
+            "Sent a {direction} scroll in the background through accessibility (the {}'s content \
+             changed under it), but could not confirm the content moved; read the window again.",
+            outcome.container_role
+        ))
+        .with_structured(serde_json::json!({
+            "path": "ax",
+            "verified": false,
+            "effect": "unverifiable",
+        })),
         Ok(Some(outcome)) => ToolResult::text(format!(
-            "✅ Scrolled {direction} about {:.0} pt in the background through accessibility \
-             (revealed the content just past the {}'s edge; this Electron/Chromium window drops \
-             background wheel events).",
-            outcome.moved, outcome.container_role
+            "✅ Scrolled {direction}{} in the background through accessibility (revealed the \
+             content just past the {}'s edge; this Electron/Chromium window drops background \
+             wheel events).",
+            outcome
+                .moved
+                .map_or(String::new(), |moved| format!(" about {moved:.0} pt")),
+            outcome.container_role
         ))
         .with_structured(serde_json::json!({
             "path": "ax",

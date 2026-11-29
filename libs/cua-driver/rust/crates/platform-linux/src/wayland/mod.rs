@@ -94,8 +94,7 @@ const BTN_LEFT: u32 = 0x110;
 
 use crate::routes::{
     CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, DisplayRoute,
-    KeyboardRoute, LinuxCapture as _,
-    LinuxKeyboard as _, Outcome, WindowRoute,
+    KeyboardRoute, LinuxCapture as _, LinuxKeyboard as _, Outcome, WindowRoute,
 };
 use crate::x11::WindowInfo;
 

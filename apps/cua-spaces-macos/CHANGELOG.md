@@ -1,5 +1,125 @@
 # Changelog
 
+## [0.41.30](https://github.com/trycua/cua/compare/cua-spaces-v0.41.29...cua-spaces-v0.41.30) (2026-11-28)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.68.0 in Cua Spaces ([#8855](https://github.com/trycua/cua/issues/8855)) ([33fe5ee](https://github.com/trycua/cua/commit/33fe5ee108dc209a347303750479d31b048df90a))
+
+## [0.41.29](https://github.com/trycua/cua/compare/cua-spaces-v0.41.28...cua-spaces-v0.41.29) (2026-11-28)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.67.0 in Cua Spaces ([#8852](https://github.com/trycua/cua/issues/8852)) ([bffe5f7](https://github.com/trycua/cua/commit/bffe5f79bec54442d1ecf42168e6d0c914515e88))
+
+## [0.41.28](https://github.com/trycua/cua/compare/cua-spaces-v0.41.27...cua-spaces-v0.41.28) (2026-11-28)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.66.0 in Cua Spaces ([#8843](https://github.com/trycua/cua/issues/8843)) ([ff2cdb5](https://github.com/trycua/cua/commit/ff2cdb555dd551d03a0d72b372d381cf9cc54869))
+
+## [0.41.27](https://github.com/trycua/cua/compare/cua-spaces-v0.41.26...cua-spaces-v0.41.27) (2026-11-28)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.65.0 in Cua Spaces ([#8834](https://github.com/trycua/cua/issues/8834)) ([0463ccd](https://github.com/trycua/cua/commit/0463ccd515be5f99375ef0daca78500238b1ccc2))
+
+## [0.41.26](https://github.com/trycua/cua/compare/cua-spaces-v0.41.25...cua-spaces-v0.41.26) (2026-11-28)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.64.4 in Cua Spaces ([#8829](https://github.com/trycua/cua/issues/8829)) ([3af6fad](https://github.com/trycua/cua/commit/3af6fadb6f3221d739cd66f65801d21143444151))
+
+## [0.41.25](https://github.com/trycua/cua/compare/cua-spaces-v0.41.24...cua-spaces-v0.41.25) (2026-11-28)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.64.3 in Cua Spaces ([#8794](https://github.com/trycua/cua/issues/8794)) ([6d41cd5](https://github.com/trycua/cua/commit/6d41cd58c44de575a79ee2356fd092c76f680e63))
+
+## [0.41.24](https://github.com/trycua/cua/compare/cua-spaces-v0.41.23...cua-spaces-v0.41.24) (2026-11-27)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.5 in Cua Spaces ([#8796](https://github.com/trycua/cua/issues/8796)) ([08dbc32](https://github.com/trycua/cua/commit/08dbc32e911b3258d4992c68167740f0d5ddd6ae))
+
+## [0.41.23](https://github.com/trycua/cua/compare/cua-spaces-v0.41.22...cua-spaces-v0.41.23) (2026-11-27)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.4 in Cua Spaces ([#8790](https://github.com/trycua/cua/issues/8790)) ([ad3a1b5](https://github.com/trycua/cua/commit/ad3a1b574896a15f85303da98b4db9f2f099b767))
+
+## [0.41.22](https://github.com/trycua/cua/compare/cua-spaces-v0.41.21...cua-spaces-v0.41.22) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-agent-setup,cua-volume:** finish the Windows CI lane (CUA-4556) ([#8789](https://github.com/trycua/cua/issues/8789)) ([259a950](https://github.com/trycua/cua/commit/259a950c267f67f37022539d8c2283def0bd307d))
+
+## [0.41.21](https://github.com/trycua/cua/compare/cua-spaces-v0.41.20...cua-spaces-v0.41.21) (2026-11-27)
+
+
+### Bug Fixes
+
+* **ci:** clear the Windows test failures and show every failure in one run ([#8780](https://github.com/trycua/cua/issues/8780)) ([9aaed68](https://github.com/trycua/cua/commit/9aaed68f618d01ed7ab0080362adeef34e15cea5))
+
+## [0.41.20](https://github.com/trycua/cua/compare/cua-spaces-v0.41.19...cua-spaces-v0.41.20) (2026-11-27)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.64.1 in Cua Spaces ([#8772](https://github.com/trycua/cua/issues/8772)) ([1b3fd2c](https://github.com/trycua/cua/commit/1b3fd2c7746d63a9dfb8f731cabfd5ccfc7c2259))
+
+## [0.41.19](https://github.com/trycua/cua/compare/cua-spaces-v0.41.18...cua-spaces-v0.41.19) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-volume:** a write waits for a holder whose link is briefly down ([#8777](https://github.com/trycua/cua/issues/8777)) ([ebc4848](https://github.com/trycua/cua/commit/ebc48482f12e27a395dcc87491ef39df60cb69c8))
+
+## [0.41.18](https://github.com/trycua/cua/compare/cua-spaces-v0.41.17...cua-spaces-v0.41.18) (2026-11-27)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.2 in Cua Spaces ([#8771](https://github.com/trycua/cua/issues/8771)) ([4d6e614](https://github.com/trycua/cua/commit/4d6e614ea15f42c7c5f2ac6405d05c79ce2a1e30))
+
+## [0.41.17](https://github.com/trycua/cua/compare/cua-spaces-v0.41.16...cua-spaces-v0.41.17) (2026-11-27)
+
+
+### Bug Fixes
+
+* **ci:** make the cua SDK workflow finish and pass on main ([#8765](https://github.com/trycua/cua/issues/8765)) ([16dc4e3](https://github.com/trycua/cua/commit/16dc4e377940baf38ce6ee5606478103eba8c5fd))
+* **spaces-macos:** bundle Cua Driver 0.63.3 in Cua Spaces ([#8766](https://github.com/trycua/cua/issues/8766)) ([837f6a0](https://github.com/trycua/cua/commit/837f6a0383ad898c4ec1a8e36eab1005076b7cc9))
+
+## [0.41.16](https://github.com/trycua/cua/compare/cua-spaces-v0.41.15...cua-spaces-v0.41.16) (2026-11-26)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.63.2 in Cua Spaces ([#8754](https://github.com/trycua/cua/issues/8754)) ([d7d802c](https://github.com/trycua/cua/commit/d7d802c0add409b92900a8c579392ba39a45b96f))
+
+## [0.41.15](https://github.com/trycua/cua/compare/cua-spaces-v0.41.14...cua-spaces-v0.41.15) (2026-11-26)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.63.1 in Cua Spaces ([#8747](https://github.com/trycua/cua/issues/8747)) ([4778285](https://github.com/trycua/cua/commit/477828576ccc401b0000e76a9ffa600a5936f4ec))
+
+## [0.41.14](https://github.com/trycua/cua/compare/cua-spaces-v0.41.13...cua-spaces-v0.41.14) (2026-11-26)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.1 in Cua Spaces ([#8720](https://github.com/trycua/cua/issues/8720)) ([f7bd585](https://github.com/trycua/cua/commit/f7bd58569341fea3d9465d067c4be484fecf0445))
+
 ## [0.41.13](https://github.com/trycua/cua/compare/cua-spaces-v0.41.12...cua-spaces-v0.41.13) (2026-11-25)
 
 

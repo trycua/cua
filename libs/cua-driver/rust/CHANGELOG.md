@@ -1,5 +1,107 @@
 # Changelog
 
+## [0.68.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.67.0...cua-driver-rs-v0.68.0) (2026-11-28)
+
+
+### Features
+
+* **cua-driver:** route Linux keyboard through LinuxRoutes ([#8474](https://github.com/trycua/cua/issues/8474)) ([0232eb6](https://github.com/trycua/cua/commit/0232eb61d54741790db57ab6f338c5ba5e160ad1))
+
+
+### Bug Fixes
+
+* **cua-driver:** run every OS through one main with platform hooks ([#8457](https://github.com/trycua/cua/issues/8457)) ([196de75](https://github.com/trycua/cua/commit/196de759126f16fe6ecfd5e2222574f94993eda2))
+
+## [0.67.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.66.0...cua-driver-rs-v0.67.0) (2026-11-28)
+
+
+### Features
+
+* **cua-driver:** route Linux capture through LinuxRoutes ([#8470](https://github.com/trycua/cua/issues/8470)) ([a662b36](https://github.com/trycua/cua/commit/a662b36fc611cbe3629d559e0ae7fad2ec9efe93))
+
+## [0.66.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.65.0...cua-driver-rs-v0.66.0) (2026-11-28)
+
+
+### Features
+
+* **cua-driver:** resolve app paths in one place ([#8453](https://github.com/trycua/cua/issues/8453)) ([b1cb4d9](https://github.com/trycua/cua/commit/b1cb4d9ba54b8a358e38d4659f3e29da7b95c181))
+* **cua-driver:** spawn owned child processes through ManagedChild ([#8456](https://github.com/trycua/cua/issues/8456)) ([416a7c7](https://github.com/trycua/cua/commit/416a7c72d0e7031e06465067581409dc8ef7a7e5))
+
+## [0.65.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.4...cua-driver-rs-v0.65.0) (2026-11-28)
+
+
+### Features
+
+* **cua-driver:** share one local IPC client ([#8448](https://github.com/trycua/cua/issues/8448)) ([03176f4](https://github.com/trycua/cua/commit/03176f41cb60c0bec4a6f4f4cc499b7f88e1937c))
+
+
+### Bug Fixes
+
+* **cua-driver:** accept prompt on Windows, classify refusals, log MCP launch reason ([#8819](https://github.com/trycua/cua/issues/8819)) ([fb24365](https://github.com/trycua/cua/commit/fb24365905cdee0b705241f6846212625e0d7dca))
+
+## [0.64.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.3...cua-driver-rs-v0.64.4) (2026-11-28)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep answering the browser's remote-debugging prompt while the connection is pending ([#8817](https://github.com/trycua/cua/issues/8817)) ([89b6b39](https://github.com/trycua/cua/commit/89b6b3980db457786abd0fe36d76de11ae43bdc5))
+
+## [0.64.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.2...cua-driver-rs-v0.64.3) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep consent grants inside the session episode that approved them ([#8287](https://github.com/trycua/cua/issues/8287)) ([a34ea05](https://github.com/trycua/cua/commit/a34ea05032cf49c9e27c6cf5d7e2710cbaa4d2d4))
+
+## [0.64.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.1...cua-driver-rs-v0.64.2) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-driver:** give authorization one AuthorizationPhase clock ([#8304](https://github.com/trycua/cua/issues/8304)) ([49633b0](https://github.com/trycua/cua/commit/49633b0fc8f1581d0ba7384e321d6370c96fd3a0))
+
+## [0.64.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.0...cua-driver-rs-v0.64.1) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-driver:** carry call identity as a typed DispatchIdentity ([#8348](https://github.com/trycua/cua/issues/8348)) ([975fe73](https://github.com/trycua/cua/commit/975fe736349c6d8da2618b8219631aefa1882925))
+
+## [0.64.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.63.3...cua-driver-rs-v0.64.0) (2026-11-27)
+
+
+### Features
+
+* **cua-driver:** persist get_window_state max_elements and max_depth defaults ([#8563](https://github.com/trycua/cua/issues/8563)) ([b7ff2e9](https://github.com/trycua/cua/commit/b7ff2e9cb80718ce1f215b4d2b0ab6258dec2388))
+
+## [0.63.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.63.2...cua-driver-rs-v0.63.3) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-driver:** pin input lane order and keep browser tools off the desktop lane ([#8450](https://github.com/trycua/cua/issues/8450)) ([85737f1](https://github.com/trycua/cua/commit/85737f1646e464e7e28b42ee6c205d6626ce9f26))
+
+## [0.63.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.63.1...cua-driver-rs-v0.63.2) (2026-11-26)
+
+
+### Bug Fixes
+
+* **cua-driver:** give browser_prepare E2E calls room for the driver's setup bounds ([#8750](https://github.com/trycua/cua/issues/8750)) ([79014f1](https://github.com/trycua/cua/commit/79014f184602b30235c2752e6a4d99a00bad047a)), closes [#8748](https://github.com/trycua/cua/issues/8748)
+
+## [0.63.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.63.0...cua-driver-rs-v0.63.1) (2026-11-26)
+
+
+### Bug Fixes
+
+* **hyprland-plugin:** reviewed Omarchy edge profile for Hyprland 0.57.2-7 ([#8738](https://github.com/trycua/cua/issues/8738)) ([f14b456](https://github.com/trycua/cua/commit/f14b456de30abbf8b17ffd1c7bea6f95a286222b))
+
+## [0.63.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.62.1...cua-driver-rs-v0.63.0) (2026-11-26)
+
+
+### Features
+
+* **cua-driver:** hide a cursor's session label with set_agent_cursor_badge ([#8680](https://github.com/trycua/cua/issues/8680)) ([e71e5c3](https://github.com/trycua/cua/commit/e71e5c39847bc23a2c92fddb3f4bb8ae997007d0))
+
 ## [0.62.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.62.0...cua-driver-rs-v0.62.1) (2026-11-24)
 
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.69.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.68.1...cua-driver-rs-v0.69.0) (2026-11-29)
+
+
+### Features
+
+* **cua-driver:** route Linux desktop pointer input through LinuxRoutes ([#8473](https://github.com/trycua/cua/issues/8473)) ([2221501](https://github.com/trycua/cua/commit/2221501f3c315253f9cab0114aad49f0dce98bad))
+* **cua-driver:** route Linux overlay and cursor readout through LinuxRoutes ([#8476](https://github.com/trycua/cua/issues/8476)) ([1e798ab](https://github.com/trycua/cua/commit/1e798abd6b4ba7ba8f56916f6e73e1190d63f513))
+
+
+### Bug Fixes
+
+* **cua-driver:** drain Windows daemon connections and release proxy sessions on shutdown ([#8426](https://github.com/trycua/cua/issues/8426)) ([7f4ed6c](https://github.com/trycua/cua/commit/7f4ed6c6e1ae8b2cce2a3d6bfdac9c1191cad6ab))
+* **cua-driver:** drop dead type_text_chars structs and platform stubs ([#8443](https://github.com/trycua/cua/issues/8443)) ([29759af](https://github.com/trycua/cua/commit/29759af59d93d10bddbebb3cab875edfb9abbce9))
+* **cua-driver:** keep browser attachment state on the grant ([#8298](https://github.com/trycua/cua/issues/8298)) ([d4e3264](https://github.com/trycua/cua/commit/d4e32645aee9d84d5cf3f62c4916909a68cd7651))
+* **cua-driver:** post background element keys to the exact control HWND ([#7951](https://github.com/trycua/cua/issues/7951)) ([393f51a](https://github.com/trycua/cua/commit/393f51a48630ea8db8007af71ba5f7e8e230dbb7))
+
 ## [0.68.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.68.0...cua-driver-rs-v0.68.1) (2026-11-29)
 
 

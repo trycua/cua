@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.32](https://github.com/trycua/cua/compare/cua-spaces-v0.41.31...cua-spaces-v0.41.32) (2026-11-29)
+
+
+### Bug Fixes
+
+* **cli:** warn when the default cua do target is an offline computer ([#8875](https://github.com/trycua/cua/issues/8875)) ([e47323d](https://github.com/trycua/cua/commit/e47323d19076ecb9120900d848860bdf1b7ed8eb))
+
 ## [0.41.31](https://github.com/trycua/cua/compare/cua-spaces-v0.41.30...cua-spaces-v0.41.31) (2026-11-29)
 
 

@@ -16,6 +16,7 @@ use cua_driver_core::browser::{
 
 use crate::atspi::{native::ObjectRef, AtspiNode, AtspiTreeResult};
 use crate::interaction::{session_policy, with_target_foreground};
+use crate::routes::LinuxPointer as _;
 use crate::wayland::hyprland_input::{self, Action, ActionCancellation};
 
 /// Invocation-scoped input authority. Only the platform adapter can construct it
@@ -744,7 +745,7 @@ fn exact_setup_checkbox<'a>(
 
 fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
     format!(
-        "the exact {} remote-debugging setup page did not become ready; on Linux, existing-profile setup requires the browser's complete AT-SPI tree (launch Chromium-family browsers with --force-renderer-accessibility, or use a screen reader that enables full renderer accessibility)",
+        "the exact {} remote-debugging setup page did not become ready; on Linux, existing-profile setup requires the browser's complete AT-SPI tree (turn the accessibility bus on and restart the browser, or launch it with --force-renderer-accessibility)",
         descriptor.product_name
     )
 }
@@ -1834,15 +1835,24 @@ fn set_remote_debugging(
                             let center_y = y
                                 .checked_add(i32::try_from(height / 2)?)
                                 .ok_or_else(|| anyhow::anyhow!("checkbox center y overflowed"))?;
-                            if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-                                // AT-SPI screen bounds are layout coordinates, as in
-                                // browser_consent_ui's click_focused path, not
-                                // desktop-frame points, so no frame conversion applies.
-                                let space = crate::wayland::DesktopInputSpace::default();
-                                crate::wayland::click_desktop(&space, center_x, center_y, 1, 1)?;
-                            } else {
-                                crate::input::send_click_xtest_desktop(center_x, center_y, 1, 1)?;
-                            }
+                            // AT-SPI screen bounds are layout coordinates, as in
+                            // browser_consent_ui's click_focused path, not
+                            // desktop-frame points, so no frame conversion applies.
+                            // As there, any Wayland session, XWayland included,
+                            // takes the native Wayland routes.
+                            let desktop = match crate::desktop::desktop() {
+                                crate::desktop::Desktop::XWayland(compositor) => {
+                                    crate::desktop::Desktop::Wayland(compositor)
+                                }
+                                desktop => desktop,
+                            };
+                            crate::routes::LinuxRoutes::new(desktop).click_desktop(
+                                &crate::wayland::DesktopInputSpace::default(),
+                                (center_x, center_y),
+                                1,
+                                1,
+                                &[],
+                            )?;
                             Ok(true)
                         },
                     );

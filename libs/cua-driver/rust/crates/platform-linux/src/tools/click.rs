@@ -11,13 +11,16 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::routes::LinuxPointer as _;
+
 use super::impl_::{
     apply_foreground_report, atspi_click_outcome_unknown, atspi_outcome_unknown,
     attach_focus_guard, capture_admission_error, checked_element_local_coords,
-    coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
-    desktop_to_window_local, element_is_menu_role, element_needs_real_click, element_screen_center,
-    emit_cursor_hook, foreground_budget, foreground_hyprland_action, foreground_hyprland_refusal,
-    foreground_structured, hyprland_foreground, input_error_result, isolated_hyprland_action,
+    coordinate_frame_schema, desktop_click_awaits_cursor_arrival, desktop_frame_requested,
+    desktop_frame_unmapped, desktop_input_space, desktop_to_window_local, element_is_menu_role,
+    element_needs_real_click, element_screen_center, emit_cursor_hook, foreground_budget,
+    foreground_hyprland_action, foreground_hyprland_refusal, foreground_structured,
+    hyprland_foreground, input_error_result, isolated_hyprland_action,
     isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
     isolated_hyprland_task_error, named_session_cursor_key, non_ax_escalation, parse_mouse_button,
     prepare_desktop_click_cursor, prove_token_element, push_evidence, refuse_if_disabled,
@@ -367,15 +370,19 @@ fn atspi_input_that_may_have_landed_is_reported_without_a_retry_hint() {
     ));
     for (result, route) in [
         (
-            atspi_text_outcome_unknown(DeliveryMode::Background, &sent),
+            atspi_text_outcome_unknown(DeliveryMode::BackgroundPreferred, &sent),
             "accessibility",
         ),
         (
-            atspi_click_outcome_unknown("the point (4.0, 5.0)", DeliveryMode::Background, &sent),
+            atspi_click_outcome_unknown(
+                "the point (4.0, 5.0)",
+                DeliveryMode::BackgroundPreferred,
+                &sent,
+            ),
             "accessibility",
         ),
         (
-            menu_command_outcome_unknown(DeliveryMode::Background, &sent),
+            menu_command_outcome_unknown(DeliveryMode::BackgroundPreferred, &sent),
             "accessibility",
         ),
         (element_ax_timeout(3), ""),
@@ -1065,9 +1072,12 @@ impl Tool for ClickTool {
             // The overlay draws in layout coordinates, like the input below.
             let (overlay_x, overlay_y) = space.to_layout(sx, sy);
             let arrival = prepare_desktop_click_cursor(
-                crate::wayland::is_wayland()
-                    && crate::overlay::wayland_overlay_backend()
-                        == crate::overlay::WaylandOverlayBackend::LayerShell,
+                desktop_click_awaits_cursor_arrival(
+                    crate::wayland::is_wayland()
+                        && crate::overlay::wayland_overlay_backend()
+                            == crate::overlay::WaylandOverlayBackend::LayerShell,
+                    crate::overlay::draws_cursor(&cursor_id),
+                ),
                 async {
                     self.state.cursor_registry.set_enabled(&cursor_id, true);
                     self.state.cursor_registry.update_position(
@@ -1101,24 +1111,14 @@ impl Tool for ClickTool {
                 return ToolResult::error(error.to_string());
             }
             let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move || {
-                if crate::wayland::is_wayland() {
-                    if !modifiers.is_empty() {
-                        anyhow::bail!(
-                            "modified desktop clicks are unavailable on native Wayland: \
-                             the virtual-pointer route cannot carry keyboard modifier state"
-                        );
-                    }
-                    crate::wayland::click_desktop(&space, sx, sy, n as u32, button)
-                } else {
-                    let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    crate::input::send_click_xtest_desktop_with_modifiers(
-                        sx,
-                        sy,
-                        button,
-                        n,
-                        &modifier_refs,
-                    )
+                if crate::wayland::is_wayland() && !modifiers.is_empty() {
+                    anyhow::bail!(
+                        "modified desktop clicks are unavailable on native Wayland: \
+                         the virtual-pointer route cannot carry keyboard modifier state"
+                    );
                 }
+                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                crate::routes::routes().click_desktop(&space, (sx, sy), n, button, &modifier_refs)
             })
             .await;
             if matches!(&r, Ok(Ok(()))) {

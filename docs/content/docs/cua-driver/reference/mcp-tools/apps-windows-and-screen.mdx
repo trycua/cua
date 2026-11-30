@@ -497,6 +497,8 @@ Always returns BOTH the element tree AND a screenshot: ground on both and cross-
 
 The mirror image: pass `include_accessibility_tree:false` to SKIP the UIA walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title); the capture-only path for a live window preview / picture-in-picture. Setting BOTH `include_accessibility_tree:false` and `include_screenshot:false` is an error. Optional `max_image_dimension` overrides the configured screenshot long-edge limit for this call; pass 0 for native resolution. Legacy `max_dimension` remains a cap on the configured limit.
 
+COORDINATES: x/y for the pointer tools are pixels of the delivered screenshot, top-left origin. In the `elements` array, `frame` is the element's rectangle in screen coordinates (the `scope:"desktop"` space) and `screenshot_frame` is the same rectangle in screenshot pixels: click the centre of `screenshot_frame`, never of `frame`, or the click lands offset by the window's screen position and any downsizing. `frame_scale` &lt; 1 reports that the screenshot was downsized from the captured window.
+
 Uses `IUIAutomationCacheRequest` to batch-fetch all element properties in a single COM call (Chrome's ~5000-element tree returns in ~2-3s instead of timing out at 4s with per-property RPCs).
 
 Optional `max_elements` / `max_depth` bound the UIA walk (Electron / large web apps produce 10k+ element trees). Markdown and structured elements are truncated identically. `elements_complete` is false when a bound skips a node or subtree; ending exactly at a bound remains complete. Default: `max_elements` 250, depth ≤25, or the saved `get_window_state.max_elements` / `get_window_state.max_depth`.

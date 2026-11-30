@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.69.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.69.0...cua-driver-rs-v0.69.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cua-driver:** build browser action records in their producers ([#8903](https://github.com/trycua/cua/issues/8903)) ([a60d473](https://github.com/trycua/cua/commit/a60d4734e661745e35f9bb2f2d87c13a35a76efb))
+* **cua-driver:** send XAML hotkeys through SendInput in foreground mode ([#8909](https://github.com/trycua/cua/issues/8909)) ([3a8f860](https://github.com/trycua/cua/commit/3a8f860bff72f77b00de873cc1667034b23a3532))
+* **cua-driver:** stop reporting an off-Space macOS cursor as visible ([#8266](https://github.com/trycua/cua/issues/8266)) ([0991bac](https://github.com/trycua/cua/commit/0991bacf89061386710680bf7fad84f07a72603d))
+* **cua-driver:** tag the macOS window-sharing indicator in list_windows ([#8910](https://github.com/trycua/cua/issues/8910)) ([a44a4c0](https://github.com/trycua/cua/commit/a44a4c0d5cca6369fa7f01f93b0c6d3c8e642f7e))
+* **cua-driver:** tell Windows window reads which frame x/y click in ([#8902](https://github.com/trycua/cua/issues/8902)) ([013917a](https://github.com/trycua/cua/commit/013917ac4e954c414a60acaf6ed48c39d5cd1f04))
+
 ## [0.69.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.68.1...cua-driver-rs-v0.69.0) (2026-11-29)
 
 

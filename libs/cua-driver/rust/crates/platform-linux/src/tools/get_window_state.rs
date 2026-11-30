@@ -1345,11 +1345,7 @@ impl Tool for GetWindowStateTool {
                     structured["screenshot_height"] = json!(h);
                     structured["screenshot_frame_valid"] = json!(true);
                     if let Some(ow) = orig_w {
-                        cua_driver_core::element_frame::publish_frame_scale(
-                            &mut structured,
-                            w,
-                            ow,
-                        );
+                        cua_driver_core::element_frame::publish_frame_scale(&mut structured, w, ow);
                     }
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff

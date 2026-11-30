@@ -37,12 +37,13 @@ pub fn with_screenshot_frames(elements: Vec<Value>, origin: (f64, f64), scale: f
 }
 
 /// `frame_note` on a window read: which coordinate space each field is in.
-pub const WINDOW_FRAME_NOTE: &str = "x/y for click / double_click / right_click / drag / scroll on \
-     this window are pixels of THIS screenshot (window-local, 0..screenshot_width x \
-     0..screenshot_height), as is each element's screenshot_frame; an element's frame is in \
-     screen coordinates, so pass the centre of its screenshot_frame, not of its frame, as x/y. \
-     frame_scale < 1 says the window was downsized to this screenshot. window_bounds is where \
-     it sits on the screen. Pass scope:\"desktop\" only for get_desktop_state pixels.";
+pub const WINDOW_FRAME_NOTE: &str =
+    "x/y for click / double_click / right_click / drag / scroll on this window are pixels of \
+     THIS screenshot (window-local, 0..screenshot_width x 0..screenshot_height), as is each \
+     element's screenshot_frame; an element's frame is in screen coordinates, so pass the \
+     centre of its screenshot_frame, not of its frame, as x/y. frame_scale < 1 says the window \
+     was downsized to this screenshot. window_bounds is where it sits on the screen. Pass \
+     scope:\"desktop\" only for get_desktop_state pixels.";
 
 /// Mark a window read's pointer coordinates as window-local screenshot pixels.
 pub fn publish_window_coordinate_frame(structured: &mut Value) {

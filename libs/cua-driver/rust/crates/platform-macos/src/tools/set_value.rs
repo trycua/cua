@@ -828,10 +828,10 @@ const KEY_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_milli
 /// Whether the old text must be deleted before `value` is typed over it:
 /// when the new value is empty, or when the field already reads as the first
 /// character to be typed, so its read-back could not show that key landing.
-fn needs_clear_first(current: Option<&str>, value: &str) -> bool {
-    let Some(current) = current.filter(|current| !current.is_empty()) else {
+fn needs_clear_first(current: &str, value: &str) -> bool {
+    if current.is_empty() {
         return false;
-    };
+    }
     let mut chars = value.chars();
     match chars.next() {
         None => true,
@@ -1393,8 +1393,13 @@ fn retype_blocking(
     // character (old "a", new "ab"): then a key still queued in the app would
     // pass as handled. Only that case, and an empty new value, delete the old
     // text first; a formatter may reject an empty intermediate value.
-    let current = unsafe { copy_string_attr(element, "AXValue") };
-    if needs_clear_first(current.as_deref(), value) {
+    let Some(current) = (unsafe { copy_string_attr(element, "AXValue") }) else {
+        anyhow::bail!(
+            "[{element_index}] {role} stopped exposing a readable AXValue after its text was \
+             selected, so no key could be confirmed; nothing was typed"
+        );
+    };
+    if needs_clear_first(&current, value) {
         if !keys_reach(pid, element_ptr, window_id) {
             anyhow::bail!(
                 "[{element_index}] {role} lost keyboard focus before its text was deleted, so \
@@ -2431,21 +2436,14 @@ mod tests {
     #[test]
     fn the_old_text_is_deleted_first_only_when_a_key_could_not_be_seen() {
         assert!(
-            needs_clear_first(Some("a"), "ab"),
+            needs_clear_first("a", "ab"),
             "old text reads as the first key"
         );
-        assert!(
-            needs_clear_first(Some("old"), ""),
-            "an empty value is a deletion"
-        );
-        assert!(
-            !needs_clear_first(Some("a"), "b"),
-            "a formatter may reject empty"
-        );
-        assert!(!needs_clear_first(Some("ab"), "a"));
-        assert!(!needs_clear_first(Some(""), "a"));
-        assert!(!needs_clear_first(Some(""), ""));
-        assert!(!needs_clear_first(None, "a"));
+        assert!(needs_clear_first("old", ""), "an empty value is a deletion");
+        assert!(!needs_clear_first("a", "b"), "a formatter may reject empty");
+        assert!(!needs_clear_first("ab", "a"));
+        assert!(!needs_clear_first("", "a"));
+        assert!(!needs_clear_first("", ""));
     }
 
     #[test]

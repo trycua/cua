@@ -125,6 +125,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.candidate.outputs.version }}
+      legacy_shell_rebuild: ${{ steps.shell_contract.outputs.legacy }}
     steps:
       # Release safety (#4109): a run that can publish must produce notarized
       # macOS artifacts. 0.28.3 shipped an unsigned CuaDriver.app because a
@@ -191,6 +192,25 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
+
+      - name: Identify a verified rebuild predating embedded shell helpers
+        if: inputs.rebuild_tag != ''
+        id: shell_contract
+        env:
+          REBUILD_SHA: ${{ inputs.rebuild_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REBUILD_SHA"
+          manifest=libs/cua-driver/rust/crates/cua-driver-shell-launch/Cargo.toml
+          # Only a draft whose exact commit strictly predates the main-branch
+          # introduction may use the old build. A missing crate on a later
+          # tag, ordinary candidate, or nightly must fail the helper build.
+          introduced=$(git log --first-parent --diff-filter=A --format=%H "$WORKFLOW_SHA" -- "$manifest" | tail -1)
+          test -n "$introduced"
+          if [[ "$REBUILD_SHA" != "$introduced" && ! -e "$manifest" ]] && git merge-base --is-ancestor "$REBUILD_SHA" "$introduced"; then
+            echo "legacy=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Check out release control tooling
         uses: actions/checkout@v4
@@ -480,6 +500,40 @@ jobs:
           key: rust-cua-driver-rs-windows-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml') }}
           restore-keys: |
             rust-cua-driver-rs-windows-${{ matrix.arch }}-
+      - name: Build one-shot shell helper
+        if: needs.release-attribution-preflight.outputs.legacy_shell_rebuild != 'true'
+        working-directory: libs/cua-driver/rust
+        run: cargo build --locked -p cua-driver-shell-launch --release --target ${{ matrix.target }}
+      - name: Azure login for Artifact Signing
+        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3.0.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign helper before embedding its final bytes
+        if: needs.release-attribution-preflight.outputs.legacy_shell_rebuild != 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          files: ${{ github.workspace }}\libs\cua-driver\rust\target\${{ matrix.target }}\release\cua-driver-shell-launch.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Cua Driver
+          description-url: https://cua.ai
+      - name: Require the signed matching helper in this SDK build
+        if: needs.release-attribution-preflight.outputs.legacy_shell_rebuild != 'true'
+        working-directory: libs/cua-driver/rust
+        shell: pwsh
+        run: |
+          $helper = (Resolve-Path "target/${{ matrix.target }}/release/cua-driver-shell-launch.exe").Path
+          $signature = Get-AuthenticodeSignature -FilePath $helper
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN="?Cua AI, Inc\."?') {
+            throw "Invalid shell helper signature: $($signature.StatusMessage)"
+          }
+          "CUA_DRIVER_SHELL_HELPER=$helper" >> $env:GITHUB_ENV
       - name: Build (release)
         working-directory: libs/cua-driver/rust
         # Build both the main CLI/MCP binary AND the uiAccess'd worker.
@@ -520,12 +574,6 @@ jobs:
           if ($dynamicCrt) {
             throw "Windows Node runtime has a dynamic VC/UCRT dependency: $($dynamicCrt -join ', ')"
           }
-      - name: Azure login for Artifact Signing
-        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3.0.1
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Sign Windows binaries
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:

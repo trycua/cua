@@ -1475,6 +1475,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cua-driver-shell-launch"
+version = "0.69.1"
+dependencies = [
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "cua-home"
 version = "0.31.7"
 dependencies = [
@@ -4580,6 +4587,7 @@ dependencies = [
  "clipboard-rs",
  "cua-driver-contract",
  "cua-driver-core",
+ "cua-driver-shell-launch",
  "cursor-overlay",
  "getrandom 0.4.3",
  "image",

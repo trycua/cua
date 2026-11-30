@@ -105,7 +105,7 @@ impl RenderCadenceMeter {
             active: self.active,
             frames: self.frames,
             achieved_hz: span.map(|span| (self.frames - 1) as f64 / span.as_secs_f64()),
-            max_interval_ms: (self.frames >= 2).then(|| self.max_interval.as_secs_f64() * 1000.0),
+            max_interval_ms: (self.frames >= 2).then_some(self.max_interval.as_secs_f64() * 1000.0),
             late_frames: self.late_frames,
             limitation: self.limitation.clone(),
         }

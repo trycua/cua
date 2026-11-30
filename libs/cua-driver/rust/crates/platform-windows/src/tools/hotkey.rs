@@ -314,9 +314,9 @@ impl Tool for HotkeyTool {
             accelerator_keys.push(key.clone());
             let accelerator_combo = accelerator_keys.join("+");
             let key_display_for_result = key_display.clone();
-            // UIA cross-process subtree walks can wedge on a bad provider —
-            // bound the call so a hung provider returns an error instead of
-            // blocking the daemon indefinitely.
+            // `try_invoke_accelerator_in_window` bounds the cross-process
+            // subtree walk, so a hung provider ends in the refusal below
+            // instead of blocking the daemon.
             let result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
@@ -456,14 +456,23 @@ mod tests {
     fn xaml_foreground_hotkey_skips_the_uia_accelerator_route() {
         // #3908: an explicit foreground hotkey on a XAML target must reach
         // SendInput, not stop at a UIA scan that finds no advertised element.
-        assert!(!xaml_uses_uia_accelerator(false, DeliveryMode::Foreground, true));
+        assert!(!xaml_uses_uia_accelerator(
+            false,
+            DeliveryMode::Foreground,
+            true
+        ));
     }
 
     #[test]
     fn xaml_background_hotkey_uses_the_uia_accelerator_route() {
-        assert!(xaml_uses_uia_accelerator(false, DeliveryMode::Background, true));
-        assert!(!xaml_uses_uia_accelerator(true, DeliveryMode::Background, true));
-        assert!(!xaml_uses_uia_accelerator(false, DeliveryMode::Background, false));
+        for mode in [
+            DeliveryMode::BackgroundPreferred,
+            DeliveryMode::BackgroundStrict,
+        ] {
+            assert!(xaml_uses_uia_accelerator(false, mode, true));
+            assert!(!xaml_uses_uia_accelerator(true, mode, true));
+            assert!(!xaml_uses_uia_accelerator(false, mode, false));
+        }
     }
 
     #[test]

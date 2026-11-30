@@ -141,7 +141,7 @@ impl RetainedElement {
         if !unsafe { element.CurrentIsEnabled() }.ok()?.as_bool() {
             return Some(false);
         }
-        if is_window(&*element) {
+        if is_window(&element) {
             return Some(true);
         }
         let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };

@@ -94,8 +94,25 @@ RootTask id=371 bounds=[0,0][1080,1920] displayId=49 userId=0
         for probe in (failing, hung):
             result = qualify.cleanup(probe, {"physical": "PHONE1"})
             self.assertEqual(result["result"], "unknown")
-            self.assertNotIn("PHONE1", result["error"])
+            self.assertNotIn("PHONE1", " ".join(result["errors"]))
         self.assertEqual(qualify.cleanup(lambda *command: "", {})["result"], "clean")
+
+    def test_cleanup_attempts_every_stop_and_does_not_count_it_as_lease_wait(self):
+        stopped = []
+
+        def probe(*command):
+            if command[:2] == ("am", "force-stop"):
+                stopped.append(command[2])
+                if len(stopped) == 1:
+                    raise subprocess.CalledProcessError(1, command)
+            return ""
+
+        self.assertEqual(qualify.cleanup(probe, {})["result"], "unknown")
+        self.assertEqual(stopped, list(qualify.SYNTHETIC))
+
+        clock = iter([0.0, 5.0])
+        with mock.patch.object(qualify.time, "monotonic", lambda: next(clock)):
+            self.assertEqual(qualify.cleanup(lambda *command: "", {})["result"], "clean")
 
     def test_empty_serials_are_refused_before_adb(self):
         for argv in (

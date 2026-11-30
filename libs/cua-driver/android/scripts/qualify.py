@@ -111,29 +111,30 @@ def cleanup(shell, serials):
             ),
         }
 
-    start = time.monotonic()
-    try:
-        for package in SYNTHETIC:
+    errors = []
+    for package in SYNTHETIC:
+        try:
             shell("am", "force-stop", package)
+        except (subprocess.SubprocessError, OSError) as error:
+            errors.append(redact(repr(error), serials))
+    start, polls = time.monotonic(), 0
+    try:
         # A session whose controller just died is released by the runtime lease, not by the harness.
         left = residue()
         while any(left.values()) and time.monotonic() - start < LEASE_CLEANUP_SECONDS:
             time.sleep(3)
+            polls += 1
             left = residue()
     except (subprocess.SubprocessError, OSError) as error:
-        return {
-            "result": "unknown",
-            "error": redact(repr(error), serials),
-            "waited_s": round(time.monotonic() - start),
-        }
+        errors.append(redact(repr(error), serials))
     waited = round(time.monotonic() - start)
+    if errors:
+        return {"result": "unknown", "errors": errors, "waited_s": waited}
     return dict(
         left,
         waited_s=waited,
         result=(
-            "residue"
-            if any(left.values())
-            else "clean" if waited == 0 else "clean_after_lease_expiry"
+            "residue" if any(left.values()) else "clean_after_lease_expiry" if polls else "clean"
         ),
     )
 

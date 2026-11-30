@@ -354,6 +354,11 @@ unsafe fn walk_tree_unsafe(
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
+    // Refuse before any UIA call: walking a higher-integrity window's tree
+    // has crashed uiautomationcore.dll inside the Driver (#3656).
+    if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd) {
+        return unread_tree(refusal);
+    }
     let hwnd_win = HWND(hwnd as *mut _);
     // Layered + noactivate + toolwindow overlays (the Wails floating ball in
     // #5783) have been seen to crash uiautomationcore.dll during the subtree

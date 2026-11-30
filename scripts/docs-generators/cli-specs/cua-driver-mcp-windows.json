@@ -1309,7 +1309,7 @@
      },
      "scope": {
       "default": "window",
-      "description": "Use \"desktop\" with x,y and no pid/window_id for screen-absolute coordinates from get_desktop_state; it uses the real pointer and refuses delivery_mode \"background\". Default \"window\".",
+      "description": "Use \"desktop\" with x,y and no pid/window_id for screen-absolute coordinates from get_desktop_state; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\"). Default \"window\".",
       "enum": [
        "window",
        "desktop"

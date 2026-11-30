@@ -310,7 +310,7 @@ impl ActionExecutionRecord {
         let mut record = Self::new(
             ActionEffect::Unverifiable,
             transport,
-            requested_delivery("move_cursor", args),
+            requested_delivery(args),
         );
         record.actual_delivery = Some(ActualDelivery::NotApplicable);
         record
@@ -495,41 +495,34 @@ impl ActionExecutionRecord {
         if !is_action_tool(tool_name) {
             return None;
         }
+        // Browser input producers attach their own record to every result.
+        if tool_name.starts_with("browser_") {
+            return None;
+        }
         let effect = legacy_effect(structured);
         // Every successful `move_cursor` producer attaches its own record;
         // only its refusals still come through here.
         if tool_name == "move_cursor" && effect != ActionEffect::Refused {
             return None;
         }
-        let requested_delivery = requested_delivery(tool_name, args);
+        let requested_delivery = requested_delivery(args);
         let raw_path = structured
             .get("path")
             .or_else(|| structured.get("route"))
             .and_then(serde_json::Value::as_str);
         let transport = transport_from_legacy(tool_name, args, raw_path)?;
-        let actual_delivery =
-            actual_delivery_from_legacy(tool_name, args, structured, raw_path, effect);
+        let actual_delivery = actual_delivery_from_legacy(args, structured, raw_path, effect);
 
         let mut record = Self::new(effect, transport, requested_delivery);
         record.actual_delivery = actual_delivery;
         record.delivered_count = structured
             .get("delivered_chars")
-            .or_else(|| structured.pointer("/refusal/detail/delivered_chars"))
             .and_then(serde_json::Value::as_u64)
             .and_then(|count| u32::try_from(count).ok());
 
         if legacy_has_publishable_readback(tool_name, structured) {
             record.evidence.push(ActionEvidence {
-                kind: if matches!(
-                    transport,
-                    ActionTransport::BrowserCdpInputMouse
-                        | ActionTransport::BrowserCdpInputKey
-                        | ActionTransport::BrowserCdpRuntimeFunction
-                ) {
-                    EvidenceKind::BrowserReadback
-                } else {
-                    EvidenceKind::AccessibilityReadback
-                },
+                kind: EvidenceKind::AccessibilityReadback,
                 detail: structured
                     .get("verify")
                     .and_then(serde_json::Value::as_str)
@@ -557,11 +550,6 @@ impl ActionExecutionRecord {
                         .map(str::to_owned),
                 });
             }
-        } else if let Some(code) = structured
-            .pointer("/refusal/code")
-            .and_then(serde_json::Value::as_str)
-        {
-            record.escalation = browser_refusal_escalation(code);
         }
         // Producers may declare explicit evidence items (`{kind, detail}`);
         // only the kinds the public contract publishes can carry a
@@ -649,7 +637,7 @@ pub fn is_action_tool(tool_name: &str) -> bool {
     cua_driver_contract::is_action_result_tool(tool_name)
 }
 
-fn requested_delivery(tool_name: &str, args: &serde_json::Value) -> RequestedDelivery {
+fn requested_delivery(args: &serde_json::Value) -> RequestedDelivery {
     match args
         .get("delivery_mode")
         .and_then(serde_json::Value::as_str)
@@ -657,13 +645,6 @@ fn requested_delivery(tool_name: &str, args: &serde_json::Value) -> RequestedDel
         Some("foreground") => RequestedDelivery::Foreground,
         Some("background") => RequestedDelivery::Background,
         _ if args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop") => {
-            RequestedDelivery::NotApplicable
-        }
-        _ if matches!(
-            tool_name,
-            "browser_click" | "browser_pointer" | "browser_type"
-        ) =>
-        {
             RequestedDelivery::NotApplicable
         }
         _ => RequestedDelivery::Background,
@@ -693,19 +674,7 @@ fn legacy_refusal(structured: &serde_json::Value) -> Option<ActionRefusal> {
 
 fn legacy_effect(structured: &serde_json::Value) -> ActionEffect {
     if structured.get("status").and_then(serde_json::Value::as_str) == Some("refused") {
-        let is_partial = structured
-            .pointer("/refusal/code")
-            .and_then(serde_json::Value::as_str)
-            == Some("browser_input_incomplete")
-            && structured
-                .pointer("/refusal/detail/delivered_chars")
-                .and_then(serde_json::Value::as_u64)
-                .is_some_and(|count| count > 0);
-        return if is_partial {
-            ActionEffect::Partial
-        } else {
-            ActionEffect::Refused
-        };
+        return ActionEffect::Refused;
     }
     match structured.get("effect").and_then(serde_json::Value::as_str) {
         Some("confirmed") => ActionEffect::Confirmed,
@@ -714,31 +683,6 @@ fn legacy_effect(structured: &serde_json::Value) -> ActionEffect {
         Some("refused") => ActionEffect::Refused,
         _ => ActionEffect::Unverifiable,
     }
-}
-
-fn browser_refusal_escalation(code: &str) -> Option<ActionEscalation> {
-    let kind = match code {
-        "browser_consent_required" | "browser_consent_revoked" | "browser_origin_outside_scope" => {
-            EscalationKind::RequestPermission
-        }
-        "browser_requires_setup"
-        | "browser_route_unavailable"
-        | "browser_endpoint_owner_mismatch"
-        | "browser_reconnect_exhausted" => EscalationKind::PrepareSession,
-        "browser_binding_ambiguous"
-        | "browser_binding_stale"
-        | "browser_wrong_target_refused"
-        | "browser_tab_required"
-        | "browser_tab_not_found"
-        | "browser_ref_stale"
-        | "browser_input_trust_unavailable"
-        | "browser_action_unavailable" => EscalationKind::RefreshPageState,
-        // A delivered prefix is already represented by `effect: partial` and
-        // `delivery.delivered_count`; verification decides whether to stop.
-        "browser_input_incomplete" => return None,
-        _ => return None,
-    };
-    Some(ActionEscalation { kind, detail: None })
 }
 
 /// Legacy `verified` was not a sufficient proof by itself: some action
@@ -834,8 +778,6 @@ fn transport_from_legacy(
                 ActionTransport::MacosCgEventPid
             }
         }
-        "dom_event" => ActionTransport::BrowserCdpRuntimeFunction,
-        "trusted" => ActionTransport::BrowserCdpInputMouse,
         "key_events" | "key_events_fg" => {
             let foreground = path.ends_with("_fg")
                 || args
@@ -887,14 +829,6 @@ fn transport_from_legacy(
                 ActionTransport::LinuxXTest
             }
         }
-        "" if matches!(tool_name, "browser_click" | "browser_pointer") => {
-            if args.get("input_route").and_then(serde_json::Value::as_str) == Some("dom_event") {
-                ActionTransport::BrowserCdpRuntimeFunction
-            } else {
-                ActionTransport::BrowserCdpInputMouse
-            }
-        }
-        "" if tool_name == "browser_type" => ActionTransport::BrowserCdpInputKey,
         // Only move_cursor refusals reach here: an agent-cursor or window
         // move was aimed at the overlay.
         "" if tool_name == "move_cursor"
@@ -984,7 +918,6 @@ fn transport_from_legacy(
 }
 
 fn actual_delivery_from_legacy(
-    tool_name: &str,
     args: &serde_json::Value,
     structured: &serde_json::Value,
     raw_path: Option<&str>,
@@ -992,18 +925,6 @@ fn actual_delivery_from_legacy(
 ) -> Option<ActualDelivery> {
     if effect == ActionEffect::Refused {
         return None;
-    }
-    if matches!(
-        tool_name,
-        "browser_click" | "browser_pointer" | "browser_type"
-    ) {
-        return match structured
-            .get("delivery_mode")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some("foreground") => Some(ActualDelivery::Foreground),
-            _ => Some(ActualDelivery::Background),
-        };
     }
     if args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop") {
         return Some(ActualDelivery::NotApplicable);
@@ -1702,6 +1623,29 @@ mod tests {
         assert_eq!(record.transport, ActionTransport::AgentCursorOverlay);
     }
 
+    /// Browser input producers build their own records, refusals included,
+    /// so a browser payload never normalizes here: a producer that drops its
+    /// record fails at the dispatch seam instead of publishing a guessed route.
+    #[test]
+    fn browser_actions_are_not_interpreted_from_legacy_payloads() {
+        for tool in ["browser_click", "browser_pointer", "browser_type"] {
+            for structured in [
+                serde_json::Value::Null,
+                serde_json::json!({"status": "ok", "route": "trusted"}),
+                serde_json::json!({
+                    "status": "refused",
+                    "refusal": {"code": "browser_ref_stale", "message": "why"},
+                }),
+            ] {
+                assert_eq!(
+                    ActionExecutionRecord::from_legacy(tool, &serde_json::json!({}), &structured),
+                    None,
+                    "{tool} {structured}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn confirmed_rejects_debug_only_evidence() {
         let record = ActionExecutionRecord::builder(
@@ -1908,273 +1852,6 @@ mod tests {
     }
 
     #[test]
-    fn browser_pointer_routes_share_the_closed_action_contract() {
-        for (input_route, expected_route) in [
-            ("trusted", cua_driver_contract::ActionRoute::TrustedInput),
-            ("dom_event", cua_driver_contract::ActionRoute::Dom),
-        ] {
-            let args = serde_json::json!({
-                "session": "browser-test",
-                "target_id": "secret-target",
-                "tab_id": "secret-tab",
-                "action": "drag",
-                "ref": "secret-ref",
-                "destination_ref": "secret-destination",
-                "input_route": input_route,
-                "delivery_mode": "foreground",
-            });
-            let structured = serde_json::json!({
-                "status": "ok",
-                "route": input_route,
-                "target_id": "secret-target",
-                "tab_id": "secret-tab",
-                "ref": "secret-ref",
-                "destination_ref": "secret-destination",
-                "x": 10,
-                "y": 20,
-            });
-            let record = ActionExecutionRecord::from_legacy("browser_pointer", &args, &structured)
-                .expect("browser pointer action should normalize");
-            let public = record
-                .public_result()
-                .expect("browser pointer action should publish");
-            assert_eq!(
-                public.effect,
-                cua_driver_contract::ActionEffect::Unverifiable
-            );
-            assert_eq!(public.route, expected_route);
-            assert_eq!(
-                public.delivery.as_ref().map(|delivery| delivery.mode),
-                Some(cua_driver_contract::ActionDeliveryMode::Background)
-            );
-            let rendered = serde_json::to_string(&public).expect("serialize ActionResult");
-            for forbidden in [
-                "secret-target",
-                "secret-tab",
-                "secret-ref",
-                "secret-destination",
-                "\"x\"",
-                "\"y\"",
-            ] {
-                assert!(
-                    !rendered.contains(forbidden),
-                    "browser ActionResult leaked {forbidden}: {rendered}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn browser_refusals_and_partial_delivery_survive_projection() {
-        let refused = ActionExecutionRecord::from_legacy(
-            "browser_click",
-            &serde_json::json!({"input_route": "trusted"}),
-            &serde_json::json!({
-                "status": "refused",
-                "refusal": {
-                    "code": "browser_ref_stale",
-                    "message": "refresh browser state"
-                }
-            }),
-        )
-        .expect("browser refusal should normalize");
-        let refused = refused.public_result().expect("refusal should project");
-        assert_eq!(refused.effect, cua_driver_contract::ActionEffect::Refused);
-        assert!(refused.delivery.is_none());
-        assert_eq!(
-            refused.error,
-            Some(cua_driver_contract::ActionError {
-                code: "browser_ref_stale".into(),
-                hint: Some("refresh browser state".into()),
-            })
-        );
-        assert_eq!(
-            refused.escalation,
-            Some(cua_driver_contract::ActionEscalation {
-                target: cua_driver_contract::ActionEscalationTarget::Page,
-                reason: cua_driver_contract::ActionEscalationReason::RouteUnavailable,
-            })
-        );
-
-        let partial = ActionExecutionRecord::from_legacy(
-            "browser_type",
-            &serde_json::json!({}),
-            &serde_json::json!({
-                "status": "refused",
-                "refusal": {
-                    "code": "browser_input_incomplete",
-                    "message": "typing stopped",
-                    "detail": {
-                        "requested_chars": 4,
-                        "delivered_chars": 2
-                    }
-                }
-            }),
-        )
-        .expect("partial browser input should normalize");
-        let partial = partial.public_result().expect("partial should project");
-        assert_eq!(partial.effect, cua_driver_contract::ActionEffect::Partial);
-        assert_eq!(
-            partial
-                .delivery
-                .as_ref()
-                .and_then(|delivery| delivery.delivered_count),
-            Some(2)
-        );
-        assert!(partial.escalation.is_none());
-    }
-
-    /// The public projection of every browser action outcome, pinned before
-    /// the browser producers build their own records.
-    #[test]
-    fn browser_action_outcomes_keep_their_public_projection() {
-        use serde_json::json;
-        let refusal =
-            |code: &str| json!({"status": "refused", "refusal": {"code": code, "message": "why"}});
-        let refused = |route: &str, code: &str, escalation: Option<(&str, &str)>| {
-            let mut value = json!({
-                "effect": "refused",
-                "route": route,
-                "error": {"code": code, "hint": "why"},
-            });
-            if let Some((target, reason)) = escalation {
-                value["escalation"] = json!({"target": target, "reason": reason});
-            }
-            value
-        };
-        let dialog = json!({
-            "recommended": "page",
-            "reason": "the click opened a page-owned JavaScript dialog; resolve it with browser_dialog, then refresh page state",
-        });
-        let cases = [
-            // A coordinate click, or any pointer gesture, on either route.
-            (
-                "browser_click",
-                json!({}),
-                json!({"status": "ok", "route": "trusted", "delivery_mode": "background"}),
-                json!({"effect": "unverifiable", "route": "trusted_input", "delivery": {"mode": "background"}}),
-            ),
-            (
-                "browser_click",
-                json!({"delivery_mode": "foreground"}),
-                json!({"status": "ok", "route": "trusted", "delivery_mode": "foreground"}),
-                json!({"effect": "unverifiable", "route": "trusted_input", "delivery": {"mode": "foreground"}}),
-            ),
-            (
-                "browser_pointer",
-                json!({"input_route": "dom_event", "action": "hover"}),
-                json!({"status": "ok", "route": "dom_event", "delivery_mode": "background"}),
-                json!({"effect": "unverifiable", "route": "dom", "delivery": {"mode": "background"}}),
-            ),
-            (
-                "browser_pointer",
-                json!({"delivery_mode": "foreground", "action": "drag"}),
-                json!({"status": "ok", "route": "trusted", "delivery_mode": "foreground"}),
-                json!({"effect": "unverifiable", "route": "trusted_input", "delivery": {"mode": "foreground"}}),
-            ),
-            // A click whose handler opened a page-owned dialog.
-            (
-                "browser_click",
-                json!({"input_route": "dom_event"}),
-                json!({"status": "ok", "effect": "unverifiable", "route": "dom_event", "escalation": dialog}),
-                json!({
-                    "effect": "unverifiable",
-                    "route": "dom",
-                    "delivery": {"mode": "background"},
-                    "escalation": {"target": "page", "reason": "effect_unconfirmed"},
-                }),
-            ),
-            (
-                "browser_click",
-                json!({"delivery_mode": "foreground"}),
-                json!({"status": "ok", "route": "trusted", "delivery_mode": "foreground", "escalation": dialog}),
-                json!({
-                    "effect": "unverifiable",
-                    "route": "trusted_input",
-                    "delivery": {"mode": "foreground"},
-                    "escalation": {"target": "page", "reason": "effect_unconfirmed"},
-                }),
-            ),
-            // Typing: every character, a proven prefix, or nothing.
-            (
-                "browser_type",
-                json!({}),
-                json!({"status": "ok", "requested_chars": 3, "delivered_chars": 3}),
-                json!({"effect": "unverifiable", "route": "trusted_input", "delivery": {"mode": "background", "delivered_count": 3}}),
-            ),
-            (
-                "browser_type",
-                json!({}),
-                json!({"status": "refused", "refusal": {"code": "browser_input_incomplete", "message": "why", "detail": {"delivered_chars": 2}}}),
-                json!({"effect": "partial", "route": "trusted_input", "delivery": {"mode": "background", "delivered_count": 2}}),
-            ),
-            (
-                "browser_type",
-                json!({}),
-                json!({"status": "refused", "refusal": {"code": "browser_input_incomplete", "message": "why", "detail": {"delivered_chars": 0}}}),
-                refused("trusted_input", "browser_input_incomplete", None),
-            ),
-            // Refusals: the route the request named, and the next step its
-            // code asks for.
-            (
-                "browser_click",
-                json!({"input_route": "dom_event"}),
-                refusal("browser_ref_stale"),
-                refused(
-                    "dom",
-                    "browser_ref_stale",
-                    Some(("page", "route_unavailable")),
-                ),
-            ),
-            (
-                "browser_pointer",
-                json!({"delivery_mode": "foreground"}),
-                refusal("browser_wrong_target_refused"),
-                refused(
-                    "trusted_input",
-                    "browser_wrong_target_refused",
-                    Some(("page", "route_unavailable")),
-                ),
-            ),
-            (
-                "browser_type",
-                json!({}),
-                refusal("browser_consent_required"),
-                refused(
-                    "trusted_input",
-                    "browser_consent_required",
-                    Some(("session", "permission_required")),
-                ),
-            ),
-            (
-                "browser_click",
-                json!({}),
-                refusal("browser_requires_setup"),
-                refused(
-                    "trusted_input",
-                    "browser_requires_setup",
-                    Some(("session", "route_unavailable")),
-                ),
-            ),
-            (
-                "browser_click",
-                json!({}),
-                refusal("background_unavailable"),
-                refused("trusted_input", "background_unavailable", None),
-            ),
-        ];
-        for (tool, args, legacy, expected) in cases {
-            let record = ActionExecutionRecord::from_legacy(tool, &args, &legacy)
-                .unwrap_or_else(|| panic!("{tool} {legacy} normalizes"));
-            assert_eq!(
-                serde_json::to_value(record.public_result().unwrap()).unwrap(),
-                expected,
-                "{tool} {args} {legacy}"
-            );
-        }
-    }
-
-    #[test]
     fn successful_foreground_pixel_branch_reports_actual_global_delivery() {
         let record = ActionExecutionRecord::from_legacy(
             "click",
@@ -2265,10 +1942,10 @@ mod tests {
     fn legacy_partial_requires_an_explicit_delivered_count() {
         assert!(
             ActionExecutionRecord::from_legacy(
-                "browser_type",
+                "type_text",
                 &serde_json::json!({}),
                 &serde_json::json!({
-                    "route": "trusted",
+                    "path": "key_events",
                     "effect": "partial",
                     "chars": 3,
                     "requested_chars": 3,
@@ -2279,10 +1956,10 @@ mod tests {
         );
 
         let record = ActionExecutionRecord::from_legacy(
-            "browser_type",
+            "type_text",
             &serde_json::json!({}),
             &serde_json::json!({
-                "route": "trusted",
+                "path": "key_events",
                 "effect": "partial",
                 "requested_chars": 3,
                 "delivered_chars": 2,
@@ -2323,8 +2000,6 @@ mod tests {
             "cgevent",
             "cgevent_fg",
             "appkit_activated",
-            "dom_event",
-            "trusted",
             "key_events",
             "key_events_fg",
             "pixel",
@@ -2378,9 +2053,6 @@ mod tests {
             "press_key",
             "hotkey",
             "set_value",
-            "browser_click",
-            "browser_pointer",
-            "browser_type",
         ];
 
         for tool in tools {

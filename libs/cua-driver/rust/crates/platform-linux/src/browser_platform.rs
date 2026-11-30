@@ -565,33 +565,60 @@ fn default_user_data_dir(product: BrowserProduct, environ: &[u8]) -> Option<Path
 /// cannot then plant that alias, for example under `/tmp`. The browser's own
 /// user can already rewrite the real profile's `DevToolsActivePort`, so an
 /// alias gives that user nothing new.
-fn process_owns_profile_directory(pid: i64, directory: &std::path::Path) -> bool {
+///
+/// The directory is opened once and checked through that handle, and the
+/// returned handle is what later reads go through, so swapping a path
+/// component after the check cannot redirect them.
+fn process_owns_profile_directory(
+    pid: i64,
+    directory: &std::path::Path,
+) -> Option<ProfileDirectory> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(uid) = std::fs::metadata(format!("/proc/{pid}")).map(|meta| meta.uid()) else {
-        return false;
+    let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+    let profile = ProfileDirectory {
+        path: directory.to_path_buf(),
+        handle: Some(std::fs::File::open(directory).ok()?),
     };
-    let directory_is_private = std::fs::symlink_metadata(directory)
-        .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0);
-    let link = directory.join("SingletonSocket");
+    let meta = profile.handle.as_ref()?.metadata().ok()?;
+    let directory_is_private = meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0;
+    let link = profile.entry("SingletonSocket");
     let link_is_owned = std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.uid() == uid);
     if !directory_is_private || !link_is_owned {
-        return false;
+        return None;
     }
-    let Ok(target) = std::fs::read_link(&link) else {
-        return false;
-    };
+    let target = std::fs::read_link(&link).ok()?;
     let target = if target.is_absolute() {
         target
     } else {
         directory.join(target)
     };
-    let Some(inode) = unix_socket_inode(&target) else {
-        return false;
-    };
-    socket_inodes_for_process_tree(pid).is_ok_and(|inodes| inodes.contains(&inode))
+    let inode = unix_socket_inode(&target)?;
+    socket_inodes_for_process_tree(pid)
+        .is_ok_and(|inodes| inodes.contains(&inode))
+        .then_some(profile)
 }
 
-fn user_data_dir_for_pid(pid: i64) -> Result<Option<PathBuf>, BrowserRefusal> {
+/// A browser profile directory. When `handle` is set, entries resolve through
+/// that open directory rather than through `path` again.
+#[derive(Debug)]
+struct ProfileDirectory {
+    path: PathBuf,
+    handle: Option<std::fs::File>,
+}
+
+impl ProfileDirectory {
+    fn entry(&self, name: &str) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        match &self.handle {
+            Some(handle) => {
+                PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd())).join(name)
+            }
+            None => self.path.join(name),
+        }
+    }
+}
+
+fn user_data_dir_for_pid(pid: i64) -> Result<Option<ProfileDirectory>, BrowserRefusal> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).map_err(|_| {
         BrowserRefusal::new(
             BrowserRefusalCode::BrowserBindingStale,
@@ -647,20 +674,26 @@ fn user_data_dir_for_pid(pid: i64) -> Result<Option<PathBuf>, BrowserRefusal> {
         })?;
         cwd.join(path)
     };
-    if candidate_is_unseparated && !process_owns_profile_directory(pid, &resolved) {
+    if !candidate_is_unseparated {
+        return Ok(Some(ProfileDirectory {
+            path: resolved,
+            handle: None,
+        }));
+    }
+    let Some(profile) = process_owns_profile_directory(pid, &resolved) else {
         return Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserBindingAmbiguous,
             "the browser's command line has no argument separators, so a --user-data-dir value read from it could not be distinguished from ordinary argument text and the process does not own that directory's SingletonSocket",
         ));
-    }
-    Ok(Some(resolved))
+    };
+    Ok(Some(profile))
 }
 
 fn active_port_endpoint(pid: i64) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
     let Some(user_data_dir) = user_data_dir_for_pid(pid)? else {
         return Ok(None);
     };
-    let text = match std::fs::read_to_string(user_data_dir.join("DevToolsActivePort")) {
+    let text = match std::fs::read_to_string(user_data_dir.entry("DevToolsActivePort")) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -2054,7 +2087,7 @@ mod tests {
 
         // No SingletonSocket symlink at all.
         let bare = tempfile::tempdir().expect("bare candidate directory");
-        assert!(!process_owns_profile_directory(pid, bare.path()));
+        assert!(process_owns_profile_directory(pid, bare.path()).is_none());
 
         // A SingletonSocket symlink present, but its target names no live
         // kernel socket (nothing currently holds it open).
@@ -2064,7 +2097,7 @@ mod tests {
         let stale_candidate = tempfile::tempdir().expect("stale candidate directory");
         std::os::unix::fs::symlink(&stale_sock, stale_candidate.path().join("SingletonSocket"))
             .expect("symlink stale SingletonSocket");
-        assert!(!process_owns_profile_directory(pid, stale_candidate.path()));
+        assert!(process_owns_profile_directory(pid, stale_candidate.path()).is_none());
 
         // A SingletonSocket symlink resolving to a socket this exact process
         // genuinely holds open -- the only case that must corroborate.
@@ -2075,7 +2108,7 @@ mod tests {
         let profile = tempfile::tempdir().expect("real candidate directory");
         std::os::unix::fs::symlink(&owned_sock, profile.path().join("SingletonSocket"))
             .expect("symlink real SingletonSocket");
-        assert!(process_owns_profile_directory(pid, profile.path()));
+        assert!(process_owns_profile_directory(pid, profile.path()).is_some());
 
         // Another directory aliasing that same live socket, but writable by
         // other users (as `/tmp` is), must not pass as the profile.
@@ -2087,7 +2120,7 @@ mod tests {
             std::fs::set_permissions(alias.path(), std::fs::Permissions::from_mode(mode))
                 .expect("make alias directory shared");
             assert!(
-                !process_owns_profile_directory(pid, alias.path()),
+                process_owns_profile_directory(pid, alias.path()).is_none(),
                 "alias directory with mode {mode:o} must be refused"
             );
         }
@@ -2253,10 +2286,21 @@ mod tests {
             .expect("fake Helium process cwd");
         assert_ne!(cwd, profile, "the profile match must not depend on cwd");
 
-        assert_eq!(
-            user_data_dir_for_pid(process.pid()).expect("resolve the owned profile directory"),
-            Some(profile)
-        );
+        let resolved = user_data_dir_for_pid(process.pid())
+            .expect("resolve the owned profile directory")
+            .expect("a profile directory");
+        assert_eq!(resolved.path, profile);
+
+        // Reads go through the directory that was checked, even if the path
+        // is later pointed somewhere else.
+        let port_file = profile.join("DevToolsActivePort");
+        std::fs::write(&port_file, "checked").expect("write port file");
+        let moved = profile_root.path().join("moved");
+        std::fs::rename(&profile, &moved).expect("move the checked profile");
+        std::fs::create_dir(&profile).expect("replace the profile path");
+        std::fs::write(&port_file, "swapped").expect("write swapped file");
+        let read = std::fs::read_to_string(resolved.entry("DevToolsActivePort"));
+        assert_eq!(read.expect("read port file"), "checked");
     }
 
     #[test]

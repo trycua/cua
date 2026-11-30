@@ -2,7 +2,10 @@
 """Focused stdlib tests for qualify.py decisions; no Android device required."""
 import importlib.util
 import pathlib
+import subprocess
+import sys
 import unittest
+from unittest import mock
 
 
 spec = importlib.util.spec_from_file_location("qualify", pathlib.Path(__file__).with_name("qualify.py"))
@@ -58,6 +61,28 @@ RootTask id=371 bounds=[0,0][1080,1920] displayId=49 userId=0
 """
         self.assertEqual(qualify.synthetic_tasks_off_main_display(stack), [370])
         self.assertEqual(qualify.synthetic_tasks_off_main_display(stack.split("RootTask id=370")[0]), [])
+
+    def test_cleanup_that_cannot_be_probed_is_unknown_not_clean(self):
+        def failing(*command):
+            raise subprocess.CalledProcessError(1, ["adb", "-s", "PHONE1", "shell", *command])
+
+        def hung(*command):
+            raise subprocess.TimeoutExpired(["adb", "-s", "PHONE1", "shell", *command], 30)
+
+        for probe in (failing, hung):
+            result = qualify.cleanup(probe, {"physical": "PHONE1"})
+            self.assertEqual(result["result"], "unknown")
+            self.assertNotIn("PHONE1", result["error"])
+        self.assertEqual(qualify.cleanup(lambda *command: "", {})["result"], "clean")
+
+    def test_empty_serials_are_refused_before_adb(self):
+        for argv in (["--emulator", "emulator-5554", "--physical", ""], ["--emulator", " ", "--emulator-only"]):
+            with mock.patch.object(sys, "argv", ["qualify.py", *argv, "--driver", "d", "--evidence-dir", "/nonexistent/e"]), \
+                    mock.patch.object(qualify.subprocess, "run", wraps=subprocess.run) as run, \
+                    mock.patch("sys.stderr"), self.assertRaises(SystemExit) as exited:
+                qualify.main()
+            self.assertEqual(exited.exception.code, 2)
+            self.assertFalse(any(call.args[0][0] == "adb" for call in run.call_args_list))
 
 
 if __name__ == "__main__":

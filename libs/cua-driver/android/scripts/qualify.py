@@ -81,6 +81,29 @@ def synthetic_tasks_off_main_display(stack):
     return found
 
 
+def cleanup(shell, serials):
+    """Stop the synthetic apps and record what remains; a probe that fails leaves cleanup unknown."""
+
+    def residue():
+        return {"cua_virtual_displays": shell("dumpsys", "display").count('DisplayDeviceInfo{"Cua agent"'),
+                "synthetic_tasks_off_display_0": synthetic_tasks_off_main_display(shell("am", "stack", "list"))}
+
+    start = time.monotonic()
+    try:
+        for package in SYNTHETIC:
+            shell("am", "force-stop", package)
+        # A session whose controller just died is released by the runtime lease, not by the harness.
+        left = residue()
+        while any(left.values()) and time.monotonic() - start < LEASE_CLEANUP_SECONDS:
+            time.sleep(3)
+            left = residue()
+    except (subprocess.SubprocessError, OSError) as error:
+        return {"result": "unknown", "error": redact(repr(error), serials), "waited_s": round(time.monotonic() - start)}
+    waited = round(time.monotonic() - start)
+    return dict(left, waited_s=waited, result="residue" if any(left.values())
+                else "clean" if waited == 0 else "clean_after_lease_expiry")
+
+
 def sha256(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
@@ -109,8 +132,10 @@ def main():
     if repo.returncode == 0 and evidence.is_relative_to(pathlib.Path(repo.stdout.strip())) and subprocess.run(
             ["git", "-C", str(ROOT), "check-ignore", "-q", str(evidence)]).returncode != 0:
         refuse("Evidence contains screenshots and device identifiers; choose a directory outside the repository")
+    if not args.emulator.strip() or (args.physical is not None and not args.physical.strip()):
+        refuse("Device serials must not be empty")
     serials = {"emulator": args.emulator}
-    if args.physical:
+    if args.physical is not None:
         serials["physical"] = args.physical
     if args.physical == args.emulator:
         refuse("The emulator and physical phases need two different devices")
@@ -195,23 +220,7 @@ def main():
         except Exception as error:  # Keep the original failure beside the cleanup result.
             phase["failure"] = {"step": "harness", "error": redact(repr(error), serials)}
         finally:
-            for package in SYNTHETIC:
-                shell(serial, "am", "force-stop", package, check=False)
-
-            def residue():
-                return {"cua_virtual_displays": shell(serial, "dumpsys", "display", check=False)
-                        .count('DisplayDeviceInfo{"Cua agent"'),
-                        "synthetic_tasks_off_display_0": synthetic_tasks_off_main_display(
-                            shell(serial, "am", "stack", "list", check=False))}
-
-            # A session whose controller just died is released by the runtime lease, not by the harness.
-            start, left = time.monotonic(), residue()
-            while any(left.values()) and time.monotonic() - start < LEASE_CLEANUP_SECONDS:
-                time.sleep(3)
-                left = residue()
-            waited = round(time.monotonic() - start)
-            phase["cleanup"] = dict(left, waited_s=waited, result="residue" if any(left.values())
-                                    else "clean" if waited == 0 else "clean_after_lease_expiry")
+            phase["cleanup"] = cleanup(lambda *command: shell(serial, *command), serials)
             if phase["status"] == "pass" and phase["cleanup"]["result"] != "clean":
                 phase["status"] = "fail"
         return phase

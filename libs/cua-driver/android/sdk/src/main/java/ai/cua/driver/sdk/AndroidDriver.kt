@@ -98,8 +98,8 @@ class AndroidDriver internal constructor(private val transport: DriverTransport)
      * class name inside that package). The first launch binds the package's owned task to its Activity;
      * a later explicit selection of a different Activity in the same session is refused.
      */
-    suspend fun launchApp(sessionId: String, packageName: String, activity: String? = null,
-                          requestId: String = newId()): DriverResult<AppTarget> {
+    suspend fun launchApp(sessionId: String, packageName: String, requestId: String = newId(),
+                          activity: String? = null): DriverResult<AppTarget> {
         validatePackage(packageName)
         activity?.let(::validateActivity)
         val params = JSONObject().put("package", packageName)
@@ -107,7 +107,8 @@ class AndroidDriver internal constructor(private val transport: DriverTransport)
         return request("app.launch", sessionId, params, requestId) { d ->
             AppTarget(d.string("target_id"), d.int("task_id"), d.int("display_id"),
                 d.string("package").also { require(it == packageName) },
-                d.nullableString("activity").also { require(activity == null || it == activity) })
+                (if (activity == null && !d.has("activity")) null else d.nullableString("activity"))
+                    .also { require(activity == null || it == activity) })
         }
     }
 

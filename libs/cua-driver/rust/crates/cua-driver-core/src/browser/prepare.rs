@@ -1390,6 +1390,7 @@ impl BrowserEngine {
                 name: None,
             },
             owner_sessions: vec![session.to_owned()],
+            headless: None,
         });
     }
 

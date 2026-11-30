@@ -6843,7 +6843,7 @@ class _UniffiFfiConverterOptionalTypeScrollBy(_UniffiConverterRustBuffer):
 
 @dataclass
 class ScrollInput:
-    def __init__(self, *, x:float, y:float, direction:ScrollDirection, target:typing.Optional[ActionTarget], scope:typing.Optional[DesktopScope], session:typing.Optional[str], by:typing.Optional[ScrollBy], amount:typing.Optional[int]):
+    def __init__(self, *, x:float, y:float, direction:ScrollDirection, target:typing.Optional[ActionTarget], scope:typing.Optional[DesktopScope], session:typing.Optional[str], by:typing.Optional[ScrollBy], amount:typing.Optional[int], delivery_mode:typing.Optional[InputDeliveryMode] = _DEFAULT):
         self.x = x
         self.y = y
         self.direction = direction
@@ -6852,12 +6852,16 @@ class ScrollInput:
         self.session = session
         self.by = by
         self.amount = amount
+        if delivery_mode is _DEFAULT:
+            self.delivery_mode = None
+        else:
+            self.delivery_mode = delivery_mode
 
 
 
 
     def __str__(self):
-        return "ScrollInput(x={}, y={}, direction={}, target={}, scope={}, session={}, by={}, amount={})".format(self.x, self.y, self.direction, self.target, self.scope, self.session, self.by, self.amount)
+        return "ScrollInput(x={}, y={}, direction={}, target={}, scope={}, session={}, by={}, amount={}, delivery_mode={})".format(self.x, self.y, self.direction, self.target, self.scope, self.session, self.by, self.amount, self.delivery_mode)
     def __eq__(self, other):
         if self.x != other.x:
             return False
@@ -6875,6 +6879,8 @@ class ScrollInput:
             return False
         if self.amount != other.amount:
             return False
+        if self.delivery_mode != other.delivery_mode:
+            return False
         return True
 
 class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
@@ -6889,6 +6895,7 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
             session=_UniffiFfiConverterOptionalString.read(buf),
             by=_UniffiFfiConverterOptionalTypeScrollBy.read(buf),
             amount=_UniffiFfiConverterOptionalUInt64.read(buf),
+            delivery_mode=_UniffiFfiConverterOptionalTypeInputDeliveryMode.read(buf),
         )
 
     @staticmethod
@@ -6901,6 +6908,7 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.session)
         _UniffiFfiConverterOptionalTypeScrollBy.check_lower(value.by)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.amount)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.check_lower(value.delivery_mode)
 
     @staticmethod
     def write(value, buf):
@@ -6912,6 +6920,7 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.session, buf)
         _UniffiFfiConverterOptionalTypeScrollBy.write(value.by, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.amount, buf)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.write(value.delivery_mode, buf)
 
 
 

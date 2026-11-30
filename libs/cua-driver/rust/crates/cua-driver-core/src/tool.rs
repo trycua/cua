@@ -6450,73 +6450,84 @@ resources:
     }
 
     #[tokio::test]
-    async fn desktop_background_click_refuses_before_platform_invocation() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let last_args = Arc::new(Mutex::new(None));
-        let mut registry = super::ToolRegistry::new();
-        registry.register(Box::new(ArgumentProbe {
-            hits: hits.clone(),
-            last_args,
-            def: super::ToolDef {
-                name: "click".into(),
-                description: "test input".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "delivery_mode": crate::tool_schema::delivery_mode_schema()
-                    }
-                }),
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: false,
-            },
-        }));
-
-        for args in [
-            serde_json::json!({
-                "target": {"kind": "desktop", "display_id": "primary"},
-                "delivery_mode": "background",
-                "x": 10,
-                "y": 20
-            }),
-            serde_json::json!({
-                "scope": "desktop",
-                "dispatch": "background",
-                "x": 10,
-                "y": 20
-            }),
+    async fn desktop_background_pointer_input_refuses_before_platform_invocation() {
+        for (tool, reason) in [
+            (
+                "click",
+                cua_driver_contract::ClickInput::DESKTOP_BACKGROUND_MESSAGE,
+            ),
+            (
+                "scroll",
+                cua_driver_contract::ScrollInput::DESKTOP_BACKGROUND_MESSAGE,
+            ),
         ] {
-            let result = registry
-                .invoke_with_context("click", args, standard_context())
-                .await;
-            assert_eq!(result.is_error, Some(true));
-            let mut structured = result.structured_content.expect("structured refusal");
-            // The refusal also carries a recovery hint (see `recovery_hint`).
-            let hint = structured
-                .as_object_mut()
-                .and_then(|object| object.remove("hint"))
-                .expect("a desktop background refusal carries a hint");
-            assert!(hint
-                .as_str()
-                .is_some_and(|hint| hint.contains("target {kind:\"window\"")));
-            assert_eq!(
-                structured,
+            let hits = Arc::new(AtomicUsize::new(0));
+            let last_args = Arc::new(Mutex::new(None));
+            let mut registry = super::ToolRegistry::new();
+            registry.register(Box::new(ArgumentProbe {
+                hits: hits.clone(),
+                last_args,
+                def: super::ToolDef {
+                    name: tool.into(),
+                    description: "test input".into(),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "delivery_mode": crate::tool_schema::delivery_mode_schema()
+                        }
+                    }),
+                    read_only: false,
+                    destructive: false,
+                    idempotent: false,
+                    open_world: false,
+                },
+            }));
+
+            for args in [
                 serde_json::json!({
-                    "code": "background_unavailable",
-                    "effect": "refused",
-                    "suggestion": "Retry this action with delivery_mode:\"foreground\".",
-                    "escalation": {
-                        "recommended": "foreground",
-                        "reason": cua_driver_contract::ClickInput::DESKTOP_BACKGROUND_MESSAGE,
-                    },
-                })
-            );
-            assert_eq!(
-                hits.load(Ordering::SeqCst),
-                0,
-                "refusal must occur before the platform tool is invoked"
-            );
+                    "target": {"kind": "desktop", "display_id": "primary"},
+                    "delivery_mode": "background",
+                    "x": 10,
+                    "y": 20
+                }),
+                serde_json::json!({
+                    "scope": "desktop",
+                    "dispatch": "background",
+                    "x": 10,
+                    "y": 20
+                }),
+            ] {
+                let result = registry
+                    .invoke_with_context(tool, args, standard_context())
+                    .await;
+                assert_eq!(result.is_error, Some(true));
+                let mut structured = result.structured_content.expect("structured refusal");
+                // The refusal also carries a recovery hint (see `recovery_hint`).
+                let hint = structured
+                    .as_object_mut()
+                    .and_then(|object| object.remove("hint"))
+                    .expect("a desktop background refusal carries a hint");
+                assert!(hint
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("target {kind:\"window\"")));
+                assert_eq!(
+                    structured,
+                    serde_json::json!({
+                        "code": "background_unavailable",
+                        "effect": "refused",
+                        "suggestion": "Retry this action with delivery_mode:\"foreground\".",
+                        "escalation": {
+                            "recommended": "foreground",
+                            "reason": reason,
+                        },
+                    })
+                );
+                assert_eq!(
+                    hits.load(Ordering::SeqCst),
+                    0,
+                    "{tool}: refusal must occur before the platform tool is invoked"
+                );
+            }
         }
     }
 

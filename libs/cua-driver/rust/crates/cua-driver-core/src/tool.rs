@@ -3366,9 +3366,14 @@ impl ToolRegistry {
         // link in it leads. The directory is walked only once the manifest
         // admits it, and the walk stops at the first denied link target, so
         // a call the manifest refuses never enumerates a tree.
+        // Finalizing an active recording is never refused for a link: the
+        // directory was checked when the recording started, and refusing
+        // here would leave capture running.
         let mut resource = resource;
+        let finalizing = resource.get("kind").and_then(Value::as_str) == Some("recording_finalize");
         if let Some(manifest) = context.capability_manifest().filter(|manifest| {
-            manifest.has_denied_paths()
+            !finalizing
+                && manifest.has_denied_paths()
                 && manifest
                     .authorize_protected_resource("file_transfer_and_output", &resource)
                     .is_ok()
@@ -4797,6 +4802,66 @@ resources:
             "{ungranted:?}"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(all(feature = "yaml", unix))]
+    #[tokio::test]
+    async fn stop_recording_is_not_refused_for_a_link_made_during_recording() {
+        let registry = recording_scope_registry(Arc::new(AtomicUsize::new(0)));
+        let output = tempfile::tempdir().unwrap();
+        let denied = tempfile::tempdir().unwrap();
+        let context = manifest_context(
+            PermissionMode::Unrestricted,
+            &format!(
+                r#"
+version: 3
+allow:
+  tools: [start_recording, stop_recording]
+resources:
+  files:
+    write:
+      - dir: {dir}
+        recursive: true
+    deny: [{deny}]
+"#,
+                dir = serde_json::to_string(&output.path().to_string_lossy()).unwrap(),
+                deny = serde_json::to_string(&denied.path().to_string_lossy()).unwrap(),
+            ),
+        );
+        let started = registry
+            .invoke_with_context(
+                "start_recording",
+                serde_json::json!({
+                    "output_dir": output.path().join("run"),
+                    "record_video": false,
+                    "session": "owner",
+                }),
+                context.clone(),
+            )
+            .await;
+        assert_ne!(started.is_error, Some(true), "{started:?}");
+
+        std::fs::create_dir_all(output.path().join("run")).unwrap();
+        std::os::unix::fs::symlink(
+            output.path().join("run").join("gone"),
+            output.path().join("run").join("broken"),
+        )
+        .unwrap();
+        let stopped = registry
+            .invoke_with_context(
+                "stop_recording",
+                serde_json::json!({"session": "owner"}),
+                context,
+            )
+            .await;
+        assert!(
+            stopped
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal"))
+                .is_none(),
+            "{stopped:?}"
+        );
     }
 
     #[tokio::test]

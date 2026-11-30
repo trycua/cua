@@ -137,7 +137,11 @@ resources:
   that takes a local path is checked, after the path is canonicalized. A
   directory a tool works inside (a download destination, a recording output,
   a trajectory to replay) is refused when a denied path lies within it, or
-  when a link inside it leads into a denied path or is broken.
+  when a link inside it leads into a denied path or is broken. Deny is
+  checked when a call is admitted, by canonical path, like `read` and
+  `write`. A link or folder that another process creates inside an approved
+  directory later, for example during a long recording, is not caught.
+  `stop_recording` always stops capture.
 - Clipboard: without `clipboard`, a manifest refuses `clipboard_read` and
   `clipboard_write`. `content_kind` takes `text`, `types`, `image`, and
   `file_url`; `text` allows text reads and writes, and `types` allows reading

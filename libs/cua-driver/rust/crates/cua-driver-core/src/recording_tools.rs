@@ -471,6 +471,18 @@ impl Tool for ReplayTrajectoryTool {
             ));
         }
 
+        // Actions are read only from inside the trajectory directory, the
+        // scope a capability manifest approved; a turn or action.json linked
+        // elsewhere is reported as a failed turn instead of being followed.
+        let canonical_dir = match std::fs::canonicalize(&dir) {
+            Ok(path) => path,
+            Err(error) => {
+                return ToolResult::error(format!(
+                    "Trajectory directory could not be resolved: {error}"
+                ))
+            }
+        };
+
         let registry = match self.registry.lock().unwrap().upgrade() {
             Some(r) => r,
             None => {
@@ -492,7 +504,9 @@ impl Tool for ReplayTrajectoryTool {
                 .to_owned();
 
             let action_path = turn_dir.join("action.json");
-            let (tool_name, tool_args) = match parse_action_json(&action_path) {
+            let (tool_name, tool_args) = match contained_action_path(&action_path, &canonical_dir)
+                .and_then(|path| parse_action_json(&path))
+            {
                 Ok(v) => v,
                 Err(e) => {
                     failed += 1;
@@ -624,6 +638,23 @@ fn parse_redact_values(value: Option<&Value>) -> Result<crate::recording::Redact
         }
     }
     Ok(crate::recording::Redactions::new(values))
+}
+
+/// Resolve a turn's action.json and require it to stay inside the
+/// trajectory directory. A missing file resolves to itself so the parser
+/// reports it as missing.
+fn contained_action_path(
+    path: &std::path::Path,
+    canonical_dir: &std::path::Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    if !path.exists() {
+        return Ok(path.to_path_buf());
+    }
+    let canonical = std::fs::canonicalize(path)?;
+    if !canonical.starts_with(canonical_dir) {
+        anyhow::bail!("action.json resolves outside the trajectory directory");
+    }
+    Ok(canonical)
 }
 
 fn parse_action_json(path: &std::path::Path) -> anyhow::Result<(String, Value)> {

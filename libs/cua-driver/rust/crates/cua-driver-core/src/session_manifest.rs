@@ -452,6 +452,9 @@ impl SessionManifest {
     /// Apply `resources.files.deny` before any allow grant. Every canonical
     /// path a file adapter attests (any `canonical_*` field, string or list)
     /// is checked, so a new path-carrying resource kind cannot skip the fence.
+    /// A directory the tool then reads or writes inside (`*_directory`,
+    /// `*_root`) is also refused when a denied path lies within it, because
+    /// the files it touches there are not attested one by one.
     fn refuse_denied_paths(&self, resource: &serde_json::Value) -> Result<(), String> {
         if self.denied_roots.is_empty() {
             return Ok(());
@@ -481,6 +484,18 @@ impl SessionManifest {
                     return Err(format!(
                         "the path '{path}' is denied by the capability manifest files.deny"
                     ));
+                }
+                if key.ends_with("_directory") || key.ends_with("_root") {
+                    if let Some(root) = self
+                        .denied_roots
+                        .iter()
+                        .find(|root| path_within(root, Path::new(path)))
+                    {
+                        return Err(format!(
+                            "the directory '{path}' contains '{}', which the capability manifest files.deny denies",
+                            root.display()
+                        ));
+                    }
                 }
             }
         }
@@ -2286,6 +2301,26 @@ allow:
                     "{operation} {path}: {error}"
                 );
             }
+        }
+
+        // A directory the tool works inside is refused when it contains a
+        // denied path, since its files are not attested one by one.
+        for operation in [
+            "browser_download",
+            "start_recording",
+            "stop_recording",
+            "replay_trajectory",
+        ] {
+            let error = loaded
+                .authorize_protected_resource(
+                    "file_transfer_and_output",
+                    &resource_for(operation, &canonical_root).unwrap(),
+                )
+                .unwrap_err();
+            assert!(
+                error.contains("which the capability manifest files.deny denies"),
+                "{operation}: {error}"
+            );
         }
 
         // A sibling sharing the denied name as a string prefix is not inside it.

@@ -3326,13 +3326,11 @@ impl ToolRegistry {
             "replay_trajectory" => {
                 let source = canonical_existing_directory(required_path_arg(args, "dir")?)?;
                 args["dir"] = Value::String(source.clone());
-                let action_paths = canonical_replay_action_paths(&source)?;
                 (
                     serde_json::json!({
                         "kind": "trajectory_replay",
                         "direction": "local_to_driver",
                         "canonical_source_directory": source,
-                        "canonical_action_paths": action_paths,
                     }),
                     "Allow Cua to read and replay actions from the exact trajectory directory"
                         .to_owned(),
@@ -3617,37 +3615,6 @@ fn canonical_existing_directory(raw: &str) -> Result<String, ToolResult> {
     std::fs::canonicalize(path)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|_| protected_scope_refusal("the exact directory could not be canonicalized"))
-}
-
-/// The canonical `action.json` of every turn `replay_trajectory` will read,
-/// found the way the replay finds them (`turn-*` directories, links
-/// followed). Attesting them lets `files.deny` fence a single turn under an
-/// allowed trajectory directory, and a turn linked outside it.
-fn canonical_replay_action_paths(dir: &str) -> Result<Vec<String>, ToolResult> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|_| protected_scope_refusal("the trajectory directory could not be read"))?;
-    let mut paths = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let turn = entry.path();
-        let is_turn = turn.is_dir()
-            && turn
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("turn-"));
-        if !is_turn {
-            continue;
-        }
-        let action = turn.join("action.json");
-        if !action.exists() {
-            continue;
-        }
-        let canonical = std::fs::canonicalize(&action).map_err(|_| {
-            protected_scope_refusal("a trajectory action path could not be canonicalized")
-        })?;
-        paths.push(canonical.to_string_lossy().into_owned());
-    }
-    paths.sort();
-    Ok(paths)
 }
 
 fn canonical_upload_files(args: &Value) -> Result<Vec<String>, ToolResult> {

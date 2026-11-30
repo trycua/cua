@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Agent cursor render cadence diagnostics (RFC #4070).
 //!
 //! Every platform render loop drives one shared surface for all sessions, so

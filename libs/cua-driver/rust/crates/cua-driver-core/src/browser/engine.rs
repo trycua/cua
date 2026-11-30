@@ -1887,6 +1887,36 @@ impl BrowserEngine {
             None
         };
 
+        // 0. Headless: the exact driver-owned launch record must still be
+        //    live for this session/transport, pid, endpoint and process
+        //    identity. It stands in for the native-window proof below, and
+        //    runs before the driver-owned lifecycle check so a drifted or
+        //    ended launch reads as a stale binding.
+        if let Some(headless_target) = &record.headless_target {
+            let (pid, launch) = self.headless_launch(
+                session,
+                record.transport_session.as_deref(),
+                headless_target,
+            )?;
+            if pid != record.pid
+                || launch.ws_url != record.ws_url
+                || !launch.fingerprint.matches(&record.fingerprint)
+            {
+                return Err(refuse(
+                    BrowserRefusalCode::BrowserBindingStale,
+                    "the driver-owned headless launch changed since binding; bind it again",
+                ));
+            }
+            let live = self.platform.process_fingerprint(record.pid).await?;
+            if !launch.fingerprint.matches(&live) {
+                return Err(refuse(
+                    BrowserRefusalCode::BrowserBindingStale,
+                    "the driver-owned headless browser process exited or was replaced; \
+                     prepare it again",
+                ));
+            }
+        }
+
         match record.endpoint_access_class {
             EndpointAccessClass::DriverOwned => {
                 let lifecycle_is_live = self
@@ -1927,26 +1957,6 @@ impl BrowserEngine {
                 return Err(refuse(
                     BrowserRefusalCode::BrowserConsentRequired,
                     "a standalone consumer browser cannot use the generation-zero endpoint route",
-                ));
-            }
-        }
-
-        // 0. Headless: the exact driver-owned launch record must still be
-        //    live for this session/transport, pid, endpoint and process
-        //    identity. It stands in for the native-window proof below.
-        if let Some(headless_target) = &record.headless_target {
-            let (pid, launch) = self.headless_launch(
-                session,
-                record.transport_session.as_deref(),
-                headless_target,
-            )?;
-            if pid != record.pid
-                || launch.ws_url != record.ws_url
-                || !launch.fingerprint.matches(&record.fingerprint)
-            {
-                return Err(refuse(
-                    BrowserRefusalCode::BrowserBindingStale,
-                    "the driver-owned headless launch changed since binding; bind it again",
                 ));
             }
         }

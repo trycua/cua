@@ -31,7 +31,17 @@ use super::types::{
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeWindowInfo,
     OwnedEndpoint, ProcessFingerprint,
 };
-use super::v2_tests::{fixture_handler, ref_of, structured, FixtureState, SharedState};
+use super::v2_tests::{fixture_handler, ref_of, FixtureState, SharedState};
+
+/// The structured payload, naming the tool's text when there is none.
+fn structured(result: &ToolResult) -> &Value {
+    result.structured_content.as_ref().unwrap_or_else(|| {
+        panic!(
+            "no structured content: {}",
+            serde_json::to_string(&result.content).unwrap_or_default()
+        )
+    })
+}
 
 /// Pids above Linux's maximum pid_max (2^22), so they can never be real.
 static NEXT_FAKE_PID: AtomicU32 = AtomicU32::new(5_000_000);

@@ -517,7 +517,8 @@ pub(super) const USER_APP_DEACTIVATED_NOTE: &str =
 /// Structured result and delivery note of a successful raw pixel click. A
 /// click that ran the focus-without-raise prologue reports the delivery its
 /// activation record supports: background only when the user's app stayed
-/// the active app.
+/// the active app. Only that click is watched, so `user_app_deactivated` is
+/// ignored on every other route and policy, whose note stays its own.
 fn pixel_click_delivery(
     route: PixelClickRoute,
     activation_policy: PixelActivationPolicy,
@@ -530,11 +531,12 @@ fn pixel_click_delivery(
         "effect": "unverifiable",
         "focus_without_raise": focus_without_raise
     });
-    if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
+    let watched = activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise;
+    if watched {
         structured["delivery_mode"] = background_pixel_delivery(user_app_deactivated).into();
         structured["user_app_deactivated"] = user_app_deactivated.into();
     }
-    let note = if user_app_deactivated {
+    let note = if watched && user_app_deactivated {
         format!("{USER_APP_DEACTIVATED_NOTE}; not driver-verified — confirm via screenshot")
     } else {
         super::pixel_route::delivery_note(route).to_owned()
@@ -3388,6 +3390,22 @@ mod tests {
                 "{user_app_deactivated}"
             );
             record.public_result().expect("public result");
+        }
+    }
+
+    /// A click that is not watched (the foreground HID rung, a suppressed
+    /// background click) keeps its own note and reports no deactivation flag,
+    /// even if the window observation saw the front app change.
+    #[test]
+    fn unwatched_pixel_clicks_keep_their_own_delivery_report() {
+        for (route, policy) in [
+            (PixelClickRoute::ForegroundHid, PixelActivationPolicy::ForegroundAssist),
+            (PixelClickRoute::BackgroundPid, PixelActivationPolicy::SuppressTarget),
+        ] {
+            let (structured, note) = pixel_click_delivery(route, policy, false, true);
+            assert!(structured.get("user_app_deactivated").is_none(), "{route:?}");
+            assert!(structured.get("delivery_mode").is_none(), "{route:?}");
+            assert_eq!(note, super::super::pixel_route::delivery_note(route));
         }
     }
 

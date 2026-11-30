@@ -57,6 +57,10 @@ pub(super) struct FixtureState {
     /// Live `DOM.describeNode` replies by backend node id; any other node
     /// describes as a plain, nameless `DIV`.
     live_nodes: std::collections::HashMap<i64, Value>,
+    /// Live computed (role, name) by backend node id for
+    /// `Accessibility.getPartialAXTree`; any other node is a nameless
+    /// `generic`.
+    live_ax: std::collections::HashMap<i64, (String, String)>,
     main_url: String,
     main_loader: String,
     iframe_loader: String,
@@ -172,6 +176,7 @@ impl Default for FixtureState {
             oopif_present: true,
             emit_rogue_attach: false,
             live_nodes: Default::default(),
+            live_ax: Default::default(),
             main_url: "https://fixture.test/".into(),
             windowless_targets: Vec::new(),
             sibling_tabs: Vec::new(),
@@ -709,6 +714,18 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                         "attributes": [],
                     }))
                 }))
+            }
+            "Accessibility.getPartialAXTree" => {
+                let backend = call.params["backendNodeId"].as_i64().unwrap_or_default();
+                let (role, name) = st
+                    .live_ax
+                    .get(&backend)
+                    .cloned()
+                    .unwrap_or_else(|| ("generic".to_owned(), String::new()));
+                MockReply::ok(json!({ "nodes": [{
+                    "nodeId": format!("ax-{backend}"), "backendDOMNodeId": backend,
+                    "ignored": false, "role": { "value": role }, "name": { "value": name },
+                }]}))
             }
             "DOM.getDocument" if is_oopif => MockReply::ok(oopif_document()),
             "Accessibility.getFullAXTree" if is_tab => {
@@ -3836,6 +3853,74 @@ async fn a_control_that_became_a_submit_since_the_snapshot_is_not_clicked_as_inp
         json!({ "nodeName": "BUTTON", "attributes": ["aria-label", "Submit", "id", "main-btn"] }),
     );
     let result = click().await;
+    assert_eq!(
+        structured(&result)["refusal"]["code"],
+        "browser_ref_stale",
+        "{}",
+        structured(&result)
+    );
+    assert_eq!(
+        recorded_calls(&f, "Input.dispatchMouseEvent").len(),
+        dispatched
+    );
+}
+
+#[tokio::test]
+async fn a_semantic_control_renamed_to_submit_is_not_clicked_as_input() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let reference = ref_of(&snap, "main", "main-btn");
+    // Make the stored ref what a semantic snapshot mints: a button whose
+    // computed name (here from aria-labelledby) read "Continue".
+    f.engine.store.update_target(SESSION, &target, |record| {
+        for tab in record.tabs.values_mut() {
+            for snapshot in tab.snapshots.values_mut() {
+                for entry in snapshot.refs.values_mut() {
+                    if entry.backend_node_id == 10 {
+                        entry.semantic = true;
+                        entry.node_name = "button".into();
+                        entry.label = Some("Continue".into());
+                        entry.dom_attributes.clear();
+                        entry.actions = vec![super::store::BrowserActionKind::Click];
+                    }
+                }
+            }
+        }
+    });
+    let tool = BrowserClickTool::new(f.engine.clone());
+    let args = json!({
+        "target_id": target, "tab_id": tab, "ref": reference, "session": SESSION
+    });
+    assert_eq!(tool.typed_consequential_action(&args).await, None);
+
+    // The browser still computes "Continue": the click runs.
+    f.state
+        .lock()
+        .unwrap()
+        .live_ax
+        .insert(10, ("button".into(), "Continue".into()));
+    let result = tool.invoke(args.clone()).await;
+    assert_eq!(
+        structured(&result)["status"],
+        "ok",
+        "{}",
+        structured(&result)
+    );
+    let dispatched = recorded_calls(&f, "Input.dispatchMouseEvent").len();
+    assert!(dispatched > 0);
+    assert!(recorded_calls(&f, "Accessibility.getPartialAXTree")
+        .iter()
+        .any(|(_, params)| params["backendNodeId"] == 10));
+
+    // The labelling element now reads "Submit" while the node is the same:
+    // refuse before any input.
+    f.state
+        .lock()
+        .unwrap()
+        .live_ax
+        .insert(10, ("button".into(), "Submit".into()));
+    let result = tool.invoke(args.clone()).await;
     assert_eq!(
         structured(&result)["refusal"]["code"],
         "browser_ref_stale",

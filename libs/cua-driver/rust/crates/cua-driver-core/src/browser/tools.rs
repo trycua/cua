@@ -1630,25 +1630,44 @@ impl BrowserClickTool {
         // ordinary input.
         if let (Some(backend), Some((false, semantic))) = (backend_node_id, stored_submit) {
             let reference = ext_ref.as_deref().unwrap_or_default();
-            let live = validated
-                .conn
-                .call(
-                    Some(cdp_session.as_str()),
-                    "DOM.describeNode",
-                    json!({ "backendNodeId": backend, "depth": -1 }),
+            let unreadable = |error: String| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRefStale,
+                    format!(
+                        "could not re-read the control {reference} names: {error}; refresh with get_browser_state"
+                    ),
                 )
-                .await
-                .map_err(|error| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRefStale,
-                        format!("could not re-read the control {reference} names: {error}; refresh with get_browser_state"),
+            };
+            let live = if semantic {
+                // The snapshot classified this ref from the browser's computed
+                // accessible role and name; re-read exactly those.
+                let reply = validated
+                    .conn
+                    .call(
+                        Some(cdp_session.as_str()),
+                        "Accessibility.getPartialAXTree",
+                        json!({ "backendNodeId": backend, "fetchRelatives": false }),
                     )
-                })?;
-            let node = live.get("node").cloned().unwrap_or(Value::Null);
-            if super::consequential_click::classify_live_node(&node, semantic)
-                .submit_proof()
-                .is_some()
-            {
+                    .await
+                    .map_err(|error| unreadable(error.to_string()))?;
+                super::consequential_click::classify_live_ax(&reply, backend).ok_or_else(|| {
+                    unreadable("the accessibility tree no longer exposes it".to_owned())
+                })?
+            } else {
+                let reply = validated
+                    .conn
+                    .call(
+                        Some(cdp_session.as_str()),
+                        "DOM.describeNode",
+                        json!({ "backendNodeId": backend }),
+                    )
+                    .await
+                    .map_err(|error| unreadable(error.to_string()))?;
+                super::consequential_click::classify_live_dom_node(
+                    reply.get("node").unwrap_or(&Value::Null),
+                )
+            };
+            if live.submit_proof().is_some() {
                 return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserRefStale,
                     format!(

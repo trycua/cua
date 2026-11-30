@@ -47,6 +47,7 @@ pub enum CdpMethodPolicy {
 
 const EXISTING_PROFILE_METHODS: &[&str] = &[
     "Accessibility.getFullAXTree",
+    "Accessibility.getPartialAXTree",
     "Browser.getWindowBounds",
     "Browser.getWindowForTarget",
     "Browser.setDownloadBehavior",

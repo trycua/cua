@@ -271,17 +271,20 @@ impl Tool for SetValueTool {
         let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
         let settle_guard = element_guard.clone();
+        // The mutation lease is shared with the worker, which takes and
+        // restores the key window: a cancelled call keeps it until the worker
+        // is done, and a finished one keeps it through cleanup and the
+        // window-change wait below.
+        let _mutation_lease = std::sync::Arc::new(_mutation_lease);
+        let worker_lease = std::sync::Arc::clone(&_mutation_lease);
 
         let result = focus_guard::with_focus_suppressed(
             Some(pid),
             prior_front,
             "set_value.AXValue",
             || async move {
-                // The mutation lease moves into the worker, which also takes
-                // and restores the key window: a cancelled call cannot let the
-                // next action for this app run while either is still in play.
                 tokio::task::spawn_blocking(move || {
-                    let lease = _mutation_lease;
+                    let lease = worker_lease;
                     let key_scope = take_key_window(pid, window_id, &plan)?;
                     let outcome = set_value_blocking(
                         element_guard.as_ptr(),
@@ -822,12 +825,27 @@ fn focus_moved_off(pid: i32, element_ptr: usize) -> bool {
 /// How long one typed character may take to show in the field.
 const KEY_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Type `value` into the focused field whose old text is selected, one
-/// character at a time. Each character goes out only while the field still
-/// takes the keys (checked without refocusing, which could collapse the
-/// selection) and only after the field shows everything typed before it, so a
-/// field that auto-advances or a slow app cannot pass the rest of the text to
-/// another control. Stops with an error naming how much went out.
+/// Whether the field shows `expected` within [`KEY_CONFIRM_TIMEOUT`].
+fn await_value(element: AXUIElementRef, expected: &str) -> bool {
+    let deadline = std::time::Instant::now() + KEY_CONFIRM_TIMEOUT;
+    loop {
+        if unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Type `value` into the focused, empty field one character at a time. Each
+/// character goes out only while the field still takes the keys (checked
+/// without refocusing) and only after the field shows everything typed before
+/// it. Starting empty, each key changes the value, so a key the app has not
+/// handled yet is never taken as delivered, and neither a field that
+/// auto-advances nor a slow app can pass text to another control. Stops with
+/// an error naming how much went out.
 fn type_confirmed(
     pid: i32,
     element: AXUIElementRef,
@@ -847,19 +865,12 @@ fn type_confirmed(
         let mut key = [0u8; 4];
         crate::input::keyboard::type_text_with_delay(pid, ch.encode_utf8(&mut key), 0)?;
         typed.push(ch);
-        let deadline = std::time::Instant::now() + KEY_CONFIRM_TIMEOUT;
-        loop {
-            if unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(typed.as_str()) {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                anyhow::bail!(
-                    "the field did not show character {} of {total} in time, so typing stopped; \
-                     it may hold part of the text",
-                    sent + 1
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        if !await_value(element, &typed) {
+            anyhow::bail!(
+                "the field did not show character {} of {total} in time, so typing stopped; it \
+                 may hold part of the text",
+                sent + 1
+            );
         }
     }
     Ok((true, Some(total)))
@@ -1363,8 +1374,10 @@ fn retype_blocking(
              AXValue clear, so typing would append to its current value"
         );
     }
-
-    let (delivered_all, delivered) = if value.is_empty() {
+    // Delete the selected old text first. From an empty field every typed
+    // key makes a change the read-back can see, so a key still queued in the
+    // app is never mistaken for one it handled (old "a", new "ab").
+    if unsafe { copy_string_attr(element, "AXValue") }.as_deref() != Some("") {
         if !keys_reach(pid, element_ptr, window_id) {
             anyhow::bail!(
                 "[{element_index}] {role} lost keyboard focus before its text was deleted, so \
@@ -1372,9 +1385,16 @@ fn retype_blocking(
             );
         }
         crate::input::keyboard::press_key(pid, "delete", &[])?;
-        std::thread::sleep(COMMIT_SETTLE);
-        let after = unsafe { copy_string_attr(element, "AXValue") };
-        (after.as_deref() == Some(""), Some(0))
+        if !await_value(element, "") {
+            anyhow::bail!(
+                "[{element_index}] {role} did not clear its old text after Delete, so nothing \
+                 was typed"
+            );
+        }
+    }
+
+    let (delivered_all, delivered) = if value.is_empty() {
+        (true, Some(0))
     } else {
         type_confirmed(pid, element, element_ptr, window_id, value)?
     };

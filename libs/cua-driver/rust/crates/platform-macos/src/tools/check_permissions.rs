@@ -281,16 +281,6 @@ fn responsible_pid() -> Option<libc::pid_t> {
     (pid > 0).then_some(pid)
 }
 
-fn executable_for_pid(pid: libc::pid_t) -> Option<String> {
-    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if len <= 0 {
-        return None;
-    }
-    buffer.truncate(len as usize);
-    String::from_utf8(buffer).ok()
-}
-
 /// Whose TCC grants this process uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TccIdentity {
@@ -360,7 +350,7 @@ fn permission_source(
     let exe = current_executable();
     let disclaimed = std::env::var_os(cua_driver_core::RESPONSIBILITY_DISCLAIMED_ENV).is_some();
     let responsible = responsible_pid();
-    let responsible_executable = responsible.and_then(executable_for_pid);
+    let responsible_executable = responsible.and_then(crate::windows::executable_for_pid);
     let responsible_bundle_id = responsible
         .and_then(|pid| super::health_report::application_bundle_identifier_for_pid(pid as u32));
     // Embedded mode: the driver is a child in a host app's responsibility
@@ -933,7 +923,7 @@ mod tests {
     fn the_kernel_reports_this_process_and_its_executable() {
         let pid = unsafe { libc::getpid() };
         assert!(responsible_pid().is_some());
-        let exe = executable_for_pid(pid).expect("own executable");
+        let exe = crate::windows::executable_for_pid(pid).expect("own executable");
         assert_eq!(
             std::fs::canonicalize(exe).unwrap(),
             std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap()

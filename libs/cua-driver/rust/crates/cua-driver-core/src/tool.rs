@@ -3360,6 +3360,39 @@ impl ToolRegistry {
             }
         };
 
+        // A directory the tool works inside is opened by child name, and a
+        // link in it would carry a write or read past the manifest's
+        // files.deny. Under a manifest with a deny list, attest where every
+        // link in it leads. The directory is walked only once the manifest
+        // admits it, and the walk stops at the first denied link target, so
+        // a call the manifest refuses never enumerates a tree.
+        // Finalizing an active recording is never refused by files.deny: the
+        // directory was checked when the recording started, and refusing the
+        // stop would leave capture running and writing there.
+        let mut resource = resource;
+        let finalizing = resource.get("kind").and_then(Value::as_str) == Some("recording_finalize");
+        if let Some(manifest) = context.capability_manifest().filter(|manifest| {
+            !finalizing
+                && manifest.has_denied_paths()
+                && manifest
+                    .authorize_protected_resource("file_transfer_and_output", &resource)
+                    .is_ok()
+        }) {
+            let directory = [
+                "canonical_destination_root",
+                "canonical_output_directory",
+                "canonical_source_directory",
+            ]
+            .into_iter()
+            .find_map(|key| resource.get(key).and_then(Value::as_str))
+            .map(str::to_owned);
+            if let Some(directory) = directory {
+                resource["canonical_link_targets"] =
+                    serde_json::json!(canonical_link_targets(Path::new(&directory), |target| {
+                        manifest.path_touches_denied(target)
+                    })?);
+            }
+        }
         self.protected_resource_grants
             .authorize(
                 context,
@@ -3615,6 +3648,58 @@ fn canonical_existing_directory(raw: &str) -> Result<String, ToolResult> {
     std::fs::canonicalize(path)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|_| protected_scope_refusal("the exact directory could not be canonicalized"))
+}
+
+/// Where every symbolic link under `directory` resolves, for a capability
+/// manifest to check against files.deny. A link to a directory is walked
+/// too, so a link nested beyond it is found. A missing directory has none.
+/// A broken link is refused, since a later create through it could land
+/// anywhere.
+/// `denied` names a target the manifest refuses: the walk records it and
+/// stops there, since the call is refused whatever else the tree holds.
+fn canonical_link_targets(
+    directory: &Path,
+    denied: impl Fn(&Path) -> bool,
+) -> Result<Vec<String>, ToolResult> {
+    let mut targets = Vec::new();
+    if !directory.exists() {
+        return Ok(targets);
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        let entries = std::fs::read_dir(&current).map_err(|_| {
+            protected_scope_refusal("a directory in the exact scope could not be read")
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|_| {
+                protected_scope_refusal("a directory in the exact scope could not be read")
+            })?;
+            let file_type = entry.file_type().map_err(|_| {
+                protected_scope_refusal("an entry in the exact scope could not be inspected")
+            })?;
+            if file_type.is_symlink() {
+                let target = std::fs::canonicalize(entry.path()).map_err(|_| {
+                    protected_scope_refusal("the exact directory contains a broken symbolic link")
+                })?;
+                if denied(&target) {
+                    return Ok(vec![target.to_string_lossy().into_owned()]);
+                }
+                if target.is_dir() {
+                    pending.push(target.clone());
+                }
+                targets.push(target.to_string_lossy().into_owned());
+            } else if file_type.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    Ok(targets)
 }
 
 fn canonical_upload_files(args: &Value) -> Result<Vec<String>, ToolResult> {
@@ -4532,6 +4617,261 @@ mod runtime_isolation_tests {
 
         drop(registry_a);
         drop(registry_b);
+    }
+
+    #[cfg(feature = "yaml")]
+    #[tokio::test]
+    async fn replay_refuses_a_denied_turn_under_an_allowed_trajectory() {
+        let trajectory = tempfile::tempdir().unwrap();
+        for turn in ["turn-00001", "turn-00002"] {
+            let turn = trajectory.path().join(turn);
+            std::fs::create_dir(&turn).unwrap();
+            std::fs::write(
+                turn.join("action.json"),
+                serde_json::json!({"tool": "probe", "arguments": {}}).to_string(),
+            )
+            .unwrap();
+        }
+        let manifest = |deny: &std::path::Path| {
+            format!(
+                r#"
+version: 3
+allow:
+  tools: [replay_trajectory]
+resources:
+  files:
+    read:
+      - dir: {dir}
+        recursive: true
+    deny: [{deny}]
+"#,
+                dir = serde_json::to_string(&trajectory.path().to_string_lossy()).unwrap(),
+                deny = serde_json::to_string(&deny.to_string_lossy()).unwrap(),
+            )
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let registry = replay_registry(hits.clone());
+        let denied = registry
+            .invoke_with_context(
+                "replay_trajectory",
+                serde_json::json!({"dir": trajectory.path(), "delay_ms": 0}),
+                manifest_context(
+                    PermissionMode::Unrestricted,
+                    &manifest(&trajectory.path().join("turn-00002").join("action.json")),
+                ),
+            )
+            .await;
+        assert_eq!(denied.is_error, Some(true), "{denied:?}");
+        assert_eq!(
+            denied
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("bounded_resource_outside_manifest"),
+            "{denied:?}"
+        );
+        assert!(denied
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.pointer("/refusal/message"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|message| message.contains("files.deny")));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // The same trajectory passes the manifest when the deny names
+        // elsewhere. Later adapters may still need a host this test lacks.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let allowed = registry
+            .invoke_with_context(
+                "replay_trajectory",
+                serde_json::json!({"dir": trajectory.path(), "delay_ms": 0}),
+                manifest_context(PermissionMode::Unrestricted, &manifest(elsewhere.path())),
+            )
+            .await;
+        assert_ne!(
+            allowed
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("bounded_resource_outside_manifest"),
+            "{allowed:?}"
+        );
+    }
+
+    #[cfg(all(feature = "yaml", unix))]
+    #[tokio::test]
+    async fn replay_refuses_a_directory_whose_link_leads_into_a_denied_path() {
+        let trajectory = tempfile::tempdir().unwrap();
+        let denied = tempfile::tempdir().unwrap();
+        std::fs::write(denied.path().join("secret.txt"), "secret").unwrap();
+        let turn = trajectory.path().join("turn-00001");
+        std::fs::create_dir(&turn).unwrap();
+        std::fs::write(
+            turn.join("action.json"),
+            serde_json::json!({"tool": "probe", "arguments": {}}).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(denied.path().join("secret.txt"), turn.join("notes.txt"))
+            .unwrap();
+        let manifest = format!(
+            r#"
+version: 3
+allow:
+  tools: [replay_trajectory]
+resources:
+  files:
+    read:
+      - dir: {dir}
+        recursive: true
+    deny: [{deny}]
+"#,
+            dir = serde_json::to_string(&trajectory.path().to_string_lossy()).unwrap(),
+            deny = serde_json::to_string(&denied.path().to_string_lossy()).unwrap(),
+        );
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let registry = replay_registry(hits.clone());
+        let refused = registry
+            .invoke_with_context(
+                "replay_trajectory",
+                serde_json::json!({"dir": trajectory.path(), "delay_ms": 0}),
+                manifest_context(PermissionMode::Unrestricted, &manifest),
+            )
+            .await;
+        assert_eq!(
+            refused
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("bounded_resource_outside_manifest"),
+            "{refused:?}"
+        );
+        assert!(refused
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.pointer("/refusal/message"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|message| message.contains("files.deny")));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // A link nested beyond a directory link is found too.
+        std::fs::remove_file(turn.join("notes.txt")).unwrap();
+        let alias = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(denied.path().join("secret.txt"), alias.path().join("deep"))
+            .unwrap();
+        std::os::unix::fs::symlink(alias.path(), turn.join("alias")).unwrap();
+        let nested = registry
+            .invoke_with_context(
+                "replay_trajectory",
+                serde_json::json!({"dir": trajectory.path(), "delay_ms": 0}),
+                manifest_context(PermissionMode::Unrestricted, &manifest),
+            )
+            .await;
+        assert_eq!(
+            nested
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("bounded_resource_outside_manifest"),
+            "{nested:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // A directory outside the grant is refused by the manifest before it
+        // is walked: its broken link never turns into a scan error.
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("gone"), outside.path().join("broken"))
+            .unwrap();
+        let ungranted = registry
+            .invoke_with_context(
+                "replay_trajectory",
+                serde_json::json!({"dir": outside.path(), "delay_ms": 0}),
+                manifest_context(PermissionMode::Unrestricted, &manifest),
+            )
+            .await;
+        assert_eq!(
+            ungranted
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("bounded_resource_outside_manifest"),
+            "{ungranted:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(all(feature = "yaml", unix))]
+    #[tokio::test]
+    async fn stop_recording_stops_capture_when_the_output_moves_into_a_denied_path() {
+        let registry = recording_scope_registry(Arc::new(AtomicUsize::new(0)));
+        let output = tempfile::tempdir().unwrap();
+        // The denied tree is a sibling under the same writable root, so only
+        // files.deny, not the write grant, could refuse the stop.
+        let denied = output.path().join("secret");
+        std::fs::create_dir(&denied).unwrap();
+        let context = manifest_context(
+            PermissionMode::Unrestricted,
+            &format!(
+                r#"
+version: 3
+allow:
+  tools: [start_recording, stop_recording]
+resources:
+  files:
+    write:
+      - dir: {dir}
+        recursive: true
+    deny: [{deny}]
+"#,
+                dir = serde_json::to_string(&output.path().to_string_lossy()).unwrap(),
+                deny = serde_json::to_string(&denied.as_path().to_string_lossy()).unwrap(),
+            ),
+        );
+        let started = registry
+            .invoke_with_context(
+                "start_recording",
+                serde_json::json!({
+                    "output_dir": output.path().join("run"),
+                    "record_video": false,
+                    "session": "owner",
+                }),
+                context.clone(),
+            )
+            .await;
+        assert_ne!(started.is_error, Some(true), "{started:?}");
+
+        // During the recording, its directory is replaced by a link into the
+        // denied tree, and a broken link appears.
+        let run = output.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::remove_dir_all(&run).unwrap();
+        std::os::unix::fs::symlink(denied.as_path(), &run).unwrap();
+        std::os::unix::fs::symlink(
+            denied.as_path().join("gone"),
+            denied.as_path().join("broken"),
+        )
+        .unwrap();
+        let stopped = registry
+            .invoke_with_context("stop_recording", serde_json::json!({}), context)
+            .await;
+        assert!(
+            stopped
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal"))
+                .is_none(),
+            "{stopped:?}"
+        );
+        assert!(
+            !registry.recording.current_state().enabled,
+            "capture must be off after stop_recording"
+        );
     }
 
     #[tokio::test]

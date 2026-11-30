@@ -659,11 +659,17 @@ impl BrowserPointerTool {
                 ));
             }
         };
-        if let Some(mut refusal) = paused {
-            // Watch mode paused a double-click after its first click landed.
+        if let Some(PointerPause {
+            mut refusal,
+            delivered,
+            progress,
+        }) = paused
+        {
+            // Watch mode stopped the gesture after part of it reached the page.
             let mut detail = refusal.detail.take().unwrap_or_else(|| json!({}));
-            detail["requested_clicks"] = json!(2);
-            detail["delivered_clicks"] = json!(1);
+            if let (Some(detail), Value::Object(progress)) = (detail.as_object_mut(), progress) {
+                detail.extend(progress);
+            }
             detail["focus_emulation_restored"] = json!(cleanup.is_ok());
             refusal.detail = Some(detail);
             let delivery = if request.foreground {
@@ -673,7 +679,7 @@ impl BrowserPointerTool {
             };
             return Ok(refusal
                 .to_tool_result()
-                .with_action_record(action.partial_via(1, delivery)));
+                .with_action_record(action.partial_via(delivered, delivery)));
         }
         if let Err(error) = cleanup {
             return Err(BrowserRefusal::new(
@@ -718,8 +724,8 @@ impl BrowserPointerTool {
         .with_action_record(delivered(action, delivery)))
     }
 
-    /// Send the trusted mouse events. `Ok(Some(refusal))` means watch mode
-    /// paused a double-click between its clicks, after the first landed.
+    /// Send the trusted mouse events. `Ok(Some(pause))` means watch mode
+    /// stopped a multi-event gesture after part of it reached the page.
     async fn dispatch_trusted(
         &self,
         conn: &CdpConnection,
@@ -728,7 +734,7 @@ impl BrowserPointerTool {
         request: &PointerRequest,
         origin: (f64, f64),
         destination: Option<(f64, f64)>,
-    ) -> anyhow::Result<Option<BrowserRefusal>> {
+    ) -> anyhow::Result<Option<PointerPause>> {
         let call = |params: Value| conn.call(Some(cdp_session), "Input.dispatchMouseEvent", params);
         match request.action {
             PointerAction::Hover => {
@@ -749,7 +755,11 @@ impl BrowserPointerTool {
                     if click_count == 2 {
                         if let Err(refusal) = self.engine.enforce_watch_mode(validated, None).await
                         {
-                            return Ok(Some(refusal));
+                            return Ok(Some(PointerPause {
+                                refusal,
+                                delivered: 1,
+                                progress: json!({ "requested_clicks": 2, "delivered_clicks": 1 }),
+                            }));
                         }
                     }
                     for kind in ["mousePressed", "mouseReleased"] {
@@ -766,18 +776,48 @@ impl BrowserPointerTool {
                     json!({ "type": "mouseMoved", "x": origin.0, "y": origin.1, "button": "none" }),
                 )
                 .await?;
+                // Any event can navigate the page, so prove the origin again
+                // before the press and before each move. After the press, a
+                // pause still releases the button where the pointer is.
+                let drag_pause = |refusal, pressed: bool, moves: u32| PointerPause {
+                    refusal,
+                    delivered: 1 + u32::from(pressed) + moves,
+                    progress: json!({
+                        "drag_completed": false,
+                        "pressed": pressed,
+                        "moves_delivered": moves,
+                        "button_released": pressed,
+                    }),
+                };
+                if let Err(refusal) = self.engine.enforce_watch_mode(validated, None).await {
+                    return Ok(Some(drag_pause(refusal, false, 0)));
+                }
                 call(json!({ "type": "mousePressed", "x": origin.0, "y": origin.1, "button": "left", "buttons": 1, "clickCount": 1 })).await?;
-                for step in 1..=8 {
+                let mut at = origin;
+                for step in 1..=8u32 {
+                    if let Err(refusal) = self.engine.enforce_watch_mode(validated, None).await {
+                        call(json!({ "type": "mouseReleased", "x": at.0, "y": at.1, "button": "left", "buttons": 0, "clickCount": 1 })).await?;
+                        return Ok(Some(drag_pause(refusal, true, step - 1)));
+                    }
                     let progress = f64::from(step) / 8.0;
                     let x = origin.0 + (destination.0 - origin.0) * progress;
                     let y = origin.1 + (destination.1 - origin.1) * progress;
                     call(json!({ "type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1 })).await?;
+                    at = (x, y);
                 }
                 call(json!({ "type": "mouseReleased", "x": destination.0, "y": destination.1, "button": "left", "buttons": 0, "clickCount": 1 })).await?;
             }
         }
         Ok(None)
     }
+}
+
+/// Watch mode stopped a gesture after `delivered` of its steps reached the
+/// page; `progress` names what landed.
+struct PointerPause {
+    refusal: BrowserRefusal,
+    delivered: u32,
+    progress: Value,
 }
 
 #[async_trait]

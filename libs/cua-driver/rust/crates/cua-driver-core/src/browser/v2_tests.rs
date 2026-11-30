@@ -120,6 +120,9 @@ pub(super) struct FixtureState {
     key_downs: usize,
     /// `replace` selects this many existing characters.
     select_all_chars: Option<i64>,
+    /// The page navigates to this URL after this many mouse events.
+    mouse_events_navigate: Option<(usize, String)>,
+    mouse_events: usize,
     /// Leaving focus emulation fails.
     focus_emulation_restore_fails: bool,
     /// The covering node is a descendant of the hit-tested ref.
@@ -225,6 +228,8 @@ impl Default for FixtureState {
             key_down_navigates: None,
             key_downs: 0,
             select_all_chars: None,
+            mouse_events_navigate: None,
+            mouse_events: 0,
             focus_emulation_restore_fails: false,
             covering_node_is_descendant: false,
             scroll_into_view_shifts: None,
@@ -962,6 +967,17 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     && st.mouse_release_navigates_to.is_some() =>
             {
                 st.main_url = st.mouse_release_navigates_to.take().unwrap();
+                MockReply::ok(json!({}))
+            }
+            "Input.dispatchMouseEvent" if st.mouse_events_navigate.is_some() => {
+                st.mouse_events += 1;
+                if st
+                    .mouse_events_navigate
+                    .as_ref()
+                    .is_some_and(|(after, _)| *after == st.mouse_events)
+                {
+                    st.main_url = st.mouse_events_navigate.take().unwrap().1;
+                }
                 MockReply::ok(json!({}))
             }
             "Input.dispatchMouseEvent" => {
@@ -6515,6 +6531,84 @@ async fn watch_mode_reports_a_cleared_field_when_it_withholds_the_enter() {
     let keys = recorded_calls(&f, "Input.dispatchKeyEvent");
     assert_eq!(keys.len(), 2, "{keys:?}");
     assert!(keys.iter().all(|(_, params)| params["key"] == "Delete"));
+}
+
+#[tokio::test]
+async fn watch_mode_reports_a_key_down_that_reached_the_page_before_a_pause() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+    // The very first keyDown navigates.
+    f.state.lock().unwrap().key_down_navigates =
+        Some((1, "https://mail.google.com/mail/u/0/".into()));
+
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "four",
+            "mode": "keystrokes",
+            "session": SESSION,
+        }))
+        .await;
+    let s = structured(&typed);
+    assert_ne!(typed.is_error, Some(true), "{s}");
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    assert_eq!(s["refusal"]["detail"]["delivered_chars"], 0, "{s}");
+    assert_eq!(s["refusal"]["detail"]["key_down_delivered"], true, "{s}");
+    let public = public_action_result(&typed);
+    assert_eq!(public["effect"], "partial", "{public}");
+    assert_eq!(public["delivery"]["delivered_count"], 0, "{public}");
+    let kinds: Vec<String> = recorded_calls(&f, "Input.dispatchKeyEvent")
+        .iter()
+        .map(|(_, params)| params["type"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["keyDown", "keyUp"]);
+}
+
+#[tokio::test]
+async fn watch_mode_stops_a_drag_and_releases_the_button() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    // Hover, press and the first move land; then the page is on mail.
+    f.state.lock().unwrap().mouse_events_navigate =
+        Some((3, "https://mail.google.com/mail/u/0/".into()));
+
+    let pointer = BrowserPointerTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "drag",
+            "x": 10, "y": 10, "to_x": 90, "to_y": 90,
+            "delivery_mode": "foreground", "session": SESSION
+        }))
+        .await;
+    let s = structured(&pointer);
+    assert_ne!(pointer.is_error, Some(true), "{s}");
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    let detail = &s["refusal"]["detail"];
+    assert_eq!(detail["drag_completed"], false, "{s}");
+    assert_eq!(detail["pressed"], true, "{s}");
+    assert_eq!(detail["moves_delivered"], 1, "{s}");
+    assert_eq!(detail["button_released"], true, "{s}");
+    let public = public_action_result(&pointer);
+    assert_eq!(public["effect"], "partial", "{public}");
+    assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
+    let kinds: Vec<String> = recorded_calls(&f, "Input.dispatchMouseEvent")
+        .iter()
+        .map(|(_, params)| params["type"].as_str().unwrap().to_owned())
+        .collect();
+    // No further moves; the held button is released where the pointer is.
+    assert_eq!(
+        kinds,
+        ["mouseMoved", "mousePressed", "mouseMoved", "mouseReleased"]
+    );
 }
 
 #[tokio::test]

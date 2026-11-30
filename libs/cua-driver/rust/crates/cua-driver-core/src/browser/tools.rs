@@ -2554,6 +2554,8 @@ impl BrowserTypeTool {
         let mut paused = None;
         // Whether a replace with empty text already deleted the old content.
         let mut cleared = false;
+        // Whether a keyDown reached the page for a key whose text was withheld.
+        let mut withheld_key_down = false;
         let (typed, delivered_chars) = if mode == "insert_text" {
             // Replacement and the trailing Enter are key-path input, which an
             // inactive tab drops without focus emulation.
@@ -2862,6 +2864,7 @@ impl BrowserTypeTool {
                     break;
                 }
                 if let Some(refusal) = char_paused {
+                    withheld_key_down = true;
                     paused = Some(refusal);
                     break;
                 }
@@ -2897,12 +2900,17 @@ impl BrowserTypeTool {
             detail["enter_pressed"] = json!(enter_pressed);
             detail["enter_uncertain"] = json!(enter == EnterDelivery::Uncertain);
             detail["field_cleared"] = json!(cleared);
+            detail["key_down_delivered"] = json!(withheld_key_down);
             detail["replaced_chars"] = json!(replaced_chars);
             detail["focus_emulation_restored"] = json!(typed.is_ok());
             refusal.detail = Some(detail);
-            // Nothing changed the page only when no character landed, no
-            // content was cleared, and no Enter key event went out.
-            if delivered_count == 0 && !cleared && enter == EnterDelivery::NotSent {
+            // Nothing reached the page only when no character landed, no
+            // content was cleared, and no key event of any kind went out.
+            if delivered_count == 0
+                && !cleared
+                && !withheld_key_down
+                && enter == EnterDelivery::NotSent
+            {
                 return Err(refusal);
             }
             // A proven prefix landed before the pause: partly done.

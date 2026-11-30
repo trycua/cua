@@ -779,25 +779,28 @@ impl BrowserPointerTool {
                 // Any event can navigate the page, so prove the origin again
                 // before the press and before each move. After the press, a
                 // pause still releases the button where the pointer is.
-                let drag_pause = |refusal, pressed: bool, moves: u32| PointerPause {
-                    refusal,
-                    delivered: 1 + u32::from(pressed) + moves,
-                    progress: json!({
-                        "drag_completed": false,
-                        "pressed": pressed,
-                        "moves_delivered": moves,
-                        "button_released": pressed,
-                    }),
-                };
+                let drag_pause =
+                    |refusal, pressed: bool, moves: u32, released: bool| PointerPause {
+                        refusal,
+                        delivered: 1 + u32::from(pressed) + moves,
+                        progress: json!({
+                            "drag_completed": false,
+                            "pressed": pressed,
+                            "moves_delivered": moves,
+                            "button_released": released,
+                        }),
+                    };
                 if let Err(refusal) = self.engine.enforce_watch_mode(validated, None).await {
-                    return Ok(Some(drag_pause(refusal, false, 0)));
+                    return Ok(Some(drag_pause(refusal, false, 0, false)));
                 }
                 call(json!({ "type": "mousePressed", "x": origin.0, "y": origin.1, "button": "left", "buttons": 1, "clickCount": 1 })).await?;
                 let mut at = origin;
                 for step in 1..=8u32 {
                     if let Err(refusal) = self.engine.enforce_watch_mode(validated, None).await {
-                        call(json!({ "type": "mouseReleased", "x": at.0, "y": at.1, "button": "left", "buttons": 0, "clickCount": 1 })).await?;
-                        return Ok(Some(drag_pause(refusal, true, step - 1)));
+                        // The press already reached the page, so the pause
+                        // stands even when the release is rejected.
+                        let released = call(json!({ "type": "mouseReleased", "x": at.0, "y": at.1, "button": "left", "buttons": 0, "clickCount": 1 })).await.is_ok();
+                        return Ok(Some(drag_pause(refusal, true, step - 1, released)));
                     }
                     let progress = f64::from(step) / 8.0;
                     let x = origin.0 + (destination.0 - origin.0) * progress;

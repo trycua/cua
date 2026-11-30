@@ -2157,13 +2157,20 @@ async fn press_enter(
         enter_key_event("keyDown"),
     )
     .await?;
-    if let Err(refusal) = engine.enforce_watch_mode(validated, None).await {
-        conn.call(
-            Some(cdp),
-            "Input.dispatchKeyEvent",
-            enter_key_event("keyUp"),
-        )
-        .await?;
+    if let Err(mut refusal) = engine.enforce_watch_mode(validated, None).await {
+        // The keyDown already reached the page, so the pause stands even when
+        // the release is rejected; report whether the key was released.
+        let released = conn
+            .call(
+                Some(cdp),
+                "Input.dispatchKeyEvent",
+                enter_key_event("keyUp"),
+            )
+            .await
+            .is_ok();
+        let mut detail = refusal.detail.take().unwrap_or_else(|| json!({}));
+        detail["enter_key_released"] = json!(released);
+        refusal.detail = Some(detail);
         return Ok(Some(refusal));
     }
     for phase in ["char", "keyUp"] {
@@ -2859,13 +2866,18 @@ impl BrowserTypeTool {
                 let up = conn
                     .call(Some(cdp), "Input.dispatchKeyEvent", up_params)
                     .await;
-                if let Err(e) = down.and(character).and(up) {
-                    result = Err(e);
-                    break;
-                }
-                if let Some(refusal) = char_paused {
+                // A pause after the keyDown stands even when its release is
+                // rejected: the keyDown already reached the page.
+                if let Some(mut refusal) = char_paused {
+                    let mut detail = refusal.detail.take().unwrap_or_else(|| json!({}));
+                    detail["key_released"] = json!(up.is_ok());
+                    refusal.detail = Some(detail);
                     withheld_key_down = true;
                     paused = Some(refusal);
+                    break;
+                }
+                if let Err(e) = down.and(character).and(up) {
+                    result = Err(e);
                     break;
                 }
                 delivered += 1;

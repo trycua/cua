@@ -123,6 +123,10 @@ pub(super) struct FixtureState {
     /// The page navigates to this URL after this many mouse events.
     mouse_events_navigate: Option<(usize, String)>,
     mouse_events: usize,
+    /// Every `keyUp` is rejected.
+    reject_key_up: bool,
+    /// Every `mouseReleased` is rejected.
+    reject_mouse_release: bool,
     /// Leaving focus emulation fails.
     focus_emulation_restore_fails: bool,
     /// The covering node is a descendant of the hit-tested ref.
@@ -230,6 +234,8 @@ impl Default for FixtureState {
             select_all_chars: None,
             mouse_events_navigate: None,
             mouse_events: 0,
+            reject_key_up: false,
+            reject_mouse_release: false,
             focus_emulation_restore_fails: false,
             covering_node_is_descendant: false,
             scroll_into_view_shifts: None,
@@ -904,6 +910,9 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     MockReply::err(-32000, "No node with given id")
                 }
             }
+            "Input.dispatchKeyEvent" if st.reject_key_up && call.params["type"] == "keyUp" => {
+                MockReply::err(-32000, "fixture key release rejected")
+            }
             "Input.dispatchKeyEvent"
                 if st.fail_enter_char
                     && call.params["type"] == "char"
@@ -968,6 +977,11 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             {
                 st.main_url = st.mouse_release_navigates_to.take().unwrap();
                 MockReply::ok(json!({}))
+            }
+            "Input.dispatchMouseEvent"
+                if st.reject_mouse_release && call.params["type"] == "mouseReleased" =>
+            {
+                MockReply::err(-32000, "fixture mouse release rejected")
             }
             "Input.dispatchMouseEvent" if st.mouse_events_navigate.is_some() => {
                 st.mouse_events += 1;
@@ -6609,6 +6623,99 @@ async fn watch_mode_stops_a_drag_and_releases_the_button() {
         kinds,
         ["mouseMoved", "mousePressed", "mouseMoved", "mouseReleased"]
     );
+}
+
+#[tokio::test]
+async fn watch_mode_keeps_the_pause_when_a_key_release_is_rejected() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+    {
+        let mut state = f.state.lock().unwrap();
+        state.key_down_navigates = Some((1, "https://mail.google.com/mail/u/0/".into()));
+        state.reject_key_up = true;
+    }
+
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "four",
+            "mode": "keystrokes",
+            "session": SESSION,
+        }))
+        .await;
+    let s = structured(&typed);
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    assert_eq!(s["refusal"]["detail"]["key_down_delivered"], true, "{s}");
+    assert_eq!(s["refusal"]["detail"]["key_released"], false, "{s}");
+    assert_eq!(public_action_result(&typed)["effect"], "partial");
+}
+
+#[tokio::test]
+async fn watch_mode_keeps_the_pause_when_an_enter_release_is_rejected() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+    {
+        let mut state = f.state.lock().unwrap();
+        // insertText sends no key events, so the Enter's keyDown is the first.
+        state.key_down_navigates = Some((1, "https://mail.google.com/mail/u/0/".into()));
+        state.reject_key_up = true;
+    }
+
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "ab\n",
+            "session": SESSION,
+        }))
+        .await;
+    let s = structured(&typed);
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    let detail = &s["refusal"]["detail"];
+    assert_eq!(detail["enter_uncertain"], true, "{s}");
+    assert_eq!(detail["enter_key_released"], false, "{s}");
+    assert_eq!(detail["delivered_chars"], 2, "{s}");
+    assert_eq!(public_action_result(&typed)["effect"], "partial");
+}
+
+#[tokio::test]
+async fn watch_mode_keeps_the_pause_when_a_drag_release_is_rejected() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    {
+        let mut state = f.state.lock().unwrap();
+        state.mouse_events_navigate = Some((3, "https://mail.google.com/mail/u/0/".into()));
+        state.reject_mouse_release = true;
+    }
+
+    let pointer = BrowserPointerTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "drag",
+            "x": 10, "y": 10, "to_x": 90, "to_y": 90,
+            "delivery_mode": "foreground", "session": SESSION
+        }))
+        .await;
+    let s = structured(&pointer);
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    assert_eq!(s["refusal"]["detail"]["pressed"], true, "{s}");
+    assert_eq!(s["refusal"]["detail"]["button_released"], false, "{s}");
+    assert_eq!(public_action_result(&pointer)["effect"], "partial");
 }
 
 #[tokio::test]

@@ -482,10 +482,11 @@ fn background_pixel_restore_pid(
 }
 
 /// Start recording whether the target app becomes the active app during a raw
-/// background pixel action (click, drag). Pass the record to
-/// [`restore_user_focus_after_background_pixel`], which reports what it saw.
-/// `None` when the target was already the user's frontmost app: then nothing
-/// the action does can deactivate the user's app.
+/// background pixel action (click, drag). Hand the record to
+/// [`finish_background_pixel`], which reads it only once the
+/// action's window observation has finished. `None` when the target was
+/// already the user's frontmost app: then nothing the action does can
+/// deactivate the user's app.
 pub(super) fn watch_target_activation(
     pid: i32,
     prior_front: Option<i32>,
@@ -507,25 +508,36 @@ pub(super) fn background_pixel_delivery(target_activated: bool) -> &'static str 
     }
 }
 
-/// Result-text sentence for a background pixel action whose target became the
-/// active app. Empty when the user's app stayed active.
-pub(super) fn target_activated_note(target_activated: bool) -> &'static str {
-    if target_activated {
-        " The target app became the active app during this action, so the user's \
-         active app was briefly deactivated (keys typed meanwhile may not have reached \
-         it) before the driver re-activated it; this was not background delivery."
-    } else {
-        ""
-    }
+/// Delivery note for a raw pixel action, routed to the pid without moving the
+/// pointer, whose target became the active app. It replaces the background
+/// note so the text says what the structured delivery says.
+pub(super) const TARGET_ACTIVATED_NOTE: &str =
+    "routed to the pid without moving the hardware pointer, but the target app became the \
+     active app during the action, so the user's active app was deactivated and keys typed \
+     meanwhile may not have reached it; this was not background delivery";
+
+/// Finish a raw background pixel action's window observation, then report
+/// whether the target became the active app at any point from the start of
+/// `activation` until the observation ended: seen by the activation
+/// notification (which catches one undone within milliseconds) or by the
+/// restore having re-activated the user's app (`reactivated`). Reading the
+/// record only after the observation covers a queued event that activates the
+/// target late, while the target is still exempt from focus suppression.
+pub(super) async fn finish_background_pixel(
+    snapshot: crate::window_change_detector::Snapshot,
+    activation: Option<crate::focus_steal::ActivationRecord>,
+    reactivated: bool,
+) -> (crate::window_change_detector::Changes, bool) {
+    let changes = super::finish_window_observation(snapshot).await;
+    let seen = activation.is_some_and(|record| record.seen());
+    (changes, reactivated || seen)
 }
 
 /// Hand the user's frontmost app and key window back after a raw background
 /// pixel action that ran the focus-without-raise prologue (click, drag).
 ///
-/// Returns whether the target became the active app during the action: seen by
-/// `activation` (from [`watch_target_activation`], which catches an activation
-/// that was undone within milliseconds) or by this restore having to
-/// re-activate the user's app.
+/// Returns whether this restore re-activated the user's app, which means the
+/// target had become the active app.
 ///
 /// The no-raise record can make NSWorkspace report the target as active even
 /// though its window never moved in z-order. Once the input has been queued,
@@ -535,10 +547,8 @@ pub(super) fn target_activated_note(target_activated: bool) -> &'static str {
 /// self-activate even when that recipe is unavailable. Do not overwrite a
 /// different app here; the wildcard suppression lease handles genuine side
 /// effects.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn restore_user_focus_after_background_pixel(
     undo: crate::focus_arbiter::UndoWatch,
-    activation: Option<crate::focus_steal::ActivationRecord>,
     pid: i32,
     prior_front: Option<i32>,
     prior_key_wid: Option<u32>,
@@ -589,7 +599,7 @@ pub(super) async fn restore_user_focus_after_background_pixel(
             .await;
         }
     }
-    reactivated || activation.is_some_and(|record| record.seen())
+    reactivated
 }
 
 /// Whether the user's window needs the focus record back after a background
@@ -1819,7 +1829,7 @@ impl ClickTool {
             // Watch for the target becoming the active app from here on: the
             // prologue and the click itself can both activate it, and a
             // result that says background delivery must not hide that.
-            let target_activation =
+            let activation =
                 if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
                     watch_target_activation(pid, prior_front)
                 } else {
@@ -1980,11 +1990,10 @@ impl ClickTool {
             )
             .await;
 
-            let target_activated =
+            let reactivated =
                 if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
                     restore_user_focus_after_background_pixel(
                         undo,
-                        target_activation,
                         pid,
                         prior_front,
                         prior_key_wid,
@@ -1996,7 +2005,8 @@ impl ClickTool {
                     false
                 };
 
-            let changes = super::finish_window_observation(snapshot).await;
+            let finished = finish_background_pixel(snapshot, activation, reactivated);
+            let (changes, target_activated) = finished.await;
 
             let button_label = match (button_str.as_str(), count) {
                 ("right", _) => "right-click",
@@ -2023,10 +2033,15 @@ impl ClickTool {
                         structured["target_activated"] = target_activated.into();
                     }
                     changes.add_window_identity(&mut structured);
+                    let delivery_note = if target_activated {
+                        format!(
+                            "{TARGET_ACTIVATED_NOTE}; not driver-verified — confirm via screenshot"
+                        )
+                    } else {
+                        super::pixel_route::delivery_note(route).to_owned()
+                    };
                     ToolResult::text(format!(
-                        "✅ Posted {button_label} {target} ({}).{}{}",
-                        super::pixel_route::delivery_note(route),
-                        target_activated_note(target_activated),
+                        "✅ Posted {button_label} {target} ({delivery_note}).{}",
                         changes.result_suffix()
                     ))
                     .with_structured(structured)
@@ -3334,10 +3349,6 @@ mod tests {
             assert_eq!(record.transport, ActionTransport::MacosCgEventPid);
             assert_eq!(record.actual_delivery, Some(delivery), "{target_activated}");
             record.public_result().expect("public result");
-            assert_eq!(
-                target_activated_note(target_activated).is_empty(),
-                !target_activated
-            );
         }
     }
 

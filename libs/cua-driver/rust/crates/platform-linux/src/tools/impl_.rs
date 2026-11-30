@@ -1638,6 +1638,9 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
                 },
                 report.focus_after.as_str(),
                 match &report.window_change {
+                    Some(change) if report.window_change_owned => {
+                        format!("{change}, not attributed to this input")
+                    }
                     Some(change) => format!("{change}, not attributed to the target process"),
                     None => "no window change observed".to_owned(),
                 }
@@ -1804,8 +1807,8 @@ mod pointer_argument_tests {
         let v = foreground_structured("x11_xtest_fg", lost, serde_json::Map::new());
         assert_eq!(v["effect"], "suspected_noop");
         // Keys sent while a grab of unknown owner was held are unproven: no
-        // delivery claim, and a change among unattributed popups does not
-        // confirm them even with the focus kept; the target's own window does.
+        // delivery claim, and no window change confirms them, not even one
+        // of the target's own, which may change on its own.
         let grabbed = |window_change_owned| crate::input::ForegroundReport {
             already_active: true,
             retried_activation: false,
@@ -1825,7 +1828,8 @@ mod pointer_argument_tests {
         assert!(detail.contains("unproven"), "{detail}");
         assert!(!detail.contains("delivered to"), "{detail}");
         let v = foreground_structured("x11_xtest_fg", grabbed(true), serde_json::Map::new());
-        assert_eq!(v["effect"], "confirmed");
+        assert_eq!(v["effect"], "unverifiable");
+        assert_eq!(v["verified"], false);
         assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
     }
 }

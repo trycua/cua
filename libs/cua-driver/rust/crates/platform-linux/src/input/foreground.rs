@@ -176,11 +176,13 @@ impl ForegroundReport {
     /// when the changed window is the target process's own (a dialog closed
     /// by its own OK button takes the focus with it); a change among
     /// unattributed windows only counts while the focus stayed in the
-    /// target process, and never while a keyboard grab of unknown owner
-    /// routed the keys (the focus says nothing about where they went).
+    /// target process. No change confirms keys sent while a keyboard grab
+    /// of unknown owner routed them: the target's windows may change on
+    /// their own while the keys went to the grab's owner.
     pub fn window_change_confirms(&self) -> bool {
-        self.window_change.is_some()
-            && (self.window_change_owned || (self.focus_kept() && !self.keyboard_grabbed))
+        !self.keyboard_grabbed
+            && self.window_change.is_some()
+            && (self.window_change_owned || self.focus_kept())
     }
 }
 

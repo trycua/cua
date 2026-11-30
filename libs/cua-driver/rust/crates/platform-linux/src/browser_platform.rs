@@ -2185,6 +2185,8 @@ mod tests {
                 .expect("make the fake Helium executable runnable");
             let mut child = std::process::Command::new(&executable)
                 .arg0(packed_cmdline)
+                // Startup files such as BASH_ENV could make the shell exit.
+                .env_clear()
                 .current_dir(current_dir)
                 .stdin(std::process::Stdio::piped())
                 .stdout(stdout)
@@ -2215,9 +2217,12 @@ mod tests {
     }
 
     fn stand_in_executable_path() -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut directories: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        directories.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
         for name in ["dash", "bash"] {
-            for directory in ["/usr/bin", "/bin"] {
-                let candidate = std::path::Path::new(directory).join(name);
+            for directory in &directories {
+                let candidate = directory.join(name);
                 if candidate.is_file() {
                     return candidate;
                 }

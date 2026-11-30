@@ -86,7 +86,8 @@ spice = [
 ]
 
 # Deprecated and empty: the env worker server moved to the cua-bench-rl
-# package in 0.3 (pip install cua-bench-rl).
+# package in 0.3 (from a checkout of trycua/cua:
+# pip install ./libs/cua-bench-rl — not on PyPI yet).
 server = []
 
 # Windows-specific

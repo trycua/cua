@@ -516,6 +516,34 @@ pub(super) const TARGET_ACTIVATED_NOTE: &str =
      active app during the action, so the user's active app was deactivated and keys typed \
      meanwhile may not have reached it; this was not background delivery";
 
+/// Structured result and delivery note of a successful raw pixel click. A
+/// click that ran the focus-without-raise prologue reports the delivery its
+/// activation record supports: background only when the target never became
+/// the active app.
+fn pixel_click_delivery(
+    route: PixelClickRoute,
+    activation_policy: PixelActivationPolicy,
+    focus_without_raise: bool,
+    target_activated: bool,
+) -> (serde_json::Value, String) {
+    let mut structured = serde_json::json!({
+        "path": super::pixel_route::path_label(route),
+        "verified": false,
+        "effect": "unverifiable",
+        "focus_without_raise": focus_without_raise
+    });
+    if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
+        structured["delivery_mode"] = background_pixel_delivery(target_activated).into();
+        structured["target_activated"] = target_activated.into();
+    }
+    let note = if target_activated {
+        format!("{TARGET_ACTIVATED_NOTE}; not driver-verified — confirm via screenshot")
+    } else {
+        super::pixel_route::delivery_note(route).to_owned()
+    };
+    (structured, note)
+}
+
 /// Finish a raw background pixel action's window observation, then report
 /// whether the target became the active app at any point from the start of
 /// `activation` until the observation ended: seen by the activation
@@ -524,11 +552,11 @@ pub(super) const TARGET_ACTIVATED_NOTE: &str =
 /// record only after the observation covers a queued event that activates the
 /// target late, while the target is still exempt from focus suppression.
 ///
-/// The observation can return before its deadline and finish on a detached
-/// watcher. An activation after this result returns cannot change it; the
-/// target then stays frontmost (it is exempt from the undo), and the detached
-/// watcher reports that foreground change on the next action's result, the
-/// same contract as any other change in that tail.
+/// The delivery this decides covers the action from the start of `activation`
+/// to the end of the reported observation. The observation can return before
+/// its deadline and finish on a detached watcher; an activation after that
+/// cannot change a result that is already built, as for any other change in
+/// that tail.
 pub(super) async fn finish_background_pixel(
     snapshot: crate::window_change_detector::Snapshot,
     activation: Option<crate::focus_steal::ActivationRecord>,
@@ -2027,25 +2055,13 @@ impl ClickTool {
                     } else {
                         format!("to pid {pid}")
                     };
-                    let mut structured = serde_json::json!({
-                        "path": super::pixel_route::path_label(route),
-                        "verified": false,
-                        "effect": "unverifiable",
-                        "focus_without_raise": focus_without_raise
-                    });
-                    if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
-                        structured["delivery_mode"] =
-                            background_pixel_delivery(target_activated).into();
-                        structured["target_activated"] = target_activated.into();
-                    }
+                    let (mut structured, delivery_note) = pixel_click_delivery(
+                        route,
+                        activation_policy,
+                        focus_without_raise,
+                        target_activated,
+                    );
                     changes.add_window_identity(&mut structured);
-                    let delivery_note = if target_activated {
-                        format!(
-                            "{TARGET_ACTIVATED_NOTE}; not driver-verified — confirm via screenshot"
-                        )
-                    } else {
-                        super::pixel_route::delivery_note(route).to_owned()
-                    };
                     ToolResult::text(format!(
                         "✅ Posted {button_label} {target} ({delivery_note}).{}",
                         changes.result_suffix()
@@ -3326,7 +3342,8 @@ mod tests {
 
     /// trycua/cua#4277: a background pixel click whose target became the
     /// active app deactivated the user's app, so its result must not project
-    /// to background delivery. One that left the user's app active still does.
+    /// to background delivery, and its text must say so. One that left the
+    /// user's app active still reports background delivery.
     #[test]
     fn background_pixel_click_that_activated_the_target_is_not_background_delivery() {
         use cua_driver_core::action_record::{
@@ -3336,14 +3353,14 @@ mod tests {
             (true, ActualDelivery::Foreground),
             (false, ActualDelivery::Background),
         ] {
-            let structured = serde_json::json!({
-                "path": super::super::pixel_route::path_label(PixelClickRoute::BackgroundPid),
-                "verified": false,
-                "effect": "unverifiable",
-                "focus_without_raise": true,
-                "delivery_mode": background_pixel_delivery(target_activated),
-                "target_activated": target_activated,
-            });
+            let (structured, note) = pixel_click_delivery(
+                PixelClickRoute::BackgroundPid,
+                PixelActivationPolicy::AllowTargetWithoutRaise,
+                true,
+                target_activated,
+            );
+            assert_eq!(structured["target_activated"], target_activated);
+            assert_eq!(note.contains("not background delivery"), target_activated);
             let record = ActionExecutionRecord::from_legacy(
                 "click",
                 &serde_json::json!({

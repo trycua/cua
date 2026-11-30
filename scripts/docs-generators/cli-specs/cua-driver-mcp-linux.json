@@ -139,7 +139,11 @@
      },
      "window_id": {
       "description": "Native window identifier from list_windows, or the `popup.window_id` a click / right_click result named (an open context menu / popover; its menu items then get element indices). Omitted: the pid's open popup menu when one is mapped, else its focused / active / largest window.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "required": [
@@ -275,7 +279,11 @@
      },
      "window_id": {
       "description": "Exact native window identifier.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "required": [
@@ -372,7 +380,11 @@
      },
      "window_id": {
       "description": "X11 window id (xid) to activate. If omitted, the first window of `pid` is used.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "required": [
@@ -412,7 +424,11 @@
      "window_id": {
       "description": "Window ID from list_windows.",
       "minimum": 1,
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "New left edge in the desktop coordinate space reported by list_windows.",
@@ -475,7 +491,11 @@
      "window_id": {
       "description": "Window ID from list_windows whose menu is invoked.",
       "minimum": 1,
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "required": [
@@ -588,7 +608,11 @@
        },
        "window_id": {
         "minimum": 0,
-        "type": "integer"
+        "pattern": "^[0-9]+$",
+        "type": [
+         "integer",
+         "string"
+        ]
        }
       },
       "required": [
@@ -603,7 +627,11 @@
      },
      "window_id": {
       "description": "Window id from list_windows. Required with x/y or element_index; optional with element_token (the token carries it).",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
@@ -672,7 +700,11 @@
      },
      "window_id": {
       "description": "Window id from list_windows. Required with x/y or element_index; optional with element_token (the token carries it).",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
@@ -748,7 +780,11 @@
      },
      "window_id": {
       "description": "Window id from list_windows. Required with x/y or element_index; optional with element_token (the token carries it).",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
@@ -870,7 +906,11 @@
        },
        "window_id": {
         "minimum": 0,
-        "type": "integer"
+        "pattern": "^[0-9]+$",
+        "type": [
+         "integer",
+         "string"
+        ]
        }
       },
       "required": [
@@ -893,7 +933,11 @@
      },
      "window_id": {
       "description": "Target window XID. Required.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "required": [
@@ -949,7 +993,11 @@
      },
      "window_id": {
       "description": "Window id from list_windows.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
@@ -1008,7 +1056,11 @@
      },
      "window_id": {
       "description": "Optional window id; must match the held button's target.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
@@ -1061,7 +1113,11 @@
      },
      "window_id": {
       "description": "Optional window id; must match the held button's target.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
@@ -1152,7 +1208,11 @@
         },
         "window_id": {
          "description": "Window id from list_windows.",
-         "type": "integer"
+         "pattern": "^[0-9]+$",
+         "type": [
+          "integer",
+          "string"
+         ]
         },
         "x_from": {
          "description": "Domain start (window-local x) when `fn` is used.",
@@ -1257,7 +1317,11 @@
        },
        "window_id": {
         "minimum": 0,
-        "type": "integer"
+        "pattern": "^[0-9]+$",
+        "type": [
+         "integer",
+         "string"
+        ]
        }
       },
       "required": [
@@ -1276,7 +1340,11 @@
      },
      "window_id": {
       "description": "Window id from list_windows. Required with x/y; optional with element_token (the token carries it).",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the AX path can't reach. Window-local pixels of the target window's own get_window_state screenshot by default (same convention as click); for get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\") — a bare pid+x/y is otherwise misinterpreted as window-local and can focus the wrong widget.",
@@ -1372,7 +1440,11 @@
        },
        "window_id": {
         "minimum": 0,
-        "type": "integer"
+        "pattern": "^[0-9]+$",
+        "type": [
+         "integer",
+         "string"
+        ]
        }
       },
       "required": [
@@ -1387,7 +1459,11 @@
      },
      "window_id": {
       "description": "Window id from list_windows. Required with x/y or element_index; optional with element_token (the token carries it).",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Pixel X — the element px action form: pixel-click there to focus, then send the key. Use when the key must go to a Chromium/Electron surface the AX path can't focus. Pass with y, no element_token. Window-local pixels by default (same convention as click); for get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
@@ -1472,7 +1548,11 @@
        },
        "window_id": {
         "minimum": 0,
-        "type": "integer"
+        "pattern": "^[0-9]+$",
+        "type": [
+         "integer",
+         "string"
+        ]
        }
       },
       "required": [
@@ -1487,7 +1567,11 @@
      },
      "window_id": {
       "description": "Window id from list_windows. Required with x/y or element_index; optional with element_token (the token carries it).",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Screenshot-pixel X — the element px action form: pixel-click there to focus, then send the combo (so e.g. Ctrl+V pastes into that field). Pass with y. Use for Chromium/Electron surfaces the background combo can't reach.",
@@ -1546,7 +1630,11 @@
      },
      "window_id": {
       "description": "Omit when element_token is supplied (the token carries it).",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "required": [
@@ -1651,7 +1739,11 @@
        },
        "window_id": {
         "minimum": 0,
-        "type": "integer"
+        "pattern": "^[0-9]+$",
+        "type": [
+         "integer",
+         "string"
+        ]
        }
       },
       "required": [
@@ -1666,7 +1758,11 @@
      },
      "window_id": {
       "description": "Window id from list_windows. Required with x/y; optional with element_token (the token carries it).",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x": {
       "description": "Window-local screenshot-pixel X of the scroll target. Pass with y and without element_token.",
@@ -1842,7 +1938,11 @@
        },
        "window_id": {
         "minimum": 0,
-        "type": "integer"
+        "pattern": "^[0-9]+$",
+        "type": [
+         "integer",
+         "string"
+        ]
        }
       },
       "required": [
@@ -2387,7 +2487,11 @@
      },
      "window_id": {
       "description": "Window id of the window captured by get_window_state.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      },
      "x1": {
       "description": "Left edge of the region in window-local screenshot pixels.",
@@ -2454,7 +2558,11 @@
      },
      "window_id": {
       "description": "Target window ID from list_windows.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "required": [
@@ -2515,7 +2623,11 @@
      },
      "window_id": {
       "description": "Native window id owned by pid (bind mode).",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "type": "object"
@@ -2590,7 +2702,11 @@
      },
      "window_id": {
       "description": "Exact native window approval anchor; required for strategy.kind=existing_profile.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "required": [],
@@ -3554,7 +3670,11 @@
      },
      "window_id": {
       "description": "Default window_id for steps that name no window, with `pid`.",
-      "type": "integer"
+      "pattern": "^[0-9]+$",
+      "type": [
+       "integer",
+       "string"
+      ]
      }
     },
     "required": [

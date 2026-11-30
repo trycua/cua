@@ -856,6 +856,14 @@ fn normalize_zoom_args(tool_name: &str, args: &mut Value) {
 }
 
 pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
+    let mut schema = runtime_input_schema(tool_name, schema);
+    // Dispatch accepts a window id as an integer or as the decimal string the
+    // MCP boundary emits for ids a JSON double cannot hold (#5617).
+    cua_driver_contract::window_id::accept_decimal_window_ids(&mut schema);
+    schema
+}
+
+fn runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
     let mut schema = schema.clone();
     let closed = schema["additionalProperties"] == false;
     let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
@@ -2067,6 +2075,10 @@ impl ToolRegistry {
         context: &crate::session_authorization::EffectiveAuthorizationContext,
         evidence: &TrustedInvocationEvidence,
     ) -> ToolResult {
+        // Before anything reads `window_id`: a decimal-string id becomes the
+        // integer every reader below expects (#5617).
+        let mut args = args;
+        cua_driver_contract::window_id::normalize_window_id_args(&mut args);
         let seed = crate::recovery_hint::Seed::from_args(&args);
         let nudge_args = serde_json::json!({
             "pid": args.get("pid"),
@@ -6089,6 +6101,53 @@ resources:
         .expect("the nested call completes");
         assert_eq!(hits.load(Ordering::SeqCst), 5);
         assert!(!marked(&last_args.lock().unwrap()));
+    }
+
+    /// #5617: a client that cannot hold a window id above 2^53 - 1 as a
+    /// number passes the decimal string the boundary emitted; the tool sees
+    /// the exact `u64`, whether the id is a top-level argument or sits in a
+    /// typed `target`.
+    #[tokio::test]
+    async fn dispatch_turns_a_decimal_string_window_id_into_the_exact_integer() {
+        const ID: u64 = 8_150_598_731_930_175_945;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let last_args = Arc::new(Mutex::new(None));
+        let mut registry = super::ToolRegistry::new();
+        registry.register(Box::new(ArgumentProbe {
+            hits: hits.clone(),
+            last_args: last_args.clone(),
+            def: super::ToolDef {
+                name: "click".into(),
+                description: "test input".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pid": {"type": "integer"},
+                        "window_id": {"type": "integer"},
+                        "scope": {"type": "string"}
+                    },
+                    "additionalProperties": false
+                }),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+        }));
+        let registry = Arc::new(registry);
+
+        for args in [
+            serde_json::json!({"pid": 7, "window_id": ID.to_string()}),
+            serde_json::json!({"target": {"kind": "window", "pid": 7, "window_id": ID.to_string()}}),
+        ] {
+            let result = registry
+                .invoke_with_context("click", args.clone(), standard_context())
+                .await;
+            assert_ne!(result.is_error, Some(true), "{args}: {result:?}");
+            let received = last_args.lock().unwrap().take().expect("arguments");
+            assert_eq!(received["window_id"].as_u64(), Some(ID), "{args}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

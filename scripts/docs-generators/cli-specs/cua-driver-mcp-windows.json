@@ -139,11 +139,7 @@
      },
      "window_id": {
       "description": "HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -280,11 +276,7 @@
      },
      "window_id": {
       "description": "Exact native window identifier.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -401,11 +393,7 @@
      },
      "window_id": {
       "description": "Optional HWND. Defaults to pid's first visible top-level window.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -445,11 +433,7 @@
      "window_id": {
       "description": "Window ID from list_windows.",
       "minimum": 1,
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "New left edge in the desktop coordinate space reported by list_windows.",
@@ -512,11 +496,7 @@
      "window_id": {
       "description": "Window ID from list_windows whose menu is invoked.",
       "minimum": 1,
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -645,11 +625,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -664,11 +640,7 @@
      },
      "window_id": {
       "description": "HWND of the target window. Omit when element_token is supplied (the token carries it).",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "X in window-local screenshot pixels — same space as the PNG get_window_state returns. Must be provided together with y.",
@@ -730,11 +702,7 @@
      },
      "window_id": {
       "description": "HWND for the target window. Omit when element_token is supplied (the token carries it).",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "X in window-local screenshot pixels. Must be provided together with y.",
@@ -797,11 +765,7 @@
      },
      "window_id": {
       "description": "HWND for the target window. Omit when element_token is supplied (the token carries it).",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "X in window-local screenshot pixels. Must be provided together with y.",
@@ -909,11 +873,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -936,11 +896,7 @@
      },
      "window_id": {
       "description": "Target window handle (HWND). Optional — driver picks frontmost window of pid when omitted.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -1016,11 +972,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -1039,11 +991,7 @@
      },
      "window_id": {
       "description": "HWND of the target window. Omit when element_token is supplied (the token carries it).",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "Window-local screenshot-pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the UIA/WM_CHAR path can't reach. Read straight off the get_window_state PNG, same convention as click.",
@@ -1129,11 +1077,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -1148,11 +1092,7 @@
      },
      "window_id": {
       "description": "HWND for the target window. Omit when element_token is supplied; otherwise auto-resolves the pid's first visible window.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "Window-local screenshot-pixel X — the element px action form: pixel-click there to focus, then send the key. Use when the key must go to a Chromium/Electron surface the UIA path can't focus. Pass with y, no element_token.",
@@ -1235,11 +1175,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -1254,11 +1190,7 @@
      },
      "window_id": {
       "description": "Explicit HWND when the pid owns multiple windows.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "Window-local screenshot-pixel X — the element px action form: pixel-click there to focus, then send the combo (so e.g. Ctrl+V pastes into that field). Pass with y. Use for Chromium/Electron surfaces the background combo can't reach.",
@@ -1316,11 +1248,7 @@
      },
      "window_id": {
       "description": "HWND of the window. Omit when element_token is supplied (the token carries it).",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -1412,11 +1340,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -1431,11 +1355,7 @@
      },
      "window_id": {
       "description": "HWND of the target window. Omit when element_token is supplied; otherwise auto-resolves the pid's first visible window.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "With pid/window_id: window-local screenshot X used to target a nested scroll surface in foreground mode. Without pid/window_id: screen-absolute X for desktop scope. Must be paired with y.",
@@ -1610,11 +1530,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -2160,11 +2076,7 @@
      },
      "window_id": {
       "description": "HWND of the target window.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x1": {
       "description": "Left edge of the region (resized-image pixels).",
@@ -2231,11 +2143,7 @@
      },
      "window_id": {
       "description": "Target window ID from list_windows.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -2296,11 +2204,7 @@
      },
      "window_id": {
       "description": "Native window id owned by pid (bind mode).",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "type": "object"
@@ -2375,11 +2279,7 @@
      },
      "window_id": {
       "description": "Exact native window approval anchor; required for strategy.kind=existing_profile.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [],
@@ -3343,11 +3243,7 @@
      },
      "window_id": {
       "description": "Default window_id for steps that name no window, with `pid`.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [

@@ -856,14 +856,6 @@ fn normalize_zoom_args(tool_name: &str, args: &mut Value) {
 }
 
 pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
-    let mut schema = runtime_input_schema(tool_name, schema);
-    // Dispatch accepts a window id as an integer or as the decimal string the
-    // MCP boundary emits for ids a JSON double cannot hold (#5617).
-    cua_driver_contract::window_id::accept_decimal_window_ids(&mut schema);
-    schema
-}
-
-fn runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
     let mut schema = schema.clone();
     let closed = schema["additionalProperties"] == false;
     let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {

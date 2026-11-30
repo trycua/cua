@@ -153,11 +153,7 @@
      },
      "window_id": {
       "description": "Target window ID from list_windows.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -294,11 +290,7 @@
      },
      "window_id": {
       "description": "Exact native window identifier.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -444,11 +436,7 @@
      },
      "window_id": {
       "description": "CGWindowID to verify as the focused, frontmost window. Omit to activate the app only.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -488,11 +476,7 @@
      "window_id": {
       "description": "Window ID from list_windows.",
       "minimum": 1,
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "New left edge in the desktop coordinate space reported by list_windows.",
@@ -555,11 +539,7 @@
      "window_id": {
       "description": "Window ID from list_windows whose menu is invoked.",
       "minimum": 1,
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -672,11 +652,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -691,11 +667,7 @@
      },
      "window_id": {
       "description": "Target window ID. Omit with element_token.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "X in screenshot pixels (get_window_state PNG, or get_desktop_state PNG for a desktop target).",
@@ -755,11 +727,7 @@
      },
      "window_id": {
       "description": "CGWindowID. Omit when element_token is supplied (the token carries it).",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "Screen X coordinate (pixel path).",
@@ -826,11 +794,7 @@
      },
      "window_id": {
       "description": "CGWindowID. Omit when element_token is supplied (the token carries it).",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "X in window-local screenshot pixels. Must be provided together with y.",
@@ -947,11 +911,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -974,11 +934,7 @@
      },
      "window_id": {
       "description": "CGWindowID for the window the pixel coordinates were measured against. Optional only when pid owns exactly one eligible top-level window; otherwise the action refuses with ambiguous_window_target.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -1063,11 +1019,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -1086,11 +1038,7 @@
      },
      "window_id": {
       "description": "Window ID. Omit with element_token.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "Screenshot-pixel X of the field (get_window_state PNG, as in click). With y and no element_token, pixel-clicks to focus, then types.",
@@ -1185,11 +1133,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -1204,11 +1148,7 @@
      },
      "window_id": {
       "description": "Target window; required for foreground. Does not raise by itself.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "Screenshot-pixel X: pixel-click to focus, then send the key. With y, no element_token.",
@@ -1300,11 +1240,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -1319,11 +1255,7 @@
      },
      "window_id": {
       "description": "Target window. Required for delivery_mode:\"foreground\" (the NSMenu activation needs a window). Does NOT itself raise the window — raising is gated on delivery_mode.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "Screenshot-pixel X — the element px action form: pixel-click there to focus, then send the combo (so e.g. Cmd+V pastes into that field). Pass with y. Use for Chromium/Electron surfaces the background combo can't reach.",
@@ -1381,11 +1313,7 @@
      },
      "window_id": {
       "description": "Window ID. Omit with element_token.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -1485,11 +1413,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -1504,11 +1428,7 @@
      },
      "window_id": {
       "description": "Window ID. Required with x/y; optional with element_token.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x": {
       "description": "Window-local screenshot X (get_window_state PNG). With y, wheel-scrolls at that point; needs window_id.",
@@ -1692,11 +1612,7 @@
        },
        "window_id": {
         "minimum": 0,
-        "pattern": "^[0-9]+$",
-        "type": [
-         "integer",
-         "string"
-        ]
+        "type": "integer"
        }
       },
       "required": [
@@ -2239,11 +2155,7 @@
      },
      "window_id": {
       "description": "CGWindowID from list_windows.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      },
      "x1": {
       "description": "Left edge of region in screenshot pixels.",
@@ -2310,11 +2222,7 @@
      },
      "window_id": {
       "description": "Target window ID from list_windows.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [
@@ -2375,11 +2283,7 @@
      },
      "window_id": {
       "description": "Native window id owned by pid (bind mode).",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "type": "object"
@@ -2454,11 +2358,7 @@
      },
      "window_id": {
       "description": "Exact native window approval anchor; required for strategy.kind=existing_profile.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [],
@@ -3422,11 +3322,7 @@
      },
      "window_id": {
       "description": "Default window_id for steps that name no window, with `pid`.",
-      "pattern": "^[0-9]+$",
-      "type": [
-       "integer",
-       "string"
-      ]
+      "type": "integer"
      }
     },
     "required": [

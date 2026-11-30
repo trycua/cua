@@ -11,6 +11,8 @@
 //!
 //! The MCP boundary therefore emits such an id as its exact decimal string,
 //! keeps every smaller id a JSON integer, and accepts either form on input.
+//! Clients that read results should accept both forms; see
+//! [`window_id_from_json`].
 
 use serde_json::Value;
 
@@ -65,34 +67,34 @@ pub fn stringify_unsafe_window_ids(value: &mut Value) {
 }
 
 /// Turn decimal-string window ids in tool arguments back into JSON integers,
-/// at the top level and inside a `target` object, so every reader below the
-/// boundary sees the `u64` it always has. A string that is not a decimal
-/// `u64` is left for the tool's own validation to refuse.
+/// at any depth (`target`, `drags[]`, ...), so every reader below the boundary
+/// sees the `u64` it always has. A string that is not a decimal `u64` is left
+/// for the tool's own validation to refuse.
+///
+/// Input schemas keep advertising `integer`: Vertex AI / Gemini clients reject
+/// a type union (#4798), so the string form is accepted without being
+/// advertised.
 pub fn normalize_window_id_args(args: &mut Value) {
-    let Some(arguments) = args.as_object_mut() else {
-        return;
-    };
-    normalize_window_id_fields(arguments);
-    if let Some(Value::Object(target)) = arguments.get_mut("target") {
-        normalize_window_id_fields(target);
+    match args {
+        Value::Object(object) => {
+            for (key, field) in object.iter_mut() {
+                if is_window_id_key(key) {
+                    if let Some(id) = field.as_str().and_then(parse_decimal) {
+                        *field = Value::from(id);
+                        continue;
+                    }
+                }
+                normalize_window_id_args(field);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize_window_id_args),
+        _ => {}
     }
 }
 
-fn normalize_window_id_fields(object: &mut serde_json::Map<String, Value>) {
-    for (key, field) in object.iter_mut() {
-        if !is_window_id_key(key) {
-            continue;
-        }
-        if let Some(id) = field.as_str().and_then(parse_decimal) {
-            *field = Value::from(id);
-        }
-    }
-}
-
-/// Let every integer window-id property in an advertised schema also accept
-/// the decimal string the boundary emits for ids above
-/// [`MAX_SAFE_JSON_INTEGER`], so a client may validate a result and pass the
-/// id it read back unchanged.
+/// Let every integer window-id property in an advertised output schema also
+/// accept the decimal string the boundary emits for ids above
+/// [`MAX_SAFE_JSON_INTEGER`], so a strict client still accepts the result.
 pub fn accept_decimal_window_ids(schema: &mut Value) {
     match schema {
         Value::Object(object) => {
@@ -184,10 +186,11 @@ mod tests {
     }
 
     #[test]
-    fn decimal_string_arguments_become_integers_at_top_level_and_in_target() {
+    fn decimal_string_arguments_become_integers_at_any_depth() {
         let mut args = json!({
             "window_id": "18446744073709551615",
             "target": {"kind": "window", "pid": 7, "window_id": " 9007199254740993 "},
+            "drags": [{"window_id": "9007199254740993", "from_x": 1}],
             "text": "42",
         });
         normalize_window_id_args(&mut args);
@@ -196,6 +199,7 @@ mod tests {
             json!({
                 "window_id": u64::MAX,
                 "target": {"kind": "window", "pid": 7, "window_id": 9_007_199_254_740_993_u64},
+                "drags": [{"window_id": 9_007_199_254_740_993_u64, "from_x": 1}],
                 "text": "42",
             })
         );

@@ -298,7 +298,7 @@ Persistently activate an app and leave it in the foreground. Most input does not
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="bring_to_front--macos--pid"></span>`pid` | `integer` | required | Process ID of the app to activate. |
-| <span id="bring_to_front--macos--window_id"></span>`window_id` | `integer \| string` |  | CGWindowID to verify as the focused, frontmost window. Omit to activate the app only. |
+| <span id="bring_to_front--macos--window_id"></span>`window_id` | `integer` |  | CGWindowID to verify as the focused, frontmost window. Omit to activate the app only. |
 
 </Tab>
 <Tab value="Linux">
@@ -310,7 +310,7 @@ Persistently activate a window so subsequent input lands on it. This deliberatel
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="bring_to_front--linux--pid"></span>`pid` | `integer` | required | Process ID of the app to activate. |
-| <span id="bring_to_front--linux--window_id"></span>`window_id` | `integer \| string` |  | X11 window id (xid) to activate. If omitted, the first window of `pid` is used. |
+| <span id="bring_to_front--linux--window_id"></span>`window_id` | `integer` |  | X11 window id (xid) to activate. If omitted, the first window of `pid` is used. |
 
 </Tab>
 <Tab value="Windows">
@@ -326,7 +326,7 @@ Implementation uses the `AttachThreadInput` trick to bypass Windows' foreground-
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="bring_to_front--windows--pid"></span>`pid` | `integer` | required | Target process ID. |
-| <span id="bring_to_front--windows--window_id"></span>`window_id` | `integer \| string` |  | Optional HWND. Defaults to pid's first visible top-level window. |
+| <span id="bring_to_front--windows--window_id"></span>`window_id` | `integer` |  | Optional HWND. Defaults to pid's first visible top-level window. |
 
 </Tab>
 </Tabs>
@@ -355,7 +355,7 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 | <span id="set_window_frame--pid"></span>`pid` | `integer` | required | Process ID that owns the window. Minimum: 1. |
 | <span id="set_window_frame--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="set_window_frame--width"></span>`width` | `number` | required | New width, in the same units as list_windows bounds. Minimum: 1. |
-| <span id="set_window_frame--window_id"></span>`window_id` | `integer \| string` | required | Window ID from list_windows. Minimum: 1. |
+| <span id="set_window_frame--window_id"></span>`window_id` | `integer` | required | Window ID from list_windows. Minimum: 1. |
 | <span id="set_window_frame--x"></span>`x` | `number` | required | New left edge in the desktop coordinate space reported by list_windows. |
 | <span id="set_window_frame--y"></span>`y` | `number` | required | New top edge in the desktop coordinate space reported by list_windows. |
 
@@ -377,7 +377,7 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 | <span id="invoke_menu--path"></span>`path` | `string[]` | required | Menu labels from the top-level menu to the item, e.g. `["File", "Save As..."]` (1 to 16 labels). Items: 1 to 16. |
 | <span id="invoke_menu--pid"></span>`pid` | `integer` | required | Process ID of the application that owns the menu. Minimum: 1. |
 | <span id="invoke_menu--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-| <span id="invoke_menu--window_id"></span>`window_id` | `integer \| string` | required | Window ID from list_windows whose menu is invoked. Minimum: 1. |
+| <span id="invoke_menu--window_id"></span>`window_id` | `integer` | required | Window ID from list_windows whose menu is invoked. Minimum: 1. |
 
 **Example arguments**
 
@@ -438,7 +438,7 @@ Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `own
 | <span id="get_window_state--macos--screenshot_format"></span>`screenshot_format` | `"png" \| "jpeg"` |  | Encoding of the returned screenshot. Default "png". "jpeg" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged. |
 | <span id="get_window_state--macos--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | When set, write the screenshot (PNG, or JPEG with screenshot_format:"jpeg") to this file path (~ expanded) instead of embedding base64 in the response. The structured output will contain screenshot_file_path instead. |
 | <span id="get_window_state--macos--screenshot_quality"></span>`screenshot_quality` | `integer` |  | JPEG quality, 1-95, with screenshot_format:"jpeg" only. Default 85. Range: 1 to 95. |
-| <span id="get_window_state--macos--window_id"></span>`window_id` | `integer \| string` | required | Target window ID from list_windows. |
+| <span id="get_window_state--macos--window_id"></span>`window_id` | `integer` | required | Target window ID from list_windows. |
 
 </Tab>
 <Tab value="Linux">
@@ -474,7 +474,7 @@ POPUP MENUS: a context menu / popover / combo list is an override-redirect windo
 | <span id="get_window_state--linux--pid"></span>`pid` | `integer` | required | Process ID that owns the window. |
 | <span id="get_window_state--linux--query"></span>`query` | `string` |  | Optional case-insensitive substring; `a\|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count. A query that matches nothing says `0 of N elements match`. |
 | <span id="get_window_state--linux--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | When set, write the PNG to this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead. |
-| <span id="get_window_state--linux--window_id"></span>`window_id` | `integer \| string` |  | Native window identifier from list_windows, or the `popup.window_id` a click / right_click result named (an open context menu / popover; its menu items then get element indices). Omitted: the pid's open popup menu when one is mapped, else its focused / active / largest window. |
+| <span id="get_window_state--linux--window_id"></span>`window_id` | `integer` |  | Native window identifier from list_windows, or the `popup.window_id` a click / right_click result named (an open context menu / popover; its menu items then get element indices). Omitted: the pid's open popup menu when one is mapped, else its focused / active / largest window. |
 
 </Tab>
 <Tab value="Windows">
@@ -520,7 +520,7 @@ Windows requires no special permissions.
 | <span id="get_window_state--windows--pid"></span>`pid` | `integer` | required | Process ID from `list_apps`. |
 | <span id="get_window_state--windows--query"></span>`query` | `string` |  | Optional case-insensitive substring; `a\|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count; elements_complete continues to describe the underlying unprojected walk. A query that matches nothing says `0 of N elements match`. |
 | <span id="get_window_state--windows--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead. |
-| <span id="get_window_state--windows--window_id"></span>`window_id` | `integer \| string` | required | HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array. |
+| <span id="get_window_state--windows--window_id"></span>`window_id` | `integer` | required | HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array. |
 
 </Tab>
 </Tabs>
@@ -592,7 +592,7 @@ Effect: read-only. Platforms: macOS, Linux, Windows.
 | <span id="verify_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. This field never selects capture modality or authorization. |
 | <span id="verify_state--stable_samples"></span>`stable_samples` | `integer` | `2` | Consecutive satisfied samples required before returning success. Range: 1 to 5. |
 | <span id="verify_state--timeout_ms"></span>`timeout_ms` | `integer` | `5000` | Bounded wait. Zero performs one sample. Range: 0 to 10000. |
-| <span id="verify_state--window_id"></span>`window_id` | `integer \| string` | required | Exact native window identifier. |
+| <span id="verify_state--window_id"></span>`window_id` | `integer` | required | Exact native window identifier. |
 
 **Example arguments**
 
@@ -709,7 +709,7 @@ After a zoom, pass `from_zoom=true` to click/type_text to auto-translate coordin
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="zoom--macos--pid"></span>`pid` | `integer` |  | Optional target pid. When omitted, the driver resolves the unique current snapshot for this session and window. |
-| <span id="zoom--macos--window_id"></span>`window_id` | `integer \| string` | required | CGWindowID from list_windows. |
+| <span id="zoom--macos--window_id"></span>`window_id` | `integer` | required | CGWindowID from list_windows. |
 | <span id="zoom--macos--x1"></span>`x1` | `number` | required | Left edge of region in screenshot pixels. |
 | <span id="zoom--macos--x2"></span>`x2` | `number` | required | Right edge of region in screenshot pixels. |
 | <span id="zoom--macos--y1"></span>`y1` | `number` | required | Top edge of region in screenshot pixels. |
@@ -727,7 +727,7 @@ After a zoom, pass from_zoom=true to click/type_text to auto-translate coordinat
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="zoom--linux--pid"></span>`pid` | `integer` |  | Optional target pid. When omitted, the driver resolves the unique current snapshot for this session and window. |
-| <span id="zoom--linux--window_id"></span>`window_id` | `integer \| string` | required | Window id of the window captured by get_window_state. |
+| <span id="zoom--linux--window_id"></span>`window_id` | `integer` | required | Window id of the window captured by get_window_state. |
 | <span id="zoom--linux--x1"></span>`x1` | `number` | required | Left edge of the region in window-local screenshot pixels. |
 | <span id="zoom--linux--x2"></span>`x2` | `number` | required | Right edge of the region in window-local screenshot pixels. |
 | <span id="zoom--linux--y1"></span>`y1` | `number` | required | Top edge of the region in window-local screenshot pixels. |
@@ -751,7 +751,7 @@ Windows-specific: `window_id` is the canonical addressing field (HWND). `pid` is
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="zoom--windows--pid"></span>`pid` | `integer` |  | Optional target process ID. When omitted, the unique current snapshot for this session and HWND is used. |
-| <span id="zoom--windows--window_id"></span>`window_id` | `integer \| string` | required | HWND of the target window. |
+| <span id="zoom--windows--window_id"></span>`window_id` | `integer` | required | HWND of the target window. |
 | <span id="zoom--windows--x1"></span>`x1` | `number` | required | Left edge of the region (resized-image pixels). |
 | <span id="zoom--windows--x2"></span>`x2` | `number` | required | Right edge of the region (resized-image pixels). |
 | <span id="zoom--windows--y1"></span>`y1` | `number` | required | Top edge of the region (resized-image pixels). |

@@ -464,8 +464,6 @@ mod tests {
         );
     }
 
-    /// A tool with no advertised schema has no contract to violate, so its
-    /// successful payload must not be second-guessed here.
     /// #5617: a window id above 2^53 - 1 leaves the boundary as its exact
     /// decimal string, which the advertised schema accepts; a smaller id keeps
     /// its integer wire form.
@@ -494,24 +492,8 @@ mod tests {
         assert_eq!(windows[1]["window_id"], 9);
     }
 
-    #[test]
-    fn advertised_window_id_inputs_accept_the_decimal_string() {
-        let schema = crate::tool::advertised_runtime_input_schema(
-            "click",
-            &json!({
-                "type": "object",
-                "properties": {"window_id": {"type": "integer"}},
-            }),
-        );
-        let compiled = jsonschema::validator_for(&schema).expect("schema compiles");
-        assert!(compiled.is_valid(&json!({"window_id": "8150598731930175945"})));
-        assert!(compiled.is_valid(&json!({
-            "target": {"kind": "window", "pid": 7, "window_id": "8150598731930175945"}
-        })));
-        assert!(compiled.is_valid(&json!({"window_id": 9})));
-        assert!(!compiled.is_valid(&json!({"window_id": "nine"})));
-    }
-
+    /// A tool with no advertised schema has no contract to violate, so its
+    /// successful payload must not be second-guessed here.
     #[test]
     fn a_success_from_a_tool_without_a_schema_is_untouched() {
         let success = json!({

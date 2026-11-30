@@ -22,8 +22,8 @@ STANDALONE_BROWSER_APPS=(
   "/Applications/Google Chrome.app|com.google.Chrome|EQHXZ8M8AV"
   "/Applications/Microsoft Edge.app|com.microsoft.edgemac|UBF8T346G9"
 )
-# Helium compatibility certification is an explicit hosted-workflow opt-in;
-# keep the existing Lume-equivalent Chrome/Edge default.
+# Helium cases run only when the caller sets CUA_E2E_INCLUDE_HELIUM=1 on a Mac
+# with Helium installed; the hosted workflow keeps the Chrome/Edge default.
 if [[ "${CUA_E2E_INCLUDE_HELIUM:-0}" == 1 ]]; then
   STANDALONE_BROWSER_PRODUCTS+=",helium"
   STANDALONE_BROWSER_APPS+=("/Applications/Helium.app|net.imput.helium|S4Q33XPHB4")

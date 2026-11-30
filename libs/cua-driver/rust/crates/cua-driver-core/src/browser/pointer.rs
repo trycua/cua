@@ -638,7 +638,7 @@ impl BrowserPointerTool {
         }
 
         let delivery = self
-            .dispatch_trusted(conn, cdp_session, request, origin, destination)
+            .dispatch_trusted(conn, cdp_session, validated, request, origin, destination)
             .await;
         let cleanup = conn
             .call(
@@ -647,14 +647,28 @@ impl BrowserPointerTool {
                 json!({ "enabled": false }),
             )
             .await;
-        if let Err(error) = delivery {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserInputTrustUnavailable,
-                format!(
-                    "trusted {} failed ({error}); no synthetic fallback was attempted",
-                    request.action.as_str()
-                ),
-            ));
+        let paused = match delivery {
+            Ok(paused) => paused,
+            Err(error) => {
+                return Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserInputTrustUnavailable,
+                    format!(
+                        "trusted {} failed ({error}); no synthetic fallback was attempted",
+                        request.action.as_str()
+                    ),
+                ));
+            }
+        };
+        if let Some(mut refusal) = paused {
+            // Watch mode paused a double-click after its first click landed.
+            let mut detail = refusal.detail.take().unwrap_or_else(|| json!({}));
+            detail["requested_clicks"] = json!(2);
+            detail["delivered_clicks"] = json!(1);
+            detail["focus_emulation_restored"] = json!(cleanup.is_ok());
+            refusal.detail = Some(detail);
+            return Ok(refusal
+                .to_tool_result()
+                .with_action_record(action.partial(1)));
         }
         if let Err(error) = cleanup {
             return Err(BrowserRefusal::new(
@@ -699,14 +713,17 @@ impl BrowserPointerTool {
         .with_action_record(delivered(action, delivery)))
     }
 
+    /// Send the trusted mouse events. `Ok(Some(refusal))` means watch mode
+    /// paused a double-click between its clicks, after the first landed.
     async fn dispatch_trusted(
         &self,
         conn: &CdpConnection,
         cdp_session: &str,
+        validated: &ValidatedTab,
         request: &PointerRequest,
         origin: (f64, f64),
         destination: Option<(f64, f64)>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<BrowserRefusal>> {
         let call = |params: Value| conn.call(Some(cdp_session), "Input.dispatchMouseEvent", params);
         match request.action {
             PointerAction::Hover => {
@@ -722,6 +739,14 @@ impl BrowserPointerTool {
             }
             PointerAction::DoubleClick => {
                 for click_count in [1, 2] {
+                    // The first click can navigate the page; prove the origin
+                    // again before the second press.
+                    if click_count == 2 {
+                        if let Err(refusal) = self.engine.enforce_watch_mode(validated, None).await
+                        {
+                            return Ok(Some(refusal));
+                        }
+                    }
                     for kind in ["mousePressed", "mouseReleased"] {
                         call(json!({ "type": kind, "x": origin.0, "y": origin.1, "button": "left", "clickCount": click_count })).await?;
                     }
@@ -746,7 +771,7 @@ impl BrowserPointerTool {
                 call(json!({ "type": "mouseReleased", "x": destination.0, "y": destination.1, "button": "left", "buttons": 0, "clickCount": 1 })).await?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 

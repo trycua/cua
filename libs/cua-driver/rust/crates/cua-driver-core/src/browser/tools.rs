@@ -2518,12 +2518,13 @@ impl BrowserTypeTool {
                 .await;
         }
 
-        // Setup awaited the page; prove the origin again before any key input.
-        self.engine.enforce_watch_mode(&validated, None).await?;
-
         let requested_chars = text.chars().count();
         let mut replaced_chars = 0usize;
         let mut enter = EnterDelivery::NotSent;
+        // Watch mode is proven again before every input step below (each
+        // insert, keystroke and Enter), since the page can navigate itself
+        // between them. A pause after some input landed is a partial result.
+        let mut paused = None;
         let (typed, delivered_chars) = if mode == "insert_text" {
             // Replacement and the trailing Enter are key-path input, which an
             // inactive tab drops without focus emulation.
@@ -2555,6 +2556,12 @@ impl BrowserTypeTool {
                         ));
                     }
                 }
+            }
+            if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+                if emulate_focus {
+                    return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
+                }
+                return Err(refusal);
             }
             // An empty insertText is a no-op, so "clear the field" needs an
             // explicit deletion of the selection we just made. Delete keeps the
@@ -2600,7 +2607,9 @@ impl BrowserTypeTool {
             };
             let inserted = call.is_ok();
             if inserted && submit_enter {
-                if let Err(error) = press_enter(conn, cdp, &mut enter).await {
+                if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+                    paused = Some(refusal);
+                } else if let Err(error) = press_enter(conn, cdp, &mut enter).await {
                     call = Err(error);
                 }
             }
@@ -2742,7 +2751,13 @@ impl BrowserTypeTool {
             // itself; the loop below would leave the old content selected but
             // present, and "cleared" would be a false report.
             if replace && text.is_empty() && replaced_chars > 0 {
+                if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+                    paused = Some(refusal);
+                }
                 for phase in ["keyDown", "keyUp"] {
+                    if paused.is_some() {
+                        break;
+                    }
                     if let Err(error) = conn
                         .call(
                             Some(cdp),
@@ -2763,6 +2778,10 @@ impl BrowserTypeTool {
                 }
             }
             for ch in text.chars() {
+                if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+                    paused = Some(refusal);
+                    break;
+                }
                 let (down_params, char_params, up_params) = if ch == '\n' {
                     (
                         enter_key_event("keyDown"),
@@ -2801,8 +2820,10 @@ impl BrowserTypeTool {
                 delivered += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
-            if result.is_ok() && submit_enter {
-                if let Err(error) = press_enter(conn, cdp, &mut enter).await {
+            if result.is_ok() && paused.is_none() && submit_enter {
+                if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+                    paused = Some(refusal);
+                } else if let Err(error) = press_enter(conn, cdp, &mut enter).await {
                     result = Err(error);
                 }
             }
@@ -2821,6 +2842,21 @@ impl BrowserTypeTool {
 
         let enter_pressed = enter == EnterDelivery::Pressed;
         let delivered_count = u32::try_from(delivered_chars).unwrap_or(u32::MAX);
+        if let Some(mut refusal) = paused {
+            let mut detail = refusal.detail.take().unwrap_or_else(|| json!({}));
+            detail["requested_chars"] = json!(requested_chars);
+            detail["delivered_chars"] = json!(delivered_chars);
+            detail["enter_pressed"] = json!(enter_pressed);
+            detail["focus_emulation_restored"] = json!(typed.is_ok());
+            refusal.detail = Some(detail);
+            if delivered_count == 0 {
+                return Err(refusal);
+            }
+            // A proven prefix landed before the pause: partly done.
+            return Ok(refusal
+                .to_tool_result()
+                .with_action_record(action.partial(delivered_count)));
+        }
         match typed {
             Ok(()) => Ok(ToolResult::text(format!(
                 "typed {requested_chars} char(s) into {tab_id}{}{}",

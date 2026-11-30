@@ -25,6 +25,8 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`set_agent_cursor_theme`](#set_agent_cursor_theme) | Select an already-installed cursor theme for a session. | macOS, Linux, Windows |
 | [`set_agent_cursor_badge`](#set_agent_cursor_badge) | Show or hide the session label text beneath a session's cursor. | macOS, Linux, Windows |
 | [`get_agent_cursor_state`](#get_agent_cursor_state) | Return the session cursor's theme, semantic playback, position, visibility, motion, and badge settings. | macOS, Linux, Windows |
+| [`annotate`](#annotate) | Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. | macOS, Linux, Windows |
+| [`clear_annotations`](#clear_annotations) | Remove every annotation a session drew with annotate. | macOS, Linux, Windows |
 | [`page`](#page) | Read-only legacy browser compatibility tool: read a page's text or query its DOM. | macOS, Linux, Windows |
 | [`get_browser_state`](#get_browser_state) | Read-only browser inspection. | macOS, Linux, Windows |
 | [`browser_prepare`](#browser_prepare) | Attach the browser tools to a browser. | macOS, Linux, Windows |
@@ -487,6 +489,40 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="get_agent_cursor_state--session"></span>`session` | `string` | required | Public label of the session whose cursor to inspect. |
+
+**Example arguments**
+
+```json
+{"session":"<session>"}
+```
+
+### `annotate`
+
+Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. Visual only; kept out of the Driver's own screenshots.
+
+Effect: mutating. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="annotate--session"></span>`session` | `string` | required | Public label of the session that owns the annotation. `end_session` removes it. |
+| <span id="annotate--shapes"></span>`shapes` | `object[]` | required | Shapes to outline on the session's overlay. They take no input and are kept out of the Driver's own screenshots, like the agent cursor. |
+| <span id="annotate--ttl_ms"></span>`ttl_ms` | `integer` |  | How long the shapes stay, in milliseconds (default 3000). `0` keeps them until `clear_annotations` or `end_session`. Minimum: 0. |
+
+**Example arguments**
+
+```json
+{"session":"<session>","shapes":[{"kind":"rect","points":[{"x":100,"y":200}]}]}
+```
+
+### `clear_annotations`
+
+Remove every annotation a session drew with annotate.
+
+Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="clear_annotations--session"></span>`session` | `string` | required | Public label of the session whose annotations to remove. |
 
 **Example arguments**
 

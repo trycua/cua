@@ -2024,6 +2024,156 @@ mod tests {
         assert!(partial.escalation.is_none());
     }
 
+    /// The public projection of every browser action outcome, pinned before
+    /// the browser producers build their own records.
+    #[test]
+    fn browser_action_outcomes_keep_their_public_projection() {
+        use serde_json::json;
+        let refusal =
+            |code: &str| json!({"status": "refused", "refusal": {"code": code, "message": "why"}});
+        let refused = |route: &str, code: &str, escalation: Option<(&str, &str)>| {
+            let mut value = json!({
+                "effect": "refused",
+                "route": route,
+                "error": {"code": code, "hint": "why"},
+            });
+            if let Some((target, reason)) = escalation {
+                value["escalation"] = json!({"target": target, "reason": reason});
+            }
+            value
+        };
+        let dialog = json!({
+            "recommended": "page",
+            "reason": "the click opened a page-owned JavaScript dialog; resolve it with browser_dialog, then refresh page state",
+        });
+        let cases = [
+            // A coordinate click, or any pointer gesture, on either route.
+            (
+                "browser_click",
+                json!({}),
+                json!({"status": "ok", "route": "trusted", "delivery_mode": "background"}),
+                json!({"effect": "unverifiable", "route": "trusted_input", "delivery": {"mode": "background"}}),
+            ),
+            (
+                "browser_click",
+                json!({"delivery_mode": "foreground"}),
+                json!({"status": "ok", "route": "trusted", "delivery_mode": "foreground"}),
+                json!({"effect": "unverifiable", "route": "trusted_input", "delivery": {"mode": "foreground"}}),
+            ),
+            (
+                "browser_pointer",
+                json!({"input_route": "dom_event", "action": "hover"}),
+                json!({"status": "ok", "route": "dom_event", "delivery_mode": "background"}),
+                json!({"effect": "unverifiable", "route": "dom", "delivery": {"mode": "background"}}),
+            ),
+            (
+                "browser_pointer",
+                json!({"delivery_mode": "foreground", "action": "drag"}),
+                json!({"status": "ok", "route": "trusted", "delivery_mode": "foreground"}),
+                json!({"effect": "unverifiable", "route": "trusted_input", "delivery": {"mode": "foreground"}}),
+            ),
+            // A click whose handler opened a page-owned dialog.
+            (
+                "browser_click",
+                json!({"input_route": "dom_event"}),
+                json!({"status": "ok", "effect": "unverifiable", "route": "dom_event", "escalation": dialog}),
+                json!({
+                    "effect": "unverifiable",
+                    "route": "dom",
+                    "delivery": {"mode": "background"},
+                    "escalation": {"target": "page", "reason": "effect_unconfirmed"},
+                }),
+            ),
+            (
+                "browser_click",
+                json!({"delivery_mode": "foreground"}),
+                json!({"status": "ok", "route": "trusted", "delivery_mode": "foreground", "escalation": dialog}),
+                json!({
+                    "effect": "unverifiable",
+                    "route": "trusted_input",
+                    "delivery": {"mode": "foreground"},
+                    "escalation": {"target": "page", "reason": "effect_unconfirmed"},
+                }),
+            ),
+            // Typing: every character, a proven prefix, or nothing.
+            (
+                "browser_type",
+                json!({}),
+                json!({"status": "ok", "requested_chars": 3, "delivered_chars": 3}),
+                json!({"effect": "unverifiable", "route": "trusted_input", "delivery": {"mode": "background", "delivered_count": 3}}),
+            ),
+            (
+                "browser_type",
+                json!({}),
+                json!({"status": "refused", "refusal": {"code": "browser_input_incomplete", "message": "why", "detail": {"delivered_chars": 2}}}),
+                json!({"effect": "partial", "route": "trusted_input", "delivery": {"mode": "background", "delivered_count": 2}}),
+            ),
+            (
+                "browser_type",
+                json!({}),
+                json!({"status": "refused", "refusal": {"code": "browser_input_incomplete", "message": "why", "detail": {"delivered_chars": 0}}}),
+                refused("trusted_input", "browser_input_incomplete", None),
+            ),
+            // Refusals: the route the request named, and the next step its
+            // code asks for.
+            (
+                "browser_click",
+                json!({"input_route": "dom_event"}),
+                refusal("browser_ref_stale"),
+                refused(
+                    "dom",
+                    "browser_ref_stale",
+                    Some(("page", "route_unavailable")),
+                ),
+            ),
+            (
+                "browser_pointer",
+                json!({"delivery_mode": "foreground"}),
+                refusal("browser_wrong_target_refused"),
+                refused(
+                    "trusted_input",
+                    "browser_wrong_target_refused",
+                    Some(("page", "route_unavailable")),
+                ),
+            ),
+            (
+                "browser_type",
+                json!({}),
+                refusal("browser_consent_required"),
+                refused(
+                    "trusted_input",
+                    "browser_consent_required",
+                    Some(("session", "permission_required")),
+                ),
+            ),
+            (
+                "browser_click",
+                json!({}),
+                refusal("browser_requires_setup"),
+                refused(
+                    "trusted_input",
+                    "browser_requires_setup",
+                    Some(("session", "route_unavailable")),
+                ),
+            ),
+            (
+                "browser_click",
+                json!({}),
+                refusal("background_unavailable"),
+                refused("trusted_input", "background_unavailable", None),
+            ),
+        ];
+        for (tool, args, legacy, expected) in cases {
+            let record = ActionExecutionRecord::from_legacy(tool, &args, &legacy)
+                .unwrap_or_else(|| panic!("{tool} {legacy} normalizes"));
+            assert_eq!(
+                serde_json::to_value(record.public_result().unwrap()).unwrap(),
+                expected,
+                "{tool} {args} {legacy}"
+            );
+        }
+    }
+
     #[test]
     fn successful_foreground_pixel_branch_reports_actual_global_delivery() {
         let record = ActionExecutionRecord::from_legacy(

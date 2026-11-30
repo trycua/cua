@@ -17,14 +17,11 @@
 //! `ShellExecuteExW` (PATH and App Paths lookup, file associations,
 //! `shell:AppsFolder` registrations, URLs) always creates processes with its
 //! caller's primary token, so shell launches run in a short-lived helper that
-//! already holds the standard-user token: this Driver executable, started with
-//! [`SHELL_LAUNCH_HELPER_FLAG`]. The helper performs one `ShellExecuteExW` call,
-//! reports the launched process ID or the shell error on its standard output,
-//! and exits. A process that embeds the Driver runtime without the Driver's
-//! entry point (for example an SDK host) cannot run the helper, so an elevated
-//! host of that kind refuses shell launches instead of starting them elevated.
+//! already holds the standard-user token. The CLI re-enters its own helper
+//! entry point; SDK hosts use the matching image embedded at build time. Both
+//! perform one shell call and report the result over the same inherited pipe.
 
-use std::ffi::{c_void, OsStr, OsString};
+use std::ffi::{c_void, OsStr};
 use std::io::Read as _;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle as _;
@@ -49,9 +46,9 @@ use windows::Win32::System::Threading::{
 use crate::browser_launch_token::windows_command_line;
 use crate::browser_standard_user::{browser_launch_context, BrowserLaunchContext, OwnedHandle};
 
-/// First argument that turns this Driver executable into the shell launch
-/// helper. Never a public command.
-pub const SHELL_LAUNCH_HELPER_FLAG: &str = "--cua-driver-standard-user-shell-launch";
+pub use cua_driver_shell_launch::SHELL_LAUNCH_HELPER_FLAG;
+
+mod embedded_helper;
 
 /// Set once the Driver's own entry point has checked for the helper flag,
 /// which proves this executable can serve as the helper.
@@ -138,16 +135,16 @@ pub(crate) fn shell_execute(
     n_show: i32,
     timeout: Duration,
 ) -> Result<u32, String> {
-    if !SHELL_LAUNCH_HELPER_AVAILABLE.load(Ordering::Relaxed) {
-        return Err(
-            "The Driver is elevated and this process cannot start its standard-user shell launch \
-             helper, so no app was started. Launch the app by executable path with \
-             start_minimized, or run this host without elevation."
-                .to_owned(),
-        );
-    }
-    let helper = std::env::current_exe()
-        .map_err(|error| format!("could not locate the Driver executable: {error}"))?;
+    let embedded;
+    let helper = if SHELL_LAUNCH_HELPER_AVAILABLE.load(Ordering::Relaxed) {
+        std::env::current_exe()
+            .map_err(|error| format!("could not locate the Driver executable: {error}"))?
+    } else {
+        embedded = embedded_helper::prepare().map_err(|error| {
+            format!("could not prepare the embedded standard-user shell launch helper: {error}; no app was started")
+        })?;
+        embedded.path().to_owned()
+    };
     let program = wide(helper.as_os_str());
     let args = [
         wide(OsStr::new(SHELL_LAUNCH_HELPER_FLAG)),
@@ -218,22 +215,7 @@ pub(crate) fn shell_execute(
     drop(OwnedHandle::new(process.hThread));
     let helper = OwnedHandle::new(process.hProcess);
 
-    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-    let waited = unsafe { WaitForSingleObject(helper.raw(), timeout_ms) };
-    if waited == WAIT_TIMEOUT {
-        let _ = unsafe { TerminateProcess(helper.raw(), 1) };
-        return Err(format!(
-            "the standard-user launch helper did not finish within {}s; a blocking shell dialog \
-             likely appeared on the session desktop",
-            timeout.as_secs()
-        ));
-    }
-    if waited != WAIT_OBJECT_0 {
-        return Err(format!(
-            "could not wait for the standard-user launch helper: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    wait_for_shell_helper(helper.raw(), timeout)?;
     let mut exit_code = 0u32;
     let _ = unsafe { GetExitCodeProcess(helper.raw(), &mut exit_code) };
 
@@ -243,6 +225,39 @@ pub(crate) fn shell_execute(
     let mut pipe = unsafe { std::fs::File::from_raw_handle(read.into_raw().0) };
     let _ = pipe.read_to_string(&mut output);
     parse_helper_output(&output, exit_code)
+}
+
+// TerminateProcess is asynchronous. Wait for the image to be unmapped before
+// its staging guard cleans up, without allowing a stalled desktop to pin the
+// SDK call indefinitely (the normal helper budget is 12 of the outer 15 s).
+fn wait_for_shell_helper(helper: HANDLE, timeout: Duration) -> Result<(), String> {
+    // u32::MAX is the INFINITE sentinel, including for an exact conversion.
+    let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    let waited = unsafe { WaitForSingleObject(helper, timeout_ms) };
+    if waited == WAIT_OBJECT_0 {
+        return Ok(());
+    }
+    let reason = if waited == WAIT_TIMEOUT {
+        format!("the standard-user launch helper did not finish within {}s; a blocking shell dialog likely appeared on the session desktop", timeout.as_secs())
+    } else {
+        format!(
+            "could not wait for the standard-user launch helper: {}",
+            std::io::Error::last_os_error()
+        )
+    };
+    let terminated = unsafe { TerminateProcess(helper, 1) };
+    // Termination can report access denied when the process has just exited;
+    // the signaled process handle, not that return value, is the exit proof.
+    if unsafe { WaitForSingleObject(helper, 1_000) } != WAIT_OBJECT_0 {
+        let detail = terminated
+            .err()
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "{reason}; could not confirm helper exit after termination{detail}"
+        ));
+    }
+    Err(reason)
 }
 
 /// Interpret the helper's single result line.
@@ -266,70 +281,7 @@ fn parse_helper_output(output: &str, exit_code: u32) -> Result<u32, String> {
 /// returns `None` for every ordinary invocation.
 pub fn run_shell_launch_helper_if_requested() -> Option<i32> {
     SHELL_LAUNCH_HELPER_AVAILABLE.store(true, Ordering::Relaxed);
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(SHELL_LAUNCH_HELPER_FLAG)) {
-        return None;
-    }
-    let rest: Vec<OsString> = args.collect();
-    let result = match rest.as_slice() {
-        [n_show, file, parameters] => match n_show.to_str().and_then(|v| v.parse::<i32>().ok()) {
-            Some(n_show) => helper_shell_execute(file, parameters, n_show),
-            None => Err("the launch helper received an invalid show state".to_owned()),
-        },
-        _ => Err("the launch helper received malformed arguments".to_owned()),
-    };
-    match result {
-        Ok(pid) => {
-            println!("ok {pid}");
-            Some(0)
-        }
-        Err(message) => {
-            println!("error {message}");
-            Some(1)
-        }
-    }
-}
-
-fn helper_shell_execute(file: &OsStr, parameters: &OsStr, n_show: i32) -> Result<u32, String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Com::{
-        CoInitializeEx, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    };
-    use windows::Win32::System::Threading::GetProcessId;
-    use windows::Win32::UI::Shell::{
-        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    };
-
-    // Shell verbs may be implemented by COM handlers.
-    let _ = unsafe {
-        CoInitializeEx(
-            None,
-            COINIT(COINIT_APARTMENTTHREADED.0 | COINIT_DISABLE_OLE1DDE.0),
-        )
-    };
-    let verb = nul_terminated(wide(OsStr::new("open")));
-    let file = nul_terminated(wide(file));
-    let parameters_wide = nul_terminated(wide(parameters));
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
-        lpVerb: PCWSTR(verb.as_ptr()),
-        lpFile: PCWSTR(file.as_ptr()),
-        lpParameters: if parameters.is_empty() {
-            PCWSTR::null()
-        } else {
-            PCWSTR(parameters_wide.as_ptr())
-        },
-        nShow: n_show,
-        ..Default::default()
-    };
-    unsafe { ShellExecuteExW(&mut info) }.map_err(|error| error.to_string())?;
-    if info.hProcess.is_invalid() {
-        return Ok(0);
-    }
-    let pid = unsafe { GetProcessId(info.hProcess) };
-    let _ = unsafe { CloseHandle(info.hProcess) };
-    Ok(pid)
+    cua_driver_shell_launch::run_shell_launch_helper_if_requested()
 }
 
 #[cfg(test)]

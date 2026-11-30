@@ -29,8 +29,10 @@ struct Ui {
     /// Reads left before the "Finish" button appears on screen 2.
     finish_delay_reads: u32,
     snapshot: u32,
-    /// Element labels of the latest read, by element index.
-    last_labels: Vec<(String, String)>,
+    /// (window_id, element_token, label) of each window's latest read: a
+    /// read replaces only its own window's tokens, as the snapshot store
+    /// keeps one snapshot per window.
+    last_labels: Vec<(u64, String, String)>,
     calls: Vec<(String, Value)>,
 }
 
@@ -121,12 +123,13 @@ impl Tool for Fake {
             })),
             "get_window_state" => {
                 let window_id = args["window_id"].as_u64().unwrap_or(7);
+                let pid = if window_id == 11 { 43 } else { 42 };
                 ui.snapshot += 1;
                 let snapshot = ui.snapshot;
                 let rows = ui.elements(window_id);
                 let mut markdown = String::from("- [0] AXWindow \"Demo\"\n");
                 let mut elements = Vec::new();
-                ui.last_labels.clear();
+                ui.last_labels.retain(|(window, _, _)| *window != window_id);
                 for (offset, (role, label, value)) in rows.iter().enumerate() {
                     let index = offset + 1;
                     markdown.push_str(&format!("  - [{index}] {role} \"{label}\"\n"));
@@ -142,14 +145,17 @@ impl Tool for Fake {
                         element["value"] = json!(value);
                     }
                     elements.push(element);
-                    ui.last_labels
-                        .push((format!("s{snapshot:08x}:{index}"), label.clone()));
+                    ui.last_labels.push((
+                        window_id,
+                        format!("s{snapshot:08x}:{index}"),
+                        label.clone(),
+                    ));
                 }
                 if ui.screen == 1 && window_id == 7 {
                     markdown.push_str("  - AXStaticText \"Step 2 of 2\"\n");
                 }
                 ToolResult::text(markdown.clone()).with_structured(json!({
-                    "pid": 42,
+                    "pid": pid,
                     "window_id": window_id,
                     "snapshot_id": format!("s{snapshot:08x}"),
                     "elements": elements,
@@ -161,8 +167,8 @@ impl Tool for Fake {
                 let label = ui
                     .last_labels
                     .iter()
-                    .find(|(candidate, _)| candidate == token)
-                    .map(|(_, label)| label.clone());
+                    .find(|(_, candidate, _)| candidate == token)
+                    .map(|(_, _, label)| label.clone());
                 let Some(label) = label else {
                     return ToolResult::error(format!("{name}: stale or unknown element_token {token}"));
                 };
@@ -387,7 +393,24 @@ async fn an_element_in_two_windows_of_the_app_is_refused_until_one_is_named() {
 }
 
 #[tokio::test]
-async fn a_step_without_an_element_refuses_an_app_with_several_windows() {
+async fn a_step_without_an_element_refuses_an_app_running_twice() {
+    let harness = Harness::new();
+    // A dialog of the same process on top still gets the keys, also when
+    // an earlier step opened it and this step inherits only the app.
+    harness.ui.lock().unwrap().screen = 1;
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Back"}},
+            {"press_key": {"key": "return"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let pressed = &harness.calls("press_key")[0];
+    assert_eq!(
+        (pressed["pid"].as_i64(), pressed["window_id"].as_u64()),
+        (Some(42), Some(8))
+    );
+
     let harness = Harness::new();
     harness.ui.lock().unwrap().second_instance = true;
     let result = harness

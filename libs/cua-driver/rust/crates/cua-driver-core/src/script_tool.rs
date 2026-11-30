@@ -700,7 +700,9 @@ impl<'a> Api<'a> {
             && (window.pid.is_some() || window.app.is_some() || window.title.is_some())
             && !args.contains_key("element_token")
         {
-            // Pixel and focus targets act on the app's frontmost window.
+            // Pixel and focus targets act on the app's frontmost window;
+            // an app or title matching windows of several processes is
+            // refused as ambiguous.
             let resolved = self
                 .locator
                 .window(&window)

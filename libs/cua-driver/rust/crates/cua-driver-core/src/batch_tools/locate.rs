@@ -491,11 +491,12 @@ impl<'a> Locator<'a> {
     }
 
     /// Resolve a spec to the one window an action without an element
-    /// selector goes to. A spec that names the window by `app` or `window`
-    /// title must match exactly one window (on-screen ones counted first):
-    /// several matches fail with `ambiguous_window` and the candidates, so
-    /// input never lands in a window the caller did not mean. With only
-    /// `pid`, the pid's frontmost window wins.
+    /// selector goes to: the frontmost matching window, so a dialog that
+    /// opens on top gets the keys. A spec that names the window by `app` or
+    /// `window` title must not match windows of more than one process
+    /// (on-screen ones counted first): that fails with `ambiguous_window`
+    /// and the candidates, so input never lands in another instance's
+    /// document because it happened to be on top.
     pub async fn window(&self, spec: &WindowSpec) -> Result<Window, Miss> {
         if let Some((pid, window_id)) = spec.exact() {
             return Ok(Window {
@@ -511,7 +512,8 @@ impl<'a> Locator<'a> {
             if windows.iter().any(|window| window.on_screen) {
                 windows.retain(|window| window.on_screen);
             }
-            if windows.len() > 1 {
+            let pid = windows[0].pid;
+            if windows.iter().any(|window| window.pid != pid) {
                 return Err(ambiguous_window(spec, "the step", &windows));
             }
         }
@@ -809,6 +811,7 @@ impl<'a> Locator<'a> {
                     first_refusal.get_or_insert((order, miss.in_window(window)));
                 }
                 Err(miss) if miss.code == "not_addressable" => {
+                    holding.push(window.clone());
                     first_refusal.get_or_insert((order, miss.in_window(window)));
                 }
                 Err(miss) => {

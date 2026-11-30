@@ -892,15 +892,13 @@ impl Space {
             } as i32,
         };
         // The relay carries streams, not UDP: a relay Space (like a cloud
-        // one behind its gateway) keeps cursors on the stream instead of
-        // waiting out a datagram channel that cannot open.
+        // one behind its gateway), or a handle whose host is not the
+        // Space's own (a daemon passthrough), keeps cursors on the stream
+        // instead of dialling a datagram channel that cannot open.
         let channel = PRESENCE_DATAGRAMS.get().cloned();
         let want_datagrams = datagrams != Datagrams::Off
             && channel.is_some()
-            && !matches!(
-                self.provider(),
-                crate::Provider::Cloud | crate::Provider::Relay
-            );
+            && self.presence_datagrams_reachable();
         let mut stream = self
             .spacesd()?
             .presence()

@@ -3066,15 +3066,15 @@ fn run_prepare_isolated_launch(spec: &BrowserSpec) {
         assert!(!started.is_error(), "start_session failed: {}", started.raw);
         driver.start_behavior_recording();
 
-        let prepared = driver.call(
-            "browser_prepare",
-            serde_json::json!({
-                "session": session,
-                "allow_launch": true,
-                "pid": seed.as_ref().map(|fixture| fixture.pid as i64),
-                "profile": {"mode": "isolated_new"},
-            }),
-        );
+        let mut request = serde_json::json!({
+            "session": session,
+            "allow_launch": true,
+            "profile": {"mode": "isolated_new"},
+        });
+        if let Some(fixture) = seed.as_ref() {
+            request["pid"] = serde_json::json!(fixture.pid as i64);
+        }
+        let prepared = driver.call("browser_prepare", request);
         assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
         assert_eq!(
             prepared.structured()["action"],

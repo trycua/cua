@@ -583,6 +583,71 @@ async fn trajectory_view_serves_the_zip_with_cors_then_stops() {
     assert!(o.stdout.contains("No trajectory sessions found."), "{o:?}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trajectory_export_writes_offline_html_and_json() {
+    let h = Home::new();
+    let ts = "20261129-123000";
+    let session = h.cua_home().join(format!("trajectories/dev/{ts}"));
+    let t1 = session.join("turn_001");
+    std::fs::create_dir_all(&t1).unwrap();
+    std::fs::write(t1.join("screenshot.png"), b"\x89PNG\r\n\x1a\ntestpng").unwrap();
+    std::fs::write(
+        t1.join("turn_001_agent_response.json"),
+        serde_json::to_vec(&json!({
+            "model": "cua-cli",
+            "response": {
+                "created_at": 1_760_000_000i64,
+                "model": "cua-cli",
+                "output": [{
+                    "type": "computer_call",
+                    "call_id": "call_001",
+                    "action": { "type": "click", "x": 640, "y": 360, "button": "left" }
+                }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Default HTML export beside the session directory.
+    let o = h.run(&["traj", "export"]).await;
+    o.ok();
+    assert!(o.stdout.contains("Exported 1 turn(s) to"), "{o:?}");
+    let default_html = session.with_file_name(format!("{ts}.html"));
+    let html = std::fs::read_to_string(&default_html).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("data:image/png;base64,"));
+    assert!(!html.contains("https://"));
+
+    // Structured JSON export with --json CLI output.
+    let json_out = h.cua_home().join("exports/trace.json");
+    let o = h
+        .run(&[
+            "--json",
+            "trajectory",
+            "export",
+            "dev",
+            "--format",
+            "json",
+            "--out",
+            json_out.to_str().unwrap(),
+        ])
+        .await;
+    o.ok();
+    let cli_meta = o.json();
+    assert_eq!(cli_meta["format"], "json");
+    assert_eq!(cli_meta["turns"], 1);
+    assert_eq!(cli_meta["path"], json_out.display().to_string());
+
+    let trace: Value = serde_json::from_slice(&std::fs::read(&json_out).unwrap()).unwrap();
+    assert_eq!(trace["machine"], "dev");
+    assert_eq!(trace["session"], ts);
+    assert_eq!(trace["turn_count"], 1);
+    assert_eq!(trace["action_counts"]["click"], 1);
+    assert_eq!(trace["turns"][0]["action"]["x"], 640);
+    assert_eq!(trace["turns"][0]["action"]["y"], 360);
+}
+
 /// A Space another account shared through the relay (CUA-1418): the guest
 /// drives `relay:<id>` with the `computer_*` MCP tools and `cua do`, which
 /// resolve it through the Spaces API, not the sandboxes API ("not supported

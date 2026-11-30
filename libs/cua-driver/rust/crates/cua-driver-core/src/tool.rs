@@ -4809,7 +4809,10 @@ resources:
     async fn stop_recording_stops_capture_when_the_output_moves_into_a_denied_path() {
         let registry = recording_scope_registry(Arc::new(AtomicUsize::new(0)));
         let output = tempfile::tempdir().unwrap();
-        let denied = tempfile::tempdir().unwrap();
+        // The denied tree is a sibling under the same writable root, so only
+        // files.deny, not the write grant, could refuse the stop.
+        let denied = output.path().join("secret");
+        std::fs::create_dir(&denied).unwrap();
         let context = manifest_context(
             PermissionMode::Unrestricted,
             &format!(
@@ -4825,7 +4828,7 @@ resources:
     deny: [{deny}]
 "#,
                 dir = serde_json::to_string(&output.path().to_string_lossy()).unwrap(),
-                deny = serde_json::to_string(&denied.path().to_string_lossy()).unwrap(),
+                deny = serde_json::to_string(&denied.as_path().to_string_lossy()).unwrap(),
             ),
         );
         let started = registry
@@ -4846,9 +4849,12 @@ resources:
         let run = output.path().join("run");
         std::fs::create_dir_all(&run).unwrap();
         std::fs::remove_dir_all(&run).unwrap();
-        std::os::unix::fs::symlink(denied.path(), &run).unwrap();
-        std::os::unix::fs::symlink(denied.path().join("gone"), denied.path().join("broken"))
-            .unwrap();
+        std::os::unix::fs::symlink(denied.as_path(), &run).unwrap();
+        std::os::unix::fs::symlink(
+            denied.as_path().join("gone"),
+            denied.as_path().join("broken"),
+        )
+        .unwrap();
         let stopped = registry
             .invoke_with_context("stop_recording", serde_json::json!({}), context)
             .await;

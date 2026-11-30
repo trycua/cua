@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.70.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.0...cua-driver-rs-v0.70.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cua-driver:** refuse X11 foreground keys while another client holds a keyboard grab ([#8946](https://github.com/trycua/cua/issues/8946)) ([43e2eff](https://github.com/trycua/cua/commit/43e2effd3cb20b5d4075a9a67613592f172ba346))
+
 ## [0.70.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.69.2...cua-driver-rs-v0.70.0) (2026-11-30)
 
 

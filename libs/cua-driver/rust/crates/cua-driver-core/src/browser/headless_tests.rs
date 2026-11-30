@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Driver-owned headless route: prepare → bind by opaque anchor → typed DOM
 //! work, against the mock CDP endpoint. The platform below fails every
 //! native-window, compositor, focus, and visual call, so these tests prove the
@@ -120,15 +123,6 @@ impl BrowserPlatform for HeadlessPlatform {
 
     async fn visualize_browser_action(&self, _action: BrowserVisualAction) {
         self.native_call();
-    }
-
-    fn existing_profile_consent_focus_guard(
-        &self,
-        _pid: i64,
-        _window_id: u64,
-    ) -> Option<Box<dyn Send>> {
-        self.native_call();
-        None
     }
 
     async fn classify_browser(&self, _pid: i64) -> Result<BrowserClassification, BrowserRefusal> {

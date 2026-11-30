@@ -927,6 +927,14 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
     cursor_overlay::render_cadence::set_target(FRAME_INTERVAL);
     loop {
         state.arrivals.prune_cancelled();
+        // The same inputs `next_wait` uses to choose a frame wait. Parking
+        // here, after pruning, sees an arrival cancelled since the last tick.
+        if !(frame_tick_needed
+            || state.arrivals.pending()
+            || any_core_needs_frame_tick(&state.render.cursors))
+        {
+            cursor_overlay::render_cadence::note_park();
+        }
         let wait = next_wait(
             &state.render.cursors,
             frame_tick_needed || state.arrivals.pending(),
@@ -1075,11 +1083,6 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
             crate::overlay::arrival_fire(&key);
         }
         frame_tick_needed = next_frame_tick_needed;
-        // A pending arrival callback keeps the loop on frame waits too, so
-        // the burst ends only when `next_wait` stops choosing `Frame`.
-        if !frame_tick_needed && !state.arrivals.pending() {
-            cursor_overlay::render_cadence::note_park();
-        }
     }
 
     for output in state.outputs.values_mut() {

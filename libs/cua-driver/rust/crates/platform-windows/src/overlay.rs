@@ -1150,7 +1150,8 @@ fn composite_dirty(map: &RenderMap) -> Option<DirtyRect> {
 /// `UpdateLayeredWindowIndirect`. The DWM copies the region into its own
 /// backing store, so the surface itself may be freed afterwards.
 #[cfg(target_os = "windows")]
-unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRect) {
+/// Returns whether Windows accepted the update.
+unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRect) -> bool {
     use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
     use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, BLENDFUNCTION, HDC};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1159,7 +1160,9 @@ unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRe
 
     SURFACE.with(|cell| {
         let slot = cell.borrow();
-        let Some(surf) = slot.as_ref() else { return };
+        let Some(surf) = slot.as_ref() else {
+            return false;
+        };
         let dirty = if FIRST_PRESENT.with(std::cell::Cell::get) {
             DirtyRect {
                 x0: 0,
@@ -1204,11 +1207,13 @@ unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRe
             dwFlags: ULW_ALPHA,
             prcDirty: &rc_dirty,
         };
-        if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
+        let accepted = UpdateLayeredWindowIndirect(hwnd, &info).as_bool();
+        if accepted {
             FIRST_PRESENT.with(|f| f.set(false));
         }
         ReleaseDC(None, hdc_screen);
-    });
+        accepted
+    })
 }
 
 // ── Idle render gate (issue #1808) ────────────────────────────────────────
@@ -1474,8 +1479,9 @@ unsafe extern "system" fn wnd_proc(
             };
 
             if let Some(dirty) = upload {
-                unsafe { present_surface(hwnd, dirty) };
-                cursor_overlay::render_cadence::note_frame();
+                if unsafe { present_surface(hwnd, dirty) } {
+                    cursor_overlay::render_cadence::note_frame();
+                }
             }
 
             // Z-order maintenance, delegated to the cross-platform

@@ -546,8 +546,9 @@ fn pixel_click_delivery(
 /// whether the user's app lost active status at any point from the start of
 /// `activation` until the observation ended: seen by the activation
 /// notification of any other app (which catches one undone within
-/// milliseconds) or by the restore having re-activated the user's app
-/// (`reactivated`). Reading the record only after the observation covers a
+/// milliseconds), by the restore having re-activated the user's app
+/// (`reactivated`), or by the observation itself finding a different frontmost
+/// app. Reading the record only after the observation covers a
 /// queued event that activates the target late, while the target is still
 /// exempt from focus suppression.
 ///
@@ -563,7 +564,16 @@ pub(super) async fn finish_background_pixel(
 ) -> (crate::window_change_detector::Changes, bool) {
     let changes = super::finish_window_observation(snapshot).await;
     let seen = activation.is_some_and(|record| record.seen());
-    (changes, reactivated || seen)
+    let lost = user_app_lost_active(reactivated, seen, changes.foreground_changed);
+    (changes, lost)
+}
+
+/// Whether the user's app lost active status during a watched background
+/// pixel action. Any one piece of evidence is enough: the restore
+/// re-activated it, another app's activation notification arrived, or the
+/// window observation found a different frontmost app.
+fn user_app_lost_active(reactivated: bool, activation_seen: bool, front_changed: bool) -> bool {
+    reactivated || activation_seen || front_changed
 }
 
 /// Hand the user's frontmost app and key window back after a raw background
@@ -3359,7 +3369,10 @@ mod tests {
                 user_app_deactivated,
             );
             assert_eq!(structured["user_app_deactivated"], user_app_deactivated);
-            assert_eq!(note.contains("not background delivery"), user_app_deactivated);
+            assert_eq!(
+                note.contains("not background delivery"),
+                user_app_deactivated
+            );
             let record = ActionExecutionRecord::from_legacy(
                 "click",
                 &serde_json::json!({
@@ -3369,9 +3382,24 @@ mod tests {
             )
             .expect("background pixel click normalizes");
             assert_eq!(record.transport, ActionTransport::MacosCgEventPid);
-            assert_eq!(record.actual_delivery, Some(delivery), "{user_app_deactivated}");
+            assert_eq!(
+                record.actual_delivery,
+                Some(delivery),
+                "{user_app_deactivated}"
+            );
             record.public_result().expect("public result");
         }
+    }
+
+    /// Each piece of evidence that the user's app lost active status is enough
+    /// on its own, including the observation's frontmost change when no
+    /// notification or restore saw it (trycua/cua#4277).
+    #[test]
+    fn any_evidence_of_the_user_app_losing_active_status_counts() {
+        assert!(!user_app_lost_active(false, false, false));
+        assert!(user_app_lost_active(true, false, false));
+        assert!(user_app_lost_active(false, true, false));
+        assert!(user_app_lost_active(false, false, true));
     }
 
     /// Regression for the Swift→Rust port gap: only a raw background left

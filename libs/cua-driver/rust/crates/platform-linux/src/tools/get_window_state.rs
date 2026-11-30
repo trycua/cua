@@ -1345,10 +1345,7 @@ impl Tool for GetWindowStateTool {
                     structured["screenshot_height"] = json!(h);
                     structured["screenshot_frame_valid"] = json!(true);
                     if let Some(ow) = orig_w {
-                        if ow > 0 {
-                            structured["frame_scale"] = json!(w as f64 / ow as f64);
-                            structured["screenshot_original_width"] = json!(ow);
-                        }
+                        cua_driver_core::element_frame::publish_frame_scale(&mut structured, w, ow);
                     }
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
@@ -1398,16 +1395,7 @@ impl Tool for GetWindowStateTool {
                     structured["follow_up"] = json!(note);
                     content.push(cua_driver_core::protocol::Content::text(note));
                 }
-                structured["coordinate_frame"] = json!("window");
-                structured["frame_note"] = json!(
-                    "x/y for click / double_click / right_click / drag / scroll on this \
-                     window are pixels of THIS screenshot (window-local, 0..screenshot_width \
-                     x 0..screenshot_height), as are the element frames; the screenshot is \
-                     kept at or below 1.15 megapixels so the image you read is the image these \
-                     pixels index (frame_scale < 1 says the window was downsized to it). \
-                     window_bounds is where it sits on the screen. Pass scope:\"desktop\" only \
-                     for get_desktop_state pixels."
-                );
+                cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
                 if display_only {
                     cua_driver_core::window_state_view::mark_display_only(&mut structured);
                 }

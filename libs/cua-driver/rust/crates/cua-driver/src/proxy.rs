@@ -41,7 +41,10 @@ use crate::serve::{
 /// The runtime lives exactly as long as stdin: EOF ends every observed public
 /// session, drains admitted work through `shutdown`, and releases process
 /// ownership before returning.
-pub async fn run_direct(driver: Arc<cua_driver_sdk::CuaDriver>) -> anyhow::Result<()> {
+pub async fn run_direct(
+    driver: Arc<cua_driver_sdk::CuaDriver>,
+    text_only: bool,
+) -> anyhow::Result<()> {
     // Direct stdio is an action endpoint just like `serve`; enforce the same
     // admin lock, bounded-manifest approval/expiry, and legacy-approval
     // consistency before the first request can be read.
@@ -115,6 +118,12 @@ pub async fn run_direct(driver: Arc<cua_driver_sdk::CuaDriver>) -> anyhow::Resul
                     writer.flush().await?;
                     continue;
                 }
+                if text_only {
+                    cua_driver_core::text_only::prepare_tool_call(
+                        &mut request,
+                        &sdk.tools_list(),
+                    );
+                }
                 apply_direct_session_identity(&mut request, &transport_session);
                 let initialize_metadata = (!session_observed)
                     .then(|| request.initialize_metadata())
@@ -133,13 +142,16 @@ pub async fn run_direct(driver: Arc<cua_driver_sdk::CuaDriver>) -> anyhow::Resul
                     StdioExecutionPath::DirectDaemon,
                 );
                 let id = request.id.clone().unwrap_or(serde_json::Value::Null);
-                let response = cua_driver_core::server::handle_request_with_transport_session(
+                let mut response = cua_driver_core::server::handle_request_with_transport_session(
                     request,
                     id,
                     sdk.as_ref(),
                     &transport_session,
                 )
                 .await;
+                if text_only {
+                    cua_driver_core::text_only::strip_images(&mut response);
+                }
                 if let Some(metadata) = initialize_metadata {
                     observe_proxy_session_started(metadata);
                     session_observed = true;
@@ -201,7 +213,7 @@ pub(crate) fn apply_direct_session_identity(request: &mut Request, transport_ses
 /// clear startup error instead of a "successful" handshake that
 /// advertises zero tools and then errors on every call. Matches
 /// Swift `makeProxy`'s `fetchProxyToolList` pre-check.
-pub async fn run_proxy(socket_path: String) -> anyhow::Result<()> {
+pub async fn run_proxy(socket_path: String, text_only: bool) -> anyhow::Result<()> {
     validate_configured_policy()?;
     if !is_daemon_listening(&socket_path) {
         anyhow::bail!(
@@ -275,6 +287,7 @@ pub async fn run_proxy(socket_path: String) -> anyhow::Result<()> {
             &cached_tools_list,
             &session_id,
             daemon_observes_tool_calls,
+            text_only,
         ),
     )
     .await
@@ -306,6 +319,7 @@ async fn run_proxy_io<R, W>(
     cached_tools_list: &Arc<serde_json::Value>,
     session_id: &str,
     daemon_observes_tool_calls: bool,
+    text_only: bool,
 ) -> anyhow::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -336,7 +350,7 @@ where
                 // Notifications are intentionally dropped by the stdio adapter.
                 continue;
             }
-            Ok(req) => {
+            Ok(mut req) => {
                 let admission = protocol_session.validate(&req).and_then(|era| {
                     mcp_wire::validate_tool_call(
                         &req,
@@ -353,6 +367,9 @@ where
                     writer.write_all(b"\n").await?;
                     writer.flush().await?;
                     continue;
+                }
+                if text_only {
+                    cua_driver_core::text_only::prepare_tool_call(&mut req, cached_tools_list);
                 }
                 let initialize_metadata = (!session_observed)
                     .then(|| req.initialize_metadata())
@@ -381,7 +398,7 @@ where
                     })
                     .flatten();
                 let id = req.id.clone().unwrap_or(serde_json::Value::Null);
-                let response = handle_proxy_request(
+                let mut response = handle_proxy_request(
                     req,
                     id,
                     socket_path,
@@ -390,6 +407,9 @@ where
                     daemon_observes_tool_calls,
                 )
                 .await;
+                if text_only {
+                    cua_driver_core::text_only::strip_images(&mut response);
+                }
                 if let Some(metadata) = initialize_metadata {
                     observe_proxy_session_started(metadata);
                     session_observed = true;
@@ -1005,6 +1025,7 @@ mod tests {
             &inventory,
             "modern-test",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1033,6 +1054,87 @@ mod tests {
         for reply in &replies[3..] {
             assert_eq!(reply["error"]["code"], -32602);
         }
+    }
+
+    /// A `--text-only` session asks the daemon for no screenshot and never
+    /// writes an image block to the MCP client, even when the daemon
+    /// returns one anyway.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_only_session_forwards_no_screenshot_request_and_returns_no_image() {
+        use serde_json::json;
+        use tokio::io::AsyncReadExt as _;
+
+        let directory = cua_driver_testkit::socket_tempdir().expect("temporary socket directory");
+        let socket = directory.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind test daemon");
+        let daemon = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept proxy call");
+            let mut request = Vec::new();
+            while !request.ends_with(b"\n") {
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).await.expect("read call");
+                request.push(byte[0]);
+            }
+            let reply = json!({"ok": true, "result": {
+                "content": [
+                    {"type": "text", "text": "snapshot_id=s1"},
+                    {"type": "image", "data": "SCREENSHOTDATA", "mimeType": "image/png"}
+                ],
+                "structuredContent": {"snapshot_id": "s1"}
+            }});
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write reply");
+            serde_json::from_slice::<serde_json::Value>(&request).expect("daemon request")
+        });
+
+        let mut input = Vec::new();
+        for request in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":"get_window_state",
+                "arguments":{"pid":7,"window_id":9,"include_screenshot":true}
+            }}),
+        ] {
+            serde_json::to_writer(&mut input, &request).unwrap();
+            input.push(b'\n');
+        }
+        let inventory = Arc::new(json!({"tools":[{
+            "name":"get_window_state",
+            "inputSchema":{"type":"object","properties":{
+                "pid":{"type":"integer"},
+                "window_id":{"type":"integer"},
+                "include_screenshot":{"type":"boolean"}
+            }}
+        }]}));
+        let mut output = Vec::new();
+        run_proxy_io(
+            BufReader::new(input.as_slice()),
+            &mut output,
+            socket.to_str().unwrap(),
+            &inventory,
+            "text-only-test",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let forwarded = daemon.await.expect("test daemon");
+        assert_eq!(forwarded["args"]["include_screenshot"], false);
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("SCREENSHOTDATA"), "{output}");
+        let reply: serde_json::Value =
+            serde_json::from_str(output.lines().nth(1).expect("tool reply")).unwrap();
+        let content = reply["result"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["text"], "snapshot_id=s1");
+        assert_eq!(
+            content[1],
+            json!({"type":"text","text":cua_driver_core::text_only::OMITTED_IMAGE_NOTE})
+        );
+        assert_eq!(reply["result"]["structuredContent"]["snapshot_id"], "s1");
     }
 
     #[tokio::test]
@@ -1121,6 +1223,7 @@ mod tests {
                         &cached_tools,
                         "disconnect",
                         false,
+                        false,
                     ),
                 )
                 .await
@@ -1203,6 +1306,7 @@ mod tests {
                 &cached_tools,
                 "eof",
                 false,
+                false,
             ),
         )
         .await
@@ -1248,6 +1352,7 @@ mod tests {
                 &cached_tools,
                 "eof-test-session",
                 false,
+                false,
             ),
         )
         .await
@@ -1272,6 +1377,7 @@ mod tests {
                 "unused.sock",
                 &cached_tools,
                 "initialize-test-session",
+                false,
                 false,
             ),
         )

@@ -31,6 +31,8 @@ pub enum Command {
         /// Repeatable trusted launch grants for residual standard-mode
         /// boundaries, for example `--grant existing-profile`.
         grants: Vec<String>,
+        /// Never return image content to this MCP client (`--text-only`).
+        text_only: bool,
     },
     ListTools,
     Describe(String),
@@ -740,6 +742,9 @@ pub fn parse_command() -> Command {
             "  --host-bundle-id <id>   Advisory host bundle id label for check_permissions output."
         );
         println!("  --socket <path>         Select an explicit daemon socket/pipe endpoint.");
+        println!("  --text-only             Never send image content to this MCP client: request");
+        println!("                          tools without screenshots and replace any remaining");
+        println!("                          image block with a text note. For text-only models.");
         println!();
         println!("agent cursor overlay (serve only — needs the daemon UI runloop):");
         println!("  The overlay is ON by default: every MCP session automatically gets its own");
@@ -897,12 +902,14 @@ pub fn parse_command() -> Command {
                 socket: socket.clone(),
                 direct: args.iter().any(|a| a == "--direct"),
                 grants: grants.clone(),
+                text_only: args.iter().any(|a| a == "--text-only"),
             }
         }
         Some("mcp") => Command::Mcp {
             socket: socket.clone(),
             direct: args.iter().any(|a| a == "--direct"),
             grants: grants.clone(),
+            text_only: args.iter().any(|a| a == "--text-only"),
         },
         Some("list-tools") => Command::ListTools,
         Some("connect") => Command::Connect {
@@ -1967,6 +1974,7 @@ impl McpDaemonStartup {
 pub fn run_mcp_via_daemon_proxy<F>(
     socket: Option<String>,
     grants: &[String],
+    text_only: bool,
     on_startup: F,
 ) -> anyhow::Result<()>
 where
@@ -2049,7 +2057,7 @@ where
         on_startup(daemon, true, "none");
     }
 
-    run_mcp_runtime(crate::proxy::run_proxy(socket_path))
+    run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only))
 }
 
 pub(crate) fn run_mcp_runtime<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -2147,6 +2155,7 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--socket", "type": "string", "description": "Select an explicit daemon socket or named-pipe endpoint." },
                   { "name": "--direct", "type": "flag", "description": "Own the runtime in the MCP process; on macOS this explicitly accepts host TCC attribution. Mutually exclusive with --socket." },
                   { "name": "--embedded", "type": "flag", "description": "Declare embedding-host mode. Without --direct, requires the host's private service through --socket instead of auto-launching the standalone app." },
+                  { "name": "--text-only", "type": "flag", "description": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note." },
                   { "name": "--host-bundle-id", "type": "string", "description": "Advisory host bundle id label echoed in check_permissions output." },
                   { "name": "--grant", "type": "repeatable-string", "description": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Supported value: existing-profile." }
               ] },
@@ -4802,7 +4811,8 @@ fn cli_docs_literal() -> serde_json::Value {
                 ],
                 "flags": [
                     {"name":"direct","short_name":null,"help":"Own the runtime in this MCP process; mutually exclusive with --socket.","default_value":false},
-                    {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false}
+                    {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false},
+                    {"name":"text-only","short_name":null,"help":"Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },

@@ -376,7 +376,7 @@ fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn run_mcp_direct() -> anyhow::Result<()> {
+fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
     // Validate immutable process policy before platform initialization. The
     // adapter repeats this check before reading stdin as defense in depth.
     cua_driver_core::authorization::validate_startup_authorization()?;
@@ -397,7 +397,7 @@ fn run_mcp_direct() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(proxy::run_direct(driver))
+    runtime.block_on(proxy::run_direct(driver, text_only))
 }
 
 fn history_admission_requested(explicit: bool, persisted: bool) -> bool {
@@ -786,8 +786,9 @@ fn dispatch() -> i32 {
             socket,
             direct,
             grants,
+            text_only,
         } => {
-            if let Err(e) = run_mcp(socket, direct, &grants) {
+            if let Err(e) = run_mcp(socket, direct, &grants, text_only) {
                 eprintln!("cua-driver-rs: {e}");
                 return 1;
             }
@@ -813,8 +814,18 @@ fn run_private_worker(generation: String) -> i32 {
     )
 }
 
-fn run_mcp(socket: Option<String>, direct: bool, grants: &[String]) -> anyhow::Result<()> {
+fn run_mcp(
+    socket: Option<String>,
+    direct: bool,
+    grants: &[String],
+    text_only: bool,
+) -> anyhow::Result<()> {
     let startup_started = std::time::Instant::now();
+    // Typed envelopes are answered or relayed outside the stdio loops that
+    // enforce `--text-only`, so combining them could let an image through.
+    if text_only && crate::mcp_envelope::configured()? {
+        anyhow::bail!("--text-only cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1");
+    }
     // Long-running MCP proxy — kick off the background update check
     // before connecting to or launching the daemon.
     version_check::maybe_announce_update();
@@ -827,9 +838,9 @@ fn run_mcp(socket: Option<String>, direct: bool, grants: &[String]) -> anyhow::R
             "none",
             startup_started.elapsed(),
         );
-        run_mcp_direct()
+        run_mcp_direct(text_only)
     } else {
-        cli::run_mcp_via_daemon_proxy(socket, grants, |daemon, success, reason| {
+        cli::run_mcp_via_daemon_proxy(socket, grants, text_only, |daemon, success, reason| {
             telemetry::capture_mcp_startup_completed(
                 "daemon_proxy",
                 daemon.telemetry_value(),

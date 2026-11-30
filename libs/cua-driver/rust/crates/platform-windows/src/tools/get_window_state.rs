@@ -322,6 +322,13 @@ impl Tool for GetWindowStateTool {
                 error. Optional `max_image_dimension` overrides the configured screenshot \
                 long-edge limit for this call; pass 0 for native resolution. Legacy \
                 `max_dimension` remains a cap on the configured limit.\n\n\
+                COORDINATES: x/y for the pointer tools are pixels of the delivered \
+                screenshot, top-left origin. In the `elements` array, `frame` is the \
+                element's rectangle in screen coordinates (the `scope:\"desktop\"` space) and \
+                `screenshot_frame` is the same rectangle in screenshot pixels: click the \
+                centre of `screenshot_frame`, never of `frame`, or the click lands offset by \
+                the window's screen position and any downsizing. `frame_scale` < 1 reports \
+                that the screenshot was downsized from the captured window.\n\n\
                 Uses `IUIAutomationCacheRequest` to batch-fetch all element properties in a \
                 single COM call (Chrome's ~5000-element tree returns in ~2-3s instead of \
                 timing out at 4s with per-property RPCs).\n\n\
@@ -851,6 +858,11 @@ impl Tool for GetWindowStateTool {
                     }
                     structured["screenshot_width"] = json!(w);
                     structured["screenshot_height"] = json!(h);
+                    cua_driver_core::element_frame::publish_frame_scale(
+                        &mut structured,
+                        w,
+                        native_w,
+                    );
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
                     // magic bytes off the base64 to know the format.
@@ -888,6 +900,7 @@ impl Tool for GetWindowStateTool {
                 if let Some(name) = app_name.as_deref().filter(|n| !n.is_empty()) {
                     structured["app_name"] = json!(name);
                 }
+                cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
 
                 cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
                     &mut structured,

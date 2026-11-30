@@ -630,6 +630,12 @@ impl BrowserPointerTool {
                 return Err(refuse_in_focus_emulation(conn, cdp_session, refusal).await);
             }
         }
+        // The page can navigate itself during setup, and a coordinate action
+        // has no ref whose document identity would catch that. Prove the
+        // origin again right before input is sent.
+        if let Err(refusal) = self.engine.enforce_watch_mode(validated, None).await {
+            return Err(refuse_in_focus_emulation(conn, cdp_session, refusal).await);
+        }
 
         let delivery = self
             .dispatch_trusted(conn, cdp_session, request, origin, destination)

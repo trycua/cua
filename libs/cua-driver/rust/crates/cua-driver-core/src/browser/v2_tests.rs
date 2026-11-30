@@ -109,6 +109,8 @@ pub(super) struct FixtureState {
     /// Entering focus emulation runs a page focus handler that draws this
     /// node over every point.
     focus_emulation_covers: Option<i64>,
+    /// The page navigates to this URL when focus emulation turns on.
+    focus_emulation_navigates_to: Option<String>,
     /// Leaving focus emulation fails.
     focus_emulation_restore_fails: bool,
     /// The covering node is a descendant of the hit-tested ref.
@@ -208,6 +210,7 @@ impl Default for FixtureState {
             layout_scroll_y: 0.0,
             covering_node: None,
             focus_emulation_covers: None,
+            focus_emulation_navigates_to: None,
             focus_emulation_restore_fails: false,
             covering_node_is_descendant: false,
             scroll_into_view_shifts: None,
@@ -933,6 +936,12 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 if call.params["enabled"] == false && st.focus_emulation_restore_fails =>
             {
                 MockReply::err(-32000, "fixture focus restore failure")
+            }
+            "Emulation.setFocusEmulationEnabled"
+                if call.params["enabled"] == true && st.focus_emulation_navigates_to.is_some() =>
+            {
+                st.main_url = st.focus_emulation_navigates_to.take().unwrap();
+                MockReply::ok(json!({}))
             }
             "Emulation.setFocusEmulationEnabled"
                 if call.params["enabled"] == true && st.focus_emulation_covers.is_some() =>
@@ -6224,25 +6233,53 @@ fn assert_watch_mode_paused(result: &ToolResult) {
 }
 
 #[tokio::test]
-async fn watch_mode_rechecks_the_live_origin_under_the_mutation_lock() {
+async fn watch_mode_rechecks_the_live_origin_after_waiting_for_the_tab() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    // Another call holds the tab while this one starts on an ordinary page.
+    let held = f
+        .engine
+        .lock_mutation(SESSION, &target, &tab)
+        .await
+        .unwrap();
+    let call = tokio::spawn({
+        let engine = f.engine.clone();
+        let (target, tab) = (target.clone(), tab.clone());
+        async move {
+            BrowserNavigateTool::new(engine)
+                .invoke(json!({
+                    "target_id": target,
+                    "tab_id": tab,
+                    "url": "https://fixture.test/elsewhere",
+                    "session": SESSION,
+                }))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!call.is_finished(), "the call must be waiting for the tab");
+    // The tab reaches mail while the call waits.
+    f.state.lock().unwrap().main_url = "https://mail.google.com/mail/u/0/#inbox".into();
+    drop(held);
+
+    let navigated = call.await.unwrap();
+    assert_watch_mode_paused(&navigated);
+    assert!(recorded_calls(&f, "Page.navigate").is_empty());
+
+    // Observation is not paused, so the person can see the tab.
+    let observed = snapshot(&f, &target, &tab).await;
+    assert_eq!(observed["status"], "ok", "{observed}");
+}
+
+#[tokio::test]
+async fn watch_mode_pauses_click_and_type_on_a_sensitive_origin() {
     let f = watch_mode_fixture(IDLE_HOST).await;
     let (target, tab) = bind(&f).await;
     let snap = snapshot(&f, &target, &tab).await;
     let button = ref_of(&snap, "main", "main-btn");
     let input = ref_of(&snap, "main", "Shadow Input");
-    // The tab reaches mail after the caller last observed it, as a navigation
-    // that lands while a call waits for the tab would.
     f.state.lock().unwrap().main_url = "https://mail.google.com/mail/u/0/#inbox".into();
 
-    let navigated = BrowserNavigateTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "url": "https://fixture.test/elsewhere",
-            "session": SESSION,
-        }))
-        .await;
-    assert_watch_mode_paused(&navigated);
     let clicked = BrowserClickTool::new(f.engine.clone())
         .invoke(json!({
             "target_id": target,
@@ -6263,13 +6300,32 @@ async fn watch_mode_rechecks_the_live_origin_under_the_mutation_lock() {
         }))
         .await;
     assert_watch_mode_paused(&typed);
-    assert!(recorded_calls(&f, "Page.navigate").is_empty());
     assert!(recorded_calls(&f, "Input.insertText").is_empty());
     assert!(recorded_calls(&f, "Input.dispatchKeyEvent").is_empty());
+}
 
-    // Observation is not paused, so the person can see the tab.
-    let observed = snapshot(&f, &target, &tab).await;
-    assert_eq!(observed["status"], "ok", "{observed}");
+#[tokio::test]
+async fn watch_mode_rechecks_a_coordinate_pointer_right_before_dispatch() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    // The page redirects to mail during pointer setup, after the first check.
+    f.state.lock().unwrap().focus_emulation_navigates_to =
+        Some("https://mail.google.com/mail/u/0/".into());
+
+    let pointer = BrowserPointerTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "hover", "x": 10, "y": 10,
+            "delivery_mode": "foreground", "session": SESSION
+        }))
+        .await;
+    assert_watch_mode_paused(&pointer);
+    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
+    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
+    assert_eq!(focus_emulation.len(), 2, "{focus_emulation:?}");
+    assert_eq!(
+        focus_emulation[1].1["enabled"], false,
+        "focus emulation restored"
+    );
 }
 
 #[tokio::test]

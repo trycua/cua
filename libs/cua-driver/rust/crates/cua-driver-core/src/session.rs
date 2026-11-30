@@ -386,7 +386,7 @@ enum EpisodePhase {
     /// so a stray late action cannot recreate session-owned state, except as
     /// [`Lifecycle::claim`] allows. It is forgotten only when its absence
     /// admits exactly what it admits (see
-    /// [`Lifecycle::take_released_tombstones`]), so an ended id is never
+    /// [`Lifecycle::released_tombstones`]), so an ended id is never
     /// treated as never-ended by a transport that can still reach it.
     Ended {
         by: EndedBy,
@@ -703,7 +703,7 @@ impl Lifecycle {
         live
     }
 
-    /// Remove and return the ended episodes whose absence admits exactly the
+    /// The ended episodes whose absence admits exactly the
     /// claims their presence does, for every transport that can still reach
     /// the daemon. That holds once the episode's owner transport has closed,
     /// [`CLOSED_OWNER_GRACE`] has passed since (the same boundary after which
@@ -718,14 +718,13 @@ impl Lifecycle {
     /// transport can still name as a public `session` label and which is
     /// never released, and every episode a live or recently closed owner
     /// holds or held.
-    fn take_released_tombstones(&mut self, now: Instant) -> Vec<String> {
+    fn released_tombstones(&self, now: Instant) -> Vec<String> {
         let gone = |owner: &str| {
             self.closed_transports.get(owner).is_some_and(|closed_at| {
                 now.saturating_duration_since(*closed_at) >= CLOSED_OWNER_GRACE
             })
         };
-        let released = self
-            .episodes
+        self.episodes
             .iter()
             .filter(|(id, episode)| match &episode.phase {
                 EpisodePhase::Ended {
@@ -736,11 +735,7 @@ impl Lifecycle {
                 _ => false,
             })
             .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        for id in &released {
-            self.episodes.remove(id);
-        }
-        released
+            .collect()
     }
 
     /// Forget closed owners past [`CLOSED_OWNER_GRACE`] that no labelled
@@ -1258,16 +1253,19 @@ pub fn end_sessions_for_owner(owner_transport: &str, reason: SessionEndReason) -
     ids.len()
 }
 
-/// Forget every tombstone [`Lifecycle::take_released_tombstones`] proves
-/// redundant, and the closed owners nothing names any more. This bounds the
-/// lifecycle map by what live transports, and transports closed within
-/// [`CLOSED_OWNER_GRACE`], hold, plus labels ended with `end_session`.
+/// Forget every tombstone [`Lifecycle::released_tombstones`] proves
+/// redundant, and the closed owners nothing names any more. Released labels
+/// then no longer accumulate; tombstones of labels ended with `end_session`
+/// and of closed transports' unnamed ids are kept.
 ///
-/// Each forgotten id's revive hooks run, as a claim that replaced the
-/// tombstone would run them, so platform render-side tombstones keyed on the
-/// id are dropped too and a later fresh episode draws its cursor. The
-/// end-order lock is held across them, so an end of a fresh episode on the
-/// same id orders after its tombstone is cleared.
+/// Each id's revive hooks run first, while its tombstone still refuses or
+/// replaces every claim, as a claim that replaced the tombstone would run
+/// them. Platform render-side tombstones keyed on the id are dropped before
+/// any call can find the id absent and start a fresh episode without a
+/// revival, so that episode's first cursor command reaches the renderer
+/// after the revival. The end-order lock is held throughout, so no end can
+/// change an ended episode in between; a claim that replaces one in the
+/// meantime leaves it live, and it is not forgotten.
 pub(crate) fn forget_released_tombstones() -> usize {
     let registered = revive_hooks()
         .lock()
@@ -1276,19 +1274,22 @@ pub(crate) fn forget_released_tombstones() -> usize {
         .cloned()
         .collect::<Vec<_>>();
     let _ends = end_order();
-    let released = {
-        let mut lifecycle = lifecycle();
-        let now = Instant::now();
-        let released = lifecycle.take_released_tombstones(now);
-        lifecycle.forget_closed_owners(now);
-        released
-    };
-    for id in &released {
+    let candidates = lifecycle().released_tombstones(Instant::now());
+    for id in &candidates {
         for hook in &registered {
             hook(id.as_str());
         }
     }
-    released.len()
+    let mut lifecycle = lifecycle();
+    let now = Instant::now();
+    let released = lifecycle.released_tombstones(now);
+    let mut forgotten = 0;
+    for id in candidates.iter().filter(|id| released.contains(id)) {
+        lifecycle.episodes.remove(id);
+        forgotten += 1;
+    }
+    lifecycle.forget_closed_owners(now);
+    forgotten
 }
 
 /// Move `owner_transport`'s close back past [`CLOSED_OWNER_GRACE`], so a
@@ -2774,11 +2775,14 @@ mod tests {
                 SessionClientKind::Mcp,
             )
         };
-        let revived = Arc::new(Mutex::new(Vec::<String>::new()));
+        // Each revival records whether the id was still ended when it ran.
+        let revived = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
         let seen = revived.clone();
         let _revive = register_scoped_session_revive_hook(move |id| {
             if id.starts_with("test-tombstone-bound-") {
-                seen.lock().unwrap().push(id.to_owned());
+                seen.lock()
+                    .unwrap()
+                    .push((id.to_owned(), is_session_ended(id)));
             }
         });
 
@@ -2808,8 +2812,9 @@ mod tests {
         assert_eq!(episode_status(released), EpisodeStatus::Absent);
         assert_eq!(
             *revived.lock().unwrap(),
-            [released],
-            "a forgotten id clears platform tombstones as a replacing claim would"
+            [(released.to_owned(), true)],
+            "a forgotten id clears platform tombstones as a replacing claim \
+             would, before any call can find the id absent"
         );
 
         // A's unnamed id stays ended: another transport can name it as a

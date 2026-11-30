@@ -105,6 +105,13 @@ impl SessionManifest {
         !self.denied_roots.is_empty()
     }
 
+    /// Whether `path` lies inside a `files.deny` root or contains one.
+    pub fn path_touches_denied(&self, path: &Path) -> bool {
+        self.denied_roots
+            .iter()
+            .any(|root| path_within(path, root) || path_within(root, path))
+    }
+
     pub fn counts(&self) -> (usize, usize, usize) {
         (self.allow.len(), self.deny.len(), self.ask.len())
     }

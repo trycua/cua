@@ -3362,12 +3362,17 @@ impl ToolRegistry {
 
         // A directory the tool works inside is opened by child name, and a
         // link in it would carry a write or read past the manifest's
-        // files.deny. Under a manifest, attest where every link in it leads.
+        // files.deny. Under a manifest with a deny list, attest where every
+        // link in it leads. The directory is walked only once the manifest
+        // admits it, and the walk stops at the first denied link target, so
+        // a call the manifest refuses never enumerates a tree.
         let mut resource = resource;
-        if context
-            .capability_manifest()
-            .is_some_and(|manifest| manifest.has_denied_paths())
-        {
+        if let Some(manifest) = context.capability_manifest().filter(|manifest| {
+            manifest.has_denied_paths()
+                && manifest
+                    .authorize_protected_resource("file_transfer_and_output", &resource)
+                    .is_ok()
+        }) {
             let directory = [
                 "canonical_destination_root",
                 "canonical_output_directory",
@@ -3378,7 +3383,9 @@ impl ToolRegistry {
             .map(str::to_owned);
             if let Some(directory) = directory {
                 resource["canonical_link_targets"] =
-                    serde_json::json!(canonical_link_targets(Path::new(&directory))?);
+                    serde_json::json!(canonical_link_targets(Path::new(&directory), |target| {
+                        manifest.path_touches_denied(target)
+                    })?);
             }
         }
         self.protected_resource_grants
@@ -3643,7 +3650,12 @@ fn canonical_existing_directory(raw: &str) -> Result<String, ToolResult> {
 /// too, so a link nested beyond it is found. A missing directory has none.
 /// A broken link is refused, since a later create through it could land
 /// anywhere.
-fn canonical_link_targets(directory: &Path) -> Result<Vec<String>, ToolResult> {
+/// `denied` names a target the manifest refuses: the walk records it and
+/// stops there, since the call is refused whatever else the tree holds.
+fn canonical_link_targets(
+    directory: &Path,
+    denied: impl Fn(&Path) -> bool,
+) -> Result<Vec<String>, ToolResult> {
     let mut targets = Vec::new();
     if !directory.exists() {
         return Ok(targets);
@@ -3668,6 +3680,9 @@ fn canonical_link_targets(directory: &Path) -> Result<Vec<String>, ToolResult> {
                 let target = std::fs::canonicalize(entry.path()).map_err(|_| {
                     protected_scope_refusal("the exact directory contains a broken symbolic link")
                 })?;
+                if denied(&target) {
+                    return Ok(vec![target.to_string_lossy().into_owned()]);
+                }
                 if target.is_dir() {
                     pending.push(target.clone());
                 }
@@ -4757,6 +4772,29 @@ resources:
                 .and_then(serde_json::Value::as_str),
             Some("bounded_resource_outside_manifest"),
             "{nested:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // A directory outside the grant is refused by the manifest before it
+        // is walked: its broken link never turns into a scan error.
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("gone"), outside.path().join("broken"))
+            .unwrap();
+        let ungranted = registry
+            .invoke_with_context(
+                "replay_trajectory",
+                serde_json::json!({"dir": outside.path(), "delay_ms": 0}),
+                manifest_context(PermissionMode::Unrestricted, &manifest),
+            )
+            .await;
+        assert_eq!(
+            ungranted
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("bounded_resource_outside_manifest"),
+            "{ungranted:?}"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }

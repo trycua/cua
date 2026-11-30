@@ -1600,9 +1600,9 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
     v["focus_after"] = json!(report.focus_after.as_str());
     if report.keyboard_grabbed {
         v["warning"] = json!(
-            "an X client held an active keyboard grab that could not be attributed to the \
-             target; the keys went to the grab's owner, which may not be the target. Verify \
-             with a screenshot."
+            "an active keyboard grab that could not be attributed to the target was \
+             observed before the keys were sent; they may have gone to the grab's owner \
+             instead. Verify with a screenshot."
         );
     }
     let confirming_change = report
@@ -1633,8 +1633,8 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
             "detail": format!(
                 "{} (focus_after={}); {}",
                 if report.keyboard_grabbed {
-                    "real input sent while an X client of unknown identity held the \
-                     keyboard grab, so its delivery to the activated window is unproven"
+                    "real input sent after a keyboard grab of unknown owner was observed, \
+                     so its delivery to the activated window is unproven"
                 } else {
                     "real input delivered to the activated window"
                 },
@@ -1808,7 +1808,7 @@ mod pointer_argument_tests {
         };
         let v = foreground_structured("x11_xtest_fg", lost, serde_json::Map::new());
         assert_eq!(v["effect"], "suspected_noop");
-        // Keys sent while a grab of unknown owner was held are unproven: no
+        // Keys sent after a grab of unknown owner was observed are unproven: no
         // delivery claim, and no window change confirms them, not even one
         // of the target's own, which may change on its own.
         let grabbed = |window_change_owned| crate::input::ForegroundReport {

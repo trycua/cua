@@ -133,8 +133,9 @@ pub struct ForegroundReport {
     /// The input opened a menu, so the target was left focused rather than
     /// restored: the pid whose new popup it is.
     pub menu_open: Option<u32>,
-    /// A keyboard action found the keyboard actively grabbed by a client
-    /// it could not prove to be the target, and sent its keys anyway (see
+    /// A keyboard action found the keyboard actively grabbed, just before
+    /// sending, by a client it could not prove to be the target, and sent
+    /// its keys anyway (see
     /// `grab_verdict`): delivery to the target is unproven. Always
     /// `false` for a pointer action.
     pub keyboard_grabbed: bool,

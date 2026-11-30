@@ -93,10 +93,12 @@ impl Tool for ListWindowsTool {
             .map(|w| classified_window_record_json(w, &indicators))
             .collect();
 
-        ToolResult::text(format_window_list(&windows, &indicators)).with_structured(serde_json::json!({
-            "windows": windows_json,
-            "current_space_id": current_space_id
-        }))
+        ToolResult::text(format_window_list(&windows, &indicators)).with_structured(
+            serde_json::json!({
+                "windows": windows_json,
+                "current_space_id": current_space_id
+            }),
+        )
     }
 }
 
@@ -284,7 +286,10 @@ mod tests {
         let document = window(10870, 758, "TextEdit", "Untitled", true);
         let tagged = classified_window_record_json(&indicator, &indicators);
         let plain = classified_window_record_json(&document, &indicators);
-        assert_eq!(tagged["kind"], serde_json::json!("window_sharing_indicator"));
+        assert_eq!(
+            tagged["kind"],
+            serde_json::json!("window_sharing_indicator")
+        );
         assert_eq!(plain.get("kind"), None);
         let record: cua_driver_contract::WindowInfo =
             serde_json::from_value(tagged).expect("record matches the contract");

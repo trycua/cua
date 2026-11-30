@@ -315,11 +315,18 @@ fn uncovered_in(windows: &[WindowDescription], target: u32, own_pid: i32) -> Opt
 /// top of it.
 const THEME_WIDGET_SERVICE_PATH: &str = "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/ThemeWidgetControlViewService.xpc/Contents/MacOS/ThemeWidgetControlViewService";
 
+/// The size class of the window-sharing indicator, in points (66 x 20
+/// measured on macOS 26). The theme-widget service also hosts controls
+/// inside full-size app windows, which this keeps unclassified.
+const INDICATOR_WIDTH: std::ops::RangeInclusive<f64> = 32.0..=200.0;
+const INDICATOR_HEIGHT: std::ops::RangeInclusive<f64> = 12.0..=40.0;
+
 /// Ids of the on-screen window-sharing indicators (issue #3909).
 ///
 /// WindowServer describes an indicator exactly like an ordinary layer-0
-/// window owned by the captured app. The one sign of what it is: a window of
-/// AppKit's theme-widget service sits on it, inside its bounds.
+/// window owned by the captured app. What sets it apart: it is
+/// indicator-sized, and a window of AppKit's theme-widget service sits on it,
+/// inside its bounds.
 pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
     sharing_indicators_in(&on_screen_descriptions(), |pid| {
         executable_for_pid(pid).as_deref() == Some(THEME_WIDGET_SERVICE_PATH)
@@ -328,7 +335,8 @@ pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
 
 /// [`window_sharing_indicator_ids`] over a front-to-back on-screen window
 /// list. A theme-widget window's host is the nearest window behind it, of
-/// another process, whose bounds contain it.
+/// another process, whose bounds contain it; the host is an indicator when
+/// it is an indicator-sized layer-0 window.
 fn sharing_indicators_in(
     windows: &[WindowDescription],
     mut is_theme_widget_service: impl FnMut(i32) -> bool,
@@ -345,11 +353,17 @@ fn sharing_indicators_in(
         let host = windows[at + 1..]
             .iter()
             .find(|host| host.pid != widget.pid && contains(&host.bounds, &widget.bounds));
-        if let Some(host) = host {
+        if let Some(host) = host.filter(|host| is_indicator_shaped(host)) {
             indicators.insert(host.window_id);
         }
     }
     indicators
+}
+
+fn is_indicator_shaped(window: &WindowDescription) -> bool {
+    window.layer == 0
+        && INDICATOR_WIDTH.contains(&window.bounds.width)
+        && INDICATOR_HEIGHT.contains(&window.bounds.height)
 }
 
 fn contains(outer: &WindowBounds, inner: &WindowBounds) -> bool {
@@ -1293,6 +1307,28 @@ mod tests {
             windows[2].clone(),
         ];
         assert!(sharing_indicators_in(&stray, |pid| pid == SERVICE).is_empty());
+    }
+
+    /// The service also hosts controls inside ordinary app windows (four on
+    /// the roster measured in #3910). A full-size host, or one off layer 0,
+    /// is not an indicator.
+    #[test]
+    fn a_full_size_or_accessory_host_is_not_a_sharing_indicator() {
+        const APP: i32 = 758;
+        const SERVICE: i32 = 900;
+        let full_size = [
+            sized(20, SERVICE, 103., 203., (14., 14.)),
+            sized(10870, APP, 0., 0., (800., 600.)),
+        ];
+        assert!(sharing_indicators_in(&full_size, |pid| pid == SERVICE).is_empty());
+        let accessory = [
+            sized(20, SERVICE, 103., 203., (14., 14.)),
+            WindowDescription {
+                layer: 3,
+                ..sized(10871, APP, 100., 200., (66., 20.))
+            },
+        ];
+        assert!(sharing_indicators_in(&accessory, |pid| pid == SERVICE).is_empty());
     }
 
     #[test]

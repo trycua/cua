@@ -1362,6 +1362,15 @@ fn cgevent_type_verified(
     is_terminal_target: bool,
     exact_keys_window: Option<u32>,
 ) -> anyhow::Result<(bool, Option<usize>)> {
+    // Every key press first checks that no sibling window holds the focus; a
+    // send stopped that way returns how many characters it posted.
+    let send = |text: &str, delay_ms: u64| match exact_keys_window {
+        Some(wid) => crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
+            !crate::input::skylight::sibling_window_focused(pid, wid)
+        }),
+        None => crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)
+            .map(|()| text.chars().count()),
+    };
     // Focus the target element so the keystrokes land in IT. Critical in
     // foreground mode: a freshly-fronted window's keyboard focus may be on the
     // search box or nowhere, so without this the text goes into the void (or the
@@ -1402,73 +1411,13 @@ fn cgevent_type_verified(
         // AppKit can install another first responder during the settle.
         confirm_key_focus()?;
     }
-    send_and_drain(
-        pid,
-        text,
-        delay_ms,
-        before,
-        element_ptr_and_idx,
-        window_id,
-        is_terminal_target,
-        exact_keys_window,
-        &confirm_key_focus,
-        None,
-    )
-}
-
-/// Send `text` to a target that already holds keyboard focus and wait for it
-/// to land. `confirm_key_focus` runs again before a partly taken batch is
-/// finished one key at a time. With `keep_typing`, every batch or paced key
-/// first asks it, and a send it stops is an error saying how much went out.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn send_and_drain(
-    pid: i32,
-    text: &str,
-    delay_ms: u64,
-    before: Option<&str>,
-    element_ptr_and_idx: Option<(usize, Option<usize>)>,
-    window_id: Option<u32>,
-    is_terminal_target: bool,
-    exact_keys_window: Option<u32>,
-    confirm_key_focus: &dyn Fn() -> anyhow::Result<()>,
-    keep_typing: Option<&dyn Fn() -> bool>,
-) -> anyhow::Result<(bool, Option<usize>)> {
-    // Every key press first checks that no sibling window holds the focus
-    // (and asks `keep_typing`); a send stopped that way returns how many
-    // characters it posted.
-    let may_send = || {
-        exact_keys_window
-            .is_none_or(|wid| !crate::input::skylight::sibling_window_focused(pid, wid))
-            && keep_typing.is_none_or(|keep| keep())
-    };
-    let send = |text: &str, delay_ms: u64| {
-        if exact_keys_window.is_some() || keep_typing.is_some() {
-            crate::input::keyboard::type_text_while(pid, text, delay_ms, &may_send)
-        } else {
-            crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)
-                .map(|()| text.chars().count())
-        }
-    };
-    // A stopped send: a sibling window took the focus, or `keep_typing`
-    // said the target no longer takes the keys.
-    let stopped = |delivered: usize, partial: bool| -> anyhow::Error {
-        let total = text.chars().count();
-        match exact_keys_window {
-            Some(wid)
-                if keep_typing.is_none()
-                    || crate::input::skylight::sibling_window_focused(pid, wid) =>
-            {
-                crate::input::skylight::sibling_focus_refusal(pid, wid, partial)
-            }
-            _ => anyhow::anyhow!(
-                "the target stopped holding keyboard focus after {delivered} of {total} \
-                 character(s), so typing stopped; it may hold part of the text"
-            ),
-        }
-    };
     let sent = send(text, delay_ms)?;
-    if sent < text.chars().count() && (exact_keys_window.is_some() || keep_typing.is_some()) {
-        return Err(stopped(sent, sent > 0));
+    if let Some(wid) = exact_keys_window.filter(|_| sent < text.chars().count()) {
+        return Err(crate::input::skylight::sibling_focus_refusal(
+            pid,
+            wid,
+            sent > 0,
+        ));
     }
     let batched = delay_ms == 0;
 
@@ -1504,9 +1453,10 @@ pub(super) fn send_and_drain(
             }
             let tail: String = text.chars().skip(done).collect();
             let sent = send(&tail, RETYPE_TAIL_DELAY_MS)?;
-            if sent < tail.chars().count() && (exact_keys_window.is_some() || keep_typing.is_some())
-            {
-                return Err(stopped(done + sent, true));
+            if let Some(wid) = exact_keys_window.filter(|_| sent < tail.chars().count()) {
+                return Err(crate::input::skylight::sibling_focus_refusal(
+                    pid, wid, true,
+                ));
             }
             let deadline = std::time::Instant::now() + DELIVERY_DRAIN_TIMEOUT;
             return Ok(await_typed_delivery(

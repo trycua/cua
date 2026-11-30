@@ -251,7 +251,7 @@ impl Tool for SetValueTool {
         // the write may take it once focused.
         let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
 
-        let (plan, fallback) = match resolve_write_plan(
+        let plan = match resolve_write_plan(
             &_mutation_lease,
             window_id,
             element_guard.clone(),
@@ -282,7 +282,7 @@ impl Tool for SetValueTool {
                 // next action for this app run while either is still in play.
                 tokio::task::spawn_blocking(move || {
                     let lease = _mutation_lease;
-                    let (plan, key_scope) = take_key_window(pid, window_id, plan, fallback)?;
+                    let key_scope = take_key_window(pid, window_id, &plan)?;
                     let outcome = set_value_blocking(
                         element_guard.as_ptr(),
                         element_index,
@@ -718,16 +718,13 @@ async fn resolve_write_plan(
     element_guard: crate::ax::snapshot::RetainedElement,
     value: &str,
     ax_echo_surface: bool,
-) -> Result<(WritePlan, Option<WritePlan>), ToolResult> {
+) -> Result<WritePlan, ToolResult> {
     let element_ptr = element_guard.as_ptr();
     if ax_echo_surface {
-        return Ok((
-            WritePlan::Unprovable(
-                "web content echoes an AXValue write through accessibility whether or not the \
-                 page took it"
-                    .to_owned(),
-            ),
-            None,
+        return Ok(WritePlan::Unprovable(
+            "web content echoes an AXValue write through accessibility whether or not the page \
+             took it"
+                .to_owned(),
         ));
     }
     let Ok((role, subrole, advertised)) = tokio::task::spawn_blocking(move || unsafe {
@@ -740,18 +737,15 @@ async fn resolve_write_plan(
     })
     .await
     else {
-        return Ok((
-            WritePlan::Blocked(
-                "the element stopped answering AX reads before the write".to_owned(),
-            ),
-            None,
+        return Ok(WritePlan::Blocked(
+            "the element stopped answering AX reads before the write".to_owned(),
         ));
     };
     let plan = write_plan(&role, &subrole, &advertised, value);
     if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
-        return Ok((plan, None));
+        return Ok(plan);
     }
-    let keys = lease
+    let Err(refusal) = lease
         .gate_again(
             window_id,
             Some(element_ptr),
@@ -759,44 +753,36 @@ async fn resolve_write_plan(
                 cua_driver_core::background_input::BackgroundAction::GenericKey,
             ),
         )
-        .await;
-    // The fallback is an AX action: it still needs the AX route's own gate,
-    // so a refusal that holds for both routes (target lost, screen locked)
-    // stands.
-    let fallback = match refused_keystroke_plan(&plan, &advertised) {
-        Some(fallback) => lease
-            .gate_again(
-                window_id,
-                Some(element_ptr),
-                cua_driver_core::background_input::BackgroundAction::AxSemantic,
-            )
-            .await
-            .ok()
-            .map(|()| fallback),
-        None => None,
+        .await
+    else {
+        return Ok(plan);
     };
-    match keys {
-        Ok(()) => Ok((plan, fallback)),
-        Err(refusal) => fallback.map(|fallback| (fallback, None)).ok_or(refusal),
-    }
+    let Some(fallback) = refused_keystroke_plan(&plan, &advertised) else {
+        return Err(refusal);
+    };
+    // The fallback is an AX action, gated last as its own route: a refusal
+    // that holds for both routes (target lost, screen locked) stands.
+    lease
+        .gate_again(
+            window_id,
+            Some(element_ptr),
+            cua_driver_core::background_input::BackgroundAction::AxSemantic,
+        )
+        .await?;
+    Ok(fallback)
 }
 
 /// Make `window_id` the app's key window for a keystroke plan, held until the
-/// returned scope drops. When it cannot be made key, the AX `fallback` runs
-/// instead, or the refusal stands.
+/// returned scope drops; a window that cannot be made key refuses the write.
 fn take_key_window(
     pid: i32,
     window_id: u32,
-    plan: WritePlan,
-    fallback: Option<WritePlan>,
-) -> Result<(WritePlan, Option<crate::input::skylight::WindowKeyScope>), ToolResult> {
+    plan: &WritePlan,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, ToolResult> {
     if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
-        return Ok((plan, None));
+        return Ok(None);
     }
-    match super::key_scope_or_refusal(pid, window_id) {
-        Ok(scope) => Ok((plan, scope)),
-        Err(refusal) => fallback.map(|fallback| (fallback, None)).ok_or(refusal),
-    }
+    super::key_scope_or_refusal(pid, window_id)
 }
 
 /// The write to make when the keystroke gate refused `plan`, or `None` when
@@ -831,6 +817,52 @@ fn focus_moved_off(pid: i32, element_ptr: usize) -> bool {
         CFRelease(focused as CFTypeRef);
         !same
     }
+}
+
+/// How long one typed character may take to show in the field.
+const KEY_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Type `value` into the focused field whose old text is selected, one
+/// character at a time. Each character goes out only while the field still
+/// takes the keys (checked without refocusing, which could collapse the
+/// selection) and only after the field shows everything typed before it, so a
+/// field that auto-advances or a slow app cannot pass the rest of the text to
+/// another control. Stops with an error naming how much went out.
+fn type_confirmed(
+    pid: i32,
+    element: AXUIElementRef,
+    element_ptr: usize,
+    window_id: u32,
+    value: &str,
+) -> anyhow::Result<(bool, Option<usize>)> {
+    let total = value.chars().count();
+    let mut typed = String::with_capacity(value.len());
+    for (sent, ch) in value.chars().enumerate() {
+        if !keys_reach(pid, element_ptr, window_id) {
+            anyhow::bail!(
+                "the field stopped holding keyboard focus after {sent} of {total} character(s), \
+                 so typing stopped; it may hold part of the text"
+            );
+        }
+        let mut key = [0u8; 4];
+        crate::input::keyboard::type_text_with_delay(pid, ch.encode_utf8(&mut key), 0)?;
+        typed.push(ch);
+        let deadline = std::time::Instant::now() + KEY_CONFIRM_TIMEOUT;
+        loop {
+            if unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(typed.as_str()) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "the field did not show character {} of {total} in time, so typing stopped; \
+                     it may hold part of the text",
+                    sent + 1
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    Ok((true, Some(total)))
 }
 
 /// Whether pid-routed keys would reach `element_ptr` now: it holds keyboard
@@ -1344,29 +1376,7 @@ fn retype_blocking(
         let after = unsafe { copy_string_attr(element, "AXValue") };
         (after.as_deref() == Some(""), Some(0))
     } else {
-        // The old text is selected: a refocus could collapse that selection,
-        // so every batch only re-checks that this field still holds focus (a
-        // field that auto-advanced would pass the rest to the next one).
-        let holds_focus = || crate::input::ax_actions::element_has_keyboard_focus(pid, element_ptr);
-        let still_focused = || {
-            if holds_focus() {
-                Ok(())
-            } else {
-                Err(crate::input::ax_actions::KeyFocusUnconfirmed.into())
-            }
-        };
-        super::type_text::send_and_drain(
-            pid,
-            value,
-            0,
-            Some(""),
-            Some((element_ptr, Some(element_index))),
-            Some(window_id),
-            false,
-            Some(window_id),
-            &still_focused,
-            Some(&holds_focus),
-        )?
+        type_confirmed(pid, element, element_ptr, window_id, value)?
     };
 
     // A field that auto-advanced or lost focus while typing would pass the

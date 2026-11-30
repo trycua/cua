@@ -242,39 +242,15 @@ mod tests {
         }
     }
 
+    /// The refusal itself is owned by the registry test
+    /// `desktop_background_pointer_input_refuses_before_platform_invocation`;
+    /// this one pins the combinations the guard must let through.
     #[test]
-    fn desktop_background_guard_refuses_desktop_click_and_scroll() {
+    fn desktop_background_guard_passes_other_combinations() {
         let desktop_background = json!({
             "scope": "desktop",
             "delivery_mode": "background"
         });
-        for (tool, message) in [
-            (
-                "click",
-                cua_driver_contract::ClickInput::DESKTOP_BACKGROUND_MESSAGE,
-            ),
-            (
-                "scroll",
-                cua_driver_contract::ScrollInput::DESKTOP_BACKGROUND_MESSAGE,
-            ),
-        ] {
-            let refusal = enforce_delivery_target(tool, &desktop_background).unwrap_err();
-            assert_eq!(refusal.is_error, Some(true), "{tool}");
-            assert_eq!(
-                refusal.structured_content,
-                Some(json!({
-                    "code": "background_unavailable",
-                    "effect": "refused",
-                    "suggestion": "Retry this action with delivery_mode:\"foreground\".",
-                    "escalation": {
-                        "recommended": "foreground",
-                        "reason": message,
-                    },
-                })),
-                "{tool}"
-            );
-        }
-
         for (tool, args) in [
             (
                 "click",

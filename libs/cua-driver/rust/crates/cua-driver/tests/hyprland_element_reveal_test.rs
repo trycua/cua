@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Live Hyprland regression: a background element click must reveal the
 //! agent-cursor overlay at the element's *proven output coordinates* (#3554).
 //!

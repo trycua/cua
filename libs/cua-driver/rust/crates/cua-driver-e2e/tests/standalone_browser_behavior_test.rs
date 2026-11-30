@@ -3602,19 +3602,16 @@ fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
             .expect("hide fixture endpoint file");
             *evidence = recording_evidence(fixture.driver.recording_dir());
             fixture.driver.start_behavior_recording();
-            run_with_background_oracles(&mut fixture, |fixture| {
-                let session = format!("helium-missing-active-port-{}", fixture.pid);
-                let started = fixture
-                    .driver
-                    .call("start_session", serde_json::json!({"session": session}));
-                assert!(!started.is_error(), "{}", started.raw);
-                let refused = fixture.driver.call(
-                    "browser_prepare",
-                    serde_json::json!({
-                        "pid": fixture.pid as i64, "window_id": fixture.window_id,
-                        "session": session, "strategy": {"kind": "existing_profile"}
-                    }),
-                );
+            let session = format!("helium-missing-active-port-{}", fixture.pid);
+            let started = fixture
+                .driver
+                .call("start_session", serde_json::json!({"session": session}));
+            assert!(!started.is_error(), "{}", started.raw);
+            let request = serde_json::json!({
+                "pid": fixture.pid as i64, "window_id": fixture.window_id,
+                "session": session, "strategy": {"kind": "existing_profile"}
+            });
+            let assert_missing_endpoint_refusal = |refused: &ToolResponse| {
                 assert_eq!(
                     refused.structured()["refusal"]["code"],
                     "browser_route_unavailable",
@@ -3626,6 +3623,32 @@ fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
                     "{}",
                     refused.raw
                 );
+            };
+            // On macOS an existing-profile attach on the user's Space runs only
+            // while the browser is in front, so prove the missing-endpoint
+            // refusal there before the background oracles start.
+            let foreground_refusal = cfg!(target_os = "macos").then(|| {
+                let raised = fixture.driver.call(
+                    "bring_to_front",
+                    serde_json::json!({ "pid": fixture.pid, "window_id": fixture.window_id }),
+                );
+                assert!(!raised.is_error(), "bring_to_front failed: {}", raised.raw);
+                let refused = fixture.driver.call("browser_prepare", request.clone());
+                assert_missing_endpoint_refusal(&refused);
+                refused
+            });
+            run_with_background_oracles(&mut fixture, |fixture| {
+                let refused = fixture.driver.call("browser_prepare", request.clone());
+                let refused = match foreground_refusal {
+                    Some(foreground) => {
+                        assert_same_space_background_refusal(&refused);
+                        foreground
+                    }
+                    None => {
+                        assert_missing_endpoint_refusal(&refused);
+                        refused
+                    }
+                };
                 wait_for_text(&fixture.server, "lbl-counter", "counter=0");
                 Observation::refused(
                     RefusalCode::BrowserRouteUnavailable,

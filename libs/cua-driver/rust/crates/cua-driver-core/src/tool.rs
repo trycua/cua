@@ -3364,7 +3364,10 @@ impl ToolRegistry {
         // link in it would carry a write or read past the manifest's
         // files.deny. Under a manifest, attest where every link in it leads.
         let mut resource = resource;
-        if context.capability_manifest().is_some() {
+        if context
+            .capability_manifest()
+            .is_some_and(|manifest| manifest.has_denied_paths())
+        {
             let directory = [
                 "canonical_destination_root",
                 "canonical_output_directory",
@@ -3636,16 +3639,21 @@ fn canonical_existing_directory(raw: &str) -> Result<String, ToolResult> {
 }
 
 /// Where every symbolic link under `directory` resolves, for a capability
-/// manifest to check against files.deny. A missing directory has none. A
-/// broken link is refused, since a later create through it could land
+/// manifest to check against files.deny. A link to a directory is walked
+/// too, so a link nested beyond it is found. A missing directory has none.
+/// A broken link is refused, since a later create through it could land
 /// anywhere.
 fn canonical_link_targets(directory: &Path) -> Result<Vec<String>, ToolResult> {
     let mut targets = Vec::new();
     if !directory.exists() {
         return Ok(targets);
     }
+    let mut visited = std::collections::HashSet::new();
     let mut pending = vec![directory.to_path_buf()];
     while let Some(current) = pending.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
         let entries = std::fs::read_dir(&current).map_err(|_| {
             protected_scope_refusal("a directory in the exact scope could not be read")
         })?;
@@ -3660,6 +3668,9 @@ fn canonical_link_targets(directory: &Path) -> Result<Vec<String>, ToolResult> {
                 let target = std::fs::canonicalize(entry.path()).map_err(|_| {
                     protected_scope_refusal("the exact directory contains a broken symbolic link")
                 })?;
+                if target.is_dir() {
+                    pending.push(target.clone());
+                }
                 targets.push(target.to_string_lossy().into_owned());
             } else if file_type.is_dir() {
                 pending.push(entry.path());
@@ -4723,6 +4734,30 @@ resources:
             .and_then(|value| value.pointer("/refusal/message"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|message| message.contains("files.deny")));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // A link nested beyond a directory link is found too.
+        std::fs::remove_file(turn.join("notes.txt")).unwrap();
+        let alias = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(denied.path().join("secret.txt"), alias.path().join("deep"))
+            .unwrap();
+        std::os::unix::fs::symlink(alias.path(), turn.join("alias")).unwrap();
+        let nested = registry
+            .invoke_with_context(
+                "replay_trajectory",
+                serde_json::json!({"dir": trajectory.path(), "delay_ms": 0}),
+                manifest_context(PermissionMode::Unrestricted, &manifest),
+            )
+            .await;
+        assert_eq!(
+            nested
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("bounded_resource_outside_manifest"),
+            "{nested:?}"
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 

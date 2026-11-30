@@ -100,6 +100,11 @@ impl SessionManifest {
         self.idle_timeout
     }
 
+    /// Whether `resources.files.deny` names any path.
+    pub fn has_denied_paths(&self) -> bool {
+        !self.denied_roots.is_empty()
+    }
+
     pub fn counts(&self) -> (usize, usize, usize) {
         (self.allow.len(), self.deny.len(), self.ask.len())
     }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Integration test against the CuaTestHarness.Wpf .NET 8 app.
 //!
 //! Pairs of test apps live under `libs/cua-driver/tests/fixtures/`. They
@@ -48,8 +51,16 @@ use cua_driver_testkit::e2e::{
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::{run_with_background_oracles, ForegroundSentinel};
 use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_MINIMIZE};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsIconic, SetCursorPos, SetWindowPos,
+    ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE,
+    WS_EX_TOPMOST,
+};
+
+#[path = "support/foreground_text_oracle.rs"]
+mod foreground_text_oracle;
+use foreground_text_oracle::{ascii_escape, normalize_line_endings, stable_text};
 
 // ── harness launcher ─────────────────────────────────────────────────────────
 
@@ -335,7 +346,81 @@ fn harness_wpf_query_projects_structured_elements() {
                 returned < total,
                 "query did not compact {returned}/{total} elements"
             );
+            assert_eq!(
+                response.structured()["elements_complete"].as_bool(),
+                Some(true),
+                "query projection must preserve the complete underlying UIA snapshot"
+            );
             let _ = element_token_by_id(&response, "btn-increment");
+
+            let bounded = driver.call(
+                "get_window_state",
+                serde_json::json!({
+                    "pid": pid as i64,
+                    "window_id": wid,
+                    "max_elements": 1,
+                    "include_screenshot": false
+                }),
+            );
+            assert!(
+                !bounded.is_error(),
+                "bounded snapshot failed: {}",
+                bounded.text()
+            );
+            assert_eq!(
+                bounded.structured()["elements_complete"].as_bool(),
+                Some(false),
+                "a bound that skips the WPF root's descendants must report an incomplete snapshot"
+            );
+
+            let shallow = driver.call(
+                "get_window_state",
+                serde_json::json!({
+                    "pid": pid as i64,
+                    "window_id": wid,
+                    "max_depth": 1,
+                    "include_screenshot": false
+                }),
+            );
+            assert!(
+                !shallow.is_error(),
+                "depth-bounded snapshot failed: {}",
+                shallow.text()
+            );
+            assert_eq!(
+                shallow.structured()["elements_complete"].as_bool(),
+                Some(false),
+                "a depth bound that skips WPF descendants must report an incomplete snapshot"
+            );
+
+            let verified = driver.call(
+                "verify_state",
+                serde_json::json!({
+                    "pid": pid as i64,
+                    "window_id": wid,
+                    "expect": [{"element": {
+                        "selector": {"label_contains": "__cua_missing_completeness_probe__"},
+                        "exists": true
+                    }}],
+                    "timeout_ms": 0,
+                    "stable_samples": 1,
+                    "include_screenshot": false
+                }),
+            );
+            assert!(
+                !verified.is_error(),
+                "verification failed: {}",
+                verified.text()
+            );
+            assert_eq!(
+                verified.structured()["status"],
+                "unknown",
+                "a structured projection that omits display-only nodes cannot prove absence"
+            );
+            assert_eq!(
+                verified.structured()["predicates"][0]["unknown_reason"],
+                "observation_unavailable"
+            );
             Observation::delivered(vec![OracleKind::AxState], Evidence::default())
         },
     );
@@ -698,6 +783,12 @@ fn harness_wpf_left_click_px_background() {
                 .expect("native screenshot width")
                 > small_width
         );
+        // Snapshots belong to the session that read them, so the driver's own
+        // frame and zoom stay valid after another client reads the window. A
+        // third client that never read it holds no frame and must be refused.
+        let mut stranger = driver
+            .spawn_peer_unrecorded()
+            .expect("start a client that has not read the window");
         for (tool, args) in [
             (
                 "double_click",
@@ -712,7 +803,7 @@ fn harness_wpf_left_click_px_background() {
                 serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":x,"from_y":y,"to_x":x+1.0,"to_y":y+1.0,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
             ),
         ] {
-            let stale = driver.call(tool, args);
+            let stale = stranger.call(tool, args);
             assert_eq!(stale.structured()["code"], "screenshot_context_missing");
         }
         for (tool, args) in [
@@ -725,10 +816,10 @@ fn harness_wpf_left_click_px_background() {
                 serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":1.0,"from_y":1.0,"to_x":2.0,"to_y":2.0,"from_zoom":true,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
             ),
         ] {
-            let stale = driver.call(tool, args);
+            let stale = stranger.call(tool, args);
             assert_eq!(stale.structured()["code"], "zoom_context_missing");
         }
-        let stale = driver.call(
+        let stale = stranger.call(
             "click",
             serde_json::json!({
                 "pid": pid as i64, "window_id": wid,
@@ -849,6 +940,151 @@ fn harness_wpf_type_text() {
 
 #[test]
 #[ignore]
+fn harness_wpf_type_text_foreground_single_line_application_state() {
+    const TEXT: &str = "FOREGROUND-SINGLE-19 \u{4e2d}\u{6587} 12345 \u{1f642}";
+
+    let mut case = native_foreground_case(
+        "wpf",
+        "type_text",
+        Targeting::Ax,
+        DriverRoute::WindowsSendInput,
+    );
+    case.cell_id.push_str("-single-line-state");
+    let cell_id = case.cell_id.clone();
+
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("create isolated WPF state directory");
+        let state_path = state_dir.path().join("fixture-state.json");
+        let mut driver = McpDriver::spawn_named(&cell_id)
+            .expect("required source-built Windows driver did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+
+        let pid = launch_harness_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WPF harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WPF")
+            .expect("WPF main window not found");
+        assert_eq!(stable_text(&state_path, "txt-input"), "");
+
+        let snap = snapshot(&mut driver, pid, wid);
+        let idx = ax::element_index_by_id(snap.tree_text(), "txt-input")
+            .expect("txt-input not in WPF snapshot");
+        driver.start_behavior_recording();
+        let response = driver.call(
+            "type_text",
+            serde_json::json!({
+                "pid": pid as i64,
+                "window_id": wid,
+                "element_token": snap.element_token(idx),
+                "text": TEXT,
+                "delivery_mode": "foreground"
+            }),
+        );
+        assert!(
+            !response.is_error(),
+            "foreground type_text failed: {}",
+            response.text()
+        );
+        assert_eq!(response.structured()["route"], "global_input");
+        assert_eq!(stable_text(&state_path, "txt-input"), TEXT);
+        assert_eq!(stable_text(&state_path, "txt-deferred-input"), "");
+
+        drop(driver);
+        Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_wpf_type_text_multiline_application_state() {
+    const TEXT: &str = concat!(
+        "\n",
+        "CUA-MULTILINE-START\n",
+        "ASCII-LF-A-31\nASCII-LF-B-47\n",
+        "ASCII-CRLF-A-52\r\nASCII-CRLF-B-68\n",
+        "ASCII-CR-A-13\rASCII-CR-B-24\n",
+        "\u{8f66}\u{6b21} G7391\r\n",
+        "\u{4e2d}\u{6587} 12345\n",
+        "EMPTY-A-17\n\n\nEMPTY-B-29\n",
+        "EMOJI-A \u{1f642} 123\r\n",
+        "EMOJI-B \u{1f680} 456\n",
+        "CUA-MULTILINE-END\n"
+    );
+
+    let mut case = native_foreground_case(
+        "wpf",
+        "type_text",
+        Targeting::Ax,
+        DriverRoute::WindowsSendInput,
+    );
+    case.cell_id.push_str("-multiline");
+    let cell_id = case.cell_id.clone();
+
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("create isolated WPF state directory");
+        let state_path = state_dir.path().join("fixture-state.json");
+        let mut driver = McpDriver::spawn_named(&cell_id)
+            .expect("required source-built Windows driver did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+
+        let pid = launch_harness_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WPF harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WPF")
+            .expect("WPF main window not found");
+        assert_eq!(
+            stable_text(&state_path, "txt-multiline-input"),
+            "",
+            "multiline fixture must start blank"
+        );
+
+        let snap = snapshot(&mut driver, pid, wid);
+        let idx = ax::element_index_by_id(snap.tree_text(), "txt-multiline-input")
+            .expect("txt-multiline-input not in WPF snapshot");
+        driver.start_behavior_recording();
+        let response = driver.call(
+            "type_text",
+            serde_json::json!({
+                "pid": pid as i64,
+                "window_id": wid,
+                "element_token": snap.element_token(idx),
+                "text": TEXT,
+                "delivery_mode": "foreground"
+            }),
+        );
+        assert!(
+            !response.is_error(),
+            "WPF foreground multiline type_text failed: {}",
+            response.text()
+        );
+        assert_eq!(
+            response.structured()["route"],
+            "global_input",
+            "foreground multiline input must use SendInput: {}",
+            response.structured()
+        );
+
+        let actual = stable_text(&state_path, "txt-multiline-input");
+        assert_eq!(
+            normalize_line_endings(&actual),
+            normalize_line_endings(TEXT),
+            "WPF app-owned multiline state differs; actual={} expected={}",
+            ascii_escape(&actual),
+            ascii_escape(TEXT)
+        );
+        assert_eq!(
+            stable_text(&state_path, "txt-deferred-input"),
+            "",
+            "foreground multiline input leaked to the startup-focused decoy"
+        );
+
+        drop(driver);
+        Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+    });
+}
+
+#[test]
+#[ignore]
 fn harness_wpf_set_value() {
     execute_case(
         background_case("set_value", DriverRoute::UiaValue),
@@ -960,44 +1196,102 @@ fn focus_harness(driver: &mut McpDriver, pid: u32, wid: u64) {
 #[test]
 #[ignore]
 fn harness_wpf_right_click() {
-    run_foreground_case(
-        "right_click",
-        Targeting::Ax,
-        DriverRoute::WindowsSendInput,
-        Vec::new(),
-        |pid, wid, driver| {
-            focus_harness(driver, pid, wid);
-            let snap = snapshot(driver, pid, wid);
-            let idx = ax::element_index_by_id(snap.text(), "border-click-target")
-                .expect("border-click-target not in snapshot");
-            // Same delivery_mode:foreground rationale as type_text — PostMessage
-            // WM_RBUTTONDOWN doesn't always reach WPF's MouseRightButtonDown
-            // routed-event chain (intermittent in batch runs).
-            let resp = driver.call(
-                "right_click",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": wid, "element_token": snap.element_token(idx),
-                    "delivery_mode": "foreground"
-                }),
-            );
-            println!("right_click: {}", resp.text());
-            std::thread::sleep(Duration::from_millis(400));
+    for targeting in [Targeting::Ax, Targeting::Px] {
+        run_foreground_case(
+            "right_click",
+            targeting,
+            DriverRoute::WindowsSendInput,
+            Vec::new(),
+            |pid, wid, driver| {
+                focus_harness(driver, pid, wid);
+                for (click_count, modifiers, expected) in
+                    [(1, vec!["shift"], "Shift"), (2, Vec::new(), "None")]
+                {
+                    let snap = snapshot(driver, pid, wid);
+                    assert!(!snap.is_error(), "snapshot failed: {}", snap.text());
+                    let mut args = serde_json::json!({
+                        "pid": pid as i64, "window_id": wid, "modifier": modifiers
+                    });
+                    if targeting == Targeting::Ax {
+                        args["element_token"] =
+                            serde_json::json!(element_token_by_id(&snap, "border-click-target"));
+                    } else {
+                        let (x, y) = pixel_center(
+                            &snap,
+                            "border-click-target",
+                            window_bounds(driver, pid, wid),
+                        );
+                        args["x"] = serde_json::json!(x);
+                        args["y"] = serde_json::json!(y);
+                    }
 
-            let post = snapshot(driver, pid, wid);
-            let text = post.text();
-            let action_lines: Vec<&str> = text
-                .lines()
-                .filter(|l| l.contains("last_action=") || l.contains("clicks="))
-                .collect();
-            assert!(
-                text.contains("last_action=right_click"),
-                "right_click handler did not fire. Action/click lines: {:?}",
-                action_lines
-            );
-            println!("✅ harness_wpf_right_click: last_action=right_click");
-            Vec::new()
-        },
-    );
+                    if click_count == 1 {
+                        let refused = driver.call("right_click", args.clone());
+                        assert_eq!(
+                            refused.structured()["code"],
+                            "background_unavailable",
+                            "background modified right-click returned the wrong refusal: {}",
+                            refused.text()
+                        );
+                        assert!(refused.is_error());
+                        let after_refusal = snapshot(driver, pid, wid);
+                        assert!(
+                            after_refusal.text().contains("last_action=none"),
+                            "refused right-click reached the fixture: {}",
+                            after_refusal.text()
+                        );
+                        // The readback replaces the snapshot, so renew the token.
+                        if targeting == Targeting::Ax {
+                            args["element_token"] = serde_json::json!(element_token_by_id(
+                                &after_refusal,
+                                "border-click-target"
+                            ));
+                        }
+                    }
+                    let mut window_rect = RECT::default();
+                    unsafe {
+                        GetWindowRect(HWND(wid as *mut _), &mut window_rect)
+                            .expect("read harness bounds");
+                        SetCursorPos(window_rect.left + 10, window_rect.top + 10)
+                            .expect("place cursor away from right-click target");
+                    }
+                    let mut cursor_before = POINT::default();
+                    unsafe { GetCursorPos(&mut cursor_before) }.expect("read cursor before click");
+                    args["delivery_mode"] = serde_json::json!("foreground");
+                    let response = driver.call("right_click", args);
+                    assert!(
+                        !response.is_error(),
+                        "foreground right-click failed: {}",
+                        response.text()
+                    );
+                    let mut cursor_after = POINT::default();
+                    unsafe { GetCursorPos(&mut cursor_after) }.expect("read cursor after click");
+                    assert_eq!(
+                        (cursor_after.x, cursor_after.y),
+                        (cursor_before.x, cursor_before.y),
+                        "foreground right click left the real cursor at the target"
+                    );
+                    let expected = format!(
+                        "last_action=right_click modifiers={expected} right_clicks={click_count}"
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        let post = snapshot(driver, pid, wid);
+                        if post.text().contains(&expected) {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "right-click did not preserve/release modifiers: expected {expected:?}, got {}",
+                            post.text()
+                        );
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                Vec::new()
+            },
+        );
+    }
 }
 
 #[test]
@@ -1044,59 +1338,335 @@ fn harness_wpf_double_click() {
     );
 }
 
+fn keyboard_fixture_state(path: &std::path::Path) -> serde_json::Value {
+    let body = std::fs::read(path).expect("native keyboard fixture state");
+    serde_json::from_slice(&body).expect("native keyboard fixture JSON")
+}
+
+fn run_native_keyboard_case(
+    case: CaseSpec,
+    test: impl FnOnce(u32, u64, &std::path::Path, &mut McpDriver) -> Observation,
+) {
+    let label = case.cell_id.clone();
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("keyboard fixture state directory");
+        let state_path = state_dir.path().join("keyboard.json");
+        let mut driver = McpDriver::spawn_named(&label).expect("source-built driver");
+        let mut command = Command::new(harness_exe());
+        command
+            .arg("--winforms-keyboard")
+            .env("CUA_E2E_FIXTURE_STATE_PATH", &state_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let app = spawn_in_job(&mut command).expect("native keyboard fixture");
+        let pid = app.id();
+        driver.reaper().push(app);
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WinForms Keyboard")
+            .expect("native keyboard window");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(body) = std::fs::read(&state_path) {
+                if let Ok(state) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if state["decoy_focused"] == true {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native keyboard fixture must start on the decoy"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        *evidence = recording_evidence(driver.recording_dir());
+        test(pid, wid, &state_path, &mut driver)
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_winforms_background_element_key_preserves_focus() {
+    let case = native_background_case(
+        "winforms",
+        "press_key",
+        Targeting::Ax,
+        DriverRoute::PostMessage,
+    );
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let token = element_token_by_id(&snap, "key-target");
+        let (response, passed) = observe_background(driver, pid, wid, |driver| {
+            // Measure the complete call while the sentinel is alive, not its
+            // teardown (closing the foreground sentinel can activate the target).
+            let before = keyboard_fixture_state(state_path);
+            let response = driver.call(
+                "press_key",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": token,
+                    "key": "f6", "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "native background key: {}",
+                response.text()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = keyboard_fixture_state(state_path);
+                if state["target_up"] == 1 {
+                    println!("native background key before={before} after={state}");
+                    assert_eq!(state["target_down"], 1);
+                    assert_eq!(state["decoy_down"], 0, "key reached the wrong control");
+                    assert_eq!(state["last_key"], "F6");
+                    assert_eq!(state["last_modifiers"], "None");
+                    assert_eq!(state["focus_changes"], before["focus_changes"]);
+                    assert_eq!(state["target_focused"], before["target_focused"]);
+                    assert_eq!(state["decoy_focused"], before["decoy_focused"]);
+                    assert_eq!(
+                        state["activations"], before["activations"],
+                        "target activated during background key"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "key did not reach exact native control: {state}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            // An unmappable printable character uses the Unicode fallback,
+            // which must keep the admitted HWND rather than the focused decoy.
+            let response = driver.call(
+                "press_key",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": token,
+                    "key": "😀", "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "native background Unicode key: {}",
+                response.text()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = keyboard_fixture_state(state_path);
+                if state["target_text"] == "😀" {
+                    assert_eq!(state["decoy_text"], before["decoy_text"]);
+                    assert_eq!(state["target_down"], 1);
+                    assert_eq!(state["target_up"], 1);
+                    assert_eq!(state["decoy_down"], 0);
+                    assert_eq!(state["focus_changes"], before["focus_changes"]);
+                    assert_eq!(state["target_focused"], before["target_focused"]);
+                    assert_eq!(state["decoy_focused"], before["decoy_focused"]);
+                    assert_eq!(state["activations"], before["activations"]);
+                    println!("native background Unicode key after={state}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Unicode key did not reach exact native control: {state}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            response
+        });
+        assert_eq!(response.structured()["route"], "synthetic_events");
+        delivered_with_fixture_state(passed)
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_winforms_background_windowless_key_refuses_without_focus() {
+    let mut case = native_background_case(
+        "winforms",
+        "press_key",
+        Targeting::Ax,
+        DriverRoute::PostMessage,
+    )
+    .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
+    case.cell_id = "windows-winforms-windowless-press-key-ax-background".into();
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let index = ax::element_index_containing(snap.text(), "\"Key link\"")
+            .unwrap_or_else(|| panic!("windowless link not in snapshot: {}", snap.text()));
+        let (response, mut passed) = observe_background(driver, pid, wid, |driver| {
+            let before = keyboard_fixture_state(state_path);
+            let response = driver.call(
+                "press_key",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": snap.element_token(index),
+                    "key": "space", "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                response.is_error(),
+                "windowless key unexpectedly succeeded: {}",
+                response.text()
+            );
+            assert_eq!(response.structured()["code"], "background_unavailable");
+            let after = keyboard_fixture_state(state_path);
+            assert_eq!(after, before, "refusal changed keyboard fixture state");
+            response
+        });
+        passed.push(OracleKind::FixtureState);
+        Observation::refused(
+            RefusalCode::BackgroundUnavailable,
+            passed,
+            response.text(),
+            Evidence::default(),
+        )
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_winforms_foreground_element_key_reaches_exact_control() {
+    let case = native_foreground_case(
+        "winforms",
+        "press_key",
+        Targeting::Ax,
+        DriverRoute::WindowsSendInput,
+    );
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let token = element_token_by_id(&snap, "key-target");
+        let sentinel = ForegroundSentinel::launch(driver);
+        sentinel
+            .assert_background_posture(TargetWindow {
+                pid,
+                native_id: wid,
+            })
+            .expect("foreground key fixture must start behind sentinel");
+        driver.start_behavior_recording();
+        // A character key can become VK_PROCESSKEY under an active IME.
+        // Verify native routing with F6 without changing host input-method state.
+        let response = driver.call(
+            "press_key",
+            serde_json::json!({
+                "pid": pid, "window_id": wid, "element_token": token,
+                "key": "f6", "delivery_mode": "foreground"
+            }),
+        );
+        assert!(
+            !response.is_error(),
+            "foreground native key: {}",
+            response.text()
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = keyboard_fixture_state(state_path);
+            if state["target_up_by_key"]["F6"] == 1 {
+                // Foreground activation may emit VK_NONAME, and the input drain
+                // sentinel follows the key (WinForms reports its unassigned VK
+                // as Keys.None), so the last key is not the requested one.
+                // Retain all receipts in the fixture, but verify exactly the
+                // requested key here.
+                assert_eq!(state["target_down_by_key"]["F6"], 1);
+                assert_eq!(
+                    state["decoy_down_by_key"]["F6"].as_u64().unwrap_or(0),
+                    0,
+                    "foreground key reached decoy"
+                );
+                assert_eq!(state["target_modifiers_by_key"]["F6"], "None");
+                break;
+            }
+            assert!(Instant::now() < deadline, "foreground key missing: {state}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        delivered_with_fixture_state(Vec::new())
+    });
+}
+
 #[test]
 #[ignore]
 fn harness_wpf_press_key_accelerator() {
     // WPF's InputManager ignores posted key messages while another native
     // window owns foreground, even for an unmodified F5 binding. The driver
     // must refuse before posting instead of returning an unverifiable success.
-    execute_case(
+    run_accelerator_case(
         background_case("keyboard", DriverRoute::PostMessage)
             .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]),
-        |evidence| {
-            with_named_session("windows-wpf-keyboard-ax-background", |pid, wid, driver| {
-                *evidence = recording_evidence(driver.recording_dir());
-                let (response, mut passed) = observe_background(driver, pid, wid, |driver| {
-                    driver.call(
-                        "press_key",
-                        serde_json::json!({
-                            "pid": pid as i64, "window_id": wid, "key": "f5",
-                            "delivery_mode": "background"
-                        }),
-                    )
-                });
-                assert!(
-                    response.is_error(),
-                    "WPF background press_key unexpectedly reported delivery: {}",
-                    response.text()
-                );
-                let code = response.structured()["code"]
-                    .as_str()
-                    .and_then(RefusalCode::from_driver_code)
-                    .expect("WPF background key refusal needs a structured code");
-                let post = snapshot(driver, pid, wid);
-                assert!(
-                    post.text().contains("accel_fired=0"),
-                    "refused WPF key mutated fixture state: {}",
-                    post.text().chars().take(500).collect::<String>()
-                );
-                passed.push(OracleKind::FixtureState);
-                Observation::refused(code, passed, response.text(), Evidence::default())
-            })
-            .expect("required WPF session did not start")
+        |pid, wid, state_path, driver| {
+            let (response, mut passed) = observe_background(driver, pid, wid, |driver| {
+                driver.call(
+                    "press_key",
+                    serde_json::json!({
+                        "pid": pid as i64, "window_id": wid, "key": "f5",
+                        "delivery_mode": "background"
+                    }),
+                )
+            });
+            assert!(
+                response.is_error(),
+                "WPF background press_key unexpectedly reported delivery: {}",
+                response.text()
+            );
+            let code = response.structured()["code"]
+                .as_str()
+                .and_then(RefusalCode::from_driver_code)
+                .expect("WPF background key refusal needs a structured code");
+            assert_eq!(
+                stable_text(state_path, "lbl-accel-count"),
+                "accel_fired=0",
+                "refused WPF key changed the fixture accelerator count"
+            );
+            passed.push(OracleKind::FixtureState);
+            Observation::refused(code, passed, response.text(), Evidence::default())
         },
     );
+}
+
+fn run_accelerator_case(
+    case: CaseSpec,
+    test: impl FnOnce(u32, u64, &std::path::Path, &mut McpDriver) -> Observation,
+) {
+    let cell_id = case.cell_id.clone();
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("accelerator fixture state directory");
+        let state_path = state_dir.path().join("fixture-state.json");
+        let mut driver = McpDriver::spawn_named(&cell_id)
+            .expect("required source-built Windows driver did not start");
+        driver.set_behavior_recording_state_timeout_ms(5_000);
+        *evidence = recording_evidence(driver.recording_dir());
+        let pid = launch_harness_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WPF harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WPF")
+            .expect("WPF main window not found");
+        assert_eq!(
+            stable_text(&state_path, "lbl-accel-count"),
+            "accel_fired=0",
+            "accelerator fixture must start at zero"
+        );
+        if let Some(dir) = driver.recording_dir() {
+            std::fs::copy(&state_path, dir.join("fixture-before.json"))
+                .expect("persist accelerator fixture baseline");
+        }
+        let observed = test(pid, wid, &state_path, &mut driver);
+        if let Some(dir) = driver.recording_dir() {
+            std::fs::copy(&state_path, dir.join("fixture-after.json"))
+                .expect("persist accelerator fixture result");
+        }
+        observed
+    });
 }
 
 #[test]
 #[ignore]
 fn harness_wpf_press_key_letter_accelerator() {
-    run_foreground_case(
-        "press_key",
-        Targeting::Ax,
-        DriverRoute::WindowsSendInput,
-        Vec::new(),
-        |pid, wid, driver| {
+    run_accelerator_case(
+        native_foreground_case(
+            "wpf",
+            "press_key",
+            Targeting::Ax,
+            DriverRoute::WindowsSendInput,
+        ),
+        |pid, wid, state_path, driver| {
             focus_harness(driver, pid, wid);
             let response = driver.call(
                 "press_key",
@@ -1113,14 +1683,12 @@ fn harness_wpf_press_key_letter_accelerator() {
                 "WPF foreground letter press_key failed: {}",
                 response.text()
             );
-            std::thread::sleep(Duration::from_millis(300));
-            let post = snapshot(driver, pid, wid);
-            assert!(
-                post.text().contains("accel_fired=1"),
-                "WPF letter press_key did not fire Ctrl+Shift+H: {}",
-                snapshot_lines_containing(post.text(), &["accel_fired"])
+            assert_eq!(
+                stable_text(state_path, "lbl-accel-count"),
+                "accel_fired=1",
+                "WPF letter press_key did not fire Ctrl+Shift+H"
             );
-            Vec::new()
+            delivered_with_fixture_state(Vec::new())
         },
     );
 }
@@ -1486,10 +2054,7 @@ fn harness_wpf_slider_drag() {
             );
             let msg = resp.text();
             println!("drag slider (foreground): {msg}");
-            assert!(
-                msg.starts_with("✅"),
-                "drag tool returned non-success: {msg}"
-            );
+            assert!(!resp.is_error(), "drag tool returned an error: {msg}");
             std::thread::sleep(Duration::from_millis(500));
 
             let post = snapshot(driver, pid, wid);
@@ -1506,6 +2071,93 @@ fn harness_wpf_slider_drag() {
                     .join(" / ")
             );
             println!("✅ harness_wpf_slider_drag: thumb tracked via SendInput drag");
+            Vec::new()
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_wpf_slider_drag_holds_modifier() {
+    // A foreground drag holds `modifier` keys through SendInput from press to
+    // release. The fixture records WPF's Keyboard.Modifiers (live GetKeyState)
+    // on each thumb move, and a plain F5 afterwards still matches its
+    // unmodified binding, so Ctrl was released rather than latched. The drag
+    // grabs the thumb itself, which at value 0 spans from the slider's left
+    // edge to the IncreaseLarge track button; a press on the track would only
+    // step the value.
+    run_foreground_case(
+        "slider_drag_modifier",
+        Targeting::Px,
+        DriverRoute::WindowsSendInput,
+        Vec::new(),
+        |pid, wid, driver| {
+            focus_harness(driver, pid, wid);
+            let pre = snapshot(driver, pid, wid);
+            assert!(
+                pre.text().contains("slider_value=0") && pre.text().contains("accel_fired=0"),
+                "fixture did not start at slider_value=0 and accel_fired=0"
+            );
+            let bounds = window_bounds(driver, pid, wid);
+            let (x, y, width, height) = pixel_frame(&pre, "sld-value", bounds);
+            let (track_x, ..) = pixel_frame(&pre, "IncreaseLarge", bounds);
+
+            let drag = driver.call(
+                "drag",
+                serde_json::json!({
+                    "pid": pid as i64, "window_id": wid,
+                    "from_x": (x + track_x) / 2.0, "from_y": y + height / 2.0,
+                    "to_x": x + width * 0.75, "to_y": y + height / 2.0,
+                    "duration_ms": 700, "steps": 40,
+                    "modifier": ["ctrl"],
+                    "delivery_mode": "foreground"
+                }),
+            );
+            assert!(
+                !drag.is_error(),
+                "modified foreground drag failed: {}",
+                drag.text()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let post = snapshot(driver, pid, wid);
+                let line = fixture_state_line(post.text(), "slider_value=");
+                // The suffix appears only once the thumb moves; a value past
+                // the first steps shows the thumb followed the pointer.
+                let value = line
+                    .split("slider_value=")
+                    .nth(1)
+                    .and_then(|rest| rest.split(' ').next())
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0);
+                if value >= 50 && line.contains("modifiers=Control") {
+                    println!("drag with ctrl observed: {}", line.trim());
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "WPF did not observe a thumb drag with Ctrl: {line}; tool said: {}",
+                    drag.text()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            let key = driver.call(
+                "press_key",
+                serde_json::json!({
+                    "pid": pid as i64, "window_id": wid, "key": "f5",
+                    "delivery_mode": "foreground"
+                }),
+            );
+            assert!(!key.is_error(), "post-drag plain F5 failed: {}", key.text());
+            std::thread::sleep(Duration::from_millis(300));
+            let post = snapshot(driver, pid, wid);
+            assert!(
+                post.text().contains("accel_fired=1"),
+                "plain F5 did not match after the modified drag; Ctrl may be latched: {}",
+                snapshot_lines_containing(post.text(), &["accel_fired"])
+            );
+            println!("✅ harness_wpf_slider_drag_holds_modifier: Ctrl held, then released");
             Vec::new()
         },
     );
@@ -1557,6 +2209,121 @@ fn harness_wpf_slider_drag_background_refusal() {
         passed.push(OracleKind::FixtureState);
         Observation::refused(
             RefusalCode::BackgroundUnavailable,
+            passed,
+            response.text(),
+            Evidence::default(),
+        )
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_wpf_slider_drag_foreground_under_topmost_cover_refuses_without_leak() {
+    // A foreground drag is coordinate-routed SendInput, so Windows delivers it
+    // to whatever window owns the start point. Cover the harness with an
+    // always-on-top sentinel: activating the harness cannot bring it above
+    // that cover, so the drag must refuse with foreground_unavailable before
+    // the button goes down. Previously the z-order-only raise could fail and
+    // the whole stroke landed in the cover while the tool reported "Sent drag".
+    let mut case = native_foreground_case(
+        "wpf",
+        "slider_drag_topmost_cover",
+        Targeting::Px,
+        DriverRoute::WindowsSendInput,
+    )
+    .expecting_refusal(vec![RefusalCode::ForegroundUnavailable]);
+    case.oracles.push(OracleKind::NoLeakedInput);
+    case.oracles.sort();
+    case.oracles.dedup();
+    run_case(case, |pid, wid, driver| {
+        let before = snapshot(driver, pid, wid);
+        let before_value = fixture_state_line(before.text(), "slider_value=").to_owned();
+        let (x, y, width, height) =
+            pixel_frame(&before, "sld-value", window_bounds(driver, pid, wid));
+
+        let sentinel = ForegroundSentinel::launch(driver);
+        // The sentinel's setup goes through bring_to_front, which leaves it
+        // non-topmost. Pin it above every normal window so activation of the
+        // harness cannot uncover the slider, and prove the pin took effect.
+        let cover = HWND(sentinel.target().native_id as usize as *mut _);
+        unsafe {
+            SetWindowPos(
+                cover,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .expect("pin the sentinel above normal windows");
+            assert_ne!(
+                GetWindowLongPtrW(cover, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0,
+                0,
+                "the sentinel did not become topmost"
+            );
+        }
+        sentinel
+            .assert_background_posture(TargetWindow {
+                pid,
+                native_id: wid,
+            })
+            .expect("the sentinel must cover the harness before the drag");
+        driver.start_behavior_recording();
+        let response = driver.call(
+            "drag",
+            serde_json::json!({
+                "pid": pid as i64, "window_id": wid,
+                "from_x": x + width * 0.05, "from_y": y + height / 2.0,
+                "to_x": x + width * 0.90, "to_y": y + height / 2.0,
+                "duration_ms": 700, "steps": 40,
+                "delivery_mode": "foreground"
+            }),
+        );
+        // Activating the harness may take focus from the sentinel; that is part
+        // of a foreground attempt, so only the leaked-input oracle applies. A
+        // silent journal proves nothing unless the sentinel was still alive.
+        let (sentinel_passed, violations) = sentinel.observe();
+        assert!(
+            !violations
+                .iter()
+                .any(|violation| violation.contains("heartbeat stopped")),
+            "the sentinel stopped journaling, so its leak oracle is void: {violations:?}"
+        );
+        let leaked = violations
+            .iter()
+            .filter(|violation| violation.contains("received input events"))
+            .collect::<Vec<_>>();
+        assert!(
+            leaked.is_empty(),
+            "foreground drag leaked into the covering window: {leaked:?}; tool said: {}",
+            response.text()
+        );
+        assert!(
+            response.is_error(),
+            "foreground drag under a topmost cover reported delivery: {}",
+            response.text()
+        );
+        assert_eq!(
+            response.structured()["code"].as_str(),
+            Some("foreground_unavailable"),
+            "foreground drag under a topmost cover returned the wrong refusal: {}",
+            response.text()
+        );
+
+        std::thread::sleep(Duration::from_millis(200));
+        let after = snapshot(driver, pid, wid);
+        assert_eq!(
+            fixture_state_line(after.text(), "slider_value="),
+            before_value,
+            "refused foreground drag changed the slider value"
+        );
+        let mut passed = vec![OracleKind::FixtureState];
+        if sentinel_passed.contains(&OracleKind::NoLeakedInput) {
+            passed.push(OracleKind::NoLeakedInput);
+        }
+        Observation::refused(
+            RefusalCode::ForegroundUnavailable,
             passed,
             response.text(),
             Evidence::default(),

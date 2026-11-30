@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Stdio MCP adapters for direct SDK-owned and service-owned runtimes.
 //!
 //! The client side always sees a normal stdio server. Depending on platform
@@ -203,7 +206,7 @@ pub async fn run_proxy(socket_path: String) -> anyhow::Result<()> {
     if !is_daemon_listening(&socket_path) {
         anyhow::bail!(
             "cua-driver-rs daemon not reachable on {socket_path}. Start it \
-             with `open -n -g -a CuaDriver --args serve` and retry."
+             with `cua-driver permissions grant` and retry."
         );
     }
     // A selected service may outlive the CLI package that launched this
@@ -426,7 +429,7 @@ where
 }
 
 fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
-    if name == "type_text_chars" {
+    if name == "type_text_chars" || cua_driver_core::tool::renamed_tool(name).is_some() {
         return true;
     }
     cached_tools_list
@@ -471,113 +474,51 @@ async fn run_control_connection(
         }
     };
 
-    #[cfg(unix)]
+    // Retry the connect briefly: the daemon may still be starting, or be
+    // creating its next pipe instance.
+    let mut stream = match cua_driver_core::ipc::LocalIpcStream::connect(
+        &socket_path,
+        cua_driver_core::ipc::ConnectPolicy::STARTUP,
+    )
+    .await
     {
-        use tokio::net::UnixStream;
-        // Retry the connect briefly — the daemon may still be spinning up
-        // (mirrors the windows pipe-open retry below). The is_daemon_listening
-        // precheck makes the window tiny, but keep both paths symmetric.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let mut stream = loop {
-            match UnixStream::connect(&socket_path).await {
-                Ok(s) => break s,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Err(e) => {
-                    debug!(session_id = %session_id, "control connect failed (daemon starting?): {e}");
-                    return;
-                }
-            }
-        };
-        if let Err(e) = stream.write_all(line.as_bytes()).await {
-            debug!("control connection: write session_begin failed: {e}");
+        Ok(stream) => stream,
+        Err(e) => {
+            debug!(session_id = %session_id, "control connect failed (daemon starting?): {e}");
             return;
         }
-        let _ = stream.flush().await;
-        debug!(session_id = %session_id, "control connection established (session_begin sent)");
+    };
+    if let Err(e) = stream.write_all(line.as_bytes()).await {
+        debug!("control connection: write session_begin failed: {e}");
+        return;
+    }
+    let _ = stream.flush().await;
+    debug!(session_id = %session_id, "control connection established (session_begin sent)");
 
-        // Park: read until the daemon closes (it ACKs session_begin then keeps
-        // the conn open; we drain anything and only return on EOF/error). The
-        // proxy never writes here again — the connection lives until process
-        // death, when the kernel closes it and the daemon reaps the session.
-        let mut reader = BufReader::new(stream);
-        let mut buf = String::new();
+    // Park: read until the daemon closes (it ACKs session_begin then keeps
+    // the conn open; we drain anything and only return on EOF/error). The
+    // proxy never writes here again — the connection lives until process
+    // death, when the kernel closes it and the daemon reaps the session.
+    let mut reader = BufReader::new(stream);
+    let mut buf = String::new();
+    match reader.read_line(&mut buf).await {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {
+            if let Err(error) = validate_session_begin_ack(&buf) {
+                warn!("control connection: {error}");
+                return;
+            }
+            let _ = control_ready.send(());
+        }
+    }
+    loop {
+        buf.clear();
         match reader.read_line(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                if let Err(error) = validate_session_begin_ack(&buf) {
-                    warn!("control connection: {error}");
-                    return;
-                }
-                let _ = control_ready.send(());
-            }
+            Ok(0) | Err(_) => break, // daemon closed or error — task done.
+            Ok(_) => continue,       // ACK / stray line — ignore, keep parked.
         }
-        loop {
-            buf.clear();
-            match reader.read_line(&mut buf).await {
-                Ok(0) | Err(_) => break, // daemon closed or error — task done.
-                Ok(_) => continue,       // ACK / stray line — ignore, keep parked.
-            }
-        }
-        debug!(session_id = %session_id, "control connection closed");
     }
-
-    #[cfg(all(not(unix), target_os = "windows"))]
-    {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        // Retry the pipe open briefly — the daemon may still be spinning up its
-        // next instance (mirrors send_request's open-retry).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let client = loop {
-            match ClientOptions::new().open(&socket_path) {
-                Ok(c) => break Some(c),
-                Err(_) if std::time::Instant::now() < deadline => {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Err(e) => {
-                    debug!(session_id = %session_id, "control pipe open failed (daemon starting?): {e}");
-                    break None;
-                }
-            }
-        };
-        let mut client = match client {
-            Some(c) => c,
-            None => return,
-        };
-        if let Err(e) = client.write_all(line.as_bytes()).await {
-            debug!("control connection: write session_begin failed: {e}");
-            return;
-        }
-        let _ = client.flush().await;
-        debug!(session_id = %session_id, "control connection established (session_begin sent)");
-
-        let mut reader = BufReader::new(client);
-        let mut buf = String::new();
-        match reader.read_line(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                if let Err(error) = validate_session_begin_ack(&buf) {
-                    warn!("control connection: {error}");
-                    return;
-                }
-                let _ = control_ready.send(());
-            }
-        }
-        loop {
-            buf.clear();
-            match reader.read_line(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => continue,
-            }
-        }
-        debug!(session_id = %session_id, "control connection closed");
-    }
-
-    #[cfg(all(not(unix), not(target_os = "windows")))]
-    {
-        let _ = (line, session_id, socket_path, control_ready);
-    }
+    debug!(session_id = %session_id, "control connection closed");
 }
 
 fn validate_session_begin_ack(line: &str) -> Result<(), String> {
@@ -721,6 +662,11 @@ fn fetch_tools_list_from_daemon(
                 "capabilities": capabilities,
                 "risk": risk,
             });
+            if let Some(deprecated) = t.get("deprecated") {
+                tool.as_object_mut()
+                    .expect("MCP tool entry is an object")
+                    .insert("deprecated".into(), deprecated.clone());
+            }
             // Do not derive a new schema when an older daemon omitted it:
             // mixed-version proxies must advertise only the result contract
             // that the executing daemon actually owns.
@@ -780,13 +726,14 @@ fn proxy_output_schema<'a>(
         .iter()
         .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(name))
         .or_else(|| {
-            (name == "type_text_chars")
-                .then(|| {
-                    tools.iter().find(|tool| {
-                        tool.get("name").and_then(serde_json::Value::as_str) == Some("type_text")
-                    })
-                })
-                .flatten()
+            let current = if name == "type_text_chars" {
+                Some("type_text")
+            } else {
+                cua_driver_core::tool::renamed_tool(name)
+            }?;
+            tools
+                .iter()
+                .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(current))
         })?
         .get("outputSchema")
 }
@@ -934,7 +881,7 @@ async fn forward_tool_call(
 
     // The daemon client is sync, so jump to a blocking thread to keep
     // the tokio reactor responsive while the AX-heavy call (e.g.
-    // `screenshot`, `get_window_state`) does its thing on the daemon
+    // `get_window_state`) does its thing on the daemon
     // side.
     let socket = socket_path.to_owned();
     let blocking = tokio::task::spawn_blocking(move || send_request(&socket, &req)).await;
@@ -1117,7 +1064,7 @@ mod tests {
             return;
         }
 
-        let directory = tempfile::tempdir().expect("temporary socket directory");
+        let directory = cua_driver_testkit::socket_tempdir().expect("temporary socket directory");
         let socket = directory.path().join("daemon.sock");
         #[cfg(unix)]
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind test daemon");

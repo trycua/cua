@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Per-tool `tools/call` integration tests.
 //!
 //! Drives the real tools end-to-end over JSON-RPC: list_apps, get_config /
@@ -11,8 +14,10 @@
 //! Action delivery (click, double/right click, scroll, type_text, press_key,
 //! hotkey, set_value) is owned by the state-verified fixture suites:
 //! `cross_platform_behavior_test` and the `harness_*` tests. Tests here that
-//! dispatch real input are `#[ignore]`d and never run under a plain
-//! `cargo test`. Run them with `--ignored` only on a disposable desktop.
+//! dispatch real input or read the real desktop (apps, windows, display,
+//! captures) are `#[ignore]`d and never run under a plain `cargo test`: the
+//! ad-hoc source build is a new TCC identity after every rebuild. Run them
+//! with `--ignored` only on a disposable desktop.
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
@@ -29,6 +34,7 @@ fn spawn_unrestricted() -> Option<RawDriver> {
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+#[ignore = "host desktop: enumerates the real running and installed apps; the Windows canonical runner selects it"]
 fn tools_call_list_apps() {
     let Some(mut d) = spawn_unrestricted() else {
         return;
@@ -241,8 +247,114 @@ fn get_config_and_check_permissions() {
     );
 }
 
+/// Saved `get_window_state` walk defaults (#6345): `set_config` validates and
+/// saves them, `get_config` reports them, and a fresh daemon over the same
+/// home loads them back. The resolution order on each read is owned by
+/// `window_state_view::tests::a_saved_default_applies_only_where_the_argument_is_omitted`.
+#[test]
+fn get_window_state_walk_defaults_persist_across_daemons() {
+    let home = tempfile::tempdir().expect("temp home");
+    let home = home.path().to_str().expect("utf-8 temp home").to_owned();
+    let spawn = || {
+        RawDriver::spawn_with_env(&[
+            ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
+            ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
+            ("HOME", &home),
+        ])
+    };
+    let call = |d: &mut RawDriver, id: u64, name: &str, arguments: serde_json::Value| {
+        d.send(&serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}
+        }));
+        d.recv()["result"].clone()
+    };
+    let Some(mut d) = spawn() else {
+        return;
+    };
+    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    d.recv();
+
+    let built_in = call(&mut d, 2, "get_config", serde_json::json!({}));
+    assert_eq!(
+        built_in["structuredContent"]["get_window_state"],
+        serde_json::json!({
+            "max_elements": 250,
+            "max_depth": 25,
+            "saved": {"max_elements": null, "max_depth": null},
+        })
+    );
+
+    // A refused walk value refuses the whole call: the cursor key beside it
+    // is not saved either.
+    let refused = call(
+        &mut d,
+        3,
+        "set_config",
+        serde_json::json!({"get_window_state.max_depth": 26, "cursor.halo": "off"}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(
+        refused["content"][0]["text"],
+        "get_window_state.max_depth must be a whole number from 1 to 25, or 0 or default to clear it; got 26"
+    );
+    let unchanged = call(&mut d, 5, "get_config", serde_json::json!({}));
+    assert_eq!(
+        unchanged["structuredContent"]["cursor"]["halo"],
+        built_in["structuredContent"]["cursor"]["halo"],
+        "a refused set_config saved cursor.halo"
+    );
+    assert_eq!(
+        unchanged["structuredContent"]["get_window_state"],
+        built_in["structuredContent"]["get_window_state"]
+    );
+
+    let set = call(
+        &mut d,
+        4,
+        "set_config",
+        serde_json::json!({
+            "get_window_state.max_elements": 1500,
+            "get_window_state.max_depth": 12,
+        }),
+    );
+    assert_ne!(set["isError"], true, "{set}");
+    drop(d);
+
+    let Some(mut d) = spawn() else {
+        panic!("second daemon over the same home did not start");
+    };
+    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    d.recv();
+    let saved = call(&mut d, 2, "get_config", serde_json::json!({}));
+    assert_eq!(
+        saved["structuredContent"]["get_window_state"],
+        serde_json::json!({
+            "max_elements": 1500,
+            "max_depth": 12,
+            "saved": {"max_elements": 1500, "max_depth": 12},
+        })
+    );
+
+    call(
+        &mut d,
+        3,
+        "set_config",
+        serde_json::json!({
+            "get_window_state.max_elements": 0,
+            "get_window_state.max_depth": "default",
+        }),
+    );
+    let cleared = call(&mut d, 4, "get_config", serde_json::json!({}));
+    assert_eq!(
+        cleared["structuredContent"]["get_window_state"],
+        built_in["structuredContent"]["get_window_state"]
+    );
+}
+
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+#[ignore = "host desktop: walks the real running apps and windows; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn get_accessibility_tree() {
     //! get_accessibility_tree returns a lightweight process+window snapshot.
     let Some(mut d) = spawn_unrestricted() else {
@@ -282,10 +394,18 @@ fn get_accessibility_tree() {
 
     let content = resp["result"]["content"].as_array().expect("content array");
     assert!(!content.is_empty(), "Expected non-empty content");
+    let notice = content
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .find(|text| text.starts_with("Deprecated: "))
+        .expect("a deprecated tool must say so in its response");
+    assert!(notice.contains("26 Nov 2026"), "{notice}");
+    assert!(notice.contains("list_windows"), "{notice}");
 }
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+#[ignore = "host desktop: lists every real window; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn list_windows_structured_content() {
     //! Verify list_windows returns structuredContent.windows array with expected fields.
     let Some(mut d) = spawn_unrestricted() else {
@@ -326,6 +446,7 @@ fn list_windows_structured_content() {
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+#[ignore = "host desktop: reads the real display and cursor; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn get_screen_size_and_cursor_position() {
     let Some(mut d) = spawn_unrestricted() else {
         return;
@@ -377,6 +498,7 @@ fn get_screen_size_and_cursor_position() {
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+#[ignore = "host desktop: walks and captures a real window (Accessibility / Screen Recording); see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn get_window_state_returns_both_with_opt_out() {
     //! Perception is mode-agnostic: get_window_state returns BOTH the tree AND a
     //! screenshot by default (the deprecated `capture_mode` arg is ignored), and

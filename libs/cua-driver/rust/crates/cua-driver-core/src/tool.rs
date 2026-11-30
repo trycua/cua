@@ -5051,6 +5051,56 @@ resources:
     }
 
     #[tokio::test]
+    async fn a_closed_transports_unnamed_session_stays_ended_for_a_label_naming_it() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let registry = observation_registry(None, hits.clone());
+        let context = standard_context();
+        let call = |transport: &str, session: Option<&str>| {
+            let mut args = serde_json::json!({
+                "_transport_session_id": transport,
+                "pid": 42,
+                "window_id": 7,
+            });
+            if let Some(session) = session {
+                args["session"] = serde_json::json!(session);
+            }
+            let evidence = TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
+            registry.invoke_with_context_and_evidence(
+                "get_window_state",
+                args,
+                context.clone(),
+                evidence,
+            )
+        };
+        // The transport's call without a label runs on its unnamed session,
+        // whose private id is the one a `session` label of the same text gets.
+        assert_ne!(call("closed-unnamed", None).await.is_error, Some(true));
+        let unnamed = context.runtime_session_key("closed-unnamed");
+        assert_eq!(
+            crate::session::end_sessions_for_owner(
+                &unnamed,
+                crate::session::SessionEndReason::ProcessExit,
+            ),
+            1
+        );
+        crate::session::age_closed_transport_past_grace(&unnamed);
+        crate::session::forget_released_tombstones();
+
+        let late = call("other-transport", Some("closed-unnamed")).await;
+        assert_eq!(
+            late.structured_content.as_ref().unwrap()["refusal"]["code"],
+            "session_ended"
+        );
+        assert!(crate::session::is_session_ended(&unnamed));
+        assert!(crate::capture_scope::get_session(&unnamed).is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        crate::session::forget_ended_sessions_with_prefix(&format!(
+            "__cua_runtime_{}:",
+            context.runtime_scope_key()
+        ));
+    }
+
+    #[tokio::test]
     async fn a_grant_approved_after_end_session_does_not_reach_the_next_episode() {
         let provider = Arc::new(GatedProvider {
             gate: tokio::sync::Semaphore::new(0),

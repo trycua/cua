@@ -708,14 +708,15 @@ impl Lifecycle {
     /// the daemon. That holds once the episode's owner transport has closed,
     /// [`CLOSED_OWNER_GRACE`] has passed since (the same boundary after which
     /// [`Lifecycle::forget_closed_owners`] stops refusing that owner), and the
-    /// episode's cleanup has finished, for:
-    /// - the closed owner's own unnamed id, which only that owner reaches; and
-    /// - a label not ended with `end_session`, which [`Lifecycle::claim`]
-    ///   already releases to every other transport, as absence would.
+    /// episode's cleanup has finished, for a label not ended with
+    /// `end_session`: [`Lifecycle::claim`] already releases it to every other
+    /// transport, as absence would.
     ///
     /// A label ended with `end_session` stays: other transports' ordinary
     /// calls on it are refused until a `start_session`, and absence would
-    /// admit them. So does every episode a live or recently closed owner
+    /// admit them. So does the closed owner's own unnamed id, which another
+    /// transport can still name as a public `session` label and which is
+    /// never released, and every episode a live or recently closed owner
     /// holds or held.
     fn take_released_tombstones(&mut self, now: Instant) -> Vec<String> {
         let gone = |owner: &str| {
@@ -731,7 +732,7 @@ impl Lifecycle {
                     by,
                     owner: Some(owner),
                     cleanup: Cleanup::Done,
-                } => gone(owner) && (owner == *id || *by != EndedBy::Explicit),
+                } => gone(owner) && owner != *id && *by != EndedBy::Explicit,
                 _ => false,
             })
             .map(|(id, _)| id.clone())
@@ -1267,7 +1268,7 @@ pub fn end_sessions_for_owner(owner_transport: &str, reason: SessionEndReason) -
 /// id are dropped too and a later fresh episode draws its cursor. The
 /// end-order lock is held across them, so an end of a fresh episode on the
 /// same id orders after its tombstone is cleared.
-fn forget_released_tombstones() -> usize {
+pub(crate) fn forget_released_tombstones() -> usize {
     let registered = revive_hooks()
         .lock()
         .unwrap()
@@ -1288,6 +1289,18 @@ fn forget_released_tombstones() -> usize {
         }
     }
     released.len()
+}
+
+/// Move `owner_transport`'s close back past [`CLOSED_OWNER_GRACE`], so a
+/// test can reach the point where its tombstones may be forgotten.
+#[cfg(test)]
+pub(crate) fn age_closed_transport_past_grace(owner_transport: &str) {
+    let mut lifecycle = lifecycle();
+    let closed_at = lifecycle
+        .closed_transports
+        .get_mut(owner_transport)
+        .expect("the transport has closed");
+    *closed_at = Instant::now().checked_sub(CLOSED_OWNER_GRACE).unwrap();
 }
 
 /// Whether `id` is a real, trackable session id (not the anonymous fallback).
@@ -2788,23 +2801,22 @@ mod tests {
         forget_released_tombstones();
         assert!(is_session_ended(owner_a) && is_session_ended(released));
 
-        // Past the grace, A's unnamed id and the label it did not end with
-        // end_session are forgotten: only A reaches the first, and the second
-        // is already released to every other transport.
-        lifecycle().closed_transports.insert(
-            owner_a.to_owned(),
-            Instant::now().checked_sub(CLOSED_OWNER_GRACE).unwrap(),
-        );
+        // Past the grace, the label A did not end with end_session is
+        // forgotten: it is already released to every other transport.
+        age_closed_transport_past_grace(owner_a);
         forget_released_tombstones();
-        assert_eq!(episode_status(owner_a), EpisodeStatus::Absent);
         assert_eq!(episode_status(released), EpisodeStatus::Absent);
-        let mut forgotten = revived.lock().unwrap().clone();
-        forgotten.sort();
         assert_eq!(
-            forgotten,
-            [released, owner_a],
+            *revived.lock().unwrap(),
+            [released],
             "a forgotten id clears platform tombstones as a replacing claim would"
         );
+
+        // A's unnamed id stays ended: another transport can name it as a
+        // public label, and the closed owner's id is never released to it.
+        assert!(is_session_ended(owner_a));
+        assert!(!recreates_on_next_call(owner_a, owner_b));
+        assert_eq!(begin(owner_a, owner_b).err(), Some(DispatchRefusal::Ended));
 
         // Every label A ended with end_session stays ended, oldest first: an
         // ordinary call from a live transport is refused and recreates no
@@ -2826,7 +2838,10 @@ mod tests {
         );
         // A live transport's tombstone is never forgotten.
         assert!(is_session_ended(held_by_b));
-        assert_eq!(begin(held_by_b, owner_b).err(), Some(DispatchRefusal::Ended));
+        assert_eq!(
+            begin(held_by_b, owner_b).err(),
+            Some(DispatchRefusal::Ended)
+        );
 
         // The released label starts fresh for another transport, as it did
         // before its tombstone was forgotten.

@@ -243,16 +243,16 @@ pub(crate) fn same_app_surface_over(
 
 /// Every on-screen window, front to back, as WindowServer describes it.
 fn on_screen_descriptions() -> Vec<WindowDescription> {
+    descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
+}
+
+/// Every window `options` selects, as WindowServer describes it.
+fn descriptions(options: u32) -> Vec<WindowDescription> {
     use core_foundation::{
         array::CFArray,
         base::{CFTypeRef, TCFType},
     };
-    let raw_ref = unsafe {
-        CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-            kCGNullWindowID,
-        )
-    };
+    let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
     if raw_ref.is_null() {
         return Vec::new();
     }
@@ -321,43 +321,44 @@ const THEME_WIDGET_SERVICE_PATH: &str = "/System/Library/Frameworks/AppKit.frame
 const INDICATOR_WIDTH: std::ops::RangeInclusive<f64> = 32.0..=200.0;
 const INDICATOR_HEIGHT: std::ops::RangeInclusive<f64> = 12.0..=40.0;
 
-/// Ids of the on-screen window-sharing indicators (issue #3909).
+/// Ids of the window-sharing indicators, on screen or retained off screen
+/// (issue #3909).
 ///
 /// WindowServer describes an indicator exactly like an ordinary layer-0
 /// window owned by the captured app. What sets it apart: it is
-/// indicator-sized, and a window of AppKit's theme-widget service sits on it,
-/// inside its bounds.
+/// indicator-sized, and a window of AppKit's theme-widget service lies inside
+/// its bounds. Every window is described, whatever `list_windows` was asked
+/// to filter, because the service's window belongs to another process.
 pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
-    sharing_indicators_in(&on_screen_descriptions(), |pid| {
+    sharing_indicators_in(&descriptions(kCGWindowListExcludeDesktopElements), |pid| {
         executable_for_pid(pid).as_deref() == Some(THEME_WIDGET_SERVICE_PATH)
     })
 }
 
-/// [`window_sharing_indicator_ids`] over a front-to-back on-screen window
-/// list. A theme-widget window's host is the nearest window behind it, of
-/// another process, whose bounds contain it; the host is an indicator when
-/// it is an indicator-sized layer-0 window.
+/// [`window_sharing_indicator_ids`] over a window list in any order: an
+/// indicator-sized layer-0 window enclosing a window of the theme-widget
+/// service, owned by another process. Only the owners of enclosed windows
+/// are asked about.
 fn sharing_indicators_in(
     windows: &[WindowDescription],
     mut is_theme_widget_service: impl FnMut(i32) -> bool,
 ) -> std::collections::HashSet<u32> {
     let mut service_pids = std::collections::HashMap::new();
-    let mut indicators = std::collections::HashSet::new();
-    for (at, widget) in windows.iter().enumerate() {
-        if !*service_pids
-            .entry(widget.pid)
-            .or_insert_with(|| is_theme_widget_service(widget.pid))
-        {
-            continue;
-        }
-        let host = windows[at + 1..]
-            .iter()
-            .find(|host| host.pid != widget.pid && contains(&host.bounds, &widget.bounds));
-        if let Some(host) = host.filter(|host| is_indicator_shaped(host)) {
-            indicators.insert(host.window_id);
-        }
-    }
-    indicators
+    windows
+        .iter()
+        .filter(|host| is_indicator_shaped(host))
+        .filter(|host| {
+            windows.iter().any(|widget| {
+                widget.pid != host.pid
+                    && widget.window_id != host.window_id
+                    && contains(&host.bounds, &widget.bounds)
+                    && *service_pids
+                        .entry(widget.pid)
+                        .or_insert_with(|| is_theme_widget_service(widget.pid))
+            })
+        })
+        .map(|host| host.window_id)
+        .collect()
 }
 
 fn is_indicator_shaped(window: &WindowDescription) -> bool {
@@ -1312,6 +1313,25 @@ mod tests {
     /// The service also hosts controls inside ordinary app windows (four on
     /// the roster measured in #3910). A full-size host, or one off layer 0,
     /// is not an indicator.
+    /// #3910 measured the indicator while macOS retained it off screen; it
+    /// is classified the same way, whatever order the windows come in.
+    #[test]
+    fn an_off_screen_indicator_is_still_the_sharing_indicator() {
+        const TEXTEDIT: i32 = 758;
+        const SERVICE: i32 = 900;
+        let off = |window: WindowDescription| WindowDescription {
+            is_on_screen: false,
+            ..window
+        };
+        let windows = [
+            off(sized(10870, TEXTEDIT, 0., 0., (800., 600.))),
+            off(sized(10871, TEXTEDIT, 100., 200., (66., 20.))),
+            off(sized(20, SERVICE, 103., 203., (14., 14.))),
+        ];
+        let ids = sharing_indicators_in(&windows, |pid| pid == SERVICE);
+        assert_eq!(ids, std::collections::HashSet::from([10871]));
+    }
+
     #[test]
     fn a_full_size_or_accessory_host_is_not_a_sharing_indicator() {
         const APP: i32 = 758;

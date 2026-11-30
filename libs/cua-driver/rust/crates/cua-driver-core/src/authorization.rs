@@ -301,7 +301,7 @@ const DESKTOP_INPUT_SCOPE_KEYS: &[&str] = &[
     "user_policy_sha256",
 ];
 
-const FILE_TRANSFER_OPERATIONS: &[&str] = &[
+pub(crate) const FILE_TRANSFER_OPERATIONS: &[&str] = &[
     "browser_set_input_files",
     "browser_download",
     "get_desktop_state[with_file_output]",

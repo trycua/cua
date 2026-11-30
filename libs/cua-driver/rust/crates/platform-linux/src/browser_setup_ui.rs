@@ -967,6 +967,20 @@ fn trusted_setup_navigation(
     // A shortcut acknowledgement is not tab ownership. Preserve every tab
     // from a complete baseline and prove one new, uniquely selected object.
     let baseline = browser_tabs(initial).map_err(|error| anyhow::anyhow!(error.message))?;
+    // The person could close the driver's new tab and open their own before
+    // the first walk; both walks would then agree on the person's tab. Where
+    // the compositor can prove the person gave no input from before the
+    // shortcut to the claim (Hyprland), require that proof.
+    input.check()?;
+    let mut person = if input.hyprland {
+        Some(PersonProof::begin().ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not prove the person left the desktop alone while setup creates its tab"
+            )
+        })?)
+    } else {
+        None
+    };
     handle.hotkey("t", &["ctrl"])?;
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
     let mut proof = CreatedTabProof::default();
@@ -976,6 +990,16 @@ fn trusted_setup_navigation(
             window_scoped_tree(pid, window_id).map_err(|error| anyhow::anyhow!(error.message))?;
         let step = created_tab(&baseline, &tree).map_err(|error| anyhow::anyhow!(error.message))?;
         if let Some(object) = proof.observe(step) {
+            if person
+                .as_mut()
+                .is_some_and(|person| !person.quiet(Duration::from_millis(200)))
+            {
+                // Leave the tab alone: it may be the person's.
+                anyhow::bail!(
+                    "the person used the desktop while setup was creating its tab, so the new \
+                     tab's owner is unproven and setup leaves it open"
+                );
+            }
             handle.owned_setup_tab = Some(object);
             handle.opened_setup_page = true;
             break;
@@ -1785,13 +1809,19 @@ fn set_remote_debugging(
                             "trusted Edge checkbox fallback is not qualified on Hyprland",
                         )));
                     }
+                    // The click is global input, so it gets the same recheck
+                    // as setup's other self-sent keys: cancellation, lifecycle,
+                    // the owned tab when setup created one, and keyboard focus
+                    // on the exact window.
+                    let guard = handle.owned_input().unwrap_or_else(|_| input.clone());
                     let clicked = with_target_foreground(
                         pid,
                         window_id,
                         session_policy().setup,
                         || {
                             std::thread::sleep(Duration::from_millis(60));
-                            let tree = crate::atspi::walk_tree(pid, window_id, None);
+                            let tree = window_scoped_tree(pid, window_id)
+                                .map_err(|error| anyhow::anyhow!(error.message))?;
                             let checkbox = exact_setup_checkbox(
                             &tree.nodes,
                             descriptor,
@@ -1846,6 +1876,7 @@ fn set_remote_debugging(
                                 }
                                 desktop => desktop,
                             };
+                            guard.before_dispatch_to(pid, window_id)?;
                             crate::routes::LinuxRoutes::new(desktop).click_desktop(
                                 &crate::wayland::DesktopInputSpace::default(),
                                 (center_x, center_y),

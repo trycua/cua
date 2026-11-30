@@ -573,11 +573,18 @@ fn process_owns_profile_directory(
     pid: i64,
     directory: &std::path::Path,
 ) -> Option<ProfileDirectory> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+    // O_PATH pins the directory without opening its contents, and
+    // O_DIRECTORY refuses anything else, such as a FIFO that would block.
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(directory)
+        .ok()?;
     let profile = ProfileDirectory {
         path: directory.to_path_buf(),
-        handle: Some(std::fs::File::open(directory).ok()?),
+        handle: Some(handle),
     };
     let meta = profile.handle.as_ref()?.metadata().ok()?;
     let directory_is_private = meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0;
@@ -2109,6 +2116,13 @@ mod tests {
         std::os::unix::fs::symlink(&owned_sock, profile.path().join("SingletonSocket"))
             .expect("symlink real SingletonSocket");
         assert!(process_owns_profile_directory(pid, profile.path()).is_some());
+
+        // A FIFO is refused without blocking on its open.
+        let fifo = bare.path().join("fifo");
+        let fifo_path = std::ffi::CString::new(fifo.as_os_str().as_bytes());
+        let fifo_path = fifo_path.expect("fifo path");
+        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+        assert!(process_owns_profile_directory(pid, &fifo).is_none());
 
         // Another directory aliasing that same live socket, but writable by
         // other users (as `/tmp` is), must not pass as the profile.

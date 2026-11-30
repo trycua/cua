@@ -610,8 +610,9 @@ pub struct AnnotationShapeInput {
 pub struct AnnotateInput {
     /// Public label of the session that owns the annotation. `end_session` removes it.
     pub session: String,
-    /// Shapes to outline on the session's overlay. They take no input and are kept out of
-    /// the Driver's own screenshots, like the agent cursor.
+    /// Shapes to outline on the session's overlay. They take no input. Desktop screenshots
+    /// treat them like the agent cursor: kept out where the platform can, and otherwise
+    /// reported in the capture's `agent_overlay_capture`.
     pub shapes: Vec<AnnotationShapeInput>,
     /// How long the shapes stay, in milliseconds (default 3000). `0` keeps them until
     /// `clear_annotations` or `end_session`.

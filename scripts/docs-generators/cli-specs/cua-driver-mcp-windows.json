@@ -1798,7 +1798,7 @@
    "read_only": false
   },
   {
-   "description": "Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. Visual only; kept out of the Driver's own screenshots.",
+   "description": "Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. Visual only; desktop screenshots treat them like the agent cursor.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -1809,7 +1809,7 @@
       "type": "string"
      },
      "shapes": {
-      "description": "Shapes to outline on the session's overlay. They take no input and are kept out of\nthe Driver's own screenshots, like the agent cursor.",
+      "description": "Shapes to outline on the session's overlay. They take no input. Desktop screenshots\ntreat them like the agent cursor: kept out where the platform can, and otherwise\nreported in the capture's `agent_overlay_capture`.",
       "items": {
        "additionalProperties": false,
        "properties": {

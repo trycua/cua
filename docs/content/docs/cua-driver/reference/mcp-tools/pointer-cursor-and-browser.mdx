@@ -498,14 +498,14 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
 ### `annotate`
 
-Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. Visual only; kept out of the Driver's own screenshots.
+Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. Visual only; desktop screenshots treat them like the agent cursor.
 
 Effect: mutating. Platforms: macOS, Linux, Windows.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="annotate--session"></span>`session` | `string` | required | Public label of the session that owns the annotation. `end_session` removes it. |
-| <span id="annotate--shapes"></span>`shapes` | `object[]` | required | Shapes to outline on the session's overlay. They take no input and are kept out of the Driver's own screenshots, like the agent cursor. |
+| <span id="annotate--shapes"></span>`shapes` | `object[]` | required | Shapes to outline on the session's overlay. They take no input. Desktop screenshots treat them like the agent cursor: kept out where the platform can, and otherwise reported in the capture's `agent_overlay_capture`. |
 | <span id="annotate--ttl_ms"></span>`ttl_ms` | `integer` |  | How long the shapes stay, in milliseconds (default 3000). `0` keeps them until `clear_annotations` or `end_session`. Minimum: 0. |
 
 **Example arguments**

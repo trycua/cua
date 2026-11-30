@@ -46,7 +46,7 @@ pub fn contracts() -> Vec<ToolContract> {
         ),
         contract::<AnnotateInput, AnnotateOutput>(
             "annotate",
-            "Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. Visual only; kept out of the Driver's own screenshots.",
+            "Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. Visual only; desktop screenshots treat them like the agent cursor.",
             &["agent_cursor.annotate"],
             false,
         ),

@@ -735,8 +735,9 @@ export type AnnotateInput = {
      */
     session: string,
     /**
-     * Shapes to outline on the session's overlay. They take no input and are kept out of
-     * the Driver's own screenshots, like the agent cursor.
+     * Shapes to outline on the session's overlay. They take no input. Desktop screenshots
+     * treat them like the agent cursor: kept out where the platform can, and otherwise
+     * reported in the capture's `agent_overlay_capture`.
      */
     shapes: Array<AnnotationShapeInput>,
     /**

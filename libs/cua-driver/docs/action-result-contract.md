@@ -105,7 +105,8 @@ Contract 0.9 adds `committed` separately from delivery and value readback
 (RFC #4009). On macOS, `set_value` retypes native non-secure single-line
 bound fields, selecting the old value in UTF-16 units, then ends editing.
 `committed` means the typed value survived and the control lost keyboard
-focus; a refused gesture or replaced value is `not_committed`. An AX-only
+focus; a refused gesture or replaced value is `not_committed`, and a value
+that cannot be read back after the gesture is `unproven`. An AX-only
 value echo is at most `unproven`, and a write to web content is always
 `unproven`. Other actions omit the field, except native
 `type_text`, which reports `unproven` because it does not end editing. Secure

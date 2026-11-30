@@ -753,6 +753,7 @@ pub struct ActionResult {
     pub error: Option<ActionError>,
     /// End-of-edit verdict, currently published by macOS text actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
     pub committed: Option<ActionCommit>,
     /// What to do next, in one short sentence. Present when the effect is
     /// `unverifiable` or `suspected_noop`, so an unconfirmed action points at

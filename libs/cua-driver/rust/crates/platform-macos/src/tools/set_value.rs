@@ -253,11 +253,11 @@ impl Tool for SetValueTool {
 
         // A keystroke plan holds the window as the app's key window until the
         // write is done, so the keys cannot reach a sibling window.
-        let (plan, _key_scope) = match resolve_write_plan(
+        let (plan, key_scope) = match resolve_write_plan(
             pid,
             &_mutation_lease,
             window_id,
-            element_ptr,
+            element_guard.clone(),
             &value,
             ax_echo_surface,
         )
@@ -280,7 +280,10 @@ impl Tool for SetValueTool {
             prior_front,
             "set_value.AXValue",
             || async move {
+                // The leases move into the worker: a cancelled call must not
+                // release the window while keys are still being sent.
                 tokio::task::spawn_blocking(move || {
+                    let _leases = (_mutation_lease, key_scope);
                     set_value_blocking(
                         element_guard.as_ptr(),
                         element_index,
@@ -706,10 +709,11 @@ async fn resolve_write_plan(
     pid: i32,
     lease: &super::BackgroundMutationLease,
     window_id: u32,
-    element_ptr: usize,
+    element_guard: crate::ax::snapshot::RetainedElement,
     value: &str,
     ax_echo_surface: bool,
 ) -> Result<(WritePlan, Option<crate::input::skylight::WindowKeyScope>), ToolResult> {
+    let element_ptr = element_guard.as_ptr();
     if ax_echo_surface {
         return Ok((
             WritePlan::Unprovable(
@@ -721,7 +725,7 @@ async fn resolve_write_plan(
         ));
     }
     let Ok((role, subrole, advertised)) = tokio::task::spawn_blocking(move || unsafe {
-        let element = element_ptr as AXUIElementRef;
+        let element = element_guard.as_ptr() as AXUIElementRef;
         (
             copy_string_attr(element, "AXRole").unwrap_or_default(),
             copy_string_attr(element, "AXSubrole").unwrap_or_default(),
@@ -741,12 +745,7 @@ async fn resolve_write_plan(
     if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
         return Ok((plan, None));
     }
-    let refused = |refusal: ToolResult| {
-        refused_keystroke_plan(&plan, &advertised)
-            .map(|fallback| (fallback, None))
-            .ok_or(refusal)
-    };
-    if let Err(refusal) = lease
+    let refusal = match lease
         .gate_again(
             window_id,
             Some(element_ptr),
@@ -756,12 +755,26 @@ async fn resolve_write_plan(
         )
         .await
     {
-        return refused(refusal);
-    }
-    match super::acquire_key_scope(pid, Some(window_id), false).await {
-        Ok(scope) => Ok((plan, scope)),
-        Err(refusal) => refused(refusal),
-    }
+        Ok(()) => match super::acquire_key_scope(pid, Some(window_id), false).await {
+            Ok(scope) => return Ok((plan, scope)),
+            Err(refusal) => refusal,
+        },
+        Err(refusal) => refusal,
+    };
+    let Some(fallback) = refused_keystroke_plan(&plan, &advertised) else {
+        return Err(refusal);
+    };
+    // The fallback is an AX action: it still needs the AX route's own gate,
+    // so a refusal that holds for both routes (target lost, screen locked)
+    // stands.
+    lease
+        .gate_again(
+            window_id,
+            Some(element_ptr),
+            cua_driver_core::background_input::BackgroundAction::AxSemantic,
+        )
+        .await?;
+    Ok((fallback, None))
 }
 
 /// The write to make when the keystroke gate refused `plan`, or `None` when
@@ -798,9 +811,33 @@ fn focus_moved_off(pid: i32, element_ptr: usize) -> bool {
     }
 }
 
+/// Whether pid-routed keys would reach `element_ptr` now: it holds keyboard
+/// focus and no sibling window of the app has taken it. Never refocuses.
+fn keys_reach(pid: i32, element_ptr: usize, window_id: u32) -> bool {
+    crate::input::ax_actions::element_has_keyboard_focus(pid, element_ptr)
+        && !crate::input::skylight::sibling_window_focused(pid, window_id)
+}
+
+/// After a dispatched gesture and a settle, whether the field still holds
+/// `requested`; `None` when its value could not be read.
+fn settled_value_survived(
+    element: AXUIElementRef,
+    requested: &str,
+    numeric: bool,
+    dispatched: bool,
+) -> Option<bool> {
+    if !dispatched {
+        return Some(false);
+    }
+    std::thread::sleep(COMMIT_SETTLE);
+    let after = unsafe { copy_string_attr(element, "AXValue") }?;
+    Some(value_equal(&after, requested, numeric))
+}
+
 fn commit_written_value(
     element: AXUIElementRef,
     pid: i32,
+    window_id: u32,
     requested: &str,
     numeric: bool,
     plan: WritePlan,
@@ -818,21 +855,14 @@ fn commit_written_value(
         WritePlan::Retype(_) => unreachable!("the retype route does not write AXValue"),
         WritePlan::ValueThenConfirm => {
             let dispatched = unsafe { perform_action(element, "AXConfirm") } == kAXErrorSuccess;
-            let survived = dispatched && {
-                std::thread::sleep(COMMIT_SETTLE);
-                let after = unsafe { copy_string_attr(element, "AXValue") };
-                value_matches(after.as_deref(), requested, numeric)
-            };
+            let survived = settled_value_survived(element, requested, numeric, dispatched);
             judge_commit(dispatched, survived, false, "AXConfirm")
         }
         WritePlan::ValueThenKey(key) => {
-            let focused = take_keyboard_focus(pid, element as usize);
+            let focused = take_keyboard_focus(pid, element as usize)
+                && keys_reach(pid, element as usize, window_id);
             let dispatched = focused && crate::input::keyboard::press_key(pid, key, &[]).is_ok();
-            let survived = dispatched && {
-                std::thread::sleep(COMMIT_SETTLE);
-                let after = unsafe { copy_string_attr(element, "AXValue") };
-                value_matches(after.as_deref(), requested, numeric)
-            };
+            let survived = settled_value_survived(element, requested, numeric, dispatched);
             judge_commit(dispatched, survived, false, key)
         }
     }
@@ -840,7 +870,7 @@ fn commit_written_value(
 
 fn judge_commit(
     dispatched: bool,
-    survived: bool,
+    survived: Option<bool>,
     typed_edit_ended: bool,
     gesture: &str,
 ) -> (Option<ActionCommit>, String) {
@@ -850,6 +880,15 @@ fn judge_commit(
             format!(" Not committed: the {gesture} commit gesture could not be dispatched."),
         );
     }
+    let Some(survived) = survived else {
+        return (
+            Some(ActionCommit::Unproven),
+            format!(
+                " Commit unproven: the field's value could not be read after {gesture}, so \
+                 whether it kept the value is unknown."
+            ),
+        );
+    };
     if !survived {
         return (
             Some(ActionCommit::NotCommitted),
@@ -1060,8 +1099,14 @@ fn set_value_blocking(
                     }
                 }
             }
-            let (committed, commit_detail) =
-                commit_written_value(element, pid, value, numeric_target.is_some(), plan);
+            let (committed, commit_detail) = commit_written_value(
+                element,
+                pid,
+                window_id,
+                value,
+                numeric_target.is_some(),
+                plan,
+            );
             let suffix = match (verified, changed) {
                 (Some(true), Some(false)) => " Value already matched; write was idempotent.",
                 (Some(true), _) => "",
@@ -1266,6 +1311,12 @@ fn retype_blocking(
     }
 
     let (delivered_all, delivered) = if value.is_empty() {
+        if !keys_reach(pid, element_ptr, window_id) {
+            anyhow::bail!(
+                "[{element_index}] {role} lost keyboard focus before its text was deleted, so \
+                 nothing was sent"
+            );
+        }
         crate::input::keyboard::press_key(pid, "delete", &[])?;
         std::thread::sleep(COMMIT_SETTLE);
         let after = unsafe { copy_string_attr(element, "AXValue") };
@@ -1288,22 +1339,17 @@ fn retype_blocking(
             Some((element_ptr, Some(element_index))),
             Some(window_id),
             false,
-            None,
+            Some(window_id),
             &still_focused,
         )?
     };
 
-    let dispatched = crate::input::keyboard::press_key(pid, end, &[]).is_ok();
-    let (survived, edit_ended) = if dispatched {
-        std::thread::sleep(COMMIT_SETTLE);
-        let after = unsafe { copy_string_attr(element, "AXValue") };
-        (
-            value_matches(after.as_deref(), value, false),
-            focus_moved_off(pid, element_ptr),
-        )
-    } else {
-        (false, false)
-    };
+    // A field that auto-advanced or lost focus while typing would pass the
+    // end key to another control, so the key goes only to this field.
+    let dispatched = keys_reach(pid, element_ptr, window_id)
+        && crate::input::keyboard::press_key(pid, end, &[]).is_ok();
+    let survived = settled_value_survived(element, value, false, dispatched);
+    let edit_ended = dispatched && focus_moved_off(pid, element_ptr);
     let (committed, commit_detail) = judge_commit(dispatched, survived, edit_ended, end);
 
     let after = unsafe { copy_string_attr(element, "AXValue") };
@@ -1368,9 +1414,6 @@ fn value_equal(observed: &str, expected: &str, numeric: bool) -> bool {
     }
 }
 
-fn value_matches(observed: Option<&str>, expected: &str, numeric: bool) -> bool {
-    observed.is_some_and(|observed| value_equal(observed, expected, numeric))
-}
 /// Decide what a post-write AXValue read proves.
 ///
 /// Returns `(verified, changed)`:
@@ -2280,6 +2323,7 @@ mod tests {
         let (committed, detail) = commit_written_value(
             std::ptr::null_mut(),
             0,
+            0,
             "value",
             false,
             WritePlan::ValueOnly,
@@ -2293,7 +2337,7 @@ mod tests {
         let plan = write_plan("AXTextArea", "", &[], "name.txt");
         assert!(matches!(plan, WritePlan::Blocked(_)), "{plan:?}");
         let (committed, detail) =
-            commit_written_value(std::ptr::null_mut(), 0, "value", false, plan);
+            commit_written_value(std::ptr::null_mut(), 0, 0, "value", false, plan);
         assert_eq!(committed, Some(ActionCommit::NotCommitted));
         assert!(detail.contains("Not committed"), "{detail}");
     }
@@ -2302,6 +2346,7 @@ mod tests {
     fn a_web_content_write_is_unproven_not_uncommitted() {
         let (committed, detail) = commit_written_value(
             std::ptr::null_mut(),
+            0,
             0,
             "value",
             false,
@@ -2313,25 +2358,30 @@ mod tests {
 
     #[test]
     fn only_a_typed_ended_edit_is_a_commit() {
-        let (committed, detail) = judge_commit(true, true, false, "AXConfirm");
+        let (committed, detail) = judge_commit(true, Some(true), false, "AXConfirm");
         assert_eq!(committed, Some(ActionCommit::Unproven));
         assert!(detail.contains("Commit unproven"), "{detail}");
 
         assert_eq!(
-            judge_commit(true, true, false, "tab").0,
+            judge_commit(true, Some(true), false, "tab").0,
             Some(ActionCommit::Unproven)
         );
         assert_eq!(
-            judge_commit(true, true, true, "tab").0,
+            judge_commit(true, Some(true), true, "tab").0,
             Some(ActionCommit::Committed)
         );
         assert_eq!(
-            judge_commit(true, false, true, "tab").0,
+            judge_commit(true, Some(false), true, "tab").0,
             Some(ActionCommit::NotCommitted)
         );
         assert_eq!(
-            judge_commit(false, false, false, "tab").0,
+            judge_commit(false, Some(false), false, "tab").0,
             Some(ActionCommit::NotCommitted)
+        );
+        assert_eq!(
+            judge_commit(true, None, true, "tab").0,
+            Some(ActionCommit::Unproven),
+            "an unreadable value after the gesture is not a failed commit"
         );
     }
 

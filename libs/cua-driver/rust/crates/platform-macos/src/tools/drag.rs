@@ -399,6 +399,13 @@ impl Tool for DragTool {
             .flatten(),
             _ => None,
         };
+        // Watch for the target becoming the active app, as a background
+        // pixel click does, so the result never hides it.
+        let target_activation = if fg {
+            None
+        } else {
+            super::click::watch_target_activation(pid, prior_front)
+        };
         let focus_without_raise = if fg {
             false
         } else {
@@ -540,17 +547,20 @@ impl Tool for DragTool {
                 .update_position(&cursor_key, to_sx, to_sy);
         }
 
-        if !fg {
+        let target_activated = if fg {
+            false
+        } else {
             super::click::restore_user_focus_after_background_pixel(
                 undo,
+                target_activation,
                 pid,
                 prior_front,
                 prior_key_wid,
                 window_id,
                 focus_without_raise,
             )
-            .await;
-        }
+            .await
+        };
 
         let changes = super::finish_window_observation(snapshot).await;
 
@@ -602,7 +612,7 @@ impl Tool for DragTool {
                  from window-pixel ({}, {}) → ({}, {}), \
                  screen ({}, {}) → ({}, {}) \
                  in {duration_ms}ms / {steps} steps ({route_note}; not driver-verified — \
-                 confirm via screenshot).{session_note}{}",
+                 confirm via screenshot).{}{session_note}{}",
                 from_x as i64,
                 from_y as i64,
                 to_x as i64,
@@ -611,11 +621,17 @@ impl Tool for DragTool {
                 from_sy as i64,
                 to_sx as i64,
                 to_sy as i64,
+                super::click::target_activated_note(target_activated),
                 changes.result_suffix(),
             ))
             .with_structured(serde_json::json!({
                 "path": path,
-                "delivery_mode": if fg { "foreground" } else { "background" },
+                "delivery_mode": if fg {
+                    "foreground"
+                } else {
+                    super::click::background_pixel_delivery(target_activated)
+                },
+                "target_activated": target_activated,
                 "verified": false,
                 "effect": "unverifiable",
                 "drag_session": outcome == BackgroundDrag::SessionDropped,

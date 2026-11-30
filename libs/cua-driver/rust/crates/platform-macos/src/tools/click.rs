@@ -481,8 +481,51 @@ fn background_pixel_restore_pid(
     }
 }
 
+/// Start recording whether the target app becomes the active app during a raw
+/// background pixel action (click, drag). Pass the record to
+/// [`restore_user_focus_after_background_pixel`], which reports what it saw.
+/// `None` when the target was already the user's frontmost app: then nothing
+/// the action does can deactivate the user's app.
+pub(super) fn watch_target_activation(
+    pid: i32,
+    prior_front: Option<i32>,
+) -> Option<crate::focus_steal::ActivationRecord> {
+    (prior_front != Some(pid)).then(|| crate::focus_steal::ActivationRecord::start(pid))
+}
+
+/// The delivery a raw background pixel action reports. Background delivery
+/// means the user's active app stayed active throughout (trycua/cua#4277);
+/// when the target became the active app, even for a moment before the restore
+/// below re-activated the user's app, the user's app was deactivated and keys
+/// they typed meanwhile could have missed it, so the action was not delivered
+/// in the background.
+pub(super) fn background_pixel_delivery(target_activated: bool) -> &'static str {
+    if target_activated {
+        "foreground"
+    } else {
+        "background"
+    }
+}
+
+/// Result-text sentence for a background pixel action whose target became the
+/// active app. Empty when the user's app stayed active.
+pub(super) fn target_activated_note(target_activated: bool) -> &'static str {
+    if target_activated {
+        " The target app became the active app during this action, so the user's \
+         active app was briefly deactivated (keys typed meanwhile may not have reached \
+         it) before the driver re-activated it; this was not background delivery."
+    } else {
+        ""
+    }
+}
+
 /// Hand the user's frontmost app and key window back after a raw background
 /// pixel action that ran the focus-without-raise prologue (click, drag).
+///
+/// Returns whether the target became the active app during the action: seen by
+/// `activation` (from [`watch_target_activation`], which catches an activation
+/// that was undone within milliseconds) or by this restore having to
+/// re-activate the user's app.
 ///
 /// The no-raise record can make NSWorkspace report the target as active even
 /// though its window never moved in z-order. Once the input has been queued,
@@ -492,16 +535,18 @@ fn background_pixel_restore_pid(
 /// self-activate even when that recipe is unavailable. Do not overwrite a
 /// different app here; the wildcard suppression lease handles genuine side
 /// effects.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn restore_user_focus_after_background_pixel(
     undo: crate::focus_arbiter::UndoWatch,
+    activation: Option<crate::focus_steal::ActivationRecord>,
     pid: i32,
     prior_front: Option<i32>,
     prior_key_wid: Option<u32>,
     window_id: Option<u32>,
     focus_without_raise: bool,
-) {
+) -> bool {
     if prior_front == Some(pid) {
-        return;
+        return false;
     }
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let reactivated = if let Some(previous_pid) = background_pixel_restore_pid(
@@ -544,6 +589,7 @@ pub(super) async fn restore_user_focus_after_background_pixel(
             .await;
         }
     }
+    reactivated || activation.is_some_and(|record| record.seen())
 }
 
 /// Whether the user's window needs the focus record back after a background
@@ -1770,6 +1816,16 @@ impl ClickTool {
                 _ => None,
             };
 
+            // Watch for the target becoming the active app from here on: the
+            // prologue and the click itself can both activate it, and a
+            // result that says background delivery must not hide that.
+            let target_activation =
+                if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
+                    watch_target_activation(pid, prior_front)
+                } else {
+                    None
+                };
+
             // Restore the Swift background-click prologue that was left
             // disconnected in the original Rust port. It makes an opaque
             // target AppKit-active without raising/restacking its window, which
@@ -1924,17 +1980,21 @@ impl ClickTool {
             )
             .await;
 
-            if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
-                restore_user_focus_after_background_pixel(
-                    undo,
-                    pid,
-                    prior_front,
-                    prior_key_wid,
-                    window_id,
-                    focus_without_raise,
-                )
-                .await;
-            }
+            let target_activated =
+                if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
+                    restore_user_focus_after_background_pixel(
+                        undo,
+                        target_activation,
+                        pid,
+                        prior_front,
+                        prior_key_wid,
+                        window_id,
+                        focus_without_raise,
+                    )
+                    .await
+                } else {
+                    false
+                };
 
             let changes = super::finish_window_observation(snapshot).await;
 
@@ -1957,10 +2017,16 @@ impl ClickTool {
                         "effect": "unverifiable",
                         "focus_without_raise": focus_without_raise
                     });
+                    if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
+                        structured["delivery_mode"] =
+                            background_pixel_delivery(target_activated).into();
+                        structured["target_activated"] = target_activated.into();
+                    }
                     changes.add_window_identity(&mut structured);
                     ToolResult::text(format!(
-                        "✅ Posted {button_label} {target} ({}).{}",
+                        "✅ Posted {button_label} {target} ({}).{}{}",
                         super::pixel_route::delivery_note(route),
+                        target_activated_note(target_activated),
                         changes.result_suffix()
                     ))
                     .with_structured(structured)
@@ -3235,6 +3301,41 @@ mod tests {
             desc.contains("middle"),
             "description should mention middle button"
         );
+    }
+
+    /// trycua/cua#4277: a background pixel click whose target became the
+    /// active app deactivated the user's app, so its result must not project
+    /// to background delivery. One that left the user's app active still does.
+    #[test]
+    fn background_pixel_click_that_activated_the_target_is_not_background_delivery() {
+        use cua_driver_core::action_record::{
+            ActionExecutionRecord, ActionTransport, ActualDelivery,
+        };
+        for (target_activated, delivery) in [
+            (true, ActualDelivery::Foreground),
+            (false, ActualDelivery::Background),
+        ] {
+            let structured = serde_json::json!({
+                "path": super::super::pixel_route::path_label(PixelClickRoute::BackgroundPid),
+                "verified": false,
+                "effect": "unverifiable",
+                "focus_without_raise": true,
+                "delivery_mode": background_pixel_delivery(target_activated),
+                "target_activated": target_activated,
+            });
+            let record = ActionExecutionRecord::from_legacy(
+                "click",
+                &serde_json::json!({
+                    "pid": 1, "window_id": 2, "x": 3, "y": 4, "delivery_mode": "background"
+                }),
+                &structured,
+            )
+            .expect("background pixel click normalizes");
+            assert_eq!(record.transport, ActionTransport::MacosCgEventPid);
+            assert_eq!(record.actual_delivery, Some(delivery), "{target_activated}");
+            record.public_result().expect("public result");
+            assert_eq!(target_activated_note(target_activated).is_empty(), !target_activated);
+        }
     }
 
     /// Regression for the Swift→Rust port gap: only a raw background left

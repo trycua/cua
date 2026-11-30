@@ -1154,10 +1154,10 @@ fi
         self.assertEqual(
             len(expected["baseTools"]), len(set(expected["baseTools"]))
         )
-        self.assertEqual(len(expected["baseTools"]), 62)
+        self.assertEqual(len(expected["baseTools"]), 64)
         self.assertEqual(
             expected["outputSchemaCountByPlatform"],
-            {"darwin": 34, "linux": 38, "win32": 34},
+            {"darwin": 36, "linux": 40, "win32": 36},
         )
         self.assertEqual(
             expected["platformTools"],

@@ -207,6 +207,65 @@ impl Tool for SetAgentCursorBadgeTool {
     }
 }
 
+// ── annotate / clear_annotations ─────────────────────────────────────────────
+
+pub struct AnnotateTool;
+
+static ANNOTATE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+#[async_trait]
+impl Tool for AnnotateTool {
+    fn def(&self) -> &ToolDef {
+        ANNOTATE_DEF.get_or_init(|| canonical_cursor_def("annotate"))
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let input = match cua_driver_core::tool_args::parse_typed_projection::<
+            cua_driver_contract::AnnotateInput,
+        >("annotate", &args)
+        {
+            Ok(input) => input,
+            Err(refusal) => return refusal,
+        };
+        let session = resolve_cursor_key(&args);
+        if session.is_empty() {
+            return ToolResult::error("`session` is required for agent cursor controls.");
+        }
+        let (command, output) =
+            match cursor_overlay::annotations::annotate_command(&input, &session) {
+                Ok(resolved) => resolved,
+                Err(error) => return ToolResult::error(error),
+            };
+        crate::overlay::send_command(session, command);
+        ToolResult::text(cursor_overlay::annotations::annotate_summary(&output))
+            .with_structured(serde_json::to_value(&output).expect("annotate output serializes"))
+    }
+}
+
+pub struct ClearAnnotationsTool;
+
+static CLEAR_ANNOTATIONS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+#[async_trait]
+impl Tool for ClearAnnotationsTool {
+    fn def(&self) -> &ToolDef {
+        CLEAR_ANNOTATIONS_DEF.get_or_init(|| canonical_cursor_def("clear_annotations"))
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let session = resolve_cursor_key(&args);
+        if session.is_empty() {
+            return ToolResult::error("`session` is required for agent cursor controls.");
+        }
+        crate::overlay::send_command(
+            session.clone(),
+            cursor_overlay::OverlayCommand::ClearAnnotations,
+        );
+        ToolResult::text(format!("Cleared the annotations of session '{session}'."))
+            .with_structured(json!({ "session": session }))
+    }
+}
+
 pub struct GetAgentCursorStateV2Tool {
     pub(crate) state: Arc<ToolState>,
 }

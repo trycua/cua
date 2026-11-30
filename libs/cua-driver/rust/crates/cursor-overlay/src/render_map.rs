@@ -609,6 +609,68 @@ mod tests {
     }
 
     #[test]
+    fn annotations_paint_without_a_cursor_and_end_with_their_session() {
+        let mut map = map();
+        let annotate = |key: &str, ttl_ms| {
+            OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: key.to_owned(),
+                cmd: OverlayCommand::Annotate {
+                    shapes: vec![crate::AnnotationShape {
+                        kind: cua_driver_contract::AnnotationShapeKind::Rect,
+                        points: vec![(10.0, 10.0), (40.0, 30.0)],
+                        rgba: [255, 0, 0, 255],
+                        stroke_width: 4.0,
+                    }],
+                    ttl_ms,
+                },
+            })
+        };
+        let outline_alpha = |map: &Map, key: &str| {
+            let mut pixmap = tiny_skia::Pixmap::new(64, 64).unwrap();
+            crate::paint_cursor(&mut pixmap, &map.cursors[key], 0.0, 0.0, None, 1.0);
+            pixmap.pixel(25, 10).unwrap().alpha()
+        };
+
+        assert!(map.apply_msg(annotate("sessA", 0)).is_dirty());
+        let core = &map.cursors["sessA"];
+        assert!(!core.is_revealed(), "the session never showed its cursor");
+        assert!(core.paints_pixels());
+        assert_eq!(outline_alpha(&map, "sessA"), 255);
+        assert!(
+            !map.needs_frame_tick(),
+            "a persistent annotation needs no frames"
+        );
+
+        map.apply_msg(annotate("sessB", 500));
+        assert!(map.needs_frame_tick(), "a timed annotation counts down");
+        map.tick_all(0.6);
+        assert!(!map.cursors["sessB"].paints_pixels(), "it expired");
+        assert!(
+            map.cursors["sessA"].paints_pixels(),
+            "the other session kept its own"
+        );
+
+        let clear = OverlayMsg::Cmd(KeyedOverlayCommand {
+            key: "sessA".to_owned(),
+            cmd: OverlayCommand::ClearAnnotations,
+        });
+        assert!(map.apply_msg(clear.clone()).is_dirty());
+        assert!(!map.apply_msg(clear).is_dirty(), "nothing left to clear");
+        assert_eq!(outline_alpha(&map, "sessA"), 0);
+
+        map.apply_msg(annotate("sessA", 0));
+        assert!(map
+            .apply_msg(OverlayMsg::Remove("sessA".to_owned()))
+            .is_dirty());
+        assert!(!map.cursors.contains_key("sessA"), "session end drops them");
+        assert_eq!(
+            map.apply_msg(annotate("sessA", 0)),
+            MsgOutcome::Dropped("sessA".to_owned()),
+            "a late annotate cannot outlive the session"
+        );
+    }
+
+    #[test]
     fn default_and_empty_keys_are_guarded() {
         let mut map = map();
         for msg in [

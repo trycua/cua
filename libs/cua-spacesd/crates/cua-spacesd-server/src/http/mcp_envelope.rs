@@ -414,6 +414,8 @@ fn remote_tool(name: &str) -> bool {
             | "set_agent_cursor_motion"
             | "set_agent_cursor_theme"
             | "set_agent_cursor_badge"
+            | "annotate"
+            | "clear_annotations"
     )
 }
 

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{
+    AnnotateInput, AnnotateOutput, ClearAnnotationsInput, ClearAnnotationsOutput,
     GetAgentCursorStateInput, GetAgentCursorStateOutput, Platform, SchemaMode,
     SetAgentCursorBadgeInput, SetAgentCursorBadgeOutput, SetAgentCursorEnabledInput,
     SetAgentCursorEnabledOutput, SetAgentCursorMotionInput, SetAgentCursorMotionOutput,
@@ -43,6 +44,18 @@ pub fn contracts() -> Vec<ToolContract> {
             &["agent_cursor.state"],
             true,
         ),
+        contract::<AnnotateInput, AnnotateOutput>(
+            "annotate",
+            "Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. Visual only; kept out of the Driver's own screenshots.",
+            &["agent_cursor.annotate"],
+            false,
+        ),
+        contract::<ClearAnnotationsInput, ClearAnnotationsOutput>(
+            "clear_annotations",
+            "Remove every annotation a session drew with annotate.",
+            &["agent_cursor.annotate"],
+            false,
+        ),
     ]
 }
 
@@ -62,7 +75,8 @@ fn contract<I: ToolInput, O: ToolOutput>(
         annotations: ToolAnnotations {
             read_only,
             destructive: false,
-            idempotent: true,
+            // Each `annotate` call adds shapes; the rest set or read state.
+            idempotent: name != "annotate",
             open_world: false,
         },
         schema_mode: SchemaMode::CanonicalRuntime,
@@ -212,6 +226,55 @@ mod tests {
                 show_session_label: false
             })
         );
+    }
+
+    #[test]
+    fn annotate_takes_screen_shapes_with_optional_style_and_ttl() {
+        use crate::{AnnotateInput, AnnotationShapeKind, ClearAnnotationsInput};
+
+        let schema = AnnotateInput::input_schema();
+        assert_eq!(schema["required"], json!(["session", "shapes"]));
+        let shape = &schema["properties"]["shapes"]["items"];
+        assert_eq!(shape["required"], json!(["kind", "points"]));
+        assert_eq!(
+            shape["properties"]["kind"]["enum"],
+            json!(["rect", "ellipse", "path"])
+        );
+        assert_eq!(shape["properties"]["color"]["type"], "string");
+        assert_eq!(shape["properties"]["stroke_width"]["type"], "number");
+        assert_eq!(schema["properties"]["ttl_ms"]["type"], "integer");
+
+        let input: AnnotateInput = serde_json::from_value(json!({
+            "session": "s",
+            "shapes": [{"kind": "ellipse", "points": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]}],
+            "ttl_ms": 0
+        }))
+        .unwrap();
+        assert_eq!(input.shapes[0].kind, AnnotationShapeKind::Ellipse);
+        assert_eq!(input.ttl_ms, Some(0));
+        assert!(
+            serde_json::from_value::<AnnotateInput>(json!({
+                "session": "s",
+                "shapes": [],
+                "anchor": "screen"
+            }))
+            .is_err(),
+            "unknown fields are refused"
+        );
+        assert_eq!(
+            ClearAnnotationsInput::input_schema()["required"],
+            json!(["session"])
+        );
+
+        let contracts = super::contracts();
+        let annotate = contracts.iter().find(|c| c.name == "annotate").unwrap();
+        assert!(!annotate.annotations.idempotent, "each call adds shapes");
+        assert!(!annotate.annotations.read_only);
+        let clear = contracts
+            .iter()
+            .find(|c| c.name == "clear_annotations")
+            .unwrap();
+        assert!(clear.annotations.idempotent);
     }
 
     #[test]

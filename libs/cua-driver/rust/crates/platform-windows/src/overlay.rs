@@ -891,14 +891,33 @@ impl DirtyRect {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const CURSOR_PAD: i32 = cursor_overlay::session_badge::BADGE_MAX_WIDTH as i32 + 12;
 
-/// Window-local region one cursor paints this frame: the cursor/badge
-/// envelope plus its motion effects (trail, glow, magnet target glow, click
+/// Window-local region one cursor paints this frame: its session's
+/// annotations, the cursor/badge envelope, and its motion effects (trail, glow, magnet target glow, click
 /// ripple), which `paint_cursor` draws into the same surface and which can
 /// reach far past `CURSOR_PAD`. `composite_dirty` keeps this frame's union in
 /// `PREV_DIRTY`, so the next frame clears and re-presents the area an effect
 /// covered after it shrinks or ends. `None` when the cursor paints nothing.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn cursor_dirty_rect(
+    core: &RenderStateCore,
+    virt_x: i32,
+    virt_y: i32,
+    w: i32,
+    h: i32,
+) -> Option<DirtyRect> {
+    // The session's annotations paint whether or not its cursor shows.
+    let annotations = core
+        .annotation_bounds()
+        .and_then(|rect| effect_dirty_rect(rect, virt_x, virt_y, w, h));
+    DirtyRect::union(
+        annotations,
+        revealed_cursor_dirty_rect(core, virt_x, virt_y, w, h),
+    )
+}
+
+/// The cursor's own share of [`cursor_dirty_rect`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn revealed_cursor_dirty_rect(
     core: &RenderStateCore,
     virt_x: i32,
     virt_y: i32,
@@ -2196,6 +2215,31 @@ mod tests {
 
         core.visible = false;
         assert_eq!(cursor_dirty_rect(core, vx, vy, w, h), None);
+
+        // A hidden cursor's annotations still repaint, at their window-local
+        // spot grown by the stroke pad and 1 px of slack.
+        core.apply_command_base(
+            OverlayCommand::Annotate {
+                shapes: vec![cursor_overlay::AnnotationShape {
+                    kind: cua_driver_contract::AnnotationShapeKind::Rect,
+                    points: vec![(-1500.0, 100.0), (-1400.0, 200.0)],
+                    rgba: [255, 0, 0, 255],
+                    stroke_width: 4.0,
+                }],
+                ttl_ms: 0,
+            },
+            false,
+            false,
+        );
+        assert_eq!(
+            cursor_dirty_rect(core, vx, vy, w, h),
+            Some(DirtyRect {
+                x0: 415,
+                y0: 95,
+                x1: 525,
+                y1: 205,
+            })
+        );
     }
 
     #[test]

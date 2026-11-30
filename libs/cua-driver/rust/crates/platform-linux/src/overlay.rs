@@ -274,6 +274,34 @@ pub(crate) fn wayland_overlay_backend() -> WaylandOverlayBackend {
     })
 }
 
+/// Why this desktop's overlay cannot draw `annotate` shapes, or `None` when
+/// it can. The X11 window and the layer-shell surface paint the shared render
+/// map; the GNOME Shell helper draws a single compositor cursor and nothing
+/// else, and XWayland has no Driver overlay.
+#[cfg(target_os = "linux")]
+pub(crate) fn annotations_unsupported_reason() -> Option<&'static str> {
+    let routes = crate::routes::routes();
+    let overlay = routes.overlay_routes();
+    if overlay.contains(&crate::routes::OverlayRoute::X11Owner) {
+        return None;
+    }
+    if overlay.is_empty() {
+        return Some("this XWayland session has no Driver overlay");
+    }
+    annotation_backend_unsupported_reason(wayland_overlay_backend())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn annotation_backend_unsupported_reason(backend: WaylandOverlayBackend) -> Option<&'static str> {
+    match backend {
+        WaylandOverlayBackend::LayerShell => None,
+        WaylandOverlayBackend::SemanticShellHelper | WaylandOverlayBackend::LegacyShellHelper => {
+            Some("the GNOME Shell helper draws only the agent cursor")
+        }
+        WaylandOverlayBackend::None => Some("no Wayland overlay backend is available"),
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct X11OverlayThreadCleanup {
     receiver: Option<std::sync::mpsc::Receiver<OverlayMsg>>,
@@ -1105,7 +1133,7 @@ fn set_x11_effects_capable(map: &mut RenderMap, capable: bool) {
 
 #[cfg(target_os = "linux")]
 fn render_map_needs_z_order_tick(map: &RenderMap) -> bool {
-    map.cursors.values().any(|rs| rs.core.is_revealed())
+    map.cursors.values().any(|rs| rs.core.paints_pixels())
 }
 
 #[cfg(target_os = "linux")]
@@ -2864,11 +2892,45 @@ fn cursor_tile_bounds_with_effects(
     })
 }
 
+/// The tile covering a session's annotations, clamped to the screen. They
+/// paint whether or not the session's cursor is revealed.
+#[cfg(target_os = "linux")]
+fn annotation_tile_bounds(
+    core: &RenderStateCore,
+    screen_width: u32,
+    screen_height: u32,
+) -> Option<X11TileBounds> {
+    let [x, y, w, h] = core.annotation_bounds()?;
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (screen_width, screen_height) = (f64::from(screen_width), f64::from(screen_height));
+    // Clamp in f64 before the cast so a far off-screen shape cannot saturate.
+    let left = x.floor().clamp(0.0, screen_width) as i32;
+    let top = y.floor().clamp(0.0, screen_height) as i32;
+    let right = (x + w).ceil().clamp(0.0, screen_width) as i32;
+    let bottom = (y + h).ceil().clamp(0.0, screen_height) as i32;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(X11TileBounds {
+        x: i16::try_from(left).ok()?,
+        y: i16::try_from(top).ok()?,
+        width: u16::try_from(right - left).ok()?,
+        height: u16::try_from(bottom - top).ok()?,
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn render_x11_tiles(map: &RenderMap) -> Vec<X11PaintTile> {
     let mut bounds = Vec::new();
+    let (scr_w, scr_h) = (map.platform.scr_w, map.platform.scr_h);
     for rs in map.cursors.values() {
-        if let Some(tile) = cursor_tile_bounds(&rs.core, map.platform.scr_w, map.platform.scr_h) {
+        let tiles = [
+            cursor_tile_bounds(&rs.core, scr_w, scr_h),
+            annotation_tile_bounds(&rs.core, scr_w, scr_h),
+        ];
+        for tile in tiles.into_iter().flatten() {
             if !bounds.contains(&tile) {
                 bounds.push(tile);
             }
@@ -3822,6 +3884,27 @@ mod tests {
     fn wayland_display_does_not_start_legacy_x11_overlay() {
         assert!(!should_start_x11_overlay(true));
         assert!(should_start_x11_overlay(false));
+    }
+
+    #[test]
+    fn only_backends_that_paint_the_render_map_draw_annotations() {
+        assert_eq!(
+            annotation_backend_unsupported_reason(WaylandOverlayBackend::LayerShell),
+            None
+        );
+        for helper in [
+            WaylandOverlayBackend::SemanticShellHelper,
+            WaylandOverlayBackend::LegacyShellHelper,
+        ] {
+            assert_eq!(
+                annotation_backend_unsupported_reason(helper),
+                Some("the GNOME Shell helper draws only the agent cursor")
+            );
+        }
+        assert_eq!(
+            annotation_backend_unsupported_reason(WaylandOverlayBackend::None),
+            Some("no Wayland overlay backend is available")
+        );
     }
 
     #[test]
@@ -5901,6 +5984,47 @@ mod tests {
         assert_eq!(tile.bounds.height, 128);
         assert_eq!(tile.pixmap.data().len(), 128 * 128 * 4);
         assert!(tile.pixmap.data().len() < (map.platform.scr_w * map.platform.scr_h * 4) as usize);
+    }
+
+    #[test]
+    fn annotations_paint_their_own_tile_while_the_cursor_is_hidden() {
+        let mut map = default_render_map();
+        map.platform.scr_w = 1920;
+        map.platform.scr_h = 1080;
+        let cursor = map.cursors.get_mut("default").unwrap();
+        assert!(!cursor.core.is_revealed());
+        assert!(render_x11_tiles(&map).is_empty());
+        assert!(!render_map_needs_z_order_tick(&map));
+
+        let cursor = map.cursors.get_mut("default").unwrap();
+        cursor.apply_command(OverlayCommand::Annotate {
+            shapes: vec![cursor_overlay::AnnotationShape {
+                kind: cua_driver_contract::AnnotationShapeKind::Rect,
+                points: vec![(100.0, 200.0), (300.0, 260.0)],
+                rgba: [255, 0, 0, 255],
+                stroke_width: 4.0,
+            }],
+            ttl_ms: 0,
+        });
+        let tiles = render_x11_tiles(&map);
+        assert_eq!(tiles.len(), 1);
+        let tile = &tiles[0];
+        // The shape plus its stroke pad (stroke / 2 + 2 = 4 px).
+        assert_eq!(
+            (
+                tile.bounds.x,
+                tile.bounds.y,
+                tile.bounds.width,
+                tile.bounds.height
+            ),
+            (96, 196, 208, 68)
+        );
+        // The top edge, 4 px into the tile, is painted.
+        assert_eq!(tile.pixmap.pixel(100, 4).unwrap().alpha(), 255);
+        assert!(
+            render_map_needs_z_order_tick(&map),
+            "annotations keep the overlay above the windows they mark"
+        );
     }
 
     #[test]

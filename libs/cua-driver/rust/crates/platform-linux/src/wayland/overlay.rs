@@ -740,7 +740,7 @@ fn visible_cores_for_output<'a>(
     let mut visible_cores: Vec<_> = cores
         .iter()
         .filter(|(_, core)| {
-            core.is_revealed()
+            (core.is_revealed()
                 && (select_output(layouts, core.pos.0, core.pos.1)
                     .is_some_and(|selected| selected.id == output_id)
                     // A cursor on another output whose trail or glow reaches
@@ -748,7 +748,13 @@ fn visible_cores_for_output<'a>(
                     || output.is_some_and(|layout| {
                         core.effect_bounds()
                             .is_some_and(|rect| effect_rect_intersects_output(layout, rect))
-                    }))
+                    })))
+                // Annotations paint on every output they reach, whether or
+                // not the session's cursor is shown.
+                || output.is_some_and(|layout| {
+                    core.annotation_bounds()
+                        .is_some_and(|rect| effect_rect_intersects_output(layout, rect))
+                })
         })
         .collect();
     visible_cores.sort_by_key(|(left, _)| *left);
@@ -1151,9 +1157,12 @@ fn tick_all_cores(cores: &mut CursorMap<RenderStateCore>, dt: f64) -> Vec<Cursor
 
 /// The shared frame-tick predicate, including resting motion (the float bob),
 /// gated on a shown, placed cursor: a hidden cursor's motion is quiesced by
-/// [`quiesce_hidden`] and never repaints a layer surface.
+/// [`quiesce_hidden`] and never repaints a layer surface. Timed annotations
+/// tick either way.
 fn needs_frame_tick(core: &RenderStateCore) -> bool {
-    core.visible && core.placed && core.needs_frame_tick()
+    (core.visible && core.placed && core.needs_frame_tick())
+        // A timed annotation counts down whether or not the cursor shows.
+        || core.annotations.needs_frame_tick()
 }
 
 fn quiesce_hidden(core: &mut RenderStateCore) {
@@ -1202,12 +1211,20 @@ fn redraw(
     // cursor's own output are drawn and erased with no extra bookkeeping. A
     // trail or glow can spill onto a neighbouring output, though: paint those
     // outputs too, and record them as painted so they are cleared next frame.
+    // Annotations are placed the same way: every output they reach paints.
     let effect_rects = state
         .render
         .cursors
         .values()
         .filter(|core| core.is_revealed())
-        .filter_map(|core| core.effect_bounds());
+        .filter_map(|core| core.effect_bounds())
+        .chain(
+            state
+                .render
+                .cursors
+                .values()
+                .filter_map(RenderStateCore::annotation_bounds),
+        );
     for id in effect_spill_outputs(&layouts, effect_rects) {
         if selected.insert(id) && !targets.iter().any(|target| target.id == id) {
             targets.push(FrameTarget { id });
@@ -1868,6 +1885,61 @@ mod tests {
             RenderStateCore::new(CursorConfig::default()),
         )]);
         assert!(visible_cores_for_output(&unplaced, &layouts, 3).is_empty());
+    }
+
+    #[test]
+    fn annotations_paint_on_every_output_they_reach_while_the_cursor_is_hidden() {
+        let layouts = vec![
+            OutputLayout {
+                id: 3,
+                origin_x: -1920,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            OutputLayout {
+                id: 4,
+                origin_x: 0,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        let mut core = RenderStateCore::new(CursorConfig::default());
+        assert!(!core.is_revealed());
+        core.apply_command_base(
+            OverlayCommand::Annotate {
+                shapes: vec![cursor_overlay::AnnotationShape {
+                    kind: cua_driver_contract::AnnotationShapeKind::Rect,
+                    points: vec![(-100.0, 100.0), (100.0, 200.0)],
+                    rgba: [255, 0, 0, 255],
+                    stroke_width: 4.0,
+                }],
+                ttl_ms: 1_000,
+            },
+            false,
+            false,
+        );
+        assert!(
+            needs_frame_tick(&core),
+            "a timed annotation counts down on an unplaced cursor"
+        );
+        let cores = CursorMap::from([("session".to_owned(), core)]);
+        assert_eq!(visible_cores_for_output(&cores, &layouts, 3).len(), 1);
+        assert_eq!(visible_cores_for_output(&cores, &layouts, 4).len(), 1);
+        assert_eq!(
+            effect_spill_outputs(
+                &layouts,
+                cores
+                    .values()
+                    .filter_map(RenderStateCore::annotation_bounds)
+            ),
+            HashSet::from([3, 4])
+        );
+        // The right output paints the shape's top edge at its own origin.
+        let mut pm = tiny_skia::Pixmap::new(200, 200).unwrap();
+        cursor_overlay::paint_cursor(&mut pm, &cores["session"], 0.0, 0.0, None, 1.0);
+        assert_eq!(pm.pixel(50, 100).unwrap().alpha(), 255);
     }
 
     #[test]

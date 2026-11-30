@@ -239,6 +239,8 @@ fn session_guidance_is_exempt(tool_name: &str) -> bool {
             | "set_agent_cursor_motion"
             | "set_agent_cursor_theme"
             | "set_agent_cursor_badge"
+            | "annotate"
+            | "clear_annotations"
             | "get_agent_cursor_state"
     )
 }

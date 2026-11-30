@@ -1517,6 +1517,10 @@ pub fn register_all(
     registry.register(Box::new(cursor_tools::SetAgentCursorBadgeTool::new(
         state.clone(),
     )));
+    registry.register(Box::new(cursor_tools::AnnotateTool::new(state.clone())));
+    registry.register(Box::new(cursor_tools::ClearAnnotationsTool::new(
+        state.clone(),
+    )));
     registry.register(Box::new(cursor_tools::GetAgentCursorStateTool::new(
         state.clone(),
     )));

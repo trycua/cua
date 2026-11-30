@@ -586,6 +586,260 @@ const FfiConverterTypeActionResult = (() => {
     return new FFIConverter();
 })();
 
+/**
+ * The outline an `annotate` shape draws: `rect` outlines a rectangle and `ellipse` the
+ * ellipse inscribed in it, both from two opposite corners; `path` is an open polyline.
+ */
+export enum AnnotationShapeKind {
+    Rect,
+    Ellipse,
+    Path
+}
+
+const FfiConverterTypeAnnotationShapeKind = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = AnnotationShapeKind;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return AnnotationShapeKind.Rect;
+                case 2: return AnnotationShapeKind.Ellipse;
+                case 3: return AnnotationShapeKind.Path;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case AnnotationShapeKind.Rect: return ordinalConverter.write(1, into);
+                case AnnotationShapeKind.Ellipse: return ordinalConverter.write(2, into);
+                case AnnotationShapeKind.Path: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
+/**
+ * A global screen point, in the coordinates `move_cursor` takes without a target.
+ */
+export type AnnotationPoint = {
+    x: number,
+    y: number
+}
+
+/**
+ * Generated factory for {@link AnnotationPoint} record objects.
+ */
+export const AnnotationPoint = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<AnnotationPoint, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<AnnotationPoint>,
+    });
+})();
+
+const FfiConverterTypeAnnotationPoint = (() => {
+    type TypeName = AnnotationPoint;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                x: FfiConverterFloat64.read(from),
+                y: FfiConverterFloat64.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterFloat64.write(value.x, into);
+            FfiConverterFloat64.write(value.y, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterFloat64.allocationSize(value.x) +
+             FfiConverterFloat64.allocationSize(value.y);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type AnnotationShapeInput = {
+    /**
+     * `rect` or `ellipse` take exactly two points, opposite corners of the bounding box;
+     * `path` takes two or more.
+     */
+    kind: AnnotationShapeKind,
+    points: Array<AnnotationPoint>,
+    /**
+     * Outline color as `#RRGGBB` or `#RRGGBBAA`. Omit to use the session's cursor color.
+     */
+    color?: string,
+    /**
+     * Outline width in screen points (default 3).
+     */
+    strokeWidth?: number
+}
+
+/**
+ * Generated factory for {@link AnnotationShapeInput} record objects.
+ */
+export const AnnotationShapeInput = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<AnnotationShapeInput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<AnnotationShapeInput>,
+    });
+})();
+
+const FfiConverterTypeAnnotationShapeInput = (() => {
+    type TypeName = AnnotationShapeInput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                kind: FfiConverterTypeAnnotationShapeKind.read(from),
+                points: FfiConverterSequenceTypeAnnotationPoint.read(from),
+                color: FfiConverterOptionalString.read(from),
+                strokeWidth: FfiConverterOptionalFloat64.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterTypeAnnotationShapeKind.write(value.kind, into);
+            FfiConverterSequenceTypeAnnotationPoint.write(value.points, into);
+            FfiConverterOptionalString.write(value.color, into);
+            FfiConverterOptionalFloat64.write(value.strokeWidth, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterTypeAnnotationShapeKind.allocationSize(value.kind) +
+             FfiConverterSequenceTypeAnnotationPoint.allocationSize(value.points) +
+             FfiConverterOptionalString.allocationSize(value.color) +
+             FfiConverterOptionalFloat64.allocationSize(value.strokeWidth);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type AnnotateInput = {
+    /**
+     * Public label of the session that owns the annotation. `end_session` removes it.
+     */
+    session: string,
+    /**
+     * Shapes to outline on the session's overlay. They take no input and are kept out of
+     * the Driver's own screenshots, like the agent cursor.
+     */
+    shapes: Array<AnnotationShapeInput>,
+    /**
+     * How long the shapes stay, in milliseconds (default 3000). `0` keeps them until
+     * `clear_annotations` or `end_session`.
+     */
+    ttlMs?: bigint
+}
+
+/**
+ * Generated factory for {@link AnnotateInput} record objects.
+ */
+export const AnnotateInput = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<AnnotateInput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<AnnotateInput>,
+    });
+})();
+
+const FfiConverterTypeAnnotateInput = (() => {
+    type TypeName = AnnotateInput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                session: FfiConverterString.read(from),
+                shapes: FfiConverterSequenceTypeAnnotationShapeInput.read(from),
+                ttlMs: FfiConverterOptionalUInt64.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.session, into);
+            FfiConverterSequenceTypeAnnotationShapeInput.write(value.shapes, into);
+            FfiConverterOptionalUInt64.write(value.ttlMs, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.session) +
+             FfiConverterSequenceTypeAnnotationShapeInput.allocationSize(value.shapes) +
+             FfiConverterOptionalUInt64.allocationSize(value.ttlMs);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type AnnotateOutput = {
+    session: string,
+    /**
+     * Number of shapes drawn.
+     */
+    shapes: number,
+    /**
+     * How long they stay, in milliseconds; `0` until cleared.
+     */
+    ttlMs: bigint
+}
+
+/**
+ * Generated factory for {@link AnnotateOutput} record objects.
+ */
+export const AnnotateOutput = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<AnnotateOutput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<AnnotateOutput>,
+    });
+})();
+
+const FfiConverterTypeAnnotateOutput = (() => {
+    type TypeName = AnnotateOutput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                session: FfiConverterString.read(from),
+                shapes: FfiConverterUInt32.read(from),
+                ttlMs: FfiConverterUInt64.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.session, into);
+            FfiConverterUInt32.write(value.shapes, into);
+            FfiConverterUInt64.write(value.ttlMs, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.session) +
+             FfiConverterUInt32.allocationSize(value.shapes) +
+             FfiConverterUInt64.allocationSize(value.ttlMs);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 export type AppInfo = {
     pid: number,
     name: string,
@@ -702,6 +956,87 @@ const FfiConverterTypeBoundsExpectation = (() => {
              FfiConverterFloat64.allocationSize(value.width) +
              FfiConverterFloat64.allocationSize(value.height) +
              FfiConverterOptionalFloat64.allocationSize(value.tolerancePx);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type ClearAnnotationsInput = {
+    /**
+     * Public label of the session whose annotations to remove.
+     */
+    session: string
+}
+
+/**
+ * Generated factory for {@link ClearAnnotationsInput} record objects.
+ */
+export const ClearAnnotationsInput = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ClearAnnotationsInput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ClearAnnotationsInput>,
+    });
+})();
+
+const FfiConverterTypeClearAnnotationsInput = (() => {
+    type TypeName = ClearAnnotationsInput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                session: FfiConverterString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.session, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.session);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type ClearAnnotationsOutput = {
+    session: string
+}
+
+/**
+ * Generated factory for {@link ClearAnnotationsOutput} record objects.
+ */
+export const ClearAnnotationsOutput = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ClearAnnotationsOutput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ClearAnnotationsOutput>,
+    });
+})();
+
+const FfiConverterTypeClearAnnotationsOutput = (() => {
+    type TypeName = ClearAnnotationsOutput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                session: FfiConverterString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.session, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.session);
 
         }
     };
@@ -6876,8 +7211,17 @@ const FfiConverterOptionalTypeActionError = new FfiConverterOptional(FfiConverte
 // FfiConverter for ActionNextCall | undefined
 const FfiConverterOptionalTypeActionNextCall = new FfiConverterOptional(FfiConverterTypeActionNextCall);
 
+// FfiConverter for Array<AnnotationPoint>
+const FfiConverterSequenceTypeAnnotationPoint = new FfiConverterArray(FfiConverterTypeAnnotationPoint);
+
 // FfiConverter for number | undefined
 const FfiConverterOptionalFloat64 = new FfiConverterOptional(FfiConverterFloat64);
+
+// FfiConverter for Array<AnnotationShapeInput>
+const FfiConverterSequenceTypeAnnotationShapeInput = new FfiConverterArray(FfiConverterTypeAnnotationShapeInput);
+
+// FfiConverter for bigint | undefined
+const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
 
 // FfiConverter for ClickButton | undefined
 const FfiConverterOptionalTypeClickButton = new FfiConverterOptional(FfiConverterTypeClickButton);
@@ -6908,9 +7252,6 @@ const FfiConverterOptionalTypeActionTarget = new FfiConverterOptional(FfiConvert
 
 // FfiConverter for DesktopScope | undefined
 const FfiConverterOptionalTypeDesktopScope = new FfiConverterOptional(FfiConverterTypeDesktopScope);
-
-// FfiConverter for bigint | undefined
-const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
 
 // FfiConverter for Array<string> | undefined
 const FfiConverterOptionalSequenceString = new FfiConverterOptional(FfiConverterSequenceString);
@@ -7055,9 +7396,16 @@ export default Object.freeze({
     FfiConverterTypeActionResult,
     FfiConverterTypeActionRoute,
     FfiConverterTypeActionTarget,
+    FfiConverterTypeAnnotateInput,
+    FfiConverterTypeAnnotateOutput,
+    FfiConverterTypeAnnotationPoint,
+    FfiConverterTypeAnnotationShapeInput,
+    FfiConverterTypeAnnotationShapeKind,
     FfiConverterTypeAppInfo,
     FfiConverterTypeBoundsExpectation,
     FfiConverterTypeCaptureScope,
+    FfiConverterTypeClearAnnotationsInput,
+    FfiConverterTypeClearAnnotationsOutput,
     FfiConverterTypeClickButton,
     FfiConverterTypeClickInput,
     FfiConverterTypeClickPosition,

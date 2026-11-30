@@ -3266,8 +3266,12 @@ mod tests {
         use std::io::BufRead as _;
         use std::os::unix::process::CommandExt as _;
 
-        // SAFETY: signal 0 only checks that `pid` exists.
-        let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+        // A zombie has exited; whoever reaps it (possibly a subreaper that
+        // never does) is not under test.
+        let exited = |pid: u32| match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat.contains(") Z "),
+            Err(_) => true,
+        };
         let mut child = Command::new("/bin/sh")
             .args(["-c", "sleep 60 & echo $!"])
             .process_group(0)
@@ -3280,18 +3284,16 @@ mod tests {
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let descendant: i32 = line.trim().parse().expect("descendant pid");
+        let descendant: u32 = line.trim().parse().expect("descendant pid");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !std::fs::read_to_string(format!("/proc/{}/stat", child.id()))
-            .is_ok_and(|stat| stat.contains(") Z "))
-        {
+        while !exited(child.id()) {
             assert!(Instant::now() < deadline, "the leader did not exit");
             std::thread::sleep(Duration::from_millis(20));
         }
 
         assert!(signal_group_if_unreaped(&mut child));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while alive(descendant) {
+        while !exited(descendant) {
             assert!(
                 Instant::now() < deadline,
                 "descendant {descendant} survived"

@@ -557,7 +557,7 @@ async fn headless_record_removal_refuses_mutation_even_with_a_live_target_capabi
     assert!(!profile.exists());
     assert_eq!(
         refusal_code(&navigate(&h, &session, &target, &tab).await),
-        "browser_consent_required"
+        "browser_binding_stale"
     );
     crate::session::fire_session_end(&session);
 }

@@ -1720,7 +1720,7 @@ mod tests {
     /// `CUA_TEST_REAL_HEADLESS_CHROME=1 env -u DISPLAY -u WAYLAND_DISPLAY \
     ///  cargo test -p platform-linux real_headless_chrome -- --ignored --test-threads=1`
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
+    #[ignore = "launches the installed Chrome headless; set CUA_TEST_REAL_HEADLESS_CHROME=1"]
     async fn real_headless_chrome_types_clicks_reads_back_and_cleans_up() {
         use cua_driver_core::browser::tools::{
             BrowserClickTool, BrowserNavigateTool, BrowserPrepareTool, BrowserTypeTool,

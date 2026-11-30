@@ -28,8 +28,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus,
-    PropMode, Window, WindowClass, CLIENT_MESSAGE_EVENT,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode,
+    GrabStatus, InputFocus, MapState, PropMode, Window, WindowClass, CLIENT_MESSAGE_EVENT,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -133,6 +133,32 @@ pub struct ForegroundReport {
     /// The input opened a menu, so the target was left focused rather than
     /// restored: the pid whose new popup it is.
     pub menu_open: Option<u32>,
+    /// A keyboard action found the keyboard actively grabbed when it was
+    /// confirmed (see [`KeyboardGrab`]); `None` when it was free or the
+    /// action is a pointer action.
+    pub keyboard_grab: Option<KeyboardGrab>,
+}
+
+/// Who held an active keyboard grab that a keyboard action was let through.
+/// A grab the target cannot be shown to own is refused instead, except on
+/// an already-active target (see [`grab_verdict`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyboardGrab {
+    /// The topmost grabbing popup is the target's own (its open menu): the
+    /// keys go to the target's process.
+    Target,
+    /// No popup names the grab's owner. The target was already active and
+    /// focused, so it may be the target's own grab; delivery is unproven.
+    Unattributed,
+}
+
+impl KeyboardGrab {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Unattributed => "unattributed",
+        }
+    }
 }
 
 impl ForegroundReport {
@@ -149,6 +175,9 @@ impl ForegroundReport {
         if let Some(pid) = self.menu_open {
             v["focus_outcome"] = serde_json::json!("menu_open");
             v["grab_held_by"] = serde_json::json!(pid);
+        }
+        if let Some(grab) = self.keyboard_grab {
+            v["keyboard_grab"] = serde_json::json!(grab.as_str());
         }
         v
     }
@@ -637,6 +666,178 @@ impl X11 {
             None => false,
         }
     }
+
+    /// Whether another client holds an active keyboard grab (core or XI2).
+    ///
+    /// Probes with `GrabKeyboard` on a window of our own that is never
+    /// mapped. The server answers `AlreadyGrabbed` for another client's grab
+    /// before it checks viewability, and `GrabNotViewable` otherwise, so the
+    /// probe never takes a grab: the focused window sees no
+    /// `NotifyGrab`/`NotifyUngrab` focus events and an open menu is left
+    /// alone. A server that grants the grab anyway gets it released at once.
+    fn keyboard_grabbed(&self) -> Result<bool> {
+        let probe = self.conn.generate_id()?;
+        self.conn
+            .create_window(
+                0,
+                probe,
+                self.root,
+                -1,
+                -1,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &CreateWindowAux::new(),
+            )?
+            .check()?;
+        let status = self
+            .conn
+            .grab_keyboard(
+                false,
+                probe,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|cookie| Ok(cookie.reply()?.status));
+        if matches!(status, Ok(GrabStatus::SUCCESS)) {
+            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+        }
+        let _ = self.conn.destroy_window(probe);
+        let _ = self.conn.flush();
+        Ok(keyboard_grab_held(status?))
+    }
+
+    /// Who owns the topmost mapped popup that can hold a grab (a menu,
+    /// combo list or popover; not a tooltip, notification, drag icon or the
+    /// driver's own cursor overlay), compared with `target`. `None` when no
+    /// such popup is mapped.
+    fn grabbing_popup(&self, target: Window, target_pid: Option<u32>) -> Option<GrabPopup> {
+        let tree = self.conn.query_tree(self.root).ok()?.reply().ok()?;
+        let window_type = self.atom_if_exists(b"_NET_WM_WINDOW_TYPE");
+        let passive: Vec<u32> = [
+            &b"_NET_WM_WINDOW_TYPE_TOOLTIP"[..],
+            b"_NET_WM_WINDOW_TYPE_NOTIFICATION",
+            b"_NET_WM_WINDOW_TYPE_DND",
+        ]
+        .into_iter()
+        .filter_map(|name| self.atom_if_exists(name))
+        .collect();
+        // Children come bottom to top: the topmost popup is the newest menu.
+        tree.children.iter().rev().find_map(|&window| {
+            let attrs = self.conn.get_window_attributes(window).ok()?.reply().ok()?;
+            if !attrs.override_redirect
+                || attrs.map_state != MapState::VIEWABLE
+                || crate::overlay::is_x11_overlay_window(window)
+            {
+                return None;
+            }
+            let geometry = self.conn.get_geometry(window).ok()?.reply().ok()?;
+            if geometry.width <= 1 || geometry.height <= 1 {
+                return None;
+            }
+            let is_passive = window_type.is_some_and(|atom| {
+                self.conn
+                    .get_property(false, window, atom, AtomEnum::ATOM, 0, 16)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .and_then(|reply| {
+                        reply
+                            .value32()
+                            .map(|mut types| types.any(|t| passive.contains(&t)))
+                    })
+                    .unwrap_or(false)
+            });
+            if is_passive {
+                return None;
+            }
+            Some(GrabPopup {
+                window,
+                same_client: same_x11_client(window, target, self.resource_id_mask),
+                pid: self.window_pid(window),
+                target_pid,
+            })
+        })
+    }
+
+    fn atom_if_exists(&self, name: &[u8]) -> Option<u32> {
+        self.conn
+            .intern_atom(true, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|reply| reply.atom)
+            .filter(|atom| *atom != 0)
+    }
+}
+
+/// A `GrabKeyboard` status that means another client's grab decides where
+/// keys go: `AlreadyGrabbed`, or `GrabFrozen` (another client's grab froze
+/// the keyboard). `GrabNotViewable` is the answer of a free keyboard to the
+/// probe's unmapped window.
+fn keyboard_grab_held(status: GrabStatus) -> bool {
+    matches!(status, GrabStatus::ALREADY_GRABBED | GrabStatus::FROZEN)
+}
+
+/// The topmost grabbing popup, as [`X11::grabbing_popup`] read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GrabPopup {
+    window: Window,
+    /// Created by the same X client as the target toplevel.
+    same_client: bool,
+    /// The popup's `_NET_WM_PID`, if it names one.
+    pid: Option<u32>,
+    target_pid: Option<u32>,
+}
+
+impl GrabPopup {
+    /// The popup is the target's own: same X client, or the same process.
+    fn owned(&self) -> bool {
+        self.same_client || (self.pid.is_some() && self.pid == self.target_pid)
+    }
+
+    fn describe(&self) -> String {
+        match self.pid {
+            Some(pid) => format!("popup window 0x{:x} of pid {pid}", self.window),
+            None => format!("popup window 0x{:x} of another X client", self.window),
+        }
+    }
+}
+
+/// What a keyboard action does about the grab state read once the target
+/// was confirmed active and focused. An active grab routes keys to its
+/// owner, not to the focused window, so the confirmation alone proves
+/// nothing. Keys go through only when the topmost grabbing popup is the
+/// target's own (its open menu), or, flagged as unproven, when the target
+/// was already active and no popup names the owner (it may hold the grab
+/// itself). A foreign popup, or an unattributed grab on a target that had
+/// to be activated, is refused before any input is sent.
+fn grab_verdict(
+    held: bool,
+    popup: Option<GrabPopup>,
+    already_active: bool,
+) -> std::result::Result<Option<KeyboardGrab>, String> {
+    if !held {
+        return Ok(None);
+    }
+    match popup {
+        Some(popup) if popup.owned() => Ok(Some(KeyboardGrab::Target)),
+        Some(popup) => Err(format!(
+            "another X client holds an active keyboard grab ({}, likely an open menu), so \
+             keys would go to it rather than the target. Close that menu (press Escape on \
+             it or click elsewhere) and retry",
+            popup.describe()
+        )),
+        None if already_active => Ok(Some(KeyboardGrab::Unattributed)),
+        None => Err(
+            "another X client holds an active keyboard grab, so keys would go to it \
+             rather than the target. Release that grab (close its menu or dialog) and retry"
+                .to_owned(),
+        ),
+    }
 }
 
 struct ConfirmOutcome {
@@ -648,6 +849,9 @@ struct ConfirmOutcome {
     focus_within: bool,
     /// Set when the activation was not confirmed: see [`X11::focus_holder`].
     focus_holder: Option<String>,
+    /// For a keyboard action, what [`grab_verdict`] made of the grab state
+    /// once confirmed.
+    keyboard_grab: std::result::Result<Option<KeyboardGrab>, String>,
 }
 
 fn confirmed(target: Window, active: Option<Window>, focus_within: bool) -> bool {
@@ -657,11 +861,26 @@ fn confirmed(target: Window, active: Option<Window>, focus_within: bool) -> bool
     )
 }
 
-fn confirm_phase(target: Window, deadline: Instant) -> Result<ConfirmOutcome> {
+fn confirm_phase(
+    target: Window,
+    deadline: Instant,
+    keyboard: bool,
+    target_pid: Option<u32>,
+) -> Result<ConfirmOutcome> {
     let x = X11::open()?;
     let start = Instant::now();
     let prior = x.active_window().unwrap_or(0);
     let mut retried = false;
+    let grab = |already_active: bool| -> Result<_> {
+        if !keyboard {
+            return Ok(Ok(None));
+        }
+        let held = x.keyboard_grabbed()?;
+        let popup = held
+            .then(|| x.grabbing_popup(target, target_pid.or_else(|| x.owning_pid(target))))
+            .flatten();
+        Ok(grab_verdict(held, popup, already_active))
+    };
     // Already active and focused: leave the window (and any open menu / grab)
     // untouched — re-activating is what popped GTK menus back down.
     if confirmed(target, Some(prior), x.focus_is_within(target)) {
@@ -673,6 +892,7 @@ fn confirm_phase(target: Window, deadline: Instant) -> Result<ConfirmOutcome> {
             active_after: target,
             focus_within: true,
             focus_holder: None,
+            keyboard_grab: grab(true)?,
         });
     }
     x.activate(target, prior, deadline)?;
@@ -689,6 +909,7 @@ fn confirm_phase(target: Window, deadline: Instant) -> Result<ConfirmOutcome> {
                 active_after: target,
                 focus_within: true,
                 focus_holder: None,
+                keyboard_grab: grab(false)?,
             });
         }
         let now = Instant::now();
@@ -701,6 +922,7 @@ fn confirm_phase(target: Window, deadline: Instant) -> Result<ConfirmOutcome> {
                 active_after: x.active_window().unwrap_or(0),
                 focus_within,
                 focus_holder: Some(x.focus_holder()),
+                keyboard_grab: Ok(None),
             });
         }
         if retry_pending && now >= retry_at {
@@ -767,6 +989,7 @@ fn post_check(
 /// The target window confirmed active and focused, with the target
 /// process's window set read before the body for [`Activated::report`].
 pub struct Activated {
+    keyboard_grab: Option<KeyboardGrab>,
     target: Window,
     target_pid: Option<u32>,
     outcome: ConfirmOutcome,
@@ -782,14 +1005,17 @@ pub fn activate(xid: u64, opts: ForegroundOptions) -> Result<Activated> {
     let started = Instant::now();
     let settle = operation_deadline(opts.settle);
     let phase = operation_deadline(opts.settle + Duration::from_millis(1500));
-    let outcome =
-        run_with_deadline(phase, move || confirm_phase(target, settle)).ok_or_else(|| {
-            anyhow!(
-                "{CODE_TIMEOUT}: the X server did not answer the activation of window \
+    let (keyboard, caller_pid) = (opts.keyboard, opts.target_pid);
+    let outcome = run_with_deadline(phase, move || {
+        confirm_phase(target, settle, keyboard, caller_pid)
+    })
+    .ok_or_else(|| {
+        anyhow!(
+            "{CODE_TIMEOUT}: the X server did not answer the activation of window \
                  0x{xid:x} within {:?}; no input was sent",
-                started.elapsed()
-            )
-        })??;
+            started.elapsed()
+        )
+    })??;
     if !outcome.confirmed {
         let holder = outcome.focus_holder.as_deref().unwrap_or("unknown");
         let cause = if outcome.active_after == 0 {
@@ -809,8 +1035,18 @@ pub fn activate(xid: u64, opts: ForegroundOptions) -> Result<Activated> {
             outcome.focus_within
         ));
     }
+    let keyboard_grab = match &outcome.keyboard_grab {
+        Ok(grab) => *grab,
+        Err(why) => {
+            return Err(anyhow!(
+                "{CODE_UNAVAILABLE}: window 0x{xid:x} is the active, focused window, but \
+                 {why}; no input was sent"
+            ))
+        }
+    };
     let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
     Ok(Activated {
+        keyboard_grab,
         target,
         target_pid,
         outcome,
@@ -823,6 +1059,7 @@ impl Activated {
     /// body ran.
     pub fn report(self) -> ForegroundReport {
         let Activated {
+            keyboard_grab,
             target,
             target_pid,
             outcome,
@@ -859,6 +1096,7 @@ impl Activated {
             window_change_owned: window_change.as_ref().is_some_and(|c| c.owned),
             window_change: window_change.map(|c| c.summary),
             menu_open: None,
+            keyboard_grab,
         }
     }
 }
@@ -1066,6 +1304,7 @@ mod tests {
             window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
             window_change_owned: false,
             menu_open: None,
+            keyboard_grab: None,
         };
         let json = report.to_json();
         assert_eq!(json["activated"], false);
@@ -1131,6 +1370,89 @@ mod tests {
         assert!(!change.owned);
     }
 
+    fn popup(same_client: bool, pid: Option<u32>, target_pid: Option<u32>) -> GrabPopup {
+        GrabPopup {
+            window: 0x40_0001,
+            same_client,
+            pid,
+            target_pid,
+        }
+    }
+
+    /// `GrabNotViewable` is a free keyboard's answer to the unmapped probe;
+    /// `AlreadyGrabbed` and `GrabFrozen` are another client's grab.
+    #[test]
+    fn only_a_foreign_grab_status_means_the_keyboard_is_held() {
+        assert!(keyboard_grab_held(GrabStatus::ALREADY_GRABBED));
+        assert!(keyboard_grab_held(GrabStatus::FROZEN));
+        assert!(!keyboard_grab_held(GrabStatus::NOT_VIEWABLE));
+        assert!(!keyboard_grab_held(GrabStatus::SUCCESS));
+        assert!(!keyboard_grab_held(GrabStatus::INVALID_TIME));
+    }
+
+    /// #5674: an active grab routes keys to its owner, so a foreign popup's
+    /// grab is refused on both paths, and an unattributed one on a target
+    /// that had to be activated; the target's own menu, or an unattributed
+    /// grab on an already-focused target, goes through flagged.
+    #[test]
+    fn grab_verdict_refuses_keys_another_client_would_receive() {
+        assert_eq!(grab_verdict(false, None, true), Ok(None));
+        assert_eq!(grab_verdict(false, None, false), Ok(None));
+        let foreign = popup(false, Some(7), Some(42));
+        for already_active in [true, false] {
+            let refusal = grab_verdict(true, Some(foreign), already_active).unwrap_err();
+            assert!(refusal.contains("active keyboard grab"), "{refusal}");
+            assert!(
+                refusal.contains("popup window 0x400001 of pid 7"),
+                "{refusal}"
+            );
+        }
+        let anonymous = grab_verdict(true, Some(popup(false, None, Some(42))), true).unwrap_err();
+        assert!(anonymous.contains("of another X client"), "{anonymous}");
+        assert_eq!(
+            grab_verdict(true, Some(popup(true, None, None)), false),
+            Ok(Some(KeyboardGrab::Target))
+        );
+        assert_eq!(
+            grab_verdict(true, Some(popup(false, Some(42), Some(42))), true),
+            Ok(Some(KeyboardGrab::Target))
+        );
+        assert_eq!(
+            grab_verdict(true, None, true),
+            Ok(Some(KeyboardGrab::Unattributed))
+        );
+        assert!(grab_verdict(true, None, false).is_err());
+    }
+
+    /// A popup naming no pid is not the target's just because the target's
+    /// pid is unknown too.
+    #[test]
+    fn unknown_pids_do_not_attribute_a_popup() {
+        assert!(!popup(false, None, None).owned());
+        assert!(!popup(false, Some(3), None).owned());
+        assert!(popup(true, Some(3), Some(4)).owned());
+    }
+
+    #[test]
+    fn report_names_the_keyboard_grab() {
+        let report = ForegroundReport {
+            already_active: true,
+            retried_activation: false,
+            confirm_ms: 0,
+            focus_after: FocusAfter::Target,
+            window_change: None,
+            window_change_owned: false,
+            menu_open: None,
+            keyboard_grab: Some(KeyboardGrab::Unattributed),
+        };
+        assert_eq!(report.to_json()["keyboard_grab"], "unattributed");
+        let free = ForegroundReport {
+            keyboard_grab: None,
+            ..report
+        };
+        assert!(free.to_json().get("keyboard_grab").is_none());
+    }
+
     #[test]
     fn unavailable_display_is_structured() {
         let display = crate::test_env::unreachable_x11_display();
@@ -1140,5 +1462,149 @@ mod tests {
             panic!("connect must fail")
         };
         assert!(error_code(&error).is_some(), "{error}");
+    }
+}
+
+/// The grab probe against a real X server (#5674): another client's popup
+/// holding an active keyboard grab while the target is the active, focused
+/// window, as in the issue's reproduction.
+#[cfg(test)]
+mod grab_probe_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn start_xvfb() -> (Server, String) {
+        let mut server = Server(
+            Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run the keyboard grab probe tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        (server, format!(":{}", number.trim()))
+    }
+
+    fn window(conn: &RustConnection, root: Window, override_redirect: bool) -> Window {
+        let window = conn.generate_id().unwrap();
+        conn.create_window(
+            COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            10,
+            10,
+            200,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .override_redirect(u32::from(override_redirect))
+                .event_mask(EventMask::FOCUS_CHANGE),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.map_window(window).unwrap().check().unwrap();
+        window
+    }
+
+    /// A grabbing popup of `conn`'s client, as the issue's `popupgrab.c`.
+    fn grab_from_popup(conn: &RustConnection, root: Window) -> Window {
+        let popup = window(conn, root, true);
+        let status = conn
+            .grab_keyboard(
+                true,
+                popup,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        assert_eq!(status, GrabStatus::SUCCESS);
+        popup
+    }
+
+    fn release(conn: &RustConnection, popup: Window) {
+        conn.ungrab_keyboard(x11rb::CURRENT_TIME).unwrap();
+        conn.destroy_window(popup).unwrap().check().unwrap();
+    }
+
+    fn keyboard_outcome(target: Window) -> Result<Option<KeyboardGrab>> {
+        activate(u64::from(target), ForegroundOptions::keyboard()).map(|a| a.keyboard_grab)
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn a_foreign_keyboard_grab_refuses_keys_to_the_focused_target() {
+        let (_server, display) = start_xvfb();
+        let _env = crate::test_env::x11_display(&display);
+        let (app, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let root = app.setup().roots[screen].root;
+        let target = window(&app, root, false);
+        // No window manager: publish the target as active and focus it, so
+        // the transaction takes its already-active path, as in the issue.
+        let active = app
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        app.change_property32(PropMode::REPLACE, root, active, AtomEnum::WINDOW, &[target])
+            .unwrap()
+            .check()
+            .unwrap();
+        app.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        while app.poll_for_event().unwrap().is_some() {}
+
+        // A free keyboard: keys go through, and the probe took no grab, so
+        // the focused target saw no NotifyGrab/NotifyUngrab focus events.
+        assert_eq!(keyboard_outcome(target).unwrap(), None);
+        app.get_input_focus().unwrap().reply().unwrap();
+        let focus_events: Vec<_> = std::iter::from_fn(|| app.poll_for_event().unwrap())
+            .filter(|e| matches!(e, Event::FocusIn(_) | Event::FocusOut(_)))
+            .collect();
+        assert!(focus_events.is_empty(), "{focus_events:?}");
+
+        // Another client's popup holds the grab: refused, no input sent.
+        let (other, _) = RustConnection::connect(Some(&display)).unwrap();
+        let popup = grab_from_popup(&other, root);
+        let refusal = keyboard_outcome(target).unwrap_err();
+        assert_eq!(error_code(&refusal), Some(CODE_UNAVAILABLE), "{refusal}");
+        let text = refusal.to_string();
+        assert!(text.contains("active keyboard grab"), "{text}");
+        assert!(text.contains(&format!("0x{popup:x}")), "{text}");
+        assert!(text.contains("no input was sent"), "{text}");
+        // A pointer action is routed by stacking, not by the keyboard grab.
+        assert!(activate(u64::from(target), ForegroundOptions::pointer()).is_ok());
+        release(&other, popup);
+
+        // The target's own open menu holds the grab: keys go to it.
+        let menu = grab_from_popup(&app, root);
+        assert_eq!(
+            keyboard_outcome(target).unwrap(),
+            Some(KeyboardGrab::Target)
+        );
+        release(&app, menu);
+        assert_eq!(keyboard_outcome(target).unwrap(), None);
     }
 }

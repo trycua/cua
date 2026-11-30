@@ -523,6 +523,12 @@ pub(super) const TARGET_ACTIVATED_NOTE: &str =
 /// restore having re-activated the user's app (`reactivated`). Reading the
 /// record only after the observation covers a queued event that activates the
 /// target late, while the target is still exempt from focus suppression.
+///
+/// The observation can return before its deadline and finish on a detached
+/// watcher. An activation after this result returns cannot change it; the
+/// target then stays frontmost (it is exempt from the undo), and the detached
+/// watcher reports that foreground change on the next action's result, the
+/// same contract as any other change in that tail.
 pub(super) async fn finish_background_pixel(
     snapshot: crate::window_change_detector::Snapshot,
     activation: Option<crate::focus_steal::ActivationRecord>,
@@ -1829,12 +1835,12 @@ impl ClickTool {
             // Watch for the target becoming the active app from here on: the
             // prologue and the click itself can both activate it, and a
             // result that says background delivery must not hide that.
-            let activation =
-                if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
-                    watch_target_activation(pid, prior_front)
-                } else {
-                    None
-                };
+            let activation = if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
+            {
+                watch_target_activation(pid, prior_front)
+            } else {
+                None
+            };
 
             // Restore the Swift background-click prologue that was left
             // disconnected in the original Rust port. It makes an opaque
@@ -1990,20 +1996,20 @@ impl ClickTool {
             )
             .await;
 
-            let reactivated =
-                if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
-                    restore_user_focus_after_background_pixel(
-                        undo,
-                        pid,
-                        prior_front,
-                        prior_key_wid,
-                        window_id,
-                        focus_without_raise,
-                    )
-                    .await
-                } else {
-                    false
-                };
+            let reactivated = if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
+            {
+                restore_user_focus_after_background_pixel(
+                    undo,
+                    pid,
+                    prior_front,
+                    prior_key_wid,
+                    window_id,
+                    focus_without_raise,
+                )
+                .await
+            } else {
+                false
+            };
 
             let finished = finish_background_pixel(snapshot, activation, reactivated);
             let (changes, target_activated) = finished.await;

@@ -3580,6 +3580,63 @@ fn run_existing_profile_attach(spec: &BrowserSpec) {
     );
 }
 
+/// Helium has no setup descriptor, so an existing-profile attach without an
+/// endpoint refuses with `browser_route_unavailable` and no setup side effects.
+fn assert_helium_route_refusal(refused: &ToolResponse) {
+    assert_eq!(
+        refused.structured()["refusal"]["code"],
+        "browser_route_unavailable",
+        "{}",
+        refused.raw
+    );
+    assert!(
+        refused.structured()["refusal"]["detail"]["setup_side_effects"].is_null(),
+        "{}",
+        refused.raw
+    );
+}
+
+/// On macOS an existing-profile attach on the user's Space runs only while the
+/// browser is in front, so prove the route refusal there before the
+/// background oracles start (see `prepare_same_space_attachment`).
+fn helium_refusal_in_front(
+    fixture: &mut BrowserFixture,
+    request: &serde_json::Value,
+) -> Option<ToolResponse> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let raised = fixture.driver.call(
+        "bring_to_front",
+        serde_json::json!({ "pid": fixture.pid, "window_id": fixture.window_id }),
+    );
+    assert!(!raised.is_error(), "bring_to_front failed: {}", raised.raw);
+    let refused = fixture.driver.call("browser_prepare", request.clone());
+    assert_helium_route_refusal(&refused);
+    Some(refused)
+}
+
+/// The background attempt under the oracles. On macOS it meets the same-Space
+/// guard and the route refusal proven in front is the observation; elsewhere
+/// the background attempt itself is the route refusal.
+fn helium_background_refusal(
+    fixture: &mut BrowserFixture,
+    request: &serde_json::Value,
+    foreground_refusal: Option<ToolResponse>,
+) -> ToolResponse {
+    let refused = fixture.driver.call("browser_prepare", request.clone());
+    match foreground_refusal {
+        Some(foreground) => {
+            assert_same_space_background_refusal(&refused);
+            foreground
+        }
+        None => {
+            assert_helium_route_refusal(&refused);
+            refused
+        }
+    }
+}
+
 fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-helium-standalone-missing-active-port",
@@ -3611,44 +3668,9 @@ fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
                 "pid": fixture.pid as i64, "window_id": fixture.window_id,
                 "session": session, "strategy": {"kind": "existing_profile"}
             });
-            let assert_missing_endpoint_refusal = |refused: &ToolResponse| {
-                assert_eq!(
-                    refused.structured()["refusal"]["code"],
-                    "browser_route_unavailable",
-                    "{}",
-                    refused.raw
-                );
-                assert!(
-                    refused.structured()["refusal"]["detail"]["setup_side_effects"].is_null(),
-                    "{}",
-                    refused.raw
-                );
-            };
-            // On macOS an existing-profile attach on the user's Space runs only
-            // while the browser is in front, so prove the missing-endpoint
-            // refusal there before the background oracles start.
-            let foreground_refusal = cfg!(target_os = "macos").then(|| {
-                let raised = fixture.driver.call(
-                    "bring_to_front",
-                    serde_json::json!({ "pid": fixture.pid, "window_id": fixture.window_id }),
-                );
-                assert!(!raised.is_error(), "bring_to_front failed: {}", raised.raw);
-                let refused = fixture.driver.call("browser_prepare", request.clone());
-                assert_missing_endpoint_refusal(&refused);
-                refused
-            });
+            let foreground_refusal = helium_refusal_in_front(&mut fixture, &request);
             run_with_background_oracles(&mut fixture, |fixture| {
-                let refused = fixture.driver.call("browser_prepare", request.clone());
-                let refused = match foreground_refusal {
-                    Some(foreground) => {
-                        assert_same_space_background_refusal(&refused);
-                        foreground
-                    }
-                    None => {
-                        assert_missing_endpoint_refusal(&refused);
-                        refused
-                    }
-                };
+                let refused = helium_background_refusal(fixture, &request, foreground_refusal);
                 wait_for_text(&fixture.server, "lbl-counter", "counter=0");
                 Observation::refused(
                     RefusalCode::BrowserRouteUnavailable,
@@ -3673,30 +3695,18 @@ fn run_helium_setup_refusal(spec: &BrowserSpec) {
             let mut fixture = launch_unprepared_browser(spec, &scenario);
             *evidence = recording_evidence(fixture.driver.recording_dir());
             fixture.driver.start_behavior_recording();
+            let session = format!("helium-setup-refusal-{}", fixture.pid);
+            let started = fixture
+                .driver
+                .call("start_session", serde_json::json!({"session": session}));
+            assert!(!started.is_error(), "{}", started.raw);
+            let request = serde_json::json!({
+                "pid": fixture.pid as i64, "window_id": fixture.window_id,
+                "session": session, "strategy": {"kind": "existing_profile"}
+            });
+            let foreground_refusal = helium_refusal_in_front(&mut fixture, &request);
             run_with_background_oracles(&mut fixture, |fixture| {
-                let session = format!("helium-setup-refusal-{}", fixture.pid);
-                let started = fixture
-                    .driver
-                    .call("start_session", serde_json::json!({"session": session}));
-                assert!(!started.is_error(), "{}", started.raw);
-                let refused = fixture.driver.call(
-                    "browser_prepare",
-                    serde_json::json!({
-                        "pid": fixture.pid as i64, "window_id": fixture.window_id,
-                        "session": session, "strategy": {"kind": "existing_profile"}
-                    }),
-                );
-                assert_eq!(
-                    refused.structured()["refusal"]["code"],
-                    "browser_route_unavailable",
-                    "{}",
-                    refused.raw
-                );
-                assert!(
-                    refused.structured()["refusal"]["detail"]["setup_side_effects"].is_null(),
-                    "{}",
-                    refused.raw
-                );
+                let refused = helium_background_refusal(fixture, &request, foreground_refusal);
                 assert!(devtools_active_port(fixture._profile.path()).is_none());
                 let windows = fixture
                     .driver

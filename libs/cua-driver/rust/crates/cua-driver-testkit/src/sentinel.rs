@@ -531,66 +531,6 @@ fn wait_for_sentinel_accessibility(
     }
 }
 
-#[cfg(test)]
-mod sentinel_ax_tests {
-    use super::*;
-    use crate::ToolResponse;
-    use serde_json::{json, Value};
-
-    struct Scripted(Vec<Value>);
-    impl Driver for Scripted {
-        fn call(&mut self, tool: &str, _: Value) -> ToolResponse {
-            assert_eq!(tool, "get_window_state");
-            let state = if self.0.len() > 1 {
-                self.0.remove(0)
-            } else {
-                self.0[0].clone()
-            };
-            ToolResponse::new(String::new(), state, false, Value::Null)
-        }
-    }
-
-    fn state(truncated: bool, pending: u64, count: u64) -> Value {
-        json!({"truncated": truncated, "nodes_pending": pending, "element_count": count})
-    }
-
-    #[test]
-    fn partial_and_bare_trees_are_not_ready() {
-        assert!(!sentinel_tree_is_ready(&state(true, 1, 1)));
-        assert!(!sentinel_tree_is_ready(&state(false, 0, 1)));
-        assert!(!sentinel_tree_is_ready(&state(false, 3, 40)));
-        assert!(!sentinel_tree_is_ready(&Value::Null));
-        assert!(sentinel_tree_is_ready(&state(false, 0, 102)));
-    }
-
-    #[test]
-    fn waits_through_late_tree_then_succeeds() {
-        let mut driver = Scripted(vec![
-            state(true, 1, 0),
-            state(false, 0, 1),
-            state(false, 0, 90),
-        ]);
-        let target = TargetWindow {
-            pid: 1,
-            native_id: 2,
-        };
-        wait_for_sentinel_accessibility(&mut driver, target, Duration::from_secs(5)).unwrap();
-    }
-
-    #[test]
-    fn never_ready_tree_fails_the_launch() {
-        let mut driver = Scripted(vec![state(true, 1, 0)]);
-        let target = TargetWindow {
-            pid: 1,
-            native_id: 2,
-        };
-        let error =
-            wait_for_sentinel_accessibility(&mut driver, target, Duration::from_millis(300))
-                .unwrap_err();
-        assert!(error.contains("accessibility tree"));
-    }
-}
-
 fn wait_for_journal(path: &std::path::Path, deadline: Instant, marker: &str, state: &str) {
     loop {
         let journal = fs::read_to_string(path).unwrap_or_default();
@@ -1457,5 +1397,65 @@ fn electron_fixture() -> ElectronFixture {
                 "--force-renderer-accessibility",
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod sentinel_ax_tests {
+    use super::*;
+    use crate::ToolResponse;
+    use serde_json::{json, Value};
+
+    struct Scripted(Vec<Value>);
+    impl Driver for Scripted {
+        fn call(&mut self, tool: &str, _: Value) -> ToolResponse {
+            assert_eq!(tool, "get_window_state");
+            let state = if self.0.len() > 1 {
+                self.0.remove(0)
+            } else {
+                self.0[0].clone()
+            };
+            ToolResponse::new(String::new(), state, false, Value::Null)
+        }
+    }
+
+    fn state(truncated: bool, pending: u64, count: u64) -> Value {
+        json!({"truncated": truncated, "nodes_pending": pending, "element_count": count})
+    }
+
+    #[test]
+    fn partial_and_bare_trees_are_not_ready() {
+        assert!(!sentinel_tree_is_ready(&state(true, 1, 1)));
+        assert!(!sentinel_tree_is_ready(&state(false, 0, 1)));
+        assert!(!sentinel_tree_is_ready(&state(false, 3, 40)));
+        assert!(!sentinel_tree_is_ready(&Value::Null));
+        assert!(sentinel_tree_is_ready(&state(false, 0, 102)));
+    }
+
+    #[test]
+    fn waits_through_late_tree_then_succeeds() {
+        let mut driver = Scripted(vec![
+            state(true, 1, 0),
+            state(false, 0, 1),
+            state(false, 0, 90),
+        ]);
+        let target = TargetWindow {
+            pid: 1,
+            native_id: 2,
+        };
+        wait_for_sentinel_accessibility(&mut driver, target, Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn never_ready_tree_fails_the_launch() {
+        let mut driver = Scripted(vec![state(true, 1, 0)]);
+        let target = TargetWindow {
+            pid: 1,
+            native_id: 2,
+        };
+        let error =
+            wait_for_sentinel_accessibility(&mut driver, target, Duration::from_millis(300))
+                .unwrap_err();
+        assert!(error.contains("accessibility tree"));
     }
 }

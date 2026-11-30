@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Focused stdlib tests for qualify.py decisions; no Android device required."""
+
 import importlib.util
 import pathlib
 import subprocess
@@ -7,8 +8,9 @@ import sys
 import unittest
 from unittest import mock
 
-
-spec = importlib.util.spec_from_file_location("qualify", pathlib.Path(__file__).with_name("qualify.py"))
+spec = importlib.util.spec_from_file_location(
+    "qualify", pathlib.Path(__file__).with_name("qualify.py")
+)
 qualify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qualify)
 
@@ -21,17 +23,29 @@ class QualifyTest(unittest.TestCase):
     def test_each_role_refuses_the_other_device_class_before_mutation(self):
         self.assertEqual(qualify.admission("emulator", "emulator-5554", EMULATOR, ONLINE), [])
         self.assertEqual(qualify.admission("physical", "PHONE1", PHONE, ONLINE), [])
-        self.assertEqual(qualify.admission("emulator", "PHONE1", PHONE, ONLINE), ["device_class_is_physical"])
-        self.assertEqual(qualify.admission("physical", "emulator-5554", EMULATOR, ONLINE), ["device_class_is_emulator"])
+        self.assertEqual(
+            qualify.admission("emulator", "PHONE1", PHONE, ONLINE), ["device_class_is_physical"]
+        )
+        self.assertEqual(
+            qualify.admission("physical", "emulator-5554", EMULATOR, ONLINE),
+            ["device_class_is_emulator"],
+        )
         self.assertEqual(qualify.device_class({"ro.boot.qemu": "1"}), "emulator")
 
     def test_offline_or_unauthorized_devices_are_refused(self):
-        self.assertEqual(qualify.admission("physical", "PHONE2", {}, ONLINE), ["not_online:unauthorized"])
-        self.assertEqual(qualify.admission("physical", "MISSING", {}, ONLINE), ["not_online:absent"])
+        self.assertEqual(
+            qualify.admission("physical", "PHONE2", {}, ONLINE), ["not_online:unauthorized"]
+        )
+        self.assertEqual(
+            qualify.admission("physical", "MISSING", {}, ONLINE), ["not_online:absent"]
+        )
 
     def test_unsupported_api_levels_are_recorded_not_skipped(self):
         self.assertEqual(qualify.unsupported(PHONE), [])
-        self.assertEqual(qualify.unsupported({"ro.build.version.sdk": "36"}), ["api_level_36_runtime_requires_37"])
+        self.assertEqual(
+            qualify.unsupported({"ro.build.version.sdk": "36"}),
+            ["api_level_36_runtime_requires_37"],
+        )
 
     def test_physical_phase_runs_only_after_the_emulator_passes(self):
         self.assertIsNone(qualify.physical_gate("pass"))
@@ -41,9 +55,15 @@ class QualifyTest(unittest.TestCase):
     def test_only_two_passing_phases_are_a_full_qualification(self):
         def phases(emulator, physical):
             return {"emulator": {"status": emulator}, "physical": {"status": physical}}
+
         self.assertEqual(qualify.verdict(phases("pass", "pass")), ("full", 0))
         self.assertEqual(qualify.verdict(phases("pass", "not_selected")), ("emulator_only", 0))
-        for emulator, physical in (("pass", "fail"), ("pass", "unsupported"), ("fail", "blocked"), ("fail", "not_selected")):
+        for emulator, physical in (
+            ("pass", "fail"),
+            ("pass", "unsupported"),
+            ("fail", "blocked"),
+            ("fail", "not_selected"),
+        ):
             self.assertEqual(qualify.verdict(phases(emulator, physical)), ("incomplete", 1))
 
     def test_receipt_text_names_devices_by_role_only(self):
@@ -60,7 +80,9 @@ RootTask id=371 bounds=[0,0][1080,1920] displayId=49 userId=0
   taskId=371: com.example.other/com.example.other.Main bounds=[0,0][1080,1920] userId=0
 """
         self.assertEqual(qualify.synthetic_tasks_off_main_display(stack), [370])
-        self.assertEqual(qualify.synthetic_tasks_off_main_display(stack.split("RootTask id=370")[0]), [])
+        self.assertEqual(
+            qualify.synthetic_tasks_off_main_display(stack.split("RootTask id=370")[0]), []
+        )
 
     def test_cleanup_that_cannot_be_probed_is_unknown_not_clean(self):
         def failing(*command):
@@ -76,10 +98,20 @@ RootTask id=371 bounds=[0,0][1080,1920] displayId=49 userId=0
         self.assertEqual(qualify.cleanup(lambda *command: "", {})["result"], "clean")
 
     def test_empty_serials_are_refused_before_adb(self):
-        for argv in (["--emulator", "emulator-5554", "--physical", ""], ["--emulator", " ", "--emulator-only"]):
-            with mock.patch.object(sys, "argv", ["qualify.py", *argv, "--driver", "d", "--evidence-dir", "/nonexistent/e"]), \
-                    mock.patch.object(qualify.subprocess, "run", wraps=subprocess.run) as run, \
-                    mock.patch("sys.stderr"), self.assertRaises(SystemExit) as exited:
+        for argv in (
+            ["--emulator", "emulator-5554", "--physical", ""],
+            ["--emulator", " ", "--emulator-only"],
+        ):
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["qualify.py", *argv, "--driver", "d", "--evidence-dir", "/nonexistent/e"],
+                ),
+                mock.patch.object(qualify.subprocess, "run", wraps=subprocess.run) as run,
+                mock.patch("sys.stderr"),
+                self.assertRaises(SystemExit) as exited,
+            ):
                 qualify.main()
             self.assertEqual(exited.exception.code, 2)
             self.assertFalse(any(call.args[0][0] == "adb" for call in run.call_args_list))

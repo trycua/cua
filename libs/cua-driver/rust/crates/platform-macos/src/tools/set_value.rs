@@ -1252,8 +1252,8 @@ fn retype_blocking(
     if !take_keyboard_focus(pid, element_ptr) {
         anyhow::bail!(
             "[{element_index}] {role} did not take keyboard focus, so typed keystrokes cannot \
-             be proven to reach it; click the control first, or retry with \
-             delivery_mode \"foreground\""
+             be proven to reach it; click the control, then type_text the value and press_key \
+             tab with delivery_mode \"foreground\""
         );
     }
 

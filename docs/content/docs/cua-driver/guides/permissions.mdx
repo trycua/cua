@@ -136,7 +136,8 @@ resources:
   over any `read` or `write` grant and cover their whole subtree. Every tool
   that takes a local path is checked, after the path is canonicalized. A
   directory a tool works inside (a download destination, a recording output,
-  a trajectory to replay) is refused when a denied path lies within it.
+  a trajectory to replay) is refused when a denied path lies within it, or
+  when a link inside it leads into a denied path or is broken.
 - Clipboard: without `clipboard`, a manifest refuses `clipboard_read` and
   `clipboard_write`. `content_kind` takes `text`, `types`, `image`, and
   `file_url`; `text` allows text reads and writes, and `types` allows reading

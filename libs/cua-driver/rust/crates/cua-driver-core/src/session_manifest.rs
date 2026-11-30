@@ -453,8 +453,9 @@ impl SessionManifest {
     /// path a file adapter attests (any `canonical_*` field, string or list)
     /// is checked, so a new path-carrying resource kind cannot skip the fence.
     /// A directory the tool then reads or writes inside (`*_directory`,
-    /// `*_root`) is also refused when a denied path lies within it, because
-    /// the files it touches there are not attested one by one.
+    /// `*_root`), and any link target found in it, is also refused when a
+    /// denied path lies within it, because the files it touches there are not
+    /// attested one by one.
     fn refuse_denied_paths(&self, resource: &serde_json::Value) -> Result<(), String> {
         if self.denied_roots.is_empty() {
             return Ok(());
@@ -485,7 +486,10 @@ impl SessionManifest {
                         "the path '{path}' is denied by the capability manifest files.deny"
                     ));
                 }
-                if key.ends_with("_directory") || key.ends_with("_root") {
+                if key.ends_with("_directory")
+                    || key.ends_with("_root")
+                    || key == "canonical_link_targets"
+                {
                     if let Some(root) = self
                         .denied_roots
                         .iter()

@@ -3360,6 +3360,24 @@ impl ToolRegistry {
             }
         };
 
+        // A directory the tool works inside is opened by child name, and a
+        // link in it would carry a write or read past the manifest's
+        // files.deny. Under a manifest, attest where every link in it leads.
+        let mut resource = resource;
+        if context.capability_manifest().is_some() {
+            let directory = [
+                "canonical_destination_root",
+                "canonical_output_directory",
+                "canonical_source_directory",
+            ]
+            .into_iter()
+            .find_map(|key| resource.get(key).and_then(Value::as_str))
+            .map(str::to_owned);
+            if let Some(directory) = directory {
+                resource["canonical_link_targets"] =
+                    serde_json::json!(canonical_link_targets(Path::new(&directory))?);
+            }
+        }
         self.protected_resource_grants
             .authorize(
                 context,
@@ -3615,6 +3633,42 @@ fn canonical_existing_directory(raw: &str) -> Result<String, ToolResult> {
     std::fs::canonicalize(path)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|_| protected_scope_refusal("the exact directory could not be canonicalized"))
+}
+
+/// Where every symbolic link under `directory` resolves, for a capability
+/// manifest to check against files.deny. A missing directory has none. A
+/// broken link is refused, since a later create through it could land
+/// anywhere.
+fn canonical_link_targets(directory: &Path) -> Result<Vec<String>, ToolResult> {
+    let mut targets = Vec::new();
+    if !directory.exists() {
+        return Ok(targets);
+    }
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let entries = std::fs::read_dir(&current).map_err(|_| {
+            protected_scope_refusal("a directory in the exact scope could not be read")
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|_| {
+                protected_scope_refusal("a directory in the exact scope could not be read")
+            })?;
+            let file_type = entry.file_type().map_err(|_| {
+                protected_scope_refusal("an entry in the exact scope could not be inspected")
+            })?;
+            if file_type.is_symlink() {
+                let target = std::fs::canonicalize(entry.path()).map_err(|_| {
+                    protected_scope_refusal("the exact directory contains a broken symbolic link")
+                })?;
+                targets.push(target.to_string_lossy().into_owned());
+            } else if file_type.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    Ok(targets)
 }
 
 fn canonical_upload_files(args: &Value) -> Result<Vec<String>, ToolResult> {
@@ -4612,6 +4666,64 @@ resources:
                 .is_none(),
             "{allowed:?}"
         );
+    }
+
+    #[cfg(all(feature = "yaml", unix))]
+    #[tokio::test]
+    async fn replay_refuses_a_directory_whose_link_leads_into_a_denied_path() {
+        let trajectory = tempfile::tempdir().unwrap();
+        let denied = tempfile::tempdir().unwrap();
+        std::fs::write(denied.path().join("secret.txt"), "secret").unwrap();
+        let turn = trajectory.path().join("turn-00001");
+        std::fs::create_dir(&turn).unwrap();
+        std::fs::write(
+            turn.join("action.json"),
+            serde_json::json!({"tool": "probe", "arguments": {}}).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(denied.path().join("secret.txt"), turn.join("notes.txt"))
+            .unwrap();
+        let manifest = format!(
+            r#"
+version: 3
+allow:
+  tools: [replay_trajectory]
+resources:
+  files:
+    read:
+      - dir: {dir}
+        recursive: true
+    deny: [{deny}]
+"#,
+            dir = serde_json::to_string(&trajectory.path().to_string_lossy()).unwrap(),
+            deny = serde_json::to_string(&denied.path().to_string_lossy()).unwrap(),
+        );
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let registry = replay_registry(hits.clone());
+        let refused = registry
+            .invoke_with_context(
+                "replay_trajectory",
+                serde_json::json!({"dir": trajectory.path(), "delay_ms": 0}),
+                manifest_context(PermissionMode::Unrestricted, &manifest),
+            )
+            .await;
+        assert_eq!(
+            refused
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("bounded_resource_outside_manifest"),
+            "{refused:?}"
+        );
+        assert!(refused
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.pointer("/refusal/message"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|message| message.contains("files.deny")));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

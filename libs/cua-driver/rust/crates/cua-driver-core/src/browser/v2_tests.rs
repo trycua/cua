@@ -6329,6 +6329,30 @@ async fn watch_mode_rechecks_a_coordinate_pointer_right_before_dispatch() {
 }
 
 #[tokio::test]
+async fn watch_mode_rechecks_a_coordinate_click_right_before_dispatch() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    // The page redirects to mail during click setup, after the first check.
+    f.state.lock().unwrap().focus_emulation_navigates_to =
+        Some("https://mail.google.com/mail/u/0/".into());
+
+    let clicked = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "x": 10, "y": 10,
+            "delivery_mode": "foreground", "session": SESSION
+        }))
+        .await;
+    assert_watch_mode_paused(&clicked);
+    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
+    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
+    assert_eq!(focus_emulation.len(), 2, "{focus_emulation:?}");
+    assert_eq!(
+        focus_emulation[1].1["enabled"], false,
+        "focus emulation restored"
+    );
+}
+
+#[tokio::test]
 async fn watch_mode_pauses_navigation_onto_a_sensitive_origin() {
     let f = watch_mode_fixture(IDLE_HOST).await;
     let (target, tab) = bind(&f).await;

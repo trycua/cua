@@ -1778,6 +1778,12 @@ impl BrowserClickTool {
                 return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
             }
         }
+        // The page can navigate itself during setup, and a coordinate click
+        // has no ref whose document identity would catch that. Prove the
+        // origin again right before the first mouse event.
+        if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+            return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
+        }
 
         let mut delivery_error = None;
         let mut opened = None;
@@ -2511,6 +2517,9 @@ impl BrowserTypeTool {
                 )
                 .await;
         }
+
+        // Setup awaited the page; prove the origin again before any key input.
+        self.engine.enforce_watch_mode(&validated, None).await?;
 
         let requested_chars = text.chars().count();
         let mut replaced_chars = 0usize;

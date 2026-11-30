@@ -2080,6 +2080,8 @@ mod tests {
             walk: cua_driver_core::walk_budget::WalkBudget::nodes_only(0).outcome(),
             window_scope: Some(crate::ax::WindowScope::Matched),
             ax_enumeration: None,
+            document_path: None,
+            document_edited: None,
         }
     }
 
@@ -2417,6 +2419,8 @@ mod tests {
             ),
             window_scope: Some(crate::ax::WindowScope::Matched),
             ax_enumeration: None,
+            document_path: None,
+            document_edited: None,
         };
         assert!(
             exact_pixel_setup_checkbox(0, &truncated, 0, chrome(), false)

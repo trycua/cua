@@ -696,6 +696,8 @@ mod tests {
                     walk: budget.outcome(),
                     window_scope: None,
                     ax_enumeration: None,
+                    document_path: None,
+                    document_edited: None,
                 })?;
             }
             Ok::<_, BrowserRefusal>(())

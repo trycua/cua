@@ -229,6 +229,9 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     let accelCountLabel = NSTextField(labelWithString: "accel_fired=0")
     var accelCount = 0
     var keyMonitor: Any?
+    // Opt-in document window (`CUA_APPKIT_DOCUMENT_PATH`): the checkbox drives
+    // its unsaved-changes flag.
+    var documentAttached = false
     // Opt-in jev-use task controls and their app-owned state file.
     let taskStatePath = ProcessInfo.processInfo.environment[kTaskStateEnv]
     let noteField = NSTextField(string: "")
@@ -890,6 +893,16 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         checkStateLabel.stringValue = "agreed=\(sender.state == .on)"
         agreed = sender.state == .on
         writeTaskState()
+        if documentAttached {
+            window.isDocumentEdited = sender.state == .on
+        }
+    }
+
+    /// Represent the file at `path`, unedited.
+    func attachDocument(at path: String) {
+        window.representedURL = URL(fileURLWithPath: path)
+        window.isDocumentEdited = false
+        documentAttached = true
     }
 
     @objc private func onSaveNote() {
@@ -1237,6 +1250,9 @@ struct CuaAppKitHarness {
         }
         let controller = HarnessWindowController()
         installMenuBar(target: controller)
+        if let documentPath = ProcessInfo.processInfo.environment["CUA_APPKIT_DOCUMENT_PATH"] {
+            controller.attachDocument(at: documentPath)
+        }
         controller.show()
         if ProcessInfo.processInfo.environment["CUA_APPKIT_KEEP_ORDERED_FRONT"] == "1" {
             _ = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { [weak window = controller.window] _ in

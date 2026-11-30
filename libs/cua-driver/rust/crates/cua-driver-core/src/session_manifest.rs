@@ -1535,10 +1535,12 @@ fn path_allowed(path: &str, exact: &HashSet<String>, roots: &[PathGrant]) -> boo
 }
 
 /// Whether `candidate` is `root` or inside it, by path component. Windows
-/// file systems fold case, so the comparison does too there; a deny prefix
-/// must not miss a differently cased spelling of the same tree.
+/// and default macOS volumes fold case, and a path that does not exist yet
+/// keeps the spelling it was given, so the comparison folds case there: a
+/// deny prefix must not miss a differently cased spelling of the same tree.
+/// On a case-sensitive macOS volume this can only deny more, never less.
 fn path_within(candidate: &Path, root: &Path) -> bool {
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
         lower(candidate).starts_with(lower(root))
     } else {
@@ -2220,6 +2222,18 @@ allow:
                 }),
             )
             .is_err());
+    }
+
+    #[test]
+    fn deny_prefix_folds_case_where_the_file_system_does() {
+        let root = Path::new("/Users/agent/Secrets");
+        let not_yet_created = Path::new("/Users/agent/secrets/new.txt");
+        assert_eq!(
+            path_within(not_yet_created, root),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        assert!(path_within(Path::new("/Users/agent/Secrets/key.pem"), root));
+        assert!(!path_within(Path::new("/Users/agent/Secrets-public"), root));
     }
 
     #[cfg(feature = "yaml")]

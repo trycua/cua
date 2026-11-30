@@ -251,10 +251,7 @@ impl Tool for SetValueTool {
         // the write may take it once focused.
         let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
 
-        // A keystroke plan holds the window as the app's key window until the
-        // write is done, so the keys cannot reach a sibling window.
-        let (plan, key_scope) = match resolve_write_plan(
-            pid,
+        let (plan, fallback) = match resolve_write_plan(
             &_mutation_lease,
             window_id,
             element_guard.clone(),
@@ -280,11 +277,13 @@ impl Tool for SetValueTool {
             prior_front,
             "set_value.AXValue",
             || async move {
-                // The leases move into the worker: a cancelled call must not
-                // release the window while keys are still being sent.
+                // The mutation lease moves into the worker, which also takes
+                // and restores the key window: a cancelled call cannot let the
+                // next action for this app run while either is still in play.
                 tokio::task::spawn_blocking(move || {
-                    let _leases = (_mutation_lease, key_scope);
-                    set_value_blocking(
+                    let lease = _mutation_lease;
+                    let (plan, key_scope) = take_key_window(pid, window_id, plan, fallback)?;
+                    let outcome = set_value_blocking(
                         element_guard.as_ptr(),
                         element_index,
                         pid,
@@ -292,12 +291,20 @@ impl Tool for SetValueTool {
                         &value,
                         plan,
                         webkit_field,
-                    )
+                    );
+                    drop(key_scope);
+                    drop(lease);
+                    Ok(outcome)
                 })
                 .await
             },
         )
         .await;
+        let result = match result {
+            Ok(Err(refusal)) => return refusal,
+            Ok(Ok(outcome)) => Ok(outcome),
+            Err(error) => Err(error),
+        };
 
         // A native text write the read-back confirmed is done once the field
         // holds the value; the result need not wait out the window-change
@@ -706,13 +713,12 @@ fn write_plan(role: &str, subrole: &str, advertised: &[String], value: &str) -> 
 }
 
 async fn resolve_write_plan(
-    pid: i32,
     lease: &super::BackgroundMutationLease,
     window_id: u32,
     element_guard: crate::ax::snapshot::RetainedElement,
     value: &str,
     ax_echo_surface: bool,
-) -> Result<(WritePlan, Option<crate::input::skylight::WindowKeyScope>), ToolResult> {
+) -> Result<(WritePlan, Option<WritePlan>), ToolResult> {
     let element_ptr = element_guard.as_ptr();
     if ax_echo_surface {
         return Ok((
@@ -745,7 +751,7 @@ async fn resolve_write_plan(
     if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
         return Ok((plan, None));
     }
-    let refusal = match lease
+    let keys = lease
         .gate_again(
             window_id,
             Some(element_ptr),
@@ -753,28 +759,44 @@ async fn resolve_write_plan(
                 cua_driver_core::background_input::BackgroundAction::GenericKey,
             ),
         )
-        .await
-    {
-        Ok(()) => match super::acquire_key_scope(pid, Some(window_id), false).await {
-            Ok(scope) => return Ok((plan, scope)),
-            Err(refusal) => refusal,
-        },
-        Err(refusal) => refusal,
-    };
-    let Some(fallback) = refused_keystroke_plan(&plan, &advertised) else {
-        return Err(refusal);
-    };
+        .await;
     // The fallback is an AX action: it still needs the AX route's own gate,
     // so a refusal that holds for both routes (target lost, screen locked)
     // stands.
-    lease
-        .gate_again(
-            window_id,
-            Some(element_ptr),
-            cua_driver_core::background_input::BackgroundAction::AxSemantic,
-        )
-        .await?;
-    Ok((fallback, None))
+    let fallback = match refused_keystroke_plan(&plan, &advertised) {
+        Some(fallback) => lease
+            .gate_again(
+                window_id,
+                Some(element_ptr),
+                cua_driver_core::background_input::BackgroundAction::AxSemantic,
+            )
+            .await
+            .ok()
+            .map(|()| fallback),
+        None => None,
+    };
+    match keys {
+        Ok(()) => Ok((plan, fallback)),
+        Err(refusal) => fallback.map(|fallback| (fallback, None)).ok_or(refusal),
+    }
+}
+
+/// Make `window_id` the app's key window for a keystroke plan, held until the
+/// returned scope drops. When it cannot be made key, the AX `fallback` runs
+/// instead, or the refusal stands.
+fn take_key_window(
+    pid: i32,
+    window_id: u32,
+    plan: WritePlan,
+    fallback: Option<WritePlan>,
+) -> Result<(WritePlan, Option<crate::input::skylight::WindowKeyScope>), ToolResult> {
+    if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
+        return Ok((plan, None));
+    }
+    match super::key_scope_or_refusal(pid, window_id) {
+        Ok(scope) => Ok((plan, scope)),
+        Err(refusal) => fallback.map(|fallback| (fallback, None)).ok_or(refusal),
+    }
 }
 
 /// The write to make when the keystroke gate refused `plan`, or `None` when
@@ -1323,9 +1345,11 @@ fn retype_blocking(
         (after.as_deref() == Some(""), Some(0))
     } else {
         // The old text is selected: a refocus could collapse that selection,
-        // so finishing a partly taken batch only re-checks focus.
+        // so every batch only re-checks that this field still holds focus (a
+        // field that auto-advanced would pass the rest to the next one).
+        let holds_focus = || crate::input::ax_actions::element_has_keyboard_focus(pid, element_ptr);
         let still_focused = || {
-            if crate::input::ax_actions::element_has_keyboard_focus(pid, element_ptr) {
+            if holds_focus() {
                 Ok(())
             } else {
                 Err(crate::input::ax_actions::KeyFocusUnconfirmed.into())
@@ -1341,6 +1365,7 @@ fn retype_blocking(
             false,
             Some(window_id),
             &still_focused,
+            Some(&holds_focus),
         )?
     };
 

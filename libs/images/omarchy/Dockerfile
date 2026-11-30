@@ -45,6 +45,18 @@ ARG OMARCHY_KEYRING_SHA256=9f45936fb1e0a13c6a7b5b15bcd27673465f8c51a8f68b8e1a6d4
 # mirror.omarchy.org. The Omarchy edge repo has no snapshots and is not
 # pinned. The finished guest keeps Omarchy's own edge mirrorlist either way.
 ARG ARCH_SNAPSHOT_DATE=auto
+# Package downloads. archive.archlinux.org is the only host that keeps old
+# package versions (there is no public mirror of it we can rely on), and it is
+# sometimes slow enough that pacman's built-in downloader gives up ("Operation
+# too slow. Less than 1 bytes/sec transferred the last 10 seconds", a limit it
+# hard-codes). Two measures, neither of which changes what is installed:
+#   1. pacman downloads through curl (files/pacman-build-xfer.conf): resumable,
+#      with a real stall timeout instead of 10 s.
+#   2. /var/cache/pacman/pkg is a BuildKit cache mount (id omarchy-pacman-pkg),
+#      seeded in CI from a GitHub Actions cache keyed by week
+#      (scripts/images/omarchy-pkgcache.sh), so each package version is fetched
+#      from the archive once, not once per run. pacman still checks every
+#      cached file against the dated snapshot database and its signature.
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 TZ=Etc/UTC
 
 RUN [ "$TARGETARCH" = amd64 ] || { echo "Omarchy is x86_64 only (got $TARGETARCH)" >&2; exit 1; }
@@ -54,8 +66,11 @@ RUN [ "$TARGETARCH" = amd64 ] || { echo "Omarchy is x86_64 only (got $TARGETARCH
 # plus DisableSandbox/no CheckSpace for building under docker and qemu-user.
 # The build-time mirrorlist is the ARCH_SNAPSHOT_DATE archive when set.
 COPY omarchy/files/pacman-edge.conf /etc/pacman.conf
+COPY omarchy/files/pacman-build-xfer.conf /tmp/pacman-build-xfer.conf
 COPY omarchy/files/arch-snapshot.sh /tmp/arch-snapshot.sh
-RUN echo 'Server = https://mirror.omarchy.org/$repo/os/$arch' >/etc/pacman.d/mirrorlist.omarchy \
+RUN --mount=type=cache,id=omarchy-pacman-pkg,target=/var/cache/pacman/pkg,sharing=locked \
+    sed -i -e '/^DownloadUser = alpm$/d' -e '/^\[options\]/a Include = /tmp/pacman-build-xfer.conf' /etc/pacman.conf \
+ && echo 'Server = https://mirror.omarchy.org/$repo/os/$arch' >/etc/pacman.d/mirrorlist.omarchy \
  && if [ "$ARCH_SNAPSHOT_DATE" = auto ]; then \
       ARCH_SNAPSHOT_DATE=$(sh /tmp/arch-snapshot.sh) || exit 1; \
       echo "Arch archive day for cua-hyprland-plugin: $ARCH_SNAPSHOT_DATE"; fi \
@@ -66,8 +81,8 @@ RUN echo 'Server = https://mirror.omarchy.org/$repo/os/$arch' >/etc/pacman.d/mir
  && pacman-key --init \
  && pacman-key --populate archlinux \
  && pacman -Sy --noconfirm archlinux-keyring \
- && curl -fsSL --retry 5 -o "/tmp/$OMARCHY_KEYRING" "https://pkgs.omarchy.org/edge/x86_64/$OMARCHY_KEYRING" \
- && curl -fsSL --retry 5 -o "/tmp/$OMARCHY_KEYRING.sig" "https://pkgs.omarchy.org/edge/x86_64/$OMARCHY_KEYRING.sig" \
+ && curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "/tmp/$OMARCHY_KEYRING" "https://pkgs.omarchy.org/edge/x86_64/$OMARCHY_KEYRING" \
+ && curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "/tmp/$OMARCHY_KEYRING.sig" "https://pkgs.omarchy.org/edge/x86_64/$OMARCHY_KEYRING.sig" \
  && echo "$OMARCHY_KEYRING_SHA256  /tmp/$OMARCHY_KEYRING" | sha256sum -c - \
  && install -d /usr/share/pacman/keyrings \
  && for f in omarchy.gpg omarchy-trusted omarchy-revoked; do \
@@ -82,16 +97,24 @@ RUN echo 'Server = https://mirror.omarchy.org/$repo/os/$arch' >/etc/pacman.d/mir
 # installs) with its cua-driver packages, and the desktop set. qemu-user builds
 # (amd64 on an arm64 host) occasionally fail a download or a hook; retry.
 COPY omarchy/files/packages.desktop /tmp/packages.desktop
-RUN set -eu; \
+RUN --mount=type=cache,id=omarchy-pacman-pkg,target=/var/cache/pacman/pkg,sharing=locked \
+    set -eu; \
     pacman -Syu --noconfirm; \
     pkgs="omarchy-dev omarchy-settings-dev cua-driver-bin cua-hyprland-plugin $(grep -v '^#' /tmp/packages.desktop | xargs)"; \
     for attempt in 1 2 3; do pacman -S --noconfirm --needed $pkgs && break; \
       [ "$attempt" = 3 ] && exit 1; echo "pacman attempt $attempt failed; retrying" >&2; sleep 5; done; \
     if [ "$OMARCHY_PACKAGES" = full ]; then \
       pacman -S --noconfirm --needed $(sed 's/#.*//' /usr/share/omarchy/install/omarchy-base.packages | xargs); fi; \
+    want="$(pacman -Qi cua-hyprland-plugin | awk -F': ' '/^Depends On/{print $2}' | tr -s ' ' '\n' | sed -n 's/^hyprland=//p')"; \
+    have="$(pacman -Q hyprland | cut -d' ' -f2)"; \
+    if [ -n "$want" ] && [ "$want" != "$have" ]; then \
+      echo "ERROR: cua-hyprland-plugin pins hyprland=$want but hyprland $have is installed; the plugin must be rebuilt for the Hyprland build Omarchy ships." >&2; exit 1; fi; \
     pacman -Q omarchy-dev omarchy-settings-dev cua-driver-bin cua-hyprland-plugin hyprland; \
     test -x /usr/bin/cua-driver; test -f /usr/lib/cua/hyprland/cua-hyprland-plugin.so; \
-    yes | pacman -Scc >/dev/null; rm -f /tmp/packages.desktop; \
+    rm -f /tmp/packages.desktop; \
+    sed -i -e '\#^Include = /tmp/pacman-build-xfer.conf#d' -e '/^ParallelDownloads = 5$/a DownloadUser = alpm' /etc/pacman.conf; rm -f /tmp/pacman-build-xfer.conf; \
+    install -d /etc/cua-image; \
+    cp /etc/pacman.d/mirrorlist /etc/cua-image/pacman-mirrorlist.build; \
     mv /etc/pacman.d/mirrorlist.omarchy /etc/pacman.d/mirrorlist
 
 # CUA-1948: the compromised eMudhra intermediates. Arch's ca-certificates-mozilla
@@ -99,6 +122,21 @@ RUN set -eu; \
 # it yet, so block them explicitly (a no-op once they are gone).
 COPY omarchy/files/distrust-emudhra.sh /tmp/distrust-emudhra.sh
 RUN sh /tmp/distrust-emudhra.sh && rm -f /tmp/distrust-emudhra.sh
+
+# Stopgap (CUA-3107) until cua-hyprland-plugin is qualified for Hyprland 0.57:
+# the plugin pins hyprland=0.56.2-4, but the Omarchy edge config (omarchy-dev,
+# which has no old versions to pin) moved to 0.57 on 2026-11-01 and sets
+# misc.bell_sound, a key 0.56 does not have. Hyprland 0.56 then rejects the
+# whole hl.config block in looknfeel.lua (focus_on_activate, dwindle,
+# cursor, ...) and shows a config-error bar over the desktop, and the doctor's
+# grid fixture never shows in a screenshot. Drop only that key, and only while
+# the installed Hyprland is older than 0.57.
+RUN set -eu; \
+    hv="$(pacman -Q hyprland | cut -d' ' -f2)"; \
+    if [ "$(vercmp "$hv" 0.57.0)" -lt 0 ]; then \
+      grep -rl 'bell_sound' /usr/share/omarchy/default/hypr | xargs -r sed -i '/^[[:space:]]*bell_sound[[:space:]]*=/d'; \
+      if grep -rn 'bell_sound' /usr/share/omarchy/default/hypr; then echo "ERROR: misc.bell_sound is still set for Hyprland $hv" >&2; exit 1; fi; \
+    fi
 
 # The desktop user (uid 1000, like every libs/images desktop), seeded from
 # Omarchy's /etc/skel and its unattended setup: the default theme applied

@@ -6,6 +6,8 @@
 //! `~/.cua-local`, and leave everything Stable wrote byte for byte as it was.
 //! Always in a temporary HOME, never the real one.
 
+mod common;
+
 use cua_agent_setup::{
     AgentSetup, Change, CuaChannel, HostEnv, McpServer, Outcome, Parts, Target, hash_dir,
 };
@@ -113,13 +115,11 @@ fn json(text: &str) -> Value {
 /// A `cua-local` the way install-local.sh and the first run leave it:
 /// executable, in `~/.local/bin`.
 fn install_cua_local(home: &Path) -> PathBuf {
-    let p = home.join(".local/bin/cua-local");
-    write(home, ".local/bin/cua-local", "#!/bin/sh\n");
+    let p = common::native(home.join(".local/bin/cua-local"));
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::write_executable(&p, "#!/bin/sh\n");
+    #[cfg(not(unix))]
+    write(home, ".local/bin/cua-local", "#!/bin/sh\n");
     p
 }
 
@@ -140,7 +140,7 @@ fn local_registers_cua_local_and_skills_of_its_own_and_leaves_stable_untouched()
     // Local, with the same agents and the same configs.
     let cua_local = install_cua_local(&f.home);
     let mut env = f.env(CuaChannel::Local);
-    env.path.push(f.home.join(".local/bin"));
+    env.path.push(common::native(f.home.join(".local/bin")));
     let local = AgentSetup::new(env.clone());
 
     // Stable's `cua` entry is not Local's: nothing reads as configured yet.

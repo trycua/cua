@@ -31,14 +31,25 @@ const LEGACY_PROVIDERS: &[&str] = &[
     "direct",
     "sandbox",
 ];
-/// Default host spacesd (`CUA_HOST_ENV_URL`): this machine, on the
-/// channel's port (3211, or 3221 for `cua-local`).
+/// Default host spacesd (`CUA_HOST_ENV_URL`): this machine, on the port
+/// `cua host setup` chose (when another macOS user's host held the
+/// channel's), else the channel's (3211, or 3221 for `cua-local`).
 pub fn default_host_env_url() -> String {
-    host_env_url_on(cua_home::channel::CuaChannel::current())
+    let config = cua_host::Host::new(cua_home::cua_home())
+        .config()
+        .ok()
+        .flatten();
+    host_env_url_on(cua_home::channel::CuaChannel::current(), config.as_ref())
 }
 
-fn host_env_url_on(channel: cua_home::channel::CuaChannel) -> String {
-    format!("http://127.0.0.1:{}", channel.ports().tcp)
+fn host_env_url_on(
+    channel: cua_home::channel::CuaChannel,
+    config: Option<&cua_host::HostConfig>,
+) -> String {
+    let port = config
+        .map_or(channel.ports(), |c| c.service_ports(channel))
+        .tcp;
+    format!("http://127.0.0.1:{port}")
 }
 
 #[derive(Args, Debug)]
@@ -454,7 +465,7 @@ fn state_path() -> PathBuf {
     util::cua_home().join("do_target.json")
 }
 
-fn consent_path() -> PathBuf {
+pub(crate) fn consent_path() -> PathBuf {
     util::cua_home().join("host_consented")
 }
 
@@ -785,6 +796,21 @@ impl Run<'_> {
         )))
     }
 
+    /// A target that did not connect: says it is the selected `cua do`
+    /// target and how to pick another. An unselected direct sandbox
+    /// already says so; a sign-in error is not about the target.
+    fn unreachable(&self, e: CuaError) -> Exit {
+        if self.state.provider.is_none()
+            || matches!(
+                e,
+                CuaError::Unauthenticated(_) | CuaError::InvalidArgument(_)
+            )
+        {
+            return e.into();
+        }
+        Exit(1, format!("{e}\n   {}", unreachable_hint(&self.state.name)))
+    }
+
     async fn zoom_ref(&self, c: &Computer) -> Option<cua_spacesd_client::pb::WindowRef> {
         let name = self.state.zoom_window.as_ref()?;
         if let Some(id) = &self.state.zoom_window_id
@@ -860,7 +886,7 @@ impl Run<'_> {
     }
 
     async fn act(&mut self, action: DoAction, out: &mut dyn Write) -> Result<Option<String>, Exit> {
-        let c = self.computer().await?;
+        let c = self.computer().await.map_err(|e| self.unreachable(e))?;
         if action.needs_desktop() {
             // Input sent before the desktop session is up reports success
             // while reaching nothing: wait for it (one `Health` call when
@@ -1181,6 +1207,19 @@ impl Run<'_> {
     }
 }
 
+/// How to leave a selected target that does not answer.
+fn unreachable_hint(name: &str) -> String {
+    let list = if crate::sandbox::relay_space_id(name).is_some() {
+        "List relay computers: cua spaces ls"
+    } else {
+        "List targets: cua do ls"
+    };
+    format!(
+        "{name} is the selected `cua do` target and may be offline. \
+         Switch to another: cua do switch <target>\n   {list}"
+    )
+}
+
 fn direct_name(url: &str) -> String {
     let host = url
         .split("://")
@@ -1295,8 +1334,27 @@ mod tests {
     /// port: `cua-local`'s is not Stable's 3211.
     #[test]
     fn the_host_target_is_this_machines_spacesd_on_the_channels_port() {
-        assert_eq!(host_env_url_on(CuaChannel::Stable), "http://127.0.0.1:3211");
-        assert_eq!(host_env_url_on(CuaChannel::Local), "http://127.0.0.1:3221");
+        assert_eq!(
+            host_env_url_on(CuaChannel::Stable, None),
+            "http://127.0.0.1:3211"
+        );
+        assert_eq!(
+            host_env_url_on(CuaChannel::Local, None),
+            "http://127.0.0.1:3221"
+        );
+        // A host set up beside another user's keeps the port setup chose.
+        let moved = cua_host::HostConfig {
+            port: Some(3231),
+            ..Default::default()
+        };
+        assert_eq!(
+            host_env_url_on(CuaChannel::Stable, Some(&moved)),
+            "http://127.0.0.1:3231"
+        );
+        assert_eq!(
+            host_env_url_on(CuaChannel::Stable, Some(&cua_host::HostConfig::default())),
+            "http://127.0.0.1:3211"
+        );
     }
 
     /// Stable's ports are the ones cua-spacesd binds with no flag, so a

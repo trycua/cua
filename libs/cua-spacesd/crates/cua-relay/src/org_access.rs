@@ -85,6 +85,60 @@ pub const DEFAULT_STALE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_ENTRIES: usize = 50_000;
 /// How often the clean-up of outside shares runs.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// Start of the error for a 401 the Spaces API gave a freshly minted
+/// service token: a configuration problem, never worth asking again.
+pub const TOKEN_REFUSED: &str = "Spaces API refused the relay's service token";
+
+/// By when a service token is replaced: half its lifetime (`expires_in`,
+/// 60 s when absent), at least one second. The background refresher starts
+/// minting the next one earlier, at 70-80% of this (see
+/// [`token_schedule`]), so callers never wait for it.
+///
+/// The relay cannot see the issuer's or the API's clock, only the
+/// lifetime. Keycloak stamps `exp` from its own clock and the API checks it
+/// against its own (30 s leeway), so a token used until shortly before its
+/// nominal end is refused whenever the issuer runs behind the API by more
+/// than the remaining margin plus the leeway (CUA-2959: a node 60 s slow,
+/// refusals in the last second of every 270 s token). Half the lifetime
+/// (150 s for the relay's 300 s tokens) leaves room for minutes of skew,
+/// the usual OAuth client practice; a refusal past that is still
+/// recovered by [`OrgAccess::send_authed`].
+pub fn token_refresh_after(expires_in: Option<u64>) -> Duration {
+    Duration::from_millis(expires_in.unwrap_or(60).saturating_mul(500).max(1000))
+}
+
+/// When a token minted at `now` is refreshed, and until when it may still be
+/// used while refreshing fails: `(refresh_at, expires_at)`.
+///
+/// The refresh starts at 70-80% of [`token_refresh_after`] (`jitter` in
+/// 0..1 picks the point, so relays restarted together do not mint in step).
+/// Until `expires_at` (the nominal lifetime less a tenth, at most 30 s) the
+/// token keeps being served while the token endpoint is unreachable: it is
+/// still valid, and a refusal from a skewed clock is recovered by
+/// [`OrgAccess::send_authed`] the same way as before.
+pub fn token_schedule(now: Instant, expires_in: Option<u64>, jitter: f64) -> (Instant, Instant) {
+    let replace_by = token_refresh_after(expires_in);
+    let refresh_at = now + replace_by.mul_f64(0.7 + 0.1 * jitter.clamp(0.0, 1.0));
+    let lifetime = Duration::from_secs(expires_in.unwrap_or(60));
+    let margin = (lifetime / 10).min(Duration::from_secs(30));
+    let expires_at = now + lifetime.saturating_sub(margin).max(replace_by);
+    (refresh_at, expires_at)
+}
+
+/// Longest one mint of the service token may take, and longest a caller
+/// with no valid token waits for the mint in flight.
+pub const TOKEN_MINT_BUDGET: Duration = Duration::from_secs(6);
+/// Longest pause between failed mints (1 s, doubling, plus jitter).
+const TOKEN_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Longest a share check waits for the same owner's check in flight: a
+/// token wait plus one API call.
+const SHARE_FLIGHT_WAIT: Duration = Duration::from_secs(12);
+
+fn token_backoff(failures: u32) -> Duration {
+    let base = Duration::from_secs(1u64 << failures.saturating_sub(1).min(5));
+    base.min(TOKEN_BACKOFF_MAX)
+        .mul_f64(1.0 + 0.25 * rand::random::<f64>())
+}
 
 /// The clock cache expiry reads (see [`crate::clock::Clock`]).
 pub use crate::clock::Clock;
@@ -245,6 +299,13 @@ pub struct OrgCounters {
     /// Answers served from the last-known-good cache during an outage.
     pub stale_served: AtomicU64,
     pub membership_pushes: AtomicU64,
+    /// Service tokens minted at the token endpoint.
+    pub token_fetches: AtomicU64,
+    /// Mints that failed (token endpoint down, secret refused).
+    pub token_errors: AtomicU64,
+    /// 401s to a cached service token, answered by minting a new one and
+    /// asking again (not API errors; see [`OrgAccess::send_authed`]).
+    pub token_refused: AtomicU64,
 }
 
 /// The organization access path: API client plus caches.
@@ -252,17 +313,268 @@ pub struct OrgCounters {
 pub struct OrgAccess {
     config: OrgAccessConfig,
     http: reqwest::Client,
-    token: tokio::sync::Mutex<Option<(String, Instant)>>,
+    /// The service token, refreshed in the background; `None` without a
+    /// token endpoint or secret (a test API without auth).
+    tokens: Option<Arc<ServiceTokens>>,
     entries: Mutex<HashMap<Key, Entry>>,
     machines: Mutex<HashMap<String, MachineList>>,
     /// (owner, person) -> may the owner share with them.
     shares: Mutex<HashMap<(String, String), ShareEntry>>,
     /// One share-check in flight per owner: callers that miss together
-    /// wait for the first answer instead of each asking.
-    flights: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// wait (bounded) for its answer or its error instead of each asking
+    /// in turn.
+    flights: Mutex<HashMap<String, ShareFlight>>,
     /// Last shadow-mismatch log line per (what, sub, machine, outcome).
     logged: Mutex<HashMap<String, Instant>>,
-    pub counters: OrgCounters,
+    pub counters: Arc<OrgCounters>,
+}
+
+/// The outcome of one owner's share check, once it is known.
+type ShareFlight = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// Removes the owner's flight when its leader finishes or is cancelled, so
+/// a cancelled call never leaves followers waiting.
+struct FlightDone<'a> {
+    flights: &'a Mutex<HashMap<String, ShareFlight>>,
+    owner: &'a str,
+    tx: tokio::sync::watch::Sender<Option<Result<(), String>>>,
+}
+
+impl Drop for FlightDone<'_> {
+    fn drop(&mut self) {
+        let mut flights = self.flights.lock().expect("share flights");
+        if flights
+            .get(self.owner)
+            .is_some_and(|rx| rx.same_channel(&self.tx.subscribe()))
+        {
+            flights.remove(self.owner);
+        }
+    }
+}
+
+/// The relay's service token (client credentials), kept fresh by one
+/// background task (CUA-4415).
+///
+/// The lock on the token is only ever held to read or swap it, never
+/// across the call to the token endpoint. Callers take the current token
+/// while it is valid, even when its refresh is failing or hanging; only a
+/// caller with no valid token waits, at most [`TOKEN_MINT_BUDGET`], for
+/// the one mint in flight. Before this, every Spaces API call waited
+/// behind the mint, so a slow token endpoint stalled them all and then
+/// released them in one burst.
+struct ServiceTokens {
+    http: reqwest::Client,
+    url: String,
+    client_id: String,
+    secret: String,
+    /// Longest mint, and longest wait for one.
+    budget: Duration,
+    counters: Arc<OrgCounters>,
+    state: Mutex<TokenState>,
+    /// Bumped after every mint attempt.
+    attempts: tokio::sync::watch::Sender<u64>,
+    /// Asks the refresher to mint now (a refused or missing token).
+    kick: Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Debug for ServiceTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceTokens")
+            .field("url", &self.url)
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct TokenState {
+    current: Option<Minted>,
+    /// A mint is in flight.
+    minting: bool,
+    /// Why the last mint failed (cleared by a success).
+    last_error: Option<String>,
+    /// The refresher task was started.
+    running: bool,
+}
+
+struct Minted {
+    token: String,
+    refresh_at: Instant,
+    expires_at: Instant,
+    /// The Spaces API answered 401 to it.
+    refused: bool,
+}
+
+impl TokenState {
+    fn usable(&self, now: Instant) -> Option<&str> {
+        self.current
+            .as_ref()
+            .filter(|c| !c.refused && now < c.expires_at)
+            .map(|c| c.token.as_str())
+    }
+
+    fn wants_mint(&self, now: Instant) -> bool {
+        self.current
+            .as_ref()
+            .is_none_or(|c| c.refused || now >= c.refresh_at)
+    }
+}
+
+impl ServiceTokens {
+    /// A valid token, without waiting unless none is held. `refused` is a
+    /// token the Spaces API just answered 401 to: it is no longer served,
+    /// and callers refused together share one new mint.
+    async fn token(self: &Arc<Self>, refused: Option<&str>) -> Result<String, String> {
+        let deadline = tokio::time::Instant::now() + self.budget;
+        let mut attempts = self.attempts.subscribe();
+        loop {
+            attempts.borrow_and_update();
+            let now = Instant::now();
+            let mut kick = false;
+            let outcome = {
+                let mut s = self.state.lock().expect("service token");
+                if !s.running {
+                    s.running = true;
+                    s.minting = true;
+                    tokio::spawn(refresh_service_token(Arc::downgrade(self)));
+                }
+                if let (Some(r), Some(c)) = (refused, s.current.as_mut()) {
+                    if c.token == r && !c.refused {
+                        c.refused = true;
+                        kick = true;
+                    }
+                }
+                if let Some(t) = s.usable(now) {
+                    let t = t.to_owned();
+                    kick |= !s.minting && s.wants_mint(now);
+                    Some(Ok(t))
+                } else if s.minting || (kick && s.last_error.is_none()) {
+                    None
+                } else if let Some(e) = &s.last_error {
+                    // The refresher is backing off after a failure: say so
+                    // now rather than queue behind its next attempt.
+                    Some(Err(e.clone()))
+                } else {
+                    kick = true;
+                    None
+                }
+            };
+            if kick {
+                self.kick.notify_one();
+            }
+            if let Some(outcome) = outcome {
+                return outcome;
+            }
+            let waited = tokio::time::timeout_at(deadline, attempts.changed()).await;
+            match waited {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err("service token: refresher stopped".into()),
+                Err(_) => return Err(self.wait_error()),
+            }
+        }
+    }
+
+    fn wait_error(&self) -> String {
+        format!(
+            "service token: no valid token, and the refresh did not finish within {} ms",
+            self.budget.as_millis()
+        )
+    }
+
+    async fn mint(&self) -> Result<TokenReply, String> {
+        let reply = self
+            .http
+            .post(&self.url)
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", self.client_id.as_str()),
+                ("client_secret", self.secret.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("service token: {}", error_chain(&e.without_url())))?;
+        if !reply.status().is_success() {
+            return Err(format!("service token: HTTP {}", reply.status()));
+        }
+        reply
+            .json::<TokenReply>()
+            .await
+            .map_err(|e| format!("service token: {}", e.without_url()))
+    }
+}
+
+/// The refresher: mints, then sleeps until the token's refresh point (or a
+/// backoff after a failure), and again. A kick (a refused or missing
+/// token) wakes it early, but never cuts a backoff short. It ends once the
+/// [`OrgAccess`] is gone.
+async fn refresh_service_token(me: std::sync::Weak<ServiceTokens>) {
+    let mut failures: u32 = 0;
+    loop {
+        let Some(tokens) = me.upgrade() else { return };
+        let kick = tokens.kick.clone();
+        tokens.state.lock().expect("service token").minting = true;
+        tokens
+            .counters
+            .token_fetches
+            .fetch_add(1, Ordering::Relaxed);
+        let minted = tokio::time::timeout(tokens.budget, tokens.mint())
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "service token: no answer within {} ms",
+                    tokens.budget.as_millis()
+                ))
+            });
+        let now = Instant::now();
+        let next = {
+            let mut s = tokens.state.lock().expect("service token");
+            s.minting = false;
+            match minted {
+                Ok(t) => {
+                    failures = 0;
+                    s.last_error = None;
+                    let (refresh_at, expires_at) =
+                        token_schedule(now, t.expires_in, rand::random::<f64>());
+                    s.current = Some(Minted {
+                        token: t.access_token,
+                        refresh_at,
+                        expires_at,
+                        refused: false,
+                    });
+                    refresh_at
+                }
+                Err(e) => {
+                    failures = failures.saturating_add(1);
+                    tokens.counters.token_errors.fetch_add(1, Ordering::Relaxed);
+                    let serving = s.usable(now).is_some();
+                    tracing::warn!(
+                        error = %e,
+                        failures,
+                        serving_current = serving,
+                        "service token not refreshed; retrying with backoff"
+                    );
+                    s.last_error = Some(e);
+                    now + token_backoff(failures)
+                }
+            }
+        };
+        tokens.attempts.send_modify(|n| *n = n.wrapping_add(1));
+        drop(tokens);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(next.into()) => break,
+                _ = kick.notified() => {
+                    if failures > 0 {
+                        continue;
+                    }
+                    let Some(tokens) = me.upgrade() else { return };
+                    if tokens.state.lock().expect("service token").wants_mint(Instant::now()) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -280,21 +592,40 @@ impl Default for OrgAccess {
 
 impl OrgAccess {
     pub fn new(config: OrgAccessConfig) -> Self {
+        Self::with_token_budget(config, TOKEN_MINT_BUDGET)
+    }
+
+    fn with_token_budget(config: OrgAccessConfig, budget: Duration) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(2))
             .build()
             .unwrap_or_default();
+        let counters = Arc::new(OrgCounters::default());
+        let tokens = match (&config.token_url, &config.client_secret) {
+            (Some(url), Some(secret)) => Some(Arc::new(ServiceTokens {
+                http: http.clone(),
+                url: url.clone(),
+                client_id: config.client_id.clone(),
+                secret: secret.clone(),
+                budget,
+                counters: counters.clone(),
+                state: Mutex::default(),
+                attempts: tokio::sync::watch::channel(0).0,
+                kick: Arc::default(),
+            })),
+            _ => None,
+        };
         Self {
             config,
             http,
-            token: tokio::sync::Mutex::new(None),
+            tokens,
             entries: Mutex::default(),
             machines: Mutex::default(),
             shares: Mutex::default(),
             flights: Mutex::default(),
             logged: Mutex::default(),
-            counters: OrgCounters::default(),
+            counters,
         }
     }
 
@@ -362,40 +693,68 @@ impl OrgAccess {
         None
     }
 
-    /// The relay's service token (client credentials), cached until shortly
-    /// before it expires. `None` without a token endpoint or secret (a test
-    /// API without auth).
+    /// The relay's service token (client credentials), kept fresh in the
+    /// background (see [`ServiceTokens`]). `None` without a token endpoint
+    /// or secret (a test API without auth).
     async fn service_token(&self) -> Result<Option<String>, String> {
-        let (Some(url), Some(secret)) = (&self.config.token_url, &self.config.client_secret) else {
-            return Ok(None);
-        };
-        let mut cached = self.token.lock().await;
-        if let Some((token, until)) = cached.as_ref() {
-            if Instant::now() < *until {
-                return Ok(Some(token.clone()));
+        self.service_token_replacing(None).await
+    }
+
+    /// Like [`Self::service_token`], but `refused` (the API just answered
+    /// 401 to it) is no longer served: a new one is minted. Callers that
+    /// were refused together share that one mint.
+    async fn service_token_replacing(
+        &self,
+        refused: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        match &self.tokens {
+            Some(tokens) => tokens.token(refused).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Sends the request `build` makes with the service token. A 401 means
+    /// the API refused that token: it is minted again and the request sent
+    /// once more, so a token the API considers expired before the relay
+    /// does (the issuer's clock behind the API's, CUA-2959) costs one extra
+    /// round trip, not an error. Only a 401 to a freshly minted token is
+    /// returned as such ([`TOKEN_REFUSED`]): that is a configuration
+    /// problem (client secret, `SPACES_CP_SERVICE_CLIENTS`), not something
+    /// to retry.
+    async fn send_authed(
+        &self,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, String> {
+        let mut token = self.service_token().await?;
+        let mut refreshed = false;
+        loop {
+            let mut req = build(&self.http);
+            if let Some(t) = &token {
+                req = req.bearer_auth(t);
             }
+            self.counters.api_calls.fetch_add(1, Ordering::Relaxed);
+            let r = req.send().await.map_err(|e| {
+                self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
+                format!("Spaces API: {}", error_chain(&e.without_url()))
+            })?;
+            if r.status() != reqwest::StatusCode::UNAUTHORIZED {
+                return Ok(r);
+            }
+            let Some(used) = token.as_deref() else {
+                // No service token configured: nothing to refresh.
+                self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
+                return Err(format!(
+                    "{TOKEN_REFUSED} (HTTP 401, no service token configured)"
+                ));
+            };
+            if refreshed {
+                self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
+                return Err(format!("{TOKEN_REFUSED} (HTTP 401 to a fresh token)"));
+            }
+            self.counters.token_refused.fetch_add(1, Ordering::Relaxed);
+            token = self.service_token_replacing(Some(used)).await?;
+            refreshed = true;
         }
-        let reply = self
-            .http
-            .post(url)
-            .form(&[
-                ("grant_type", "client_credentials"),
-                ("client_id", self.config.client_id.as_str()),
-                ("client_secret", secret.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|e| format!("service token: {}", error_chain(&e.without_url())))?;
-        if !reply.status().is_success() {
-            return Err(format!("service token: HTTP {}", reply.status()));
-        }
-        let t: TokenReply = reply
-            .json()
-            .await
-            .map_err(|e| format!("service token: {e}"))?;
-        let life = Duration::from_secs(t.expires_in.unwrap_or(60).saturating_sub(30).max(5));
-        *cached = Some((t.access_token.clone(), Instant::now() + life));
-        Ok(Some(t.access_token))
     }
 
     pub(crate) async fn get(
@@ -408,22 +767,17 @@ impl OrgAccess {
             .api_url
             .as_deref()
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
-        let token = self.service_token().await?;
-        let mut req = self
-            .http
-            .get(format!("{}{path}", base.trim_end_matches('/')));
-        if let Some(t) = token {
-            req = req.bearer_auth(t);
-        }
-        if let Some(e) = etag {
-            req = req.header(reqwest::header::IF_NONE_MATCH, e);
-        }
-        self.counters.api_calls.fetch_add(1, Ordering::Relaxed);
-        let r = req.send().await.map_err(|e| {
-            self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
-            format!("Spaces API: {}", error_chain(&e.without_url()))
-        })?;
-        if r.status().is_server_error() || r.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let url = format!("{}{path}", base.trim_end_matches('/'));
+        let r = self
+            .send_authed(|http| {
+                let req = http.get(&url);
+                match etag {
+                    Some(e) => req.header(reqwest::header::IF_NONE_MATCH, e),
+                    None => req,
+                }
+            })
+            .await?;
+        if r.status().is_server_error() {
             self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
             return Err(format!("Spaces API: HTTP {}", r.status()));
         }
@@ -446,19 +800,8 @@ impl OrgAccess {
             .api_url
             .as_deref()
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
-        let token = self.service_token().await?;
-        let mut req = self
-            .http
-            .post(format!("{}{path}", base.trim_end_matches('/')))
-            .json(body);
-        if let Some(t) = token {
-            req = req.bearer_auth(t);
-        }
-        self.counters.api_calls.fetch_add(1, Ordering::Relaxed);
-        let r = req.send().await.map_err(|e| {
-            self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
-            format!("Spaces API: {}", e.without_url())
-        })?;
+        let url = format!("{}{path}", base.trim_end_matches('/'));
+        let r = self.send_authed(|http| http.post(&url).json(body)).await?;
         if !r.status().is_success() {
             self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
         }
@@ -477,21 +820,10 @@ impl OrgAccess {
             .api_url
             .as_deref()
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
-        let token = self.service_token().await?;
-        let mut req = self
-            .http
-            .post(format!("{}{path}", base.trim_end_matches('/')))
-            .json(body);
-        if let Some(t) = token {
-            req = req.bearer_auth(t);
-        }
-        self.counters.api_calls.fetch_add(1, Ordering::Relaxed);
-        let r = req.send().await.map_err(|e| {
-            self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
-            format!("Spaces API: {}", e.without_url())
-        })?;
+        let url = format!("{}{path}", base.trim_end_matches('/'));
+        let r = self.send_authed(|http| http.post(&url).json(body)).await?;
         let status = r.status();
-        if status.is_server_error() || status == reqwest::StatusCode::UNAUTHORIZED {
+        if status.is_server_error() {
             self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
             return Err(format!("Spaces API: HTTP {status}"));
         }
@@ -533,77 +865,67 @@ impl OrgAccess {
                 .cloned()
                 .collect()
         };
-        let mut missing = missing_now();
-        let _flight = if missing.is_empty() {
-            None
-        } else {
-            let lock = {
-                let mut flights = self.flights.lock().expect("share flights");
-                if flights.len() > 10_000 {
-                    flights.retain(|_, l| Arc::strong_count(l) > 1);
-                }
-                flights.entry(owner.to_owned()).or_default().clone()
-            };
-            let guard = lock.lock_owned().await;
-            // Whoever held the lock may have answered already.
-            missing = missing_now();
-            Some(guard)
-        };
-        if !missing.is_empty() {
-            let body = serde_json::json!({"owner_sub": owner, "who": missing});
-            match self
-                .post_json_reply("/internal/v1/share-check", &body)
-                .await
-            {
-                Ok((status, reply)) if status.is_success() => {
-                    let ttl = reply
-                        .get("ttl")
-                        .and_then(|t| t.as_u64())
-                        .map(Duration::from_secs)
-                        .unwrap_or(self.ttl())
-                        .min(self.ttl());
-                    let needs_team =
-                        reply.get("can_share").and_then(|c| c.as_bool()) == Some(false);
-                    let results = reply
-                        .get("results")
-                        .and_then(|r| r.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut shares = self.shares.lock().expect("share entries");
-                    if shares.len() >= MAX_ENTRIES {
-                        shares.retain(|_, e| e.fresh());
-                        if shares.len() >= MAX_ENTRIES {
-                            shares.clear();
-                        }
-                    }
-                    for w in &missing {
-                        // A person the reply leaves out is refused.
-                        let allowed = !needs_team
-                            && results.iter().any(|r| {
-                                r.get("who").and_then(|x| x.as_str()) == Some(w.as_str())
-                                    && r.get("allowed").and_then(|x| x.as_bool()) == Some(true)
-                            });
-                        shares.insert(
-                            key(w),
-                            ShareEntry {
-                                allowed,
-                                no_team: needs_team,
-                                at: Instant::now(),
-                                ttl,
-                            },
-                        );
-                    }
-                }
-                Ok((status, _)) => {
-                    self.counters.fail_closed.fetch_add(1, Ordering::Relaxed);
-                    return Err(format!("Spaces API: HTTP {status}"));
-                }
-                Err(e) => {
-                    // Fail closed: an answer past its TTL is not used.
-                    self.counters.fail_closed.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
-                }
+        // At most a few rounds: a follower whose people the leader's call
+        // did not cover leads the next one.
+        let mut settled = false;
+        for _ in 0..4 {
+            let missing = missing_now();
+            if missing.is_empty() {
+                settled = true;
+                break;
             }
+            let follow = {
+                let mut flights = self.flights.lock().expect("share flights");
+                match flights.get(owner) {
+                    Some(rx) => Ok(rx.clone()),
+                    None => {
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        flights.insert(owner.to_owned(), rx);
+                        Err(FlightDone {
+                            flights: &self.flights,
+                            owner,
+                            tx,
+                        })
+                    }
+                }
+            };
+            let outcome = match follow {
+                Ok(mut rx) => {
+                    match tokio::time::timeout(SHARE_FLIGHT_WAIT, rx.wait_for(Option::is_some))
+                        .await
+                    {
+                        Ok(Ok(done)) => match done.as_ref() {
+                            Some(Err(e)) => Err(e.clone()),
+                            _ => Ok(()),
+                        },
+                        // The leader was cancelled: ask again.
+                        Ok(Err(_)) => Ok(()),
+                        Err(_) => Err(format!(
+                            "Spaces API: share check still running after {} s",
+                            SHARE_FLIGHT_WAIT.as_secs()
+                        )),
+                    }
+                }
+                Err(flight) => {
+                    let r = self.ask_share(owner, &missing).await;
+                    flight.tx.send_replace(Some(r.clone()));
+                    drop(flight);
+                    if r.is_ok() {
+                        settled = true;
+                        break;
+                    }
+                    r
+                }
+            };
+            if let Err(e) = outcome {
+                // Fail closed: an answer past its TTL is not used.
+                self.counters.fail_closed.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
+        if !settled {
+            self.counters.fail_closed.fetch_add(1, Ordering::Relaxed);
+            return Err("Spaces API: share check did not settle".into());
         }
         let shares = self.shares.lock().expect("share entries");
         let outside: Vec<String> = who
@@ -620,6 +942,58 @@ impl OrgAccess {
             Ok(Err(ShareRefusal::NeedsTeam))
         } else {
             Ok(Err(ShareRefusal::OutsideTeam(outside)))
+        }
+    }
+
+    /// One `/internal/v1/share-check` call for `missing`; caches the answers.
+    async fn ask_share(&self, owner: &str, missing: &[String]) -> Result<(), String> {
+        let key = |w: &String| (owner.to_owned(), w.to_ascii_lowercase());
+        let body = serde_json::json!({"owner_sub": owner, "who": missing});
+        match self
+            .post_json_reply("/internal/v1/share-check", &body)
+            .await
+        {
+            Ok((status, reply)) if status.is_success() => {
+                let ttl = reply
+                    .get("ttl")
+                    .and_then(|t| t.as_u64())
+                    .map(Duration::from_secs)
+                    .unwrap_or(self.ttl())
+                    .min(self.ttl());
+                let needs_team = reply.get("can_share").and_then(|c| c.as_bool()) == Some(false);
+                let results = reply
+                    .get("results")
+                    .and_then(|r| r.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut shares = self.shares.lock().expect("share entries");
+                if shares.len() >= MAX_ENTRIES {
+                    shares.retain(|_, e| e.fresh());
+                    if shares.len() >= MAX_ENTRIES {
+                        shares.clear();
+                    }
+                }
+                for w in missing {
+                    // A person the reply leaves out is refused.
+                    let allowed = !needs_team
+                        && results.iter().any(|r| {
+                            r.get("who").and_then(|x| x.as_str()) == Some(w.as_str())
+                                && r.get("allowed").and_then(|x| x.as_bool()) == Some(true)
+                        });
+                    shares.insert(
+                        key(w),
+                        ShareEntry {
+                            allowed,
+                            no_team: needs_team,
+                            at: Instant::now(),
+                            ttl,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Ok((status, _)) => Err(format!("Spaces API: HTTP {status}")),
+            Err(e) => Err(e),
         }
     }
 
@@ -799,7 +1173,7 @@ impl OrgAccess {
                         message: match device {
                             None => "team machines need an enrolled device: run `cua devices enroll` (or sign in again)".into(),
                             Some(d) => format!(
-                                "this device ({d}) is waiting for a team admin's approval before it can open {}'s machines: ask an owner or admin to approve it at app.cua.ai/team/devices",
+                                "this device ({d}) is waiting for a team admin's approval before it can open {}'s computers. An owner or admin can approve it under Computers at app.cua.ai/machines",
                                 org.alias
                             ),
                         },
@@ -1012,7 +1386,10 @@ impl OrgAccess {
              # TYPE cua_relay_org_stale_served_total counter\ncua_relay_org_stale_served_total {}\n\
              # TYPE cua_relay_teams_shadow_checks_total counter\ncua_relay_teams_shadow_checks_total {}\n\
              # TYPE cua_relay_teams_shadow_mismatches_total counter\ncua_relay_teams_shadow_mismatches_total {}\n\
-             # TYPE cua_relay_org_membership_pushes_total counter\ncua_relay_org_membership_pushes_total {}\n",
+             # TYPE cua_relay_org_membership_pushes_total counter\ncua_relay_org_membership_pushes_total {}\n\
+             # TYPE cua_relay_org_service_token_fetches_total counter\ncua_relay_org_service_token_fetches_total {}\n\
+             # TYPE cua_relay_org_service_token_errors_total counter\ncua_relay_org_service_token_errors_total {}\n\
+             # TYPE cua_relay_org_service_token_refused_total counter\ncua_relay_org_service_token_refused_total {}\n",
             self.config.source.as_str(),
             get(&c.api_calls),
             get(&c.api_errors),
@@ -1022,6 +1399,9 @@ impl OrgAccess {
             get(&c.shadow_checks),
             get(&c.shadow_mismatches),
             get(&c.membership_pushes),
+            get(&c.token_fetches),
+            get(&c.token_errors),
+            get(&c.token_refused),
         )
     }
 }
@@ -1062,6 +1442,7 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn parses_sources() {
@@ -1076,6 +1457,141 @@ mod tests {
         let v = serde_json::json!({"machines": [{"machine_id": "a"}, {"id": "b"}, "c"]});
         assert_eq!(machine_ids(&v), vec!["a", "b", "c"]);
         assert!(machine_ids(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn service_tokens_are_replaced_at_half_their_lifetime() {
+        assert_eq!(token_refresh_after(Some(300)), Duration::from_secs(150));
+        assert_eq!(token_refresh_after(None), Duration::from_secs(30));
+        assert_eq!(token_refresh_after(Some(0)), Duration::from_secs(1));
+        // The CUA-2959 case: Keycloak 60 s behind the API, 30 s leeway. The
+        // token must be replaced before the API (true clock) sees it as
+        // expired: at 300 - 60 + 30 = 270 s of real age.
+        assert!(token_refresh_after(Some(300)) < Duration::from_secs(270 - 60));
+    }
+
+    /// A fake token endpoint minting `t1`, `t2`, ... and a fake Spaces API
+    /// answering `/internal/v1/entitlements/x` 200 only to the tokens in
+    /// `accepted` (401 otherwise). Returns (base URL, mints, API hits).
+    async fn fake_auth_api(
+        accepted: &'static [&'static str],
+    ) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let mints = Arc::new(AtomicU64::new(0));
+        let hits = Arc::new(AtomicU64::new(0));
+        let (m, h) = (mints.clone(), hits.clone());
+        let app = axum::Router::new()
+            .route(
+                "/token",
+                axum::routing::post(move || {
+                    let n = m.fetch_add(1, Ordering::Relaxed) + 1;
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "access_token": format!("t{n}"), "expires_in": 300
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/internal/v1/entitlements/x",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    h.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if accepted.iter().any(|t| auth == format!("Bearer {t}")) {
+                            (axum::http::StatusCode::OK, r#"{"plan":"pro"}"#)
+                        } else {
+                            (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                r#"{"error":"unauthorized"}"#,
+                            )
+                        }
+                    }
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (url, mints, hits)
+    }
+
+    fn authed_org(url: &str) -> OrgAccess {
+        OrgAccess::new(OrgAccessConfig {
+            api_url: Some(url.to_owned()),
+            token_url: Some(format!("{url}/token")),
+            client_id: "cua-relay-svc".into(),
+            client_secret: Some("test-secret".into()),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_refused_cached_token_is_replaced_and_not_an_api_error() {
+        // The API refuses t1 (it thinks it expired), accepts t2.
+        let (url, mints, hits) = fake_auth_api(&["t2"]).await;
+        let org = authed_org(&url);
+        let r = org.get("/internal/v1/entitlements/x", None).await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        assert_eq!(mints.load(Ordering::Relaxed), 2);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(org.counters.api_errors.load(Ordering::Relaxed), 0);
+        assert_eq!(org.counters.token_refused.load(Ordering::Relaxed), 1);
+        // The new token is cached: the next call mints nothing.
+        org.get("/internal/v1/entitlements/x", None).await.unwrap();
+        assert_eq!(mints.load(Ordering::Relaxed), 2);
+        let m = org.metrics();
+        assert!(m.contains("cua_relay_org_api_errors_total 0\n"), "{m}");
+        assert!(
+            m.contains("cua_relay_org_service_token_refused_total 1\n"),
+            "{m}"
+        );
+        assert!(
+            m.contains("cua_relay_org_service_token_fetches_total 2\n"),
+            "{m}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_fresh_token_is_one_api_error_and_final() {
+        // A misconfigured client: every token is refused.
+        let (url, mints, hits) = fake_auth_api(&[]).await;
+        let org = Arc::new(authed_org(&url));
+        let err = org
+            .get("/internal/v1/entitlements/x", None)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with(TOKEN_REFUSED), "{err}");
+        // One retry with a fresh token, never more.
+        assert_eq!(mints.load(Ordering::Relaxed), 2);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(org.counters.api_errors.load(Ordering::Relaxed), 1);
+
+        // The plan lookup does not ask again on top (no 6x fan-out).
+        let plans = crate::plan_source::EntitlementPlans::new(org.clone(), None);
+        hits.store(0, Ordering::Relaxed);
+        plans.warm("x", Duration::from_secs(5)).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refusals_mint_one_new_token() {
+        let (url, mints, _) = fake_auth_api(&["t2"]).await;
+        let org = Arc::new(authed_org(&url));
+        // Cache t1 first.
+        let _ = org.service_token().await.unwrap();
+        let calls: Vec<_> = (0..4)
+            .map(|_| {
+                let org = org.clone();
+                tokio::spawn(async move { org.get("/internal/v1/entitlements/x", None).await })
+            })
+            .collect();
+        for c in calls {
+            assert!(c.await.unwrap().is_ok());
+        }
+        assert_eq!(mints.load(Ordering::Relaxed), 2);
+        assert_eq!(org.counters.api_errors.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -1252,5 +1768,251 @@ mod tests {
         fn is_send<T: Send>(_: T) {}
         is_send(o.decide("a", "o", &[], "m", None, true));
         is_send(o.org_machines("o"));
+    }
+}
+
+/// The service token never holds up Spaces API calls (CUA-4415).
+#[cfg(test)]
+mod token_refresh_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A token endpoint minting `t1`, `t2`, ... (300 s tokens) that, once
+    /// `hang` is set, accepts requests and never answers; and a Spaces API
+    /// that answers 200 to any bearer token and 503 (after 300 ms) to
+    /// share checks. Returns (base URL, mint requests, API hits, hang).
+    async fn stub() -> (String, Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>) {
+        let mints = Arc::new(AtomicU64::new(0));
+        let hits = Arc::new(AtomicU64::new(0));
+        let hang = Arc::new(AtomicBool::new(false));
+        let (m, h, hg, sh) = (mints.clone(), hits.clone(), hang.clone(), hits.clone());
+        let app = axum::Router::new()
+            .route(
+                "/token",
+                axum::routing::post(move || {
+                    let n = m.fetch_add(1, Ordering::SeqCst) + 1;
+                    let hang = hg.load(Ordering::SeqCst);
+                    async move {
+                        if hang {
+                            std::future::pending::<()>().await;
+                        }
+                        axum::Json(serde_json::json!({
+                            "access_token": format!("t{n}"), "expires_in": 300
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/internal/v1/entitlements/x",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let authed = headers.contains_key("authorization");
+                    async move {
+                        if authed {
+                            axum::http::StatusCode::OK
+                        } else {
+                            axum::http::StatusCode::UNAUTHORIZED
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/internal/v1/share-check",
+                axum::routing::post(move || {
+                    sh.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (url, mints, hits, hang)
+    }
+
+    fn org(url: &str, budget: Duration) -> Arc<OrgAccess> {
+        Arc::new(OrgAccess::with_token_budget(
+            OrgAccessConfig {
+                api_url: Some(url.to_owned()),
+                token_url: Some(format!("{url}/token")),
+                client_id: "cua-relay-svc".into(),
+                client_secret: Some("test-secret".into()),
+                ..Default::default()
+            },
+            budget,
+        ))
+    }
+
+    /// Moves the cached token's refresh point (and, if `expired`, its end)
+    /// into the past.
+    fn age_token(org: &OrgAccess, expired: bool) {
+        let tokens = org.tokens.as_ref().unwrap();
+        let mut s = tokens.state.lock().unwrap();
+        let c = s.current.as_mut().unwrap();
+        let past = Instant::now() - Duration::from_secs(1);
+        c.refresh_at = past;
+        if expired {
+            c.expires_at = past;
+        }
+    }
+
+    async fn calls(org: &Arc<OrgAccess>, n: usize) -> Vec<Result<reqwest::StatusCode, String>> {
+        let tasks: Vec<_> = (0..n)
+            .map(|_| {
+                let org = org.clone();
+                tokio::spawn(async move {
+                    org.get("/internal/v1/entitlements/x", None)
+                        .await
+                        .map(|r| r.status())
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for t in tasks {
+            out.push(t.await.unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn tokens_refresh_early_and_stay_usable_to_near_their_end() {
+        let now = Instant::now();
+        for jitter in [0.0, 0.5, 1.0] {
+            let (refresh, end) = token_schedule(now, Some(300), jitter);
+            let r = refresh - now;
+            assert!(
+                r >= Duration::from_secs(105) && r <= Duration::from_secs(120),
+                "{r:?}"
+            );
+            assert_eq!(end - now, Duration::from_secs(270));
+        }
+        let (refresh, end) = token_schedule(now, None, 0.0);
+        assert_eq!(refresh - now, Duration::from_secs(21));
+        assert_eq!(end - now, Duration::from_secs(54));
+        let (refresh, end) = token_schedule(now, Some(0), 0.0);
+        assert!(refresh < end);
+        assert!(token_backoff(1) >= Duration::from_secs(1));
+        assert!(token_backoff(40) <= TOKEN_BACKOFF_MAX.mul_f64(1.25));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_valid_token_is_served_while_its_refresh_hangs() {
+        let (url, mints, hits, hang) = stub().await;
+        // A long budget: anything that waited for the hung mint would show.
+        let org = org(&url, Duration::from_secs(5));
+        org.get("/internal/v1/entitlements/x", None).await.unwrap();
+        assert_eq!(mints.load(Ordering::SeqCst), 1);
+
+        hang.store(true, Ordering::SeqCst);
+        age_token(&org, false);
+        let started = Instant::now();
+        let results = calls(&org, 32).await;
+        let took = started.elapsed();
+        assert!(
+            results.iter().all(|r| r == &Ok(reqwest::StatusCode::OK)),
+            "{results:?}"
+        );
+        assert!(
+            took < Duration::from_secs(1),
+            "calls waited for the hung mint: {took:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 33);
+        // Exactly one refresh went out, and it is still hanging.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(mints.load(Ordering::SeqCst), 2);
+        let s = org.tokens.as_ref().unwrap().state.lock().unwrap();
+        assert!(s.minting);
+        assert_eq!(s.current.as_ref().unwrap().token, "t1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_no_valid_token_a_hung_refresh_fails_callers_together_and_bounded() {
+        let (url, mints, hits, hang) = stub().await;
+        let budget = Duration::from_millis(300);
+        let org = org(&url, budget);
+        org.get("/internal/v1/entitlements/x", None).await.unwrap();
+        hang.store(true, Ordering::SeqCst);
+        age_token(&org, true);
+
+        let started = Instant::now();
+        let results = calls(&org, 16).await;
+        let took = started.elapsed();
+        assert!(
+            results
+                .iter()
+                .all(|r| r.as_ref().is_err_and(|e| e.starts_with("service token"))),
+            "{results:?}"
+        );
+        // One bounded wait shared by all, not 16 in a row.
+        assert!(took < budget * 3, "{took:?}");
+        assert_eq!(mints.load(Ordering::SeqCst), 2, "one mint for all callers");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no call went out unauthenticated"
+        );
+
+        // While the refresher backs off, callers are told at once.
+        let started = Instant::now();
+        let err = org
+            .get("/internal/v1/entitlements/x", None)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(100), "{err}");
+        assert!(err.contains("no answer within"), "{err}");
+        assert_eq!(mints.load(Ordering::SeqCst), 2);
+        assert_eq!(org.counters.token_errors.load(Ordering::Relaxed), 1);
+
+        // The token endpoint recovers: the next retry mints and calls work.
+        hang.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if org.get("/internal/v1/entitlements/x", None).await.is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never recovered");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_first_callers_share_one_mint() {
+        let (url, mints, _, _) = stub().await;
+        let org = org(&url, TOKEN_MINT_BUDGET);
+        let results = calls(&org, 16).await;
+        assert!(
+            results.iter().all(|r| r == &Ok(reqwest::StatusCode::OK)),
+            "{results:?}"
+        );
+        assert_eq!(mints.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn share_checks_for_one_owner_share_one_failing_call() {
+        let (url, _, hits, _) = stub().await;
+        // No token endpoint: share checks go straight to the API.
+        let org = Arc::new(OrgAccess::new(OrgAccessConfig {
+            api_url: Some(url),
+            ..Default::default()
+        }));
+        let started = Instant::now();
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let org = org.clone();
+                tokio::spawn(async move { org.share_check("owner", &["bob@x.test".into()]).await })
+            })
+            .collect();
+        for t in tasks {
+            let r = t.await.unwrap();
+            assert!(r.as_ref().is_err_and(|e| e.contains("503")), "{r:?}");
+        }
+        // Before, each waiter asked again after the one ahead failed:
+        // 8 calls of 300 ms in a row.
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(org.counters.fail_closed.load(Ordering::Relaxed), 8);
+        assert!(org.flights.lock().unwrap().is_empty());
     }
 }

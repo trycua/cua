@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Background scroll through accessibility, for surfaces that drop
 //! background wheel events and keystrokes (Electron/Chromium on macOS).
 //!
@@ -35,7 +38,7 @@ pub struct RevealOutcome {
 /// `[x, y, w, h]` in screen points.
 type Rect = [f64; 4];
 
-fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+pub(crate) fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let left = a[0].max(b[0]);
     let top = a[1].max(b[1]);
     let right = (a[0] + a[2]).min(b[0] + b[2]);
@@ -182,14 +185,11 @@ pub unsafe fn reveal_scroll(
     while let Some((container, role)) = candidates.next() {
         let outcome = reveal_in(container, &role, window, direction, distance);
         CFRelease(container as CFTypeRef);
-        match outcome {
-            Some(outcome) => {
-                for (rest, _) in candidates {
-                    CFRelease(rest as CFTypeRef);
-                }
-                return Some(outcome);
+        if let Some(outcome) = outcome {
+            for (rest, _) in candidates {
+                CFRelease(rest as CFTypeRef);
             }
-            None => {}
+            return Some(outcome);
         }
     }
     None

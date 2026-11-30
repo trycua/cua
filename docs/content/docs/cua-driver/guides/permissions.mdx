@@ -141,7 +141,8 @@ resources:
   checked when a call is admitted, by canonical path, like `read` and
   `write`. A link or folder that another process creates inside an approved
   directory later, for example during a long recording, is not caught.
-  `stop_recording` is never refused by `deny`, so it always stops capture.
+  `deny` never refuses `stop_recording`; its output directory still needs
+  the `write` grant.
 - Clipboard: without `clipboard`, a manifest refuses `clipboard_read` and
   `clipboard_write`. `content_kind` takes `text`, `types`, `image`, and
   `file_url`; `text` allows text reads and writes, and `types` allows reading

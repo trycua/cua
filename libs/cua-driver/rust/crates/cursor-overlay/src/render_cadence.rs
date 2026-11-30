@@ -151,6 +151,17 @@ pub fn snapshot() -> Option<RenderCadenceOutput> {
     with_meter(|m| (m.target.is_some() || m.limitation.is_some()).then(|| m.snapshot()))
 }
 
+/// Parks the meter when dropped, so a render loop that exits for any reason,
+/// including an error, never leaves the cadence reported as active.
+#[must_use = "the guard parks the meter when it is dropped"]
+pub struct ParkOnExit;
+
+impl Drop for ParkOnExit {
+    fn drop(&mut self) {
+        note_park();
+    }
+}
+
 /// Add the process's `render_cadence` to a `get_agent_cursor_state` payload.
 /// The key stays absent until an overlay loop has started.
 pub fn attach(mut state: serde_json::Value) -> serde_json::Value {
@@ -167,6 +178,9 @@ mod tests {
     use super::*;
 
     const TARGET: Duration = Duration::from_millis(16);
+
+    /// Serialises the tests that touch the process-wide meter.
+    static GLOBAL_METER_TEST: Mutex<()> = Mutex::new(());
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -227,6 +241,18 @@ mod tests {
         assert_eq!(s.late_frames, 0);
         assert_eq!(s.achieved_hz, None);
         assert_eq!(s.max_interval_ms, None);
+    }
+
+    #[test]
+    fn an_exiting_render_loop_parks_the_meter() {
+        let _serial = GLOBAL_METER_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        set_target(TARGET);
+        {
+            let _cadence = ParkOnExit;
+            note_frame();
+            assert!(snapshot().is_some_and(|s| s.active));
+        }
+        assert!(snapshot().is_some_and(|s| !s.active && s.frames == 1));
     }
 
     #[test]

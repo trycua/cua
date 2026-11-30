@@ -1604,6 +1604,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let mut capture_held = false;
     let mut repaint_after_capture = false;
     let _live = X11OverlayLiveGuard::start();
+    let _cadence = cursor_overlay::render_cadence::ParkOnExit;
 
     loop {
         // Idle fast path: no Pixmap allocation, RGBA→BGRA copy, XShape update,

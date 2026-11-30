@@ -3334,7 +3334,10 @@ mod tests {
             assert_eq!(record.transport, ActionTransport::MacosCgEventPid);
             assert_eq!(record.actual_delivery, Some(delivery), "{target_activated}");
             record.public_result().expect("public result");
-            assert_eq!(target_activated_note(target_activated).is_empty(), !target_activated);
+            assert_eq!(
+                target_activated_note(target_activated).is_empty(),
+                !target_activated
+            );
         }
     }
 

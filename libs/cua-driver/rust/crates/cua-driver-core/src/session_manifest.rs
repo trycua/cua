@@ -305,7 +305,12 @@ impl SessionManifest {
                 _ => refused(),
             },
             "file_transfer_and_output" => {
-                self.refuse_denied_paths(resource)?;
+                // Stopping a live recording is never refused by files.deny:
+                // its directory was checked at start, and a refused stop would
+                // leave capture running and writing there.
+                if kind != "recording_finalize" {
+                    self.refuse_denied_paths(resource)?;
+                }
                 self.authorize_file_resource(kind, resource)
             }
             "clipboard" => {
@@ -2320,6 +2325,16 @@ allow:
                 .authorize_protected_resource("file_transfer_and_output", &allowed)
                 .unwrap_or_else(|error| panic!("{operation} outside the deny: {error}"));
             for path in [denied("key.pem"), canonical_secrets.clone()] {
+                if operation == "stop_recording" {
+                    // A live recording always stops; see refuse_denied_paths.
+                    loaded
+                        .authorize_protected_resource(
+                            "file_transfer_and_output",
+                            &resource_for(operation, &path).unwrap(),
+                        )
+                        .unwrap_or_else(|error| panic!("stop_recording {path}: {error}"));
+                    continue;
+                }
                 let error = loaded
                     .authorize_protected_resource(
                         "file_transfer_and_output",
@@ -2335,12 +2350,7 @@ allow:
 
         // A directory the tool works inside is refused when it contains a
         // denied path, since its files are not attested one by one.
-        for operation in [
-            "browser_download",
-            "start_recording",
-            "stop_recording",
-            "replay_trajectory",
-        ] {
+        for operation in ["browser_download", "start_recording", "replay_trajectory"] {
             let error = loaded
                 .authorize_protected_resource(
                     "file_transfer_and_output",

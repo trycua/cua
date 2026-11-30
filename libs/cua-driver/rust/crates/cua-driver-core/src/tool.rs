@@ -3366,9 +3366,9 @@ impl ToolRegistry {
         // link in it leads. The directory is walked only once the manifest
         // admits it, and the walk stops at the first denied link target, so
         // a call the manifest refuses never enumerates a tree.
-        // Finalizing an active recording is never refused for a link: the
-        // directory was checked when the recording started, and refusing
-        // here would leave capture running.
+        // Finalizing an active recording is never refused by files.deny: the
+        // directory was checked when the recording started, and refusing the
+        // stop would leave capture running and writing there.
         let mut resource = resource;
         let finalizing = resource.get("kind").and_then(Value::as_str) == Some("recording_finalize");
         if let Some(manifest) = context.capability_manifest().filter(|manifest| {
@@ -4806,7 +4806,7 @@ resources:
 
     #[cfg(all(feature = "yaml", unix))]
     #[tokio::test]
-    async fn stop_recording_is_not_refused_for_a_link_made_during_recording() {
+    async fn stop_recording_stops_capture_when_the_output_moves_into_a_denied_path() {
         let registry = recording_scope_registry(Arc::new(AtomicUsize::new(0)));
         let output = tempfile::tempdir().unwrap();
         let denied = tempfile::tempdir().unwrap();
@@ -4841,18 +4841,16 @@ resources:
             .await;
         assert_ne!(started.is_error, Some(true), "{started:?}");
 
-        std::fs::create_dir_all(output.path().join("run")).unwrap();
-        std::os::unix::fs::symlink(
-            output.path().join("run").join("gone"),
-            output.path().join("run").join("broken"),
-        )
-        .unwrap();
+        // During the recording, its directory is replaced by a link into the
+        // denied tree, and a broken link appears.
+        let run = output.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::remove_dir_all(&run).unwrap();
+        std::os::unix::fs::symlink(denied.path(), &run).unwrap();
+        std::os::unix::fs::symlink(denied.path().join("gone"), denied.path().join("broken"))
+            .unwrap();
         let stopped = registry
-            .invoke_with_context(
-                "stop_recording",
-                serde_json::json!({"session": "owner"}),
-                context,
-            )
+            .invoke_with_context("stop_recording", serde_json::json!({}), context)
             .await;
         assert!(
             stopped
@@ -4861,6 +4859,10 @@ resources:
                 .and_then(|value| value.pointer("/refusal"))
                 .is_none(),
             "{stopped:?}"
+        );
+        assert!(
+            !registry.recording.current_state().enabled,
+            "capture must be off after stop_recording"
         );
     }
 

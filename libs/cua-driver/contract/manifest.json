@@ -2728,6 +2728,13 @@
                 "is_on_screen": {
                   "type": "boolean"
                 },
+                "kind": {
+                  "description": "What the window is when it is not an ordinary application window.\n`\"window_sharing_indicator\"` marks the indicator macOS attaches to an\napp while something captures it: it is listed so callers can see the\ncapture, but it is not one of the app's windows. Omitted for ordinary\nwindows.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "layer": {
                   "format": "int32",
                   "type": [

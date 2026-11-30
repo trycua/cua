@@ -309,6 +309,67 @@ fn uncovered_in(windows: &[WindowDescription], target: u32, own_pid: i32) -> Opt
         .then_some(bounds)
 }
 
+/// AppKit's theme-widget XPC service. While something holds a window-sharing
+/// capture on an app, macOS attaches a small indicator window to that app,
+/// and this service draws the indicator's only control in its own window on
+/// top of it.
+const THEME_WIDGET_SERVICE_PATH: &str = "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/ThemeWidgetControlViewService.xpc/Contents/MacOS/ThemeWidgetControlViewService";
+
+/// Ids of the on-screen window-sharing indicators (issue #3909).
+///
+/// WindowServer describes an indicator exactly like an ordinary layer-0
+/// window owned by the captured app. The one sign of what it is: a window of
+/// AppKit's theme-widget service sits on it, inside its bounds.
+pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
+    sharing_indicators_in(&on_screen_descriptions(), |pid| {
+        executable_for_pid(pid).as_deref() == Some(THEME_WIDGET_SERVICE_PATH)
+    })
+}
+
+/// [`window_sharing_indicator_ids`] over a front-to-back on-screen window
+/// list. A theme-widget window's host is the nearest window behind it, of
+/// another process, whose bounds contain it.
+fn sharing_indicators_in(
+    windows: &[WindowDescription],
+    mut is_theme_widget_service: impl FnMut(i32) -> bool,
+) -> std::collections::HashSet<u32> {
+    let mut service_pids = std::collections::HashMap::new();
+    let mut indicators = std::collections::HashSet::new();
+    for (at, widget) in windows.iter().enumerate() {
+        if !*service_pids
+            .entry(widget.pid)
+            .or_insert_with(|| is_theme_widget_service(widget.pid))
+        {
+            continue;
+        }
+        let host = windows[at + 1..]
+            .iter()
+            .find(|host| host.pid != widget.pid && contains(&host.bounds, &widget.bounds));
+        if let Some(host) = host {
+            indicators.insert(host.window_id);
+        }
+    }
+    indicators
+}
+
+fn contains(outer: &WindowBounds, inner: &WindowBounds) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
+}
+
+/// The executable path of `pid`, as `proc_pidpath` reports it.
+pub(crate) fn executable_for_pid(pid: i32) -> Option<String> {
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    buffer.truncate(len as usize);
+    String::from_utf8(buffer).ok()
+}
+
 pub(crate) fn prefer_layer0(windows: &mut Vec<WindowInfo>) {
     if windows.iter().any(|w| w.layer == 0) {
         windows.retain(|w| w.layer == 0);
@@ -1195,6 +1256,43 @@ mod tests {
             surface_over_in(vec![transparent, helper, chrome_main()], 42, 10, 150., 80.),
             None
         );
+    }
+
+    fn sized(window_id: u32, pid: i32, x: f64, y: f64, side: (f64, f64)) -> WindowDescription {
+        WindowDescription {
+            bounds: WindowBounds {
+                x,
+                y,
+                width: side.0,
+                height: side.1,
+            },
+            ..surface(window_id, pid, "Window", 0, 0., 0.)
+        }
+    }
+
+    /// The roster measured in issue #3909: TextEdit's real window, the 66x20
+    /// indicator in front of it, and the theme-widget service's 14x14 control
+    /// on the indicator. Only the indicator is classified.
+    #[test]
+    fn the_window_hosting_a_theme_widget_is_the_sharing_indicator() {
+        const TEXTEDIT: i32 = 758;
+        const SERVICE: i32 = 900;
+        let windows = [
+            sized(20, SERVICE, 103., 203., (14., 14.)),
+            sized(10871, TEXTEDIT, 100., 200., (66., 20.)),
+            sized(10870, TEXTEDIT, 0., 0., (800., 600.)),
+        ];
+        let ids = sharing_indicators_in(&windows, |pid| pid == SERVICE);
+        assert_eq!(ids, std::collections::HashSet::from([10871]));
+
+        // Without the service no window is an indicator, and a widget no
+        // window contains marks none.
+        assert!(sharing_indicators_in(&windows, |_| false).is_empty());
+        let stray = [
+            sized(20, SERVICE, 2000., 2000., (14., 14.)),
+            windows[2].clone(),
+        ];
+        assert!(sharing_indicators_in(&stray, |pid| pid == SERVICE).is_empty());
     }
 
     #[test]

@@ -26,7 +26,6 @@ use cua_driver_core::tool::ToolRegistry;
 pub mod health_report;
 pub mod overlay;
 pub mod overlay_capture;
-pub mod pip;
 pub mod tools;
 
 #[cfg(target_os = "linux")]
@@ -86,6 +85,8 @@ pub mod video_wayland;
 pub mod wayland;
 
 pub mod desktop;
+
+mod routes;
 
 // Pure AT-SPI role / X cursor name tables for presence cursor shapes; tested
 // on every host.

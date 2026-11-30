@@ -4,7 +4,8 @@
 //! Windows tool implementations.
 //!
 //! On Windows, delegates to real win32/uia/input/capture implementations.
-//! On other platforms, returns "not implemented" stubs so the crate still compiles.
+//! On other platforms, builds the contract-only registry from
+//! `cua_driver_core::unsupported_platform` so the crate still compiles.
 
 use cua_driver_core::tool::ToolRegistry;
 
@@ -53,10 +54,6 @@ mod move_cursor;
 #[cfg(target_os = "windows")]
 pub(crate) mod page;
 #[cfg(target_os = "windows")]
-pub(crate) mod page_bookmark;
-// Pure title parsing for `page_bookmark`; ungated so its tests run on any host.
-pub(crate) mod page_title_marker;
-#[cfg(target_os = "windows")]
 mod press_key;
 #[cfg(target_os = "windows")]
 mod right_click;
@@ -72,12 +69,7 @@ mod set_window_frame;
 #[cfg(target_os = "windows")]
 mod type_text;
 #[cfg(target_os = "windows")]
-mod type_text_chars;
-#[cfg(target_os = "windows")]
 mod zoom;
-
-#[cfg(not(target_os = "windows"))]
-mod stubs;
 
 pub fn build_registry(compat: bool) -> ToolRegistry {
     build_registry_with_provider(compat, None)
@@ -94,6 +86,9 @@ pub fn build_registry_with_provider(
     {
         let _ = compat;
         let _ = provider;
-        stubs::build_registry()
+        cua_driver_core::unsupported_platform::registry(
+            cua_driver_contract::Platform::Windows,
+            "Windows",
+        )
     }
 }

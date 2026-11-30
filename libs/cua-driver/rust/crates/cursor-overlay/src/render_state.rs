@@ -17,7 +17,8 @@
 //!   (so the caller can fire arrival signals).
 //! - [`RenderStateCore::apply_command_base`] — the OverlayCommand match arms
 //!   that all three platforms implement identically (MoveTo / ClickPulse /
-//!   SetEnabled / SetMotion / SetTheme / semantic action events / PinAbove).
+//!   SetEnabled / SetMotion / SetTheme / semantic action events / PinAbove /
+//!   Unpin).
 //!   Returns `false` for variants the core doesn't handle so platforms can
 //!   layer their own behaviour on top (e.g. macOS ShowFocusRect).
 //! - [`render_frame`] — the tiny-skia paint of the selected cursor theme.
@@ -32,9 +33,8 @@
 //!   `UpdateLayeredWindow` (BGRA DIB), `XPutImage` (BGRA ZPixmap).
 //! - Origin/coordinate translation (Windows uses virtual-screen offset;
 //!   macOS uses NSScreen coordinates; Linux uses display coordinates).
-//! - Platform-specific extras like macOS's `focus_rect` (post-arrival
-//!   element highlight — drawn inside [`render_frame`] when the caller
-//!   supplies one via the optional argument).
+//! - Retired extras: the cursor draws no action marks, so the optional
+//!   `focus_rect` argument of [`render_frame`] is ignored.
 
 use crate::cursor_pose::FloatOffset;
 use crate::trajectory::{plan_move, MoveRequest, Pt, Trajectory};
@@ -105,7 +105,7 @@ impl KeyChip {
 /// Platform-agnostic render state shared by macOS / Windows / Linux overlays.
 ///
 /// Each platform wraps this in its own struct that adds OS-specific fields
-/// (e.g. `virt_x/y/w/h` on Windows, `focus_rect` on macOS).
+/// (e.g. `virt_x/y/w/h` on Windows).
 pub struct RenderStateCore {
     /// Frozen copy of the launch-time CursorConfig.
     pub cfg: CursorConfig,
@@ -174,6 +174,9 @@ pub struct RenderStateCore {
     pub pinned_wid: Option<u64>,
     /// Sanitized caller-facing label painted below the cursor.
     pub session_label: Option<String>,
+    /// Whether the badge may paint [`Self::session_label`]. Hiding it keeps
+    /// the label itself, the cursor and the delivery/target chips.
+    pub show_session_label: bool,
     /// Elapsed time since the session label was revealed with the cursor.
     pub session_badge_secs: f64,
     /// Whether the user's hardware pointer is currently over this synthetic
@@ -190,7 +193,7 @@ pub struct RenderStateCore {
     /// setting ([`crate::badge_mode::active`]).
     pub badge_mode_override: Option<BadgeMode>,
     /// Opt-in extras for this cursor; `None` follows the live
-    /// `cursor.marks` / `cursor.float` / `cursor.rotate` settings
+    /// `cursor.float` / `cursor.rotate` / `cursor.halo` settings
     /// ([`crate::cursor_options::active`]).
     pub options_override: Option<CursorOptions>,
     /// Another agent cursor is revealed on this overlay too, so the minimal
@@ -257,6 +260,7 @@ impl RenderStateCore {
             pinned_wid: None,
             pinned_target_off_workspace: false,
             session_label: None,
+            show_session_label: true,
             session_badge_secs: SESSION_BADGE_HOLD_SECS + SESSION_BADGE_FADE_SECS,
             session_badge_hovered: false,
             badge_modifiers: None,
@@ -363,12 +367,19 @@ impl RenderStateCore {
         self.visible && self.placed && self.idle_alpha >= 0.004
     }
 
+    /// Whether an action should glide this cursor and wait for its arrival:
+    /// enabled at launch, not turned off at runtime, and placed. A cursor
+    /// turned off with `SetEnabled(false)` never animates, so an action never
+    /// waits for a glide nobody can see (#4276).
+    pub fn animates(&self) -> bool {
+        self.cfg.enabled && self.visible && self.placed
+    }
+
     /// Whether a revealed cursor keeps changing pixels while it rests.
     ///
     /// Two extras animate at rest: the resting float of the built-in theme
     /// (`cursor.float`, on by default), and a theme's multi-frame animation
-    /// for its current action (`cursor.marks`, or a custom theme whose idle
-    /// animation loops). With both off the cursor rests still, so the overlay
+    /// for its idle state (a custom theme whose idle animation loops). With both off the cursor rests still, so the overlay
     /// stops rendering once activity settles.
     ///
     /// Resting motion is bounded by idle hide: it runs while the idle-hide
@@ -499,14 +510,11 @@ impl RenderStateCore {
             .unwrap_or_else(crate::cursor_options::active)
     }
 
-    /// The action whose theme animation is painted: the current action with
-    /// `cursor.marks` on, the idle frame otherwise.
+    /// The action whose theme animation is painted. Always the idle frame: the
+    /// cursor draws no action marks, whatever the agent does, so it stays the
+    /// plain arrow for clicks, typing, keys, scrolling and every other action.
     pub fn painted_action(&self) -> CursorAction {
-        if self.options().marks {
-            self.visual.resolved_action
-        } else {
-            CursorAction::Idle
-        }
+        CursorAction::Idle
     }
 
     /// Whether the idle-hide fade (the 180 ms alpha ramp after
@@ -559,6 +567,13 @@ impl RenderStateCore {
         }
     }
 
+    /// The session label the badge may paint: `None` while it is hidden.
+    fn shown_session_label(&self) -> Option<&str> {
+        self.session_label
+            .as_deref()
+            .filter(|_| self.show_session_label)
+    }
+
     /// The badge mode this cursor paints with now.
     pub fn badge_mode(&self) -> BadgeMode {
         self.badge_mode_override
@@ -567,7 +582,7 @@ impl RenderStateCore {
 
     /// Opacity of the session name.
     pub fn session_badge_alpha(&self) -> f32 {
-        if self.session_label.is_none() {
+        if self.shown_session_label().is_none() {
             return 0.0;
         }
         match self.badge_mode() {
@@ -637,7 +652,7 @@ impl RenderStateCore {
         let acting = self.visual.resolved_action != CursorAction::Idle;
         match self.badge_mode() {
             BadgeMode::Verbose => {
-                (self.session_label.is_some()
+                (self.shown_session_label().is_some()
                     && self.session_badge_secs < SESSION_BADGE_HOLD_SECS + SESSION_BADGE_FADE_SECS)
                     || self.badge_modifier_fade_secs.is_some()
                     || self.key_chip.is_some()
@@ -653,7 +668,7 @@ impl RenderStateCore {
     /// Where the minimal badge's session name is heading: shown at rest while
     /// another agent cursor is on screen, hidden otherwise.
     fn minimal_name_target(&self) -> f32 {
-        if self.session_label.is_some() && self.peer_cursors_visible && !self.is_moving() {
+        if self.shown_session_label().is_some() && self.peer_cursors_visible && !self.is_moving() {
             1.0
         } else {
             0.0
@@ -691,7 +706,7 @@ impl RenderStateCore {
                     }
                     None => {
                         let (delivery, target) = self.badge_modifiers.unwrap_or((None, None));
-                        input.label = self.session_label.as_deref();
+                        input.label = self.shown_session_label();
                         input.delivery = delivery;
                         input.target = target;
                         input.label_alpha = self.session_badge_alpha();
@@ -700,7 +715,7 @@ impl RenderStateCore {
                 }
             }
             BadgeMode::Minimal => {
-                input.label = self.session_label.as_deref();
+                input.label = self.shown_session_label();
                 input.label_alpha = self.session_badge_alpha();
             }
         }
@@ -712,7 +727,9 @@ impl RenderStateCore {
     /// from [`Self::session_badge_needs_frame_tick`]: a faded badge needs hover
     /// hit-testing, not continuous 60 fps repainting.
     pub fn session_badge_needs_hover_poll(&self) -> bool {
-        self.badge_mode() != BadgeMode::Off && self.session_label.is_some() && self.is_revealed()
+        self.badge_mode() != BadgeMode::Off
+            && self.shown_session_label().is_some()
+            && self.is_revealed()
     }
 
     /// Update hover state from a platform-native hardware pointer sample.
@@ -956,19 +973,6 @@ impl RenderStateCore {
                 self.trajectory = Some(trajectory);
                 self.motion_t = 0.0;
                 self.arrival_pending = true;
-                // The navigate mark a move plays by itself is an opt-in
-                // action mark (`cursor.marks`).
-                if self.options().marks
-                    && matches!(
-                        self.visual.resolved_action,
-                        CursorAction::Idle | CursorAction::Navigate
-                    )
-                {
-                    let delivery = self.visual.delivery;
-                    let target = self.visual.target;
-                    self.visual.begin(CursorAction::Navigate, delivery, target);
-                    self.semantic_cue = false;
-                }
                 self.placed = true;
                 self.idle_secs = 0.0;
                 self.idle_alpha = 1.0;
@@ -999,19 +1003,6 @@ impl RenderStateCore {
                     self.float_from = amplitude;
                     self.float_hold_secs = 0.0;
                 }
-                // The navigate mark a move plays by itself is an opt-in
-                // action mark (`cursor.marks`).
-                if self.options().marks
-                    && matches!(
-                        self.visual.resolved_action,
-                        CursorAction::Idle | CursorAction::Navigate
-                    )
-                {
-                    let delivery = self.visual.delivery;
-                    let target = self.visual.target;
-                    self.visual.begin(CursorAction::Navigate, delivery, target);
-                    self.semantic_cue = false;
-                }
                 self.placed = true;
                 self.idle_secs = 0.0;
                 self.idle_alpha = 1.0;
@@ -1041,18 +1032,6 @@ impl RenderStateCore {
                 // The move here already settled the float to 0; keep it
                 // there through the click (and a double click's second).
                 self.settle_float();
-                // Likewise the click mark (`cursor.marks`).
-                if self.options().marks
-                    && matches!(
-                        self.visual.resolved_action,
-                        CursorAction::Idle | CursorAction::Navigate | CursorAction::Click
-                    )
-                {
-                    let delivery = self.visual.delivery;
-                    let target = self.visual.target;
-                    self.visual.begin(CursorAction::Click, delivery, target);
-                    self.semantic_cue = false;
-                }
                 self.placed = true;
                 self.idle_secs = 0.0;
                 self.idle_alpha = 1.0;
@@ -1097,6 +1076,11 @@ impl RenderStateCore {
             }
             OverlayCommand::PinAbove(wid) => {
                 self.pinned_wid = Some(wid);
+                true
+            }
+            OverlayCommand::Unpin => {
+                self.pinned_wid = None;
+                self.pinned_target_off_workspace = false;
                 true
             }
             OverlayCommand::BeginAction {
@@ -1171,6 +1155,17 @@ impl RenderStateCore {
                 if session_label != self.session_label {
                     self.session_label = session_label;
                     self.session_badge_secs = 0.0;
+                }
+                true
+            }
+            OverlayCommand::SetSessionLabelVisible(show) => {
+                if show != self.show_session_label {
+                    self.show_session_label = show;
+                    // Showing it again replays the initial reveal.
+                    self.session_badge_secs = 0.0;
+                    if !show {
+                        self.session_badge_hovered = false;
+                    }
                 }
                 true
             }
@@ -1371,8 +1366,9 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
 
 // ── tiny-skia rendering ──────────────────────────────────────────────────
 
-/// Optional focus-rect overlay drawn on top of the cursor (macOS only at
-/// the moment — the other platforms always pass `None`).
+/// Retired focus-rect highlight. The cursor draws no action marks, so a
+/// focus rect passed to the paint functions is ignored; the type and the
+/// parameter stay so every platform's call keeps compiling.
 #[derive(Clone, Copy)]
 pub struct FocusRect {
     /// Rectangle `[x, y, w, h]` in screen coordinates (top-left origin),
@@ -1441,6 +1437,28 @@ pub fn paint_cursor(
     focus_rect: Option<FocusRect>,
     backing_scale: f32,
 ) {
+    paint_cursor_with_badge(
+        pm,
+        core,
+        origin_x,
+        origin_y,
+        focus_rect,
+        backing_scale,
+        true,
+    );
+}
+
+/// Paint cursor art across a display seam, keeping its badge on the anchor display.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_cursor_with_badge(
+    pm: &mut tiny_skia::Pixmap,
+    core: &RenderStateCore,
+    origin_x: f64,
+    origin_y: f64,
+    _focus_rect: Option<FocusRect>,
+    backing_scale: f32,
+    show_badge: bool,
+) {
     if !core.is_revealed() || core.pinned_target_off_workspace {
         return;
     }
@@ -1462,59 +1480,6 @@ pub fn paint_cursor(
     let float = core.float_offset();
     let (tip_x, tip_y) = ((tip_x - origin_x) * s, (tip_y - origin_y) * s);
     let alpha_scale = core.idle_alpha as f32;
-
-    // --- Focus rect highlight (macOS only — others pass None) ---
-    // Cyan glow border + faint fill, matching Swift AgentCursor.showFocusRect.
-    // An opt-in action mark, like the theme's own (`cursor.marks`).
-    if let Some(fr) = focus_rect.filter(|_| options.marks) {
-        let [fx, fy, fw, fh] = fr.rect;
-        let t = fr.t as f32;
-        let fade = (1.0 - t) * (1.0 - t); // quadratic ease-out
-        let border_a = (230.0 * fade * alpha_scale) as u8;
-        let fill_a = (20.0 * fade * alpha_scale) as u8;
-        // Cyan: #5EC0E8
-        let (cr, cg, cb) = (0x5Eu8, 0xC0u8, 0xE8u8);
-
-        if let Some(rect) = tiny_skia::Rect::from_xywh(
-            ((fx - origin_x) * s) as f32,
-            ((fy - origin_y) * s) as f32,
-            (fw * s) as f32,
-            (fh * s) as f32,
-        ) {
-            // Faint fill
-            let fill_paint = tiny_skia::Paint {
-                shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(
-                    cr, cg, cb, fill_a,
-                )),
-                ..Default::default()
-            };
-            pm.fill_rect(rect, &fill_paint, tiny_skia::Transform::identity(), None);
-
-            // Border stroke (2px glow)
-            let border_paint = tiny_skia::Paint {
-                shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(
-                    cr, cg, cb, border_a,
-                )),
-                anti_alias: true,
-                ..Default::default()
-            };
-            let stroke = tiny_skia::Stroke {
-                width: 2.5 * sf,
-                ..Default::default()
-            };
-            let mut pb = tiny_skia::PathBuilder::new();
-            pb.push_rect(rect);
-            if let Some(path) = pb.finish() {
-                pm.stroke_path(
-                    &path,
-                    &border_paint,
-                    &stroke,
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
-            }
-        }
-    }
 
     let effects = core.effect_frame();
     let effect_rgb = effect_rgb(crate::session_fill_rgba(&core.cfg.cursor_id));
@@ -1539,7 +1504,7 @@ pub fn paint_cursor(
     // Click squish scales the artwork about its hotspot.
     let art_scale = backing_scale.max(1.0) * (1.0 - effects.squish as f32);
 
-    // Without `cursor.marks` every theme paints its idle frame.
+    // Every theme paints its idle frame: the cursor draws no action marks.
     let idle_visual;
     let visual = if core.painted_action() == core.visual.resolved_action {
         &core.visual
@@ -1584,6 +1549,9 @@ pub fn paint_cursor(
     }
     paint_effects_over(pm, &effects, effect_rgb, f64::from(alpha_scale), &to_px, sf);
 
+    if !show_badge {
+        return;
+    }
     if let Some(layout) = crate::session_badge_layout(core.session_badge_input(
         (px as f32, py as f32),
         backing_scale.max(1.0),
@@ -1603,6 +1571,19 @@ mod glide_duration_tests {
     use super::*;
     use crate::{CursorConfig, MotionStyle, MotionTiming};
 
+    /// A click pins the cursor to its target window; a later move with no
+    /// target must drop that pin, or the overlay stays ordered under every
+    /// window covering the old target and the moved cursor is hidden (#2993).
+    #[test]
+    fn unpin_drops_the_window_an_earlier_action_pinned() {
+        let mut core = RenderStateCore::new(CursorConfig::default());
+        core.apply_command_base(OverlayCommand::PinAbove(42), true, true);
+        core.pinned_target_off_workspace = true;
+        core.apply_command_base(OverlayCommand::Unpin, true, true);
+        assert_eq!(core.pinned_wid, None);
+        assert!(!core.pinned_target_off_workspace);
+    }
+
     #[test]
     fn unplaced_coordinates_do_not_reveal_or_schedule_idle_fade() {
         for pos in [(0.0, 0.0), (-200.0, -200.0), (-1.0e9, -1.0e9)] {
@@ -1611,6 +1592,20 @@ mod glide_duration_tests {
             assert!(!core.is_revealed());
             assert!(core.idle_fade_wait().is_none());
         }
+    }
+
+    #[test]
+    fn a_cursor_turned_off_at_runtime_does_not_animate() {
+        let mut core = RenderStateCore::new(CursorConfig::default());
+        assert!(!core.animates(), "an unplaced cursor has nothing to glide");
+        core.apply_command_base(OverlayCommand::ClickPulse { x: 40.0, y: 40.0 }, true, true);
+        assert!(core.animates());
+        core.apply_command_base(OverlayCommand::SetEnabled(false), true, true);
+        assert!(!core.animates(), "turned off after it was shown");
+        core.apply_command_base(OverlayCommand::SetEnabled(true), true, true);
+        assert!(core.animates());
+        core.cfg.enabled = false;
+        assert!(!core.animates(), "disabled at launch");
     }
 
     #[test]
@@ -2374,6 +2369,74 @@ mod session_badge_and_action_tests {
         assert_eq!(core.session_badge_secs, elapsed);
         core.tick_motion(SESSION_BADGE_HOLD_SECS + SESSION_BADGE_FADE_SECS);
         assert!(!core.session_badge_needs_frame_tick());
+    }
+
+    #[test]
+    fn hidden_session_label_keeps_the_cursor_and_its_chips() {
+        let mut core = verbose_core();
+        core.motion.idle_hide_ms = 0.0;
+        // Applied before the label or the first reveal, as start_session does.
+        core.apply_command_base(OverlayCommand::SetSessionLabelVisible(false), false, false);
+        core.apply_command_base(
+            OverlayCommand::SetSessionLabel("Research".into()),
+            false,
+            false,
+        );
+        move_to(&mut core, 300.0, 240.0);
+        // A verbose badge would name the cursor from the moment it is revealed.
+        settle_without_text(&mut core);
+        assert!(core.is_revealed(), "the cursor still shows");
+        assert_eq!(core.session_badge_alpha(), 0.0, "no initial reveal");
+        assert!(shown(&core).is_none(), "no empty pill");
+        core.tick_motion(SESSION_BADGE_HOLD_SECS + SESSION_BADGE_FADE_SECS);
+        assert!(!core.session_badge_needs_frame_tick());
+        assert!(!core.session_badge_needs_hover_poll());
+        assert!(!core.update_session_badge_hover(Some(core.pos)));
+        assert_eq!(core.session_badge_alpha(), 0.0, "no hover reveal");
+
+        // Delivery and target chips paint on their own pill.
+        core.apply_command_base(
+            OverlayCommand::BeginAction {
+                action: CursorAction::Text,
+                delivery: Some(DeliveryModifier::Background),
+                target: Some(TargetModifier::Ax),
+            },
+            false,
+            false,
+        );
+        core.tick_motion(FRAME);
+        let layout = shown(&core).expect("the chips paint");
+        assert!(layout.label.is_none());
+        assert!(layout.delivery_chip.is_some() && layout.target_chip.is_some());
+        assert!(layout.pill_alpha > 0.0);
+
+        // Peers, metadata refreshes and theme changes keep it hidden.
+        core.peer_cursors_visible = true;
+        core.badge_mode_override = Some(BadgeMode::Minimal);
+        core.tick_motion(MINIMAL_NAME_FADE_SECS + FRAME);
+        assert_eq!(core.session_badge_alpha(), 0.0);
+        core.badge_mode_override = Some(BadgeMode::Verbose);
+        core.apply_command_base(
+            OverlayCommand::SetSessionLabel("Writing".into()),
+            false,
+            false,
+        );
+        core.apply_command_base(
+            OverlayCommand::SetTheme {
+                theme_id: crate::DEFAULT_THEME_ID.into(),
+                reduced_motion: crate::ReducedMotion::Auto,
+            },
+            false,
+            false,
+        );
+        assert!(!core.show_session_label);
+        assert_eq!(core.session_badge_alpha(), 0.0);
+        assert_eq!(core.session_label.as_deref(), Some("Writing"), "label kept");
+
+        // Showing it again replays the initial reveal.
+        core.apply_command_base(OverlayCommand::SetSessionLabelVisible(true), false, false);
+        assert_eq!(core.session_badge_alpha(), 1.0);
+        assert!(core.session_badge_needs_hover_poll());
     }
 
     #[test]
@@ -3384,7 +3447,6 @@ mod plain_cursor_tests {
         assert_eq!(
             CursorOptions::default(),
             CursorOptions {
-                marks: false,
                 float: true,
                 rotate: RotateMode::Heading,
                 halo: true,
@@ -3395,42 +3457,31 @@ mod plain_cursor_tests {
     }
 
     #[test]
-    fn moves_and_clicks_start_no_mark_without_marks() {
-        let mut plain = core(CursorOptions::NONE);
-        plain.apply_command_base(
-            OverlayCommand::MoveTo {
-                x: 160.0,
-                y: 140.0,
-                end_heading_radians: FRAC_PI_4,
-                target: None,
-            },
-            true,
-            true,
-        );
-        assert_eq!(plain.visual.resolved_action, CursorAction::Idle);
-        plain.apply_command_base(
-            OverlayCommand::ClickPulse { x: 160.0, y: 140.0 },
-            true,
-            true,
-        );
-        assert_eq!(plain.visual.resolved_action, CursorAction::Idle);
-
-        let mut marked = core(CursorOptions::ALL_ON);
-        marked.apply_command_base(
-            OverlayCommand::MoveTo {
-                x: 160.0,
-                y: 140.0,
-                end_heading_radians: FRAC_PI_4,
-                target: None,
-            },
-            true,
-            true,
-        );
-        assert_eq!(marked.visual.resolved_action, CursorAction::Navigate);
+    fn moves_and_clicks_start_no_mark() {
+        for options in [CursorOptions::NONE, CursorOptions::ALL_ON] {
+            let mut plain = core(options);
+            plain.apply_command_base(
+                OverlayCommand::MoveTo {
+                    x: 160.0,
+                    y: 140.0,
+                    end_heading_radians: FRAC_PI_4,
+                    target: None,
+                },
+                true,
+                true,
+            );
+            assert_eq!(plain.visual.resolved_action, CursorAction::Idle);
+            plain.apply_command_base(
+                OverlayCommand::ClickPulse { x: 160.0, y: 140.0 },
+                true,
+                true,
+            );
+            assert_eq!(plain.visual.resolved_action, CursorAction::Idle);
+        }
     }
 
     #[test]
-    fn semantic_actions_paint_the_idle_arrow_without_marks() {
+    fn every_action_paints_the_plain_arrow() {
         let idle = paint(&core(CursorOptions::NONE), None);
         for action in CursorAction::ALL {
             let mut plain = core(CursorOptions::NONE);
@@ -3443,30 +3494,17 @@ mod plain_cursor_tests {
                 false,
                 false,
             );
-            plain.visual.elapsed_secs = action.duration_secs() * 0.4;
-            assert_eq!(
-                paint(&plain, None),
-                idle,
-                "{} painted a mark",
-                action.as_str()
-            );
+            for fraction in [0.0, 0.4, 0.9] {
+                plain.visual.elapsed_secs = action.duration_secs() * fraction;
+                assert_eq!(
+                    paint(&plain, None),
+                    idle,
+                    "{} painted a mark at {fraction}",
+                    action.as_str()
+                );
+            }
+            assert_eq!(plain.painted_action(), CursorAction::Idle);
         }
-
-        let mut marked = core(CursorOptions {
-            marks: true,
-            ..CursorOptions::NONE
-        });
-        marked.apply_command_base(
-            OverlayCommand::BeginAction {
-                action: CursorAction::Observe,
-                delivery: None,
-                target: None,
-            },
-            false,
-            false,
-        );
-        marked.visual.elapsed_secs = 0.6;
-        assert_ne!(paint(&marked, None), idle, "marks opt back in");
     }
 
     #[test]
@@ -3822,17 +3860,14 @@ mod plain_cursor_tests {
     }
 
     #[test]
-    fn the_focus_rect_is_a_mark() {
+    fn the_focus_rect_is_never_painted() {
         let focus = Some(FocusRect {
             rect: [20.0, 20.0, 60.0, 30.0],
             t: 0.0,
         });
-        let plain = core(CursorOptions::NONE);
-        assert_eq!(paint(&plain, focus), paint(&plain, None));
-        let marked = core(CursorOptions {
-            marks: true,
-            ..CursorOptions::NONE
-        });
-        assert_ne!(paint(&marked, focus), paint(&marked, None));
+        for options in [CursorOptions::NONE, CursorOptions::ALL_ON] {
+            let cursor = core(options);
+            assert_eq!(paint(&cursor, focus), paint(&cursor, None));
+        }
     }
 }

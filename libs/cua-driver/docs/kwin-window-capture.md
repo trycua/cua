@@ -28,6 +28,12 @@ enabled. Installing the read-only Cua KWin helper or restarting AT-SPI does not
 supply that capability. Only `bring_to_front` checks the window's current PID, and
 it returns `foreground_unavailable` when another process owns the window.
 
+`cua-driver doctor` reports this as a `wayland_backend` failure that names KWin.
+No KWin adapter exists to install for it; the measurements in RFC #3507 show
+why a guarded focus-bound path is not enough. Without the native-Wayland opt-in
+(`CUA_DRIVER_RS_ENABLE_WAYLAND`), input takes the X11 routes and reaches
+XWayland windows.
+
 ## Turning it on and off
 
 The adapter is off by default on every KWin release. The person running the

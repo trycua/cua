@@ -4729,6 +4729,8 @@ pub struct WaylandManagers {
     /// Companion `ext-output-image-capture-source-v1` source manager —
     /// required to capture a `wl_output` via the staging protocol.
     pub ext_output_image_capture_source: bool,
+    /// The compositor announces KWin's own globals: KDE Plasma.
+    pub kwin: bool,
 }
 
 /// Perform a single registry roundtrip and report which of the manager
@@ -4753,6 +4755,7 @@ pub fn probe_managers() -> anyhow::Result<WaylandManagers> {
         wl_shm: state.shm.is_some(),
         ext_image_copy_capture: ext_probe.image_copy_capture,
         ext_output_image_capture_source: ext_probe.output_image_capture_source,
+        kwin: ext_probe.kwin,
     })
 }
 
@@ -4760,6 +4763,7 @@ pub fn probe_managers() -> anyhow::Result<WaylandManagers> {
 struct ExtInterfaceProbe {
     image_copy_capture: bool,
     output_image_capture_source: bool,
+    kwin: bool,
 }
 
 /// Probe registry for `ext-image-copy-capture-v1` + companion source manager
@@ -4790,6 +4794,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ExtProbeState {
         _: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global { interface, .. } = event {
+            state.probe.kwin |= logical_layout::announces_kwin(&interface);
             match interface.as_str() {
                 "ext_image_copy_capture_manager_v1" => {
                     state.probe.image_copy_capture = true;

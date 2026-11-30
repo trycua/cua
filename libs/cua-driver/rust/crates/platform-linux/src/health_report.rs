@@ -478,6 +478,27 @@ fn classify_wayland_backend(
                 ),
             );
         }
+        if remote_desktop_portal_reachable && snap.kwin {
+            return CheckEntry::fail(
+                NAME_WAYLAND_BACKEND,
+                format!(
+                    "KWin delivers RemoteDesktop portal/libei input to whichever \
+                     window has focus when it processes each event, and offers no \
+                     input path bound to a target window ({msg}). A focus check \
+                     before dispatch cannot stop that input from reaching the wrong \
+                     application, so cua-driver refuses native Wayland foreground \
+                     input on KWin."
+                ),
+                format!(
+                    "No KWin adapter can make this safe today, and none is available \
+                     to install: the optional read-only Cua KWin helper adds exact \
+                     window identity, not input. AT-SPI actions, window listing and \
+                     capture still work. Unset {} to send input through the X11 \
+                     routes, which reach XWayland windows.",
+                    wayland_env_name()
+                ),
+            );
+        }
         if remote_desktop_portal_reachable {
             return CheckEntry::fail(
                 NAME_WAYLAND_BACKEND,
@@ -489,9 +510,8 @@ fn classify_wayland_backend(
                      refuses foreground dispatch."
                 ),
                 "On GNOME, install and enable the bundled WinRects Shell helper, then \
-                 log out and back in. KDE foreground input remains unavailable until \
-                 a target-addressable KWin activation adapter is installed; AX actions \
-                 and exact background refusals remain usable.",
+                 log out and back in. AX actions and exact background refusals remain \
+                 usable.",
             );
         }
         if portal_libei_enabled {
@@ -751,6 +771,7 @@ struct WaylandManagers {
     ext_output_image_capture_source: bool,
     virtual_pointer: bool,
     wl_shm: bool,
+    kwin: bool,
 }
 
 /// `PRETTY_NAME=` out of `/etc/os-release`. Fails to "Linux" so the
@@ -889,6 +910,7 @@ mod tests {
             ext_output_image_capture_source: false,
             virtual_pointer: false,
             wl_shm: true,
+            kwin: false,
         };
 
         let entry = classify_wayland_backend(&snap, true, true, true);
@@ -907,6 +929,7 @@ mod tests {
             ext_output_image_capture_source: false,
             virtual_pointer: false,
             wl_shm: true,
+            kwin: false,
         };
 
         let entry = classify_wayland_backend(&snap, true, false, false);
@@ -929,6 +952,7 @@ mod tests {
             ext_output_image_capture_source: false,
             virtual_pointer: false,
             wl_shm: true,
+            kwin: false,
         };
 
         let entry = classify_wayland_backend(&snap, true, true, false);
@@ -944,6 +968,56 @@ mod tests {
             "{}",
             entry.message
         );
+    }
+
+    /// KWin (#3972): the verdict names KWin's focus-bound input and does
+    /// not send the user to install an adapter that does not exist.
+    #[test]
+    fn wayland_backend_names_kwin_focus_bound_input_without_an_adapter_to_install() {
+        let snap = WaylandManagers {
+            foreign_toplevel: false,
+            screencopy: false,
+            ext_image_copy_capture: false,
+            ext_output_image_capture_source: false,
+            virtual_pointer: false,
+            wl_shm: true,
+            kwin: true,
+        };
+
+        let entry = classify_wayland_backend(&snap, true, true, false);
+
+        assert_eq!(entry.status, CheckStatus::Fail);
+        assert!(entry.message.contains("KWin"), "{}", entry.message);
+        assert!(
+            entry.message.contains("wrong application"),
+            "{}",
+            entry.message
+        );
+        let hint = entry.hint.as_deref().unwrap_or("");
+        assert!(hint.contains("none is available to install"), "{hint}");
+        assert!(hint.contains(wayland_env_name()), "{hint}");
+        assert!(!hint.contains("WinRects"), "{hint}");
+    }
+
+    /// Off KWin the verdict keeps the GNOME helper hint and drops the KWin
+    /// adapter sentence.
+    #[test]
+    fn wayland_backend_points_other_compositors_at_the_gnome_helper_only() {
+        let snap = WaylandManagers {
+            foreign_toplevel: false,
+            screencopy: false,
+            ext_image_copy_capture: false,
+            ext_output_image_capture_source: false,
+            virtual_pointer: false,
+            wl_shm: true,
+            kwin: false,
+        };
+
+        let entry = classify_wayland_backend(&snap, true, true, false);
+
+        let hint = entry.hint.as_deref().unwrap_or("");
+        assert!(hint.contains("WinRects"), "{hint}");
+        assert!(!hint.contains("KWin"), "{hint}");
     }
 
     #[tokio::test]

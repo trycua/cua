@@ -163,6 +163,13 @@ impl Drop for ManagedChild {
     }
 }
 
+/// Whether the child `pid` is still unreaped, running or exited. Until it is
+/// reaped its id, and so its process group id, cannot be reused.
+#[cfg(unix)]
+pub(crate) fn leader_unreaped(pid: u32) -> bool {
+    leader_exited(pid, false).is_ok()
+}
+
 /// Whether the child `pid` has exited, without reaping it. With `block`,
 /// waits for the exit.
 #[cfg(unix)]

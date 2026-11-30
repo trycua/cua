@@ -35,6 +35,20 @@ pub trait IsolatedBrowserProcess: Send {
     fn kill(&mut self) -> std::io::Result<()>;
     fn wait(&mut self) -> std::io::Result<ExitStatus>;
 
+    /// Whether the root process has not been reaped yet, running or exited.
+    /// Until it is reaped its id cannot be reused, so its group is safe to
+    /// signal. The check never reaps it.
+    fn leader_unreaped(&self) -> bool {
+        #[cfg(unix)]
+        {
+            crate::process::leader_unreaped(self.id())
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     /// Signal the browser's whole process group. Core spawns the isolated
     /// browser as its own group leader, so this reaches only the
     /// driver-launched tree (Chrome's renderer/utility descendants) and never

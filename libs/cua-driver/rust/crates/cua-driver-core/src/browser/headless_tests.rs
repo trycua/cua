@@ -73,6 +73,9 @@ impl IsolatedBrowserProcess for FakeBrowser {
         use std::os::unix::process::ExitStatusExt;
         Ok(ExitStatus::from_raw(0))
     }
+    fn leader_unreaped(&self) -> bool {
+        !self.exited
+    }
     fn kill_process_group(&mut self) {
         self.signals
             .lock()

@@ -749,14 +749,14 @@ fn remove_owned_profile_as_browser(
     });
 }
 
-/// Signal the driver-launched process group only while its leader is still
-/// running and unreaped: until then its id cannot be reused. Once the leader
+/// Signal the driver-launched process group only while its leader is
+/// unreaped, running or exited: until then its id cannot be reused, and an
+/// exited leader's surviving descendants are still reached. Once the leader
 /// has been reaped (for example by a launch-time `try_wait`), the numeric
 /// group id may already belong to an unrelated process, so it is never
-/// signalled. Chromium children normally exit when the browser process does,
-/// but that is not guaranteed; a surviving descendant is not signalled here.
+/// signalled.
 pub(super) fn signal_group_if_unreaped(browser: &mut dyn IsolatedBrowserProcess) -> bool {
-    if matches!(browser.try_wait(), Ok(None)) {
+    if browser.leader_unreaped() {
         browser.kill_process_group();
         return true;
     }
@@ -3256,6 +3256,50 @@ mod tests {
             assert!(refusal.message.contains("Keychain"));
             assert!(refusal.message.contains("never answers"));
         }
+    }
+
+    /// An exited but unreaped leader still holds its group id, so cleanup
+    /// reaches the descendants it left behind; once reaped it never signals.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn group_cleanup_reaches_descendants_of_an_exited_unreaped_leader() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+
+        // SAFETY: signal 0 only checks that `pid` exists.
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 60 & echo $!"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let descendant: i32 = line.trim().parse().expect("descendant pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(format!("/proc/{}/stat", child.id()))
+            .is_ok_and(|stat| stat.contains(") Z "))
+        {
+            assert!(Instant::now() < deadline, "the leader did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(signal_group_if_unreaped(&mut child));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(descendant) {
+            assert!(
+                Instant::now() < deadline,
+                "descendant {descendant} survived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.wait().unwrap();
+        assert!(!signal_group_if_unreaped(&mut child));
     }
 
     #[test]

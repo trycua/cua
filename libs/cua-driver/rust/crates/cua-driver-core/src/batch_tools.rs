@@ -163,7 +163,11 @@ fn def() -> ToolDef {
             once on a unique role and label match. For controls revealed by earlier steps, use `role` \
             and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. \
             Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps \
-            inherit the window. With `app` alone the frontmost window is used.\n\
+            inherit the window. With `app` alone, on-screen windows are searched topmost first so \
+            a dialog on top is found by its own controls. When the element (or, for a step with \
+            no element, the window itself) could be in more than one window, the step fails with \
+            code `ambiguous_window` and lists each window's pid, window_id and title instead of \
+            picking one; add `window` or pid and window_id.\n\
             \n\
             `wait_for` polls before the action and `expect` after it (10 s max per check). `text` \
             includes static rows. `gone:true` waits for disappearance.\n\

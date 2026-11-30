@@ -963,6 +963,11 @@ fn harness_appkit_document_state_follows_the_window() {
                 }),
             );
             assert!(
+                !without_tree.is_error(),
+                "screenshot-only snapshot failed: {}",
+                without_tree.text()
+            );
+            assert!(
                 without_tree.structured().get("document_path").is_none()
                     && without_tree.structured().get("document_edited").is_none(),
                 "document state must come from the accessibility walk only: {}",

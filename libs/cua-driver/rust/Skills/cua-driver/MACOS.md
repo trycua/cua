@@ -887,8 +887,8 @@ you asked about, both read during the accessibility walk (so
 | `document_path` | the local filesystem path behind the window's `AXDocument` file URL, percent-decoded (`My%20Notes.txt` arrives as `My Notes.txt`) |
 | `document_edited` | the app's own unsaved-changes flag (`NSWindow.isDocumentEdited`) |
 
-Each is **omitted when the app does not report it** — an absent key is
-*unknown*, not "clean" — and a document backed by a non-file URL (web
+Each is **omitted when the app does not report it**: an absent key is
+*unknown*, not "clean". A document backed by a non-file URL (web
 content) reports no `document_path`. Only `document_edited:true` is
 positive evidence; `false` does **not** prove a durable save, because
 autosave-in-place apps (TextEdit, Preview) keep the flag clear while

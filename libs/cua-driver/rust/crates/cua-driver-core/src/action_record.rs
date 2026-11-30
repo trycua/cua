@@ -767,6 +767,9 @@ fn transport_from_legacy(
         // A GTK 3 app held AppKit-active by the activation event, with the
         // click posted to its pid as NSEvent-built events.
         "appkit_activated" => ActionTransport::MacosCgEventPid,
+        // macOS Electron `drag` through Chromium trusted input in the app's
+        // main process (CDP Input or sendInputEvent).
+        "trusted" => ActionTransport::BrowserCdpInputMouse,
         "cgevent" => {
             if args
                 .get("delivery_mode")
@@ -1646,6 +1649,34 @@ mod tests {
         }
     }
 
+    /// The macOS Electron background `drag` result, exactly as
+    /// `platform-macos` returns it, keeps its trusted-input projection.
+    #[test]
+    fn electron_trusted_drag_keeps_its_trusted_input_projection() {
+        let record = ActionExecutionRecord::from_legacy(
+            "drag",
+            &serde_json::json!({"pid": 42, "window_id": 7}),
+            &serde_json::json!({
+                "path": "trusted",
+                "electron_route": "cdp",
+                "drag_intercepted": false,
+                "html5_drop": false,
+                "delivery_mode": "background",
+                "verified": false,
+                "effect": "unverifiable",
+            }),
+        )
+        .expect("an Electron trusted drag normalizes");
+        assert_eq!(
+            serde_json::to_value(record.public_result().unwrap()).unwrap(),
+            serde_json::json!({
+                "effect": "unverifiable",
+                "route": "trusted_input",
+                "delivery": {"mode": "background"},
+            })
+        );
+    }
+
     #[test]
     fn confirmed_rejects_debug_only_evidence() {
         let record = ActionExecutionRecord::builder(
@@ -2000,6 +2031,7 @@ mod tests {
             "cgevent",
             "cgevent_fg",
             "appkit_activated",
+            "trusted",
             "key_events",
             "key_events_fg",
             "pixel",

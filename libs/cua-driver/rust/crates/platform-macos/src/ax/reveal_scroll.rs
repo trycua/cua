@@ -14,8 +14,9 @@
 use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
 
 use super::bindings::{
-    copy_children, copy_element_attr, copy_string_attr, element_at_screen_position,
-    element_screen_rect, perform_action, AXUIElementRef,
+    ax_get_window_id, copy_children, copy_element_attr, copy_string_attr,
+    element_at_screen_position, element_screen_frame, element_screen_rect, perform_action,
+    AXUIElementRef,
 };
 
 /// Roles that scroll their content.
@@ -31,8 +32,12 @@ const MAX_DEPTH: usize = 80;
 pub struct RevealOutcome {
     /// Role of the scroll container used.
     pub container_role: String,
-    /// How far the content moved, in points, in the requested direction.
-    pub moved: f64,
+    /// How far the content moved, in points, in the requested direction; `None` when the move was
+    /// observed (or the revealed row left the tree) but its distance was not measured.
+    pub moved: Option<f64>,
+    /// False when nothing showed that the content moved: the revealed row left the tree and no
+    /// visible reference row was there to tell. The reveal is not repeated, but not claimed either.
+    pub confirmed: bool,
 }
 
 /// `[x, y, w, h]` in screen points.
@@ -62,6 +67,12 @@ pub fn pick_reveal_target(
     let mut best: Option<(usize, f64)> = None;
     for (index, rect) in candidates.iter().enumerate() {
         let [x, y, w, h] = *rect;
+        // Slivers (Chromium's clamped rows) and empty frames belong to the
+        // clamped picker; an empty frame at the origin would also pass
+        // "beyond" for up and left.
+        if !real_size(*rect) {
+            continue;
+        }
         let (edge, goal, beyond, fits) = match direction {
             "down" => (y + h, vy + vh + distance, y + h > vy + vh + 1.0, h <= vh),
             "up" => (y, vy - distance, y < vy - 1.0, h <= vh),
@@ -173,12 +184,26 @@ pub fn pick_clamped(
 /// Performs AX calls on `pid`'s elements; call from a blocking context.
 pub unsafe fn reveal_scroll(
     pid: i32,
+    window_id: Option<u32>,
     point: (f64, f64),
     window: Option<Rect>,
     direction: &str,
     distance: f64,
 ) -> Option<RevealOutcome> {
     let hit = element_at_screen_position(pid, point.0, point.1)?;
+    // The point must land in the requested window, not another window of the
+    // app stacked over it there (a second browser window, say).
+    if let Some(window_id) = window_id {
+        let in_window = copy_element_attr(hit, "AXWindow").map(|window| {
+            let id = ax_get_window_id(window);
+            CFRelease(window as CFTypeRef);
+            id == Some(window_id)
+        });
+        if in_window != Some(true) {
+            CFRelease(hit as CFTypeRef);
+            return None;
+        }
+    }
     let candidates = scroll_candidates(hit, direction);
     CFRelease(hit as CFTypeRef);
     let mut candidates = candidates.into_iter();
@@ -246,8 +271,7 @@ unsafe fn clips_past_edge(element: AXUIElementRef, direction: &str) -> bool {
     let mut clips = false;
     for child in copy_children(element) {
         if !clips {
-            clips =
-                element_screen_rect(child).is_some_and(|rect| past_edge(frame, direction, rect));
+            clips = sliver_frame(child).is_some_and(|rect| past_edge(frame, direction, rect));
         }
         CFRelease(child as CFTypeRef);
     }
@@ -294,13 +318,21 @@ unsafe fn reveal_in(
     let mut visited = 0usize;
     while let Some((element, depth)) = stack.pop() {
         visited += 1;
-        let rect = element_screen_rect(element);
-        let behind = rect.is_some_and(|[x, y, w, h]| match direction {
-            "down" => y + h < viewport[1],
-            "up" => y > viewport[1] + viewport[3],
-            "right" => x + w < viewport[0],
-            "left" => x > viewport[0] + viewport[2],
-            _ => false,
+        // Keep empty frames: Chromium's off-screen content is zero-height slivers.
+        let rect = sliver_frame(element);
+        // Only a frame with size on both axes can rule out its subtree: a
+        // zero-height wrapper (floats, absolutely positioned children) can
+        // report a position the content does not have.
+        let behind = rect.is_some_and(|[x, y, w, h]| {
+            w > 0.0
+                && h > 0.0
+                && match direction {
+                    "down" => y + h < viewport[1],
+                    "up" => y > viewport[1] + viewport[3],
+                    "right" => x + w < viewport[0],
+                    "left" => x > viewport[0] + viewport[2],
+                    _ => false,
+                }
         });
         let mut leaf = true;
         if !behind && depth < MAX_DEPTH && visited < MAX_NODES {
@@ -325,69 +357,90 @@ unsafe fn reveal_in(
         CFRelease(element as CFTypeRef);
     }
 
-    // Real frames past the edge first; Chromium's clamped slivers otherwise.
-    let real: Vec<Rect> = nodes
-        .iter()
-        .map(|(rect, _)| *rect)
-        .map(|rect| {
-            if rect[2] <= 1.5 || rect[3] <= 1.5 {
-                [0.0, 0.0, 0.0, 0.0]
-            } else {
-                rect
-            }
-        })
-        .collect();
-    let outcome = if let Some(index) = pick_reveal_target(viewport, direction, distance, &real) {
-        // A real frame: measure the move on the element itself.
+    let rects: Vec<Rect> = nodes.iter().map(|(rect, _)| *rect).collect();
+    // A fully visible leaf: whether it moved (or left) tells whether a reveal
+    // scrolled the content.
+    let reference = (0..nodes.len())
+        .find(|&i| nodes[i].1 && real_size(nodes[i].0) && contains(viewport, nodes[i].0));
+    let reference_before = reference.map(|i| nodes[i].0);
+    let reference_moved = || {
+        content_moved(
+            reference_before,
+            reference.and_then(|i| element_screen_rect(elements[i])),
+        )
+    };
+
+    // Real frames past the edge first; Chromium's clamped slivers otherwise,
+    // and also when revealing the real frame moved nothing (a row cut off by a
+    // few points can already count as visible to Chromium).
+    let mut outcome = None;
+    if let Some(index) = pick_reveal_target(viewport, direction, distance, &rects) {
         let before = nodes[index].0;
         perform_action(elements[index], "AXScrollToVisible");
         std::thread::sleep(std::time::Duration::from_millis(150));
-        let after = element_screen_rect(elements[index]).unwrap_or(before);
-        let moved = match direction {
-            "down" => before[1] - after[1],
-            "up" => after[1] - before[1],
-            "right" => before[0] - after[0],
-            _ => after[0] - before[0],
-        };
-        (moved > 0.5).then(|| RevealOutcome {
-            container_role: role.to_owned(),
-            moved,
-        })
-    } else if let Some(pick) = pick_clamped(viewport, direction, distance, &nodes) {
-        // A clamped sliver: it scrolled when it now shows at a real size
-        // inside the viewport or a visible reference moved (or left). Its old
-        // position is estimated from the row count, so the distance is
-        // approximate.
-        let reference = nodes
-            .iter()
-            .position(|(rect, leaf)| *leaf && real_size(*rect) && contains(viewport, *rect));
-        let reference_before = reference.map(|at| nodes[at].0);
-        perform_action(elements[pick.index], "AXScrollToVisible");
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let after = element_screen_rect(elements[pick.index]);
-        let reference_after = reference.and_then(|at| element_screen_rect(elements[at]));
-        let shown =
-            after.is_some_and(|rect| real_size(rect) && intersect(rect, viewport).is_some());
-        if content_moved(reference_before, reference_after) != Some(true) && !shown {
-            return finish(elements, None);
-        }
-        after.filter(|rect| real_size(*rect)).map(|after| {
-            let past = (pick.rows as f64 - 1.0) * pick.pitch;
-            let [vx, vy, vw, vh] = viewport;
-            let moved = match direction {
-                "down" => vy + vh + past - after[1],
-                "up" => after[1] + after[3] - (vy - past),
-                "right" => vx + vw + past - after[0],
-                _ => after[0] + after[2] - (vx - past),
-            };
-            RevealOutcome {
-                container_role: role.to_owned(),
-                moved: moved.max(1.0),
+        // A row that became a sliver (clamped to the edge) is not a measurement.
+        outcome = match element_screen_rect(elements[index]).filter(|rect| real_size(*rect)) {
+            // Measured on the element itself.
+            Some(after) => {
+                let moved = match direction {
+                    "down" => before[1] - after[1],
+                    "up" => after[1] - before[1],
+                    "right" => before[0] - after[0],
+                    _ => after[0] - before[0],
+                };
+                (moved > 0.5).then(|| RevealOutcome {
+                    container_role: role.to_owned(),
+                    moved: Some(moved),
+                    confirmed: true,
+                })
             }
-        })
-    } else {
-        None
-    };
+            // The row left the tree or became a sliver (a virtualized list
+            // recycled it). The reference says whether the content moved; with
+            // no reference the move cannot be ruled out, so this container is
+            // not followed by another (that could scroll twice) and no
+            // distance is claimed.
+            None => match reference_moved() {
+                Some(false) => None,
+                seen => Some(RevealOutcome {
+                    container_role: role.to_owned(),
+                    moved: None,
+                    confirmed: seen == Some(true),
+                }),
+            },
+        };
+    }
+    if outcome.is_none() {
+        if let Some(pick) = pick_clamped(viewport, direction, distance, &nodes) {
+            // A clamped sliver: it scrolled when it now shows at a real size
+            // inside the viewport or the reference moved (or left). Its old
+            // position is estimated from the row count, so the distance is
+            // approximate, and unknown when the row is not shown.
+            let index = pick.index;
+            perform_action(elements[index], "AXScrollToVisible");
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let after = element_screen_rect(elements[index]);
+            let shown =
+                after.is_some_and(|rect| real_size(rect) && intersect(rect, viewport).is_some());
+            if shown || reference_moved() == Some(true) {
+                let moved = after.filter(|rect| real_size(*rect)).map(|after| {
+                    let past = (pick.rows as f64 - 1.0) * pick.pitch;
+                    let [vx, vy, vw, vh] = viewport;
+                    let moved = match direction {
+                        "down" => vy + vh + past - after[1],
+                        "up" => after[1] + after[3] - (vy - past),
+                        "right" => vx + vw + past - after[0],
+                        _ => after[0] + after[2] - (vx - past),
+                    };
+                    moved.max(1.0)
+                });
+                outcome = Some(RevealOutcome {
+                    container_role: role.to_owned(),
+                    moved,
+                    confirmed: true,
+                });
+            }
+        }
+    }
     finish(elements, outcome)
 }
 
@@ -400,6 +453,18 @@ unsafe fn finish(
         CFRelease(element as CFTypeRef);
     }
     outcome
+}
+
+/// The element's frame when it has extent along at least one axis: a real
+/// frame, or a Chromium row clamped to a scroll edge (zero height, full
+/// width). A 0 x 0 frame is a hidden element, not content past an edge, so
+/// it never counts as a clamped row or prunes a subtree.
+unsafe fn sliver_frame(element: AXUIElementRef) -> Option<Rect> {
+    element_screen_frame(element).filter(|rect| has_extent(*rect))
+}
+
+fn has_extent(rect: Rect) -> bool {
+    rect[2] > 0.0 || rect[3] > 0.0
 }
 
 fn real_size(rect: Rect) -> bool {
@@ -473,6 +538,53 @@ mod tests {
             pick_reveal_target(VIEWPORT, "sideways", 120.0, &[row(900.0)]),
             None
         );
+    }
+
+    #[test]
+    fn slivers_and_empty_frames_are_never_a_real_reveal_target() {
+        // An empty frame at the origin would read as content above and left
+        // of any viewport; a sliver belongs to the clamped picker.
+        let viewport = [0.0, 100.0, 800.0, 400.0];
+        // An empty frame at the origin, and 1 pt / 0 pt slivers clamped past
+        // the bottom (y=500) and above the top (y=100) of the viewport.
+        let placeholders = vec![
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 500.0, 800.0, 1.0],
+            [0.0, 500.0, 800.0, 0.0],
+            [0.0, 99.0, 800.0, 1.0],
+        ];
+        for direction in ["up", "down", "left", "right"] {
+            assert_eq!(
+                pick_reveal_target(viewport, direction, 120.0, &placeholders),
+                None,
+                "{direction}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_empty_frame_has_no_extent_but_a_clamped_row_does() {
+        assert!(!has_extent([0.0, 0.0, 0.0, 0.0]));
+        assert!(has_extent([438.0, 1692.0, 321.0, 0.0]));
+        assert!(has_extent([10.0, 20.0, 0.0, 30.0]));
+    }
+
+    #[test]
+    fn zero_height_clamped_rows_are_slivers_too() {
+        // Brave (Chromium) on macOS 26.7 reports rows past the bottom of a
+        // page as zero-height frames at the viewport's bottom edge (y=1692
+        // for a viewport ending at 1692), not 1 pt slivers. These frames
+        // must reach the picker (`element_screen_frame` keeps them).
+        let mut nodes: Vec<(Rect, bool)> = (0..20)
+            .map(|i| ([438.0, 91.0 + 34.0 * i as f64, 321.0, 19.0], true))
+            .collect();
+        let first_clamped = nodes.len();
+        for _ in 0..28 {
+            nodes.push(([438.0, 1692.0, 321.0, 0.0], true));
+        }
+        let viewport = [418.0, 71.0, 1651.0, 1621.0];
+        let pick = pick_clamped(viewport, "down", 600.0, &nodes).unwrap();
+        assert_eq!(pick.index, first_clamped);
     }
 
     #[test]

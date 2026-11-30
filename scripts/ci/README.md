@@ -70,6 +70,8 @@ Helium attachment coverage on Linux and macOS can be selected with
 `CUA_E2E_BROWSER_PRODUCTS=helium`. The suite uses disposable profiles, including
 paths containing spaces, and checks attachment and the explicit refusal of
 automatic setup when no endpoint exists. Windows Helium is not supported.
+The hosted macOS browser lane runs the Helium cases only when dispatched with
+`include_helium: true`.
 
 Every named product is mandatory. An unknown name, duplicate name, or missing
 executable fails before a behavioral row runs, so the matrix cannot silently

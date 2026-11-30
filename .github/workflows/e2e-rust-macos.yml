@@ -36,6 +36,11 @@ on:
         options:
           - hosted
           - lume
+      include_helium:
+        description: "Also run the Helium cases in the hosted browser lane (opt-in; not part of certification)"
+        required: false
+        type: boolean
+        default: false
       direct_lume_run_id:
         description: "Run ID printed by the direct Lume console harness (required for mode=lume)"
         required: false
@@ -224,7 +229,7 @@ jobs:
           fi
 
       - name: Install pinned Helium for browser compatibility
-        if: matrix.lane == 'browser'
+        if: matrix.lane == 'browser' && inputs.include_helium == true
         shell: bash
         run: |
           set -euo pipefail

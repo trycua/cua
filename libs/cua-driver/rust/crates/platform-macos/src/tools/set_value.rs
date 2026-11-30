@@ -251,7 +251,10 @@ impl Tool for SetValueTool {
         // the write may take it once focused.
         let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
 
-        let plan = match resolve_write_plan(
+        // A keystroke plan holds the window as the app's key window until the
+        // write is done, so the keys cannot reach a sibling window.
+        let (plan, _key_scope) = match resolve_write_plan(
+            pid,
             &_mutation_lease,
             window_id,
             element_ptr,
@@ -260,7 +263,7 @@ impl Tool for SetValueTool {
         )
         .await
         {
-            Ok(plan) => plan,
+            Ok(planned) => planned,
             Err(refusal) => return refusal,
         };
 
@@ -657,6 +660,7 @@ enum WritePlan {
     ValueThenKey(&'static str),
     Retype(&'static str),
     Blocked(String),
+    Unprovable(String),
 }
 
 const COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -699,15 +703,21 @@ fn write_plan(role: &str, subrole: &str, advertised: &[String], value: &str) -> 
 }
 
 async fn resolve_write_plan(
+    pid: i32,
     lease: &super::BackgroundMutationLease,
     window_id: u32,
     element_ptr: usize,
     value: &str,
     ax_echo_surface: bool,
-) -> Result<WritePlan, ToolResult> {
+) -> Result<(WritePlan, Option<crate::input::skylight::WindowKeyScope>), ToolResult> {
     if ax_echo_surface {
-        return Ok(WritePlan::Blocked(
-            "web content never observes an AXValue write, so there is nothing to commit".to_owned(),
+        return Ok((
+            WritePlan::Unprovable(
+                "web content echoes an AXValue write through accessibility whether or not the \
+                 page took it"
+                    .to_owned(),
+            ),
+            None,
         ));
     }
     let Ok((role, subrole, advertised)) = tokio::task::spawn_blocking(move || unsafe {
@@ -720,24 +730,38 @@ async fn resolve_write_plan(
     })
     .await
     else {
-        return Ok(WritePlan::Blocked(
-            "the element stopped answering AX reads before the write".to_owned(),
+        return Ok((
+            WritePlan::Blocked(
+                "the element stopped answering AX reads before the write".to_owned(),
+            ),
+            None,
         ));
     };
     let plan = write_plan(&role, &subrole, &advertised, value);
-    if matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
-        if let Err(refusal) = lease
-            .gate_again(
-                window_id,
-                Some(element_ptr),
-                cua_driver_core::background_input::BackgroundAction::GenericKey,
-            )
-            .await
-        {
-            return refused_keystroke_plan(&plan, &advertised).ok_or(refusal);
-        }
+    if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
+        return Ok((plan, None));
     }
-    Ok(plan)
+    let refused = |refusal: ToolResult| {
+        refused_keystroke_plan(&plan, &advertised)
+            .map(|fallback| (fallback, None))
+            .ok_or(refusal)
+    };
+    if let Err(refusal) = lease
+        .gate_again(
+            window_id,
+            Some(element_ptr),
+            super::window_keyboard_action(
+                cua_driver_core::background_input::BackgroundAction::GenericKey,
+            ),
+        )
+        .await
+    {
+        return refused(refusal);
+    }
+    match super::acquire_key_scope(pid, Some(window_id), false).await {
+        Ok(scope) => Ok((plan, scope)),
+        Err(refusal) => refused(refusal),
+    }
 }
 
 /// The write to make when the keystroke gate refused `plan`, or `None` when
@@ -786,6 +810,10 @@ fn commit_written_value(
         WritePlan::Blocked(reason) => (
             Some(ActionCommit::NotCommitted),
             format!(" Not committed: {reason}."),
+        ),
+        WritePlan::Unprovable(reason) => (
+            Some(ActionCommit::Unproven),
+            format!(" Commit unproven: {reason}."),
         ),
         WritePlan::Retype(_) => unreachable!("the retype route does not write AXValue"),
         WritePlan::ValueThenConfirm => {
@@ -2268,6 +2296,19 @@ mod tests {
             commit_written_value(std::ptr::null_mut(), 0, "value", false, plan);
         assert_eq!(committed, Some(ActionCommit::NotCommitted));
         assert!(detail.contains("Not committed"), "{detail}");
+    }
+
+    #[test]
+    fn a_web_content_write_is_unproven_not_uncommitted() {
+        let (committed, detail) = commit_written_value(
+            std::ptr::null_mut(),
+            0,
+            "value",
+            false,
+            WritePlan::Unprovable("the page echoes the write".to_owned()),
+        );
+        assert_eq!(committed, Some(ActionCommit::Unproven));
+        assert!(detail.contains("Commit unproven"), "{detail}");
     }
 
     #[test]

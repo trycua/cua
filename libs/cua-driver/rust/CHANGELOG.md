@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.69.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.69.1...cua-driver-rs-v0.69.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cua-driver:** launch Windows autostart daemon under headless conhost ([#8913](https://github.com/trycua/cua/issues/8913)) ([c919f5f](https://github.com/trycua/cua/commit/c919f5f4a20274e55e6d0b8762d371dee80c198e))
+
 ## [0.69.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.69.0...cua-driver-rs-v0.69.1) (2026-11-30)
 
 

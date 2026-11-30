@@ -24,8 +24,8 @@ use super::{
     check_permissions::CheckPermissionsTool,
     click::ClickTool,
     cursor_tools::{
-        GetAgentCursorStateV2Tool, SetAgentCursorEnabledV2Tool, SetAgentCursorMotionV2Tool,
-        SetAgentCursorThemeTool,
+        GetAgentCursorStateV2Tool, SetAgentCursorBadgeTool, SetAgentCursorEnabledV2Tool,
+        SetAgentCursorMotionV2Tool, SetAgentCursorThemeTool,
     },
     double_click::DoubleClickTool,
     drag::DragTool,
@@ -53,7 +53,6 @@ use super::{
     set_value::SetValueTool,
     set_window_frame::SetWindowFrameTool,
     type_text::TypeTextTool,
-    type_text_chars::TypeTextCharsTool,
     zoom::ZoomTool,
 };
 
@@ -373,6 +372,7 @@ pub fn load_driver_config() -> DriverConfig {
             cfg.max_image_dimension = v32;
         }
     }
+    cua_driver_core::walk_defaults::load_active(super::get_window_state::WALK_LIMITS);
     cfg
 }
 
@@ -1395,26 +1395,6 @@ fn niri_typing_outlasts_the_keyboard_deadline() {
         );
         assert_eq!(typing_budget(chars, false), foreground_budget(chars));
     }
-}
-
-/// [`foreground_budget`] for `chars` characters with `delay_ms` between them.
-/// The delay comes from the caller unbounded.
-pub(crate) fn paced_typing_budget(chars: usize, delay_ms: u64) -> std::time::Duration {
-    foreground_budget(chars)
-        + std::time::Duration::from_millis(delay_ms.saturating_mul(chars as u64))
-}
-
-#[cfg(test)]
-#[test]
-fn any_typing_delay_gives_a_budget() {
-    assert_eq!(
-        paced_typing_budget(2, 30),
-        foreground_budget(2) + std::time::Duration::from_millis(60)
-    );
-    // Sizing the call must not panic, however long the caller's delay.
-    let longest = paced_typing_budget(3, u64::MAX);
-    assert!(longest >= std::time::Duration::from_millis(u64::MAX));
-    crate::input::action::Action::new(longest);
 }
 
 /// The result for AT-SPI input that was sent and whose effect is unknown: an
@@ -4446,6 +4426,14 @@ pub(crate) async fn desktop_input_space() -> anyhow::Result<crate::wayland::Desk
     .map_err(|error| anyhow::anyhow!("task error: {error}"))?
 }
 
+/// Whether a desktop click glides the agent cursor to its point and waits for
+/// the layer-shell frame before the input is sent. A session that draws no
+/// cursor (a human viewer's input, see `cua_driver_core::agent_cursor`) has no
+/// glide to wait for: it must neither enable, move nor reveal an agent cursor.
+pub(crate) fn desktop_click_awaits_cursor_arrival(layer_shell: bool, draws_cursor: bool) -> bool {
+    layer_shell && draws_cursor
+}
+
 pub(crate) async fn prepare_desktop_click_cursor(
     layer_shell: bool,
     wayland_arrival: impl std::future::Future<Output = anyhow::Result<()>>,
@@ -4461,8 +4449,30 @@ pub(crate) async fn prepare_desktop_click_cursor(
 
 #[cfg(test)]
 mod desktop_click_arrival_tests {
-    use super::prepare_desktop_click_cursor;
+    use super::{desktop_click_awaits_cursor_arrival, prepare_desktop_click_cursor};
     use std::cell::Cell;
+
+    #[test]
+    fn a_session_that_draws_no_cursor_never_awaits_arrival() {
+        assert!(desktop_click_awaits_cursor_arrival(true, true));
+        assert!(!desktop_click_awaits_cursor_arrival(true, false));
+        assert!(!desktop_click_awaits_cursor_arrival(false, true));
+        assert!(!desktop_click_awaits_cursor_arrival(false, false));
+    }
+
+    #[test]
+    fn a_human_origin_session_draws_no_cursor() {
+        use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
+        let key = "desktop-click-human-origin-1";
+        assert!(crate::overlay::draws_cursor(key));
+        set_input_origin(key, InputOrigin::Human);
+        assert!(!crate::overlay::draws_cursor(key));
+        assert!(!desktop_click_awaits_cursor_arrival(
+            true,
+            crate::overlay::draws_cursor(key)
+        ));
+        set_input_origin(key, InputOrigin::Agent);
+    }
 
     #[tokio::test]
     async fn click_tool_delivers_when_wayland_overlay_probe_cannot_connect() {
@@ -5401,6 +5411,7 @@ pub fn build_registry_with_provider(
     r.register(Box::new(SetAgentCursorThemeTool {
         state: state.clone(),
     }));
+    r.register(Box::new(SetAgentCursorBadgeTool));
     r.register(Box::new(CheckPermissionsTool));
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Linux skips
@@ -5420,9 +5431,6 @@ pub fn build_registry_with_provider(
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));
-    // `type_text_chars` is a deprecated invoke-time alias for `type_text`.
-    // Keep it out of tools/list, matching the macOS and Windows registries.
-    let _: &TypeTextCharsTool = &TypeTextCharsTool;
     // Cross-platform `page` tool definition lives in mcp-server; Linux plugs
     // in its AT-SPI + CDP backend here.
     r.register(Box::new(cua_driver_core::page::PageTool::new(Arc::new(

@@ -428,10 +428,12 @@ async fn headless_prepare_binds_by_anchor_and_does_typed_dom_work_without_native
         }))
         .await;
     assert_eq!(
-        structured(&clicked)["status"],
-        "ok",
-        "{}",
-        structured(&clicked)
+        clicked
+            .action_record
+            .as_ref()
+            .expect("click action record")
+            .effect,
+        crate::action_record::ActionEffect::Confirmed
     );
 
     let fresh = snapshot(&h, &session, &target, &tab, "dom_refs_v1").await;

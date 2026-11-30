@@ -1830,13 +1830,18 @@ mod tests {
         )
         .await;
         assert_eq!(typed["status"], "ok", "{typed}");
-        let clicked = call(
-            Box::new(BrowserClickTool::new(engine.clone())),
-            with(json!({"ref": ref_with(&snap, "id=go").expect("button ref"),
-                        "input_route": "dom_event"})),
-        )
-        .await;
-        assert_eq!(clicked["status"], "ok", "{clicked}");
+        let button = ref_with(&snap, "id=go").expect("button ref");
+        let clicked = BrowserClickTool::new(engine.clone())
+            .invoke(with(json!({"ref": button, "input_route": "dom_event"})))
+            .await;
+        assert_eq!(
+            clicked
+                .action_record
+                .as_ref()
+                .expect("click action record")
+                .effect,
+            cua_driver_core::action_record::ActionEffect::Confirmed
+        );
         let fresh = snapshot().await;
         assert!(
             ref_with(&fresh, "aria-label=done:hello").is_some(),

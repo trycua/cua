@@ -12,6 +12,8 @@ internal class SessionTasks(private val allowed: Set<String>, private val displa
     val ids: Set<Int> get() = owned.values.toSet()
     val size: Int get() = owned.size
 
+    fun owns(pkg: String): Boolean = pkg in owned
+
     /** The Activity that started [pkg]'s owned task, or null before the first launch. */
     fun activity(pkg: String): String? = activities[pkg]
 

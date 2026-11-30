@@ -1,8 +1,10 @@
 package ai.cua.driver
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionTasksTest {
@@ -54,7 +56,9 @@ class SessionTasksTest {
         val detail = "$first.DetailActivity"
         val one = TaskPlacement(1, 7, first, first, detail)
         assertNull(tasks.prepare(first, emptyList(), detail))
+        assertFalse(tasks.owns(first))
         tasks.admit(first, emptySet(), one)
+        assertTrue(tasks.owns(first))
         assertEquals(detail, tasks.activity(first))
         assertEquals(1, tasks.prepare(first, listOf(one), detail))
         // Package-only launch keeps switching to the owned task, whatever Activity started it.

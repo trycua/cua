@@ -447,9 +447,14 @@ private class Runtime(private val context: Context) {
         val activity = p.optString("activity").takeIf { p.has("activity") }
         if (pkg !in s.allowed) throw Refusal("app_not_allowed")
         if (s.launchUncertain) throw Refusal("previous_launch_uncertain_stop_required")
-        val component = if (activity != null) selectedActivity(pkg, activity) else {
-            val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: throw Refusal("app_not_launchable")
-            intent.component ?: throw Refusal("app_component_unavailable")
+        // A package-only switch to an owned task needs no launcher, since an explicit Activity may have started it.
+        val component = when {
+            activity != null -> selectedActivity(pkg, activity)
+            s.tasks.owns(pkg) -> null
+            else -> {
+                val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: throw Refusal("app_not_launchable")
+                intent.component ?: throw Refusal("app_component_unavailable")
+            }
         }
         val before = inventory()
         val existing = s.tasks.prepare(pkg, before, activity)
@@ -469,7 +474,7 @@ private class Runtime(private val context: Context) {
         } else {
             // NEW_TASK | MULTIPLE_TASK requests a new task, never reuse of a main-display task.
             val launch = ProcessBuilder("/system/bin/am", "start", "--display", s.display.display.displayId.toString(),
-                "-n", component.flattenToString(), "-f", "0x18000000").redirectErrorStream(true).start()
+                "-n", requireNotNull(component).flattenToString(), "-f", "0x18000000").redirectErrorStream(true).start()
             if (!launch.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
                 launch.destroyForcibly(); throw IllegalStateException("Activity launch timed out")
             }

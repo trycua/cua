@@ -350,6 +350,10 @@ mod tests {
                 "browser_origin_outside_scope",
             ),
             (
+                BrowserRefusalCode::BrowserWatchModePresenceRequired,
+                "browser_watch_mode_presence_required",
+            ),
+            (
                 BrowserRefusalCode::BackgroundUnavailable,
                 "background_unavailable",
             ),

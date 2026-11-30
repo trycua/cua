@@ -6146,3 +6146,181 @@ async fn a_failed_single_line_probe_refuses_before_typing() {
     assert!(recorded_calls(&f, "Input.insertText").is_empty());
     assert!(recorded_calls(&f, "Input.dispatchKeyEvent").is_empty());
 }
+
+/// A trusted host that reports a fixed idle time.
+struct FixturePresenceProvider {
+    idle: Option<std::time::Duration>,
+}
+
+#[async_trait]
+impl crate::consent::ProtectedConsentProvider for FixturePresenceProvider {
+    fn provider_id(&self) -> &'static str {
+        "test.browser-presence-provider"
+    }
+
+    async fn request_consent(
+        &self,
+        request: &crate::consent::ConsentRequest,
+    ) -> Result<crate::consent::ProviderDecision, String> {
+        Ok(crate::consent::ProviderDecision {
+            action: crate::consent::ConsentAction::Accept,
+            request_digest: request.request_digest.clone(),
+        })
+    }
+
+    fn host_idle(&self) -> Option<std::time::Duration> {
+        self.idle
+    }
+}
+
+async fn watch_mode_fixture(idle: Option<std::time::Duration>) -> Fixture {
+    let state = Arc::new(StdMutex::new(FixtureState::default()));
+    let server = MockCdpServer::start(fixture_handler(state.clone())).await;
+    let setup_invoked = Arc::new(AtomicBool::new(false));
+    let engine = BrowserEngine::new_with_runtime_services(
+        Arc::new(FixturePlatform {
+            endpoint_state: Some(state.clone()),
+            ws_url: server.ws_url(),
+            trusted_input_limited: false,
+            managed_endpoint_visible: true,
+            process_role: BrowserProcessRole::EmbeddedApplication,
+            managed_discovery_invoked: Arc::new(AtomicBool::new(false)),
+            existing_endpoint_visible: Arc::new(AtomicBool::new(true)),
+            setup_invoked: setup_invoked.clone(),
+            setup_aborted: Arc::new(AtomicBool::new(false)),
+            stall_consent: false,
+            focus: Default::default(),
+        }),
+        Arc::new(crate::consent::ApprovalBroker::new(Some(Arc::new(
+            FixturePresenceProvider { idle },
+        )))),
+        Arc::new(crate::consent::ProtectedResourceOwnershipStore::default()),
+    );
+    Fixture {
+        state,
+        _server: server,
+        engine,
+        setup_invoked,
+    }
+}
+
+const IDLE_HOST: Option<std::time::Duration> = Some(std::time::Duration::from_secs(10 * 60));
+
+fn assert_watch_mode_paused(result: &ToolResult) {
+    assert_ne!(
+        result.is_error,
+        Some(true),
+        "a pause is a refusal, not an error"
+    );
+    let s = structured(result);
+    assert_eq!(s["status"], "refused", "{s}");
+    assert_eq!(s["refusal"]["code"], "browser_watch_mode_presence_required");
+    let detail = &s["refusal"]["detail"];
+    assert_eq!(detail["watch_mode"], "paused");
+    assert_eq!(detail["watch_origin"], "https://mail.google.com");
+    assert_eq!(detail["host_idle_seconds"], 600);
+    assert_eq!(detail["resume"], "host_presence");
+    assert_eq!(detail["retryable"], false);
+}
+
+#[tokio::test]
+async fn watch_mode_rechecks_the_live_origin_under_the_mutation_lock() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let button = ref_of(&snap, "main", "main-btn");
+    let input = ref_of(&snap, "main", "Shadow Input");
+    // The tab reaches mail after the caller last observed it, as a navigation
+    // that lands while a call waits for the tab would.
+    f.state.lock().unwrap().main_url = "https://mail.google.com/mail/u/0/#inbox".into();
+
+    let navigated = BrowserNavigateTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "url": "https://fixture.test/elsewhere",
+            "session": SESSION,
+        }))
+        .await;
+    assert_watch_mode_paused(&navigated);
+    let clicked = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": button,
+            "input_route": "dom_event",
+            "session": SESSION,
+        }))
+        .await;
+    assert_watch_mode_paused(&clicked);
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "must not arrive",
+            "session": SESSION,
+        }))
+        .await;
+    assert_watch_mode_paused(&typed);
+    assert!(recorded_calls(&f, "Page.navigate").is_empty());
+    assert!(recorded_calls(&f, "Input.insertText").is_empty());
+    assert!(recorded_calls(&f, "Input.dispatchKeyEvent").is_empty());
+
+    // Observation is not paused, so the person can see the tab.
+    let observed = snapshot(&f, &target, &tab).await;
+    assert_eq!(observed["status"], "ok", "{observed}");
+}
+
+#[tokio::test]
+async fn watch_mode_pauses_navigation_onto_a_sensitive_origin() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let navigated = BrowserNavigateTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "url": "https://mail.google.com/mail/u/0/",
+            "session": SESSION,
+        }))
+        .await;
+    assert_watch_mode_paused(&navigated);
+    assert!(recorded_calls(&f, "Page.navigate").is_empty());
+}
+
+#[tokio::test]
+async fn watch_mode_lets_input_run_when_present_off_or_not_sensitive() {
+    for (label, idle, live_url) in [
+        (
+            "host present",
+            Some(std::time::Duration::from_secs(5)),
+            "https://mail.google.com/mail/u/0/",
+        ),
+        (
+            "no presence source",
+            None,
+            "https://mail.google.com/mail/u/0/",
+        ),
+        ("ordinary origin", IDLE_HOST, "https://fixture.test/"),
+        ("lookalike origin", IDLE_HOST, "https://not-gmail.com/"),
+    ] {
+        let f = watch_mode_fixture(idle).await;
+        let (target, tab) = bind(&f).await;
+        f.state.lock().unwrap().main_url = live_url.into();
+        let navigated = BrowserNavigateTool::new(f.engine.clone())
+            .invoke(json!({
+                "target_id": target,
+                "tab_id": tab,
+                "url": "https://fixture.test/next",
+                "session": SESSION,
+            }))
+            .await;
+        assert_eq!(
+            structured(&navigated)["status"],
+            "ok",
+            "{label}: {}",
+            structured(&navigated)
+        );
+        assert_eq!(recorded_calls(&f, "Page.navigate").len(), 1, "{label}");
+    }
+}

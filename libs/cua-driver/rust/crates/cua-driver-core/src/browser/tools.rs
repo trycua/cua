@@ -1307,6 +1307,13 @@ impl Tool for BrowserNavigateTool {
             Ok(v) => v,
             Err(refusal) => return refusal.to_tool_result(),
         };
+        if let Err(refusal) = self
+            .engine
+            .enforce_watch_mode(&validated, Some(url.as_str()))
+            .await
+        {
+            return refusal.to_tool_result();
+        }
 
         match validated
             .conn
@@ -1483,6 +1490,7 @@ impl BrowserClickTool {
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
             .await?;
+        self.engine.enforce_watch_mode(&validated, None).await?;
         if route == "trusted" && !foreground && validated.record.cdp_window_id.is_some() {
             if let Some(limitation) = self
                 .engine
@@ -2366,6 +2374,7 @@ impl BrowserTypeTool {
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
             .await?;
+        self.engine.enforce_watch_mode(&validated, None).await?;
 
         let ext_ref = match args.require_str("ref") {
             Ok(value) => value,
@@ -3013,6 +3022,9 @@ impl Tool for BrowserSelectTool {
             Ok(validated) => validated,
             Err(refusal) => return refusal.to_tool_result(),
         };
+        if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+            return refusal.to_tool_result();
+        }
         let entry = match self
             .engine
             .store
@@ -3465,6 +3477,9 @@ impl Tool for BrowserSetInputFilesTool {
             Ok(validated) => validated,
             Err(refusal) => return refusal.to_tool_result(),
         };
+        if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+            return refusal.to_tool_result();
+        }
         let entry = match self
             .engine
             .store

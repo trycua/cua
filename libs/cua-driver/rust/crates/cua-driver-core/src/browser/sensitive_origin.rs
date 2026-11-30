@@ -15,9 +15,13 @@
 //! The idle clock comes only from the trusted host through
 //! [`crate::consent::ProtectedConsentProvider::host_idle`]. The driver never
 //! watches keyboard or mouse input itself. With no presence source, watch mode
-//! is off and never pauses: it fails open and reports why.
+//! is off and never pauses: it fails open.
 
 use std::time::Duration;
+
+use serde_json::json;
+
+use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 
 /// How long the host may be idle before mutating tools pause on a sensitive
 /// origin.
@@ -34,9 +38,9 @@ const SENSITIVE_HOSTS: &[&str] = &[
     "mail.yahoo.com",
 ];
 
-/// The matched sensitive host for an attested origin, or `None`.
+/// The matched sensitive host for an attested origin or URL, or `None`.
 ///
-/// Only `http`/`https` origins with a domain host can match. `about:`, opaque
+/// Only `http`/`https` URLs with a domain host can match. `about:`, opaque
 /// origins, empty hosts and IP literals never do. Matching is on whole DNS
 /// labels, so `not-gmail.com` or `mail.google.com.evil.test` never match.
 pub fn sensitive_host(origin: &str) -> Option<&'static str> {
@@ -70,11 +74,12 @@ pub enum WatchMode {
     },
 }
 
-/// Decide watch mode from the host idle time and the attested origins this
-/// call touches (the live origin, plus the destination for a navigation).
+/// Decide watch mode from the host idle time and the attested URLs this call
+/// touches (the live document, plus the destination for a navigation).
+/// `watch_origin` is the matched URL's origin, never its path or query.
 pub fn evaluate<'a>(
     host_idle: Option<Duration>,
-    origins: impl IntoIterator<Item = &'a str>,
+    urls: impl IntoIterator<Item = &'a str>,
 ) -> WatchMode {
     let Some(host_idle) = host_idle else {
         return WatchMode::Off;
@@ -82,13 +87,30 @@ pub fn evaluate<'a>(
     if host_idle < WATCH_MODE_IDLE_BOUND {
         return WatchMode::Active;
     }
-    origins
-        .into_iter()
-        .find(|origin| sensitive_host(origin).is_some())
-        .map_or(WatchMode::Active, |origin| WatchMode::Paused {
-            watch_origin: origin.to_owned(),
+    urls.into_iter()
+        .find(|url| sensitive_host(url).is_some())
+        .and_then(|url| url::Url::parse(url).ok())
+        .map_or(WatchMode::Active, |url| WatchMode::Paused {
+            watch_origin: url.origin().ascii_serialization(),
             host_idle,
         })
+}
+
+/// The refusal a paused mutation returns. It is an ordinary browser refusal,
+/// not a protocol error: the caller waits for the person instead of retrying.
+pub(crate) fn presence_required(watch_origin: &str, host_idle: Duration) -> BrowserRefusal {
+    BrowserRefusal::new(
+        BrowserRefusalCode::BrowserWatchModePresenceRequired,
+        "browser input is paused: this computer has been idle while the tab is on a sensitive \
+         site. Observation still works; input resumes when the person returns",
+    )
+    .with_detail(json!({
+        "watch_mode": "paused",
+        "watch_origin": watch_origin,
+        "host_idle_seconds": host_idle.as_secs(),
+        "resume": "host_presence",
+        "retryable": false,
+    }))
 }
 
 #[cfg(test)]
@@ -97,10 +119,19 @@ mod tests {
 
     #[test]
     fn mail_hosts_and_their_subdomains_are_sensitive() {
-        assert_eq!(sensitive_host("https://mail.google.com"), Some("mail.google.com"));
-        assert_eq!(sensitive_host("https://MAIL.Google.com."), Some("mail.google.com"));
+        assert_eq!(
+            sensitive_host("https://mail.google.com"),
+            Some("mail.google.com")
+        );
+        assert_eq!(
+            sensitive_host("https://MAIL.Google.com."),
+            Some("mail.google.com")
+        );
         assert_eq!(sensitive_host("https://www.icloud.com"), Some("icloud.com"));
-        assert_eq!(sensitive_host("http://outlook.office.com:8443"), Some("outlook.office.com"));
+        assert_eq!(
+            sensitive_host("http://outlook.office.com:8443"),
+            Some("outlook.office.com")
+        );
     }
 
     #[test]
@@ -132,12 +163,32 @@ mod tests {
     fn watch_mode_pauses_only_past_the_bound_on_a_sensitive_origin() {
         let idle = WATCH_MODE_IDLE_BOUND;
         assert_eq!(
-            evaluate(Some(idle - Duration::from_secs(1)), ["https://mail.google.com"]),
+            evaluate(
+                Some(idle - Duration::from_secs(1)),
+                ["https://mail.google.com"]
+            ),
             WatchMode::Active
         );
-        assert_eq!(evaluate(Some(idle), ["https://example.com"]), WatchMode::Active);
         assert_eq!(
-            evaluate(Some(idle), ["https://example.com", "https://mail.google.com"]),
+            evaluate(Some(idle), ["https://example.com"]),
+            WatchMode::Active
+        );
+        assert_eq!(
+            evaluate(
+                Some(idle),
+                ["https://example.com", "https://mail.google.com"]
+            ),
+            WatchMode::Paused {
+                watch_origin: "https://mail.google.com".to_owned(),
+                host_idle: idle,
+            }
+        );
+        // A live document URL reports only its origin.
+        assert_eq!(
+            evaluate(
+                Some(idle),
+                ["https://mail.google.com/mail/u/0/#inbox?q=secret"]
+            ),
             WatchMode::Paused {
                 watch_origin: "https://mail.google.com".to_owned(),
                 host_idle: idle,

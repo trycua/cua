@@ -1981,6 +1981,45 @@ impl BrowserEngine {
         })
     }
 
+    /// Watch mode: refuse a mutation while the trusted host has been idle past
+    /// the bound and the tab's live document, or a navigation's `destination`,
+    /// is on a sensitive origin. Call it under the tab's mutation lock, right
+    /// after [`Self::revalidate_for_mutation`], so the origin it reads is the
+    /// one the mutation acts on. A present host or no presence source costs
+    /// no CDP call.
+    pub(crate) async fn enforce_watch_mode(
+        &self,
+        validated: &ValidatedTab,
+        destination: Option<&str>,
+    ) -> Result<(), BrowserRefusal> {
+        use super::sensitive_origin::{self, WatchMode};
+        let Some(host_idle) = self
+            .approval_broker
+            .host_idle()
+            .filter(|idle| *idle >= sensitive_origin::WATCH_MODE_IDLE_BOUND)
+        else {
+            return Ok(());
+        };
+        let live_url = self
+            .live_top_level_url(
+                &validated.conn,
+                &validated.cdp_session,
+                &validated.tab.cdp_target_id,
+            )
+            .await?;
+        let urls = [Some(live_url.as_str()), destination].into_iter().flatten();
+        match sensitive_origin::evaluate(Some(host_idle), urls) {
+            WatchMode::Paused {
+                watch_origin,
+                host_idle,
+            } => Err(sensitive_origin::presence_required(
+                &watch_origin,
+                host_idle,
+            )),
+            WatchMode::Active | WatchMode::Off => Ok(()),
+        }
+    }
+
     /// The URL of the tab's live top-level document.
     ///
     /// The frame tree is the renderer's answer and the usual proof. While a

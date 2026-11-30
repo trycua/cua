@@ -807,6 +807,7 @@ impl BrowserPointerTool {
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
             .await?;
+        self.engine.enforce_watch_mode(&validated, None).await?;
         if request.route == InputRoute::Trusted && !request.foreground {
             if let Some(refusal) = self.trusted_background_refusal(&validated) {
                 return Err(refusal);

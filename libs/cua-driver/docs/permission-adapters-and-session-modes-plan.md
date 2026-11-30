@@ -304,6 +304,26 @@ mutating `browser_dialog`, and mutating `page` operations. Keep them
   typed adapter.
 - Operations whose consequence cannot be bounded are refused in standard and
   bounded rather than silently treated as ordinary input.
+- `browser_form_submit` (R3) types a `browser_click` as a submit only from the
+  driver-minted ref it targets: a button control whose accessible name starts
+  with the whole token `send`, `submit`, `post`, `publish`, or `reply`, or a DOM
+  `<input>`/`<button>` with `type=submit`. Callers cannot set or clear the
+  classification. Standard asks for an action grant (5 minute idle, 30 minute
+  absolute) scoped to the exact tab, live origin, and `action_class:
+  form_submit`; bounded needs the manifest's origin; unrestricted allows. It
+  composes with `browser_bound_input`, and grants for page dialogs
+  (`browser_consequential_action`) never cover a submit. DOM refs are
+  classified from their stored attributes, never the flattened display label.
+  Ownership comes from the bound target, never a caller `pid`. Before a click
+  on a ref classified as non-submit, the driver re-reads the live control from
+  the same evidence (the browser's computed accessible role and name for a
+  semantic ref, attributes for a DOM ref). If that read fails, or the control
+  has since become a submit, the click refuses with `browser_ref_stale`, so
+  the next snapshot's click is confirmed as a submit.
+- Coordinate clicks, nameless controls, and custom widgets without a button
+  role cannot prove a submit and stay ordinary bound input. Payment wording
+  (`buy`, `pay`, `checkout`, `order`, ...) is not typed as an R3 submit: it
+  belongs to a separate R4 path rather than a weaker confirmation.
 
 ### Not currently exposed
 

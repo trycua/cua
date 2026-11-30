@@ -1279,6 +1279,17 @@ pub trait Tool: Send + Sync {
         ProtectedResourceOwnership::UserOwned
     }
 
+    /// Return the consequential action this exact call performs, proven from
+    /// runtime-owned state such as a driver-minted page ref. Callers cannot
+    /// supply or suppress it. The default proves nothing, so the call keeps
+    /// only its argument-derived adapters.
+    async fn typed_consequential_action(
+        &self,
+        _args: &Value,
+    ) -> Option<crate::authorization::TypedConsequentialAction> {
+        None
+    }
+
     /// Return implementation-attested identity for an exact protected
     /// resource. Callers cannot supply this value directly. Adapters that
     /// require process or browser identity fail closed when the concrete tool
@@ -2263,8 +2274,13 @@ impl ToolRegistry {
             return result;
         }
 
-        let active_adapters =
-            crate::authorization::enforcement_adapters_for_call(resolved_name, &public_args);
+        // A consequential action the tool proves from runtime-owned state (a
+        // driver-minted ref), never from caller arguments.
+        let active_adapters = crate::authorization::enforcement_adapters_for_typed_call(
+            resolved_name,
+            &public_args,
+            tool.typed_consequential_action(&public_args).await,
+        );
         let has_adapter = |id: &str| active_adapters.iter().any(|adapter| adapter.id == id);
         let current_process_fingerprint = if has_adapter("process_control") {
             match tool
@@ -2519,6 +2535,44 @@ impl ToolRegistry {
                 .validate_attested_resource(
                     tool.as_ref(),
                     "browser_consequential_action",
+                    &public_args,
+                    context,
+                    &identity,
+                    &approved_scope,
+                )
+                .await
+            {
+                return refusal;
+            }
+        }
+        if has_adapter("browser_form_submit")
+            && (tool
+                .protected_resource_ownership("browser_form_submit", &public_args)
+                .await
+                != ProtectedResourceOwnership::DriverOwned
+                || context.capability_manifest().is_some())
+        {
+            let approved_scope = match self
+                .authorize_attested_resource(
+                    tool.as_ref(),
+                    "browser_form_submit",
+                    crate::authorization::RiskClass::R3,
+                    &public_args,
+                    context,
+                    &identity,
+                    "Allow Cua to press this submit control (Send, Submit, Post, Publish, or Reply) on this exact page",
+                    Duration::from_secs(5 * 60),
+                    Duration::from_secs(30 * 60),
+                )
+                .await
+            {
+                Ok(scope) => scope,
+                Err(refusal) => return refusal,
+            };
+            if let Err(refusal) = self
+                .validate_attested_resource(
+                    tool.as_ref(),
+                    "browser_form_submit",
                     &public_args,
                     context,
                     &identity,
@@ -6440,6 +6494,189 @@ resources:
         }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(provider.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// A `browser_click` stand-in. Only the driver-minted ref `send-ref`
+    /// attests a submit control; caller arguments cannot.
+    struct SubmitProbe {
+        hits: Arc<AtomicUsize>,
+        def: super::ToolDef,
+    }
+
+    #[async_trait::async_trait]
+    impl super::Tool for SubmitProbe {
+        fn def(&self) -> &super::ToolDef {
+            &self.def
+        }
+
+        async fn typed_consequential_action(
+            &self,
+            args: &serde_json::Value,
+        ) -> Option<crate::authorization::TypedConsequentialAction> {
+            (args.get("ref").and_then(serde_json::Value::as_str) == Some("send-ref"))
+                .then_some(crate::authorization::TypedConsequentialAction::FormSubmit)
+        }
+
+        async fn protected_resource_scope(
+            &self,
+            adapter_id: &str,
+            _args: &serde_json::Value,
+        ) -> Result<Option<serde_json::Value>, super::ProtectedResourceScopeError> {
+            let action_class = if adapter_id == "browser_form_submit" {
+                "form_submit"
+            } else {
+                "page_input"
+            };
+            Ok(Some(serde_json::json!({
+                "kind": "authenticated_browser_tab",
+                "tab_id": "tab-1",
+                "live_origin": "https://mail.example",
+                "action_class": action_class,
+            })))
+        }
+
+        async fn invoke(&self, args: serde_json::Value) -> crate::protocol::ToolResult {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            let record = crate::browser::action_outcome::BrowserAction::pointer(&args)
+                .unverifiable(crate::action_record::ActualDelivery::Background)
+                .build()
+                .expect("probe record");
+            crate::protocol::ToolResult::text("clicked").with_action_record(record)
+        }
+    }
+
+    /// Records each consent request's adapter and resource, then answers
+    /// with a fixed decision.
+    struct RecordingProvider {
+        decision: ConsentAction,
+        requests: Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedConsentProvider for RecordingProvider {
+        fn provider_id(&self) -> &'static str {
+            "test.recording-provider"
+        }
+
+        async fn request_consent(
+            &self,
+            request: &ConsentRequest,
+        ) -> Result<ProviderDecision, String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((request.operation.clone(), request.resource.clone()));
+            Ok(ProviderDecision {
+                action: self.decision,
+                request_digest: request.request_digest.clone(),
+            })
+        }
+    }
+
+    fn submit_registry(
+        provider: Option<Arc<dyn ProtectedConsentProvider>>,
+        hits: Arc<AtomicUsize>,
+    ) -> super::ToolRegistry {
+        let mut registry = super::ToolRegistry::new_with_protected_consent_provider(provider);
+        registry.register(Box::new(SubmitProbe {
+            hits,
+            def: super::ToolDef {
+                name: "browser_click".to_owned(),
+                description: "test submit-attesting click".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+            },
+        }));
+        registry
+    }
+
+    fn refusal_code(result: &ToolResult) -> Option<&str> {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.pointer("/refusal/code"))
+            .and_then(serde_json::Value::as_str)
+    }
+
+    #[tokio::test]
+    async fn standard_typed_submit_click_requires_an_action_grant() {
+        let click = |reference: &str| {
+            serde_json::json!({
+                "target_id": "target-1",
+                "tab_id": "tab-1",
+                "ref": reference,
+                "session": "browser",
+            })
+        };
+
+        // No authorization host: the submit refuses before the click runs,
+        // while an ordinary click on the same tab still runs.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let registry = submit_registry(None, hits.clone());
+        let refused = registry
+            .invoke_with_context("browser_click", click("send-ref"), standard_context())
+            .await;
+        assert_eq!(refusal_code(&refused), Some("authorization_required"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let ordinary = registry
+            .invoke_with_context("browser_click", click("other-ref"), standard_context())
+            .await;
+        assert_ne!(ordinary.is_error, Some(true));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // A declined confirmation refuses with the decline code.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let declining = Arc::new(RecordingProvider {
+            decision: ConsentAction::Decline,
+            requests: Mutex::new(Vec::new()),
+        });
+        let declined = submit_registry(Some(declining.clone()), hits.clone())
+            .invoke_with_context("browser_click", click("send-ref"), standard_context())
+            .await;
+        assert_eq!(refusal_code(&declined), Some("authorization_declined"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // An approved confirmation names the typed action, and its grant
+        // covers the next submit on the same scope without a new prompt.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let accepting = Arc::new(RecordingProvider {
+            decision: ConsentAction::Accept,
+            requests: Mutex::new(Vec::new()),
+        });
+        let registry = submit_registry(Some(accepting.clone()), hits.clone());
+        let context = standard_context();
+        for _ in 0..2 {
+            let result = registry
+                .invoke_with_context("browser_click", click("send-ref"), context.clone())
+                .await;
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let requests = accepting.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].0, "browser_form_submit");
+        assert_eq!(requests[0].1["action_class"], "form_submit");
+
+        // Caller arguments cannot claim or disclaim the typed action.
+        let forged = registry
+            .invoke_with_context(
+                "browser_click",
+                serde_json::json!({
+                    "target_id": "target-1",
+                    "tab_id": "tab-1",
+                    "ref": "other-ref",
+                    "session": "browser",
+                    "consequential": "submit",
+                    "action_class": "form_submit",
+                }),
+                context.clone(),
+            )
+            .await;
+        assert_ne!(forged.is_error, Some(true));
+        assert_eq!(accepting.requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

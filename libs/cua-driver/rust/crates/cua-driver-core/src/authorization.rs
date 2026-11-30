@@ -326,6 +326,10 @@ const FILE_TRANSFER_SCOPE_KEYS: &[&str] = &[
 ];
 
 const CONSEQUENTIAL_OPERATIONS: &[&str] = &["browser_dialog[action=accept|dismiss]"];
+
+/// `consequential=submit` is attested by the tool from the driver-minted ref
+/// the click targets; it is not a caller argument.
+const FORM_SUBMIT_OPERATIONS: &[&str] = &["browser_click[consequential=submit]"];
 const CONSEQUENTIAL_SCOPE_KEYS: &[&str] = &[
     "daemon_generation",
     "public_session",
@@ -530,6 +534,27 @@ pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
         authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
         enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
         profile_behavior: AdapterProfileBehavior::Routine,
+    },
+    EnforcementAdapterDescriptor {
+        // A click on a control proven to submit (Send, Submit, Post, ...).
+        // Unlike page-dialog resolution, standard mode confirms it: the
+        // permission plan's R3 row asks for action confirmation unless
+        // explicitly pre-authorized.
+        id: "browser_form_submit",
+        operations: FORM_SUBMIT_OPERATIONS,
+        state: RiskEnforcement::Active,
+        risk_class: RiskClass::R3,
+        resource_kind: "typed_browser_consequential_action",
+        scope_keys: CONSEQUENTIAL_SCOPE_KEYS,
+        grant_type: Some("protected_resource_grant"),
+        idle_ttl_seconds: Some(5 * 60),
+        absolute_ttl_seconds: Some(30 * 60),
+        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
+        revocation_triggers: SESSION_REVOCATION,
+        refusal_code: Some("authorization_required"),
+        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
+        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
+        profile_behavior: AdapterProfileBehavior::GrantInStandard,
     },
     EnforcementAdapterDescriptor {
         id: "browser_unbounded_script",
@@ -754,6 +779,34 @@ pub fn enforcement_adapters_for_call(
     tool: &str,
     args: &Value,
 ) -> Vec<&'static EnforcementAdapterDescriptor> {
+    enforcement_adapters_for_typed_call(tool, args, None)
+}
+
+/// A consequential action that the concrete tool proved from runtime-owned
+/// state, such as the driver-minted page ref a click targets. It is never
+/// read from caller arguments, so an agent cannot add or remove it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedConsequentialAction {
+    /// A `browser_click` on a control proven to submit (Send, Submit, ...).
+    FormSubmit,
+}
+
+impl TypedConsequentialAction {
+    /// The `action_class` recorded in the protected consent resource.
+    pub fn action_class(self) -> &'static str {
+        match self {
+            Self::FormSubmit => "form_submit",
+        }
+    }
+}
+
+/// [`enforcement_adapters_for_call`] plus the consequential action the
+/// concrete tool attested for this exact call.
+pub fn enforcement_adapters_for_typed_call(
+    tool: &str,
+    args: &Value,
+    typed: Option<TypedConsequentialAction>,
+) -> Vec<&'static EnforcementAdapterDescriptor> {
     let mut ids = Vec::new();
     let mut add = |id| {
         if !ids.contains(&id) {
@@ -842,6 +895,10 @@ pub fn enforcement_adapters_for_call(
         )
     {
         add("browser_consequential_action");
+    }
+
+    if tool == "browser_click" && typed == Some(TypedConsequentialAction::FormSubmit) {
+        add("browser_form_submit");
     }
 
     if tool == "page"
@@ -1832,6 +1889,7 @@ mod tests {
                 "desktop_input",
                 "file_transfer_and_output",
                 "browser_consequential_action",
+                "browser_form_submit",
                 "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
@@ -1859,6 +1917,7 @@ mod tests {
                 "desktop_input",
                 "file_transfer_and_output",
                 "browser_consequential_action",
+                "browser_form_submit",
                 "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
@@ -1913,6 +1972,13 @@ mod tests {
             behavior("browser_prepare.existing_profile", PermissionMode::Standard),
             ModeBehavior::RequireGrant
         );
+        for (mode, expected) in [
+            (PermissionMode::Standard, ModeBehavior::RequireGrant),
+            (PermissionMode::Bounded, ModeBehavior::AllowWithoutGrant),
+            (PermissionMode::Unrestricted, ModeBehavior::Allow),
+        ] {
+            assert_eq!(behavior("browser_form_submit", mode), expected, "{mode:?}");
+        }
         assert_eq!(
             behavior("process_control", PermissionMode::Standard),
             ModeBehavior::Deny
@@ -2047,6 +2113,66 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("outside the capability manifest"));
+    }
+
+    #[test]
+    fn a_typed_submit_click_composes_the_form_submit_and_bound_input_adapters() {
+        let ids = |tool, args: Value, typed| {
+            enforcement_adapters_for_typed_call(tool, &args, typed)
+                .into_iter()
+                .map(|adapter| adapter.id)
+                .collect::<Vec<_>>()
+        };
+        let submit = Some(TypedConsequentialAction::FormSubmit);
+        assert_eq!(
+            ids("browser_click", serde_json::json!({"ref": "p1:0"}), submit),
+            vec!["browser_form_submit", "browser_bound_input"]
+        );
+        assert_eq!(
+            ids("browser_click", serde_json::json!({"ref": "p1:0"}), None),
+            vec!["browser_bound_input"]
+        );
+        // Caller arguments never select the typed adapter: only the tool's
+        // own attestation does.
+        for forged in [
+            serde_json::json!({"consequential": "submit"}),
+            serde_json::json!({"_consequential_kind": "submit"}),
+            serde_json::json!({"action_class": "form_submit"}),
+        ] {
+            assert_eq!(
+                enforcement_adapters_for_call("browser_click", &forged)
+                    .into_iter()
+                    .map(|adapter| adapter.id)
+                    .collect::<Vec<_>>(),
+                vec!["browser_bound_input"]
+            );
+        }
+        // The attestation is specific to clicks.
+        assert_eq!(
+            ids("browser_type", serde_json::json!({}), submit),
+            vec!["browser_bound_input"]
+        );
+        assert_eq!(
+            ids(
+                "browser_dialog",
+                serde_json::json!({"action": "accept"}),
+                None
+            ),
+            vec!["browser_consequential_action"]
+        );
+        assert_eq!(
+            TypedConsequentialAction::FormSubmit.action_class(),
+            "form_submit"
+        );
+        let submit = ENFORCEMENT_ADAPTERS
+            .iter()
+            .find(|adapter| adapter.id == "browser_form_submit")
+            .unwrap();
+        assert_eq!(submit.operations, &["browser_click[consequential=submit]"]);
+        assert_eq!(submit.risk_class, RiskClass::R3);
+        assert_eq!(submit.refusal_code, Some("authorization_required"));
+        assert_eq!(submit.idle_ttl_seconds, Some(5 * 60));
+        assert_eq!(submit.absolute_ttl_seconds, Some(30 * 60));
     }
 
     #[test]
@@ -2188,6 +2314,7 @@ mod tests {
                 "desktop_input",
                 "file_transfer_and_output",
                 "browser_consequential_action",
+                "browser_form_submit",
                 "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
@@ -2215,6 +2342,7 @@ mod tests {
                 "desktop_input",
                 "file_transfer_and_output",
                 "browser_consequential_action",
+                "browser_form_submit",
                 "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",

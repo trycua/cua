@@ -54,6 +54,16 @@ pub(super) struct FixtureState {
     oopif_supported: bool,
     oopif_present: bool,
     emit_rogue_attach: bool,
+    /// Live `DOM.describeNode` replies by backend node id; any other node
+    /// describes as a plain, nameless `DIV`.
+    live_nodes: std::collections::HashMap<i64, Value>,
+    /// Live computed (role, name) by backend node id for
+    /// `Accessibility.getPartialAXTree`; any other node is a nameless
+    /// `generic`.
+    live_ax: std::collections::HashMap<i64, (String, String)>,
+    /// Entering focus emulation renames this node's computed name, as a
+    /// focus handler relabelling the button would.
+    focus_renames: Option<(i64, String)>,
     main_url: String,
     main_loader: String,
     iframe_loader: String,
@@ -168,6 +178,9 @@ impl Default for FixtureState {
             oopif_supported: true,
             oopif_present: true,
             emit_rogue_attach: false,
+            live_nodes: Default::default(),
+            live_ax: Default::default(),
+            focus_renames: None,
             main_url: "https://fixture.test/".into(),
             windowless_targets: Vec::new(),
             sibling_tabs: Vec::new(),
@@ -697,6 +710,27 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     "node": large_semantic_document(&st.semantic_html_style)["root"]["children"][0].clone()
                 }))
             }
+            "DOM.describeNode" => {
+                let backend = call.params["backendNodeId"].as_i64().unwrap_or_default();
+                MockReply::ok(json!({
+                    "node": st.live_nodes.get(&backend).cloned().unwrap_or_else(|| json!({
+                        "nodeType": 1, "nodeName": "DIV", "backendNodeId": backend,
+                        "attributes": [],
+                    }))
+                }))
+            }
+            "Accessibility.getPartialAXTree" => {
+                let backend = call.params["backendNodeId"].as_i64().unwrap_or_default();
+                let (role, name) = st
+                    .live_ax
+                    .get(&backend)
+                    .cloned()
+                    .unwrap_or_else(|| ("generic".to_owned(), String::new()));
+                MockReply::ok(json!({ "nodes": [{
+                    "nodeId": format!("ax-{backend}"), "backendDOMNodeId": backend,
+                    "ignored": false, "role": { "value": role }, "name": { "value": name },
+                }]}))
+            }
             "DOM.getDocument" if is_oopif => MockReply::ok(oopif_document()),
             "Accessibility.getFullAXTree" if is_tab => {
                 let frame_id = call.params["frameId"].as_str().unwrap_or("F_MAIN");
@@ -933,6 +967,14 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 if call.params["enabled"] == false && st.focus_emulation_restore_fails =>
             {
                 MockReply::err(-32000, "fixture focus restore failure")
+            }
+            "Emulation.setFocusEmulationEnabled"
+                if call.params["enabled"] == true && st.focus_renames.is_some() =>
+            {
+                if let Some((backend, name)) = st.focus_renames.clone() {
+                    st.live_ax.insert(backend, ("button".to_owned(), name));
+                }
+                MockReply::ok(json!({}))
             }
             "Emulation.setFocusEmulationEnabled"
                 if call.params["enabled"] == true && st.focus_emulation_covers.is_some() =>
@@ -3711,6 +3753,254 @@ async fn protected_browser_scope_reproves_live_origin_and_omits_sensitive_url_te
         !second.to_string().contains("one-time-token"),
         "query text must never reach the consent resource"
     );
+}
+
+/// Rename the fixture's main-frame button (backend 10) in every stored
+/// snapshot, as a page whose button now reads `name` would have minted it.
+fn relabel_main_button(f: &Fixture, target_id: &str, name: &str) {
+    f.engine.store.update_target(SESSION, target_id, |record| {
+        for tab in record.tabs.values_mut() {
+            for snapshot in tab.snapshots.values_mut() {
+                for entry in snapshot.refs.values_mut() {
+                    if entry.backend_node_id == 10 {
+                        entry.label = Some(format!("aria-label={name} id=main-btn"));
+                        entry.dom_attributes = vec![
+                            ("aria-label".to_owned(), name.to_owned()),
+                            ("id".to_owned(), "main-btn".to_owned()),
+                        ];
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[tokio::test]
+async fn click_attests_a_submit_only_from_the_driver_minted_ref() {
+    use crate::authorization::TypedConsequentialAction;
+
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let reference = ref_of(&snap, "main", "main-btn");
+    let tool = BrowserClickTool::new(f.engine.clone());
+    let args = json!({
+        "target_id": target, "tab_id": tab, "ref": reference, "session": SESSION
+    });
+
+    // The fixture's nameless button proves nothing; it stays ordinary input.
+    assert_eq!(tool.typed_consequential_action(&args).await, None);
+
+    relabel_main_button(&f, &target, "Send");
+    assert_eq!(
+        tool.typed_consequential_action(&args).await,
+        Some(TypedConsequentialAction::FormSubmit)
+    );
+    let submit = tool
+        .protected_resource_scope("browser_form_submit", &args)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(submit["action_class"], "form_submit");
+    assert_eq!(
+        submit["submit_proof"],
+        json!({ "kind": "accessible_name", "token": "send" })
+    );
+    assert_eq!(submit["live_origin"], "https://fixture.test");
+    let input = tool
+        .protected_resource_scope("browser_bound_input", &args)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(input["action_class"], "page_input");
+    assert!(input.get("submit_proof").is_none());
+
+    // A control that no longer proves a submit cannot be granted as one.
+    relabel_main_button(&f, &target, "Resend");
+    assert_eq!(tool.typed_consequential_action(&args).await, None);
+    assert!(tool
+        .protected_resource_scope("browser_form_submit", &args)
+        .await
+        .is_err());
+
+    // Coordinates name no control, so they prove nothing either.
+    let coordinates = json!({
+        "target_id": target, "tab_id": tab, "x": 10, "y": 20, "session": SESSION
+    });
+    relabel_main_button(&f, &target, "Send");
+    assert_eq!(tool.typed_consequential_action(&coordinates).await, None);
+}
+
+#[tokio::test]
+async fn a_control_that_became_a_submit_since_the_snapshot_is_not_clicked_as_input() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let reference = ref_of(&snap, "main", "main-btn");
+    relabel_main_button(&f, &target, "Continue");
+    let tool = BrowserClickTool::new(f.engine.clone());
+    let args = json!({
+        "target_id": target, "tab_id": tab, "ref": reference, "session": SESSION
+    });
+    let click = || tool.invoke(args.clone());
+
+    // The live control still matches its snapshot: the click runs.
+    f.state.lock().unwrap().live_nodes.insert(
+        10,
+        json!({ "nodeName": "BUTTON", "attributes": ["aria-label", "Continue", "id", "main-btn"] }),
+    );
+    let result = click().await;
+    assert_eq!(
+        structured(&result)["status"],
+        "ok",
+        "{}",
+        structured(&result)
+    );
+    let dispatched = recorded_calls(&f, "Input.dispatchMouseEvent").len();
+    assert!(dispatched > 0);
+
+    // The page relabelled it in place: refuse before any input.
+    f.state.lock().unwrap().live_nodes.insert(
+        10,
+        json!({ "nodeName": "BUTTON", "attributes": ["aria-label", "Submit", "id", "main-btn"] }),
+    );
+    let result = click().await;
+    assert_eq!(
+        structured(&result)["refusal"]["code"],
+        "browser_ref_stale",
+        "{}",
+        structured(&result)
+    );
+    assert_eq!(
+        recorded_calls(&f, "Input.dispatchMouseEvent").len(),
+        dispatched
+    );
+}
+
+#[tokio::test]
+async fn a_semantic_control_renamed_to_submit_is_not_clicked_as_input() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let reference = ref_of(&snap, "main", "main-btn");
+    // Make the stored ref what a semantic snapshot mints: a button whose
+    // computed name (here from aria-labelledby) read "Continue".
+    f.engine.store.update_target(SESSION, &target, |record| {
+        for tab in record.tabs.values_mut() {
+            for snapshot in tab.snapshots.values_mut() {
+                for entry in snapshot.refs.values_mut() {
+                    if entry.backend_node_id == 10 {
+                        entry.semantic = true;
+                        entry.node_name = "button".into();
+                        entry.label = Some("Continue".into());
+                        entry.dom_attributes.clear();
+                        entry.actions = vec![super::store::BrowserActionKind::Click];
+                    }
+                }
+            }
+        }
+    });
+    let tool = BrowserClickTool::new(f.engine.clone());
+    let args = json!({
+        "target_id": target, "tab_id": tab, "ref": reference, "session": SESSION
+    });
+    assert_eq!(tool.typed_consequential_action(&args).await, None);
+
+    // The browser still computes "Continue": the click runs.
+    f.state
+        .lock()
+        .unwrap()
+        .live_ax
+        .insert(10, ("button".into(), "Continue".into()));
+    let result = tool.invoke(args.clone()).await;
+    assert_eq!(
+        structured(&result)["status"],
+        "ok",
+        "{}",
+        structured(&result)
+    );
+    let dispatched = recorded_calls(&f, "Input.dispatchMouseEvent").len();
+    assert!(dispatched > 0);
+    assert!(recorded_calls(&f, "Accessibility.getPartialAXTree")
+        .iter()
+        .any(|(_, params)| params["backendNodeId"] == 10));
+
+    // The labelling element now reads "Submit" while the node is the same:
+    // refuse before any input.
+    f.state
+        .lock()
+        .unwrap()
+        .live_ax
+        .insert(10, ("button".into(), "Submit".into()));
+    let result = tool.invoke(args.clone()).await;
+    assert_eq!(
+        structured(&result)["refusal"]["code"],
+        "browser_ref_stale",
+        "{}",
+        structured(&result)
+    );
+    assert_eq!(
+        recorded_calls(&f, "Input.dispatchMouseEvent").len(),
+        dispatched
+    );
+
+    // A focus handler renames it only once focus emulation starts: the
+    // read right before dispatch still refuses, and focus is restored.
+    {
+        let mut st = f.state.lock().unwrap();
+        st.live_ax.insert(10, ("button".into(), "Continue".into()));
+        st.focus_renames = Some((10, "Submit".into()));
+    }
+    let result = tool.invoke(args.clone()).await;
+    assert_eq!(
+        structured(&result)["refusal"]["code"],
+        "browser_ref_stale",
+        "{}",
+        structured(&result)
+    );
+    assert_eq!(
+        recorded_calls(&f, "Input.dispatchMouseEvent").len(),
+        dispatched
+    );
+    let focus = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
+    assert_eq!(focus.last().unwrap().1["enabled"], false);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_ownership_comes_from_the_bound_target_not_a_caller_pid() {
+    use crate::tool::ProtectedResourceOwnership;
+
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    // The session also owns a driver-launched browser, pid 4242. The bound
+    // target is the user's browser, pid 1.
+    let mut stand_in = std::process::Command::new("sleep");
+    stand_in.arg("30");
+    std::os::unix::process::CommandExt::process_group(&mut stand_in, 0);
+    f.engine
+        .adopt_driver_owned_browser_for_test(SESSION, 4242, stand_in.spawn().unwrap())
+        .await;
+    let ownership = |args: Value| {
+        let engine = f.engine.clone();
+        async move { super::tools::browser_resource_ownership(&engine, &args).await }
+    };
+
+    // Naming the owned pid does not make the user's target driver-owned,
+    // so a submit on it cannot skip its confirmation.
+    assert_eq!(
+        ownership(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION, "pid": 4242
+        }))
+        .await,
+        ProtectedResourceOwnership::UserOwned
+    );
+    // The owned browser itself is still recognized by pid before binding.
+    assert_eq!(
+        ownership(json!({ "session": SESSION, "pid": 4242 })).await,
+        ProtectedResourceOwnership::DriverOwned
+    );
+    f.engine.cleanup_prepared_session(SESSION);
 }
 
 #[tokio::test]

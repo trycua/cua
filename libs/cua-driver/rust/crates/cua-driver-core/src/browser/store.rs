@@ -157,6 +157,11 @@ pub struct RefEntry {
     pub node_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// DOM refs: the element's label attributes as (name, value) pairs,
+    /// unflattened, so typed classification never parses `label` text.
+    /// Empty for semantic refs. Internal only.
+    #[serde(skip_serializing)]
+    pub dom_attributes: Vec<(String, String)>,
     /// Semantic action kinds. Empty for legacy DOM refs, whose existing
     /// mutation behavior remains compatible during the v2 migration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -518,6 +523,7 @@ mod tests {
                     backend_node_id: 555,
                     node_name: "button".into(),
                     label: Some("Submit".into()),
+                    dom_attributes: Vec::new(),
                     actions: Vec::new(),
                     visibility: None,
                     semantic: false,

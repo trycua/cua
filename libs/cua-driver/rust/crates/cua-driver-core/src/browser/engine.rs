@@ -2473,6 +2473,7 @@ impl BrowserEngine {
                 backend_node_id: c.backend_node_id,
                 node_name: c.node_name,
                 label: c.label,
+                dom_attributes: c.attributes,
                 actions: Vec::new(),
                 visibility: None,
                 semantic: false,
@@ -2527,6 +2528,7 @@ impl BrowserEngine {
                                 backend_node_id: c.backend_node_id,
                                 node_name: c.node_name,
                                 label: c.label,
+                                dom_attributes: c.attributes,
                                 actions: Vec::new(),
                                 visibility: None,
                                 semantic: false,
@@ -3215,6 +3217,8 @@ struct CollectedNode {
     backend_node_id: i64,
     node_name: String,
     label: Option<String>,
+    /// The label attributes behind `label`, unflattened.
+    attributes: Vec<(String, String)>,
     /// Frame id of the containing frame when known (from the iframe
     /// element's / document's `frameId`).
     frame_id: Option<String>,
@@ -3268,15 +3272,20 @@ fn collect_interactive(
             || INTERACTIVE_ATTRS.iter().any(|a| attr(a).is_some());
         if interactive {
             if let Some(backend) = node.get("backendNodeId").and_then(Value::as_i64) {
-                let label = LABEL_ATTRS
+                let attributes = LABEL_ATTRS
                     .iter()
-                    .filter_map(|k| attr(k).map(|v| format!("{k}={v}")))
+                    .filter_map(|k| attr(k).map(|v| ((*k).to_owned(), v.to_owned())))
+                    .collect::<Vec<_>>();
+                let label = attributes
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
                     .collect::<Vec<_>>()
                     .join(" ");
                 out.push(CollectedNode {
                     backend_node_id: backend,
                     node_name: name,
                     label: (!label.is_empty()).then_some(label),
+                    attributes,
                     frame_id: frame_id.map(str::to_owned),
                     in_root_frame,
                 });

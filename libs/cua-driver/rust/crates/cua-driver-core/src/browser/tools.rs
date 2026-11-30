@@ -287,12 +287,21 @@ pub(crate) async fn browser_resource_ownership(
     let runtime_session = crate::tool::current_dispatch_authorization_context()
         .map(|context| context.runtime_session_key(session))
         .unwrap_or_else(|| session.to_owned());
-    let pid = args.get("pid").and_then(Value::as_i64).or_else(|| {
-        args.get("target_id")
-            .and_then(Value::as_str)
-            .and_then(|target_id| engine.store.get_target(&runtime_session, target_id).ok())
-            .map(|target| target.pid)
-    });
+    // A bound target is the only evidence for its own browser: a caller's
+    // `pid` must never stand in for it. A bare `pid` names the browser only
+    // when no target is bound yet (the binding call itself).
+    let pid = match args
+        .get("target_id")
+        .and_then(Value::as_str)
+        .filter(|target_id| !target_id.is_empty())
+    {
+        Some(target_id) => engine
+            .store
+            .get_target(&runtime_session, target_id)
+            .ok()
+            .map(|target| target.pid),
+        None => args.get("pid").and_then(Value::as_i64),
+    };
     let Some(pid) = pid else {
         return ProtectedResourceOwnership::UserOwned;
     };
@@ -1338,6 +1347,60 @@ impl Tool for BrowserNavigateTool {
     }
 }
 
+/// Re-read the control a ref names from the evidence it was classified
+/// from (the browser's computed accessible role and name for a semantic
+/// ref, attributes for a DOM ref) and refuse when it is now a submit, or
+/// when it cannot be read.
+async fn refuse_if_now_submit(
+    conn: &CdpConnection,
+    cdp_session: &str,
+    backend: i64,
+    semantic: bool,
+    reference: &str,
+) -> Result<(), BrowserRefusal> {
+    let unreadable = |error: String| {
+        BrowserRefusal::new(
+            BrowserRefusalCode::BrowserRefStale,
+            format!(
+                "could not re-read the control {reference} names: {error}; refresh with get_browser_state"
+            ),
+        )
+    };
+    let live = if semantic {
+        let reply = conn
+            .call(
+                Some(cdp_session),
+                "Accessibility.getPartialAXTree",
+                json!({ "backendNodeId": backend, "fetchRelatives": false }),
+            )
+            .await
+            .map_err(|error| unreadable(error.to_string()))?;
+        super::consequential_click::classify_live_ax(&reply, backend)
+            .ok_or_else(|| unreadable("the accessibility tree no longer exposes it".to_owned()))?
+    } else {
+        let reply = conn
+            .call(
+                Some(cdp_session),
+                "DOM.describeNode",
+                json!({ "backendNodeId": backend }),
+            )
+            .await
+            .map_err(|error| unreadable(error.to_string()))?;
+        super::consequential_click::classify_live_dom_node(
+            reply.get("node").unwrap_or(&Value::Null),
+        )
+    };
+    if live.submit_proof().is_some() {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserRefStale,
+            format!(
+                "the control {reference} names is now a submit control; refresh with get_browser_state so the click is confirmed as a submit"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 // ── browser_click ────────────────────────────────────────────────────────────
 
 pub struct BrowserClickTool {
@@ -1410,11 +1473,19 @@ impl Tool for BrowserClickTool {
         adapter_id: &str,
         args: &Value,
     ) -> ProtectedResourceOwnership {
-        if adapter_id == "browser_bound_input" {
+        if matches!(adapter_id, "browser_bound_input" | "browser_form_submit") {
             browser_resource_ownership(&self.engine, args).await
         } else {
             ProtectedResourceOwnership::UserOwned
         }
+    }
+
+    async fn typed_consequential_action(
+        &self,
+        args: &Value,
+    ) -> Option<crate::authorization::TypedConsequentialAction> {
+        self.submit_proof(args)
+            .map(|_| crate::authorization::TypedConsequentialAction::FormSubmit)
     }
 
     async fn protected_resource_scope(
@@ -1422,10 +1493,29 @@ impl Tool for BrowserClickTool {
         adapter_id: &str,
         args: &Value,
     ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
-        if adapter_id == "browser_bound_input" {
-            browser_protected_resource_scope(&self.engine, args, "browser_click").await
-        } else {
-            Ok(None)
+        match adapter_id {
+            "browser_bound_input" => {
+                browser_protected_resource_scope(&self.engine, args, "browser_click").await
+            }
+            "browser_form_submit" => {
+                // Re-prove the submit from the driver-minted ref; a ref that no
+                // longer resolves to a submit control fails closed.
+                let proof = self.submit_proof(args).ok_or_else(|| {
+                    "the click target is no longer a provable submit control".to_owned()
+                })?;
+                let mut resource =
+                    browser_protected_resource_scope(&self.engine, args, "browser_click").await?;
+                if let Some(resource) = resource.as_mut() {
+                    resource["action_class"] = Value::String(
+                        crate::authorization::TypedConsequentialAction::FormSubmit
+                            .action_class()
+                            .to_owned(),
+                    );
+                    resource["submit_proof"] = proof.as_json();
+                }
+                Ok(resource)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1436,6 +1526,27 @@ impl Tool for BrowserClickTool {
 }
 
 impl BrowserClickTool {
+    /// Classify the click target from the ref this session's snapshot minted.
+    /// Coordinate clicks and refs that do not resolve prove nothing and stay
+    /// ordinary bound input; the click itself refuses a stale ref.
+    fn submit_proof(&self, args: &Value) -> Option<super::consequential_click::SubmitProof> {
+        let session = args
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|session| !session.is_empty())?;
+        let target_id = args.get("target_id").and_then(Value::as_str)?;
+        let tab_id = args.get("tab_id").and_then(Value::as_str)?;
+        let external = args.get("ref").and_then(Value::as_str)?;
+        let runtime_session = crate::tool::current_dispatch_authorization_context()
+            .map(|context| context.runtime_session_key(session))
+            .unwrap_or_else(|| session.to_owned());
+        let entry = self
+            .engine
+            .store
+            .resolve_ref(&runtime_session, target_id, tab_id, external)
+            .ok()?;
+        super::consequential_click::classify_ref(&entry).submit_proof()
+    }
     async fn run(&self, args: Value, action: BrowserAction) -> Result<ToolResult, BrowserRefusal> {
         let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id"))
         {
@@ -1529,7 +1640,7 @@ impl BrowserClickTool {
 
         // Ref path: re-prove the ref's frame/document identity and get
         // the session (tab or contained OOPIF child) its node lives in.
-        let (backend_node_id, frame_kind, cdp_session) = match &ext_ref {
+        let (backend_node_id, frame_kind, cdp_session, stored_submit) = match &ext_ref {
             Some(r) => {
                 let entry = self
                     .engine
@@ -1551,14 +1662,32 @@ impl BrowserClickTool {
                         &entry.frame,
                     )
                     .await?;
+                let stored_submit = Some((
+                    super::consequential_click::classify_ref(&entry)
+                        .submit_proof()
+                        .is_some(),
+                    entry.semantic,
+                ));
                 (
                     Some(entry.backend_node_id),
                     Some(entry.frame.kind.as_str()),
                     frame_session,
+                    stored_submit,
                 )
             }
-            None => (None, None, validated.cdp_session.clone()),
+            None => (None, None, validated.cdp_session.clone(), None),
         };
+
+        // Authorization classified the ref from its snapshot. A ref it did
+        // not confirm as a submit is re-read immediately before input is
+        // dispatched (after focus emulation and the final hit test), so a
+        // control that became a submit in place is refused, not clicked as
+        // ordinary input.
+        let recheck_live = match (backend_node_id, stored_submit) {
+            (Some(backend), Some((false, semantic))) => Some((backend, semantic)),
+            _ => None,
+        };
+        let reference = ext_ref.as_deref().unwrap_or_default();
 
         let conn = &validated.conn;
         let cdp = cdp_session.as_str();
@@ -1612,6 +1741,9 @@ impl BrowserClickTool {
             }
             let before =
                 read_dom_click_state(conn, cdp, &object_id, DOM_CLICK_BASELINE_DEADLINE).await;
+            if let Some((backend, semantic)) = recheck_live {
+                refuse_if_now_submit(conn, cdp, backend, semantic, reference).await?;
+            }
             let click = conn.call(
                 Some(cdp),
                 "Runtime.callFunctionOn",
@@ -1767,6 +1899,13 @@ impl BrowserClickTool {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         if let Some(backend) = backend_node_id {
             if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
+                return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
+            }
+        }
+        if let Some((backend, semantic)) = recheck_live {
+            if let Err(refusal) =
+                refuse_if_now_submit(conn, cdp, backend, semantic, reference).await
+            {
                 return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
             }
         }

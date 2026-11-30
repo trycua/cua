@@ -592,7 +592,10 @@ covered by the grant.
 ### Consequential actions
 
 Typed browser tools should surface known submit/action metadata when it can be
-proved, but Cua must not claim perfect semantic detection. For payments,
+proved, but Cua must not claim perfect semantic detection. The shipped R3
+typed actions are `browser_dialog` accept/dismiss and a `browser_click` whose
+driver-minted ref proves a submit control (`browser_form_submit`, see the
+permission adapters plan). Coordinate clicks stay untyped. For payments,
 credentials, account/security changes, legal acceptance, and destructive
 actions, use one of:
 

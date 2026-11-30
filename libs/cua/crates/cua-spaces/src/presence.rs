@@ -896,9 +896,8 @@ impl Space {
         // Space's own (a daemon passthrough), keeps cursors on the stream
         // instead of dialling a datagram channel that cannot open.
         let channel = PRESENCE_DATAGRAMS.get().cloned();
-        let want_datagrams = datagrams != Datagrams::Off
-            && channel.is_some()
-            && self.presence_datagrams_reachable();
+        let want_datagrams =
+            datagrams != Datagrams::Off && channel.is_some() && self.presence_datagrams_reachable();
         let mut stream = self
             .spacesd()?
             .presence()

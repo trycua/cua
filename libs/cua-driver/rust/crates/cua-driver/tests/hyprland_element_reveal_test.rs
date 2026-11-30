@@ -22,7 +22,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
 use image::RgbaImage;
 
 const SESSION: &str = "hyprland-element-reveal";
@@ -84,11 +84,24 @@ fn single_output() -> OutputGeometry {
     );
     let monitor = &monitors[0];
     let scale = monitor["scale"].as_f64().expect("monitor scale");
+    let transform = monitor["transform"].as_u64().unwrap_or(0);
+    assert!(
+        transform <= 3,
+        "flipped output transform {transform} is outside the driver's capture contract"
+    );
+    let width = monitor["width"].as_f64().expect("monitor width") / scale;
+    let height = monitor["height"].as_f64().expect("monitor height") / scale;
+    // Quarter turns swap the logical axes, as the driver's capture does.
+    let (logical_w, logical_h) = if transform % 2 == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    };
     OutputGeometry {
         x: monitor["x"].as_f64().expect("monitor x"),
         y: monitor["y"].as_f64().expect("monitor y"),
-        logical_w: monitor["width"].as_f64().expect("monitor width") / scale,
-        logical_h: monitor["height"].as_f64().expect("monitor height") / scale,
+        logical_w,
+        logical_h,
     }
 }
 
@@ -139,19 +152,19 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
     )
     .expect("start source-built driver with the native cursor overlay");
 
-    driver
-        .reaper()
-        .spawn(
-            Command::new(&exe)
-                .env("GDK_BACKEND", "wayland")
-                .stdout(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::inherit()),
-        )
-        .unwrap_or_else(|error| panic!("launch GTK3 harness {exe:?}: {error}"));
+    let child = spawn_in_job(
+        Command::new(&exe)
+            .env("GDK_BACKEND", "wayland")
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit()),
+    )
+    .unwrap_or_else(|error| panic!("launch GTK3 harness {exe:?}: {error}"));
+    let pid = child.id();
+    driver.reaper().push(child);
 
-    // Locate the fixture window and its bounds.
+    // Locate the spawned fixture's own window and its bounds.
     let deadline = Instant::now() + Duration::from_secs(12);
-    let (pid, window_id, window) = loop {
+    let (window_id, window) = loop {
         assert!(
             Instant::now() < deadline,
             "GTK3 harness window never appeared"
@@ -161,19 +174,18 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
             .as_array()
             .and_then(|windows| {
                 windows.iter().find_map(|window| {
-                    window["title"]
-                        .as_str()
-                        .unwrap_or("")
-                        .contains("CuaTestHarness GTK3")
-                        .then(|| window.clone())
+                    (window["pid"].as_u64() == Some(u64::from(pid))
+                        && window["title"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("CuaTestHarness GTK3"))
+                    .then(|| window.clone())
                 })
             });
         if let Some(window) = found {
-            let pid = window["pid"].as_u64().unwrap_or(0) as u32;
             let window_id = window["window_id"].as_u64().unwrap_or(0);
-            if pid != 0 && window_id != 0 {
-                driver.reaper().track_pid(pid);
-                break (pid, window_id, window);
+            if window_id != 0 {
+                break (window_id, window);
             }
         }
         std::thread::sleep(Duration::from_millis(200));

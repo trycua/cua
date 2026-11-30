@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.70.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.69.2...cua-driver-rs-v0.70.0) (2026-11-30)
+
+
+### Features
+
+* **cua-driver:** add `mcp --text-only` so text-only models never receive images ([#8933](https://github.com/trycua/cua/issues/8933)) ([6dd4278](https://github.com/trycua/cua/commit/6dd427892a9e716efb8efb7fe270ab9fed92f700))
+* **cua-driver:** attach to a logged-in Brave profile and launch Brave isolated ([#8932](https://github.com/trycua/cua/issues/8932)) ([d3bd087](https://github.com/trycua/cua/commit/d3bd0879ea95d82b9fdbf4477d99400fde480b7d))
+
+
+### Bug Fixes
+
+* **cua-driver:** add files.deny prefixes and a declarable clipboard resource to capability manifests ([#8918](https://github.com/trycua/cua/issues/8918)) ([6af174f](https://github.com/trycua/cua/commit/6af174fc6a03b0da6d88a2e8a3bb3c2bea2336d2))
+* **cua-driver:** bind Brave installed web apps to their AT-SPI root on Hyprland ([#8920](https://github.com/trycua/cua/issues/8920)) ([5c82e75](https://github.com/trycua/cua/commit/5c82e756d1f2cc1e1cd17e3510a3281e48ef02d3)), closes [#4239](https://github.com/trycua/cua/issues/4239)
+* **cua-driver:** forget session tombstones once their owner transport is gone ([#8940](https://github.com/trycua/cua/issues/8940)) ([85e63a1](https://github.com/trycua/cua/commit/85e63a19e98109ab7b14c6eb371db0398de7bffe))
+* **cua-driver:** refuse background delivery for desktop-target scroll ([#8928](https://github.com/trycua/cua/issues/8928)) ([9f9ba53](https://github.com/trycua/cua/commit/9f9ba533ecfdbefe22cfaae6fdf7011c6aa3c4e5))
+* **cua-driver:** wait for the E2E sentinel accessibility tree before recording ([#8935](https://github.com/trycua/cua/issues/8935)) ([e007667](https://github.com/trycua/cua/commit/e0076672947d24761fe713f3d2ff491dc408ef37))
+
 ## [0.69.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.69.1...cua-driver-rs-v0.69.2) (2026-11-30)
 
 

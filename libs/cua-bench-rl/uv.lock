@@ -523,7 +523,7 @@ provides-extras = ["computer", "openai", "anthropic", "qwen", "uitars", "uitars-
 
 [[package]]
 name = "cua-bench"
-version = "0.4.30"
+version = "0.4.31"
 source = { editable = "../cua-bench" }
 dependencies = [
     { name = "aiohttp" },

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.31](https://github.com/trycua/cua/compare/bench-v0.4.30...bench-v0.4.31) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.70 ([#8939](https://github.com/trycua/cua/issues/8939)) ([b549615](https://github.com/trycua/cua/commit/b549615f70c13b501227d6befef3ed0e577a7dd9))
+
 ## [0.4.30](https://github.com/trycua/cua/compare/bench-v0.4.29...bench-v0.4.30) (2026-11-29)
 
 

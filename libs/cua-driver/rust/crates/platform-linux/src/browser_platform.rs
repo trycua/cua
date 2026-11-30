@@ -557,8 +557,27 @@ fn default_user_data_dir(product: BrowserProduct, environ: &[u8]) -> Option<Path
 /// including one the process's cwd or some incidental fd happens to fall
 /// under, but cannot inject a socket file descriptor into another process's
 /// fd table; only the kernel can put one there.
+///
+/// The socket alone does not tie the directory to the browser: another
+/// directory can hold its own `SingletonSocket` symlink to the same live
+/// socket. So the directory and its symlink must also belong to the browser's
+/// user, with the directory not writable by group or others. A different user
+/// cannot then plant that alias, for example under `/tmp`. The browser's own
+/// user can already rewrite the real profile's `DevToolsActivePort`, so an
+/// alias gives that user nothing new.
 fn process_owns_profile_directory(pid: i64, directory: &std::path::Path) -> bool {
-    let Ok(target) = std::fs::read_link(directory.join("SingletonSocket")) else {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(uid) = std::fs::metadata(format!("/proc/{pid}")).map(|meta| meta.uid()) else {
+        return false;
+    };
+    let directory_is_private = std::fs::symlink_metadata(directory)
+        .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0);
+    let link = directory.join("SingletonSocket");
+    let link_is_owned = std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.uid() == uid);
+    if !directory_is_private || !link_is_owned {
+        return false;
+    }
+    let Ok(target) = std::fs::read_link(&link) else {
         return false;
     };
     let target = if target.is_absolute() {
@@ -2057,6 +2076,21 @@ mod tests {
         std::os::unix::fs::symlink(&owned_sock, profile.path().join("SingletonSocket"))
             .expect("symlink real SingletonSocket");
         assert!(process_owns_profile_directory(pid, profile.path()));
+
+        // Another directory aliasing that same live socket, but writable by
+        // other users (as `/tmp` is), must not pass as the profile.
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o777, 0o1777, 0o720] {
+            let alias = tempfile::tempdir().expect("alias candidate directory");
+            std::os::unix::fs::symlink(&owned_sock, alias.path().join("SingletonSocket"))
+                .expect("symlink aliased SingletonSocket");
+            std::fs::set_permissions(alias.path(), std::fs::Permissions::from_mode(mode))
+                .expect("make alias directory shared");
+            assert!(
+                !process_owns_profile_directory(pid, alias.path()),
+                "alias directory with mode {mode:o} must be refused"
+            );
+        }
     }
 
     /// A disposable stand-in for `/opt/helium-browser-bin/helium`: a real
@@ -2194,6 +2228,9 @@ mod tests {
         let profile_root = tempfile::tempdir().expect("profile root");
         let profile = profile_root.path().join("profile with space");
         std::fs::create_dir_all(&profile).expect("create spaced profile directory");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))
+            .expect("make the profile private, as Chromium creates it");
         let singleton_root = tempfile::tempdir().expect("singleton socket root");
         let singleton_sock = singleton_root.path().join("SingletonSocket");
         let listener =

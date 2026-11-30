@@ -119,10 +119,7 @@ pub async fn run_direct(
                     continue;
                 }
                 if text_only {
-                    cua_driver_core::text_only::prepare_tool_call(
-                        &mut request,
-                        &sdk.tools_list(),
-                    );
+                    cua_driver_core::text_only::prepare_tool_call(&mut request, &sdk.tools_list());
                 }
                 apply_direct_session_identity(&mut request, &transport_session);
                 let initialize_metadata = (!session_observed)

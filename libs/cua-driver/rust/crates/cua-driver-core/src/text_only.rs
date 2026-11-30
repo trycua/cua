@@ -128,7 +128,10 @@ mod tests {
         for arguments in cases {
             let mut request = call("get_window_state", arguments);
             prepare_tool_call(&mut request, &tools());
-            assert_eq!(request.tool_call().unwrap().args["include_screenshot"], false);
+            assert_eq!(
+                request.tool_call().unwrap().args["include_screenshot"],
+                false
+            );
         }
         let mut request = call("click", Some(json!({"pid": 7})));
         prepare_tool_call(&mut request, &tools());

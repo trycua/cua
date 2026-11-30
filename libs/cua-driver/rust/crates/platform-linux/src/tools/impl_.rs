@@ -1618,7 +1618,9 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
                 "detail": format!("focus_after={}; {change}", report.focus_after.as_str()),
             })
         }
-        None if report.focus_after == crate::input::FocusAfter::Elsewhere => {
+        None if report.focus_after == crate::input::FocusAfter::Elsewhere
+            && !report.keyboard_grabbed =>
+        {
             v["effect"] = json!("suspected_noop");
             v["warning"] = json!(
                 "input focus left the target process before the post-check; the input \
@@ -1831,6 +1833,17 @@ mod pointer_argument_tests {
         assert_eq!(v["effect"], "unverifiable");
         assert_eq!(v["verified"], false);
         assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
+        // Focus that left the target does not hide the grab either: the
+        // keys still stay unproven, with the grab named, not a no-op.
+        let elsewhere = crate::input::ForegroundReport {
+            focus_after: crate::input::FocusAfter::Elsewhere,
+            ..grabbed(false)
+        };
+        let v = foreground_structured("x11_xtest_fg", elsewhere, serde_json::Map::new());
+        assert_eq!(v["effect"], "unverifiable");
+        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
+        let detail = v["evidence"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("unproven"), "{detail}");
     }
 }
 

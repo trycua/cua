@@ -1,6 +1,7 @@
 // Used by desktop_fault_policy_test.py, which inserts actual production bodies.
 // Transport effects are counted here; native protocol/app behavior is separate.
 #include "drag_geometry.hpp"
+#include "foreground_route.hpp"
 #include "input_grant.hpp"
 #include "passive_pointer_target.hpp"
 
@@ -21,10 +22,11 @@ struct Client {
     bool dead = false;
     void* source = nullptr;
     int fd = -1;
-    std::string token = "old-target";
+    std::string token = "old-target", cancelled_by;
     std::weak_ptr<Window> window;
     std::weak_ptr<Surface> surface;
     uint64_t approved_deadline = 42, revision = 1;
+    InputRoute route = InputRoute::independent;
 };
 struct Pointer {
     bool dead = false, resource_live = true;
@@ -34,8 +36,6 @@ struct Pointer {
 };
 struct Drag { Client* client; DragGeometry geometry{1}; };
 struct Trace { void mark(const char*, unsigned) {} };
-enum class ForegroundFailureReason { none };
-struct ForegroundFailure { ForegroundFailureReason reason; };
 void wl_event_source_remove(void*) {}
 int close(int) { return 0; }
 std::string refusal(std::string_view reason) { return std::string(reason); }
@@ -48,7 +48,7 @@ struct Lane {
     static constexpr bool kProduction = true;
     bool suspended = false, session = true, layout = true, target_live = true;
     bool primary_busy = false, peer_busy = false, refresh_ok = true;
-    bool foreground_started = false, keyboard_focus = true;
+    bool foreground_started = false, foreground_needs_keyboard = false, keyboard_focus = true;
     unsigned lane = 0, held_button = 272, releases = 0, leaves = 0;
     uint64_t capabilities = 8, desktop_generation = 1;
     Trace* trace = nullptr;
@@ -79,6 +79,9 @@ struct Lane {
         drag.emplace(lease);
     }
     bool available() const { return !suspended && session; }
+    // The production refusal names the failed availability predicate; the
+    // policy under test only depends on it being a session refusal.
+    std::string unavailable_refusal() const { return refusal("session_unavailable"); }
     bool layout_qualified() const { return layout; }
     bool refresh(Client&) const { return refresh_ok; }
     template<typename T> bool primary_conflict(const T&) const { return primary_busy; }
@@ -97,6 +100,13 @@ struct Lane {
     }
     void leave_keyboard() { held_keys.clear(); keyboard_focus = false; }
     void cleanup_socket() {}
+    void make_layout_sensitive() {
+        lease->route = InputRoute::primary_foreground;
+        capabilities = 2;
+        foreground_needs_keyboard = true;
+        grant.arm(2, Clock::now());
+        expires = grant.deadline();
+    }
     // PRODUCTION_METHODS
     void check_inert(bool retained = true) const {
         check(!lease && !drag && !held_button && held_keys.empty() && !keyboard_focus &&
@@ -122,7 +132,7 @@ int main() {
     for (bool session_fault : {true, false}) {
         for (int path = 0; path < 3; ++path) {
             Lane l;
-            if (session_fault) l.session = false; else l.layout = false;
+            if (session_fault) l.session = false; else { l.layout = false; l.make_layout_sensitive(); }
             if (path == 0) l.guard_targets();
             if (path == 1) l.target_refusal(*l.lease);
             if (path == 2) l.action_refusal(*l.lease);
@@ -164,5 +174,18 @@ int main() {
         }
         l.guard_targets(); l.check_inert(false);
     }
+    // A desktop-driven cancellation names itself to the bound client's next
+    // action; an explicit Stop/Cancel and unbound clients keep stale_target.
+    { Lane l; l.cancel_authority("foreground_interrupted", false, true);
+      check(l.clients.front()->token.empty() && l.clients.front()->cancelled_by == "foreground_interrupted",
+            "user interruption was not reported to the bound client");
+      l.cancel_authority("foreground_interrupted", false, true);
+      check(l.clients.front()->cancelled_by == "foreground_interrupted",
+            "a second cancellation lost the first reason");
+      l.invalidate(*l.clients.front());
+      check(l.clients.front()->cancelled_by.empty(), "invalidation kept a stale cancellation reason"); }
+    { Lane l; l.cancel_authority("stopped");
+      check(l.clients.front()->token.empty() && l.clients.front()->cancelled_by.empty(),
+            "explicit stop changed the stale_target refusal"); }
     std::cout << "production desktop fault policy tests passed\n";
 }

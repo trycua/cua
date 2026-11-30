@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Trusted standalone-daemon assembly for the Computer History preview.
 
 use std::{
@@ -28,7 +31,8 @@ pub struct DaemonLaunchState {
     pub capability_manifest: Option<String>,
     pub approve_capability_manifest: bool,
     pub no_permissions_gate: bool,
-    pub claude_code_compat: bool,
+    #[serde(default)]
+    pub no_automation_prompts: bool,
     pub grants: Vec<String>,
 }
 
@@ -47,7 +51,7 @@ pub fn configure_daemon_launch_state(
     capability_manifest: Option<&str>,
     approve_capability_manifest: bool,
     no_permissions_gate: bool,
-    claude_code_compat: bool,
+    no_automation_prompts: bool,
     grants: &[String],
 ) {
     let state = DAEMON_LAUNCH_STATE.get_or_init(|| Mutex::new(DaemonLaunchState::default()));
@@ -57,7 +61,7 @@ pub fn configure_daemon_launch_state(
         capability_manifest: capability_manifest.map(str::to_owned),
         approve_capability_manifest,
         no_permissions_gate,
-        claude_code_compat,
+        no_automation_prompts,
         grants: grants.to_vec(),
     };
 }
@@ -109,7 +113,7 @@ fn set_preview_admitted_preference_at(path: &Path, admitted: bool) -> anyhow::Re
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     }
     let temporary = root.join("admission.json.tmp");
     if temporary.exists() {
@@ -184,7 +188,7 @@ pub(crate) fn verify_history_cli_executable_path(path: &Path) -> anyhow::Result<
         if !is_exact_packaged_helper(path, &expected) {
             anyhow::bail!("history control peer is not the exact installed Cua Driver helper");
         }
-        return verify_installed_app_for_history();
+        verify_installed_app_for_history()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -422,41 +426,7 @@ pub fn register_host_tools(registry: &mut ToolRegistry) {
 }
 
 pub fn history_root() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        return home
-            .join("Library")
-            .join("Application Support")
-            .join(crate::bundle::state_namespace())
-            .join("computer-history");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let root = std::env::var_os("XDG_STATE_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".local/state"))
-            })
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        return root
-            .join(crate::bundle::state_namespace())
-            .join("computer-history");
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let root = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("C:/Temp"));
-        return root
-            .join(crate::bundle::state_namespace())
-            .join("computer-history");
-    }
+    crate::bundle::app_paths().history_root
 }
 
 fn platform_name() -> &'static str {
@@ -500,15 +470,6 @@ fn platform_application_identity_provider() -> std::sync::Arc<dyn ApplicationIde
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_root_is_namespace_specific() {
-        let root = history_root();
-        assert!(root.ends_with(format!(
-            "{}/computer-history",
-            crate::bundle::state_namespace()
-        )));
-    }
 
     #[test]
     fn admission_preference_roundtrips_and_rejects_malformed_state() {

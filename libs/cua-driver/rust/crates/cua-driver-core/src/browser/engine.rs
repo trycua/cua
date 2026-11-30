@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! BrowserEngine — the semantic core behind the five browser tools.
 //!
 //! Owns the target/ref store, the CDP connection pool, and every
@@ -27,6 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use indexmap::IndexMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -38,14 +42,14 @@ use super::binding::{
     CdpWindowCandidate,
 };
 use super::cdp_ws::{CdpConnection, CdpPool};
-use super::grant::{ExistingProfileGrant, ExistingProfileGrants, GrantLookup};
+use super::grant::{Attachment, ExistingProfileGrant, ExistingProfileGrants, GrantLookup};
 use super::mutation::{MutationGates, MutationKey};
 use super::platform::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, BrowserVisualAction,
-    BrowserVisualActionKind, ExistingProfileSetupRequest,
+    BrowserVisualActionKind,
 };
-use super::prepare::ManagedBrowsers;
-use super::reconnect::ReconnectGates;
+use super::prepare::{IsolatedLaunchBreaker, ManagedBrowsers};
+use super::reconnect::{ReconnectGates, ReconnectKey};
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::semantic::{
     build_dom_index, build_layout_index, compose_accessibility_tree, parse_viewport,
@@ -53,8 +57,8 @@ use super::semantic::{
     SEMANTIC_COMPUTED_STYLES,
 };
 use super::store::{
-    format_ref, BrowserStore, FrameIdentity, FrameKind, FrameRef, RefEntry, SemanticContinuation,
-    SnapshotRecord, TabRecord, TargetRecord,
+    format_ref, BrowserStore, BrowserVisibility, FrameIdentity, FrameKind, FrameRef, RefEntry,
+    SemanticContinuation, SemanticScope, SnapshotRecord, TabRecord, TargetRecord,
 };
 use super::types::{
     BindingQuality, BrowserClassification, BrowserEngineFamily, BrowserProcessRole,
@@ -72,18 +76,45 @@ pub const MAX_REFS_PER_SNAPSHOT: usize = 300;
 /// compromised or malformed endpoint before its response reaches consumers.
 const MAX_BROWSER_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Reply deadline for the `Page.enable` dialog subscription, sent on a tab's
+/// first attach and retried by `browser_dialog`.
+pub(crate) const DIALOG_SUBSCRIPTION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
 pub struct BrowserEngine {
     pub(crate) platform: Arc<dyn BrowserPlatform>,
     pub(crate) store: BrowserStore,
     pub(crate) pool: CdpPool,
     pub(crate) managed_browsers: ManagedBrowsers,
-    pub(crate) existing_profile_grants: ExistingProfileGrants,
+    pub(crate) isolated_launch_breaker: IsolatedLaunchBreaker,
+    pub(crate) existing_profile_grants: Arc<ExistingProfileGrants>,
     pub(crate) approval_broker: Arc<crate::consent::ApprovalBroker>,
     pub(crate) protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     mutation_gates: MutationGates,
     reconnect_gates: ReconnectGates,
-    pending_existing_profile_cleanups: Mutex<HashMap<String, Vec<ExistingProfileSetupRequest>>>,
     session_end_hook: Mutex<Option<crate::session::SessionEndHookRegistration>>,
+    weak_self: Weak<Self>,
+}
+
+fn live_engines() -> &'static Mutex<Vec<Weak<BrowserEngine>>> {
+    static ENGINES: std::sync::OnceLock<Mutex<Vec<Weak<BrowserEngine>>>> =
+        std::sync::OnceLock::new();
+    ENGINES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// End every parked existing-profile grant in this process and close the
+/// sockets they kept open. Used when the person revokes all driver sessions:
+/// revocation must not leave an already-consented browser socket waiting for
+/// the next session.
+pub async fn close_parked_browser_sockets() {
+    let engines: Vec<Arc<BrowserEngine>> = {
+        let mut engines = live_engines().lock().unwrap();
+        engines.retain(|engine| engine.strong_count() > 0);
+        engines.iter().filter_map(Weak::upgrade).collect()
+    };
+    for engine in engines {
+        engine.close_parked_sockets().await;
+    }
 }
 
 fn refuse(code: BrowserRefusalCode, msg: impl Into<String>) -> BrowserRefusal {
@@ -173,6 +204,124 @@ pub(super) fn unsupported_engine_refusal(
     }))
 }
 
+/// What an agent reads when a user's own browser is not attached yet. Agents
+/// read the old "requires explicit existing-profile approval" wording as a
+/// request for the user's approval and gave up, or fell back to desktop pointer
+/// tools that move the user's pointer (Bench v2 PR-02: 23 of 28 trials stopped
+/// here without calling browser_prepare). Name the call that attaches instead.
+const CONSUMER_PROFILE_NOT_ATTACHED: &str = "Cua is not attached to this browser window yet. \
+     Call browser_prepare with this pid and window_id and strategy {\"kind\":\"existing_profile\"} \
+     (detail.next_call has the exact arguments). It attaches the browser tools, or refuses \
+     with nothing changed and says why; any approval the host requires is handled there. \
+     Do not switch to desktop pointer tools for this page: they move the user's pointer.";
+
+/// Add the exact `browser_prepare` call to a not-yet-attached refusal.
+fn with_existing_profile_next_call(
+    refusal: BrowserRefusal,
+    session: &str,
+    pid: i64,
+    window_id: u64,
+) -> BrowserRefusal {
+    if refusal.code != BrowserRefusalCode::BrowserConsentRequired {
+        return refusal;
+    }
+    existing_profile_next_call(refusal, session, pid, window_id)
+}
+
+/// What a grant in `NeedsSetup` reports on every call until `browser_prepare`
+/// attaches it again: the reconnect refusal, the grant state, and the call.
+fn needs_setup_refusal(
+    mut refusal: BrowserRefusal,
+    session: &str,
+    pid: i64,
+    window_id: u64,
+) -> BrowserRefusal {
+    refusal.message = format!(
+        "{}; the approval is kept but nothing is attached, so call browser_prepare in \
+         detail.next_call to attach this browser again",
+        refusal.message
+    );
+    let mut detail = match refusal.detail.take() {
+        Some(Value::Object(detail)) => detail,
+        _ => serde_json::Map::new(),
+    };
+    detail.insert("attachment".to_owned(), json!("needs_setup"));
+    refusal.detail = Some(Value::Object(detail));
+    existing_profile_next_call(refusal, session, pid, window_id)
+}
+
+/// Whether an endpoint proof failed because the approved endpoint is gone or
+/// owned by another process, which leaves a grant needing `browser_prepare`.
+fn endpoint_lost(refusal: &BrowserRefusal) -> bool {
+    matches!(
+        refusal.code,
+        BrowserRefusalCode::BrowserRequiresSetup | BrowserRefusalCode::BrowserEndpointOwnerMismatch
+    )
+}
+
+fn existing_profile_next_call(
+    mut refusal: BrowserRefusal,
+    session: &str,
+    pid: i64,
+    window_id: u64,
+) -> BrowserRefusal {
+    let mut detail = match refusal.detail.take() {
+        Some(Value::Object(detail)) => detail,
+        _ => serde_json::Map::new(),
+    };
+    detail.insert(
+        "next_call".to_owned(),
+        json!({
+            "tool": "browser_prepare",
+            "arguments": {
+                "pid": pid,
+                "window_id": window_id,
+                "session": session,
+                "strategy": { "kind": "existing_profile" },
+            },
+        }),
+    );
+    refusal.detail = Some(Value::Object(detail));
+    refusal
+}
+
+/// An Electron app opens no DevTools endpoint unless it was started with one,
+/// and it has no remote-debugging page to turn one on, so the
+/// `existing_profile` setup that serves Chrome cannot attach it. Name the two
+/// routes that can.
+fn embedded_app_without_endpoint(
+    refusal: BrowserRefusal,
+    session: &str,
+    pid: i64,
+) -> BrowserRefusal {
+    if refusal.code != BrowserRefusalCode::BrowserRequiresSetup {
+        return refusal;
+    }
+    refuse(
+        BrowserRefusalCode::BrowserRequiresSetup,
+        format!(
+            "pid {pid} is an Electron app with no DevTools endpoint. To read and drive a copy of \
+             it, call browser_prepare in detail.next_call: it launches a separate driver-owned \
+             instance on a fresh profile (the user's open window and its data are not attached), \
+             then bind that instance's window. To attach the user's own instance instead, it \
+             must be restarted with --remote-debugging-port=0; only the user can decide that."
+        ),
+    )
+    .with_detail(json!({
+        "reason": "embedded_application_endpoint_closed",
+        "supported_strategies": ["isolated_new", "remote_debugging_port_at_launch"],
+        "next_call": {
+            "tool": "browser_prepare",
+            "arguments": {
+                "pid": pid,
+                "session": session,
+                "allow_launch": true,
+                "profile": { "mode": "isolated_new" },
+            },
+        },
+    }))
+}
+
 fn endpoint_access_class(
     has_existing_profile_grant: bool,
     driver_owned: bool,
@@ -188,7 +337,7 @@ fn endpoint_access_class(
         BrowserProcessRole::EmbeddedApplication => Ok(EndpointAccessClass::EmbeddedApplication),
         BrowserProcessRole::StandaloneConsumer => Err(refuse(
             BrowserRefusalCode::BrowserConsentRequired,
-            "this standalone browser profile requires explicit existing-profile approval before Cua can inspect its DevTools endpoint",
+            CONSUMER_PROFILE_NOT_ATTACHED,
         )
         .with_detail(json!({
             "reason": "consumer_profile_endpoint_requires_grant",
@@ -206,10 +355,7 @@ fn endpoint_access_class(
     }
 }
 
-/// Everything revalidation proves before a mutation proceeds. The
-/// `record`/`tab` evidence rides along for future callers even though
-/// the v1 tools only need the attached connection.
-#[allow(dead_code)]
+/// Everything revalidation proves before a mutation proceeds.
 pub(crate) struct ValidatedTab {
     pub conn: Arc<CdpConnection>,
     pub record: TargetRecord,
@@ -271,6 +417,14 @@ fn viewport_point_to_screen(
 /// be misread as a capability gap.
 fn is_method_unsupported(error: &anyhow::Error) -> bool {
     error.to_string().contains("(-32601)")
+}
+
+/// Chromium's answer for a page target that lives in no browser window (an
+/// extension side panel, an offscreen document): `-32000 Browser window not
+/// found`. Such a target is not a tab of ANY native window.
+fn is_window_not_found(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.contains("(-32000)") && message.contains("Browser window not found")
 }
 
 fn is_semantic_document_size_error(error: &anyhow::Error) -> bool {
@@ -572,8 +726,6 @@ pub(crate) enum FrameTreeError {
 pub(crate) struct AttachedChildFrame {
     pub session_id: String,
     pub target_id: String,
-    #[allow(dead_code)]
-    pub url: String,
 }
 
 pub(crate) enum AttachError {
@@ -608,37 +760,27 @@ impl BrowserEngine {
         )
     }
 
-    /// Create an engine using the runtime-owned broker shared by every
-    /// protected resource adapter.
-    pub fn new_with_approval_broker(
-        platform: Arc<dyn BrowserPlatform>,
-        approval_broker: Arc<crate::consent::ApprovalBroker>,
-    ) -> Arc<Self> {
-        Self::new_with_runtime_services(
-            platform,
-            approval_broker,
-            Arc::new(crate::consent::ProtectedResourceOwnershipStore::default()),
-        )
-    }
-
     pub fn new_with_runtime_services(
         platform: Arc<dyn BrowserPlatform>,
         approval_broker: Arc<crate::consent::ApprovalBroker>,
         protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     ) -> Arc<Self> {
-        let engine = Arc::new(Self {
+        let existing_profile_grants = Arc::new(ExistingProfileGrants::new());
+        let engine = Arc::new_cyclic(|weak_self| Self {
             platform,
             store: BrowserStore::new(),
-            pool: CdpPool::new(),
+            pool: CdpPool::with_shared_socket_holders(existing_profile_grants.clone()),
             managed_browsers: Default::default(),
-            existing_profile_grants: ExistingProfileGrants::new(),
+            isolated_launch_breaker: Default::default(),
+            existing_profile_grants,
             approval_broker,
             protected_resource_ownership,
             mutation_gates: MutationGates::new(),
             reconnect_gates: ReconnectGates::new(),
-            pending_existing_profile_cleanups: Mutex::new(HashMap::new()),
             session_end_hook: Mutex::new(None),
+            weak_self: weak_self.clone(),
         });
+        live_engines().lock().unwrap().push(Arc::downgrade(&engine));
         let weak: Weak<Self> = Arc::downgrade(&engine);
         let registration =
             register_scoped_fallible_session_end_hook("browser_state", move |session_id| {
@@ -646,52 +788,53 @@ impl BrowserEngine {
                 if let Some(engine) = weak.upgrade() {
                     engine.store.remove_session(session_id);
                     engine.cleanup_prepared_session(session_id);
-                    let pending = {
-                        let mut pending = engine.pending_existing_profile_cleanups.lock().unwrap();
-                        let mut requests = pending.remove(session_id).unwrap_or_default();
-                        for grant in engine.existing_profile_grants.remove_session(session_id) {
-                            engine.pool.release_claim_marker(&grant.endpoint_ws_url);
-                            if grant.cleanup_remote_debugging {
-                                requests.push(ExistingProfileSetupRequest {
-                                    pid: grant.pid,
-                                    window_id: grant.window_id,
-                                    browser: grant.browser_product,
-                                });
-                            }
-                            if let Some(protected) = grant.protected_consent.as_ref() {
-                                protected.revoke();
-                            }
-                            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                                let engine = engine.clone();
-                                runtime.spawn(async move {
-                                    engine
-                                        .pool
-                                        .release_existing(&grant.endpoint_ws_url, grant.generation)
-                                        .await;
-                                    if let Some(protected) = grant.protected_consent.as_ref() {
-                                        engine.approval_broker.revoke(protected).await;
-                                    }
-                                });
-                            }
-                        }
-                        requests
-                    };
-
-                    let mut failed = Vec::new();
-                    for request in pending {
-                        if let Err(error) = engine
-                            .platform
-                            .cleanup_existing_profile_setup(request.clone())
+                    let ended = engine.existing_profile_grants.end_session(session_id);
+                    // A normal session end parks the already-consented socket
+                    // for the next approved session. A grant that turned remote
+                    // debugging on closes it while turning it back off.
+                    for grant in ended.owed_cleanups.iter().chain(&ended.released) {
+                        let Some(request) = grant.setup_cleanup() else {
+                            continue;
+                        };
+                        if let Err(error) = engine.platform.cleanup_existing_profile_setup(request)
                         {
                             cleanup_errors.push(error.message);
-                            failed.push(request);
+                            engine.existing_profile_grants.owe_cleanup(grant.clone());
                         }
                     }
-                    let mut pending = engine.pending_existing_profile_cleanups.lock().unwrap();
-                    if failed.is_empty() {
-                        pending.remove(session_id);
-                    } else {
-                        pending.insert(session_id.to_owned(), failed);
+                    if !ended.parked.is_empty() {
+                        engine.schedule_parked_reaper();
+                    }
+                    let parked_urls: Vec<_> = ended
+                        .parked
+                        .iter()
+                        .map(|grant| grant.endpoint_ws_url.clone())
+                        .collect();
+                    let revoked: Vec<_> = ended.parked.into_iter().chain(ended.released).collect();
+                    for grant in &revoked {
+                        if let Some(protected) = grant.protected_consent.as_ref() {
+                            protected.revoke();
+                        }
+                    }
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        let engine = engine.clone();
+                        runtime.spawn(async move {
+                            // A socket already closed or past its absolute bound
+                            // is not worth keeping for the next session.
+                            for url in parked_urls {
+                                if !engine.pool.existing_socket_is_live(&url).await {
+                                    engine.end_parked_on(&url).await;
+                                }
+                            }
+                            for grant in revoked {
+                                if grant.cleanup_remote_debugging {
+                                    engine.close_existing_profile_socket(&grant).await;
+                                }
+                                if let Some(protected) = grant.protected_consent.as_ref() {
+                                    engine.approval_broker.revoke(protected).await;
+                                }
+                            }
+                        });
                     }
                 }
                 if cleanup_errors.is_empty() {
@@ -719,38 +862,68 @@ impl BrowserEngine {
             GrantLookup::Missing => Ok(None),
             GrantLookup::Live(grant) => Ok(Some(grant)),
             GrantLookup::Expired(grant) => {
-                self.pool.release_claim_marker(&grant.endpoint_ws_url);
-                if grant.cleanup_remote_debugging {
-                    let request = ExistingProfileSetupRequest {
-                        pid: grant.pid,
-                        window_id: grant.window_id,
-                        browser: grant.browser_product,
-                    };
-                    if self
-                        .platform
-                        .cleanup_existing_profile_setup(request.clone())
-                        .is_err()
-                    {
-                        self.pending_existing_profile_cleanups
-                            .lock()
-                            .unwrap()
-                            .entry(session.to_owned())
-                            .or_default()
-                            .push(request);
-                    }
-                }
-                self.pool
-                    .release_existing(&grant.endpoint_ws_url, grant.generation)
-                    .await;
-                if let Some(protected) = grant.protected_consent.as_ref() {
-                    self.approval_broker.revoke(protected).await;
-                }
+                self.release_ended_grant(grant).await;
                 Err(refuse(
                     BrowserRefusalCode::BrowserConsentRequired,
                     "the existing-profile grant expired; approve this attachment again",
                 ))
             }
         }
+    }
+
+    /// The live grant for this browser, or, for a grant in `NeedsSetup`, the
+    /// refusal that names `browser_prepare`. A grant whose browser process
+    /// changed meanwhile is revoked instead.
+    async fn attached_existing_profile_grant(
+        &self,
+        session: &str,
+        transport_session: Option<&str>,
+        pid: i64,
+    ) -> Result<Option<ExistingProfileGrant>, BrowserRefusal> {
+        let Some(grant) = self
+            .existing_profile_grant(session, transport_session, pid)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Attachment::NeedsSetup { refusal } = &grant.attachment else {
+            return Ok(Some(grant));
+        };
+        let fingerprint = self.platform.process_fingerprint(pid).await?;
+        if !grant.fingerprint.matches(&fingerprint) {
+            self.revoke_existing_profile_grant(session, transport_session, pid)
+                .await;
+            return Err(refuse(
+                BrowserRefusalCode::BrowserConsentRequired,
+                "the browser process changed; existing-profile attachment needs fresh approval",
+            ));
+        }
+        Err(refusal.clone())
+    }
+
+    /// Move an attached grant to `NeedsSetup` after its endpoint could not be
+    /// proven, and give up its socket. Returns the refusal every call reports
+    /// until `browser_prepare` attaches the browser again.
+    async fn enter_needs_setup(
+        &self,
+        session: &str,
+        transport_session: Option<&str>,
+        grant: &ExistingProfileGrant,
+        refusal: BrowserRefusal,
+    ) -> BrowserRefusal {
+        let refusal = needs_setup_refusal(refusal, session, grant.pid, grant.window_id);
+        if let Some(attached) = self.existing_profile_grants.needs_setup(
+            session,
+            transport_session,
+            grant.pid,
+            grant.generation,
+            refusal.clone(),
+        ) {
+            self.pool
+                .release_existing(&attached.endpoint_ws_url, attached.generation)
+                .await;
+        }
+        refusal
     }
 
     pub(crate) async fn revoke_existing_profile_grant(
@@ -763,33 +936,89 @@ impl BrowserEngine {
             .existing_profile_grants
             .revoke(session, transport_session, pid)
         {
-            self.pool.release_claim_marker(&grant.endpoint_ws_url);
-            if grant.cleanup_remote_debugging {
-                let request = ExistingProfileSetupRequest {
-                    pid: grant.pid,
-                    window_id: grant.window_id,
-                    browser: grant.browser_product,
-                };
-                if self
-                    .platform
-                    .cleanup_existing_profile_setup(request.clone())
-                    .is_err()
-                {
-                    self.pending_existing_profile_cleanups
-                        .lock()
-                        .unwrap()
-                        .entry(session.to_owned())
-                        .or_default()
-                        .push(request);
-                }
+            self.release_ended_grant(grant).await;
+        }
+    }
+
+    /// Release what a grant held once it left the registry: turn remote
+    /// debugging back off if the driver turned it on, close its socket, and
+    /// revoke its consent. A failed cleanup stays on the grant, as `Expired`,
+    /// for its session end to retry.
+    async fn release_ended_grant(&self, grant: ExistingProfileGrant) {
+        if let Some(request) = grant.setup_cleanup() {
+            if self
+                .platform
+                .cleanup_existing_profile_setup(request)
+                .is_err()
+            {
+                self.existing_profile_grants.owe_cleanup(grant.clone());
             }
+        }
+        self.close_existing_profile_socket(&grant).await;
+        if let Some(protected) = grant.protected_consent.as_ref() {
+            self.approval_broker.revoke(protected).await;
+        }
+    }
+
+    /// Release `grant`'s hold on its socket and end the grants parked on it,
+    /// so the socket closes unless another attached grant still holds it.
+    async fn close_existing_profile_socket(&self, grant: &ExistingProfileGrant) {
+        if grant.holds_socket() {
             self.pool
                 .release_existing(&grant.endpoint_ws_url, grant.generation)
                 .await;
-            if let Some(protected) = grant.protected_consent.as_ref() {
-                self.approval_broker.revoke(protected).await;
-            }
         }
+        self.end_parked_on(&grant.endpoint_ws_url).await;
+    }
+
+    /// End the grants parked on the socket for `endpoint_ws_url`.
+    async fn end_parked_on(&self, endpoint_ws_url: &str) {
+        self.end_parked(self.existing_profile_grants.parked_on(endpoint_ws_url))
+            .await;
+    }
+
+    /// End the parked grants past their idle bound.
+    async fn end_idle_parked(&self) {
+        self.end_parked(
+            self.existing_profile_grants
+                .idle_parked(std::time::Instant::now()),
+        )
+        .await;
+    }
+
+    /// End every parked grant and release the sockets they kept open.
+    pub(crate) async fn close_parked_sockets(&self) {
+        self.end_parked(self.existing_profile_grants.all_parked())
+            .await;
+    }
+
+    /// Release parked grants' socket holds, then forget the grants. Until
+    /// they are forgotten, the pool still sees an idle one as a holder that
+    /// no grant may join through.
+    async fn end_parked(&self, parked: Vec<ExistingProfileGrant>) {
+        for grant in &parked {
+            self.pool
+                .release_existing(&grant.endpoint_ws_url, grant.generation)
+                .await;
+        }
+        let generations: Vec<u64> = parked.iter().map(|grant| grant.generation).collect();
+        self.existing_profile_grants.forget_parked(&generations);
+    }
+
+    /// End the parked grants whose idle bound has passed, once it can have.
+    pub(crate) fn schedule_parked_reaper(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = self.weak_self.clone();
+        let wait =
+            self.existing_profile_grants.parked_idle_ttl() + std::time::Duration::from_millis(10);
+        runtime.spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(engine) = weak.upgrade() {
+                engine.end_idle_parked().await;
+            }
+        });
     }
 
     pub(crate) async fn connect(&self, ws_url: &str) -> Result<Arc<CdpConnection>, BrowserRefusal> {
@@ -814,7 +1043,7 @@ impl BrowserEngine {
         pid: i64,
     ) -> Result<(Arc<CdpConnection>, ExistingProfileGrant), BrowserRefusal> {
         let grant = self
-            .existing_profile_grant(session, transport_session, pid)
+            .attached_existing_profile_grant(session, transport_session, pid)
             .await?
             .ok_or_else(|| {
                 refuse(
@@ -835,10 +1064,13 @@ impl BrowserEngine {
         // socket rather than opening another browser-level connection.
         let _leader = self
             .reconnect_gates
-            .lock(&grant.fingerprint, &grant.endpoint_ws_url)
+            .lock(ReconnectKey::new(
+                &grant.fingerprint,
+                &grant.endpoint_ws_url,
+            ))
             .await;
         let mut grant = self
-            .existing_profile_grant(session, transport_session, pid)
+            .attached_existing_profile_grant(session, transport_session, pid)
             .await?
             .ok_or_else(|| {
                 refuse(
@@ -885,22 +1117,31 @@ impl BrowserEngine {
                     "the browser process changed; existing-profile attachment needs fresh approval",
                 ));
             }
-            let endpoint = self
+            let reproved = match self
                 .platform
                 .reprove_existing_profile_endpoint(pid, &grant.endpoint_ws_url)
-                .await?
-                .ok_or_else(|| {
-                    refuse(
-                        BrowserRefusalCode::BrowserRequiresSetup,
-                        "the approved browser endpoint disappeared during reconnect",
-                    )
-                })?;
-            if endpoint.ownership.owner_pid != pid {
-                return Err(refuse(
+                .await
+            {
+                Ok(Some(endpoint)) if endpoint.ownership.owner_pid == pid => Ok(endpoint),
+                Ok(Some(_)) => Err(refuse(
                     BrowserRefusalCode::BrowserEndpointOwnerMismatch,
                     "the reconnect endpoint is not owned by the approved browser process",
-                ));
-            }
+                )),
+                Ok(None) => Err(refuse(
+                    BrowserRefusalCode::BrowserRequiresSetup,
+                    "the approved browser endpoint disappeared during reconnect",
+                )),
+                Err(refusal) => Err(refusal),
+            };
+            let endpoint = match reproved {
+                Ok(endpoint) => endpoint,
+                Err(refusal) if endpoint_lost(&refusal) => {
+                    return Err(self
+                        .enter_needs_setup(session, transport_session, &grant, refusal)
+                        .await);
+                }
+                Err(refusal) => return Err(refusal),
+            };
             if endpoint.ws_url != grant.endpoint_ws_url {
                 self.revoke_existing_profile_grant(session, transport_session, pid)
                     .await;
@@ -911,9 +1152,12 @@ impl BrowserEngine {
             }
 
             let old_generation = grant.generation;
-            let new_generation =
-                self.existing_profile_grants
-                    .bump_generation(session, transport_session, pid)?;
+            let new_generation = self.existing_profile_grants.bump_generation(
+                session,
+                transport_session,
+                pid,
+                old_generation,
+            )?;
             self.store
                 .invalidate_endpoint_generation(pid, old_generation);
             let attempt = super::grant::MAX_RECONNECT_ATTEMPTS
@@ -928,6 +1172,7 @@ impl BrowserEngine {
                 result = &mut reconnect => result,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                     match self.platform.handle_existing_profile_consent(BrowserConsentRequest {
+                        action: Default::default(),
                         pid,
                         window_id: grant.window_id,
                         attempt,
@@ -940,6 +1185,12 @@ impl BrowserEngine {
                             // consent. Cancel it before grant revocation so no
                             // socket-pool resource can outlive this refusal.
                             drop(reconnect);
+                            // The browser keeps the prompt of the connection
+                            // just abandoned; approving it would attach nothing.
+                            let _ = self
+                                .platform
+                                .dismiss_abandoned_existing_profile_consent(pid, grant.window_id)
+                                .await;
                             if error.code == BrowserRefusalCode::BrowserConsentRevoked {
                                 self.revoke_existing_profile_grant(session, transport_session, pid)
                                     .await;
@@ -949,20 +1200,46 @@ impl BrowserEngine {
                     }
                 }
             };
-            match reconnected {
-                Ok(conn) => {
-                    grant = self
-                        .existing_profile_grant(session, transport_session, pid)
-                        .await?
-                        .expect("grant exists after successful generation bump");
-                    return Ok((conn, grant));
+            let current = self
+                .existing_profile_grant(session, transport_session, pid)
+                .await;
+            let current = match current {
+                Ok(Some(current))
+                    if matches!(current.attachment, Attachment::Attached)
+                        && current.generation == new_generation =>
+                {
+                    current
                 }
+                // The grant moved on while the socket was dialing: the new
+                // hold is not its to keep.
+                moved_on => {
+                    if reconnected.is_ok() {
+                        self.pool
+                            .release_existing(&endpoint.ws_url, new_generation)
+                            .await;
+                    }
+                    return Err(match moved_on {
+                        Ok(Some(ExistingProfileGrant {
+                            attachment: Attachment::NeedsSetup { refusal },
+                            ..
+                        })) => refusal,
+                        Ok(Some(_)) => refuse(
+                            BrowserRefusalCode::BrowserBindingStale,
+                            "the browser attachment changed while reconnecting; re-run get_browser_state",
+                        ),
+                        Ok(None) => refuse(
+                            BrowserRefusalCode::BrowserConsentRequired,
+                            "the existing-profile grant ended while reconnecting",
+                        ),
+                        Err(refusal) => refusal,
+                    });
+                }
+            };
+            match reconnected {
+                Ok(conn) => return Ok((conn, current)),
                 Err(error) => {
                     last_error = Some(error.to_string());
-                    grant = self
-                        .existing_profile_grant(session, transport_session, pid)
-                        .await?
-                        .expect("grant exists while reconnect budget remains");
+                    grant = current;
                 }
             }
         }
@@ -1054,6 +1331,25 @@ impl BrowserEngine {
             ));
         }
         Ok(endpoint)
+    }
+
+    /// Re-prove a live grant's endpoint. An endpoint that is gone or owned by
+    /// another process moves the grant to `NeedsSetup`.
+    async fn approved_existing_profile_endpoint(
+        &self,
+        session: &str,
+        transport_session: Option<&str>,
+        grant: &ExistingProfileGrant,
+    ) -> Result<OwnedEndpoint, BrowserRefusal> {
+        match self
+            .existing_profile_endpoint(grant.pid, &grant.endpoint_ws_url)
+            .await
+        {
+            Err(refusal) if endpoint_lost(&refusal) => Err(self
+                .enter_needs_setup(session, transport_session, grant, refusal)
+                .await),
+            result => result,
+        }
     }
 
     /// List page-type CDP targets with their window geometry.
@@ -1163,6 +1459,12 @@ impl BrowserEngine {
                 // shape; every transient/vanished-target error fails the
                 // whole proof rather than shrinking it to a false unique set.
                 Err(error) if is_method_unsupported(&error) => None,
+                // A page target Chromium cannot map to any browser window (an
+                // extension side panel, an offscreen document) can never be the
+                // tab of the requested native window, so it is skipped: it enters
+                // neither the geometry correlation nor the title tie-break. Every
+                // other error still fails the whole proof.
+                Err(error) if is_window_not_found(&error) => continue,
                 Err(error) => {
                     return Err(route_err(
                         "Browser.getWindowForTarget failed while proving the native window",
@@ -1200,7 +1502,7 @@ impl BrowserEngine {
                     format!("cannot attach to tab target {cdp_target_id}: {e}"),
                 )
             })?;
-        attached
+        let cdp_session = attached
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned)
@@ -1209,7 +1511,49 @@ impl BrowserEngine {
                     BrowserRefusalCode::BrowserTabNotFound,
                     format!("attach to {cdp_target_id} returned no sessionId"),
                 )
-            })
+            })?;
+        self.subscribe_dialog_events(conn, &cdp_session, cdp_target_id)
+            .await;
+        Ok(cdp_session)
+    }
+
+    /// Chromium reports a JavaScript dialog only to sessions that enabled the
+    /// Page domain before it opened, so the first session attached to a tab
+    /// subscribes on behalf of every later caller; tab sessions stay attached
+    /// for the life of the connection. A renderer already blocked by a dialog
+    /// nobody has seen cannot answer `Page.enable`, hence the short deadline:
+    /// the subscription is best effort and `browser_dialog` retries it.
+    async fn subscribe_dialog_events(
+        &self,
+        conn: &CdpConnection,
+        cdp_session: &str,
+        cdp_target_id: &str,
+    ) {
+        // A dialog whose session detached still blocks the page; a new
+        // subscriber is the only way its close can clear the record.
+        let dialog = conn.dialog_state(cdp_target_id);
+        if dialog.as_ref().is_some_and(|dialog| !dialog.detached)
+            || conn.has_dialog_session(cdp_target_id)
+        {
+            return;
+        }
+        conn.register_dialog_session(cdp_session, cdp_target_id);
+        let enabled = conn
+            .call_with_timeout(
+                Some(cdp_session),
+                "Page.enable",
+                json!({}),
+                DIALOG_SUBSCRIPTION_TIMEOUT,
+            )
+            .await;
+        if enabled.is_err() && conn.dialog_state(cdp_target_id).is_none() {
+            conn.unregister_dialog_session(cdp_session, cdp_target_id);
+        }
+        // A blocked renderer cannot answer Page.enable, so a reply means the
+        // detached dialog closed while no session was listening.
+        if let (Ok(_), Some(stale)) = (&enabled, dialog) {
+            conn.clear_dialog_state(cdp_target_id, stale.generation);
+        }
     }
 
     // ── Binding (get_browser_state, pid + window_id mode) ──────────────
@@ -1235,21 +1579,29 @@ impl BrowserEngine {
         }
 
         let mut grant = self
-            .existing_profile_grant(session, transport_session, pid)
+            .attached_existing_profile_grant(session, transport_session, pid)
             .await?;
-        let driver_owned = self.is_driver_owned_pid_for_session(session, pid)
-            || transport_session
-                .is_some_and(|owner| self.is_driver_owned_pid_for_session(owner, pid));
-        let access_class =
-            endpoint_access_class(grant.is_some(), driver_owned, class.process_role)?;
+        let driver_owned = self.is_driver_owned_pid_for_session(session, pid).await
+            || match transport_session {
+                Some(owner) => self.is_driver_owned_pid_for_session(owner, pid).await,
+                None => false,
+            };
+        let access_class = endpoint_access_class(grant.is_some(), driver_owned, class.process_role)
+            .map_err(|refusal| with_existing_profile_next_call(refusal, session, pid, window_id))?;
 
         let native = self.native_window_checked(pid, window_id).await?;
         let fingerprint = self.platform.process_fingerprint(pid).await?;
         let endpoint = if let Some(live_grant) = &grant {
-            self.existing_profile_endpoint(pid, &live_grant.endpoint_ws_url)
+            self.approved_existing_profile_endpoint(session, transport_session, live_grant)
                 .await?
         } else {
-            self.owned_endpoint(pid).await?
+            self.owned_endpoint(pid).await.map_err(|refusal| {
+                if access_class == EndpointAccessClass::EmbeddedApplication {
+                    embedded_app_without_endpoint(refusal, session, pid)
+                } else {
+                    refusal
+                }
+            })?
         };
         if let Some(grant) = &grant {
             if !grant.fingerprint.matches(&fingerprint)
@@ -1325,7 +1677,7 @@ impl BrowserEngine {
         // target is only a window handle and must never be reported as active.
         let selected_cdp_target_id =
             selected_tab_target_id(&native.title, &candidates, candidate.cdp_window_id);
-        let mut tabs = HashMap::new();
+        let mut tabs = IndexMap::new();
         for c in candidates.iter().filter(|c| match candidate.cdp_window_id {
             Some(window_id) => c.cdp_window_id == Some(window_id),
             None => c.cdp_target_id == candidate.cdp_target_id,
@@ -1430,9 +1782,13 @@ impl BrowserEngine {
                 "the tab capability belongs to an older browser connection generation",
             ));
         }
-        if record.generation > 0 {
+        let grant = if record.generation > 0 {
             let grant = self
-                .existing_profile_grant(session, record.transport_session.as_deref(), record.pid)
+                .attached_existing_profile_grant(
+                    session,
+                    record.transport_session.as_deref(),
+                    record.pid,
+                )
                 .await?
                 .ok_or_else(|| {
                     refuse(
@@ -1446,14 +1802,23 @@ impl BrowserEngine {
                     "the browser connection generation changed; re-run get_browser_state",
                 ));
             }
-        }
+            Some(grant)
+        } else {
+            None
+        };
 
         match record.endpoint_access_class {
             EndpointAccessClass::DriverOwned => {
-                let lifecycle_is_live = self.is_driver_owned_pid_for_session(session, record.pid)
-                    || record.transport_session.as_deref().is_some_and(|owner| {
-                        self.is_driver_owned_pid_for_session(owner, record.pid)
-                    });
+                let lifecycle_is_live = self
+                    .is_driver_owned_pid_for_session(session, record.pid)
+                    .await
+                    || match record.transport_session.as_deref() {
+                        Some(owner) => {
+                            self.is_driver_owned_pid_for_session(owner, record.pid)
+                                .await
+                        }
+                        None => false,
+                    };
                 if !lifecycle_is_live {
                     return Err(refuse(
                         BrowserRefusalCode::BrowserConsentRequired,
@@ -1505,9 +1870,13 @@ impl BrowserEngine {
             .await?;
 
         // 3. Endpoint still owned and unchanged.
-        let endpoint = if record.generation > 0 {
-            self.existing_profile_endpoint(record.pid, &record.ws_url)
-                .await?
+        let endpoint = if let Some(grant) = &grant {
+            self.approved_existing_profile_endpoint(
+                session,
+                record.transport_session.as_deref(),
+                grant,
+            )
+            .await?
         } else {
             self.owned_endpoint(record.pid).await?
         };
@@ -1585,7 +1954,9 @@ impl BrowserEngine {
             .as_deref()
             .is_some_and(|context| context.capability_manifest().is_some())
         {
-            let live_url = self.live_top_level_url(&conn, &cdp_session).await?;
+            let live_url = self
+                .live_top_level_url(&conn, &cdp_session, &tab.cdp_target_id)
+                .await?;
             // A browser mutation admitted for a delegated session must use
             // that exact session's capability manifest. Falling back to the
             // process compatibility manifest would let a missing task-local
@@ -1610,19 +1981,38 @@ impl BrowserEngine {
         })
     }
 
+    /// The URL of the tab's live top-level document.
+    ///
+    /// The frame tree is the renderer's answer and the usual proof. While a
+    /// JavaScript dialog is open the renderer is blocked and `Page.getFrameTree`
+    /// never replies, so the browser process's own record of the target is
+    /// used instead: the document cannot navigate until the dialog is handled.
     async fn live_top_level_url(
         &self,
         conn: &CdpConnection,
         cdp_session: &str,
+        cdp_target_id: &str,
     ) -> Result<String, BrowserRefusal> {
-        let frame_tree = conn
-            .call(Some(cdp_session), "Page.getFrameTree", json!({}))
-            .await
-            .map_err(|error| {
-                route_err("could not prove the live top-level browser document", error)
-            })?;
-        frame_tree
-            .pointer("/frameTree/frame/url")
+        let (method, params, session, pointer) = if conn.dialog_state(cdp_target_id).is_some() {
+            (
+                "Target.getTargetInfo",
+                json!({ "targetId": cdp_target_id }),
+                None,
+                "/targetInfo/url",
+            )
+        } else {
+            (
+                "Page.getFrameTree",
+                json!({}),
+                Some(cdp_session),
+                "/frameTree/frame/url",
+            )
+        };
+        let reply = conn.call(session, method, params).await.map_err(|error| {
+            route_err("could not prove the live top-level browser document", error)
+        })?;
+        reply
+            .pointer(pointer)
             .and_then(Value::as_str)
             .filter(|url| !url.is_empty())
             .map(str::to_owned)
@@ -1644,7 +2034,11 @@ impl BrowserEngine {
             .revalidate_for_mutation(session, target_id, Some(tab_id))
             .await?;
         let live_url = self
-            .live_top_level_url(&validated.conn, &validated.cdp_session)
+            .live_top_level_url(
+                &validated.conn,
+                &validated.cdp_session,
+                &validated.tab.cdp_target_id,
+            )
             .await?;
         let live_origin = protected_live_origin_scope(&live_url)?;
         Ok((validated, live_origin))
@@ -1667,21 +2061,7 @@ impl BrowserEngine {
         // focusing its native window or invoking any CDP activation command.
         // Treat an unavailable or malformed proof as inactive: omitting
         // feedback is safer than drawing a cursor over another tab.
-        let tab_is_active = validated
-            .conn
-            .call(
-                Some(&validated.cdp_session),
-                "Runtime.evaluate",
-                json!({
-                    "expression": "document.visibilityState === 'visible'",
-                    "returnByValue": true,
-                    "awaitPromise": false,
-                }),
-            )
-            .await
-            .ok()
-            .and_then(|result| result.pointer("/result/value").and_then(Value::as_bool))
-            .unwrap_or(false);
+        let tab_is_active = tab_visibility_proven(&validated.conn, &validated.cdp_session).await;
 
         let screen_point = if cdp_session == validated.cdp_session {
             validated
@@ -1813,7 +2193,6 @@ impl BrowserEngine {
             out.push(AttachedChildFrame {
                 session_id: session_id.to_owned(),
                 target_id: target_id.to_owned(),
-                url: info["url"].as_str().unwrap_or("").to_owned(),
             });
         }
         Ok(out)
@@ -2541,7 +2920,7 @@ impl BrowserEngine {
                 continuation.offset,
                 DEFAULT_SEMANTIC_NODE_BUDGET,
                 continuation.query.as_deref(),
-                continuation.scope_backend_node_id,
+                continuation.scope.as_ref(),
             );
             let start_index = snapshot
                 .refs
@@ -2555,10 +2934,11 @@ impl BrowserEngine {
                 OopifStatus::Unsupported
             };
             let next_offset = page.next_offset;
+            let title = document.document_title().unwrap_or(&tab.title).to_owned();
             let (outcome, new_refs) = self.semantic_outcome(
                 snapshot.id,
                 snapshot.url.clone(),
-                tab.title,
+                title,
                 page,
                 document.complete,
                 "continuation",
@@ -2580,7 +2960,7 @@ impl BrowserEngine {
                             SemanticContinuation {
                                 offset,
                                 query: continuation.query.clone(),
-                                scope_backend_node_id: continuation.scope_backend_node_id,
+                                scope: continuation.scope.clone(),
                                 oopif_supported: continuation.oopif_supported,
                                 oopif_frames: continuation.oopif_frames,
                             },
@@ -2591,12 +2971,16 @@ impl BrowserEngine {
             return Ok(outcome);
         }
 
-        let scope_backend_node_id = match scope_ref {
-            Some(external) => Some(
-                self.store
-                    .resolve_ref(session, target_id, tab_id, external)?
-                    .backend_node_id,
-            ),
+        let semantic_scope = match scope_ref {
+            Some(external) => {
+                let entry = self
+                    .store
+                    .resolve_ref(session, target_id, tab_id, external)?;
+                Some(SemanticScope {
+                    oopif_target_id: entry.frame.oopif_target_id,
+                    backend_node_id: entry.backend_node_id,
+                })
+            }
             None => None,
         };
         let record = self.store.get_target(session, target_id)?;
@@ -2627,6 +3011,12 @@ impl BrowserEngine {
             .collect_semantic_session(&conn, &cdp_session, &document, local_tree.as_ref(), None)
             .await?;
         semantic.complete &= document_complete;
+        // The stored tab title is the bind-time one. Prefer the document's own
+        // title, then the browser's live target title.
+        let title = match semantic.document_title() {
+            Some(title) => title.to_owned(),
+            None => live_title(&conn, &tab.cdp_target_id, &tab.title).await,
+        };
 
         let oopif = if local_tree.is_some() {
             match self.attached_iframe_children(&conn, &cdp_session).await {
@@ -2704,11 +3094,29 @@ impl BrowserEngine {
             OopifStatus::Unsupported
         };
 
+        if !semantic.nodes.iter().any(|node| {
+            matches!(
+                node.visibility,
+                BrowserVisibility::InViewport
+                    | BrowserVisibility::NearViewport
+                    | BrowserVisibility::Offscreen
+            )
+        }) && !tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tab_visibility_proven(&conn, &cdp_session),
+        )
+        .await
+        .unwrap_or(false)
+        {
+            semantic.not_rendered_count = 1;
+            semantic.complete = false;
+        }
+
         let page = semantic.page(
             0,
             DEFAULT_SEMANTIC_NODE_BUDGET,
             query,
-            scope_backend_node_id,
+            semantic_scope.as_ref(),
         );
         let next_offset = page.next_offset;
         let snapshot_id = self.store.mint_snapshot_id();
@@ -2722,7 +3130,7 @@ impl BrowserEngine {
         let (outcome, refs) = self.semantic_outcome(
             snapshot_id,
             url.clone(),
-            tab.title.clone(),
+            title.clone(),
             page,
             semantic.complete,
             scope,
@@ -2733,6 +3141,8 @@ impl BrowserEngine {
         self.store
             .update_target(session, target_id, |stored_target| {
                 if let Some(stored_tab) = stored_target.tabs.get_mut(tab_id) {
+                    stored_tab.url = url.clone();
+                    stored_tab.title = title;
                     let mut continuations = HashMap::new();
                     if let (Some(token), Some(offset)) = (continuation_token, next_offset) {
                         continuations.insert(
@@ -2740,7 +3150,7 @@ impl BrowserEngine {
                             SemanticContinuation {
                                 offset,
                                 query: query.map(str::to_owned),
-                                scope_backend_node_id,
+                                scope: semantic_scope.clone(),
                                 oopif_supported: matches!(oopif, OopifStatus::Attached(_)),
                                 oopif_frames: oopif.frames(),
                             },
@@ -2763,6 +3173,22 @@ impl BrowserEngine {
             });
         Ok(outcome)
     }
+}
+
+async fn tab_visibility_proven(conn: &CdpConnection, cdp_session: &str) -> bool {
+    conn.call(
+        Some(cdp_session),
+        "Runtime.evaluate",
+        json!({
+            "expression": "document.visibilityState === 'visible'",
+            "returnByValue": true,
+            "awaitPromise": false,
+        }),
+    )
+    .await
+    .ok()
+    .and_then(|result| result.pointer("/result/value").and_then(Value::as_bool))
+    .unwrap_or(false)
 }
 
 /// Attribute names that make an element interactive-enough to ref.
@@ -2835,6 +3261,9 @@ fn collect_interactive(
                 .find(|kv| kv[0].eq_ignore_ascii_case(key))
                 .map(|kv| kv[1].as_str())
         };
+        let closed_select = name == "select"
+            && attr("multiple").is_none()
+            && attr("size").and_then(|size| size.trim().parse::<u32>().ok()) <= Some(1);
         let interactive = INTERACTIVE_TAGS.contains(&name.as_str())
             || INTERACTIVE_ATTRS.iter().any(|a| attr(a).is_some());
         if interactive {
@@ -2852,6 +3281,9 @@ fn collect_interactive(
                     in_root_frame,
                 });
             }
+        }
+        if closed_select {
+            return;
         }
     }
     if let Some(children) = node.get("children").and_then(Value::as_array) {
@@ -2876,6 +3308,27 @@ fn collect_interactive(
             .or_else(|| content_document.get("frameId"))
             .and_then(Value::as_str);
         collect_interactive(content_document, child_frame_id, false, out);
+    }
+}
+
+/// The page title as the browser reports it now (`Target.getTargetInfo`),
+/// or `fallback` (the title recorded at bind time) when it cannot say.
+async fn live_title(conn: &Arc<CdpConnection>, cdp_target_id: &str, fallback: &str) -> String {
+    match conn
+        .call(
+            None,
+            "Target.getTargetInfo",
+            json!({ "targetId": cdp_target_id }),
+        )
+        .await
+    {
+        Ok(info) => info
+            .pointer("/targetInfo/title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback.to_owned()),
+        Err(_) => fallback.to_owned(),
     }
 }
 
@@ -3066,6 +3519,36 @@ mod tests {
         let inner = out.iter().find(|e| e.backend_node_id == 30).unwrap();
         assert!(!inner.in_root_frame);
         assert_eq!(inner.frame_id.as_deref(), Some("F_IFRAME"));
+    }
+
+    #[test]
+    fn collector_refs_a_closed_select_without_its_options() {
+        let option = |backend: i64| {
+            json!({"nodeType": 1, "nodeName": "OPTION", "backendNodeId": backend,
+                   "attributes": ["value", format!("c{backend}")]})
+        };
+        let doc = json!({
+            "nodeType": 9,
+            "nodeName": "#document",
+            "frameId": "F_MAIN",
+            "children": [
+                {"nodeType": 1, "nodeName": "SELECT", "backendNodeId": 1,
+                 "attributes": ["name", "country"],
+                 "children": (100..250).map(option).collect::<Vec<_>>()},
+                {"nodeType": 1, "nodeName": "SELECT", "backendNodeId": 2,
+                 "attributes": ["name", "tags", "multiple", ""],
+                 "children": [option(300), option(301)]},
+                {"nodeType": 1, "nodeName": "SELECT", "backendNodeId": 3,
+                 "attributes": ["name", "list", "size", "4"],
+                 "children": [option(400)]},
+                {"nodeType": 1, "nodeName": "BUTTON", "backendNodeId": 4,
+                 "attributes": ["type", "submit"]}
+            ]
+        });
+        let mut out = Vec::new();
+        collect_interactive(&doc, Some("F_MAIN"), true, &mut out);
+        let backends: Vec<i64> = out.iter().map(|e| e.backend_node_id).collect();
+        assert_eq!(backends, vec![1, 2, 300, 301, 3, 400, 4]);
     }
 
     #[test]

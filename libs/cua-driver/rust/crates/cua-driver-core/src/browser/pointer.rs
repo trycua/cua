@@ -666,9 +666,14 @@ impl BrowserPointerTool {
             detail["delivered_clicks"] = json!(1);
             detail["focus_emulation_restored"] = json!(cleanup.is_ok());
             refusal.detail = Some(detail);
+            let delivery = if request.foreground {
+                ActualDelivery::Foreground
+            } else {
+                ActualDelivery::Background
+            };
             return Ok(refusal
                 .to_tool_result()
-                .with_action_record(action.partial(1)));
+                .with_action_record(action.partial_via(1, delivery)));
         }
         if let Err(error) = cleanup {
             return Err(BrowserRefusal::new(

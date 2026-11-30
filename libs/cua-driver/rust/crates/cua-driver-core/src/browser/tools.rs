@@ -25,7 +25,9 @@ use crate::tool_args::ArgsExt;
 use super::action_outcome::BrowserAction;
 use super::cdp_ws::CdpConnection;
 use super::download::BrowserDownloadTool;
-use super::engine::{BrowserEngine, BrowserTabScreenshot, DIALOG_SUBSCRIPTION_TIMEOUT};
+use super::engine::{
+    BrowserEngine, BrowserTabScreenshot, ValidatedTab, DIALOG_SUBSCRIPTION_TIMEOUT,
+};
 use super::input::{confirm_ref_point, ref_point, refuse_in_focus_emulation, trusted_ref_point};
 use super::motion_policy::BrowserMotionPolicy;
 use super::platform::{
@@ -2133,18 +2135,43 @@ enum EnterDelivery {
 }
 
 /// Press Enter as a complete keyDown/char/keyUp sequence.
+///
+/// Watch mode is proven again before the keyDown and before the
+/// text-bearing char, since the page can navigate between them.
+/// `Ok(Some(refusal))` means watch mode paused it; when that happens after
+/// the keyDown, the keyUp is still sent so the key is released.
 async fn press_enter(
+    engine: &BrowserEngine,
+    validated: &ValidatedTab,
     conn: &CdpConnection,
     cdp: &str,
     delivery: &mut EnterDelivery,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<BrowserRefusal>> {
+    if let Err(refusal) = engine.enforce_watch_mode(validated, None).await {
+        return Ok(Some(refusal));
+    }
     *delivery = EnterDelivery::Uncertain;
-    for phase in ["keyDown", "char", "keyUp"] {
+    conn.call(
+        Some(cdp),
+        "Input.dispatchKeyEvent",
+        enter_key_event("keyDown"),
+    )
+    .await?;
+    if let Err(refusal) = engine.enforce_watch_mode(validated, None).await {
+        conn.call(
+            Some(cdp),
+            "Input.dispatchKeyEvent",
+            enter_key_event("keyUp"),
+        )
+        .await?;
+        return Ok(Some(refusal));
+    }
+    for phase in ["char", "keyUp"] {
         conn.call(Some(cdp), "Input.dispatchKeyEvent", enter_key_event(phase))
             .await?;
     }
     *delivery = EnterDelivery::Pressed;
-    Ok(())
+    Ok(None)
 }
 
 /// Put the element's entire content into the selection.
@@ -2525,6 +2552,8 @@ impl BrowserTypeTool {
         // insert, keystroke and Enter), since the page can navigate itself
         // between them. A pause after some input landed is a partial result.
         let mut paused = None;
+        // Whether a replace with empty text already deleted the old content.
+        let mut cleared = false;
         let (typed, delivered_chars) = if mode == "insert_text" {
             // Replacement and the trailing Enter are key-path input, which an
             // inactive tab drops without focus emulation.
@@ -2606,11 +2635,14 @@ impl BrowserTypeTool {
                     .await
             };
             let inserted = call.is_ok();
+            if inserted && replace && text.is_empty() && replaced_chars > 0 {
+                cleared = true;
+            }
             if inserted && submit_enter {
-                if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
-                    paused = Some(refusal);
-                } else if let Err(error) = press_enter(conn, cdp, &mut enter).await {
-                    call = Err(error);
+                match press_enter(&self.engine, &validated, conn, cdp, &mut enter).await {
+                    Ok(None) => {}
+                    Ok(Some(refusal)) => paused = Some(refusal),
+                    Err(error) => call = Err(error),
                 }
             }
             if emulate_focus {
@@ -2776,6 +2808,7 @@ impl BrowserTypeTool {
                         break;
                     }
                 }
+                cleared = paused.is_none() && result.is_ok();
             }
             for ch in text.chars() {
                 if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
@@ -2804,9 +2837,20 @@ impl BrowserTypeTool {
                 let down = conn
                     .call(Some(cdp), "Input.dispatchKeyEvent", down_params)
                     .await;
+                // The text-bearing char is its own event: prove the origin
+                // again before it, and still release the key on a pause.
+                let mut char_paused = None;
                 let character = if down.is_ok() {
-                    conn.call(Some(cdp), "Input.dispatchKeyEvent", char_params)
-                        .await
+                    match self.engine.enforce_watch_mode(&validated, None).await {
+                        Ok(()) => {
+                            conn.call(Some(cdp), "Input.dispatchKeyEvent", char_params)
+                                .await
+                        }
+                        Err(refusal) => {
+                            char_paused = Some(refusal);
+                            Ok(json!({}))
+                        }
+                    }
                 } else {
                     Ok(json!({}))
                 };
@@ -2817,14 +2861,18 @@ impl BrowserTypeTool {
                     result = Err(e);
                     break;
                 }
+                if let Some(refusal) = char_paused {
+                    paused = Some(refusal);
+                    break;
+                }
                 delivered += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
             if result.is_ok() && paused.is_none() && submit_enter {
-                if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
-                    paused = Some(refusal);
-                } else if let Err(error) = press_enter(conn, cdp, &mut enter).await {
-                    result = Err(error);
+                match press_enter(&self.engine, &validated, conn, cdp, &mut enter).await {
+                    Ok(None) => {}
+                    Ok(Some(refusal)) => paused = Some(refusal),
+                    Err(error) => result = Err(error),
                 }
             }
             if let Err(error) = conn
@@ -2847,9 +2895,14 @@ impl BrowserTypeTool {
             detail["requested_chars"] = json!(requested_chars);
             detail["delivered_chars"] = json!(delivered_chars);
             detail["enter_pressed"] = json!(enter_pressed);
+            detail["enter_uncertain"] = json!(enter == EnterDelivery::Uncertain);
+            detail["field_cleared"] = json!(cleared);
+            detail["replaced_chars"] = json!(replaced_chars);
             detail["focus_emulation_restored"] = json!(typed.is_ok());
             refusal.detail = Some(detail);
-            if delivered_count == 0 {
+            // Nothing changed the page only when no character landed, no
+            // content was cleared, and no Enter key event went out.
+            if delivered_count == 0 && !cleared && enter == EnterDelivery::NotSent {
                 return Err(refusal);
             }
             // A proven prefix landed before the pause: partly done.

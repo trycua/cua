@@ -287,12 +287,21 @@ pub(crate) async fn browser_resource_ownership(
     let runtime_session = crate::tool::current_dispatch_authorization_context()
         .map(|context| context.runtime_session_key(session))
         .unwrap_or_else(|| session.to_owned());
-    let pid = args.get("pid").and_then(Value::as_i64).or_else(|| {
-        args.get("target_id")
-            .and_then(Value::as_str)
-            .and_then(|target_id| engine.store.get_target(&runtime_session, target_id).ok())
-            .map(|target| target.pid)
-    });
+    // A bound target is the only evidence for its own browser: a caller's
+    // `pid` must never stand in for it. A bare `pid` names the browser only
+    // when no target is bound yet (the binding call itself).
+    let pid = match args
+        .get("target_id")
+        .and_then(Value::as_str)
+        .filter(|target_id| !target_id.is_empty())
+    {
+        Some(target_id) => engine
+            .store
+            .get_target(&runtime_session, target_id)
+            .ok()
+            .map(|target| target.pid),
+        None => args.get("pid").and_then(Value::as_i64),
+    };
     let Some(pid) = pid else {
         return ProtectedResourceOwnership::UserOwned;
     };
@@ -1577,7 +1586,7 @@ impl BrowserClickTool {
 
         // Ref path: re-prove the ref's frame/document identity and get
         // the session (tab or contained OOPIF child) its node lives in.
-        let (backend_node_id, frame_kind, cdp_session) = match &ext_ref {
+        let (backend_node_id, frame_kind, cdp_session, stored_submit) = match &ext_ref {
             Some(r) => {
                 let entry = self
                     .engine
@@ -1599,14 +1608,55 @@ impl BrowserClickTool {
                         &entry.frame,
                     )
                     .await?;
+                let stored_submit = Some((
+                    super::consequential_click::classify_ref(&entry)
+                        .submit_proof()
+                        .is_some(),
+                    entry.semantic,
+                ));
                 (
                     Some(entry.backend_node_id),
                     Some(entry.frame.kind.as_str()),
                     frame_session,
+                    stored_submit,
                 )
             }
-            None => (None, None, validated.cdp_session.clone()),
+            None => (None, None, validated.cdp_session.clone(), None),
         };
+
+        // Authorization classified the ref from its snapshot. A control that
+        // has since become a submit in place (Continue -> Submit) was not
+        // confirmed as one, so re-read it and refuse rather than click it as
+        // ordinary input.
+        if let (Some(backend), Some((false, semantic))) = (backend_node_id, stored_submit) {
+            let reference = ext_ref.as_deref().unwrap_or_default();
+            let live = validated
+                .conn
+                .call(
+                    Some(cdp_session.as_str()),
+                    "DOM.describeNode",
+                    json!({ "backendNodeId": backend, "depth": -1 }),
+                )
+                .await
+                .map_err(|error| {
+                    BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserRefStale,
+                        format!("could not re-read the control {reference} names: {error}; refresh with get_browser_state"),
+                    )
+                })?;
+            let node = live.get("node").cloned().unwrap_or(Value::Null);
+            if super::consequential_click::classify_live_node(&node, semantic)
+                .submit_proof()
+                .is_some()
+            {
+                return Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRefStale,
+                    format!(
+                        "the control {reference} names is now a submit control; refresh with get_browser_state so the click is confirmed as a submit"
+                    ),
+                ));
+            }
+        }
 
         let conn = &validated.conn;
         let cdp = cdp_session.as_str();

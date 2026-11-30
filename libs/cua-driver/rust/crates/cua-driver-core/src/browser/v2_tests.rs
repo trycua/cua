@@ -54,6 +54,9 @@ pub(super) struct FixtureState {
     oopif_supported: bool,
     oopif_present: bool,
     emit_rogue_attach: bool,
+    /// Live `DOM.describeNode` replies by backend node id; any other node
+    /// describes as a plain, nameless `DIV`.
+    live_nodes: std::collections::HashMap<i64, Value>,
     main_url: String,
     main_loader: String,
     iframe_loader: String,
@@ -168,6 +171,7 @@ impl Default for FixtureState {
             oopif_supported: true,
             oopif_present: true,
             emit_rogue_attach: false,
+            live_nodes: Default::default(),
             main_url: "https://fixture.test/".into(),
             windowless_targets: Vec::new(),
             sibling_tabs: Vec::new(),
@@ -695,6 +699,15 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             "DOM.describeNode" if is_tab && call.params["backendNodeId"] == 999 => {
                 MockReply::ok(json!({
                     "node": large_semantic_document(&st.semantic_html_style)["root"]["children"][0].clone()
+                }))
+            }
+            "DOM.describeNode" => {
+                let backend = call.params["backendNodeId"].as_i64().unwrap_or_default();
+                MockReply::ok(json!({
+                    "node": st.live_nodes.get(&backend).cloned().unwrap_or_else(|| json!({
+                        "nodeType": 1, "nodeName": "DIV", "backendNodeId": backend,
+                        "attributes": [],
+                    }))
                 }))
             }
             "DOM.getDocument" if is_oopif => MockReply::ok(oopif_document()),
@@ -3722,6 +3735,10 @@ fn relabel_main_button(f: &Fixture, target_id: &str, name: &str) {
                 for entry in snapshot.refs.values_mut() {
                     if entry.backend_node_id == 10 {
                         entry.label = Some(format!("aria-label={name} id=main-btn"));
+                        entry.dom_attributes = vec![
+                            ("aria-label".to_owned(), name.to_owned()),
+                            ("id".to_owned(), "main-btn".to_owned()),
+                        ];
                     }
                 }
             }
@@ -3783,6 +3800,89 @@ async fn click_attests_a_submit_only_from_the_driver_minted_ref() {
     });
     relabel_main_button(&f, &target, "Send");
     assert_eq!(tool.typed_consequential_action(&coordinates).await, None);
+}
+
+#[tokio::test]
+async fn a_control_that_became_a_submit_since_the_snapshot_is_not_clicked_as_input() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let reference = ref_of(&snap, "main", "main-btn");
+    relabel_main_button(&f, &target, "Continue");
+    let tool = BrowserClickTool::new(f.engine.clone());
+    let args = json!({
+        "target_id": target, "tab_id": tab, "ref": reference, "session": SESSION
+    });
+    let click = || tool.invoke(args.clone());
+
+    // The live control still matches its snapshot: the click runs.
+    f.state.lock().unwrap().live_nodes.insert(
+        10,
+        json!({ "nodeName": "BUTTON", "attributes": ["aria-label", "Continue", "id", "main-btn"] }),
+    );
+    let result = click().await;
+    assert_eq!(
+        structured(&result)["status"],
+        "ok",
+        "{}",
+        structured(&result)
+    );
+    let dispatched = recorded_calls(&f, "Input.dispatchMouseEvent").len();
+    assert!(dispatched > 0);
+
+    // The page relabelled it in place: refuse before any input.
+    f.state.lock().unwrap().live_nodes.insert(
+        10,
+        json!({ "nodeName": "BUTTON", "attributes": ["aria-label", "Submit", "id", "main-btn"] }),
+    );
+    let result = click().await;
+    assert_eq!(
+        structured(&result)["refusal"]["code"],
+        "browser_ref_stale",
+        "{}",
+        structured(&result)
+    );
+    assert_eq!(
+        recorded_calls(&f, "Input.dispatchMouseEvent").len(),
+        dispatched
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_ownership_comes_from_the_bound_target_not_a_caller_pid() {
+    use crate::tool::ProtectedResourceOwnership;
+
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    // The session also owns a driver-launched browser, pid 4242. The bound
+    // target is the user's browser, pid 1.
+    let mut stand_in = std::process::Command::new("sleep");
+    stand_in.arg("30");
+    std::os::unix::process::CommandExt::process_group(&mut stand_in, 0);
+    f.engine
+        .adopt_driver_owned_browser_for_test(SESSION, 4242, stand_in.spawn().unwrap())
+        .await;
+    let ownership = |args: Value| {
+        let engine = f.engine.clone();
+        async move { super::tools::browser_resource_ownership(&engine, &args).await }
+    };
+
+    // Naming the owned pid does not make the user's target driver-owned,
+    // so a submit on it cannot skip its confirmation.
+    assert_eq!(
+        ownership(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION, "pid": 4242
+        }))
+        .await,
+        ProtectedResourceOwnership::UserOwned
+    );
+    // The owned browser itself is still recognized by pid before binding.
+    assert_eq!(
+        ownership(json!({ "session": SESSION, "pid": 4242 })).await,
+        ProtectedResourceOwnership::DriverOwned
+    );
+    f.engine.cleanup_prepared_session(SESSION);
 }
 
 #[tokio::test]

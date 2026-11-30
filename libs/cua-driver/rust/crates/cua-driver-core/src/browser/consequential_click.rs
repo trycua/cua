@@ -43,20 +43,6 @@ pub(crate) const PAYMENT_LEXICON: &[&str] =
 /// Roles (semantic refs) and element names (DOM refs) of button controls.
 const BUTTON_ROLES: &[&str] = &["button"];
 
-/// DOM ref label attributes, in the order the snapshot writes them. Kept in
-/// step with the engine's label attribute list so a value containing spaces
-/// is split only at a known `key=` boundary.
-const DOM_LABEL_KEYS: &[&str] = &[
-    "aria-label",
-    "placeholder",
-    "name",
-    "id",
-    "type",
-    "value",
-    "href",
-    "role",
-];
-
 /// How a click target was proven to be a submit control.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SubmitProof {
@@ -107,16 +93,97 @@ impl ConsequentialClick {
 /// Classify the control a driver-minted ref names.
 pub(crate) fn classify_ref(entry: &RefEntry) -> ConsequentialClick {
     if entry.semantic {
-        let role = entry.node_name.to_ascii_lowercase();
-        if !BUTTON_ROLES.contains(&role.as_str()) {
-            return ConsequentialClick::NotConsequential;
-        }
-        return classify_name(entry.label.as_deref(), false);
+        classify_semantic(&entry.node_name, entry.label.as_deref())
+    } else {
+        classify_dom(&entry.node_name, &entry.dom_attributes)
     }
+}
 
-    let element = entry.node_name.to_ascii_lowercase();
-    let label = entry.label.as_deref().unwrap_or("");
-    let attr = |key: &str| dom_label_attr(label, key);
+/// Classify the live node `DOM.describeNode` (with its subtree) returns,
+/// using the same evidence the ref was classified from: attributes for a
+/// DOM ref, and role plus accessible name for a semantic ref. The live
+/// accessible name is approximated from `aria-label`, an input's value, or
+/// the node's text, and is not computed when `aria-labelledby` names
+/// another element.
+pub(crate) fn classify_live_node(node: &Value, semantic: bool) -> ConsequentialClick {
+    let element = node
+        .get("nodeName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let attributes: Vec<(String, String)> = node
+        .get("attributes")
+        .and_then(Value::as_array)
+        .map(|flat| {
+            flat.chunks_exact(2)
+                .filter_map(|pair| {
+                    Some((
+                        pair[0].as_str()?.to_ascii_lowercase(),
+                        pair[1].as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !semantic {
+        return classify_dom(&element, &attributes);
+    }
+    let attr = |key: &str| attribute(&attributes, key);
+    let input_type = attr("type").map(|value| value.trim().to_ascii_lowercase());
+    let role = match attr("role") {
+        Some(role) => role.trim().to_ascii_lowercase(),
+        None if element == "button" => "button".to_owned(),
+        None if element == "input"
+            && matches!(input_type.as_deref(), Some("submit" | "button" | "reset")) =>
+        {
+            "button".to_owned()
+        }
+        None => element.clone(),
+    };
+    let text;
+    let name = match attr("aria-label") {
+        Some(label) => Some(label),
+        None if attr("aria-labelledby").is_some() => return ConsequentialClick::Unprovable,
+        None if element == "input" => attr("value"),
+        None => {
+            let mut parts = Vec::new();
+            collect_text(node, &mut parts);
+            text = parts.join(" ");
+            Some(text.as_str())
+        }
+    };
+    classify_semantic(&role, name)
+}
+
+fn collect_text(node: &Value, out: &mut Vec<String>) {
+    if node.get("nodeType").and_then(Value::as_i64) == Some(3) {
+        if let Some(value) = node.get("nodeValue").and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    for child in node
+        .get("children")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        collect_text(child, out);
+    }
+}
+
+fn classify_semantic(role: &str, name: Option<&str>) -> ConsequentialClick {
+    if !BUTTON_ROLES.contains(&role.to_ascii_lowercase().as_str()) {
+        return ConsequentialClick::NotConsequential;
+    }
+    classify_name(name, false)
+}
+
+fn classify_dom(element: &str, attributes: &[(String, String)]) -> ConsequentialClick {
+    let element = element.to_ascii_lowercase();
+    let attr = |key: &str| attribute(attributes, key);
     let input_type = attr("type").map(|value| value.trim().to_ascii_lowercase());
     let typed_submit = input_type.as_deref() == Some("submit");
     let is_button = match element.as_str() {
@@ -139,6 +206,13 @@ pub(crate) fn classify_ref(entry: &RefEntry) -> ConsequentialClick {
         name,
         typed_submit && matches!(element.as_str(), "input" | "button"),
     )
+}
+
+fn attribute<'a>(attributes: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    attributes
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.as_str())
 }
 
 fn classify_name(name: Option<&str>, typed_submit: bool) -> ConsequentialClick {
@@ -175,37 +249,6 @@ fn tokens(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Read one attribute from a DOM ref label (`key=value key=value ...`).
-/// A value runs until the next known ` key=` boundary, so values may contain
-/// spaces.
-fn dom_label_attr<'a>(label: &'a str, key: &str) -> Option<&'a str> {
-    let starts = |at: usize| {
-        DOM_LABEL_KEYS.iter().find_map(|candidate| {
-            label[at..]
-                .starts_with(candidate)
-                .then(|| at + candidate.len())
-                .filter(|end| label[*end..].starts_with('='))
-                .map(|end| (*candidate, end + 1))
-        })
-    };
-    let boundaries: Vec<(usize, &str, usize)> = label
-        .char_indices()
-        .filter(|(at, _)| *at == 0 || label[..*at].ends_with(' '))
-        .filter_map(|(at, _)| starts(at).map(|(name, value)| (at, name, value)))
-        .collect();
-    boundaries
-        .iter()
-        .enumerate()
-        .find(|(_, (_, name, _))| *name == key)
-        .map(|(index, (_, _, value))| {
-            let end = boundaries
-                .get(index + 1)
-                .map(|(next, _, _)| next.saturating_sub(1))
-                .unwrap_or(label.len());
-            &label[*value..end.max(*value)]
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +259,7 @@ mod tests {
             backend_node_id: 1,
             node_name: role.into(),
             label: name.map(str::to_owned),
+            dom_attributes: Vec::new(),
             actions: vec![BrowserActionKind::Click],
             visibility: None,
             semantic: true,
@@ -223,11 +267,18 @@ mod tests {
         }
     }
 
-    fn dom(element: &str, label: &str) -> RefEntry {
+    fn dom(element: &str, attributes: &[(&str, &str)]) -> RefEntry {
+        let dom_attributes: Vec<(String, String)> = attributes
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        // The flattened display label is deliberately ambiguous here: the
+        // classifier must never read it.
         RefEntry {
             backend_node_id: 1,
             node_name: element.into(),
-            label: (!label.is_empty()).then(|| label.to_owned()),
+            label: Some("type=submit aria-label=Send".to_owned()),
+            dom_attributes,
             actions: Vec::new(),
             visibility: None,
             semantic: false,
@@ -294,11 +345,11 @@ mod tests {
             );
         }
         assert_eq!(
-            classify_ref(&dom("a", "href=/send")),
+            classify_ref(&dom("a", &[("href", "/send")])),
             ConsequentialClick::NotConsequential
         );
         assert_eq!(
-            classify_ref(&dom("input", "aria-label=Send type=text")),
+            classify_ref(&dom("input", &[("aria-label", "Send"), ("type", "text")])),
             ConsequentialClick::NotConsequential
         );
     }
@@ -324,7 +375,7 @@ mod tests {
         assert_eq!(class, ConsequentialClick::Unprovable);
         assert_eq!(class.submit_proof(), None);
         assert_eq!(
-            classify_ref(&dom("button", "id=main-btn")),
+            classify_ref(&dom("button", &[("id", "main-btn")])),
             ConsequentialClick::Unprovable
         );
     }
@@ -332,40 +383,95 @@ mod tests {
     #[test]
     fn dom_refs_prove_submit_by_name_or_by_submit_type() {
         assert_eq!(
-            classify_ref(&dom("button", "aria-label=Send now id=compose-send")),
+            classify_ref(&dom(
+                "button",
+                &[("aria-label", "Send now"), ("id", "compose-send")]
+            )),
             submit_token("send")
         );
         assert_eq!(
-            classify_ref(&dom("input", "type=submit value=Post comment")),
+            classify_ref(&dom(
+                "input",
+                &[("type", "submit"), ("value", "Post comment")]
+            )),
             submit_token("post")
         );
         // A nameless submit input is still proven by its type.
         assert_eq!(
-            classify_ref(&dom("input", "type=submit")),
+            classify_ref(&dom("input", &[("type", "submit")])),
             ConsequentialClick::Submit(SubmitProof::InputTypeSubmit)
         );
         assert_eq!(
-            classify_ref(&dom("button", "id=go type=submit")),
+            classify_ref(&dom("button", &[("id", "go"), ("type", "submit")])),
             ConsequentialClick::Submit(SubmitProof::InputTypeSubmit)
         );
         assert_eq!(
-            classify_ref(&dom("div", "aria-label=Send role=button")),
+            classify_ref(&dom("div", &[("aria-label", "Send"), ("role", "button")])),
             submit_token("send")
         );
         assert_eq!(
-            classify_ref(&dom("input", "type=submit value=Buy")),
+            classify_ref(&dom("input", &[("type", "submit"), ("value", "Buy")])),
             ConsequentialClick::CriticalPayment
         );
     }
 
     #[test]
-    fn dom_label_values_split_only_at_known_keys() {
-        let label = "aria-label=Send a=b now id=x type=submit";
-        assert_eq!(dom_label_attr(label, "aria-label"), Some("Send a=b now"));
-        assert_eq!(dom_label_attr(label, "id"), Some("x"));
-        assert_eq!(dom_label_attr(label, "type"), Some("submit"));
-        assert_eq!(dom_label_attr(label, "value"), None);
-        assert_eq!(dom_label_attr("", "type"), None);
+    fn attribute_like_text_in_a_value_is_not_attribute_evidence() {
+        // An id whose text reads like an attribute list proves nothing.
+        assert_eq!(
+            classify_ref(&dom("button", &[("id", "x type=submit aria-label=Send")])),
+            ConsequentialClick::Unprovable
+        );
+        assert_eq!(
+            classify_ref(&dom("button", &[("aria-label", "Cancel type=submit")])),
+            ConsequentialClick::NotConsequential
+        );
+    }
+
+    #[test]
+    fn a_live_node_is_classified_from_the_same_evidence_as_its_ref() {
+        let button = |attributes: Value, text: &str| {
+            json!({
+                "nodeName": "BUTTON",
+                "attributes": attributes,
+                "children": [{ "nodeType": 3, "nodeValue": text }],
+            })
+        };
+        // Semantic refs: role plus an approximated accessible name.
+        assert_eq!(
+            classify_live_node(&button(json!([]), " Submit "), true),
+            submit_token("submit")
+        );
+        assert_eq!(
+            classify_live_node(&button(json!([]), "Continue"), true),
+            ConsequentialClick::NotConsequential
+        );
+        assert_eq!(
+            classify_live_node(&button(json!(["aria-label", "Send"]), "Continue"), true),
+            submit_token("send")
+        );
+        assert_eq!(
+            classify_live_node(&button(json!(["aria-labelledby", "x"]), "Send"), true),
+            ConsequentialClick::Unprovable
+        );
+        assert_eq!(
+            classify_live_node(
+                &json!({ "nodeName": "A", "attributes": [], "children": [
+                    { "nodeType": 3, "nodeValue": "Send" }
+                ]}),
+                true
+            ),
+            ConsequentialClick::NotConsequential
+        );
+        // DOM refs: attributes only, never text.
+        assert_eq!(
+            classify_live_node(&button(json!([]), "Send"), false),
+            ConsequentialClick::Unprovable
+        );
+        assert_eq!(
+            classify_live_node(&button(json!(["type", "submit"]), "Go"), false),
+            ConsequentialClick::Submit(SubmitProof::InputTypeSubmit)
+        );
     }
 
     #[test]

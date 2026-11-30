@@ -312,7 +312,12 @@ mutating `browser_dialog`, and mutating `page` operations. Keep them
   absolute) scoped to the exact tab, live origin, and `action_class:
   form_submit`; bounded needs the manifest's origin; unrestricted allows. It
   composes with `browser_bound_input`, and grants for page dialogs
-  (`browser_consequential_action`) never cover a submit.
+  (`browser_consequential_action`) never cover a submit. DOM refs are
+  classified from their stored attributes, never the flattened display label.
+  Ownership comes from the bound target, never a caller `pid`. Before a click
+  on a ref classified as non-submit, the driver re-reads the live control; if
+  it has since become a submit, the click refuses with `browser_ref_stale` so
+  the next snapshot's click is confirmed as one.
 - Coordinate clicks, nameless controls, and custom widgets without a button
   role cannot prove a submit and stay ordinary bound input. Payment wording
   (`buy`, `pay`, `checkout`, `order`, ...) is not typed as an R3 submit: it

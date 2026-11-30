@@ -150,6 +150,7 @@ impl SemanticNode {
             backend_node_id,
             node_name: self.role.clone(),
             label: self.name.clone(),
+            dom_attributes: Vec::new(),
             actions: self.actions.clone(),
             visibility: Some(self.visibility),
             semantic: true,

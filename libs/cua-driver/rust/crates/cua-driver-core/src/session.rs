@@ -719,23 +719,30 @@ impl Lifecycle {
     /// never released, and every episode a live or recently closed owner
     /// holds or held.
     fn released_tombstones(&self, now: Instant) -> Vec<String> {
-        let gone = |owner: &str| {
-            self.closed_transports.get(owner).is_some_and(|closed_at| {
-                now.saturating_duration_since(*closed_at) >= CLOSED_OWNER_GRACE
-            })
-        };
         self.episodes
             .iter()
-            .filter(|(id, episode)| match &episode.phase {
-                EpisodePhase::Ended {
-                    by,
-                    owner: Some(owner),
-                    cleanup: Cleanup::Done,
-                } => gone(owner) && owner != *id && *by != EndedBy::Explicit,
-                _ => false,
-            })
+            .filter(|(id, episode)| self.is_released_tombstone(id, episode, now))
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Whether `episode`, the one recorded for `id`, is a tombstone
+    /// [`Lifecycle::released_tombstones`] would return.
+    fn is_released_tombstone(&self, id: &str, episode: &Episode, now: Instant) -> bool {
+        match &episode.phase {
+            EpisodePhase::Ended {
+                by,
+                owner: Some(owner),
+                cleanup: Cleanup::Done,
+            } => {
+                owner != id
+                    && *by != EndedBy::Explicit
+                    && self.closed_transports.get(owner).is_some_and(|closed_at| {
+                        now.saturating_duration_since(*closed_at) >= CLOSED_OWNER_GRACE
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// Forget closed owners past [`CLOSED_OWNER_GRACE`] that no labelled
@@ -1282,11 +1289,16 @@ pub(crate) fn forget_released_tombstones() -> usize {
     }
     let mut lifecycle = lifecycle();
     let now = Instant::now();
-    let released = lifecycle.released_tombstones(now);
     let mut forgotten = 0;
-    for id in candidates.iter().filter(|id| released.contains(id)) {
-        lifecycle.episodes.remove(id);
-        forgotten += 1;
+    for id in &candidates {
+        let still_released = lifecycle
+            .episodes
+            .get(id)
+            .is_some_and(|episode| lifecycle.is_released_tombstone(id, episode, now));
+        if still_released {
+            lifecycle.episodes.remove(id);
+            forgotten += 1;
+        }
     }
     lifecycle.forget_closed_owners(now);
     forgotten

@@ -923,6 +923,7 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
     let mut last_tick = Instant::now();
     let mut frame_tick_needed = false;
     let mut startup_command = Some(first_command);
+    cursor_overlay::render_cadence::set_target(FRAME_INTERVAL);
     loop {
         state.arrivals.prune_cancelled();
         let wait = next_wait(
@@ -1059,6 +1060,7 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
         let next_frame_tick_needed = any_core_needs_frame_tick(&state.render.cursors);
         if dirty || frame_tick_needed || next_frame_tick_needed {
             redraw(&mut state, &shm, &qh)?;
+            cursor_overlay::render_cadence::note_frame();
             // Flush the committed frame and dispatch wl_buffer.release before
             // parking. The buffer map remains authoritative until release, so
             // no mmap/fd can be reclaimed while the compositor still uses it.
@@ -1071,6 +1073,9 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
             crate::overlay::arrival_fire(&key);
         }
         frame_tick_needed = next_frame_tick_needed;
+        if !frame_tick_needed {
+            cursor_overlay::render_cadence::note_park();
+        }
     }
 
     for output in state.outputs.values_mut() {
@@ -1095,7 +1100,7 @@ enum WlWake {
 
 fn wait_for_work(rx: &Receiver<WlOverlayCmd>, wait: WlWait) -> WlWake {
     match wait {
-        WlWait::Frame => match rx.recv_timeout(Duration::from_millis(16)) {
+        WlWait::Frame => match rx.recv_timeout(FRAME_INTERVAL) {
             Ok(cmd) => WlWake::Command(cmd),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => WlWake::Timeout,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => WlWake::Disconnected,
@@ -1109,6 +1114,9 @@ fn wait_for_work(rx: &Receiver<WlOverlayCmd>, wait: WlWait) -> WlWake {
         }
     }
 }
+
+/// Active animation tick interval (~60 Hz).
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 const TOPOLOGY_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 

@@ -755,6 +755,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         SetTimer(Some(hwnd), TIMER_ID, TIMER_MS_ACTIVE, None);
     }
     TIMER_PERIOD_MS.store(TIMER_MS_ACTIVE, std::sync::atomic::Ordering::Relaxed);
+    cursor_overlay::render_cadence::set_target(std::time::Duration::from_millis(u64::from(
+        TIMER_MS_ACTIVE,
+    )));
     // Timer starts ACTIVE, so the 1 ms resolution is needed until the first
     // quiescent tick parks the loop (and lowers it again).
     set_timer_resolution_raised(true);
@@ -1461,6 +1464,7 @@ unsafe extern "system" fn wnd_proc(
                         // HiDPI Windows displays (backing_scale stays 1.0 —
                         // preserves pre-retina-fix behaviour on Windows).
                         let upload = composite_dirty(map);
+                        cursor_overlay::render_cadence::note_frame();
 
                         (upload, arrived, pinned, needs_tick, needs_hover_poll)
                     }
@@ -1524,6 +1528,9 @@ unsafe extern "system" fn wnd_proc(
             // Hold the 1 ms global timer resolution only while at the ACTIVE
             // cadence (the helper no-ops unless the raised state changes).
             set_timer_resolution_raised(desired_ms == TIMER_MS_ACTIVE);
+            if desired_ms != TIMER_MS_ACTIVE {
+                cursor_overlay::render_cadence::note_park();
+            }
             if TIMER_PERIOD_MS.swap(desired_ms, std::sync::atomic::Ordering::Relaxed) != desired_ms
             {
                 unsafe {

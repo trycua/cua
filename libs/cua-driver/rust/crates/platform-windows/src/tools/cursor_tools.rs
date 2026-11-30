@@ -253,7 +253,7 @@ impl Tool for GetAgentCursorStateV2Tool {
             .and_then(|cursor| cursor.x.zip(cursor.y))
             .map(|(x, y)| json!({"x": x, "y": y}));
         ToolResult::text(format!("Agent cursor state for session '{session}'.")).with_structured(
-            json!({
+            cursor_overlay::render_cadence::attach(json!({
                 "session":session,
                 "enabled":enabled,
                 "position":position,
@@ -274,7 +274,7 @@ impl Tool for GetAgentCursorStateV2Tool {
                 },
                 "motion":motion.output_json(),
                 "badge":{"show_session_label":show_session_label}
-            }),
+            })),
         )
     }
 }

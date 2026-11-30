@@ -1037,6 +1037,7 @@ fn render_loop(
     rx: std::sync::mpsc::Receiver<OverlayMsg>,
 ) {
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels can change
+    cursor_overlay::render_cadence::set_target(target_frame_ms);
     let hover_poll_ms = Duration::from_millis(80);
     let mut last_tick = Instant::now();
     let mut frame_tick_needed = false;
@@ -1232,10 +1233,16 @@ fn render_loop(
             for (layer, tile) in tiles {
                 dispatch_set_layer_contents(layer, tile);
             }
+            // Submitted, not presented: CALayer contents land on the main
+            // queue asynchronously.
+            cursor_overlay::render_cadence::note_frame();
         }
 
         frame_tick_needed = next_frame_tick_needed;
         hover_poll_needed = next_hover_poll_needed;
+        if !frame_tick_needed {
+            cursor_overlay::render_cadence::note_park();
+        }
         if frame_tick_needed {
             // Sleep remainder of frame budget.
             let elapsed = Instant::now().duration_since(last_tick);

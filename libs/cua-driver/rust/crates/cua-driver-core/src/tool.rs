@@ -1735,12 +1735,45 @@ impl ToolRegistry {
             }
             if manifest
                 .authorize_protected_resource("private_observation", &resource)
-                .is_ok()
+                .is_err()
             {
-                kept.push(entry);
+                continue;
             }
+            let mut entry = entry;
+            // A platform that nests an app's windows in its record lists only
+            // the windows the manifest authorizes for that app.
+            if let Some(windows) = entry.get_mut("windows").and_then(Value::as_array_mut) {
+                windows.retain(|window| {
+                    let mut resource = resource.clone();
+                    resource["kind"] = Value::from("window");
+                    resource["pid"] = window.get("pid").cloned().unwrap_or(Value::Null);
+                    resource["window_id"] = window.get("window_id").cloned().unwrap_or(Value::Null);
+                    manifest
+                        .authorize_protected_resource("private_observation", &resource)
+                        .is_ok()
+                });
+                renumber_z_indices(windows);
+            }
+            kept.push(entry);
         }
+        // Only known keys survive, each rebuilt from the kept records, so a
+        // platform's legacy alias or new field cannot carry a refused entry.
+        let mut narrowed = serde_json::Map::new();
         let text = if tool_name == "list_apps" {
+            narrowed.insert(
+                "processes".to_owned(),
+                Value::Array(
+                    kept.iter()
+                        .filter(|app| app.get("running").and_then(Value::as_bool) == Some(true))
+                        .map(|app| {
+                            serde_json::json!({
+                                "pid": app.get("pid").cloned().unwrap_or(Value::Null),
+                                "name": app.get("name").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect(),
+                ),
+            );
             filtered_app_list_text(&kept)
         } else {
             renumber_z_indices(&mut kept);
@@ -1763,13 +1796,20 @@ impl ToolRegistry {
                         window.get("window_id").and_then(Value::as_u64),
                     ))
                 });
+                narrowed.insert(
+                    "_legacy_windows".to_owned(),
+                    Value::Array(std::mem::take(legacy)),
+                );
+            }
+            if let Some(space) = structured.get("current_space_id") {
+                narrowed.insert("current_space_id".to_owned(), space.clone());
             }
             filtered_window_list_text(&kept)
         };
-        structured[listing_key] = Value::Array(kept);
-        structured["filtered_by_manifest"] = Value::Bool(true);
+        narrowed.insert(listing_key.to_owned(), Value::Array(kept));
+        narrowed.insert("filtered_by_manifest".to_owned(), Value::Bool(true));
         result.content = vec![Content::text(text)];
-        result.structured_content = Some(structured);
+        result.structured_content = Some(Value::Object(narrowed));
     }
 
     async fn enrich_application_resource(&self, resource: &mut Value, pid: i64) {
@@ -5500,14 +5540,21 @@ resources:
                 return crate::protocol::ToolResult::text(
                     "Found 3 app(s): TextEdit, Preview, Notes",
                 )
+                // Linux and Windows also send a legacy `processes` alias of
+                // every running app, and Linux nests each app's windows.
                 .with_structured(serde_json::json!({"apps": [
                     {"pid": 100, "name": "TextEdit", "bundle_id": "com.apple.TextEdit",
-                     "running": true, "active": true},
+                     "running": true, "active": true,
+                     "windows": [window(11, Some(100), "TextEdit", "Draft", 3)]},
                     {"pid": 200, "name": "Preview", "bundle_id": "com.apple.Preview",
-                     "running": true, "active": false},
+                     "running": true, "active": false,
+                     "windows": [window(21, Some(200), "Preview", "Secret.pdf", 2)]},
                     {"pid": 0, "name": "Notes", "bundle_id": "com.apple.Notes",
                      "running": false, "active": false},
-                ]}));
+                ], "processes": [
+                    {"pid": 100, "name": "TextEdit"},
+                    {"pid": 200, "name": "Preview"},
+                ], "future_alias": ["Preview"]}));
             }
             let mut windows = vec![
                 window(11, Some(100), "TextEdit", "Draft", 3),
@@ -5573,6 +5620,10 @@ resources:
             assert!(text.contains("Found 2 window(s)"), "{mode:?}: {text}");
             for leaked in ["Preview", "Secret.pdf", "Hidden", "Found 4"] {
                 assert!(!text.contains(leaked), "{mode:?} leaked {leaked}: {text}");
+                assert!(
+                    !structured.to_string().contains(leaked),
+                    "{mode:?} leaked {leaked}: {structured}"
+                );
             }
 
             let apps = registry
@@ -5592,6 +5643,31 @@ resources:
                 .map(|app| app["name"].as_str().unwrap().to_owned())
                 .collect();
             assert_eq!(names, ["TextEdit", "Notes"], "{mode:?}");
+            assert_eq!(
+                structured["processes"],
+                serde_json::json!([{"pid": 100, "name": "TextEdit"}]),
+                "{mode:?}"
+            );
+            assert_eq!(
+                structured["apps"][0]["windows"],
+                serde_json::json!([{
+                    "window_id": 11,
+                    "pid": 100,
+                    "app_name": "TextEdit",
+                    "title": "Draft",
+                    "bounds": {"x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0},
+                    "is_on_screen": true,
+                    "z_index": 0,
+                }]),
+                "{mode:?}"
+            );
+            let serialized = structured.to_string();
+            for leaked in ["Preview", "Secret.pdf", "future_alias"] {
+                assert!(
+                    !serialized.contains(leaked),
+                    "{mode:?} leaked {leaked}: {serialized}"
+                );
+            }
             let text = format!("{:?}", apps.content);
             assert!(text.contains("Found 2 app(s)"), "{mode:?}: {text}");
             assert!(!text.contains("Preview"), "{mode:?}: {text}");

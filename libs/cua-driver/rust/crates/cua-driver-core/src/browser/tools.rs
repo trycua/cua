@@ -1347,6 +1347,60 @@ impl Tool for BrowserNavigateTool {
     }
 }
 
+/// Re-read the control a ref names from the evidence it was classified
+/// from (the browser's computed accessible role and name for a semantic
+/// ref, attributes for a DOM ref) and refuse when it is now a submit, or
+/// when it cannot be read.
+async fn refuse_if_now_submit(
+    conn: &CdpConnection,
+    cdp_session: &str,
+    backend: i64,
+    semantic: bool,
+    reference: &str,
+) -> Result<(), BrowserRefusal> {
+    let unreadable = |error: String| {
+        BrowserRefusal::new(
+            BrowserRefusalCode::BrowserRefStale,
+            format!(
+                "could not re-read the control {reference} names: {error}; refresh with get_browser_state"
+            ),
+        )
+    };
+    let live = if semantic {
+        let reply = conn
+            .call(
+                Some(cdp_session),
+                "Accessibility.getPartialAXTree",
+                json!({ "backendNodeId": backend, "fetchRelatives": false }),
+            )
+            .await
+            .map_err(|error| unreadable(error.to_string()))?;
+        super::consequential_click::classify_live_ax(&reply, backend)
+            .ok_or_else(|| unreadable("the accessibility tree no longer exposes it".to_owned()))?
+    } else {
+        let reply = conn
+            .call(
+                Some(cdp_session),
+                "DOM.describeNode",
+                json!({ "backendNodeId": backend }),
+            )
+            .await
+            .map_err(|error| unreadable(error.to_string()))?;
+        super::consequential_click::classify_live_dom_node(
+            reply.get("node").unwrap_or(&Value::Null),
+        )
+    };
+    if live.submit_proof().is_some() {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserRefStale,
+            format!(
+                "the control {reference} names is now a submit control; refresh with get_browser_state so the click is confirmed as a submit"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 // ── browser_click ────────────────────────────────────────────────────────────
 
 pub struct BrowserClickTool {
@@ -1624,58 +1678,16 @@ impl BrowserClickTool {
             None => (None, None, validated.cdp_session.clone(), None),
         };
 
-        // Authorization classified the ref from its snapshot. A control that
-        // has since become a submit in place (Continue -> Submit) was not
-        // confirmed as one, so re-read it and refuse rather than click it as
+        // Authorization classified the ref from its snapshot. A ref it did
+        // not confirm as a submit is re-read immediately before input is
+        // dispatched (after focus emulation and the final hit test), so a
+        // control that became a submit in place is refused, not clicked as
         // ordinary input.
-        if let (Some(backend), Some((false, semantic))) = (backend_node_id, stored_submit) {
-            let reference = ext_ref.as_deref().unwrap_or_default();
-            let unreadable = |error: String| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRefStale,
-                    format!(
-                        "could not re-read the control {reference} names: {error}; refresh with get_browser_state"
-                    ),
-                )
-            };
-            let live = if semantic {
-                // The snapshot classified this ref from the browser's computed
-                // accessible role and name; re-read exactly those.
-                let reply = validated
-                    .conn
-                    .call(
-                        Some(cdp_session.as_str()),
-                        "Accessibility.getPartialAXTree",
-                        json!({ "backendNodeId": backend, "fetchRelatives": false }),
-                    )
-                    .await
-                    .map_err(|error| unreadable(error.to_string()))?;
-                super::consequential_click::classify_live_ax(&reply, backend).ok_or_else(|| {
-                    unreadable("the accessibility tree no longer exposes it".to_owned())
-                })?
-            } else {
-                let reply = validated
-                    .conn
-                    .call(
-                        Some(cdp_session.as_str()),
-                        "DOM.describeNode",
-                        json!({ "backendNodeId": backend }),
-                    )
-                    .await
-                    .map_err(|error| unreadable(error.to_string()))?;
-                super::consequential_click::classify_live_dom_node(
-                    reply.get("node").unwrap_or(&Value::Null),
-                )
-            };
-            if live.submit_proof().is_some() {
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRefStale,
-                    format!(
-                        "the control {reference} names is now a submit control; refresh with get_browser_state so the click is confirmed as a submit"
-                    ),
-                ));
-            }
-        }
+        let recheck_live = match (backend_node_id, stored_submit) {
+            (Some(backend), Some((false, semantic))) => Some((backend, semantic)),
+            _ => None,
+        };
+        let reference = ext_ref.as_deref().unwrap_or_default();
 
         let conn = &validated.conn;
         let cdp = cdp_session.as_str();
@@ -1729,6 +1741,9 @@ impl BrowserClickTool {
             }
             let before =
                 read_dom_click_state(conn, cdp, &object_id, DOM_CLICK_BASELINE_DEADLINE).await;
+            if let Some((backend, semantic)) = recheck_live {
+                refuse_if_now_submit(conn, cdp, backend, semantic, reference).await?;
+            }
             let click = conn.call(
                 Some(cdp),
                 "Runtime.callFunctionOn",
@@ -1884,6 +1899,13 @@ impl BrowserClickTool {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         if let Some(backend) = backend_node_id {
             if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
+                return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
+            }
+        }
+        if let Some((backend, semantic)) = recheck_live {
+            if let Err(refusal) =
+                refuse_if_now_submit(conn, cdp, backend, semantic, reference).await
+            {
                 return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
             }
         }

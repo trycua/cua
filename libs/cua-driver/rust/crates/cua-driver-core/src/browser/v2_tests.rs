@@ -61,6 +61,9 @@ pub(super) struct FixtureState {
     /// `Accessibility.getPartialAXTree`; any other node is a nameless
     /// `generic`.
     live_ax: std::collections::HashMap<i64, (String, String)>,
+    /// Entering focus emulation renames this node's computed name, as a
+    /// focus handler relabelling the button would.
+    focus_renames: Option<(i64, String)>,
     main_url: String,
     main_loader: String,
     iframe_loader: String,
@@ -177,6 +180,7 @@ impl Default for FixtureState {
             emit_rogue_attach: false,
             live_nodes: Default::default(),
             live_ax: Default::default(),
+            focus_renames: None,
             main_url: "https://fixture.test/".into(),
             windowless_targets: Vec::new(),
             sibling_tabs: Vec::new(),
@@ -963,6 +967,14 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 if call.params["enabled"] == false && st.focus_emulation_restore_fails =>
             {
                 MockReply::err(-32000, "fixture focus restore failure")
+            }
+            "Emulation.setFocusEmulationEnabled"
+                if call.params["enabled"] == true && st.focus_renames.is_some() =>
+            {
+                if let Some((backend, name)) = st.focus_renames.clone() {
+                    st.live_ax.insert(backend, ("button".to_owned(), name));
+                }
+                MockReply::ok(json!({}))
             }
             "Emulation.setFocusEmulationEnabled"
                 if call.params["enabled"] == true && st.focus_emulation_covers.is_some() =>
@@ -3931,6 +3943,27 @@ async fn a_semantic_control_renamed_to_submit_is_not_clicked_as_input() {
         recorded_calls(&f, "Input.dispatchMouseEvent").len(),
         dispatched
     );
+
+    // A focus handler renames it only once focus emulation starts: the
+    // read right before dispatch still refuses, and focus is restored.
+    {
+        let mut st = f.state.lock().unwrap();
+        st.live_ax.insert(10, ("button".into(), "Continue".into()));
+        st.focus_renames = Some((10, "Submit".into()));
+    }
+    let result = tool.invoke(args.clone()).await;
+    assert_eq!(
+        structured(&result)["refusal"]["code"],
+        "browser_ref_stale",
+        "{}",
+        structured(&result)
+    );
+    assert_eq!(
+        recorded_calls(&f, "Input.dispatchMouseEvent").len(),
+        dispatched
+    );
+    let focus = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
+    assert_eq!(focus.last().unwrap().1["enabled"], false);
 }
 
 #[cfg(unix)]

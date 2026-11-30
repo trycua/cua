@@ -188,9 +188,8 @@ get_browser_state
 The bind reports `binding_route: "driver_owned_headless"` and is exact. Only
 the session (and transport) that prepared it can use `headless_target`.
 Every mutation re-proves the launch record, process start identity, and
-endpoint owner. Ending the session kills the browser and deletes its
-profile; on Linux and macOS it also kills the browser's process group, while on
-Windows it ends only the browser process the driver launched. `headless` is refused with `isolated_named`,
+endpoint owner. Ending the session kills the browser the driver launched and
+deletes its profile. `headless` is refused with `isolated_named`,
 `existing_profile`, `pid`, `window_id`, or without `allow_launch`. Use
 `input_route: "dom_event"` for clicks; there is no screen for visual feedback.
 

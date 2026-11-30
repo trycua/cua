@@ -399,12 +399,12 @@ impl Tool for DragTool {
             .flatten(),
             _ => None,
         };
-        // Watch for the target becoming the active app, as a background
+        // Watch for the user's app losing active status, as a background
         // pixel click does, so the result never hides it.
         let activation = if fg {
             None
         } else {
-            super::click::watch_target_activation(pid, prior_front)
+            super::click::watch_user_app_deactivation(prior_front)
         };
         let focus_without_raise = if fg {
             false
@@ -562,7 +562,7 @@ impl Tool for DragTool {
         };
 
         let finished = super::click::finish_background_pixel(snapshot, activation, reactivated);
-        let (changes, target_activated) = finished.await;
+        let (changes, user_app_deactivated) = finished.await;
 
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
@@ -584,8 +584,8 @@ impl Tool for DragTool {
                 "delivery_mode:foreground; window fronted, hardware pointer moved, HID event tap",
                 "cgevent_hid",
             )
-        } else if target_activated {
-            (super::click::TARGET_ACTIVATED_NOTE, "cgevent")
+        } else if user_app_deactivated {
+            (super::click::USER_APP_DEACTIVATED_NOTE, "cgevent")
         } else {
             (
                 "background: routed to the window's pid, pointer not moved, window not raised",
@@ -615,7 +615,7 @@ impl Tool for DragTool {
                     "delivery_mode": if fg {
                         "foreground"
                     } else {
-                        super::click::background_pixel_delivery(target_activated)
+                        super::click::background_pixel_delivery(user_app_deactivated)
                     },
                     "verified": false,
                     "effect": "unverifiable",
@@ -625,7 +625,7 @@ impl Tool for DragTool {
                 // Only a background drag watches the target's activation; a
                 // foreground drag activates it on purpose.
                 if !fg {
-                    structured["target_activated"] = target_activated.into();
+                    structured["user_app_deactivated"] = user_app_deactivated.into();
                 }
                 ToolResult::text(format!(
                     "✅ Posted drag{btn_suffix}{mod_suffix} to pid {pid} window {wid} \

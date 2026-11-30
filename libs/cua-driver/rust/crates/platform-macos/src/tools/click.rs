@@ -481,27 +481,25 @@ fn background_pixel_restore_pid(
     }
 }
 
-/// Start recording whether the target app becomes the active app during a raw
-/// background pixel action (click, drag). Hand the record to
-/// [`finish_background_pixel`], which reads it only once the
-/// action's window observation has finished. `None` when the target was
-/// already the user's frontmost app: then nothing the action does can
-/// deactivate the user's app.
-pub(super) fn watch_target_activation(
-    pid: i32,
+/// Start recording whether the user's active app (`prior_front`) loses active
+/// status during a raw background pixel action (click, drag): any other app
+/// becoming active, the target or a third app the input opened, counts. Hand
+/// the record to [`finish_background_pixel`], which reads it only once the
+/// action's window observation has finished. `None` when no app was active.
+pub(super) fn watch_user_app_deactivation(
     prior_front: Option<i32>,
 ) -> Option<crate::focus_steal::ActivationRecord> {
-    (prior_front != Some(pid)).then(|| crate::focus_steal::ActivationRecord::start(pid))
+    prior_front.map(crate::focus_steal::ActivationRecord::start_other_than)
 }
 
 /// The delivery a raw background pixel action reports. Background delivery
 /// means the user's active app stayed active throughout (trycua/cua#4277);
-/// when the target became the active app, even for a moment before the restore
-/// below re-activated the user's app, the user's app was deactivated and keys
-/// they typed meanwhile could have missed it, so the action was not delivered
-/// in the background.
-pub(super) fn background_pixel_delivery(target_activated: bool) -> &'static str {
-    if target_activated {
+/// when another app became the active app, even for a moment before the
+/// driver re-activated the user's app, the user's app was deactivated and
+/// keys they typed meanwhile could have missed it, so the action was not
+/// delivered in the background.
+pub(super) fn background_pixel_delivery(user_app_deactivated: bool) -> &'static str {
+    if user_app_deactivated {
         "foreground"
     } else {
         "background"
@@ -509,22 +507,22 @@ pub(super) fn background_pixel_delivery(target_activated: bool) -> &'static str 
 }
 
 /// Delivery note for a raw pixel action, routed to the pid without moving the
-/// pointer, whose target became the active app. It replaces the background
-/// note so the text says what the structured delivery says.
-pub(super) const TARGET_ACTIVATED_NOTE: &str =
-    "routed to the pid without moving the hardware pointer, but the target app became the \
+/// pointer, during which another app became the active app. It replaces the
+/// background note so the text says what the structured delivery says.
+pub(super) const USER_APP_DEACTIVATED_NOTE: &str =
+    "routed to the pid without moving the hardware pointer, but another app became the \
      active app during the action, so the user's active app was deactivated and keys typed \
      meanwhile may not have reached it; this was not background delivery";
 
 /// Structured result and delivery note of a successful raw pixel click. A
 /// click that ran the focus-without-raise prologue reports the delivery its
-/// activation record supports: background only when the target never became
+/// activation record supports: background only when the user's app stayed
 /// the active app.
 fn pixel_click_delivery(
     route: PixelClickRoute,
     activation_policy: PixelActivationPolicy,
     focus_without_raise: bool,
-    target_activated: bool,
+    user_app_deactivated: bool,
 ) -> (serde_json::Value, String) {
     let mut structured = serde_json::json!({
         "path": super::pixel_route::path_label(route),
@@ -533,11 +531,11 @@ fn pixel_click_delivery(
         "focus_without_raise": focus_without_raise
     });
     if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
-        structured["delivery_mode"] = background_pixel_delivery(target_activated).into();
-        structured["target_activated"] = target_activated.into();
+        structured["delivery_mode"] = background_pixel_delivery(user_app_deactivated).into();
+        structured["user_app_deactivated"] = user_app_deactivated.into();
     }
-    let note = if target_activated {
-        format!("{TARGET_ACTIVATED_NOTE}; not driver-verified — confirm via screenshot")
+    let note = if user_app_deactivated {
+        format!("{USER_APP_DEACTIVATED_NOTE}; not driver-verified — confirm via screenshot")
     } else {
         super::pixel_route::delivery_note(route).to_owned()
     };
@@ -545,12 +543,13 @@ fn pixel_click_delivery(
 }
 
 /// Finish a raw background pixel action's window observation, then report
-/// whether the target became the active app at any point from the start of
+/// whether the user's app lost active status at any point from the start of
 /// `activation` until the observation ended: seen by the activation
-/// notification (which catches one undone within milliseconds) or by the
-/// restore having re-activated the user's app (`reactivated`). Reading the
-/// record only after the observation covers a queued event that activates the
-/// target late, while the target is still exempt from focus suppression.
+/// notification of any other app (which catches one undone within
+/// milliseconds) or by the restore having re-activated the user's app
+/// (`reactivated`). Reading the record only after the observation covers a
+/// queued event that activates the target late, while the target is still
+/// exempt from focus suppression.
 ///
 /// The delivery this decides covers the action from the start of `activation`
 /// to the end of the reported observation. The observation can return before
@@ -1860,12 +1859,12 @@ impl ClickTool {
                 _ => None,
             };
 
-            // Watch for the target becoming the active app from here on: the
-            // prologue and the click itself can both activate it, and a
-            // result that says background delivery must not hide that.
+            // Watch for the user's app losing active status from here on: the
+            // prologue and the click can activate the target or another app,
+            // and a result that says background delivery must not hide that.
             let activation = if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
             {
-                watch_target_activation(pid, prior_front)
+                watch_user_app_deactivation(prior_front)
             } else {
                 None
             };
@@ -2040,7 +2039,7 @@ impl ClickTool {
             };
 
             let finished = finish_background_pixel(snapshot, activation, reactivated);
-            let (changes, target_activated) = finished.await;
+            let (changes, user_app_deactivated) = finished.await;
 
             let button_label = match (button_str.as_str(), count) {
                 ("right", _) => "right-click",
@@ -2059,7 +2058,7 @@ impl ClickTool {
                         route,
                         activation_policy,
                         focus_without_raise,
-                        target_activated,
+                        user_app_deactivated,
                     );
                     changes.add_window_identity(&mut structured);
                     ToolResult::text(format!(
@@ -3340,16 +3339,16 @@ mod tests {
         );
     }
 
-    /// trycua/cua#4277: a background pixel click whose target became the
-    /// active app deactivated the user's app, so its result must not project
-    /// to background delivery, and its text must say so. One that left the
-    /// user's app active still reports background delivery.
+    /// trycua/cua#4277: a background pixel click during which another app
+    /// became active deactivated the user's app, so its result must not
+    /// project to background delivery, and its text must say so. One that left
+    /// the user's app active still reports background delivery.
     #[test]
-    fn background_pixel_click_that_activated_the_target_is_not_background_delivery() {
+    fn background_pixel_click_that_deactivated_the_user_app_is_not_background_delivery() {
         use cua_driver_core::action_record::{
             ActionExecutionRecord, ActionTransport, ActualDelivery,
         };
-        for (target_activated, delivery) in [
+        for (user_app_deactivated, delivery) in [
             (true, ActualDelivery::Foreground),
             (false, ActualDelivery::Background),
         ] {
@@ -3357,10 +3356,10 @@ mod tests {
                 PixelClickRoute::BackgroundPid,
                 PixelActivationPolicy::AllowTargetWithoutRaise,
                 true,
-                target_activated,
+                user_app_deactivated,
             );
-            assert_eq!(structured["target_activated"], target_activated);
-            assert_eq!(note.contains("not background delivery"), target_activated);
+            assert_eq!(structured["user_app_deactivated"], user_app_deactivated);
+            assert_eq!(note.contains("not background delivery"), user_app_deactivated);
             let record = ActionExecutionRecord::from_legacy(
                 "click",
                 &serde_json::json!({
@@ -3370,7 +3369,7 @@ mod tests {
             )
             .expect("background pixel click normalizes");
             assert_eq!(record.transport, ActionTransport::MacosCgEventPid);
-            assert_eq!(record.actual_delivery, Some(delivery), "{target_activated}");
+            assert_eq!(record.actual_delivery, Some(delivery), "{user_app_deactivated}");
             record.public_result().expect("public result");
         }
     }

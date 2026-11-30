@@ -62,34 +62,44 @@ impl RenderCadenceMeter {
         self.limitation = Some(reason.into());
     }
 
-    /// Record one frame submitted at `now`. The first frame after a park
-    /// starts a new burst and discards the previous burst's timing.
+    /// The loop is ticking at frame cadence. After a park this starts a new
+    /// burst and discards the previous burst's timing, whether or not any
+    /// frame of the new burst is accepted.
+    pub fn wake(&mut self) {
+        if self.active {
+            return;
+        }
+        self.active = true;
+        self.burst_start = None;
+        self.last_frame = None;
+        self.frames = 0;
+        self.late_frames = 0;
+        self.max_interval = Duration::ZERO;
+    }
+
+    /// Record one frame the platform accepted at `now`.
     pub fn frame(&mut self, now: Instant) {
-        if !self.active {
-            self.active = true;
+        self.wake();
+        let Some(last) = self.last_frame else {
             self.burst_start = Some(now);
             self.last_frame = Some(now);
             self.frames = 1;
-            self.late_frames = 0;
-            self.max_interval = Duration::ZERO;
             return;
-        }
-        if let Some(last) = self.last_frame {
-            let interval = now.saturating_duration_since(last);
-            self.max_interval = self.max_interval.max(interval);
-            if self
-                .target
-                .is_some_and(|target| interval.as_secs_f64() > target.as_secs_f64() * LATE_FACTOR)
-            {
-                self.late_frames += 1;
-            }
+        };
+        let interval = now.saturating_duration_since(last);
+        self.max_interval = self.max_interval.max(interval);
+        if self
+            .target
+            .is_some_and(|target| interval.as_secs_f64() > target.as_secs_f64() * LATE_FACTOR)
+        {
+            self.late_frames += 1;
         }
         self.last_frame = Some(now);
         self.frames += 1;
     }
 
     /// The loop stopped ticking at frame cadence. The burst's timing stays
-    /// readable until the next frame starts a new one.
+    /// readable until the loop wakes again.
     pub fn park(&mut self) {
         self.active = false;
     }
@@ -135,7 +145,12 @@ pub fn set_limitation(reason: impl Into<String>) {
     with_meter(|m| m.set_limitation(reason));
 }
 
-/// Record one submitted overlay frame.
+/// Record that the overlay render loop is ticking at frame cadence.
+pub fn note_wake() {
+    with_meter(RenderCadenceMeter::wake);
+}
+
+/// Record one overlay frame the platform accepted.
 pub fn note_frame() {
     let now = Instant::now();
     with_meter(|m| m.frame(now));
@@ -253,6 +268,29 @@ mod tests {
             assert!(snapshot().is_some_and(|s| s.active));
         }
         assert!(snapshot().is_some_and(|s| !s.active && s.frames == 1));
+    }
+
+    #[test]
+    fn a_burst_with_no_accepted_frames_is_active_and_empty() {
+        let mut meter = RenderCadenceMeter::new();
+        meter.set_target(TARGET);
+        let t0 = Instant::now();
+        meter.frame(t0);
+        meter.frame(t0 + ms(16));
+        meter.park();
+        // Ticking again, but every upload is rejected.
+        meter.wake();
+        let s = meter.snapshot();
+        assert!(s.active);
+        assert_eq!(s.frames, 0);
+        assert_eq!(s.achieved_hz, None);
+        // The first accepted frame starts the burst's timing.
+        meter.frame(t0 + ms(1_000));
+        meter.frame(t0 + ms(1_016));
+        let s = meter.snapshot();
+        assert_eq!(s.frames, 2);
+        assert_eq!(s.max_interval_ms, Some(16.0));
+        assert_eq!(s.late_frames, 0);
     }
 
     #[test]

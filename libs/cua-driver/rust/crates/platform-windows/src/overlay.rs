@@ -755,8 +755,10 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         SetTimer(Some(hwnd), TIMER_ID, TIMER_MS_ACTIVE, None);
     }
     TIMER_PERIOD_MS.store(TIMER_MS_ACTIVE, std::sync::atomic::Ordering::Relaxed);
+    // `SetTimer` raises any period below USER_TIMER_MINIMUM to that floor,
+    // so the meter reports the period the timer actually runs at.
     cursor_overlay::render_cadence::set_target(std::time::Duration::from_millis(u64::from(
-        TIMER_MS_ACTIVE,
+        TIMER_MS_ACTIVE.max(USER_TIMER_MINIMUM_MS),
     )));
     let _cadence = cursor_overlay::render_cadence::ParkOnExit;
     // Timer starts ACTIVE, so the 1 ms resolution is needed until the first
@@ -1237,6 +1239,9 @@ const TIMER_ID: usize = 1;
 const TIMER_MS_ACTIVE: u32 = 8; // ~125 Hz render rate
 const TIMER_MS_HOVER: u32 = 80; // low-cost hardware-pointer hover sampling
 const TIMER_MS_IDLE: u32 = 250; // slow heartbeat: drain channel, stay responsive
+/// `USER_TIMER_MINIMUM`: `SetTimer` clamps shorter periods up to this.
+#[cfg(target_os = "windows")]
+const USER_TIMER_MINIMUM_MS: u32 = 10;
 /// Current armed timer cadence in ms. Compared against the desired cadence each
 /// WM_TIMER so we only call `SetTimer` when the desired cadence changes.
 static TIMER_PERIOD_MS: std::sync::atomic::AtomicU32 =
@@ -1535,7 +1540,9 @@ unsafe extern "system" fn wnd_proc(
             // Hold the 1 ms global timer resolution only while at the ACTIVE
             // cadence (the helper no-ops unless the raised state changes).
             set_timer_resolution_raised(desired_ms == TIMER_MS_ACTIVE);
-            if desired_ms != TIMER_MS_ACTIVE {
+            if desired_ms == TIMER_MS_ACTIVE {
+                cursor_overlay::render_cadence::note_wake();
+            } else {
                 cursor_overlay::render_cadence::note_park();
             }
             if TIMER_PERIOD_MS.swap(desired_ms, std::sync::atomic::Ordering::Relaxed) != desired_ms

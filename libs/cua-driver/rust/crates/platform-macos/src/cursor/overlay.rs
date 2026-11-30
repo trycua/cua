@@ -1244,7 +1244,9 @@ fn render_loop(
 
         frame_tick_needed = next_frame_tick_needed;
         hover_poll_needed = next_hover_poll_needed;
-        if !frame_tick_needed {
+        if frame_tick_needed {
+            cursor_overlay::render_cadence::note_wake();
+        } else {
             cursor_overlay::render_cadence::note_park();
         }
         if frame_tick_needed {

@@ -1916,7 +1916,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         // A deferred frame is still owed to the window: keep ticking so it is
         // retried instead of leaving a stale cursor until the next command.
         frame_tick_needed = next_frame_tick_needed || paint_deferred;
-        if !frame_tick_needed {
+        if frame_tick_needed {
+            cursor_overlay::render_cadence::note_wake();
+        } else {
             cursor_overlay::render_cadence::note_park();
         }
         maintenance_deadline = next_maintenance_deadline(

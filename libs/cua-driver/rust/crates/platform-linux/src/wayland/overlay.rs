@@ -929,10 +929,12 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
         state.arrivals.prune_cancelled();
         // The same inputs `next_wait` uses to choose a frame wait. Parking
         // here, after pruning, sees an arrival cancelled since the last tick.
-        if !(frame_tick_needed
+        if frame_tick_needed
             || state.arrivals.pending()
-            || any_core_needs_frame_tick(&state.render.cursors))
+            || any_core_needs_frame_tick(&state.render.cursors)
         {
+            cursor_overlay::render_cadence::note_wake();
+        } else {
             cursor_overlay::render_cadence::note_park();
         }
         let wait = next_wait(

@@ -825,6 +825,20 @@ fn focus_moved_off(pid: i32, element_ptr: usize) -> bool {
 /// How long one typed character may take to show in the field.
 const KEY_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Whether the old text must be deleted before `value` is typed over it:
+/// when the new value is empty, or when the field already reads as the first
+/// character to be typed, so its read-back could not show that key landing.
+fn needs_clear_first(current: Option<&str>, value: &str) -> bool {
+    let Some(current) = current.filter(|current| !current.is_empty()) else {
+        return false;
+    };
+    let mut chars = value.chars();
+    match chars.next() {
+        None => true,
+        Some(first) => current.chars().eq(std::iter::once(first)),
+    }
+}
+
 /// Whether the field shows `expected` within [`KEY_CONFIRM_TIMEOUT`].
 fn await_value(element: AXUIElementRef, expected: &str) -> bool {
     let deadline = std::time::Instant::now() + KEY_CONFIRM_TIMEOUT;
@@ -1374,10 +1388,13 @@ fn retype_blocking(
              AXValue clear, so typing would append to its current value"
         );
     }
-    // Delete the selected old text first. From an empty field every typed
-    // key makes a change the read-back can see, so a key still queued in the
-    // app is never mistaken for one it handled (old "a", new "ab").
-    if unsafe { copy_string_attr(element, "AXValue") }.as_deref() != Some("") {
+    // Typing over the selection, each key's read-back differs from the state
+    // before it except when the old text already reads as the first typed
+    // character (old "a", new "ab"): then a key still queued in the app would
+    // pass as handled. Only that case, and an empty new value, delete the old
+    // text first; a formatter may reject an empty intermediate value.
+    let current = unsafe { copy_string_attr(element, "AXValue") };
+    if needs_clear_first(current.as_deref(), value) {
         if !keys_reach(pid, element_ptr, window_id) {
             anyhow::bail!(
                 "[{element_index}] {role} lost keyboard focus before its text was deleted, so \
@@ -2106,9 +2123,9 @@ mod tests {
     use super::{
         apply_surface_trust, apply_verification_label, calc_cell_record, classify_write,
         commit_written_value, file_name_needs_rename, is_file_name_cell, is_get_info_name_field,
-        judge_commit, not_applied_result, refused_keystroke_plan, write_not_applied, write_plan,
-        FieldSettle, SetValueOutcome, WritePlan, FIELD_QUIET, GET_INFO_RENAME_ROUTE,
-        LIST_RENAME_ROUTE,
+        judge_commit, needs_clear_first, not_applied_result, refused_keystroke_plan,
+        write_not_applied, write_plan, FieldSettle, SetValueOutcome, WritePlan, FIELD_QUIET,
+        GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
     };
     use cua_driver_contract::ActionCommit;
     use std::time::Duration;
@@ -2409,6 +2426,26 @@ mod tests {
         );
         assert_eq!(committed, Some(ActionCommit::Unproven));
         assert!(detail.contains("Commit unproven"), "{detail}");
+    }
+
+    #[test]
+    fn the_old_text_is_deleted_first_only_when_a_key_could_not_be_seen() {
+        assert!(
+            needs_clear_first(Some("a"), "ab"),
+            "old text reads as the first key"
+        );
+        assert!(
+            needs_clear_first(Some("old"), ""),
+            "an empty value is a deletion"
+        );
+        assert!(
+            !needs_clear_first(Some("a"), "b"),
+            "a formatter may reject empty"
+        );
+        assert!(!needs_clear_first(Some("ab"), "a"));
+        assert!(!needs_clear_first(Some(""), "a"));
+        assert!(!needs_clear_first(Some(""), ""));
+        assert!(!needs_clear_first(None, "a"));
     }
 
     #[test]

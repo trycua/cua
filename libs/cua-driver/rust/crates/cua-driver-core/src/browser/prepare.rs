@@ -3132,9 +3132,14 @@ mod tests {
             marker: marker.clone(),
         };
 
-        let command =
-            driver_owned_browser_command("chromium-under-test", &root, &profile(&owned), false, false)
-                .expect("a marked profile under the root launches");
+        let command = driver_owned_browser_command(
+            "chromium-under-test",
+            &root,
+            &profile(&owned),
+            false,
+            false,
+        )
+        .expect("a marked profile under the root launches");
         let args = command_args(&command);
         assert!(args.contains(&format!("--user-data-dir={}", owned.display())));
         assert_eq!(

@@ -106,6 +106,7 @@ mod tests {
         );
         for product in [
             BrowserProduct::Brave,
+            BrowserProduct::Helium,
             BrowserProduct::Firefox,
             BrowserProduct::Safari,
             BrowserProduct::Electron,

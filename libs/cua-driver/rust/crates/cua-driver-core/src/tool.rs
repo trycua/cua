@@ -2567,6 +2567,14 @@ impl ToolRegistry {
                 return refusal;
             }
         }
+        if has_adapter("browser_bound_input") && resolved_name != "browser_motion_policy" {
+            if let Err(refusal) = self
+                .enforce_browser_watch_mode(tool.as_ref(), resolved_name, &public_args)
+                .await
+            {
+                return refusal;
+            }
+        }
         if has_adapter("process_control")
             && (!runtime_proves_driver_owned || context.capability_manifest().is_some())
         {
@@ -3374,6 +3382,65 @@ impl ToolRegistry {
             .await
             .map_err(protected_consent_refusal)?;
         Ok(())
+    }
+
+    /// Pause mutating browser input while the trusted host is idle past the
+    /// watch-mode bound and the call touches a sensitive origin. The origin
+    /// comes from the same attested scope the bound-input grant uses; it is
+    /// read only once the host is already idle, so a present host costs
+    /// nothing. Without a host presence source watch mode is off.
+    async fn enforce_browser_watch_mode(
+        &self,
+        tool: &dyn Tool,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<(), ToolResult> {
+        use crate::browser::sensitive_origin::{self, WatchMode};
+        let Some(host_idle) = self
+            .approval_broker
+            .host_idle()
+            .filter(|idle| *idle >= sensitive_origin::WATCH_MODE_IDLE_BOUND)
+        else {
+            return Ok(());
+        };
+        let scope = tool
+            .protected_resource_scope("browser_bound_input", args)
+            .await
+            .map_err(|error| protected_scope_error_refusal(&error))?
+            .ok_or_else(|| {
+                protected_scope_refusal(
+                    "the concrete tool cannot attest an exact protected resource scope",
+                )
+            })?;
+        let origins = ["live_origin", "requested_origin"]
+            .into_iter()
+            .filter_map(|key| scope.get(key).and_then(Value::as_str));
+        let WatchMode::Paused {
+            watch_origin,
+            host_idle,
+        } = sensitive_origin::evaluate(Some(host_idle), origins)
+        else {
+            return Ok(());
+        };
+        let code = crate::browser::refusal::BrowserRefusalCode::BrowserWatchModePresenceRequired;
+        let message = format!(
+            "{tool_name} is paused: this computer has been idle while the tab is on a sensitive \
+             site. Observation still works; mutating browser tools resume when the person returns."
+        );
+        Err(ToolResult::error(message.clone()).with_structured(serde_json::json!({
+            "status": "refused",
+            "refusal": {
+                "code": code.as_str(),
+                "message": message,
+                "detail": {
+                    "watch_mode": "paused",
+                    "watch_origin": watch_origin,
+                    "host_idle_seconds": host_idle.as_secs(),
+                    "resume": "host_presence",
+                    "retryable": false,
+                },
+            }
+        })))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6440,6 +6507,135 @@ resources:
         }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(provider.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// A trusted host that reports a fixed idle time.
+    struct PresenceProvider {
+        idle: Option<Duration>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedConsentProvider for PresenceProvider {
+        fn provider_id(&self) -> &'static str {
+            "test.presence-provider"
+        }
+
+        async fn request_consent(
+            &self,
+            request: &ConsentRequest,
+        ) -> Result<ProviderDecision, String> {
+            Ok(ProviderDecision {
+                action: ConsentAction::Accept,
+                request_digest: request.request_digest.clone(),
+            })
+        }
+
+        fn host_idle(&self) -> Option<Duration> {
+            self.idle
+        }
+    }
+
+    async fn watch_mode_call(
+        tool: &str,
+        idle: Option<Duration>,
+        live_origin: &str,
+        requested_origin: Option<&str>,
+    ) -> (crate::protocol::ToolResult, usize) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn ProtectedConsentProvider> = Arc::new(PresenceProvider { idle });
+        let mut registry = super::ToolRegistry::new_with_protected_consent_provider(Some(provider));
+        registry.register(Box::new(AttestedProbe {
+            hits: hits.clone(),
+            scope: serde_json::json!({
+                "kind": "authenticated_browser_tab",
+                "target_id": "target-1",
+                "tab_id": "tab-1",
+                "live_origin": live_origin,
+                "requested_origin": requested_origin,
+            }),
+            stale_before_dispatch: false,
+            def: super::ToolDef {
+                name: tool.to_owned(),
+                description: "test watch mode".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+            },
+        }));
+        let result = Arc::new(registry)
+            .invoke_with_context(
+                tool,
+                serde_json::json!({
+                    "target_id": "target-1",
+                    "tab_id": "tab-1",
+                    "session": "browser",
+                    "url": requested_origin.unwrap_or("https://example.com"),
+                }),
+                standard_context(),
+            )
+            .await;
+        (result, hits.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn watch_mode_pauses_browser_input_on_a_sensitive_origin_while_the_host_is_idle() {
+        let idle = Some(Duration::from_secs(10 * 60));
+        for tool in ["browser_click", "browser_type", "browser_select", "browser_pointer"] {
+            let (result, hits) = watch_mode_call(tool, idle, "https://mail.google.com", None).await;
+            assert_eq!(hits, 0, "{tool} ran while paused");
+            assert_eq!(result.is_error, Some(true), "{tool}");
+            let refusal = result
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.get("refusal"))
+                .expect("structured refusal");
+            assert_eq!(refusal["code"], "browser_watch_mode_presence_required");
+            assert_eq!(refusal["detail"]["watch_mode"], "paused");
+            assert_eq!(refusal["detail"]["watch_origin"], "https://mail.google.com");
+            assert_eq!(refusal["detail"]["host_idle_seconds"], 600);
+            assert_eq!(refusal["detail"]["resume"], "host_presence");
+            assert_eq!(refusal["detail"]["retryable"], false);
+        }
+
+        // Navigating onto a sensitive origin pauses as well.
+        let (result, hits) = watch_mode_call(
+            "browser_navigate",
+            idle,
+            "https://example.com",
+            Some("https://mail.google.com"),
+        )
+        .await;
+        assert_eq!(hits, 0);
+        assert_eq!(
+            result
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("browser_watch_mode_presence_required")
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_mode_lets_browser_input_run_when_present_off_or_not_sensitive() {
+        let idle = Some(Duration::from_secs(10 * 60));
+        for (label, idle, origin) in [
+            ("host present", Some(Duration::from_secs(5)), "https://mail.google.com"),
+            ("no presence source", None, "https://mail.google.com"),
+            ("ordinary origin", idle, "https://example.com"),
+            ("lookalike origin", idle, "https://not-gmail.com"),
+        ] {
+            let (result, hits) = watch_mode_call("browser_click", idle, origin, None).await;
+            assert_eq!(hits, 1, "{label}");
+            assert_ne!(result.is_error, Some(true), "{label}");
+        }
+        // Motion policy changes no page state, so it is not paused.
+        let (result, hits) =
+            watch_mode_call("browser_motion_policy", idle, "https://mail.google.com", None).await;
+        assert_eq!(hits, 1);
+        assert_ne!(result.is_error, Some(true));
     }
 
     #[tokio::test]

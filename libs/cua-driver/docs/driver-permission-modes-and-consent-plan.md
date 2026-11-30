@@ -322,7 +322,13 @@ Therefore, when such tools target an authenticated or sensitive application:
 4. require takeover or a broader explicit grant when semantic action identity
    cannot be proven;
 5. document that unrestricted generic input can perform any action visible to
-   that application.
+   that application;
+6. pause typed browser input (watch mode) on a sensitive origin while the
+   trusted host reports nobody at the computer. The host supplies the idle
+   clock through `ProtectedConsentProvider::host_idle`; without one, watch
+   mode is off. Paused calls refuse with
+   `browser_watch_mode_presence_required` and resume when the host reports
+   presence again. Observation keeps working.
 
 ## Relationship to the YAML/Rego permission engine
 

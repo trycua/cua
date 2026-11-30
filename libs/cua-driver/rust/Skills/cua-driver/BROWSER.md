@@ -620,6 +620,11 @@ return arbitrary DOM attributes.
   the browser while calling the action background. When `detail.hit_test` is
   `covered` or `outside_viewport`, the ref's point did not reach the element;
   snapshot again first, since the page may have changed under it.
+- `browser_watch_mode_presence_required`: the trusted host reports nobody at
+  the computer while the tab is on a sensitive site (`detail.watch_origin`),
+  so click, type, select, pointer and navigate are paused. Do not retry or
+  work around it; `get_browser_state` still works. Input resumes on its own
+  once the host reports the person is back (`detail.resume: host_presence`).
 - closed tab, moved tab, browser restart, or reconnect: discard capabilities
   and bind again.
 

@@ -3399,11 +3399,20 @@ mod tests {
     #[test]
     fn unwatched_pixel_clicks_keep_their_own_delivery_report() {
         for (route, policy) in [
-            (PixelClickRoute::ForegroundHid, PixelActivationPolicy::ForegroundAssist),
-            (PixelClickRoute::BackgroundPid, PixelActivationPolicy::SuppressTarget),
+            (
+                PixelClickRoute::ForegroundHid,
+                PixelActivationPolicy::ForegroundAssist,
+            ),
+            (
+                PixelClickRoute::BackgroundPid,
+                PixelActivationPolicy::SuppressTarget,
+            ),
         ] {
             let (structured, note) = pixel_click_delivery(route, policy, false, true);
-            assert!(structured.get("user_app_deactivated").is_none(), "{route:?}");
+            assert!(
+                structured.get("user_app_deactivated").is_none(),
+                "{route:?}"
+            );
             assert!(structured.get("delivery_mode").is_none(), "{route:?}");
             assert_eq!(note, super::super::pixel_route::delivery_note(route));
         }

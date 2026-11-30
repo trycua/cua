@@ -301,6 +301,11 @@ pub struct WindowElement {
     /// Linux omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Native accessibility provider identifier. On Windows this is the UIA
+    /// AutomationId of a control outside the Document subtree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub id: Option<String>,
 }
 
 /// A readable native row with no action handle: static text, a label, a

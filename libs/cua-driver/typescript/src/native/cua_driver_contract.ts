@@ -6475,7 +6475,12 @@ export type WindowElement = {
      * macOS only: a link's navigation target, from `AXURL`. Windows and
      * Linux omit this.
      */
-    url?: string
+    url?: string,
+    /**
+     * Native accessibility provider identifier. On Windows this is the UIA
+     * AutomationId of a control outside the Document subtree.
+     */
+    id?: string
 }
 
 /**
@@ -6483,6 +6488,7 @@ export type WindowElement = {
  */
 export const WindowElement = (() => {
     const defaults = () => ({
+        id: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<WindowElement, ReturnType<typeof defaults>>(defaults);
@@ -6516,7 +6522,8 @@ const FfiConverterTypeWindowElement = (() => {
                 frame: FfiConverterOptionalTypeElementFrame.read(from),
                 min: FfiConverterOptionalFloat64.read(from),
                 max: FfiConverterOptionalFloat64.read(from),
-                url: FfiConverterOptionalString.read(from)
+                url: FfiConverterOptionalString.read(from),
+                id: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -6538,6 +6545,7 @@ const FfiConverterTypeWindowElement = (() => {
             FfiConverterOptionalFloat64.write(value.min, into);
             FfiConverterOptionalFloat64.write(value.max, into);
             FfiConverterOptionalString.write(value.url, into);
+            FfiConverterOptionalString.write(value.id, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterUInt64.allocationSize(value.elementIndex) +
@@ -6557,7 +6565,8 @@ const FfiConverterTypeWindowElement = (() => {
              FfiConverterOptionalTypeElementFrame.allocationSize(value.frame) +
              FfiConverterOptionalFloat64.allocationSize(value.min) +
              FfiConverterOptionalFloat64.allocationSize(value.max) +
-             FfiConverterOptionalString.allocationSize(value.url);
+             FfiConverterOptionalString.allocationSize(value.url) +
+             FfiConverterOptionalString.allocationSize(value.id);
 
         }
     };

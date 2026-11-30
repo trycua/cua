@@ -88,12 +88,14 @@ browser_prepare({
 })
 ```
 
-Without a `pid`, the driver launches a vendor-signed system install it can
-verify, never one a standard user could modify: Chrome or Edge (system Chromium
-on Linux), or Brave from `/Applications` on macOS, from an all-users install
-under Program Files on Windows, or from Brave's own package under
-`/opt/brave.com` on Linux. Brave's default Windows installer installs per user,
-and Snap and Flatpak installs are not covered; the driver refuses those.
+Without a `pid`, the driver launches only a system install that a standard
+user cannot modify: Chrome or Edge (system Chromium on Linux), or Brave. On
+macOS it checks the app's code signature (Brave from `/Applications`), on
+Windows the Authenticode publisher of an all-users install under Program Files,
+and on Linux that the executable and its parent directories are root-owned and
+not group- or world-writable (Brave from its own package under `/opt/brave.com`).
+Brave's default Windows installer installs per user, and Snap and Flatpak
+installs are not covered; the driver refuses those.
 
 Bind the window of the returned `prepared_pid`. An `isolated_new` profile is
 deleted when the session ends; use `{"mode": "isolated_named", "name": "research"}`

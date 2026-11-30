@@ -1896,7 +1896,8 @@ fn set_remote_debugging(
                                     Ok(())
                                 } else {
                                     Err(anyhow::anyhow!(
-                                        "the bounded Microsoft Edge foreground assist was unavailable"
+                                        "the bounded {} foreground assist was unavailable",
+                                        descriptor.product_name
                                     ))
                                 }
                             });
@@ -1907,7 +1908,8 @@ fn set_remote_debugging(
                                     BrowserRefusal::new(
                                         BrowserRefusalCode::BrowserWrongTargetRefused,
                                         format!(
-                                            "could not toggle the exact Microsoft Edge remote-debugging checkbox: {error}"
+                                            "could not toggle the exact {} remote-debugging checkbox: {error}",
+                                            descriptor.product_name
                                         ),
                                     ),
                                 ));

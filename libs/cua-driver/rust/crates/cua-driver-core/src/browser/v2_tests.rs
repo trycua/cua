@@ -18,7 +18,6 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::{json, Value};
 
-use crate::action_record::ActionExecutionRecord;
 use crate::protocol::{Content, ToolResult};
 use crate::tool::Tool;
 
@@ -3919,7 +3918,7 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
         "delivery_mode": "foreground", "session": SESSION
     });
     let foreground = BrowserClickTool::new(f.engine.clone())
-        .invoke(foreground_args.clone())
+        .invoke(foreground_args)
         .await;
     let s = structured(&foreground);
     assert_eq!(s["status"], "ok", "{s}");
@@ -3927,11 +3926,7 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
     assert_eq!(s["delivery_mode"], "foreground");
     let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
     assert_eq!(mouse.len(), 2, "press and release: {mouse:?}");
-    let public = ActionExecutionRecord::from_legacy("browser_click", &foreground_args, s)
-        .expect("browser click action record")
-        .public_result()
-        .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
+    let public = public_action_result(&foreground);
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
 
     let pointer_args = json!({
@@ -3939,16 +3934,12 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
         "delivery_mode": "foreground", "session": SESSION
     });
     let pointer = BrowserPointerTool::new(f.engine.clone())
-        .invoke(pointer_args.clone())
+        .invoke(pointer_args)
         .await;
     let p = structured(&pointer);
     assert_eq!(p["status"], "ok", "{p}");
     assert_eq!(p["delivery_mode"], "foreground", "{p}");
-    let public = ActionExecutionRecord::from_legacy("browser_pointer", &pointer_args, p)
-        .expect("browser pointer action record")
-        .public_result()
-        .expect("public browser pointer result");
-    let public = serde_json::to_value(public).expect("serialize public result");
+    let public = public_action_result(&pointer);
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
 }
 
@@ -4839,6 +4830,9 @@ async fn partial_keystrokes_report_exact_delivered_prefix() {
     assert_eq!(refusal["detail"]["requested_chars"], 4);
     assert_eq!(refusal["detail"]["delivered_chars"], 2);
     assert_eq!(refusal["detail"]["retryable"], false);
+    let public = public_action_result(&result);
+    assert_eq!(public["effect"], "partial", "{public}");
+    assert_eq!(public["delivery"]["delivered_count"], 2, "{public}");
 }
 
 #[tokio::test]
@@ -5181,6 +5175,10 @@ async fn dom_event_click_returns_when_its_handler_opens_a_dialog() {
     assert_eq!(s["route"], "dom_event", "{s}");
     assert_eq!(s["dialog"]["present"], true, "{s}");
     assert_eq!(s["dialog"]["kind"], "confirm", "{s}");
+    let public = public_action_result(&clicked);
+    assert_eq!(public["effect"], "unverifiable", "{public}");
+    assert_eq!(public["route"], "dom", "{public}");
+    assert_eq!(public["escalation"]["target"], "page", "{public}");
     let dialog_id = s["dialog"]["dialog_id"]
         .as_str()
         .expect("dialog id")
@@ -5280,6 +5278,13 @@ async fn dom_event_click_refuses_while_a_dialog_is_already_open() {
     let s = structured(&second);
     assert_eq!(s["refusal"]["code"], "browser_action_unavailable", "{s}");
     assert_eq!(s["refusal"]["detail"]["dialog"]["present"], true, "{s}");
+    let public = public_action_result(&second);
+    assert_eq!(public["effect"], "refused", "{public}");
+    assert_eq!(
+        public["error"]["code"], "browser_action_unavailable",
+        "{public}"
+    );
+    assert!(public.get("delivery").is_none(), "{public}");
     let clicks = recorded_calls(&f, "Runtime.callFunctionOn")
         .into_iter()
         .filter(|(_, p)| {
@@ -5381,6 +5386,11 @@ async fn trusted_click_returns_when_a_dialog_opens_on(opener: &'static str) {
     assert_eq!(s["route"], "trusted", "{s}");
     assert_eq!(s["dialog"]["present"], true, "{s}");
     assert_eq!(s["dialog"]["kind"], "confirm", "{s}");
+    let public = public_action_result(&clicked);
+    assert_eq!(public["effect"], "unverifiable", "{public}");
+    assert_eq!(public["route"], "trusted_input", "{public}");
+    assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
+    assert_eq!(public["escalation"]["target"], "page", "{public}");
     let dialog_id = s["dialog"]["dialog_id"]
         .as_str()
         .expect("dialog id")
@@ -5484,13 +5494,14 @@ async fn a_detached_dialog_that_closed_unseen_stops_blocking_clicks() {
     assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
 }
 
-fn public_click_result(result: &ToolResult) -> Value {
+/// The public `ActionResult` a browser action's own record projects.
+fn public_action_result(result: &ToolResult) -> Value {
     let public = result
         .action_record
         .as_ref()
-        .expect("typed browser click action record")
+        .expect("typed browser action record")
         .public_result()
-        .expect("public browser click result");
+        .expect("public browser action result");
     serde_json::to_value(public).expect("serialize public result")
 }
 
@@ -5512,7 +5523,7 @@ async fn trusted_ref_click_confirms_a_target_state_change() {
         content,
         Content::Text { text, .. } if text.contains("confirmed a target-state change")
     )));
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "confirmed", "{public}");
     assert_eq!(public["route"], "trusted_input", "{public}");
     assert_eq!(public["delivery"]["mode"], "background", "{public}");
@@ -5541,7 +5552,7 @@ async fn trusted_ref_click_that_changes_nothing_is_unverifiable_with_readback() 
         Content::Text { text, .. }
             if text.contains("target state remained unchanged; application effect is unverifiable")
     )));
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert_eq!(public["route"], "trusted_input", "{public}");
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
@@ -5569,7 +5580,7 @@ async fn trusted_ref_click_without_readback_is_unverifiable_without_evidence() {
         }))
         .await;
 
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert!(public["evidence"].is_null(), "{public}");
     assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
@@ -5587,18 +5598,10 @@ async fn trusted_coordinate_click_has_no_target_to_read_back() {
         .await;
 
     assert_eq!(structured(&result)["status"], "ok");
-    assert!(result.action_record.is_none());
     assert!(recorded_calls(&f, "DOM.resolveNode").is_empty());
-    let public = ActionExecutionRecord::from_legacy(
-        "browser_click",
-        &json!({ "x": 10, "y": 20 }),
-        structured(&result),
-    )
-    .expect("browser click action record")
-    .public_result()
-    .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
+    assert!(public["evidence"].is_null(), "{public}");
 }
 
 #[tokio::test]
@@ -5622,7 +5625,7 @@ async fn trusted_ref_click_whose_node_does_not_resolve_is_unverifiable_without_e
         content,
         Content::Text { text, .. } if text.contains("semantic target readback was unavailable")
     )));
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert!(public["evidence"].is_null(), "{public}");
     assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), 2);

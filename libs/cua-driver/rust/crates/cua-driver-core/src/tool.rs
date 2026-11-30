@@ -4089,9 +4089,18 @@ mod runtime_isolation_tests {
             }
         }
 
-        async fn invoke(&self, _args: serde_json::Value) -> crate::protocol::ToolResult {
+        async fn invoke(&self, args: serde_json::Value) -> crate::protocol::ToolResult {
             self.hits.fetch_add(1, Ordering::SeqCst);
-            crate::protocol::ToolResult::text("attested operation ran")
+            let result = crate::protocol::ToolResult::text("attested operation ran");
+            // Like the real producers, a browser action attaches its own record.
+            if self.def.name.starts_with("browser_") {
+                let record = crate::browser::action_outcome::BrowserAction::pointer(&args)
+                    .unverifiable(crate::action_record::ActualDelivery::Background)
+                    .build()
+                    .expect("probe record");
+                return result.with_action_record(record);
+            }
+            result
         }
     }
 
@@ -7462,22 +7471,14 @@ resources:
 
     #[test]
     fn action_projection_keeps_browser_refusal_diagnostics_and_closes_structured_content() {
-        let legacy = serde_json::json!({
-            "status": "refused",
-            "refusal": {
-                "code": "browser_ref_stale",
-                "message": "take a fresh browser snapshot"
-            }
-        });
-        let mut result = crate::protocol::ToolResult::text(
-            "refused (browser_ref_stale): take a fresh browser snapshot",
-        )
-        .with_structured(legacy.clone());
-        result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
-            "browser_click",
-            &serde_json::json!({"input_route": "trusted"}),
-            &legacy,
+        let refusal = crate::browser::refusal::BrowserRefusal::new(
+            crate::browser::refusal::BrowserRefusalCode::BrowserRefStale,
+            "take a fresh browser snapshot",
         );
+        let mut result = crate::browser::action_outcome::BrowserAction::pointer(
+            &serde_json::json!({"input_route": "trusted"}),
+        )
+        .finish(Err(refusal));
 
         publish_action_result(&mut result).expect("browser refusal should project");
         let structured = result.structured_content.as_ref().unwrap();

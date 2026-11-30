@@ -198,8 +198,12 @@ impl Tool for RunStepsTool {
                 `nth` (0-based, when several match), and `app` (app name or bundle id) and/or \
                 `window` (title substring) instead of pid/window_id. The batch reads the window \
                 fresh, waits up to 3 s (step `timeout_ms`, max 10000) for the element to \
-                appear, and acts on it; with only `app` it uses that app's frontmost window, so \
-                a dialog that opened on top is found. Later steps inherit the window, so name \
+                appear, and acts on it; with only `app` it searches that app's on-screen windows, \
+                topmost first, so a dialog that opened on top is found by its own controls. \
+                When the element (or, for a step with no element, the window itself) could \
+                be in more than one window, the step fails with code `ambiguous_window` and \
+                lists each window's pid, window_id and title instead of picking one; add \
+                `window` or pid and window_id. Later steps inherit the window, so name \
                 `app` once. The first lookup in a window also reads it once for `observe`, so \
                 the end diff shows what the batch changed even in a window you never read. Several matches fail with the candidates listed; add `nth` or a \
                 fuller name.\n\n\

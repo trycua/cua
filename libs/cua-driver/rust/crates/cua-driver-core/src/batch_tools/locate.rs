@@ -490,8 +490,12 @@ impl<'a> Locator<'a> {
         Ok(result.structured_content.unwrap_or(Value::Null))
     }
 
-    /// Resolve a spec to one window. With only `app` or `pid`, the app's
-    /// frontmost window wins, so a dialog that opens on top is found.
+    /// Resolve a spec to the one window an action without an element
+    /// selector goes to. A spec that names the window by `app` or `window`
+    /// title must match exactly one window (on-screen ones counted first):
+    /// several matches fail with `ambiguous_window` and the candidates, so
+    /// input never lands in a window the caller did not mean. With only
+    /// `pid`, the pid's frontmost window wins.
     pub async fn window(&self, spec: &WindowSpec) -> Result<Window, Miss> {
         if let Some((pid, window_id)) = spec.exact() {
             return Ok(Window {
@@ -502,7 +506,16 @@ impl<'a> Locator<'a> {
                 on_screen: true,
             });
         }
-        self.listed_window(spec).await
+        let mut windows = self.listed_windows(spec).await?;
+        if spec.app.is_some() || spec.title.is_some() {
+            if windows.iter().any(|window| window.on_screen) {
+                windows.retain(|window| window.on_screen);
+            }
+            if windows.len() > 1 {
+                return Err(ambiguous_window(spec, "the step", &windows));
+            }
+        }
+        Ok(windows.remove(0))
     }
 
     /// Like [`Self::window`], but always confirms the window through
@@ -770,18 +783,33 @@ impl<'a> Locator<'a> {
         }
     }
 
-    /// One pass over the windows `spec` names: the first window holding a
-    /// unique match wins. When none does, the miss comes from the window
-    /// with the most elements, whose nearest matches are the useful ones.
+    /// One pass over the windows `spec` names. Every searched window is
+    /// read: the element must be in exactly one of them, so a dialog on top
+    /// is found by its own controls, while a match in two windows (two
+    /// documents of one editor) fails with `ambiguous_window` instead of
+    /// acting in whichever is on top. When no window holds the element, the
+    /// miss comes from the window with the most elements, whose nearest
+    /// matches are the useful ones.
     async fn find_once(&self, spec: &WindowSpec, element: &ElementSpec) -> Result<Found, Miss> {
         let windows = self.search_windows(spec).await?;
+        // (search order, outcome) of the first hit and the first refusal.
+        let mut found: Option<(usize, Found)> = None;
+        let mut first_refusal: Option<(usize, Miss)> = None;
+        let mut holding: Vec<Window> = Vec::new();
         let mut best_miss: Option<(usize, Miss)> = None;
-        for window in &windows {
+        for (order, window) in windows.iter().enumerate() {
             let read = self.read(window).await?;
             match pick(&read, element) {
-                Ok(found) => return Ok(found),
-                Err(miss) if miss.code == "ambiguous" || miss.code == "not_addressable" => {
-                    return Err(miss.in_window(window))
+                Ok(hit) => {
+                    holding.push(window.clone());
+                    found.get_or_insert((order, hit));
+                }
+                Err(miss) if miss.code == "ambiguous" => {
+                    holding.push(window.clone());
+                    first_refusal.get_or_insert((order, miss.in_window(window)));
+                }
+                Err(miss) if miss.code == "not_addressable" => {
+                    first_refusal.get_or_insert((order, miss.in_window(window)));
                 }
                 Err(miss) => {
                     let size = read.elements.len();
@@ -790,6 +818,16 @@ impl<'a> Locator<'a> {
                     }
                 }
             }
+        }
+        if holding.len() > 1 {
+            return Err(ambiguous_window(spec, &element.describe(), &holding));
+        }
+        // A refusal in a window searched before the hit's wins.
+        match (first_refusal, found) {
+            (Some((refused, miss)), Some((hit, _))) if refused < hit => return Err(miss),
+            (_, Some((_, hit))) => return Ok(hit),
+            (Some((_, miss)), None) => return Err(miss),
+            (None, None) => {}
         }
         let (_, mut miss) = best_miss.expect("search_windows is never empty");
         if windows.len() > 1 {
@@ -1039,6 +1077,33 @@ fn spreadsheet_cell_hint(spec: &ElementSpec) -> String {
         ),
         _ => String::new(),
     }
+}
+
+/// Refusal for a name-based lookup that more than one window satisfies.
+/// Lists each window's pid, window_id and title so the next call can pin
+/// one; `ambiguous_window` is not retried, since waiting cannot settle it.
+fn ambiguous_window(spec: &WindowSpec, what: &str, windows: &[Window]) -> Miss {
+    let listed: Vec<String> = windows
+        .iter()
+        .take(CANDIDATES_SHOWN)
+        .map(|window| format!("pid {} {}", window.pid, window.describe()))
+        .collect();
+    let more = windows.len().saturating_sub(CANDIDATES_SHOWN);
+    Miss::new(
+        "ambiguous_window",
+        format!(
+            "{what} could mean any of {} windows for {}; name one with `window` (a title \
+             substring) or `pid` and `window_id`: {}{}",
+            windows.len(),
+            spec.describe(),
+            listed.join("; "),
+            if more > 0 {
+                format!("; and {more} more")
+            } else {
+                String::new()
+            }
+        ),
+    )
 }
 
 fn pick(read: &Read, spec: &ElementSpec) -> Result<Found, Miss> {

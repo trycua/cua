@@ -119,6 +119,20 @@ impl Harness {
         .presented()
     }
 
+    /// Launch with the opt-in task controls, among them the Note field
+    /// (`txt-note`), recording their state at `state_path`.
+    fn launch_with_task_controls(state_path: &Path) -> Self {
+        let state_path = state_path.to_str().expect("UTF-8 task state path");
+        Self::spawn(
+            None,
+            None,
+            false,
+            None,
+            &[("CUA_APPKIT_TASK_STATE", state_path)],
+        )
+        .presented()
+    }
+
     /// Launch with the opt-in Save sheet button (`save_sheet` scenario).
     fn launch_with_save_sheet() -> Self {
         Self::spawn(None, None, false, None, &[("CUA_APPKIT_SAVE_SHEET", "1")]).presented()
@@ -2032,9 +2046,9 @@ fn harness_appkit_type_text_background() {
             let idx = element_index_by_id(snap_pre.tree_text(), "txt-input")
                 .expect("txt-input element_index not found");
 
-            // Address the field through type_text itself. AXTextField does not
-            // advertise AXPress, so a preparatory click would test an invalid
-            // action and fail before the keyboard/value delivery path runs.
+            // Address the field through type_text itself so this case covers
+            // type_text's own focus step, not the click that focuses a field
+            // (harness_appkit_click_on_a_text_role_focuses_it).
             let resp = driver.call(
                 "type_text",
                 serde_json::json!({
@@ -2052,6 +2066,102 @@ fn harness_appkit_type_text_background() {
                 post.contains("kbd-cua"),
                 "type_text keystroke did not land in the text field; snapshot:\n{post}"
             );
+        },
+    );
+}
+
+/// A text control advertises no `AXPress`, so a click used to dispatch one
+/// anyway: the app answered `-25206` and nothing took focus (#3850). A click on
+/// a text role means "put the caret here". The proof is that unaddressed text
+/// typed next lands in the clicked field, and only there.
+#[test]
+#[ignore]
+fn harness_appkit_click_on_a_text_role_focuses_it() {
+    // The Note field is one of the opt-in task controls; an ordinary launch
+    // has only the one text field this case moves focus away from.
+    let state_dir = tempfile::tempdir().expect("create task state directory");
+    let state_path = state_dir.path().join("task-state.json");
+    run_case_with(
+        native_background_case(
+            "appkit",
+            "click_text_focus",
+            Targeting::Ax,
+            DriverRoute::MacosAxValue,
+        ),
+        || Harness::launch_with_task_controls(&state_path),
+        |pid, wid, driver| {
+            let (_, passed) = run_with_background_oracles(
+                driver,
+                TargetWindow {
+                    pid,
+                    native_id: wid,
+                },
+                |driver| {
+                    let click_and_type = |driver: &mut McpDriver, identifier: &str, text: &str| {
+                        let snapshot = snapshot_elements(driver, pid, wid);
+                        let clicked = driver.call(
+                            "click",
+                            serde_json::json!({
+                                "pid": pid as i64,
+                                "window_id": wid,
+                                "element_token": element_token_by_id(&snapshot, identifier)
+                            }),
+                        );
+                        assert!(
+                            !clicked.is_error(),
+                            "click {identifier} failed: {}",
+                            clicked.text()
+                        );
+                        assert!(
+                            !clicked.text().contains("does not advertise"),
+                            "a text role still had an AXPress dispatched at it: {}",
+                            clicked.text()
+                        );
+                        assert_eq!(
+                            clicked.action_effect(),
+                            Some("confirmed"),
+                            "focusing {identifier} is confirmed by read-back: {}",
+                            clicked.raw
+                        );
+                        let typed = driver.call(
+                            "type_text",
+                            serde_json::json!({
+                                "pid": pid as i64,
+                                "window_id": wid,
+                                "text": text
+                            }),
+                        );
+                        assert!(!typed.is_error(), "type_text failed: {}", typed.text());
+                        std::thread::sleep(Duration::from_millis(250));
+                    };
+                    click_and_type(driver, "txt-note", "note-cua");
+                    click_and_type(driver, "txt-input", "focus-cua");
+
+                    let after = snapshot_elements(driver, pid, wid);
+                    let field = |identifier: &str| {
+                        after
+                            .tree_text()
+                            .lines()
+                            .find(|line| has_id(line, identifier))
+                            .unwrap_or_else(|| {
+                                panic!("no {identifier} row:\n{}", after.tree_text())
+                            })
+                            .to_owned()
+                    };
+                    let (note, input) = (field("txt-note"), field("txt-input"));
+                    assert!(
+                        note.contains("note-cua")
+                            && !note.contains("focus-cua")
+                            && input.contains("focus-cua")
+                            && !input.contains("note-cua"),
+                        "each click did not move focus to its own field; note: {note}; \
+                         input: {input}\n{}",
+                        after.tree_text()
+                    );
+                },
+            )
+            .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            Observation::delivered_with_fixture_state(passed)
         },
     );
 }
@@ -2651,6 +2761,38 @@ fn await_save_sheet_closed(driver: &mut McpDriver, pid: u32, wid: u64, state: &s
     }
 }
 
+/// Wait until the button labelled `label` is published enabled and return its
+/// token from that fresh snapshot. NSSavePanel re-validates the name after the
+/// field's value changes and reports its Save button `AXEnabled=false` until
+/// that settles, so a token read right after typing the name can name a button
+/// that is still disabled; the driver refuses to press one (`element_disabled`).
+fn await_enabled_button(driver: &mut McpDriver, pid: u32, wid: u64, label: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = snapshot_elements(driver, pid, wid);
+        let token = snapshot.structured()["elements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|element| {
+                element["role"] == "AXButton"
+                    && element["label"] == label
+                    && element["enabled"] != false
+            })
+            .and_then(|element| element["element_token"].as_str())
+            .map(str::to_owned);
+        if let Some(token) = token {
+            return token;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the {label} button never reported enabled:\n{}",
+            snapshot.tree_text()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// An NSSavePanel shown as a sheet has its own CGWindowID, but its controls
 /// are in the accessibility tree of the window it is attached to (#3351,
 /// #4392). Its name field and Save button act by element token through that
@@ -2709,8 +2851,7 @@ fn harness_appkit_save_sheet_controls_act_through_their_window() {
                         own.raw
                     );
 
-                    let save = element_token_by_role_text(&snapshot, "AXButton", "Save")
-                        .unwrap_or_else(|| panic!("no Save button:\n{}", snapshot.tree_text()));
+                    let save = await_enabled_button(driver, pid, wid, "Save");
                     let saved = driver.call(
                         "click",
                         serde_json::json!({

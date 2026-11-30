@@ -65,6 +65,16 @@ PUBLISHED_INSTALLER_BUMP_RE = re.compile(
     r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?: \[skip ci\])?(?: \(#\d+\))?$",
     re.IGNORECASE,
 )
+# The release workflow's post-publish bookkeeping PR: same-repository branch
+# `post-publish-installer-<run id>-<attempt>` that touches only these files.
+INSTALLER_BOOKKEEPING_BRANCH_RE = re.compile(r"^post-publish-installer-\d+-[1-5]$")
+INSTALLER_BOOKKEEPING_PATHS = frozenset(
+    {
+        ".github/release-state/cua-driver-rs-published-version",
+        "libs/cua-driver/scripts/_install-rust.sh",
+        "libs/cua-driver/scripts/install.ps1",
+    }
+)
 NOREPLY_RE = re.compile(
     r"^(?:\d+\+)?(?P<login>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?)@users\.noreply\.github\.com$",
     re.IGNORECASE,
@@ -442,6 +452,32 @@ def release_entries(
             for entry in entries
         ]
     return [entry for entry in entries if entry.change_type in allowed_types]
+
+
+def is_installer_bookkeeping_pr(
+    *,
+    title: str,
+    head_ref: str,
+    head_repository: str,
+    repository: str,
+    changed_paths: Sequence[str],
+) -> bool:
+    """Return whether this is the release workflow's installer-version bookkeeping PR.
+
+    The PR is opened before any label can exist (gh applies labels after the
+    create call, and the app's label event cannot re-run the opened check in
+    time), so the validator recognises it by what it is: a same-repository
+    branch with the workflow's name, the exact bookkeeping title and a diff
+    limited to the three installer-version files. All four must hold.
+    """
+    return (
+        bool(repository)
+        and head_repository == repository
+        and INSTALLER_BOOKKEEPING_BRANCH_RE.match(head_ref) is not None
+        and PUBLISHED_INSTALLER_BUMP_RE.match(title) is not None
+        and bool(changed_paths)
+        and set(changed_paths) <= INSTALLER_BOOKKEEPING_PATHS
+    )
 
 
 def validate_pr_title(
@@ -2021,6 +2057,10 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--title", required=True)
     validate.add_argument("--require-release", action="store_true")
     validate.add_argument("--allow-non-release", action="store_true")
+    validate.add_argument("--head-ref", default="")
+    validate.add_argument("--head-repository", default="")
+    validate.add_argument("--repository", default="")
+    validate.add_argument("--changed-path", action="append", default=[])
     validate.add_argument("--forbid-any-releasing-title", action="store_true")
     validate.add_argument("--pull-body", default="")
 
@@ -2097,7 +2137,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             validate_pr_title(
                 args.title,
                 require_release=args.require_release,
-                allow_non_release=args.allow_non_release,
+                allow_non_release=args.allow_non_release
+                or is_installer_bookkeeping_pr(
+                    title=args.title,
+                    head_ref=args.head_ref,
+                    head_repository=args.head_repository,
+                    repository=args.repository,
+                    changed_paths=args.changed_path,
+                ),
                 forbid_any_releasing_title=args.forbid_any_releasing_title,
                 pull_body=args.pull_body,
             )

@@ -249,7 +249,7 @@ impl Tool for SetValueTool {
         );
         // WebKit (not Chromium or Electron) web content: a field that ignores
         // the write may take it once focused.
-        let webkit_field = ax_echo_surface && !is_chromium_popup_owner(pid);
+        let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
 
         let plan = match resolve_write_plan(
             &_mutation_lease,
@@ -1243,13 +1243,25 @@ fn retype_blocking(
         let after = unsafe { copy_string_attr(element, "AXValue") };
         (after.as_deref() == Some(""), Some(0))
     } else {
-        super::type_text::type_and_drain(
+        // The old text is selected: a refocus could collapse that selection,
+        // so finishing a partly taken batch only re-checks focus.
+        let still_focused = || {
+            if crate::input::ax_actions::element_has_keyboard_focus(pid, element_ptr) {
+                Ok(())
+            } else {
+                Err(crate::input::ax_actions::KeyFocusUnconfirmed.into())
+            }
+        };
+        super::type_text::send_and_drain(
             pid,
             value,
             0,
             Some(""),
             Some((element_ptr, Some(element_index))),
             Some(window_id),
+            false,
+            None,
+            &still_focused,
         )?
     };
 
@@ -1545,20 +1557,12 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
     }
 }
 
-/// Whether a popup belongs to a Chromium renderer (Chrome-family browsers and
-/// Electron apps), whose `<select>` menu is a native popup.
-fn is_chromium_popup_owner(pid: i32) -> bool {
-    let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
-    super::type_text::is_chromium_identity(&bundle_id)
-        || crate::browser::electron_js::ElectronJs::is_electron(pid)
-}
-
 /// Whether pressing `element` would open a Chromium or Electron `<select>`
 /// menu: an `AXPopUpButton` inside web content of a Chromium renderer. The
 /// browser's own toolbar popups have no web-area ancestor and do not match.
 pub(super) fn is_chromium_web_select(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
     unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
-        && is_chromium_popup_owner(pid)
+        && super::type_text::is_chromium_embedder(pid)
         && super::type_text::target_in_web_area(
             pid,
             Some((element as usize, None)),
@@ -1629,7 +1633,7 @@ fn select_chromium_popup_by_typeahead(
     if wanted.is_empty()
         || crate::apps::frontmost_pid() == Some(pid)
         || popup_menu_is_open(popup)
-        || !is_chromium_popup_owner(pid)
+        || !super::type_text::is_chromium_embedder(pid)
     {
         return None;
     }

@@ -512,7 +512,28 @@ impl Tool for GetWindowStateTool {
         // property reads), so when the walk task itself outlives the budget
         // the response carries an empty tree flagged `truncated` instead of an
         // error, and the screenshot below still comes back.
-        let tree_result = if do_tree {
+        // A window above the Driver's integrity level is never walked: UIPI
+        // blocks its tree, and the walk has crashed uiautomationcore.dll
+        // inside the Driver (#3656). The screenshot below still comes back.
+        let uipi_refusal = if do_tree {
+            crate::input::uia_walk_blocked_by_uipi(hwnd)
+        } else {
+            None
+        };
+        let tree_result = if let Some(refusal) = uipi_refusal.clone() {
+            let tree = crate::uia::UiaTreeResult {
+                tree_markdown: refusal,
+                nodes: Vec::new(),
+                elements_complete: false,
+            };
+            let payload = crate::uia::snapshot::UiaSnapshot::from_nodes(
+                &mut [],
+                crate::uia::snapshot::SnapshotKind::Uia,
+            );
+            let walk =
+                cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements).outcome();
+            Some((tree, payload, walk))
+        } else if do_tree {
             let tree_task = tokio::task::spawn_blocking(move || {
                 let mut budget =
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
@@ -722,7 +743,16 @@ impl Tool for GetWindowStateTool {
                     // UIA tree means element_index has nothing to bind to, so the
                     // deliberate move is an element px action — read the screenshot
                     // already in this response and click by pixel (x,y).
-                    if is_msaa {
+                    if let Some(refusal) = uipi_refusal.as_deref() {
+                        structured["degraded"] = json!(true);
+                        structured["degraded_reason"] = json!(refusal);
+                        structured["escalation"] = json!({
+                            "recommended": "px",
+                            "reason": "the window runs above Cua Driver's integrity level; \
+                                       act by pixel (x,y) off the screenshot in this \
+                                       response, or run Cua Driver elevated."
+                        });
+                    } else if is_msaa {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(
                             "msaa_fallback_partial: the UIA provider was unavailable and \

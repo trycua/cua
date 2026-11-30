@@ -2184,7 +2184,7 @@
     },
     {
       "name": "invoke_menu",
-      "description": "Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. Missing, ambiguous, structurally mismatched, and other disabled segments fail closed; this tool never falls back to pixels. On macOS, a disabled Save (⌘S) in a background document window with a known document path is saved through the app’s scripting interface using Apple Events instead, without activating the app. This requires per-app Automation consent and may show macOS’s first-use consent prompt; denied permission refuses the save.",
+      "description": "Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. Missing, ambiguous, structurally mismatched, and other disabled segments fail closed; this tool never falls back to pixels. On macOS, a disabled Save (\u2318S) in a background document window with a known document path is saved through the app\u2019s scripting interface using Apple Events instead, without activating the app. This requires per-app Automation consent and may show macOS\u2019s first-use consent prompt; denied permission refuses the save.",
       "platforms": [
         "macos",
         "windows",
@@ -2207,7 +2207,7 @@
       },
       "input_schema": {
         "additionalProperties": false,
-        "description": "Exact, immediate-child application menu path to resolve and invoke through\nthe operating system's accessibility API. Path labels are matched after\ntrimming surrounding whitespace and otherwise remain case-sensitive. On\nmacOS, three periods in a label also match the ellipsis character that\nnative menu titles use (`Save As...` finds `Save As…`).",
+        "description": "Exact, immediate-child application menu path to resolve and invoke through\nthe operating system's accessibility API. Path labels are matched after\ntrimming surrounding whitespace and otherwise remain case-sensitive. On\nmacOS, three periods in a label also match the ellipsis character that\nnative menu titles use (`Save As...` finds `Save As\u2026`).",
         "properties": {
           "delivery_mode": {
             "description": "`background` (default) never takes the user's keyboard or pointer and refuses with\n`background_unavailable` when the item can only be reached by opening a menu. `foreground`\nis the explicit escalation that may activate the window and open menus. Linux honors it;\nmacOS and Windows accept it and keep their existing menu behavior.",
@@ -3812,7 +3812,8 @@
       ],
       "capabilities": [
         "input.pointer.scroll",
-        "accessibility.element_tokens"
+        "accessibility.element_tokens",
+        "input.delivery_mode"
       ],
       "annotations": {
         "read_only": false,
@@ -3836,6 +3837,14 @@
             "enum": [
               "line",
               "page"
+            ],
+            "type": "string"
+          },
+          "delivery_mode": {
+            "description": "`background` keeps the user's pointer and focus; `foreground` may use the real pointer.\nA desktop target scrolls with the real pointer, so it refuses `background` with\n`background_unavailable`; pass `foreground` there, as for a desktop click.",
+            "enum": [
+              "background",
+              "foreground"
             ],
             "type": "string"
           },

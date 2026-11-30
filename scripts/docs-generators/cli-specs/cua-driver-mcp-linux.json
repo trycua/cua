@@ -1620,7 +1620,7 @@
      },
      "scope": {
       "default": "window",
-      "description": "Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates. Default \"window\".",
+      "description": "Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates; it uses the real pointer and refuses delivery_mode \"background\". Default \"window\".",
       "enum": [
        "window",
        "desktop"

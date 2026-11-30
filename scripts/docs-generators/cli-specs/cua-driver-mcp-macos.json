@@ -1382,7 +1382,7 @@
      },
      "scope": {
       "default": "window",
-      "description": "\"desktop\" with x,y and no pid/window_id uses get_desktop_state coordinates.",
+      "description": "\"desktop\" with x,y and no pid/window_id uses get_desktop_state coordinates and the real pointer; it refuses delivery_mode \"background\".",
       "enum": [
        "window",
        "desktop"

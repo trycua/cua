@@ -291,7 +291,7 @@ impl SessionManifest {
                 _ => refused(),
             },
             "file_transfer_and_output" => self.authorize_file_resource(kind, resource),
-            "browser_bound_input" | "browser_consequential_action" => {
+            "browser_bound_input" | "browser_consequential_action" | "browser_form_submit" => {
                 self.authorize_resource_origin(resource)
             }
             "process_control" => {

@@ -3713,6 +3713,78 @@ async fn protected_browser_scope_reproves_live_origin_and_omits_sensitive_url_te
     );
 }
 
+/// Rename the fixture's main-frame button (backend 10) in every stored
+/// snapshot, as a page whose button now reads `name` would have minted it.
+fn relabel_main_button(f: &Fixture, target_id: &str, name: &str) {
+    f.engine.store.update_target(SESSION, target_id, |record| {
+        for tab in record.tabs.values_mut() {
+            for snapshot in tab.snapshots.values_mut() {
+                for entry in snapshot.refs.values_mut() {
+                    if entry.backend_node_id == 10 {
+                        entry.label = Some(format!("aria-label={name} id=main-btn"));
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[tokio::test]
+async fn click_attests_a_submit_only_from_the_driver_minted_ref() {
+    use crate::authorization::TypedConsequentialAction;
+
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let reference = ref_of(&snap, "main", "main-btn");
+    let tool = BrowserClickTool::new(f.engine.clone());
+    let args = json!({
+        "target_id": target, "tab_id": tab, "ref": reference, "session": SESSION
+    });
+
+    // The fixture's nameless button proves nothing; it stays ordinary input.
+    assert_eq!(tool.typed_consequential_action(&args).await, None);
+
+    relabel_main_button(&f, &target, "Send");
+    assert_eq!(
+        tool.typed_consequential_action(&args).await,
+        Some(TypedConsequentialAction::FormSubmit)
+    );
+    let submit = tool
+        .protected_resource_scope("browser_form_submit", &args)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(submit["action_class"], "form_submit");
+    assert_eq!(
+        submit["submit_proof"],
+        json!({ "kind": "accessible_name", "token": "send" })
+    );
+    assert_eq!(submit["live_origin"], "https://fixture.test");
+    let input = tool
+        .protected_resource_scope("browser_bound_input", &args)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(input["action_class"], "page_input");
+    assert!(input.get("submit_proof").is_none());
+
+    // A control that no longer proves a submit cannot be granted as one.
+    relabel_main_button(&f, &target, "Resend");
+    assert_eq!(tool.typed_consequential_action(&args).await, None);
+    assert!(tool
+        .protected_resource_scope("browser_form_submit", &args)
+        .await
+        .is_err());
+
+    // Coordinates name no control, so they prove nothing either.
+    let coordinates = json!({
+        "target_id": target, "tab_id": tab, "x": 10, "y": 20, "session": SESSION
+    });
+    relabel_main_button(&f, &target, "Send");
+    assert_eq!(tool.typed_consequential_action(&coordinates).await, None);
+}
+
 #[tokio::test]
 async fn an_open_dialog_moves_the_origin_proof_off_the_blocked_renderer() {
     let f = fixture_with(|st| st.dialog_open = true).await;

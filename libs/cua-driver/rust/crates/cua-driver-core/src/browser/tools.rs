@@ -1410,11 +1410,19 @@ impl Tool for BrowserClickTool {
         adapter_id: &str,
         args: &Value,
     ) -> ProtectedResourceOwnership {
-        if adapter_id == "browser_bound_input" {
+        if matches!(adapter_id, "browser_bound_input" | "browser_form_submit") {
             browser_resource_ownership(&self.engine, args).await
         } else {
             ProtectedResourceOwnership::UserOwned
         }
+    }
+
+    async fn typed_consequential_action(
+        &self,
+        args: &Value,
+    ) -> Option<crate::authorization::TypedConsequentialAction> {
+        self.submit_proof(args)
+            .map(|_| crate::authorization::TypedConsequentialAction::FormSubmit)
     }
 
     async fn protected_resource_scope(
@@ -1422,10 +1430,29 @@ impl Tool for BrowserClickTool {
         adapter_id: &str,
         args: &Value,
     ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
-        if adapter_id == "browser_bound_input" {
-            browser_protected_resource_scope(&self.engine, args, "browser_click").await
-        } else {
-            Ok(None)
+        match adapter_id {
+            "browser_bound_input" => {
+                browser_protected_resource_scope(&self.engine, args, "browser_click").await
+            }
+            "browser_form_submit" => {
+                // Re-prove the submit from the driver-minted ref; a ref that no
+                // longer resolves to a submit control fails closed.
+                let proof = self.submit_proof(args).ok_or_else(|| {
+                    "the click target is no longer a provable submit control".to_owned()
+                })?;
+                let mut resource =
+                    browser_protected_resource_scope(&self.engine, args, "browser_click").await?;
+                if let Some(resource) = resource.as_mut() {
+                    resource["action_class"] = Value::String(
+                        crate::authorization::TypedConsequentialAction::FormSubmit
+                            .action_class()
+                            .to_owned(),
+                    );
+                    resource["submit_proof"] = proof.as_json();
+                }
+                Ok(resource)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1436,6 +1463,27 @@ impl Tool for BrowserClickTool {
 }
 
 impl BrowserClickTool {
+    /// Classify the click target from the ref this session's snapshot minted.
+    /// Coordinate clicks and refs that do not resolve prove nothing and stay
+    /// ordinary bound input; the click itself refuses a stale ref.
+    fn submit_proof(&self, args: &Value) -> Option<super::consequential_click::SubmitProof> {
+        let session = args
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|session| !session.is_empty())?;
+        let target_id = args.get("target_id").and_then(Value::as_str)?;
+        let tab_id = args.get("tab_id").and_then(Value::as_str)?;
+        let external = args.get("ref").and_then(Value::as_str)?;
+        let runtime_session = crate::tool::current_dispatch_authorization_context()
+            .map(|context| context.runtime_session_key(session))
+            .unwrap_or_else(|| session.to_owned());
+        let entry = self
+            .engine
+            .store
+            .resolve_ref(&runtime_session, target_id, tab_id, external)
+            .ok()?;
+        super::consequential_click::classify_ref(&entry).submit_proof()
+    }
     async fn run(&self, args: Value, action: BrowserAction) -> Result<ToolResult, BrowserRefusal> {
         let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id"))
         {

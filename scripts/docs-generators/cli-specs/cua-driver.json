@@ -27,6 +27,12 @@
      "help": "Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.",
      "name": "embedded",
      "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.",
+     "name": "text-only",
+     "short_name": null
     }
    ],
    "name": "mcp",

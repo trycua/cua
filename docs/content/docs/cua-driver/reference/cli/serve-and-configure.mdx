@@ -92,6 +92,7 @@ cua-driver mcp [OPTIONS]
 | <span id="cua-driver-mcp--grant"></span>`--grant` | string |  | Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile. |
 | <span id="cua-driver-mcp--direct"></span>`--direct` | boolean | `false` | Own the runtime in this MCP process; mutually exclusive with --socket. |
 | <span id="cua-driver-mcp--embedded"></span>`--embedded` | boolean | `false` | Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app. |
+| <span id="cua-driver-mcp--text-only"></span>`--text-only` | boolean | `false` | Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note. |
 
 **Examples**
 

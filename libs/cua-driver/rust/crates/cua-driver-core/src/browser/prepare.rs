@@ -1425,6 +1425,23 @@ impl BrowserEngine {
             })
     }
 
+    /// The pid of the live headless launch `target` that `session` prepared,
+    /// on any transport. For classifying resource ownership only: binding
+    /// resolves the anchor with [`Self::headless_launch`].
+    pub(crate) fn headless_launch_pid(&self, session: &str, target: &str) -> Option<i64> {
+        self.managed_browsers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|browser| {
+                browser
+                    .headless
+                    .as_ref()
+                    .is_some_and(|launch| launch.target == target && launch.session == session)
+            })
+            .map(|browser| browser.owned_pid)
+    }
+
     pub(crate) fn cleanup_prepared_session(&self, session: &str) {
         // The store is shared with the registry, which owns the session's
         // other launch records. Drop only the browsers reaped here, so none

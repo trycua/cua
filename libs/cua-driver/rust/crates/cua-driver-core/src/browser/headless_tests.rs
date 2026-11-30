@@ -547,6 +547,35 @@ async fn headless_mutation_refuses_after_identity_endpoint_or_session_drift() {
     assert_eq!(h.platform.native_calls.load(Ordering::SeqCst), 0);
 }
 
+/// The registry classifies ownership from the public arguments, which carry
+/// no transport, so a launch prepared over a transport must still classify as
+/// driver-owned before the bind runs.
+#[tokio::test]
+async fn headless_anchor_is_driver_owned_from_public_arguments() {
+    let h = harness().await;
+    let session = unique("headless-ownership");
+    let prepared = prepare(
+        &h,
+        json!({"session": session, "_transport_session_id": "transport-a"}),
+    )
+    .await;
+    let anchor = structured(&prepared)["attachment"]["headless_target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let public = json!({"session": session, "headless_target": anchor});
+    assert_eq!(
+        super::tools::browser_resource_ownership(&h.engine, &public).await,
+        crate::tool::ProtectedResourceOwnership::DriverOwned
+    );
+    let forged = json!({"session": session, "headless_target": "hl-forged"});
+    assert_eq!(
+        super::tools::browser_resource_ownership(&h.engine, &forged).await,
+        crate::tool::ProtectedResourceOwnership::UserOwned
+    );
+    crate::session::fire_session_end(&session);
+}
+
 #[tokio::test]
 async fn headless_record_removal_refuses_mutation_even_with_a_live_target_capability() {
     let h = harness().await;

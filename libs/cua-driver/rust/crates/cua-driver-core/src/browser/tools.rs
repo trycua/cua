@@ -293,13 +293,12 @@ pub(crate) async fn browser_resource_ownership(
             .and_then(|target_id| engine.store.get_target(&runtime_session, target_id).ok())
             .map(|target| target.pid)
             .or_else(|| {
+                // These are the public arguments, which never carry the
+                // transport; the bind itself re-checks it.
                 let target = args.get("headless_target").and_then(Value::as_str)?;
-                let transport = args.get("_transport_session_id").and_then(Value::as_str);
                 engine
-                    .headless_launch(&runtime_session, transport, target)
-                    .or_else(|_| engine.headless_launch(session, transport, target))
-                    .ok()
-                    .map(|(pid, _)| pid)
+                    .headless_launch_pid(&runtime_session, target)
+                    .or_else(|| engine.headless_launch_pid(session, target))
             })
     });
     let Some(pid) = pid else {

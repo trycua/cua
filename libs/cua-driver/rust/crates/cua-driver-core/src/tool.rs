@@ -4680,7 +4680,8 @@ resources:
             .is_some_and(|message| message.contains("files.deny")));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // The same trajectory passes the fence when the deny names elsewhere.
+        // The same trajectory passes the manifest when the deny names
+        // elsewhere. Later adapters may still need a host this test lacks.
         let elsewhere = tempfile::tempdir().unwrap();
         let allowed = registry
             .invoke_with_context(
@@ -4689,12 +4690,13 @@ resources:
                 manifest_context(PermissionMode::Unrestricted, &manifest(elsewhere.path())),
             )
             .await;
-        assert!(
+        assert_ne!(
             allowed
                 .structured_content
                 .as_ref()
-                .and_then(|value| value.pointer("/refusal"))
-                .is_none(),
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("bounded_resource_outside_manifest"),
             "{allowed:?}"
         );
     }

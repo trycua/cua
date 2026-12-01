@@ -264,14 +264,56 @@ async fn e2e_macos_desktop_stream_double_click_selects_a_word() {
         return;
     }
     let (_reg, _spaces, space) = connect(target).await;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = format!("/tmp/cua-e2e-double-click-{nanos}.txt");
 
+    // The steps run as a task so a panic in any of them still reaches the
+    // teardown below before it fails the test.
+    let outcome = tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(single_then_double_click(space.clone(), path.clone())).await
+        })
+        .await;
+    bash(&space, &format!("pkill -x TextEdit; rm -f {path}")).await;
+    let (after_single, after_double, acks) = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("the test task did not finish: {error}"),
+    };
+
+    assert!(
+        !acks
+            .iter()
+            .any(|a| a["payload"]["delivered"] == false || a["type"] == "error"),
+        "input was not delivered: {acks:#?}"
+    );
+    assert_eq!(
+        after_single.trim(),
+        "sentinel",
+        "a single click selects nothing"
+    );
+    assert_eq!(
+        after_double.trim(),
+        "cuaword",
+        "a double-click selects the word"
+    );
+}
+
+/// Open `path` in TextEdit, then single-click it and copy, then double-click
+/// it and copy. Returns the clipboard after each copy and the input acks.
+async fn single_then_double_click(
+    space: Space,
+    path: String,
+) -> (String, String, Vec<serde_json::Value>) {
     // A plain-text document of one repeated word: a double-click anywhere in
     // the text selects it. The clipboard starts as a sentinel so a stale copy
     // cannot pass. TextEdit is quit first so its only window is this
     // document (window titles are not relied on: a Space without the Screen
     // Recording grant reports none). No AppleScript (it raises an Automation
     // consent prompt); `open` and `pkill` need none.
-    let path = "/tmp/cua-e2e-double-click.txt";
     bash(
         &space,
         &format!(
@@ -345,25 +387,8 @@ async fn e2e_macos_desktop_stream_double_click_selects_a_word() {
     let after_double = bash(&space, "pbpaste").await;
 
     session.close().await.unwrap();
-    bash(&space, &format!("pkill -x TextEdit; rm -f {path}")).await;
-
     let acks = events.acks.lock().unwrap().clone();
-    assert!(
-        !acks
-            .iter()
-            .any(|a| a["payload"]["delivered"] == false || a["type"] == "error"),
-        "input was not delivered: {acks:#?}"
-    );
-    assert_eq!(
-        after_single.trim(),
-        "sentinel",
-        "a single click selects nothing"
-    );
-    assert_eq!(
-        after_double.trim(),
-        "cuaword",
-        "a double-click selects the word"
-    );
+    (after_single, after_double, acks)
 }
 
 /// Run a shell command in the Space and return its stdout.

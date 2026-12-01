@@ -949,12 +949,20 @@ pub(crate) fn live_wayland_element_local_coords(
 ) -> anyhow::Result<(f64, f64)> {
     // Sway would project the extents through the pid's preferred window,
     // which may be a sibling of the target. Read the target's origin and
-    // geometry from one IPC snapshot and project through that origin.
-    let sway = crate::wayland::inject_accessibility_offset(pid)
-        .is_none()
-        .then(|| crate::wayland::sway_ipc::window_for_id(xid))
-        .flatten()
-        .filter(|window| window.pid == pid);
+    // geometry from one IPC snapshot and project through that origin; with
+    // no exact snapshot of the target, refuse rather than fall back to it.
+    let sway = (crate::wayland::inject_accessibility_offset(pid).is_none()
+        && std::env::var_os("SWAYSOCK").is_some())
+    .then(|| {
+        crate::wayland::sway_ipc::window_for_id(xid)
+            .filter(|window| window.pid == pid)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Sway did not report window {xid} of pid {pid}; no pointer input was sent"
+                )
+            })
+    })
+    .transpose()?;
     let (origin, (wx, wy, ww, wh)) = match sway {
         Some(window) => (
             Some((window.x, window.y)),

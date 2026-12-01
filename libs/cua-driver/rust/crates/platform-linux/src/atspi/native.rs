@@ -5123,15 +5123,16 @@ pub fn element_bounds_ref(
     }
     let offset = window_to_screen_offset(pid, xid, None);
     require_exact_origin(offset, xid, exact_wayland_origin_required(xid))?;
-    element_bounds_at_offset(object_ref, pid, xid, offset)
+    let screen_may_override = !native_wayland_origin_attested(pid, xid);
+    element_bounds_at_offset(object_ref, offset, screen_may_override)
 }
 
 /// [`element_bounds_ref`] projected through a window origin the caller read
-/// together with that window's geometry, so the two cannot disagree.
+/// together with that window's geometry, so the two cannot disagree. Only
+/// `Window` extents are used: a `Screen` answer is not projected through
+/// that origin.
 pub fn element_bounds_ref_at_origin(
     object_ref: &ObjectRef,
-    pid: u32,
-    xid: u64,
     in_web_content: bool,
     origin: (i32, i32),
 ) -> Result<(i32, i32, u32, u32)> {
@@ -5140,14 +5141,13 @@ pub fn element_bounds_ref_at_origin(
             "web-content bounds need the document origin; re-walk"
         ));
     }
-    element_bounds_at_offset(object_ref, pid, xid, Some(origin))
+    element_bounds_at_offset(object_ref, Some(origin), false)
 }
 
 fn element_bounds_at_offset(
     object_ref: &ObjectRef,
-    pid: u32,
-    xid: u64,
     offset: Option<(i32, i32)>,
+    screen_may_override: bool,
 ) -> Result<(i32, i32, u32, u32)> {
     let coord = if offset.is_some() {
         CoordType::Window
@@ -5157,7 +5157,6 @@ fn element_bounds_at_offset(
     let display = (!crate::wayland::is_wayland())
         .then(x11_display_size)
         .flatten();
-    let origin_attested = native_wayland_origin_attested(pid, xid);
     bounded_for(
         REF_ACTION_BUDGET,
         async {
@@ -5173,9 +5172,9 @@ fn element_bounds_at_offset(
                 Some(Err(e)) => return Err(anyhow!("Component unavailable: {e}")),
                 None => return Err(anyhow!("cached element did not answer in time")),
             };
-            if coord == CoordType::Window {
+            if coord == CoordType::Window && screen_may_override {
                 if let Some(Ok(raw)) = call(component.get_extents(CoordType::Screen)).await {
-                    if screen_answer_overrides_window(raw, display, origin_attested) {
+                    if screen_extents_trusted(raw, display) {
                         return project_screen_extents(raw, (0, 0), None)
                             .ok_or_else(|| anyhow!("cached element reports no on-screen extents"));
                     }

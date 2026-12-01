@@ -1818,7 +1818,8 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             } else {
                 cua_auth::Flow::Auto
             };
-            let tokens = host::SetupTokens::session_or_sign_in(flow);
+            let setup = matches!(&cmd, host::HostCmd::Setup { .. });
+            let tokens = host::SetupTokens::session_or_sign_in(flow, setup);
             let device = devices_cmd::device_auth(&host::relay_url(None, &home)).ok();
             let code =
                 host::run_host(cmd, &home, &tokens, device.as_deref(), None, json, out).await?;

@@ -1317,7 +1317,11 @@ pub(crate) fn send_wheel_foreground_turn(
         };
     let outcome = ForegroundOutcome::from_plan(plan, restored);
     if let Err(error) = sent {
-        bail!("{error} {}", outcome.sentence());
+        // The wheel may not have been inserted, so do not say it was sent.
+        if outcome.foreground_restored() {
+            return Err(error);
+        }
+        bail!("{error} Focus was not restored: the target window stays in front.");
     }
     Ok(outcome)
 }

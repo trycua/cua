@@ -989,7 +989,7 @@ export default class WinRectsExtension extends Extension {
 
   // Mutter ignores a geometry request for a maximized window, so the maximized
   // state is dropped first: "put that window in the corner" has to mean exactly
-  // that. Fullscreen is refused instead — silently shrinking a fullscreen app is
+  // that. Fullscreen is refused instead: silently shrinking a fullscreen app is
   // not what the caller asked for, and the caller can see the refusal.
   _prepareForGeometry(window) {
     if (window.is_fullscreen() || !window.allows_move()) return false;

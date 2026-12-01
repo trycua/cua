@@ -26,7 +26,7 @@ It exposes `org.cua.WinRects` on the session bus:
   sequence `Activate` takes. A maximized window is unmaximized first, because
   Mutter ignores a geometry request while maximized. The call answers whether
   the request was accepted, not where the window landed: read a fresh
-  `GetRects` afterwards — the same accepted-then-verify contract `Activate`
+  `GetRects` afterwards, the same accepted-then-verify contract `Activate`
   already uses. Refused (with `false`) for a fullscreen window, for a window
   that does not allow moving, and for an id that is no longer mapped.
   Resizing is deliberately not offered: a Wayland client owns its own size, and

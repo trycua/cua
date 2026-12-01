@@ -779,7 +779,7 @@ pub(crate) async fn gate_background_keys(
 pub(crate) fn locked_input_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "boolean",
-        "description": "Send the keys even while the screen is locked. The lock hides the window from accessibility, so they go to the app's key window as it was before the lock, unverified. Default false: a locked screen refuses."
+        "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and no element is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses."
     })
 }
 
@@ -1621,6 +1621,7 @@ mod open_menu_refusal_tests {
             competing_keyboard_destinations: 0,
             element,
             screen_locked,
+            locked_on_screen_siblings: None,
         }
     }
 

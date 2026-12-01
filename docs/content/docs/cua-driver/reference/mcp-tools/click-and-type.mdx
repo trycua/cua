@@ -320,6 +320,7 @@ When key events are needed, an `element_token` target whose keyboard focus canno
 | <span id="type_text--macos--delay_ms"></span>`delay_ms` | `integer` |  | Ms between characters in the CGEvent fallback. Default 0: characters go in batched key events, fast. Set a positive value for one paced key per character (debounced search boxes). Range: 0 to 200. |
 | <span id="type_text--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Default "background": AX insert, then CGEvent keys, no focus steal. "foreground": front the window, type, restore; last resort for surfaces (WhatsApp/Catalyst) where background keys do not land. |
 | <span id="type_text--macos--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
+| <span id="type_text--macos--locked_input"></span>`locked_input` | `boolean` |  | Send the keys even while the screen is locked, when window_id is its app's only on-screen window and no element is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses. |
 | <span id="type_text--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
 | <span id="type_text--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result. |
 | <span id="type_text--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "desktop" with no pid/window_id types into the frontmost app. |
@@ -418,6 +419,7 @@ Confirmed only when a native AX value/selection read-back changes; otherwise `ef
 | --- | --- | --- | --- |
 | <span id="press_key--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Default "background": no fronting or focus steal. "foreground": briefly front the window, act, restore the prior app; last resort when background did not land. |
 | <span id="press_key--macos--key"></span>`key` | `string` | required | Key name. |
+| <span id="press_key--macos--locked_input"></span>`locked_input` | `boolean` |  | Send the keys even while the screen is locked, when window_id is its app's only on-screen window and no element is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses. |
 | <span id="press_key--macos--modifiers"></span>`modifiers` | `string[]` |  | cmd, shift, option/alt, ctrl, fn. |
 | <span id="press_key--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
 | <span id="press_key--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result. |

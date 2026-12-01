@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.38](https://github.com/trycua/cua/compare/cua-spaces-v0.41.37...cua-spaces-v0.41.38) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep window ids above 2^53 exact over MCP ([#8942](https://github.com/trycua/cua/issues/8942)) ([5b66639](https://github.com/trycua/cua/commit/5b66639230c5d7680707ec24b8515ed272aeb12d))
+
 ## [0.41.37](https://github.com/trycua/cua/compare/cua-spaces-v0.41.36...cua-spaces-v0.41.37) (2026-11-30)
 
 

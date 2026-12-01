@@ -96,13 +96,16 @@ fn target_above_front_in(windows: &[crate::windows::WindowInfo], target: i32, fr
 /// lifts its parent window). The user's app raises its own focused window,
 /// which restores the order without an activation or a key change; the
 /// target's menu stays open. See [`put_front_window_back`].
-pub fn restore_order_now(target: i32, front: i32) -> bool {
+pub fn restore_order_now(target: i32, front: i32, watch: &UndoWatch) -> bool {
     // NSWorkspace's frontmost reading can lag inside the daemon; the caller
-    // has already checked WindowServer's front process.
-    if !target_above_front(target, front) {
+    // has already checked WindowServer's front process. Each step rechecks
+    // `watch`, so a driver activation meanwhile is not undone.
+    if !target_above_front(target, front) || !watch.is_armed() {
         return false;
     }
-    put_front_window_back(front)
+    let raise_watch = watch.clone();
+    crate::ax::bindings::raise_focused_window_of_pid_if(front, move || raise_watch.is_armed())
+        || (watch.is_armed() && activate_with_all_windows(front))
 }
 
 /// Order the user's window back above a raised target without activating
@@ -110,9 +113,10 @@ pub fn restore_order_now(target: i32, front: i32) -> bool {
 /// if that fails, re-activate the user's app with all its windows, which is a
 /// request the system may ignore and, when honoured, re-activates the app.
 fn put_front_window_back(front: i32) -> bool {
-    if crate::ax::bindings::raise_focused_window_of_pid(front) {
-        return true;
-    }
+    crate::ax::bindings::raise_focused_window_of_pid(front) || activate_with_all_windows(front)
+}
+
+fn activate_with_all_windows(front: i32) -> bool {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
     unsafe {
         NSRunningApplication::runningApplicationWithProcessIdentifier(front).is_some_and(|app| {

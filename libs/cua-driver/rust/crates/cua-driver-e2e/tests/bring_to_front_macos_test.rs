@@ -767,7 +767,12 @@ fn verify_hit_clicks_only_where_the_hit_test_finds_the_element() {
         "uncovered click refused: {}",
         clicked.raw
     );
-    assert_eq!(clicked.structured()["verify_hit"], true, "{}", clicked.raw);
+    assert_eq!(
+        clicked.structured()["delivery"]["mode"],
+        "foreground",
+        "{}",
+        clicked.raw
+    );
     wait_for_counter(&mut driver, target.pid, main, 1);
 
     // Another app's window over the button: fronted first, then clicked.

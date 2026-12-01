@@ -222,6 +222,7 @@ mod tests {
         WindowObservation {
             role: role.into(),
             depth: 1,
+            automation_id: None,
             label: Some(value.into()),
             value: Some(value.into()),
             frame: None,

@@ -8379,11 +8379,12 @@ class _UniffiFfiConverterOptionalTypeElementFrame(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowElement:
-    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], is_password:typing.Optional[bool], in_web_content:typing.Optional[bool], actions:typing.Optional[typing.List[str]], custom_actions:typing.Optional[typing.List[ElementCustomAction]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float], url:typing.Optional[str]):
+    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], automation_id:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], is_password:typing.Optional[bool], in_web_content:typing.Optional[bool], actions:typing.Optional[typing.List[str]], custom_actions:typing.Optional[typing.List[ElementCustomAction]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float], url:typing.Optional[str]):
         self.element_index = element_index
         self.role = role
         self.depth = depth
         self.element_token = element_token
+        self.automation_id = automation_id
         self.label = label
         self.value = value
         self.value_description = value_description
@@ -8403,7 +8404,7 @@ class WindowElement:
 
 
     def __str__(self):
-        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, label={}, value={}, value_description={}, enabled={}, selected={}, is_password={}, in_web_content={}, actions={}, custom_actions={}, parent_index={}, frame={}, min={}, max={}, url={})".format(self.element_index, self.role, self.depth, self.element_token, self.label, self.value, self.value_description, self.enabled, self.selected, self.is_password, self.in_web_content, self.actions, self.custom_actions, self.parent_index, self.frame, self.min, self.max, self.url)
+        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, automation_id={}, label={}, value={}, value_description={}, enabled={}, selected={}, is_password={}, in_web_content={}, actions={}, custom_actions={}, parent_index={}, frame={}, min={}, max={}, url={})".format(self.element_index, self.role, self.depth, self.element_token, self.automation_id, self.label, self.value, self.value_description, self.enabled, self.selected, self.is_password, self.in_web_content, self.actions, self.custom_actions, self.parent_index, self.frame, self.min, self.max, self.url)
     def __eq__(self, other):
         if self.element_index != other.element_index:
             return False
@@ -8412,6 +8413,8 @@ class WindowElement:
         if self.depth != other.depth:
             return False
         if self.element_token != other.element_token:
+            return False
+        if self.automation_id != other.automation_id:
             return False
         if self.label != other.label:
             return False
@@ -8451,6 +8454,7 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
             role=_UniffiFfiConverterString.read(buf),
             depth=_UniffiFfiConverterUInt32.read(buf),
             element_token=_UniffiFfiConverterOptionalString.read(buf),
+            automation_id=_UniffiFfiConverterOptionalString.read(buf),
             label=_UniffiFfiConverterOptionalString.read(buf),
             value=_UniffiFfiConverterOptionalString.read(buf),
             value_description=_UniffiFfiConverterOptionalString.read(buf),
@@ -8473,6 +8477,7 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterString.check_lower(value.role)
         _UniffiFfiConverterUInt32.check_lower(value.depth)
         _UniffiFfiConverterOptionalString.check_lower(value.element_token)
+        _UniffiFfiConverterOptionalString.check_lower(value.automation_id)
         _UniffiFfiConverterOptionalString.check_lower(value.label)
         _UniffiFfiConverterOptionalString.check_lower(value.value)
         _UniffiFfiConverterOptionalString.check_lower(value.value_description)
@@ -8494,6 +8499,7 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterString.write(value.role, buf)
         _UniffiFfiConverterUInt32.write(value.depth, buf)
         _UniffiFfiConverterOptionalString.write(value.element_token, buf)
+        _UniffiFfiConverterOptionalString.write(value.automation_id, buf)
         _UniffiFfiConverterOptionalString.write(value.label, buf)
         _UniffiFfiConverterOptionalString.write(value.value, buf)
         _UniffiFfiConverterOptionalString.write(value.value_description, buf)
@@ -8517,9 +8523,10 @@ class WindowObservation:
     `element_index` or `element_token`, and no action tool accepts it.
     `parent_index` names the nearest addressable ancestor in `elements`.
 """
-    def __init__(self, *, role:str, depth:int, label:typing.Optional[str], value:typing.Optional[str], frame:typing.Optional[ElementFrame], parent_index:typing.Optional[int], in_web_content:typing.Optional[bool]):
+    def __init__(self, *, role:str, depth:int, automation_id:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], frame:typing.Optional[ElementFrame], parent_index:typing.Optional[int], in_web_content:typing.Optional[bool]):
         self.role = role
         self.depth = depth
+        self.automation_id = automation_id
         self.label = label
         self.value = value
         self.frame = frame
@@ -8530,11 +8537,13 @@ class WindowObservation:
 
 
     def __str__(self):
-        return "WindowObservation(role={}, depth={}, label={}, value={}, frame={}, parent_index={}, in_web_content={})".format(self.role, self.depth, self.label, self.value, self.frame, self.parent_index, self.in_web_content)
+        return "WindowObservation(role={}, depth={}, automation_id={}, label={}, value={}, frame={}, parent_index={}, in_web_content={})".format(self.role, self.depth, self.automation_id, self.label, self.value, self.frame, self.parent_index, self.in_web_content)
     def __eq__(self, other):
         if self.role != other.role:
             return False
         if self.depth != other.depth:
+            return False
+        if self.automation_id != other.automation_id:
             return False
         if self.label != other.label:
             return False
@@ -8554,6 +8563,7 @@ class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
         return WindowObservation(
             role=_UniffiFfiConverterString.read(buf),
             depth=_UniffiFfiConverterUInt32.read(buf),
+            automation_id=_UniffiFfiConverterOptionalString.read(buf),
             label=_UniffiFfiConverterOptionalString.read(buf),
             value=_UniffiFfiConverterOptionalString.read(buf),
             frame=_UniffiFfiConverterOptionalTypeElementFrame.read(buf),
@@ -8565,6 +8575,7 @@ class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
     def check_lower(value):
         _UniffiFfiConverterString.check_lower(value.role)
         _UniffiFfiConverterUInt32.check_lower(value.depth)
+        _UniffiFfiConverterOptionalString.check_lower(value.automation_id)
         _UniffiFfiConverterOptionalString.check_lower(value.label)
         _UniffiFfiConverterOptionalString.check_lower(value.value)
         _UniffiFfiConverterOptionalTypeElementFrame.check_lower(value.frame)
@@ -8575,6 +8586,7 @@ class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
     def write(value, buf):
         _UniffiFfiConverterString.write(value.role, buf)
         _UniffiFfiConverterUInt32.write(value.depth, buf)
+        _UniffiFfiConverterOptionalString.write(value.automation_id, buf)
         _UniffiFfiConverterOptionalString.write(value.label, buf)
         _UniffiFfiConverterOptionalString.write(value.value, buf)
         _UniffiFfiConverterOptionalTypeElementFrame.write(value.frame, buf)

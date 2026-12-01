@@ -1541,6 +1541,12 @@
                     "null"
                   ]
                 },
+                "automation_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "custom_actions": {
                   "items": {
                     "properties": {
@@ -1701,6 +1707,12 @@
           "observations": {
             "items": {
               "properties": {
+                "automation_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "depth": {
                   "minimum": 0,
                   "type": "integer"

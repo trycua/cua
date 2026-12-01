@@ -67,6 +67,39 @@ mod get_window_state_actions_tests {
     }
 
     #[test]
+    fn rows_carry_their_uia_automation_id() {
+        let mut field = node(vec!["set_value".to_owned()]);
+        field.control_type = "Edit".to_owned();
+        field.automation_id = Some("dtReturn".to_owned());
+        let mut agent = node(Vec::new());
+        agent.element_index = None;
+        agent.control_type = "Text".to_owned();
+        agent.name = Some("RP-20417".to_owned());
+        agent.automation_id = Some("lblAgent".to_owned());
+        let mut caption = agent.clone();
+        caption.name = Some("Agent:".to_owned());
+        caption.automation_id = Some(String::new());
+
+        assert_eq!(
+            build_element_entry(&field, Some(7)).unwrap()["automation_id"],
+            json!("dtReturn")
+        );
+        assert!(build_element_entry(&node(Vec::new()), None)
+            .unwrap()
+            .get("automation_id")
+            .is_none());
+        let observations = build_observations(&[field, caption, agent]);
+        assert_eq!(
+            observations[0].automation_id, None,
+            "an empty AutomationId is absent"
+        );
+        assert_eq!(
+            serde_json::to_value(&observations[1]).unwrap(),
+            json!({"role": "Text", "depth": 0, "automation_id": "lblAgent", "label": "RP-20417"})
+        );
+    }
+
+    #[test]
     fn element_entry_omits_actions_when_empty() {
         let n = node(Vec::new());
         let entry = build_element_entry(&n, None).unwrap();
@@ -162,6 +195,9 @@ fn build_element_entry(
     if let Some(snapshot_id) = snapshot_id {
         entry["element_token"] = json!(cua_driver_core::element_token::token_for(snapshot_id, idx));
     }
+    if let Some(id) = automation_id(n) {
+        entry["automation_id"] = json!(id);
+    }
     if n.in_web_content {
         entry["in_web_content"] = json!(true);
     }
@@ -202,6 +238,11 @@ fn build_element_entry(
     Some(entry)
 }
 
+/// UIA `AutomationId`, which a provider may report as an empty string.
+fn automation_id(n: &crate::uia::UiaNode) -> Option<String> {
+    n.automation_id.clone().filter(|id| !id.is_empty())
+}
+
 /// The walk's display-only rows (static text, read-only values) as
 /// `observations`. They carry no `element_index` or `element_token` because
 /// no action can target them (#2958).
@@ -222,6 +263,7 @@ fn build_observations(
             (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
                 role: n.control_type.clone(),
                 depth: n.depth as u32,
+                automation_id: automation_id(n),
                 label,
                 value,
                 frame: n
@@ -272,7 +314,9 @@ impl Tool for GetWindowStateTool {
                 `snapshot_id` is printed in the response header and returned in structuredContent. \
                 Pass `tree_format:\"elements\"` for the structured `elements` array instead \
                 (explicit `element_token`, `frame`, `parent_index`, `value`, `actions` per row), \
-                or `\"both\"` for both (about twice the size). `Edit` elements carry \
+                or `\"both\"` for both (about twice the size). Rows in `elements` and \
+                `observations` carry `automation_id` when UIA reports an AutomationId. \
+                `Edit` elements carry \
                 `is_password` (`true` for a password field), and the Markdown row marks a \
                 password field with `password`.\n\n\
                 Size: a read is bounded by default (`max_elements` 250, or the saved \

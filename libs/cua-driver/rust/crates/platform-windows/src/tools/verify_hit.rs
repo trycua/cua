@@ -20,7 +20,14 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 
 struct UiaProbe {
     uia: IUIAutomation,
@@ -85,8 +92,20 @@ impl HitProbe for UiaProbe {
 enum Outcome {
     Clicked(i32, i32),
     Refused(HitRefusal, String),
+    /// Some presses were sent, then a recheck failed and the rest were not.
+    Stopped {
+        sent: usize,
+        refusal: HitRefusal,
+        detail: String,
+    },
     PostFailed(anyhow::Error),
 }
+
+/// How long the placed pointer settles before the first press.
+const POINTER_SETTLE: std::time::Duration = std::time::Duration::from_millis(40);
+/// The gap between the presses of a double or triple click, as the
+/// foreground SendInput click uses.
+const PRESS_GAP: std::time::Duration = std::time::Duration::from_millis(80);
 
 /// Front, centre, hit and send, back to back on one thread.
 fn run(hwnd: u64, element: RetainedElement, count: usize) -> Outcome {
@@ -152,20 +171,98 @@ fn run_in_com(hwnd: u64, element: &RetainedElement, count: usize) -> Outcome {
         Ok((x, y)) => (x as i32, y as i32),
         Err((refusal, detail)) => return Outcome::Refused(refusal, detail),
     };
-    // The sender re-activates only when the window lost the foreground, and
-    // that activation may inject a key: refuse here instead.
-    if unsafe { GetForegroundWindow() } != window {
-        return Outcome::Refused(
-            HitRefusal::ForegroundUnavailable,
-            format!("HWND 0x{hwnd:x} lost the foreground before the click"),
-        );
+    send_checked_click(window, x, y, count, |x, y| {
+        hit_check::hit_at(&mut probe, target, x as f64, y as f64)
+    })
+}
+
+/// The SendInput click for `verify_hit`: it never activates a window. The
+/// pointer is placed and allowed to settle first (a hover overlay can open
+/// under it), and right before every press the window must still be in the
+/// foreground and the hit test at the point must still find the target.
+fn send_checked_click(
+    window: HWND,
+    x: i32,
+    y: i32,
+    count: usize,
+    mut recheck: impl FnMut(i32, i32) -> Result<(), (HitRefusal, String)>,
+) -> Outcome {
+    let hwnd = window.0 as usize as u64;
+    if let Some(message) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        return Outcome::Refused(HitRefusal::ForegroundUnavailable, message);
     }
-    // From here input may have been sent, so every failure is reported as
-    // one, never as "nothing was sent".
-    match crate::input::send_click_synthesized_active_mods(hwnd, x, y, count, "left", &[]) {
-        Ok(()) => Outcome::Clicked(x, y),
-        Err(error) => Outcome::PostFailed(error),
+    let (vd_x, vd_y, vd_w, vd_h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    };
+    let (dx, dy) = crate::virtualdesk::to_virtualdesk_absolute(x, y, vd_x, vd_y, vd_w, vd_h);
+    let mouse = |flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let move_to = mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        dx,
+        dy,
+    );
+    let down = mouse(MOUSEEVENTF_LEFTDOWN, 0, 0);
+    let up = mouse(MOUSEEVENTF_LEFTUP, 0, 0);
+
+    // A cursor warp, not a synthesized event; the press waits for the
+    // pointer's hover state to settle.
+    let _ = unsafe { SetCursorPos(x, y) };
+    std::thread::sleep(POINTER_SETTLE);
+    let size = std::mem::size_of::<INPUT>() as i32;
+    for press in 0..count.max(1) {
+        let stale = if unsafe { GetForegroundWindow() } != window {
+            Some((
+                HitRefusal::ForegroundUnavailable,
+                format!("HWND 0x{hwnd:x} lost the foreground before the press"),
+            ))
+        } else {
+            recheck(x, y).err()
+        };
+        if let Some((refusal, detail)) = stale {
+            return if press == 0 {
+                Outcome::Refused(
+                    refusal,
+                    format!("{detail}; the pointer was moved to the point, but no click was sent"),
+                )
+            } else {
+                Outcome::Stopped {
+                    sent: press,
+                    refusal,
+                    detail,
+                }
+            };
+        }
+        let events = [move_to, down, up];
+        let sent = unsafe { SendInput(&events, size) };
+        if sent as usize != events.len() {
+            return Outcome::PostFailed(anyhow::anyhow!(
+                "SendInput inserted {sent} of {} events for press {}",
+                events.len(),
+                press + 1
+            ));
+        }
+        if press + 1 < count {
+            std::thread::sleep(PRESS_GAP);
+        }
     }
+    Outcome::Clicked(x, y)
 }
 
 /// `click` with `verify_hit: true` on an element token.
@@ -196,6 +293,20 @@ pub(super) async fn click(
             "effect": "unverifiable",
         })),
         Ok(Outcome::Refused(refusal, detail)) => hit_check::refusal(refusal, &detail),
+        Ok(Outcome::Stopped {
+            sent,
+            refusal,
+            detail,
+        }) => ToolResult::error(format!(
+            "verify_hit sent {sent} of {count} clicks, then stopped: {} ({detail})",
+            refusal.message()
+        ))
+        .with_structured(json!({
+            "code": refusal.code(),
+            "verify_hit": true,
+            "clicks_sent": sent,
+            "effect": "partial",
+        })),
         Ok(Outcome::PostFailed(error)) => ToolResult::error(format!(
             "verify_hit click failed after the hit test passed; input may have been sent: {error}"
         )),

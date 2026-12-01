@@ -186,17 +186,16 @@ pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
     click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, true, None)
 }
 
-/// Global HID left click that runs `before_down` once the pointer has
-/// settled at the point and before the first button event. An error from
-/// `before_down` is returned with no button event posted (`click`
-/// `verify_hit`, #6031: the hit test runs after the pointer move, right
-/// before the press).
+/// Global HID left click that runs `before_down(press)` once the pointer has
+/// settled at the point, right before each press. An error from it is
+/// returned and no further button event is posted (`click` `verify_hit`,
+/// #6031: the hit test runs after the pointer move and before every press).
 pub fn click_at_xy_desktop_after_check(
     prompt: PromptInput,
     x: f64,
     y: f64,
     count: usize,
-    before_down: &mut dyn FnMut() -> anyhow::Result<()>,
+    before_down: &mut dyn FnMut(usize) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     click_at_xy_desktop_inner(prompt, x, y, count, "left", &[], false, Some(before_down))
 }
@@ -210,7 +209,7 @@ fn click_at_xy_desktop_inner(
     button: &str,
     modifiers: &[&str],
     preserve_cursor: bool,
-    before_down: Option<&mut dyn FnMut() -> anyhow::Result<()>>,
+    mut before_down: Option<&mut dyn FnMut(usize) -> anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, x, y)?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
@@ -252,9 +251,6 @@ fn click_at_xy_desktop_inner(
     // warped point, not the pre-warp one.
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
     std::thread::sleep(std::time::Duration::from_millis(40));
-    if let Some(before_down) = before_down {
-        before_down()?;
-    }
     let result = super::keyboard::with_global_modifier_keys(modifiers, |flags| {
         if !modifiers.is_empty() {
             // Prime AppKit's cursor-tracking state after the physical modifiers
@@ -273,6 +269,9 @@ fn click_at_xy_desktop_inner(
         }
 
         for pair_index in 0..count.max(1) {
+            if let Some(before_down) = before_down.as_mut() {
+                before_down(pair_index)?;
+            }
             let down = CGEvent::new_mouse_event(source.clone(), down_ty, point, btn)
                 .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(down) failed"))?;
             down.set_flags(flags);

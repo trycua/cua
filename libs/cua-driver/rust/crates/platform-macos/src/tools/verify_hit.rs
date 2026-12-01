@@ -175,6 +175,12 @@ impl HitProbe for AxProbe {
 enum Outcome {
     Clicked(f64, f64),
     Refused(HitRefusal, String),
+    /// Some presses were posted, then a recheck failed and the rest were not.
+    Stopped {
+        sent: usize,
+        refusal: HitRefusal,
+        detail: String,
+    },
     StaleToken,
     PostFailed(anyhow::Error),
 }
@@ -198,6 +204,7 @@ fn run(
     };
     let target = AxElement::borrowed(element.as_ptr() as AXUIElementRef);
     let mut checked: Option<Result<(f64, f64), (HitRefusal, String)>> = None;
+    let mut stopped: Option<(usize, HitRefusal, String)> = None;
     let fronted = crate::input::skylight::with_foreground_hid_activation(pid, window_id, || {
         // First check before anything moves: a refusal here leaves the
         // pointer where it was.
@@ -214,20 +221,23 @@ fn run(
             }
         };
         // The click warps the pointer and lets it settle, which can open a
-        // hover overlay at the point: check again right before the press.
-        let mut late: Option<(HitRefusal, String)> = None;
-        let posted =
-            crate::input::mouse::click_at_xy_desktop_after_check(prompt, x, y, count, &mut || {
-                match hit_check::hit_at(&mut probe, &target, x, y) {
-                    Ok(()) => Ok(()),
-                    Err(refusal) => {
-                        late = Some(refusal);
-                        Err(anyhow::anyhow!("the hit test before the press failed"))
-                    }
+        // hover overlay at the point: check again right before every press.
+        let mut late: Option<(usize, HitRefusal, String)> = None;
+        let posted = crate::input::mouse::click_at_xy_desktop_after_check(
+            prompt,
+            x,
+            y,
+            count,
+            &mut |press| match hit_check::hit_at(&mut probe, &target, x, y) {
+                Ok(()) => Ok(()),
+                Err((refusal, detail)) => {
+                    late = Some((press, refusal, detail));
+                    Err(anyhow::anyhow!("the hit test before the press failed"))
                 }
-            });
+            },
+        );
         match late {
-            Some((refusal, detail)) => {
+            Some((0, refusal, detail)) => {
                 checked = Some(Err((
                     refusal,
                     format!(
@@ -236,12 +246,23 @@ fn run(
                 )));
                 Ok(())
             }
+            Some((sent, refusal, detail)) => {
+                stopped = Some((sent, refusal, detail));
+                Ok(())
+            }
             None => {
                 checked = Some(Ok((x, y)));
                 posted
             }
         }
     });
+    if let Some((sent, refusal, detail)) = stopped {
+        return Outcome::Stopped {
+            sent,
+            refusal,
+            detail,
+        };
+    }
     match (checked, fronted) {
         // The body never ran: the window did not come to the front.
         (None, Err(error)) => {
@@ -302,6 +323,20 @@ pub(super) async fn click(
                 "refusal": { "code": "stale_element_token", "message": message }
             }))
         }
+        Outcome::Stopped {
+            sent,
+            refusal,
+            detail,
+        } => ToolResult::error(format!(
+            "verify_hit posted {sent} of {count} clicks, then stopped: {} ({detail})",
+            refusal.message()
+        ))
+        .with_structured(serde_json::json!({
+            "code": refusal.code(),
+            "verify_hit": true,
+            "clicks_sent": sent,
+            "effect": "partial",
+        })),
         Outcome::PostFailed(error) => crate::security_prompt::tool_result(&error)
             .unwrap_or_else(|| ToolResult::error(format!(
                 "verify_hit click failed after the hit test passed; input may have been sent: {error}"

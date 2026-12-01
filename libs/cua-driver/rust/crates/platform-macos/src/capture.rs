@@ -59,7 +59,7 @@ use objc2::rc::autoreleasepool;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1209,6 +1209,8 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
                 || screenshot_main_display_sck(None),
             ) {
                 Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
+                // With `screencapture` off the fallback is this same capture.
+                Err(error) if screencapture_disabled() => Err(error),
                 Err(error) => {
                     tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
                     Ok((screenshot_display_bytes()?, ResidualCheck::Clean))

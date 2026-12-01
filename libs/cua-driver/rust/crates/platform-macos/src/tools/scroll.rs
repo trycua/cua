@@ -910,11 +910,14 @@ mod tests {
             assert!(record.fallbacks.is_empty());
             record.validate().unwrap();
         }
-        let background = wheel_action_record(
-            super::super::DeliveryMode::Background,
-            ActualDelivery::Background,
-        );
-        assert_eq!(background.requested_delivery, RequestedDelivery::Background);
+        for mode in [
+            super::super::DeliveryMode::BackgroundStrict,
+            super::super::DeliveryMode::BackgroundPreferred,
+        ] {
+            let record = wheel_action_record(mode, ActualDelivery::Background);
+            assert_eq!(record.requested_delivery, RequestedDelivery::Background);
+            assert_eq!(record.actual_delivery, Some(ActualDelivery::Background));
+        }
         assert!(wheel_delivery_label(ActualDelivery::Unknown).contains("not confirmed"));
         assert!(!wheel_delivery_label(ActualDelivery::Unknown).contains("background"));
     }

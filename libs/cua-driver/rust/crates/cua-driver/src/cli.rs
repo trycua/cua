@@ -1950,7 +1950,7 @@ fn restart_managed_daemon_if_present() -> Result<bool, LaunchDaemonError> {
             kind: LaunchDaemonErrorKind::Failed,
             message: format!(
                 "the {label} LaunchAgent is installed but not loaded; run `launchctl load {}` \
-                 to start the daemon, then re-run `cua-driver mcp`",
+                 to start the daemon",
                 plist.display()
             ),
         }),

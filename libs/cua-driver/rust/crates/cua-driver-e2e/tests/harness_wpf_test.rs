@@ -2391,6 +2391,18 @@ fn harness_wpf_checkbox_toggle() {
             let snap = snapshot(driver, pid, wid);
             let idx =
                 ax::element_index_by_id(snap.text(), "chk-agreed").expect("chk-agreed missing");
+            // The Markdown row carries the toggle state next to the ID (#6385).
+            let chk_row = |text: &str| {
+                text.lines()
+                    .find(|l| l.contains("id=chk-agreed"))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let before = chk_row(snap.text());
+            assert!(
+                before.contains("selected=false"),
+                "unchecked chk-agreed row lacks selected=false: {before}"
+            );
             // CheckBox exposes UIA TogglePattern (actions=[toggle]), not Invoke.
             // cua-driver's click tool tries UIA Invoke first; for elements that
             // don't support it the PostMessage fallback path runs. Use
@@ -2414,6 +2426,11 @@ fn harness_wpf_checkbox_toggle() {
                     .filter(|l| l.contains("agreed="))
                     .collect::<Vec<_>>()
                     .join(" / ")
+            );
+            let after = chk_row(post.text());
+            assert!(
+                after.contains("selected=true"),
+                "checked chk-agreed row lacks selected=true: {after}"
             );
             println!("✅ harness_wpf_checkbox_toggle: agreed=True");
             Vec::new()

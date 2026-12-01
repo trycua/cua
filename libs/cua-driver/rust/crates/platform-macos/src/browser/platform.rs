@@ -782,7 +782,7 @@ async fn process_details(pid: i64) -> Result<(String, String), BrowserRefusal> {
     Ok((started.trim().to_owned(), executable.trim().to_owned()))
 }
 
-fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
+pub(super) fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
     let mut ports = text
         .lines()
         .filter_map(|line| line.trim().strip_prefix('n'))

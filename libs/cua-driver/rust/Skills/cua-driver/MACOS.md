@@ -69,7 +69,8 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   `launch_app` and `creates_new_application_instance: true`,
   `additional_arguments: ["--new-window", url]` (plus
   `--profile-directory=<profile>` for a specific profile), then diff
-  `list_windows` before and after to find its window ID. With Chrome
+  `list_windows` before and after to find its window ID. Use the pid and
+  window ID from that diff, not the ones `launch_app` returns. With Chrome
   already running, `launch_app({bundle_id, urls})` opens a tab in the
   user's frontmost window, not a separate one. Do not emulate navigation
   by writing the omnibox and pressing Return in a background window.

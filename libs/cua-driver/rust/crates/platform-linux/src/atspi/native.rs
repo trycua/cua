@@ -1810,6 +1810,11 @@ async fn collect_visited_bounded_opts<'a>(
         std::collections::HashSet::new();
 
     let mut visited: Vec<Visited<'a>> = Vec::new();
+    // For a query walk: each visited node's parent and how many indexed
+    // nodes precede it, so it can be rendered as `render` will.
+    let mut parent_chain = ParentChain::default();
+    let mut walk_parents: Vec<Option<usize>> = Vec::new();
+    let mut indexed_so_far = 0usize;
     let mut identity_owners = std::collections::HashMap::new();
     // Guard against pathological/looping trees. Defaults to 5 000 (the
     // historical hard-coded budget); callers can override via max_elements.
@@ -2273,25 +2278,9 @@ async fn collect_visited_bounded_opts<'a>(
 
         // Only nodes the caller can act on count against `max_elements`, so
         // a budget of N returns N elements rather than N visited containers.
-        // A query read counts the rows of this window that match it instead.
-        let spends_budget = match query {
-            None => indexable,
-            Some(query) => {
-                scoped_frame.is_none_or(|frame| frame == frame_ordinal)
-                    && walked_row(
-                        &role,
-                        &name,
-                        &description,
-                        value.as_deref(),
-                        enabled,
-                        &actions,
-                        indexable,
-                        showing,
-                    )
-                    .is_some_and(|row| query.matches(&row))
-            }
-        };
-        if spends_budget {
+        // A query read counts the rows of this window that match it instead,
+        // once the node is in `visited` (below).
+        if query.is_none() && indexable {
             budget -= 1;
         }
         visited.push(Visited {
@@ -2330,6 +2319,27 @@ async fn collect_visited_bounded_opts<'a>(
                 }),
             acc,
         });
+        let pos = visited.len() - 1;
+        let parent = parent_chain.next(pos, depth, frame_ordinal);
+        if let Some(query) = query {
+            walk_parents.push(parent);
+            let v = &visited[pos];
+            let row = if indexable {
+                Some(indexed_row(&visited, &walk_parents, pos, indexed_so_far).line)
+            } else if v.showing && !v.name.is_empty() {
+                Some(display_row(&v.role, &v.name))
+            } else {
+                None
+            };
+            if scoped_frame.is_none_or(|frame| frame == frame_ordinal)
+                && row.is_some_and(|row| query.matches(&row))
+            {
+                budget -= 1;
+            }
+        }
+        if indexable {
+            indexed_so_far += 1;
+        }
     }
 
     if truncation.is_none() && !huge_containers.is_empty() {
@@ -2433,19 +2443,33 @@ fn ordinal_word(n: usize) -> String {
 /// from the pre-order depth sequence: a node at depth `d` ends every open
 /// subtree at depth >= `d`. Ancestry never spans two top-levels.
 fn true_parents(visited: &[Visited<'_>]) -> Vec<Option<usize>> {
-    let mut parents = Vec::with_capacity(visited.len());
-    let mut chain: Vec<usize> = Vec::new();
-    let mut current_frame: Option<usize> = None;
-    for (pos, v) in visited.iter().enumerate() {
-        if current_frame != Some(v.frame_ordinal) {
-            current_frame = Some(v.frame_ordinal);
-            chain.clear();
+    let mut chain = ParentChain::default();
+    visited
+        .iter()
+        .enumerate()
+        .map(|(pos, v)| chain.next(pos, v.depth, v.frame_ordinal))
+        .collect()
+}
+
+/// [`true_parents`] one node at a time, in walk order, so the walk can tell
+/// each node's parent as soon as it is visited.
+#[derive(Default)]
+struct ParentChain {
+    chain: Vec<usize>,
+    frame: Option<usize>,
+}
+
+impl ParentChain {
+    fn next(&mut self, pos: usize, depth: usize, frame_ordinal: usize) -> Option<usize> {
+        if self.frame != Some(frame_ordinal) {
+            self.frame = Some(frame_ordinal);
+            self.chain.clear();
         }
-        chain.truncate(v.depth);
-        parents.push(chain.last().copied());
-        chain.push(pos);
+        self.chain.truncate(depth);
+        let parent = self.chain.last().copied();
+        self.chain.push(pos);
+        parent
     }
-    parents
 }
 
 /// For an unnamed value control at `pos`: the nearest preceding sibling
@@ -2554,48 +2578,12 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 idx += 1;
                 continue;
             }
-            let role_lower = v.role.to_ascii_lowercase();
-            // An unnamed value control: name it from the sibling label of its
-            // row when there is one; otherwise say it is unlabelled and where
-            // it sits among its same-role siblings, and never repeat its value
-            // as its name.
-            let mut name = v.name.clone();
-            let mut unlabelled_note = None;
-            if name.trim().is_empty() && is_value_control_role(&role_lower) {
-                if !v.description.trim().is_empty() {
-                    // GIMP's spin scales draw their label inside the widget
-                    // and publish it as the description.
-                    name = v.description.trim().to_owned();
-                } else if let Some(label) = preceding_sibling_label(visited, &parents, pos) {
-                    name = label;
-                } else {
-                    unlabelled_note = Some(format!(
-                        "{UNLABELLED_NOTE_PREFIX} {}; {}",
-                        role_lower,
-                        sibling_ordinal(visited, &parents, pos)
-                    ));
-                }
-            }
-            let body = indexed_row_body(
-                &v.role,
-                &name,
-                &v.description,
-                v.value.as_deref(),
-                v.enabled,
-                &v.actions,
-            );
-            let collapsed_note = v
-                .collapsed_children
-                .map(|n| format!(" (closed menu, {n} items; click it to open)"))
-                .unwrap_or_default();
-            let unlabelled_shown = unlabelled_note
-                .as_ref()
-                .map(|note| format!(" ({note})"))
-                .unwrap_or_default();
-            md.push_str(&format!(
-                "{indent}- [{idx}] {body}{collapsed_note}{unlabelled_shown}
-",
-            ));
+            let IndexedRow {
+                line,
+                name,
+                unlabelled_note,
+            } = indexed_row(visited, &parents, pos, idx);
+            md.push_str(&format!("{indent}{line}\n"));
             let mut description_parts: Vec<String> = Vec::new();
             if !v.description.is_empty() {
                 description_parts.push(v.description.clone());
@@ -2636,11 +2624,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             });
             idx += 1;
         } else if emit && !v.name.is_empty() && v.showing {
-            md.push_str(&format!(
-                "{indent}- {}
-",
-                display_row_body(&v.role, &v.name)
-            ));
+            md.push_str(&format!("{indent}{}\n", display_row(&v.role, &v.name)));
             observations.push(cua_driver_contract::WindowObservation {
                 role: v.role.clone(),
                 depth: v.depth as u32,
@@ -2684,34 +2668,82 @@ fn indexed_row_body(
     format!("{role} \"{name}\"{desc}{val_part} [{attrs}]")
 }
 
-/// A display-only row: role and name.
-fn display_row_body(role: &str, name: &str) -> String {
-    format!("{role} = \"{name}\"")
+/// A display-only row as [`render`] prints it, without its indent.
+fn display_row(role: &str, name: &str) -> String {
+    format!("- {role} = \"{name}\"")
 }
 
-/// The row [`render`] gives a walked node, without its indent and index, or
-/// `None` when it renders none. A `query` walk counts its matches by it.
-#[allow(clippy::too_many_arguments)]
-fn walked_row(
-    role: &str,
-    name: &str,
-    description: &str,
-    value: Option<&str>,
-    enabled: Option<bool>,
-    actions: &[String],
-    indexable: bool,
-    showing: bool,
-) -> Option<String> {
-    if indexable {
-        Some(format!(
-            "- {}",
-            indexed_row_body(role, name, description, value, enabled, actions)
-        ))
-    } else if showing && !name.is_empty() {
-        Some(format!("- {}", display_row_body(role, name)))
-    } else {
-        None
+/// An indexed row as [`render`] prints it, without its indent.
+struct IndexedRow {
+    line: String,
+    /// The name the row shows (borrowed from a label when it has none).
+    name: String,
+    unlabelled_note: Option<String>,
+}
+
+/// The row of the indexed node at `pos`, numbered `idx`. `parents` covers
+/// `visited` (see [`true_parents`]). [`render`] prints it and a query walk
+/// counts it, so both see the same text; only the "N of M" total of an
+/// unlabelled control's note can differ, since the walk has not yet seen
+/// the later siblings.
+fn indexed_row(
+    visited: &[Visited<'_>],
+    parents: &[Option<usize>],
+    pos: usize,
+    idx: usize,
+) -> IndexedRow {
+    let v = &visited[pos];
+    let role_lower = v.role.to_ascii_lowercase();
+    // An unnamed value control: name it from the sibling label of its row
+    // when there is one; otherwise say it is unlabelled and where it sits
+    // among its same-role siblings, and never repeat its value as its name.
+    let mut name = v.name.clone();
+    let mut unlabelled_note = None;
+    if name.trim().is_empty() && is_value_control_role(&role_lower) {
+        if !v.description.trim().is_empty() {
+            // GIMP's spin scales draw their label inside the widget and
+            // publish it as the description.
+            name = v.description.trim().to_owned();
+        } else if let Some(label) = preceding_sibling_label(visited, parents, pos) {
+            name = label;
+        } else {
+            unlabelled_note = Some(format!(
+                "{UNLABELLED_NOTE_PREFIX} {}; {}",
+                role_lower,
+                sibling_ordinal(visited, parents, pos)
+            ));
+        }
     }
+    let body = indexed_row_body(
+        &v.role,
+        &name,
+        &v.description,
+        v.value.as_deref(),
+        v.enabled,
+        &v.actions,
+    );
+    let line = indexed_row_line(idx, &body, v.collapsed_children, unlabelled_note.as_deref());
+    IndexedRow {
+        line,
+        name,
+        unlabelled_note,
+    }
+}
+
+/// `- [idx] body` plus the closed-menu and unlabelled notes.
+fn indexed_row_line(
+    idx: usize,
+    body: &str,
+    collapsed_children: Option<usize>,
+    unlabelled_note: Option<&str>,
+) -> String {
+    let collapsed_note = collapsed_children
+        .map(|n| format!(" (closed menu, {n} items; click it to open)"))
+        .unwrap_or_default();
+    let unlabelled_shown = unlabelled_note
+        .map(|note| format!(" ({note})"))
+        .unwrap_or_default();
+    format!("- [{idx}] {body}{collapsed_note}{unlabelled_shown}")
 }
 
 /// A generic container AT-SPI reports with nothing of its own: no name,
@@ -8894,13 +8926,13 @@ mod coord_tests {
     use super::OP_DEADLINE;
     use super::{
         activation_index, before_snapshot_deadline, bounded_blocking,
-        combine_wayland_content_offsets, counts_as_showing, descend_into_children,
-        hyprland_document_top_inset, indexed_row_attrs, is_activation_action, is_anonymous_wrapper,
-        is_enabled_state, is_indexable_capabilities, is_passive_role, is_showing_state,
-        is_web_process_bus, listing_state, prefer_authoritative_wayland_origin,
-        project_screen_extents, rebase_renderer_window_offset, scoped_component_nodes,
-        screen_extent_rebase, select_click_target, select_web_document, walked_row,
-        wayland_window_origin, ApplicationSelection,
+        combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
+        hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
+        is_activation_action, is_anonymous_wrapper, is_enabled_state, is_indexable_capabilities,
+        is_passive_role, is_showing_state, is_web_process_bus, listing_state,
+        prefer_authoritative_wayland_origin, project_screen_extents, rebase_renderer_window_offset,
+        scoped_component_nodes, screen_extent_rebase, select_click_target, select_web_document,
+        wayland_window_origin, ApplicationSelection, ParentChain,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -9148,41 +9180,45 @@ mod coord_tests {
         assert_eq!(indexed_row_attrs(None, &[]), "actions=[]");
     }
 
-    /// A query walk counts the row `render` prints, so a query that matches
-    /// a rendered row spends the budget and one that matches nothing
-    /// rendered does not (#6270).
+    /// A query walk counts the row `render` prints, index and notes
+    /// included, so a query for any part of it spends the budget (#6270).
     #[test]
     fn a_query_walk_counts_the_rendered_row() {
         let click = vec!["click".to_owned()];
-        let row = walked_row(
-            "push button",
-            "Apply",
+        let body = indexed_row_body(
+            "menu",
+            "File",
             "Apply the changes",
             None,
             Some(true),
             &click,
-            true,
-            true,
-        )
-        .unwrap();
+        );
+        let row = indexed_row_line(4, &body, Some(7), None);
         assert_eq!(
             row,
-            "- push button \"Apply\" (description \"Apply the changes\") [actions=[click]]"
+            "- [4] menu \"File\" (description \"Apply the changes\") [actions=[click]] \
+             (closed menu, 7 items; click it to open)"
         );
-        let query = cua_driver_core::element_query::Query::parse("button \"apply");
-        assert!(query.matches(&row));
+        for query in ["closed menu", "[4]", "menu \"file"] {
+            let query = cua_driver_core::element_query::Query::parse(query);
+            assert!(query.matches(&row));
+        }
+        assert_eq!(display_row("label", "Status"), "- label = \"Status\"");
+    }
+
+    /// The walk's parents, one node at a time, are `true_parents`'.
+    #[test]
+    fn the_walk_tracks_each_nodes_true_parent() {
+        let mut chain = ParentChain::default();
+        let nodes = [(0, 0), (1, 0), (2, 0), (1, 0), (0, 1), (1, 1)];
+        let parents: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(pos, (depth, frame))| chain.next(pos, *depth, *frame))
+            .collect();
         assert_eq!(
-            walked_row("label", "Status", "", None, None, &[], false, true).as_deref(),
-            Some("- label = \"Status\"")
-        );
-        // Hidden and unnamed display nodes render nothing, so never count.
-        assert_eq!(
-            walked_row("label", "Status", "", None, None, &[], false, false),
-            None
-        );
-        assert_eq!(
-            walked_row("panel", "", "", None, None, &[], false, true),
-            None
+            parents,
+            vec![None, Some(0), Some(1), Some(0), None, Some(4)]
         );
     }
 

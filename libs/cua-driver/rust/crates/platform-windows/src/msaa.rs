@@ -71,12 +71,27 @@ const MAX_TOTAL_ELEMENTS: usize = 5000;
 /// Walk the MSAA tree for the window with the given HWND. Used as fallback
 /// for SAL/VCL targets where the UIA walker would hang.
 pub fn walk_msaa_tree(hwnd: u64) -> UiaTreeResult {
-    walk_msaa_tree_budgeted(hwnd, &mut WalkBudget::nodes_only(MAX_TOTAL_ELEMENTS))
+    walk_msaa_tree_budgeted(hwnd, None, &mut WalkBudget::nodes_only(MAX_TOTAL_ELEMENTS))
 }
 
-/// [`walk_msaa_tree`] under the caller's node and time budget.
-pub fn walk_msaa_tree_budgeted(hwnd: u64, budget: &mut WalkBudget) -> UiaTreeResult {
-    unsafe { walk_unsafe(hwnd, budget) }
+/// [`walk_msaa_tree`] under the caller's node and time budget. A `query`
+/// spends `max_elements` on matching rows, as the UIA walker does, and
+/// filters the tree to them.
+pub fn walk_msaa_tree_budgeted(
+    hwnd: u64,
+    query: Option<&str>,
+    budget: &mut WalkBudget,
+) -> UiaTreeResult {
+    if let Some(q) = query {
+        budget.count_matches(q);
+    }
+    let mut result = unsafe { walk_unsafe(hwnd, budget) };
+    // A failed walk's one row says why; keep it whatever the query.
+    if let Some(q) = query.filter(|_| !result.nodes.is_empty()) {
+        result.tree_markdown =
+            cua_driver_core::element_query::filter_tree(&result.tree_markdown, q);
+    }
+    result
 }
 
 unsafe fn walk_unsafe(hwnd: u64, budget: &mut WalkBudget) -> UiaTreeResult {
@@ -232,7 +247,9 @@ unsafe fn walk(
         // it received an element_index (mirrors what the markdown shows:
         // only indexed rows are addressable).
         let next_parent = node.element_index.or(parent_index);
-        lines.push((depth, crate::uia::format_node_line(&node)));
+        let line = crate::uia::format_node_line(&node);
+        budget.observe_row(&line);
+        lines.push((depth, line));
         nodes.push(node);
 
         // Recurse via accChildCount + get_accChild.

@@ -374,7 +374,7 @@ unsafe fn walk_tree_unsafe(
         let style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) as u32;
         let mask = WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
         if style & mask == mask {
-            return crate::msaa::walk_msaa_tree_budgeted(hwnd, budget);
+            return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, budget);
         }
     }
 
@@ -447,7 +447,7 @@ unsafe fn walk_tree_unsafe(
         n > 0 && String::from_utf16_lossy(&buf[..n as usize]).starts_with("SAL")
     };
     if sal_class {
-        return crate::msaa::walk_msaa_tree_budgeted(hwnd, budget);
+        return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, budget);
     }
 
     // Two-call sequence (ElementFromHandle + BuildUpdatedCache) instead of

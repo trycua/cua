@@ -86,8 +86,9 @@ frontmost app, and command items may be disabled otherwise. Use `invoke_menu`
 for a known application-menu path. With the app in the background it never
 brings the app to the front. It first makes the requested window the app's key
 window inside the app (in-app key-window records, no raise), as `hotkey` does,
-and leaves it key afterwards. Both the app's focused and main window must then
-identify the requested window before menu lookup and again before dispatch;
+and leaves it key once the command has run (a refused call hands key back).
+Both the app's focused and main window must then identify the requested window
+before menu lookup and again before dispatch;
 when that cannot be confirmed the call is refused with `window_not_key`, and
 the refusal names the app's key window, when it can be read, as
 `key_window_id`. Retry an app-wide command (View, Window, Help) in the

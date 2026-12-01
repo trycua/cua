@@ -565,23 +565,29 @@ enum BackgroundPressError {
 }
 
 /// Make `window_id` the app's key window before a background menu command.
-fn make_menu_window_key(pid: i32, window_id: u32) -> Result<(), BackgroundPressError> {
+/// The returned scope hands key back when dropped; the caller keeps it only
+/// once the command was dispatched.
+fn make_menu_window_key(
+    pid: i32,
+    window_id: u32,
+    admission: &PressAdmission,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, BackgroundPressError> {
     if live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid)
         || unsafe { menu_window_is_key(pid, window_id) }
     {
-        return Ok(());
+        return Ok(None);
     }
-    match super::key_scope(pid, Some(window_id)) {
-        Ok(scope) => {
-            if let Some(scope) = scope {
-                scope.keep();
-            }
-            Ok(())
+    match admission.admit(|| super::key_scope(pid, Some(window_id)))? {
+        Ok(scope) => Ok(scope),
+        Err(reason) => {
+            // The activation record may have gone out before the window was
+            // refused as key.
+            crate::input::skylight::post_app_defocus_record(pid, window_id);
+            Err(BackgroundPressError::KeyNotConfirmed {
+                reason,
+                key: crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.own),
+            })
         }
-        Err(reason) => Err(BackgroundPressError::KeyNotConfirmed {
-            reason,
-            key: crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.own),
-        }),
     }
 }
 
@@ -829,22 +835,30 @@ unsafe fn invoke_path_in_background(
             ));
         }
         set_messaging_timeout(app);
-        let bound = require_live_menu_window(app, window_id);
+        let bound = (|| -> Result<Option<&'static str>, BackgroundPressError> {
+            require_live_menu_window(app, window_id)?;
+            if !enabled {
+                return Ok(None);
+            }
+            let actions = copy_action_names(target);
+            let action = choose_action(&actions, true).ok_or_else(|| {
+                BackgroundPressError::Other(
+                    "invoke_menu: the final menu item has no usable native menu action".to_owned(),
+                )
+            })?;
+            // The action query is an AX round trip: re-read the context after
+            // it, immediately before the press.
+            require_live_menu_window(app, window_id)?;
+            Ok(Some(action))
+        })();
         CFRelease(app as CFTypeRef);
-        bound?;
-        if !enabled {
+        let Some(action) = bound? else {
             menus_before = Some(crate::windows::menu_window_ids(pid).unwrap_or_default());
             return match press_in_opened_menus(pid, window_id, path, admission)? {
                 true => Ok(PressedItem { is_save }),
                 false => Err(disabled_in_background(path, is_save)),
             };
-        }
-        let actions = copy_action_names(target);
-        let action = choose_action(&actions, true).ok_or_else(|| {
-            BackgroundPressError::Other(
-                "invoke_menu: the final menu item has no usable native menu action".to_owned(),
-            )
-        })?;
+        };
         let error = admission.admit(|| perform_action(target, action))?;
         if error != kAXErrorSuccess {
             return Err(BackgroundPressError::Other(format!(
@@ -1041,10 +1055,27 @@ pub(super) async fn run_in_background(
     let press_path = path.clone();
     let outcome = run_admitted(mutation.clone(), move |admission| {
         let _key_focus = crate::key_focus_guard::protect(pid);
-        if make_key && !admission.is_cancelled() {
-            make_menu_window_key(pid, window_id)?;
+        let scope = if make_key {
+            make_menu_window_key(pid, window_id, admission)?
+        } else {
+            None
+        };
+        let result = unsafe { invoke_path_in_background(pid, window_id, &press_path, admission) };
+        if let Some(scope) = scope {
+            let posted = scope.posted_records();
+            if result.is_ok() {
+                scope.keep();
+            } else {
+                drop(scope);
+            }
+            if posted {
+                // The key records include the activation record; tell the app
+                // it is not active, as the enablement path does.
+                std::thread::sleep(ENABLE_POLL);
+                crate::input::skylight::post_app_defocus_record(pid, window_id);
+            }
         }
-        unsafe { invoke_path_in_background(pid, window_id, &press_path, admission) }
+        result
     })
     .await;
     let preface = request.preface(&path);

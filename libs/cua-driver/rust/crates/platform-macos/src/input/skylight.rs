@@ -187,6 +187,11 @@ impl WindowKeyScope {
     pub fn keep(mut self) {
         self.primed = KeyPrime::AlreadyKey;
     }
+
+    /// Whether entering the scope posted key-window records to the app.
+    pub fn posted_records(&self) -> bool {
+        self.primed != KeyPrime::AlreadyKey
+    }
 }
 
 /// Whether the app's key window moved, during the scope, to a window that was

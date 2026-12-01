@@ -141,6 +141,12 @@ impl WalkBudget {
         self.reserved = self.reserved.saturating_sub(count);
     }
 
+    /// Start the wall-clock budget before the first node, for AX reads a
+    /// walker makes ahead of [`WalkBudget::admit`] that belong to the walk.
+    pub fn start_clock(&mut self) {
+        self.started.get_or_insert_with(Instant::now);
+    }
+
     /// Whether the wall-clock budget has run out (for phases that cannot be
     /// interrupted per node). Never true before the walk has started.
     pub fn expired(&self) -> bool {
@@ -282,6 +288,16 @@ pub fn truncation_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_started_clock_expires_before_any_node_is_admitted() {
+        let mut budget = WalkBudget::new(0, 10);
+        assert!(!budget.expired());
+        budget.start_clock();
+        assert!(budget.expired());
+        assert!(!budget.admit());
+        assert_eq!(budget.outcome().reason(), Some("timeout"));
+    }
 
     #[test]
     fn node_budget_stops_and_counts_pending() {

@@ -482,8 +482,8 @@ impl Tool for GetWindowStateTool {
                 Ok(Ok(Err(crate::ax::tree::SubtreeWalkError::StaleRootElement))) => {
                     let bad_tok = root_element_token.as_deref().unwrap_or_default();
                     let message = format!(
-                        "root_element_token {bad_tok} refers to a detached or destroyed AX \
-                         element in window_id {window_id}. Re-read the window without \
+                        "root_element_token {bad_tok} refers to an AX element that is gone or no \
+                         longer in window_id {window_id}. Re-read the window without \
                          root_element_token to refresh regions and element tokens."
                     );
                     return ToolResult::error(message.clone()).with_structured(serde_json::json!({

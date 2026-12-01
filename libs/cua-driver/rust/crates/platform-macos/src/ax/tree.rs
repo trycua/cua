@@ -561,6 +561,15 @@ pub fn walk_subtree_budgeted(
             .then_some(candidate)
         });
 
+        // A retained element that still answers AXRole may have moved to
+        // another window since the snapshot that named it; walk it only while
+        // it is still inside this one.
+        if !matched_win.is_some_and(|win| is_within(root_ptr, win)) {
+            release_all(top_level);
+            CFRelease(app_elem as CFTypeRef);
+            return Err(SubtreeWalkError::StaleRootElement);
+        }
+
         let root_is_window =
             matched_win.is_some_and(|w| CFEqual(w as CFTypeRef, root_ptr as CFTypeRef) != 0);
 
@@ -618,7 +627,13 @@ pub fn walk_subtree_budgeted(
 
                 // Inspect direct children of AXWindow (non-recursively) to keep
                 // top-level AXStaticText banners and sibling region tokens live.
+                budget.start_clock();
                 for win_child in copy_children(win_elem) {
+                    if budget.expired() {
+                        budget.stop_for_timeout();
+                        CFRelease(win_child as CFTypeRef);
+                        continue;
+                    }
                     set_messaging_timeout(win_child);
                     let child_role =
                         copy_string_attr(win_child, "AXRole").unwrap_or_else(|| "AXUnknown".into());
@@ -674,6 +689,11 @@ pub fn walk_subtree_budgeted(
                             push_region(&mut regions, win_child, lbl, child_role.clone(), 1, None);
                         } else if child_role == "AXSplitGroup" || child_role == "AXGroup" {
                             for split_child in copy_children(win_child) {
+                                if budget.expired() {
+                                    budget.stop_for_timeout();
+                                    CFRelease(split_child as CFTypeRef);
+                                    continue;
+                                }
                                 set_messaging_timeout(split_child);
                                 let split_role = copy_string_attr(split_child, "AXRole")
                                     .unwrap_or_else(|| "AXUnknown".into());
@@ -873,6 +893,9 @@ fn walk_tree_with_web_content(
         }
 
         // Walk each top-level child at depth 0.
+        // The region pre-seed below reads AX before the first node is
+        // admitted, so it runs on the walk's clock too.
+        budget.start_clock();
         let shares = SiblingShares::reserve(&mut budget, false, walk_these.len());
         for (position, child) in walk_these.into_iter().enumerate() {
             budget.release(shares.of(position));
@@ -883,6 +906,11 @@ fn walk_tree_with_web_content(
                 && copy_string_attr(child, "AXRole").as_deref() == Some("AXWindow")
             {
                 for win_child in copy_children(child) {
+                    if budget.expired() {
+                        budget.stop_for_timeout();
+                        CFRelease(win_child as CFTypeRef);
+                        continue;
+                    }
                     set_messaging_timeout(win_child);
                     let child_role =
                         copy_string_attr(win_child, "AXRole").unwrap_or_else(|| "AXUnknown".into());
@@ -898,6 +926,11 @@ fn walk_tree_with_web_content(
                             push_region(&mut regions, win_child, lbl, child_role, 1, None);
                         } else if child_role == "AXSplitGroup" || child_role == "AXGroup" {
                             for split_child in copy_children(win_child) {
+                                if budget.expired() {
+                                    budget.stop_for_timeout();
+                                    CFRelease(split_child as CFTypeRef);
+                                    continue;
+                                }
                                 set_messaging_timeout(split_child);
                                 let split_role = copy_string_attr(split_child, "AXRole")
                                     .unwrap_or_else(|| "AXUnknown".into());
@@ -1119,6 +1152,33 @@ unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
         identifier,
         ax_window_id,
     }
+}
+
+/// Longest `AXParent` chain [`is_within`] follows before giving up.
+const MAX_ANCESTRY_HOPS: usize = 256;
+
+/// Whether `element` is `ancestor` or lies under it by `AXParent`.
+unsafe fn is_within(element: AXUIElementRef, ancestor: AXUIElementRef) -> bool {
+    if CFEqual(element as CFTypeRef, ancestor as CFTypeRef) != 0 {
+        return true;
+    }
+    let mut current = copy_element_attr(element, "AXParent");
+    for _ in 0..MAX_ANCESTRY_HOPS {
+        let Some(parent) = current else {
+            return false;
+        };
+        set_messaging_timeout(parent);
+        if CFEqual(parent as CFTypeRef, ancestor as CFTypeRef) != 0 {
+            CFRelease(parent as CFTypeRef);
+            return true;
+        }
+        current = copy_element_attr(parent, "AXParent");
+        CFRelease(parent as CFTypeRef);
+    }
+    if let Some(parent) = current {
+        CFRelease(parent as CFTypeRef);
+    }
+    false
 }
 
 /// Release elements retained by [`copy_top_level`].

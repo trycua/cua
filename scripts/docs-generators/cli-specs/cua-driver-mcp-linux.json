@@ -1606,6 +1606,7 @@
      }
     },
     "required": [
+     "element_token",
      "text"
     ],
     "type": "object"

@@ -1026,10 +1026,12 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
             "accessibility.element_tokens",
         ],
         // Moves an element's text selection or caret; never edits text.
-        "select_text" => &[
+        // Only macOS implements it; elsewhere every call refuses.
+        "select_text" if cfg!(target_os = "macos") => &[
             "accessibility.text_selection",
             "accessibility.element_tokens",
         ],
+        "select_text" => &["accessibility.element_tokens"],
 
         // ── screen / capture ─────────────────────────────────────────
         // Note: the regular `screenshot` tool was removed from the

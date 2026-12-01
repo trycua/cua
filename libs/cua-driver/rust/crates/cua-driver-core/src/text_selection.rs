@@ -254,7 +254,7 @@ pub fn tool_def(description: String) -> ToolDef {
         description,
         input_schema: json!({
             "type": "object",
-            "required": ["text"],
+            "required": ["element_token", "text"],
             "properties": {
                 "session": crate::tool_schema::session_schema(),
                 "pid": { "type": "integer", "description": "Target process ID. Optional with element_token (the token carries the pid)." },

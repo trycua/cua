@@ -421,7 +421,7 @@ Not supported on Windows: every call refuses with `unsupported_platform`. On mac
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="select_text--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of a read whose snapshot_id is s0000002a is "s0000002a:11" (also in `structuredContent.elements[].element_token`). Returns an explicit stale error naming the current snapshots once a newer read supersedes it. |
+| <span id="select_text--element_token"></span>`element_token` | `string` | required | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of a read whose snapshot_id is s0000002a is "s0000002a:11" (also in `structuredContent.elements[].element_token`). Returns an explicit stale error naming the current snapshots once a newer read supersedes it. |
 | <span id="select_text--pid"></span>`pid` | `integer` |  | Target process ID. Optional with element_token (the token carries the pid). |
 | <span id="select_text--prefix"></span>`prefix` | `string` |  | Text that must immediately precede the match. Use it (or suffix) to pick one of several occurrences. |
 | <span id="select_text--selection_type"></span>`selection_type` | `"text" \| "cursor_before" \| "cursor_after"` | `"text"` | "text" selects the match; "cursor_before"/"cursor_after" put a zero-length caret at its start/end. |
@@ -433,7 +433,7 @@ Not supported on Windows: every call refuses with `unsupported_platform`. On mac
 **Example arguments**
 
 ```json
-{"text":"<text>"}
+{"element_token":"<element_token>","text":"<text>"}
 ```
 
 ## Key and shortcut tools

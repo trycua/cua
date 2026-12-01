@@ -1927,8 +1927,9 @@ fn launch_agent_label() -> &'static str {
     }
 }
 
-/// An agent that is installed but not loaded is refused rather than loaded, so
-/// `launchctl unload` keeps the daemon off.
+/// `Ok(false)` only when no agent is installed. An agent that is installed but
+/// not loaded is refused rather than loaded, so `launchctl unload` keeps the
+/// daemon off.
 #[cfg(target_os = "macos")]
 fn restart_managed_daemon_if_present(grants: &[String]) -> Result<bool, LaunchDaemonError> {
     use std::process::{Command as Cmd, Stdio};
@@ -1958,7 +1959,18 @@ fn restart_managed_daemon_if_present(grants: &[String]) -> Result<bool, LaunchDa
             });
         }
         // Without `-k`, a daemon that is still starting is left alone.
-        return Ok(launchctl(&["kickstart", &service]));
+        if launchctl(&["kickstart", &service]) {
+            return Ok(true);
+        }
+        // Opening the app instead would start a second daemon beside the agent.
+        return Err(LaunchDaemonError {
+            kind: LaunchDaemonErrorKind::Failed,
+            reason: LaunchDaemonReason::SpawnFailed,
+            message: format!(
+                "`launchctl kickstart {service}` failed; run `launchctl print {service}` \
+                 to see why the {label} LaunchAgent cannot start"
+            ),
+        });
     }
     let plist = std::env::var_os("HOME").map(|home| {
         std::path::PathBuf::from(home)

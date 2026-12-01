@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.9](https://github.com/trycua/cua/compare/cua-sdk-v0.31.8...cua-sdk-v0.31.9) (2026-12-01)
+
+
+### Bug Fixes
+
+* **spaces:** release keys the viewer holds on a Space when it loses focus ([#8954](https://github.com/trycua/cua/issues/8954)) ([5fe8e7e](https://github.com/trycua/cua/commit/5fe8e7e631021a3c17dbe225c0ee0ce028256173))
+
 ## [0.31.8](https://github.com/trycua/cua/compare/cua-sdk-v0.31.7...cua-sdk-v0.31.8) (2026-12-01)
 
 

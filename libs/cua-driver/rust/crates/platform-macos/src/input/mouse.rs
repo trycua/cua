@@ -398,8 +398,8 @@ extern "C" {
 
 /// Like `click_at_xy` but also targets a specific window. Foreground delivery
 /// uses the supplied window-local point with one public pid post. Background
-/// delivery stamps the window-local point on macOS 27+, or the screen point
-/// before, through SkyLight with a public fallback if the symbol is unavailable.
+/// delivery stamps the window-local point through SkyLight, with a public
+/// fallback if the symbol is unavailable.
 // The flattened arguments mirror the native event fields used by existing callers.
 #[allow(clippy::too_many_arguments)]
 pub fn click_at_xy_with_window_local(

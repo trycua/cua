@@ -1047,7 +1047,10 @@ fn render_loop(
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels can change
     let hover_poll_ms = Duration::from_millis(80);
     let mut last_tick = Instant::now();
-    let mut window_visible = false;
+    // Whether the last composed frame had pixels, and whether the windows
+    // are ordered in. They differ while a show waits for its pin target.
+    let mut painted = false;
+    let mut ordered_in = false;
     let mut frame_tick_needed = false;
     let mut hover_poll_needed = false;
     // Repin bookkeeping: track last pinned wid and a frame counter for
@@ -1102,7 +1105,7 @@ fn render_loop(
                     // Replacement surfaces start ordered out; a failed rebuild
                     // keeps the old ones as they were.
                     if surfaces.iter().map(|s| s.win_ptr).ne(previous) {
-                        window_visible = false;
+                        ordered_in = false;
                     }
                 }
             }
@@ -1202,9 +1205,8 @@ fn render_loop(
         // Render only when a command arrived or the previous/next tick can
         // change pixels. A final frame is emitted as animations/fades finish so
         // the layer is left in the completed/cleared state before blocking.
-        // The windows' visibility follows the composed pixels, so it changes
-        // only on a frame that renders.
-        let mut has_pixels = window_visible;
+        // The windows' visibility follows the composed pixels.
+        let mut has_pixels = painted;
         if had_msg || refit || hover_changed || frame_tick_needed || next_frame_tick_needed {
             let tiles = {
                 let guard = RENDER.lock().unwrap();
@@ -1218,18 +1220,21 @@ fn render_loop(
                     .collect::<Vec<_>>()
             };
             has_pixels = tiles_have_pixels(tiles.iter().map(|(_, tile)| tile));
+            painted = has_pixels;
             for (layer, tile) in tiles {
                 dispatch_set_layer_contents(layer, tile);
             }
         }
 
-        if window_visible && !has_pixels {
+        if ordered_in && !has_pixels {
             for surface in &surfaces {
                 dispatch_visibility(surface.win_ptr, false);
             }
+            ordered_in = false;
         }
-        let became_visible = !window_visible && has_pixels;
-        window_visible = has_pixels;
+        // A pinned show waits until its target is in the window stack, and is
+        // retried on every wake until then.
+        let show_pending = has_pixels && !ordered_in;
 
         // Repin: immediately on target change, then defensive every ~1 s while
         // the render loop is active. When quiescent, z-order is left unchanged
@@ -1238,23 +1243,26 @@ fn render_loop(
         // display, and ordering the windows in follows it.
         let pin_changed = pinned_wid != last_pinned;
         last_pinned = pinned_wid;
-        if became_visible || (has_pixels && (frame_tick_needed || had_msg || refit)) {
+        if show_pending || (has_pixels && (frame_tick_needed || had_msg || refit)) {
             repin_frames += 1;
             let requested = REPIN_REQUESTED.swap(false, Ordering::AcqRel);
             if should_repin(
                 pinned_wid,
-                became_visible || pin_changed || refit,
+                show_pending || pin_changed || refit,
                 requested,
                 repin_frames,
             ) {
-                for surface in &surfaces {
-                    MacZOrderEnforcer {
-                        win_ptr: surface.win_ptr,
+                if !show_pending || pinned_wid.is_some_and(pin_target_in_stack) {
+                    for surface in &surfaces {
+                        MacZOrderEnforcer {
+                            win_ptr: surface.win_ptr,
+                        }
+                        .reassert(pinned_wid);
                     }
-                    .reassert(pinned_wid);
+                    ordered_in = true;
                 }
                 repin_frames = 0;
-            } else if raise_unpinned || became_visible {
+            } else if raise_unpinned || show_pending {
                 // A direct move_cursor has no target window to pin against.
                 // Raise the normal-level, click-through overlay without
                 // activating the driver so a later foreground application
@@ -1262,6 +1270,7 @@ fn render_loop(
                 for surface in &surfaces {
                     dispatch_visibility(surface.win_ptr, true);
                 }
+                ordered_in = true;
                 repin_frames = 0;
             } else if repin_frames >= 60 {
                 repin_frames = 0;
@@ -1474,6 +1483,17 @@ fn target_in_stack(target_wid: u64, windows: &[crate::windows::WindowInfo]) -> b
         .any(|window| u64::from(window.window_id) == target_wid && window.is_on_screen)
 }
 
+fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
+    let mut windows = crate::windows::visible_windows();
+    windows.retain(|window| !is_overlay_window(window.window_id));
+    windows
+}
+
+/// Whether the overlay can be ordered relative to `target_wid` now.
+fn pin_target_in_stack(target_wid: u64) -> bool {
+    target_in_stack(target_wid, &stack_without_overlays())
+}
+
 fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
     use std::ffi::c_void;
 
@@ -1515,8 +1535,7 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
         }
     }
 
-    let mut windows = crate::windows::visible_windows();
-    windows.retain(|window| !is_overlay_window(window.window_id));
+    let windows = stack_without_overlays();
     // A target that closed or left the screen (a dialog the action dismissed)
     // has no place in the stack: AppKit orders a window relative to an unknown
     // window number above every window of its level, which put the agent

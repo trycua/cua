@@ -369,15 +369,13 @@ fn paint_bounds_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<[f64; 
     (right > left && bottom > top).then_some([left, top, right, bottom])
 }
 
-/// Whether this frame paints anything on any of these displays. The overlay
-/// windows stay ordered out while it is false.
-fn any_surface_paints(
-    map: &RenderMap,
-    surfaces: impl IntoIterator<Item = SurfaceGeometry>,
-) -> bool {
-    surfaces
+/// Whether any composed tile holds a visible pixel. The overlay windows stay
+/// ordered out while none does.
+fn tiles_have_pixels<'a>(tiles: impl IntoIterator<Item = &'a Option<PaintTile>>) -> bool {
+    tiles
         .into_iter()
-        .any(|geometry| paint_bounds_for(map, geometry).is_some())
+        .flatten()
+        .any(|tile| tile.pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0))
 }
 
 /// One frame's pixels and where they sit on their display.
@@ -1122,7 +1120,6 @@ fn render_loop(
             hover_changed,
             next_frame_tick_needed,
             next_hover_poll_needed,
-            has_pixels,
         ) = {
             let mut guard = RENDER.lock().unwrap();
             match guard.as_mut() {
@@ -1190,7 +1187,6 @@ fn render_loop(
                         hover_changed,
                         next_frame_tick_needed,
                         next_hover_poll_needed,
-                        any_surface_paints(map, surfaces.iter().map(|s| s.geometry)),
                     )
                 }
                 None => break,
@@ -1200,6 +1196,31 @@ fn render_loop(
         // Fire arrival signals so each session's animate_cursor_to() unblocks.
         for k in &arrived {
             arrival_fire(k);
+        }
+
+        // ── Phase 2: composite one tile per display ─────────────────
+        // Render only when a command arrived or the previous/next tick can
+        // change pixels. A final frame is emitted as animations/fades finish so
+        // the layer is left in the completed/cleared state before blocking.
+        // The windows' visibility follows the composed pixels, so it changes
+        // only on a frame that renders.
+        let mut has_pixels = window_visible;
+        if had_msg || refit || hover_changed || frame_tick_needed || next_frame_tick_needed {
+            let tiles = {
+                let guard = RENDER.lock().unwrap();
+                let Some(map) = guard.as_ref() else {
+                    break;
+                };
+                note_overlay_frame(map.cursors.values().any(cursor_may_paint));
+                surfaces
+                    .iter()
+                    .map(|surface| (surface.layer_ptr, paint_tile_for(map, surface.geometry)))
+                    .collect::<Vec<_>>()
+            };
+            has_pixels = tiles_have_pixels(tiles.iter().map(|(_, tile)| tile));
+            for (layer, tile) in tiles {
+                dispatch_set_layer_contents(layer, tile);
+            }
         }
 
         if window_visible && !has_pixels {
@@ -1242,27 +1263,6 @@ fn render_loop(
                 repin_frames = 0;
             } else if repin_frames >= 60 {
                 repin_frames = 0;
-            }
-        }
-
-        // ── Phase 2: composite one tile per display ─────────────────
-        // Render only when a command arrived or the previous/next tick can
-        // change pixels. A final frame is emitted as animations/fades finish so
-        // the layer is left in the completed/cleared state before blocking.
-        if had_msg || refit || hover_changed || frame_tick_needed || next_frame_tick_needed {
-            let tiles = {
-                let guard = RENDER.lock().unwrap();
-                let Some(map) = guard.as_ref() else {
-                    break;
-                };
-                note_overlay_frame(map.cursors.values().any(cursor_may_paint));
-                surfaces
-                    .iter()
-                    .map(|surface| (surface.layer_ptr, paint_tile_for(map, surface.geometry)))
-                    .collect::<Vec<_>>()
-            };
-            for (layer, tile) in tiles {
-                dispatch_set_layer_contents(layer, tile);
             }
         }
 
@@ -2127,22 +2127,44 @@ mod tests {
     fn overlay_windows_show_only_while_a_display_gets_pixels() {
         let main = SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, 400.0, 300.0), 2.0);
         let left = SurfaceGeometry::new(ScreenFrame::new(-400.0, 0.0, 400.0, 300.0), 1.0);
+        let shows = |map: &RenderMap, displays: &[SurfaceGeometry]| {
+            let tiles: Vec<_> = displays.iter().map(|d| paint_tile_for(map, *d)).collect();
+            tiles_have_pixels(&tiles)
+        };
         let mut map = empty_map();
-        assert!(!any_surface_paints(&map, [main, left]));
+        assert!(!shows(&map, &[main, left]));
 
         placed(&mut map, "sessA");
-        assert!(any_surface_paints(&map, [main]));
+        assert!(shows(&map, &[main]));
 
         // Beyond every display: nothing paints, so the windows stay out.
         map.cursors.get_mut("sessA").unwrap().core.pos = (-2000.0, 30.0);
-        assert!(!any_surface_paints(&map, [main, left]));
+        assert!(!shows(&map, &[main, left]));
         map.cursors.get_mut("sessA").unwrap().core.pos = (-200.0, 30.0);
-        assert!(!any_surface_paints(&map, [main]));
-        assert!(any_surface_paints(&map, [main, left]));
+        assert!(!shows(&map, &[main]));
+        assert!(shows(&map, &[main, left]));
+
+        // Two cursors parked off opposite edges span the display with an
+        // empty tile.
+        placed(&mut map, "sessB").core.pos = (600.0, 150.0);
+        assert!(paint_tile_for(&map, main).is_some());
+        assert!(!shows(&map, &[main]));
+
+        // A custom theme's tile covers the whole display even when its
+        // cursor is elsewhere.
+        map.cursors.shift_remove("sessB");
+        let mut theme = (*cursor_overlay::embedded_default_theme()).clone();
+        theme.id = "com.example.custom".into();
+        map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(theme));
+        map.cursors.get_mut("sessA").unwrap().core.pos = (-2000.0, 30.0);
+        assert!(paint_tile_for(&map, main).is_some());
+        assert!(!shows(&map, &[main]));
 
         // The idle fade's last frames fall below the painter's cutoff.
+        map.cursors.get_mut("sessA").unwrap().core.pos = (150.0, 150.0);
+        assert!(shows(&map, &[main]));
         map.cursors.get_mut("sessA").unwrap().core.idle_alpha = 0.002;
-        assert!(!any_surface_paints(&map, [main, left]));
+        assert!(!shows(&map, &[main, left]));
     }
 
     /// Painting at the tile's origin rounds sub-pixel coordinates apart from

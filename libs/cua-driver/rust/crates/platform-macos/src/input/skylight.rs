@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 // ── Function-pointer typedefs ──────────────────────────────────────────────
 
 /// `void SLEventPostToPid(pid_t, CGEventRef)`
-type PostToPidFn = unsafe extern "C" fn(pid_t, *mut c_void);
+pub(super) type PostToPidFn = unsafe extern "C" fn(pid_t, *mut c_void);
 
 /// `void SLEventSetAuthenticationMessage(CGEventRef, id)`
 type SetAuthMsgFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
@@ -683,10 +683,24 @@ unsafe fn extract_event_record(event_ptr: *mut c_void) -> *mut c_void {
 /// Returns `true` when `SLEventPostToPid` resolved and the post was attempted.
 /// Returns `false` when the SPI is absent — caller falls back to `CGEvent::post_to_pid`.
 pub(super) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_message: bool) -> bool {
-    let post_fn = match post_to_pid_fn() {
-        Some(f) => f,
-        None => return false,
-    };
+    match prepare_post_to_pid(pid, event_ptr, attach_auth_message) {
+        Some(post_fn) => {
+            unsafe { post_fn(pid, event_ptr) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Everything [`post_to_pid`] does before it submits: resolves
+/// `SLEventPostToPid` and attaches the authentication message. Returns the
+/// function to submit `event_ptr` with, or `None` when the SPI is absent.
+pub(super) fn prepare_post_to_pid(
+    pid: pid_t,
+    event_ptr: *mut c_void,
+    attach_auth_message: bool,
+) -> Option<PostToPidFn> {
+    let post_fn = post_to_pid_fn()?;
 
     if attach_auth_message {
         // Build and attach SLSEventAuthenticationMessage.
@@ -717,8 +731,7 @@ pub(super) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_messag
         }
     }
 
-    unsafe { post_fn(pid, event_ptr) };
-    true
+    Some(post_fn)
 }
 
 /// Stamp `(x, y)` as the event's window location via

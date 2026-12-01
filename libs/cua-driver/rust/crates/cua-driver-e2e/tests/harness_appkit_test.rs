@@ -1260,7 +1260,7 @@ fn harness_appkit_invoke_menu_live_path() {
             // A second native process deliberately steals AppKit activation
             // and key-window status. The target menu item validates against
             // both, so an AXFocused-only implementation cannot pass this cell.
-            let _distractor = Harness::launch();
+            let distractor = Harness::launch();
             // The target revalidates the item only once it has processed
             // losing activation, and until then AppKit still reports it
             // enabled. Wait for that, so the call below runs in the background
@@ -1282,9 +1282,11 @@ fn harness_appkit_invoke_menu_live_path() {
                 std::thread::sleep(Duration::from_millis(100));
             }
 
-            // invoke_menu does not activate a background app (#4955): with
-            // the distractor in front, the item stays disabled and the call
-            // refuses without touching the fixture.
+            // invoke_menu does not activate a background app (#4955). The item
+            // is disabled only because the app is inactive, so the call makes
+            // the window key inside the app, opens the menu levels above the
+            // item so AppKit re-validates it, and presses it, with the
+            // distractor still in front.
             let background = driver.call(
                 "invoke_menu",
                 serde_json::json!({
@@ -1294,42 +1296,11 @@ fn harness_appkit_invoke_menu_live_path() {
                 }),
             );
             assert!(
-                background.is_error(),
-                "a disabled background menu item was invoked: {}",
+                !background.is_error(),
+                "background invoke_menu failed: {}",
                 background.raw
             );
-            assert_eq!(
-                background.structured()["refusal"]["code"],
-                "background_unavailable",
-                "{}",
-                background.raw
-            );
-            assert!(snapshot_elements(driver, pid, wid)
-                .tree_text()
-                .contains("menu_action=none"));
-
-            // The foreground route the refusal names: bring the exact window
-            // to front, then invoke the menu.
-            let raised = driver.call(
-                "bring_to_front",
-                serde_json::json!({"pid": pid, "window_id": wid}),
-            );
-            assert!(!raised.is_error(), "bring_to_front failed: {}", raised.raw);
-
-            let invoked = driver.call(
-                "invoke_menu",
-                serde_json::json!({
-                    "pid": pid,
-                    "window_id": wid,
-                    "path": ["Window", "Arrange", "Left"]
-                }),
-            );
-            assert!(
-                !invoked.is_error(),
-                "invoke_menu failed: {}",
-                invoked.text()
-            );
-            assert_eq!(invoked.action_effect(), Some("unverifiable"));
+            assert_eq!(background.action_effect(), Some("unverifiable"));
             // Poll for the fixture's menu_action instead of sleeping a fixed
             // 300 ms: a loaded runner delivers the action later.
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1345,6 +1316,17 @@ fn harness_appkit_invoke_menu_live_path() {
                 );
                 std::thread::sleep(Duration::from_millis(100));
             }
+            assert_eq!(
+                frontmost_pid(),
+                distractor.pid,
+                "the background menu call took the front app from the distractor"
+            );
+            // The press closes the menu it opened: none of the fixture's menu
+            // windows stays on screen over the distractor.
+            assert!(
+                !own_menu_window_on_screen(driver, pid),
+                "a menu opened by the background call was left on screen"
+            );
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         },
     );
@@ -3494,4 +3476,46 @@ fn harness_appkit_window_capture_ignores_pointer_outside_window() {
             Observation::delivered(vec![OracleKind::Pixels], Evidence::default())
         },
     );
+}
+
+fn frontmost_pid() -> u32 {
+    let output = Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\" to unix id of first process whose frontmost is true",
+        ])
+        .output()
+        .expect("query frontmost process");
+    assert!(
+        output.status.success(),
+        "frontmost oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("frontmost pid")
+}
+
+/// Whether a menu window (WindowServer layer 101) of `pid` is still on screen
+/// after up to 1 s, read from `list_windows`.
+fn own_menu_window_on_screen(driver: &mut McpDriver, pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let response = driver.call(
+            "list_windows",
+            serde_json::json!({"pid": pid, "on_screen_only": true}),
+        );
+        let open = response.structured()["windows"]
+            .as_array()
+            .is_some_and(|windows| {
+                windows
+                    .iter()
+                    .any(|window| window["layer"].as_i64() == Some(101))
+            });
+        if !open || Instant::now() >= deadline {
+            return open;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

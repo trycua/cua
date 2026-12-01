@@ -556,6 +556,33 @@ enum BackgroundPressError {
         focused: Option<u32>,
         main: Option<u32>,
     },
+    /// The requested window could not be confirmed as the app's key window
+    /// before the command; `key` is the app's focused window then.
+    KeyNotConfirmed {
+        reason: String,
+        key: Option<u32>,
+    },
+}
+
+/// Make `window_id` the app's key window before a background menu command.
+fn make_menu_window_key(pid: i32, window_id: u32) -> Result<(), BackgroundPressError> {
+    if live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid)
+        || unsafe { menu_window_is_key(pid, window_id) }
+    {
+        return Ok(());
+    }
+    match super::key_scope(pid, Some(window_id)) {
+        Ok(scope) => {
+            if let Some(scope) = scope {
+                scope.keep();
+            }
+            Ok(())
+        }
+        Err(reason) => Err(BackgroundPressError::KeyNotConfirmed {
+            reason,
+            key: crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.own),
+        }),
+    }
 }
 
 /// Whether the background worker may still act for its call. The worker
@@ -772,18 +799,21 @@ unsafe fn invoke_path_in_background(
     set_messaging_timeout(target);
     let is_save = item_is_save(target);
     let mut primed = false;
+    // The activation record may have gone out even when a later make-key
+    // record failed, so the defocus is owed whenever the records were tried.
+    let mut records_tried = false;
     // Menu windows on screen before this call opened any, once it does.
     let mut menus_before: Option<Vec<u32>> = None;
     let result = (|| {
         // Preserve enablement priming for an already-bound document. The
         // context check above prevents this from switching to a sibling after
         // resolving that sibling's menu; the check below revalidates dispatch.
-        if copy_bool_attr(target, "AXEnabled") == Some(false)
-            && !admission.is_cancelled()
-            && crate::input::skylight::post_window_key_records(pid, None, window_id)
-        {
-            primed = true;
-            wait_until_enabled(target);
+        if copy_bool_attr(target, "AXEnabled") == Some(false) && !admission.is_cancelled() {
+            records_tried = true;
+            if crate::input::skylight::post_window_key_records(pid, None, window_id) {
+                primed = true;
+                wait_until_enabled(target);
+            }
         }
         let enabled = copy_bool_attr(target, "AXEnabled") != Some(false);
         if !enabled && !primed {
@@ -804,10 +834,9 @@ unsafe fn invoke_path_in_background(
         bound?;
         if !enabled {
             menus_before = Some(crate::windows::menu_window_ids(pid).unwrap_or_default());
-            return match admission.admit(|| press_in_opened_menus(pid, path))? {
-                Ok(true) => Ok(PressedItem { is_save }),
-                Ok(false) => Err(disabled_in_background(path, is_save)),
-                Err(error) => Err(BackgroundPressError::Other(error)),
+            return match press_in_opened_menus(pid, window_id, path, admission)? {
+                true => Ok(PressedItem { is_save }),
+                false => Err(disabled_in_background(path, is_save)),
             };
         }
         let actions = copy_action_names(target);
@@ -835,7 +864,7 @@ unsafe fn invoke_path_in_background(
             CFRelease(app as CFTypeRef);
         }
     }
-    if primed {
+    if records_tried {
         // The app still believes it is active; tell it otherwise so it does
         // not draw or route input as the front app behind the user's window.
         std::thread::sleep(ENABLE_POLL);
@@ -864,22 +893,31 @@ unsafe fn wait_until_enabled(item: AXUIElementRef) {
 
 /// Open each menu level above the final item of `path`, wait for the item to
 /// enable, and press it. `Ok(false)` when it stays disabled; the caller closes
-/// whatever menu is left open.
-unsafe fn press_in_opened_menus(pid: i32, path: &[String]) -> Result<bool, String> {
+/// whatever menu is left open. Each opening and the press are admitted
+/// separately, and the window context is re-read right before the press.
+unsafe fn press_in_opened_menus(
+    pid: i32,
+    window_id: u32,
+    path: &[String],
+    admission: &PressAdmission,
+) -> Result<bool, BackgroundPressError> {
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
-        return Err("invoke_menu: target application is unavailable".into());
+        return Err(BackgroundPressError::Other(
+            "invoke_menu: target application is unavailable".into(),
+        ));
     }
     set_messaging_timeout(app);
     // Resolve from the live app root for every hop: opening a menu can
     // replace its AX objects.
-    let resolve = |prefix: &[String]| -> Result<AXUIElementRef, String> {
-        let menu_bar = copy_element_attr(app, "AXMenuBar")
-            .ok_or_else(|| "invoke_menu: target exposes no AXMenuBar".to_owned())?;
+    let resolve = |prefix: &[String]| -> Result<AXUIElementRef, BackgroundPressError> {
+        let menu_bar = copy_element_attr(app, "AXMenuBar").ok_or_else(|| {
+            BackgroundPressError::Other("invoke_menu: target exposes no AXMenuBar".to_owned())
+        })?;
         set_messaging_timeout(menu_bar);
         let item = resolve_exact_prefix(menu_bar, prefix);
         CFRelease(menu_bar as CFTypeRef);
-        let item = item?;
+        let item = item.map_err(BackgroundPressError::Other)?;
         set_messaging_timeout(item);
         Ok(item)
     };
@@ -887,35 +925,41 @@ unsafe fn press_in_opened_menus(pid: i32, path: &[String]) -> Result<bool, Strin
         for depth in 0..path.len().saturating_sub(1) {
             let level = resolve(&path[..=depth])?;
             let actions = copy_action_names(level);
-            let opened = choose_action(&actions, false)
-                .is_some_and(|action| perform_action(level, action) == kAXErrorSuccess);
+            let opened = admission.admit(|| {
+                choose_action(&actions, false)
+                    .is_some_and(|action| perform_action(level, action) == kAXErrorSuccess)
+            });
             CFRelease(level as CFTypeRef);
-            if !opened {
-                return Err(format!(
+            if !opened? {
+                return Err(BackgroundPressError::Other(format!(
                     "invoke_menu: path segment {depth} could not be opened in the background"
-                ));
+                )));
             }
             std::thread::sleep(Duration::from_millis(80));
         }
         let item = resolve(path)?;
         wait_until_enabled(item);
-        let pressed = if copy_bool_attr(item, "AXEnabled") == Some(false) {
-            Ok(false)
-        } else {
-            let actions = copy_action_names(item);
-            match choose_action(&actions, true) {
-                None => Err(
-                    "invoke_menu: the final menu item has no usable native menu action".to_owned(),
-                ),
-                Some(action) => match perform_action(item, action) {
-                    error if error == kAXErrorSuccess => Ok(true),
-                    error => Err(format!(
-                        "invoke_menu: native action for the final menu item failed with AX error \
-                         {error}"
-                    )),
-                },
+        let pressed = (|| {
+            if copy_bool_attr(item, "AXEnabled") == Some(false) {
+                return Ok(false);
             }
-        };
+            let actions = copy_action_names(item);
+            let action = choose_action(&actions, true).ok_or_else(|| {
+                BackgroundPressError::Other(
+                    "invoke_menu: the final menu item has no usable native menu action".to_owned(),
+                )
+            })?;
+            // The wait above can outlast a document closing or key moving to
+            // a sibling: re-read the context immediately before the press.
+            require_live_menu_window(app, window_id)?;
+            match admission.admit(|| perform_action(item, action))? {
+                error if error == kAXErrorSuccess => Ok(true),
+                error => Err(BackgroundPressError::Other(format!(
+                    "invoke_menu: native action for the final menu item failed with AX error \
+                     {error}"
+                ))),
+            }
+        })();
         CFRelease(item as CFTypeRef);
         pressed
     })();
@@ -973,11 +1017,18 @@ impl MenuRequest {
 /// instead (TextEdit disables Save while it is behind the user's window).
 /// A Save is verified on disk. Anything else that is disabled is refused
 /// with `background_unavailable`.
+///
+/// `make_key`: first make `window_id` the app's key window inside the app
+/// (no activation, no raise), as `hotkey` does (CUA-1767), and leave it key,
+/// as a click on it would. Done in the admitted worker, under the pid's
+/// mutation lease, and skipped when the app has come to the front since the
+/// route was chosen or the window already is the menu context.
 pub(super) async fn run_in_background(
     pid: i32,
     window_id: u32,
     path: Vec<String>,
     request: MenuRequest,
+    make_key: bool,
 ) -> ToolResult {
     let mutation = Arc::new(super::acquire_background_mutation(pid).await);
     let document = tokio::task::spawn_blocking(move || document_path_of_window(pid, window_id))
@@ -990,6 +1041,9 @@ pub(super) async fn run_in_background(
     let press_path = path.clone();
     let outcome = run_admitted(mutation.clone(), move |admission| {
         let _key_focus = crate::key_focus_guard::protect(pid);
+        if make_key && !admission.is_cancelled() {
+            make_menu_window_key(pid, window_id)?;
+        }
         unsafe { invoke_path_in_background(pid, window_id, &press_path, admission) }
     })
     .await;
@@ -1102,6 +1156,24 @@ pub(super) async fn run_in_background(
             .unwrap_or(false);
             unbound_menu_window(pid, requested, focused, main, off_space)
         }
+        Ok(Err(BackgroundPressError::KeyNotConfirmed { .. }))
+            if crate::input::skylight::windowserver_connection_invalid() =>
+        {
+            super::windowserver_connection_refusal(pid, Some(window_id))
+        }
+        Ok(Err(BackgroundPressError::KeyNotConfirmed { reason, key })) => {
+            let mut result = super::background_refusal_result(
+                pid,
+                window_id,
+                &cua_driver_core::background_input::BackgroundRefusal {
+                    code: super::WINDOW_NOT_KEY,
+                    reason,
+                    advice: Some("foreground"),
+                },
+            );
+            add_key_window(&mut result, key);
+            result
+        }
         Ok(Err(BackgroundPressError::Other(error))) => refusal(error),
         Err(error) => refusal(format!("invoke_menu: blocking task failed: {error}")),
     }
@@ -1193,40 +1265,7 @@ impl Tool for InvokeMenuTool {
         .await
         .unwrap_or((false, MenuRoute::Background));
         if route == MenuRoute::Background {
-            if !app_in_front {
-                // Menu commands act on the app's key window. Make the requested
-                // window key inside the app first (no activation, no raise),
-                // confirmed, as `hotkey` does (CUA-1767). Skip that when it already
-                // is the app's focused and main window, and leave it key
-                // afterwards, as a click on it would: handing key back cost
-                // another round of records for no change the user can see.
-                let already_key = tokio::task::spawn_blocking(move || unsafe {
-                    menu_window_is_key(pid, window_id)
-                })
-                .await
-                .unwrap_or(false);
-                if !already_key {
-                    match super::acquire_key_scope(pid, Some(window_id), false).await {
-                        Ok(scope) => {
-                            if let Some(scope) = scope {
-                                scope.keep();
-                            }
-                        }
-                        Err(mut refusal) => {
-                            let key = tokio::task::spawn_blocking(move || {
-                                crate::ax::bindings::focused_window_id_of_pid(pid)
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|window| window.own);
-                            add_key_window(&mut refusal, key);
-                            return refusal;
-                        }
-                    }
-                }
-            }
-            return run_in_background(pid, window_id, path, MenuRequest::Path).await;
+            return run_in_background(pid, window_id, path, MenuRequest::Path, !app_in_front).await;
         }
 
         let outcome = tokio::task::spawn_blocking(move || {

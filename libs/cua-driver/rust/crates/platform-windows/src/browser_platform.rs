@@ -23,7 +23,8 @@ use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 use cua_driver_core::browser::{
     existing_profile_setup_descriptor, fetch_json_version_ws_url, is_electron_app_layout,
@@ -2237,6 +2238,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                 owner_pid: pid,
                 detail: Some("GetWindowThreadProcessId".to_owned()),
             },
+            title_shape: NativeTitleShape::Full,
         })
     }
 

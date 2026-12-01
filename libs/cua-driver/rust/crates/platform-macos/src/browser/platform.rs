@@ -20,7 +20,8 @@ use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 use cua_driver_core::browser::{
     existing_profile_setup_descriptor, fetch_json_version_ws_url, is_firefox,
@@ -1175,6 +1176,19 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 format!("window {window_id} is not owned by pid {pid}"),
             ));
         }
+        let owner = window.pid;
+        let title_shape = tokio::task::spawn_blocking(move || {
+            crate::apps::bundle_id_for_pid(owner).map(|bundle_id| browser_product("", &bundle_id))
+        })
+        .await
+        .ok()
+        .flatten();
+        // Dia titles its windows "<profile>: <tab title>" and truncates them.
+        let title_shape = if title_shape == Some(BrowserProduct::Dia) {
+            NativeTitleShape::ProfilePrefixedTruncated
+        } else {
+            NativeTitleShape::Full
+        };
         Ok(NativeWindowInfo {
             pid,
             window_id,
@@ -1191,6 +1205,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 owner_pid: pid,
                 detail: Some("CGWindow owner pid".to_owned()),
             },
+            title_shape,
         })
     }
 

@@ -2332,7 +2332,7 @@ async fn collect_visited_bounded_opts<'a>(
                 None
             };
             if scoped_frame.is_none_or(|frame| frame == frame_ordinal)
-                && row.is_some_and(|row| query.matches(&row))
+                && row.is_some_and(|row| query.matches_row(&row))
             {
                 budget -= 1;
             }

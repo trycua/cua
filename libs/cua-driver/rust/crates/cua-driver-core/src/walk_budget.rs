@@ -180,7 +180,11 @@ impl WalkBudget {
     /// [`WalkBudget::count_matches`] a row that matches the query spends one
     /// of `max_elements`; otherwise this does nothing.
     pub fn observe_row(&mut self, row: &str) {
-        if self.query.as_ref().is_some_and(|query| query.matches(row)) {
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|query| query.matches_row(row))
+        {
             self.matched += 1;
         }
     }
@@ -435,6 +439,19 @@ mod tests {
         let outcome = budget.outcome();
         assert_eq!(outcome.reason(), Some("node_budget"));
         assert_eq!((outcome.nodes_visited, outcome.nodes_pending), (52, 1));
+    }
+
+    /// A multi-line row the filter would drop spends nothing, so the later
+    /// match is still reached (#6270).
+    #[test]
+    fn a_query_budget_charges_rows_as_the_filter_matches_them() {
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("Alpha\nBeta|Save");
+        assert!(budget.admit());
+        budget.observe_row("- AXStaticText = \"Alpha\nBeta\"");
+        assert!(budget.admit(), "no single line matched");
+        budget.observe_row("- [0] AXButton \"Save\"");
+        assert!(!budget.admit());
     }
 
     #[test]

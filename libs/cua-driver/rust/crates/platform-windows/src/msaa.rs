@@ -83,8 +83,8 @@ pub fn walk_msaa_tree(hwnd: u64) -> UiaTreeResult {
 /// walker runs: a `query` spends `max_elements` on matching rows and filters
 /// the tree to them, and `max_depth` bounds the logical depth, which an
 /// anonymous wrapper does not spend ([`crate::uia::is_anonymous_wrapper`]).
-/// The raw depth stays capped at [`MAX_DEPTH`], or deeper when `max_depth`
-/// asks for it.
+/// The raw depth stays below [`MAX_DEPTH`], or within `max_depth` when it
+/// asks for more.
 pub fn walk_msaa_tree_budgeted(
     hwnd: u64,
     query: Option<&str>,
@@ -104,7 +104,7 @@ pub fn walk_msaa_tree_budgeted(
 
 /// Whether the walk enters a node at raw `depth` and `logical_depth`.
 fn within_depth(depth: usize, logical_depth: usize, max_depth: usize) -> bool {
-    logical_depth <= max_depth && depth < MAX_DEPTH.max(max_depth + 1)
+    logical_depth <= max_depth && depth <= MAX_DEPTH.saturating_sub(1).max(max_depth)
 }
 
 unsafe fn walk_unsafe(hwnd: u64, max_depth: usize, budget: &mut WalkBudget) -> UiaTreeResult {
@@ -452,5 +452,7 @@ mod tests {
         // The default keeps the historical raw depth.
         assert!(within_depth(MAX_DEPTH - 1, MAX_DEPTH - 1, MAX_DEPTH - 1));
         assert!(!within_depth(MAX_DEPTH, MAX_DEPTH, MAX_DEPTH - 1));
+        // A huge caller max_depth cannot overflow the raw cap.
+        assert!(within_depth(usize::MAX, usize::MAX, usize::MAX));
     }
 }

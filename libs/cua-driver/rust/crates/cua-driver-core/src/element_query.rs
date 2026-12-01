@@ -77,6 +77,13 @@ impl Query {
         }
     }
 
+    /// Whether a rendered row matches: one of its physical lines (a
+    /// multi-line label or value spans several) contains an alternative,
+    /// exactly as [`filter_tree`] tests it.
+    pub fn matches_row(&self, row: &str) -> bool {
+        row.lines().any(|line| self.matches(line))
+    }
+
     /// Whether `line` contains any alternative, ignoring case.
     pub fn matches(&self, line: &str) -> bool {
         let line = line.to_lowercase();
@@ -90,10 +97,14 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
     filter_tree_capped(markdown, &Query::parse(query), usize::MAX).0
 }
 
-/// [`filter_tree`] keeping only the first `max_matches` matching lines (and
-/// their ancestors). The flag says whether a later match was cut.
+/// [`filter_tree`] keeping only the first `max_matches` matching rows (and
+/// their ancestors). A row runs from its `- ` line through its continuation
+/// lines and counts once however many of them match, as
+/// [`Query::matches_row`] counts it. The flag says whether a later match was
+/// cut.
 pub fn filter_tree_capped(markdown: &str, query: &Query, max_matches: usize) -> (String, bool) {
     let mut matched = 0usize;
+    let mut row_counted = false;
     let mut cut = false;
     let mut ancestors: Vec<&str> = Vec::new();
     let mut last_emitted: Vec<Option<&str>> = Vec::new();
@@ -108,12 +119,18 @@ pub fn filter_tree_capped(markdown: &str, query: &Query, max_matches: usize) -> 
         last_emitted[depth + 1..].fill(None);
         ancestors[depth] = line;
 
+        if line.trim_start().starts_with("- ") {
+            row_counted = false;
+        }
         if query.matches(line) {
-            if matched >= max_matches {
-                cut = true;
-                break;
+            if !row_counted {
+                if matched >= max_matches {
+                    cut = true;
+                    break;
+                }
+                matched += 1;
+                row_counted = true;
             }
-            matched += 1;
             for d in 0..depth {
                 if ancestors[d].is_empty() || last_emitted[d] == Some(ancestors[d]) {
                     continue;
@@ -220,6 +237,22 @@ mod tests {
             )
         );
         assert!(!filter_tree_capped(TREE, &query, 3).1);
+    }
+
+    /// A multi-line row matches on one of its lines, as the filter tests it,
+    /// never across them, and counts once against the cap (#6270).
+    #[test]
+    fn a_multi_line_row_matches_and_counts_as_the_filter_sees_it() {
+        let query = Query::parse("Alpha\nBeta|Save");
+        assert!(!query.matches_row("- AXStaticText = \"Alpha\nBeta\""));
+        assert!(query.matches_row("- [1] AXButton \"Save\""));
+        assert!(Query::parse("beta").matches_row("- AXStaticText = \"Alpha\nBeta\""));
+
+        let tree = "- [0] AXTextArea value=\"Save\nSave as\"\n- [1] AXButton \"Save\"\n";
+        let (kept, cut) = filter_tree_capped(tree, &Query::parse("save"), 2);
+        assert!(!cut, "two rows, three matching lines");
+        assert_eq!(kept, tree);
+        assert!(filter_tree_capped(tree, &Query::parse("save"), 1).1);
     }
 
     #[test]

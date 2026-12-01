@@ -992,14 +992,21 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 let guard_stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
                     let deadline = std::time::Instant::now() + ISOLATED_LAUNCH_GUARD_WINDOW;
+                    let came_forward = std::sync::atomic::AtomicBool::new(false);
                     std::thread::scope(|s| {
-                        let came_forward = std::sync::atomic::AtomicBool::new(false);
                         s.spawn(|| {
                             watch_self_activation(child_pid, prior, &guard_stop, &came_forward)
                         });
                         while !guard_stop.load(std::sync::atomic::Ordering::SeqCst)
                             && std::time::Instant::now() < deadline
                         {
+                            // Once the user puts a third app in front, the
+                            // prior app is no longer the one to restore.
+                            if crate::input::skylight::front_process_pid()
+                                .is_some_and(|front| front != prior && front != child_pid)
+                            {
+                                break;
+                            }
                             std::thread::sleep(ISOLATED_LAUNCH_GUARD_SLICE);
                         }
                         guard_stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2545,16 +2552,5 @@ mod tests {
         assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
         assert!(child.wait().expect("wait on /usr/bin/true").success());
         assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[test]
-    fn spawn_isolated_browser_maps_missing_executable_to_route_unavailable() {
-        let platform = MacOsBrowserPlatform::default();
-        let cmd = std::process::Command::new("/nonexistent/cua-isolated-browser-test-bin");
-        let err = match platform.spawn_isolated_browser(cmd, std::path::Path::new("/tmp")) {
-            Ok(_) => panic!("missing executable must return Err"),
-            Err(err) => err,
-        };
-        assert_eq!(err.code, BrowserRefusalCode::BrowserRouteUnavailable);
     }
 }

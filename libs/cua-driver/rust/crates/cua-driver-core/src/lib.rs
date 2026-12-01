@@ -113,6 +113,7 @@ pub mod post_action_wait;
 pub mod process;
 pub mod protocol;
 pub mod recording;
+pub mod recording_fast_forward;
 pub mod recording_loader;
 pub mod recording_render;
 pub mod recording_tools;

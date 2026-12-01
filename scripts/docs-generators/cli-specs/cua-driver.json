@@ -1087,6 +1087,12 @@
        "help": "Disable cursor/action zoom effects in the rendered video.",
        "name": "no-zoom",
        "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Play each recorded action and the 1.5 s after it at real speed, and squeeze each idle stretch between actions into 0.6 s labelled with its real length.",
+       "name": "fast-forward",
+       "short_name": null
       }
      ],
      "name": "render",

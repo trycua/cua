@@ -170,6 +170,11 @@ impl ForegroundSentinel {
                 "focused by setup click",
             );
         }
+        // Background cells record a turn on this window (the posture re-raise),
+        // and the recorder walks its accessibility tree under a short budget.
+        // A freshly started Chromium publishes that tree late on a loaded
+        // runner, so make the tree readable here, outside any recording.
+        wait_for_sentinel_accessibility(driver, target, SENTINEL_AX_READY_TIMEOUT)?;
         let cursor_calibrated = !is_wayland_session();
         #[cfg(target_os = "linux")]
         let cursor_calibrated = if hyprland::is_session() {
@@ -480,6 +485,49 @@ impl ForegroundSentinel {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
         }
+    }
+}
+
+/// Longest the sentinel launch waits for its accessibility tree to be readable.
+const SENTINEL_AX_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether a `get_window_state` payload is a finished walk of a populated tree:
+/// not cut short by the walk budget and more than the bare window node.
+fn sentinel_tree_is_ready(state: &serde_json::Value) -> bool {
+    state["truncated"].as_bool() == Some(false)
+        && state["nodes_pending"].as_u64().unwrap_or(0) == 0
+        && state["element_count"].as_u64().unwrap_or(0) >= 2
+}
+
+/// Wait until the sentinel's accessibility tree walks to completion with
+/// content. The first walk also wakes a lazily enabled Chromium tree, so
+/// repeating it is what makes the tree ready.
+fn wait_for_sentinel_accessibility(
+    driver: &mut impl Driver,
+    target: TargetWindow,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let state = driver.call(
+            "get_window_state",
+            serde_json::json!({
+                "pid": target.pid,
+                "window_id": target.native_id,
+                "capture_mode": "ax",
+                "timeout_ms": 10_000,
+            }),
+        );
+        if !state.is_error() && sentinel_tree_is_ready(state.structured()) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "foreground sentinel accessibility tree was not readable within {}s",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -1349,5 +1397,65 @@ fn electron_fixture() -> ElectronFixture {
                 "--force-renderer-accessibility",
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod sentinel_ax_tests {
+    use super::*;
+    use crate::ToolResponse;
+    use serde_json::{json, Value};
+
+    struct Scripted(Vec<Value>);
+    impl Driver for Scripted {
+        fn call(&mut self, tool: &str, _: Value) -> ToolResponse {
+            assert_eq!(tool, "get_window_state");
+            let state = if self.0.len() > 1 {
+                self.0.remove(0)
+            } else {
+                self.0[0].clone()
+            };
+            ToolResponse::new(String::new(), state, false, Value::Null)
+        }
+    }
+
+    fn state(truncated: bool, pending: u64, count: u64) -> Value {
+        json!({"truncated": truncated, "nodes_pending": pending, "element_count": count})
+    }
+
+    #[test]
+    fn partial_and_bare_trees_are_not_ready() {
+        assert!(!sentinel_tree_is_ready(&state(true, 1, 1)));
+        assert!(!sentinel_tree_is_ready(&state(false, 0, 1)));
+        assert!(!sentinel_tree_is_ready(&state(false, 3, 40)));
+        assert!(!sentinel_tree_is_ready(&Value::Null));
+        assert!(sentinel_tree_is_ready(&state(false, 0, 102)));
+    }
+
+    #[test]
+    fn waits_through_late_tree_then_succeeds() {
+        let mut driver = Scripted(vec![
+            state(true, 1, 0),
+            state(false, 0, 1),
+            state(false, 0, 90),
+        ]);
+        let target = TargetWindow {
+            pid: 1,
+            native_id: 2,
+        };
+        wait_for_sentinel_accessibility(&mut driver, target, Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn never_ready_tree_fails_the_launch() {
+        let mut driver = Scripted(vec![state(true, 1, 0)]);
+        let target = TargetWindow {
+            pid: 1,
+            native_id: 2,
+        };
+        let error =
+            wait_for_sentinel_accessibility(&mut driver, target, Duration::from_millis(300))
+                .unwrap_err();
+        assert!(error.contains("accessibility tree"));
     }
 }

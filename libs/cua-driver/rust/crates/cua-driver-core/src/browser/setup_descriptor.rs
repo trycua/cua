@@ -36,8 +36,13 @@ const EDGE_TITLES: &[&str] = &[
     "Inspect with Microsoft Edge DevTools",
     "Inspect with Edge DevTools",
 ];
+const BRAVE_TITLES: &[&str] = &[
+    "Inspect with Chrome Developer Tools",
+    "Inspect with Brave Developer Tools",
+];
 const CHROME_TAB_CLOSE_LABELS: &[&str] = &["Close"];
 const EDGE_TAB_CLOSE_LABELS: &[&str] = &["Close tab"];
+const BRAVE_TAB_CLOSE_LABELS: &[&str] = &["Close", "Close tab"];
 
 const CHROME: BrowserSetupDescriptor = BrowserSetupDescriptor {
     product: BrowserProduct::GoogleChrome,
@@ -69,6 +74,16 @@ const EDGE: BrowserSetupDescriptor = BrowserSetupDescriptor {
     tab_close_labels: EDGE_TAB_CLOSE_LABELS,
 };
 
+const BRAVE: BrowserSetupDescriptor = BrowserSetupDescriptor {
+    product: BrowserProduct::Brave,
+    product_name: "Brave",
+    setup_url: "brave://inspect/#remote-debugging",
+    page_titles: BRAVE_TITLES,
+    page_heading: "Remote debugging",
+    checkbox_label: "Allow remote debugging for this browser instance",
+    tab_close_labels: BRAVE_TAB_CLOSE_LABELS,
+};
+
 // Dia has no accessible tab strip or omnibox; its macOS adapter opens, proves
 // and closes the tab through Dia's AppleScript instead. Arc shares the same
 // shell but has no Chromium browser window to host the connection prompt, so
@@ -90,6 +105,7 @@ pub fn existing_profile_setup_descriptor(
         BrowserProduct::GoogleChrome => Some(&CHROME),
         BrowserProduct::Chromium => Some(&CHROMIUM),
         BrowserProduct::MicrosoftEdge => Some(&EDGE),
+        BrowserProduct::Brave => Some(&BRAVE),
         BrowserProduct::Dia => Some(&DIA),
         _ => None,
     }
@@ -119,6 +135,18 @@ mod tests {
                 .product,
             BrowserProduct::Chromium
         );
+        let brave = existing_profile_setup_descriptor(BrowserProduct::Brave).unwrap();
+        assert_eq!(brave.product, BrowserProduct::Brave);
+        assert_eq!(brave.setup_url, "brave://inspect/#remote-debugging");
+        assert!(brave
+            .page_titles
+            .contains(&"Inspect with Chrome Developer Tools"));
+        assert_eq!(brave.page_heading, "Remote debugging");
+        assert_eq!(
+            brave.checkbox_label,
+            "Allow remote debugging for this browser instance"
+        );
+        assert!(brave.tab_close_labels.contains(&"Close"));
         let dia = existing_profile_setup_descriptor(BrowserProduct::Dia).unwrap();
         assert_eq!(dia.setup_url, "dia://inspect/#remote-debugging");
         assert_eq!(dia.page_titles, ["Inspect with Chrome Developer Tools"]);
@@ -128,7 +156,6 @@ mod tests {
             "Allow remote debugging for this browser instance"
         );
         for product in [
-            BrowserProduct::Brave,
             BrowserProduct::Arc,
             BrowserProduct::Firefox,
             BrowserProduct::Safari,

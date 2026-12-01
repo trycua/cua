@@ -15,7 +15,7 @@
 //! `perform_action`, `set_value`, and `get_element_bounds` index into that same
 //! ordered set.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -72,6 +72,16 @@ fn deadline_passed() -> bool {
 /// walking rather than blocking forever.
 async fn call<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
     let budget = remaining_budget().min(CALL_TIMEOUT);
+    if budget.is_zero() {
+        return None;
+    }
+    tokio::time::timeout(budget, fut).await.ok()
+}
+
+/// [`call`] capped at half the remaining budget, for a step that another walk
+/// may own: waiting on it must leave this walk time to walk.
+async fn within_half_budget<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
+    let budget = remaining_budget().min(CALL_TIMEOUT) / 2;
     if budget.is_zero() {
         return None;
     }
@@ -1101,16 +1111,47 @@ fn chromium_title_matches(accessible: &str, native: &str) -> bool {
             })
 }
 
+/// An installed web app's native title is `<app name> - <page title>`, while
+/// its BrowserRootView exposes only `<page title>`.
+fn web_app_title_matches(accessible: &str, native: &str) -> bool {
+    !accessible.is_empty()
+        && native
+            .strip_suffix(accessible)
+            .and_then(|prefix| prefix.strip_suffix(" - "))
+            .is_some_and(|app| !app.trim().is_empty() && !app.chars().any(char::is_control))
+}
+
+/// Chromium-family root view classes: Chromium's own and Brave's subclass.
+fn is_browser_root_class(class: &str) -> bool {
+    matches!(class, "BrowserRootView" | "BraveBrowserRootView")
+}
+
+/// Whether a native app id names a Chromium installed web app, which the
+/// browser derives from the 32-letter (`a`-`p`) app id, for example
+/// `brave-agimnkijcaahngcdmfeangaknmldooml-Default` or `chrome-<id>-Profile_1`.
+fn is_chromium_web_app_id(app_id: &str) -> bool {
+    let mut tokens = app_id.split('-');
+    tokens
+        .next()
+        .is_some_and(crate::browser_platform::is_chromium_identity)
+        && tokens
+            .any(|token| token.len() == 32 && token.bytes().all(|b| (b'a'..=b'p').contains(&b)))
+}
+
+/// A native window as a correlation client: title, width, height, and whether
+/// its app id marks a Chromium installed web app.
+type FrameClient<'a> = (&'a str, u32, u32, bool);
+
 fn correlate_hyprland_frame(
     frames: &[HyprlandFrame],
-    clients: &[(&str, u32, u32)],
+    clients: &[FrameClient<'_>],
     target: usize,
 ) -> Option<usize> {
-    let &(title, _, _) = clients.get(target)?;
+    let &(title, _, _, _) = clients.get(target)?;
     if title.is_empty() || clients.iter().filter(|client| client.0 == title).count() != 1 {
         return None;
     }
-    let matches = |frame: &HyprlandFrame, client: &(&str, u32, u32)| {
+    let matches = |frame: &HyprlandFrame, client: &FrameClient<'_>| {
         frame.title == client.0
             || (frame.browser_root
                 && frame.size.is_some_and(|(width, height)| {
@@ -1119,7 +1160,8 @@ fn correlate_hyprland_frame(
                         && i64::from(width) == i64::from(client.1)
                         && i64::from(height) == i64::from(client.2)
                 })
-                && chromium_title_matches(&frame.title, client.0))
+                && (chromium_title_matches(&frame.title, client.0)
+                    || (client.3 && web_app_title_matches(&frame.title, client.0))))
     };
     let mut candidates = frames
         .iter()
@@ -1139,9 +1181,14 @@ fn correlate_hyprland_frame(
 
 /// A niri window as a correlation client: its title and size. Tiled windows
 /// have a size but no placement; an unknown size (0x0) never matches.
-fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32) {
+fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32, bool) {
     let (width, height) = window.size.unwrap_or((0, 0));
-    (window.title.clone(), width, height)
+    (
+        window.title.clone(),
+        width,
+        height,
+        is_chromium_web_app_id(&window.app_id),
+    )
 }
 
 /// [`correlate_hyprland_frame`] for niri, which also keeps the single-root
@@ -1149,7 +1196,7 @@ fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32) {
 /// requested one.
 fn correlate_niri_frame(
     frames: &[HyprlandFrame],
-    clients: &[(&str, u32, u32)],
+    clients: &[FrameClient<'_>],
     target: usize,
     roots: usize,
 ) -> Option<usize> {
@@ -1187,7 +1234,10 @@ mod hyprland_frame_tests {
         assert_eq!(
             correlate_hyprland_frame(
                 &[frame("Page - Google Chrome - Cua Test")],
-                &[("Page - Google Chrome", 800, 600), ("Other", 800, 600)],
+                &[
+                    ("Page - Google Chrome", 800, 600, false),
+                    ("Other", 800, 600, false)
+                ],
                 0,
             ),
             Some(7)
@@ -1201,13 +1251,17 @@ mod hyprland_frame_tests {
         let mut candidate = frame("Page - Google Chrome - Cua Test");
         candidate.browser_root = false;
         assert_eq!(
-            correlate_hyprland_frame(&[candidate], &[("Page - Google Chrome", 800, 600)], 0),
+            correlate_hyprland_frame(
+                &[candidate],
+                &[("Page - Google Chrome", 800, 600, false)],
+                0
+            ),
             None
         );
         assert_eq!(
             correlate_hyprland_frame(
                 &[frame("Page - Google Chrome - Cua Test")],
-                &[("Page - Google Chrome", 801, 600)],
+                &[("Page - Google Chrome", 801, 600, false)],
                 0,
             ),
             None
@@ -1220,8 +1274,8 @@ mod hyprland_frame_tests {
             correlate_hyprland_frame(
                 &[frame("Page - Google Chrome - Cua Test")],
                 &[
-                    ("Page - Google Chrome", 800, 600),
-                    ("Page - Google Chrome - Cua Test", 800, 600),
+                    ("Page - Google Chrome", 800, 600, false),
+                    ("Page - Google Chrome - Cua Test", 800, 600, false),
                 ],
                 0,
             ),
@@ -1233,7 +1287,7 @@ mod hyprland_frame_tests {
                     frame("Page - Google Chrome"),
                     frame("Page - Google Chrome - Cua Test"),
                 ],
-                &[("Page - Google Chrome", 800, 600)],
+                &[("Page - Google Chrome", 800, 600, false)],
                 0,
             ),
             None
@@ -1246,7 +1300,7 @@ mod hyprland_frame_tests {
         let mut b = frame("B");
         b.browser_root = false;
         b.size = None;
-        let clients = [("A", 800, 600), ("B", 800, 600)];
+        let clients = [("A", 800, 600, false), ("B", 800, 600, false)];
         assert_eq!(correlate_niri_frame(&[b], &clients, 0, 1), None);
         let mut b = frame("B");
         b.browser_root = false;
@@ -1254,7 +1308,7 @@ mod hyprland_frame_tests {
         // With one window for the process, its lone root is that window's,
         // whatever the toolkit names it.
         assert_eq!(
-            correlate_niri_frame(&[frame("untitled")], &[("A", 800, 600)], 0, 1),
+            correlate_niri_frame(&[frame("untitled")], &[("A", 800, 600, false)], 0, 1),
             Some(0)
         );
     }
@@ -1297,7 +1351,7 @@ mod hyprland_frame_tests {
         ];
         let clients = owned
             .iter()
-            .map(|(title, width, height)| (title.as_str(), *width, *height))
+            .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
             .collect::<Vec<_>>();
         let mut other = frame("Other - Google Chrome - Cua Test");
         other.ordinal = 8;
@@ -1307,17 +1361,97 @@ mod hyprland_frame_tests {
         assert_eq!(correlate_niri_frame(&frames, &clients, 1, 2), Some(8));
     }
 
+    const BRAVE_APP: &str = "brave-agimnkijcaahngcdmfeangaknmldooml-Default";
+
+    #[test]
+    fn recognizes_brave_root_and_web_app_ids_only() {
+        assert!(is_browser_root_class("BrowserRootView"));
+        assert!(is_browser_root_class("BraveBrowserRootView"));
+        assert!(!is_browser_root_class("RootView"));
+        assert!(!is_browser_root_class("FakeBrowserRootView"));
+        assert!(is_chromium_web_app_id(BRAVE_APP));
+        assert!(is_chromium_web_app_id(
+            "chrome-agimnkijcaahngcdmfeangaknmldooml-Profile_1"
+        ));
+        assert!(!is_chromium_web_app_id("brave-browser"));
+        assert!(!is_chromium_web_app_id("chromium"));
+        // A 32-letter token outside Chromium's a-p alphabet, or from a
+        // non-Chromium product, is not an installed web app.
+        assert!(!is_chromium_web_app_id(
+            "brave-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-Default"
+        ));
+        assert!(!is_chromium_web_app_id(
+            "firefox-agimnkijcaahngcdmfeangaknmldooml-Default"
+        ));
+    }
+
+    #[test]
+    fn binds_brave_web_app_with_app_name_prefix() {
+        // #4239: Brave's native title is `X - <page>`, its root exposes `<page>`.
+        assert!(is_chromium_web_app_id(BRAVE_APP));
+        assert_eq!(
+            correlate_hyprland_frame(
+                &[frame("Home")],
+                &[("X - Home", 800, 600, true), ("Other", 800, 600, false)],
+                0,
+            ),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn refuses_web_app_prefix_without_proof() {
+        // Not an installed web app: the prefix form is not accepted.
+        assert_eq!(
+            correlate_hyprland_frame(&[frame("Home")], &[("X - Home", 800, 600, false)], 0),
+            None
+        );
+        // Not a browser root.
+        let mut candidate = frame("Home");
+        candidate.browser_root = false;
+        assert_eq!(
+            correlate_hyprland_frame(&[candidate], &[("X - Home", 800, 600, true)], 0),
+            None
+        );
+        // Mismatched geometry.
+        assert_eq!(
+            correlate_hyprland_frame(&[frame("Home")], &[("X - Home", 801, 600, true)], 0),
+            None
+        );
+        // Unrelated prefixes: no separator, empty app name, or partial title.
+        assert!(!web_app_title_matches("Home", "XHome"));
+        assert!(!web_app_title_matches("Home", " - Home"));
+        assert!(!web_app_title_matches("Home", "X - MyHome"));
+        assert!(!web_app_title_matches("", "X - "));
+        // Two web-app windows whose titles both end in the frame's title.
+        assert_eq!(
+            correlate_hyprland_frame(
+                &[frame("Home")],
+                &[("X - Home", 800, 600, true), ("Y - Home", 800, 600, true)],
+                0,
+            ),
+            None
+        );
+        // Two roots that both fit the one window.
+        let mut other = frame("X - Home");
+        other.ordinal = 8;
+        assert_eq!(
+            correlate_hyprland_frame(&[frame("Home"), other], &[("X - Home", 800, 600, true)], 0,),
+            None
+        );
+    }
+
     #[test]
     fn preserves_exact_non_chromium_matching() {
         let mut candidate = frame("Editor");
         candidate.browser_root = false;
         candidate.size = None;
         assert_eq!(
-            correlate_hyprland_frame(&[candidate], &[("Editor", 800, 600)], 0),
+            correlate_hyprland_frame(&[candidate], &[("Editor", 800, 600, false)], 0),
             Some(7)
         );
         assert_eq!(
-            correlate_hyprland_frame(&[frame("")], &[("", 800, 600)], 0),
+            correlate_hyprland_frame(&[frame("")], &[("", 800, 600, false)], 0),
             None
         );
     }
@@ -1338,13 +1472,20 @@ async fn resolve_window_frame(
     // not exported yet, and the one root then belongs to another window.
     let niri = !hyprland && crate::wayland::is_wayland() && crate::wayland::niri::is_session();
     if hyprland || niri {
-        let (owned, target): (Vec<(String, u32, u32)>, usize) = if hyprland {
+        let (owned, target): (Vec<(String, u32, u32, bool)>, usize) = if hyprland {
             let windows = crate::wayland::hyprland::list_windows().ok()?;
             let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
             let target = owned.iter().position(|window| window.address == xid)?;
             let owned = owned
                 .iter()
-                .map(|window| (window.title.clone(), window.width, window.height))
+                .map(|window| {
+                    (
+                        window.title.clone(),
+                        window.width,
+                        window.height,
+                        is_chromium_web_app_id(&window.app_id),
+                    )
+                })
                 .collect();
             (owned, target)
         } else {
@@ -1382,7 +1523,7 @@ async fn resolve_window_frame(
                     .await?
                     .ok()?
                     .get("class")
-                    .is_some_and(|class| class == "BrowserRootView")
+                    .is_some_and(|class| is_browser_root_class(class))
             } else {
                 false
             };
@@ -1404,7 +1545,7 @@ async fn resolve_window_frame(
         }
         let clients = owned
             .iter()
-            .map(|(title, width, height)| (title.as_str(), *width, *height))
+            .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
             .collect::<Vec<_>>();
         return if niri {
             correlate_niri_frame(&frames, &clients, target, seeds.len())
@@ -1527,9 +1668,6 @@ async fn collect_visited_bounded_opts<'a>(
             return Ok(None);
         }
     };
-    if first_application_walk(pid) {
-        let _ = call(app.get_attributes()).await;
-    }
     let zconn = conn.connection();
     // Mapped popups of this pid, read once and only when a menubar menu's
     // open state cannot be told from AT-SPI states alone (gail, focus elsewhere).
@@ -1596,6 +1734,45 @@ async fn collect_visited_bounded_opts<'a>(
     } else {
         resolve_window_frame(conn, pid, xid, &seeds).await
     };
+    // Wake the application once, then settle each window once. A concurrent
+    // walk of the same pid or window waits for these, within half its own
+    // budget, instead of walking a tree that is still empty.
+    let app_ref = RawObjectRef {
+        name: app.inner().destination().to_string(),
+        path: app.inner().path().to_string(),
+    };
+    let mut woken = wake_once(pid, || {
+        let (zconn, app_ref) = (zconn.clone(), app_ref.clone());
+        async move {
+            let _ = tokio::time::timeout(
+                CALL_TIMEOUT,
+                zconn.call_method(
+                    Some(app_ref.name.as_str()),
+                    app_ref.path.as_str(),
+                    Some("org.a11y.atspi.Accessible"),
+                    "GetAttributes",
+                    &(),
+                ),
+            )
+            .await;
+        }
+    });
+    // A walk that gave up waiting on the wake skips the settle: it would
+    // poll a tree that is not on yet.
+    if within_half_budget(woken.wait_for(|done| *done))
+        .await
+        .is_some()
+    {
+        let root = match scoped_frame {
+            Some(ordinal) => seeds[ordinal].clone(),
+            None => app_ref,
+        };
+        // A settle the budget cut short is not cached, so a later walk retries it.
+        let _ = within_half_budget(
+            once_per(pid, &root).get_or_try_init(|| settle_woken_chromium_tree(conn, &app, &root)),
+        )
+        .await;
+    }
 
     // Walk the caller's window FIRST when it was resolved: under a short
     // budget an application-wide pre-order (main window, then dialogs) could
@@ -2573,6 +2750,93 @@ fn is_indexable_capabilities(
 
 // ── Public (sync) entry points ───────────────────────────────────────────────
 
+/// Longest wait for a woken Chromium tree to publish its page. A tab without
+/// content (about:blank) never does, and costs this once per process.
+const CHROMIUM_TREE_SETTLE: Duration = Duration::from_millis(500);
+const CHROMIUM_TREE_POLL: Duration = Duration::from_millis(25);
+
+/// Wait, bounded, for a Chromium tree that this walk just turned on to
+/// publish the page under `root` (the caller's window, else the application).
+///
+/// Chromium, and so every Chromium browser and Electron app, keeps its tree
+/// off on Linux until a client reads an object's attributes or relations, as
+/// Orca does, so no `--force-renderer-accessibility` flag is needed. It then
+/// builds the tree asynchronously: for a few tens of milliseconds the web
+/// document exists with no children, and a walk started then returns only
+/// the window chrome. Every probe shares the settle deadline, so a slow
+/// accessibility service costs at most that, never the walk's budget.
+///
+/// `Err` when the wait proved nothing because it got less than its full
+/// window or no answer; the caller retries it on its next walk. A page that
+/// stays empty for the full window (about:blank) is final.
+async fn settle_woken_chromium_tree(
+    conn: &AccessibilityConnection,
+    app: &AccessibleProxy<'_>,
+    root: &RawObjectRef,
+) -> std::result::Result<(), ()> {
+    let window = CHROMIUM_TREE_SETTLE.min(remaining_budget() / 2);
+    let until = tokio::time::Instant::now() + window;
+    OP_DEADLINE
+        .scope(until, async {
+            match toolkit_of(app).await {
+                Some(toolkit) if toolkit.trim().eq_ignore_ascii_case("chromium") => {}
+                Some(_) => return Ok(()),
+                None => return Err(()),
+            }
+            loop {
+                match web_document_populated(conn, root).await {
+                    Some(true) => return Ok(()),
+                    Some(false) => {}
+                    None => return Err(()),
+                }
+                if tokio::time::Instant::now() + CHROMIUM_TREE_POLL >= until {
+                    dlog!("woken Chromium tree published no web content in time; walking it as is");
+                    return if window < CHROMIUM_TREE_SETTLE {
+                        Err(())
+                    } else {
+                        Ok(())
+                    };
+                }
+                tokio::time::sleep(CHROMIUM_TREE_POLL).await;
+            }
+        })
+        .await
+}
+
+/// Whether any web document under `root` has children, found with one
+/// `Collection.GetMatches` instead of a walk. `None` when `root` cannot
+/// answer in time.
+async fn web_document_populated(
+    conn: &AccessibilityConnection,
+    root: &RawObjectRef,
+) -> Option<bool> {
+    let collection = atspi::proxy::collection::CollectionProxy::builder(conn.connection())
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .destination(root.name.clone())
+        .ok()?
+        .path(root.path.clone())
+        .ok()?
+        .build()
+        .await
+        .ok()?;
+    let rule = atspi::ObjectMatchRule::builder()
+        .roles(&[atspi::Role::DocumentWeb], atspi::MatchType::Any)
+        .build();
+    let documents = call(collection.get_matches(rule, atspi::SortOrder::Canonical, 0, true))
+        .await?
+        .ok()?;
+    for document in documents.iter().filter_map(RawObjectRef::from_atspi) {
+        if call(raw_child_count(conn.connection(), &document))
+            .await?
+            .ok()?
+            > 0
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn unresponsive_pids() -> &'static Mutex<HashSet<u32>> {
     static PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
     PIDS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -2610,12 +2874,46 @@ fn still_unresponsive(pid: u32) -> bool {
     unresponsive_pids().lock().unwrap().contains(&pid)
 }
 
-fn first_application_walk(pid: u32) -> bool {
-    static PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
-    PIDS.get_or_init(|| Mutex::new(HashSet::new()))
+/// Send `pid`'s accessibility wake once per process, on its own task, and
+/// return a flag that turns true once it is answered or timed out. A walk
+/// whose budget runs out first leaves the wake in flight for the next walk
+/// instead of sending it again.
+fn wake_once<F>(pid: u32, wake: impl FnOnce() -> F) -> tokio::sync::watch::Receiver<bool>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    static WAKES: OnceLock<Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>>>> =
+        OnceLock::new();
+    WAKES
+        .get_or_init(Default::default)
         .lock()
         .unwrap()
-        .insert(pid)
+        .entry(pid)
+        .or_insert_with(|| {
+            let (done, woken) = tokio::sync::watch::channel(false);
+            let wake = wake();
+            tokio::spawn(async move {
+                wake.await;
+                let _ = done.send(true);
+            });
+            woken
+        })
+        .clone()
+}
+
+/// The settle of one window or application root of a process, run once.
+type OnceKey = (u32, String, String);
+
+fn once_per(pid: u32, root: &RawObjectRef) -> std::sync::Arc<tokio::sync::OnceCell<()>> {
+    static ONCE: OnceLock<Mutex<HashMap<OnceKey, std::sync::Arc<tokio::sync::OnceCell<()>>>>> =
+        OnceLock::new();
+    let key = (pid, root.name.clone(), root.path.clone());
+    ONCE.get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_default()
+        .clone()
 }
 
 pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
@@ -7176,7 +7474,7 @@ pub(crate) fn x11_window_origin(xid: u64) -> Option<(i32, i32)> {
     x11_window_geometry(xid).map(|(x, y, _, _)| (x, y))
 }
 
-fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
 
@@ -9210,12 +9508,97 @@ mod coord_tests {
 mod budget_tests {
     use super::*;
 
-    #[test]
-    fn application_attributes_wake_once_per_pid() {
-        assert!(first_application_walk(u32::MAX));
-        assert!(!first_application_walk(u32::MAX));
-        assert!(first_application_walk(u32::MAX - 1));
-        assert!(!first_application_walk(u32::MAX - 1));
+    #[tokio::test(start_paused = true)]
+    async fn a_walk_that_gives_up_on_the_wake_leaves_it_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENT: AtomicUsize = AtomicUsize::new(0);
+        let slow_wake = || async {
+            SENT.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        let walk = move |budget: Duration| {
+            OP_DEADLINE.scope(tokio::time::Instant::now() + budget, async move {
+                let mut woken = wake_once(u32::MAX, slow_wake);
+                let in_time = within_half_budget(woken.wait_for(|done| *done))
+                    .await
+                    .is_some();
+                in_time
+            })
+        };
+        assert!(
+            !walk(Duration::from_millis(200)).await,
+            "the first walk outlasted its half budget"
+        );
+        assert!(
+            walk(Duration::from_secs(2)).await,
+            "the next walk did not see the in-flight wake finish"
+        );
+        assert_eq!(SENT.load(Ordering::SeqCst), 1, "the wake was sent again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_walk_waiting_on_another_walks_settle_keeps_half_its_budget() {
+        let root = RawObjectRef {
+            name: ":1.9".to_owned(),
+            path: "/frame/1".to_owned(),
+        };
+        let pid = u32::MAX - 4;
+        let owner = once_per(pid, &root);
+        let settling = owner.get_or_try_init(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<(), ()>(())
+        });
+        let joiner = once_per(pid, &root);
+        let waiter = OP_DEADLINE.scope(
+            tokio::time::Instant::now() + Duration::from_millis(400),
+            async {
+                let joined =
+                    within_half_budget(joiner.get_or_try_init(|| async { Ok::<(), ()>(()) })).await;
+                (joined.is_none(), remaining_budget())
+            },
+        );
+        tokio::select! {
+            biased;
+            _ = settling => panic!("the owner's settle finished before the waiter gave up"),
+            (gave_up, left) = waiter => {
+                assert!(gave_up, "the waiter ran its own settle instead of joining the owner's");
+                assert_eq!(left, Duration::from_millis(200));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_window_of_a_pid_settles_once() {
+        let window = |path: &str| RawObjectRef {
+            name: ":1.7".to_owned(),
+            path: path.to_owned(),
+        };
+        let pid = u32::MAX - 2;
+        once_per(pid, &window("/frame/1"))
+            .get_or_init(|| async {})
+            .await;
+        assert!(once_per(pid, &window("/frame/1")).initialized());
+        assert!(
+            !once_per(pid, &window("/frame/2")).initialized(),
+            "a second window of a woken pid must still get its own settle"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_settle_cut_short_is_retried_by_the_next_walk() {
+        let root = RawObjectRef {
+            name: ":1.8".to_owned(),
+            path: "/frame/1".to_owned(),
+        };
+        let pid = u32::MAX - 3;
+        let _ = once_per(pid, &root)
+            .get_or_try_init(|| async { Err::<(), ()>(()) })
+            .await;
+        assert!(!once_per(pid, &root).initialized());
+        let _ = once_per(pid, &root)
+            .get_or_try_init(|| async { Ok::<(), ()>(()) })
+            .await;
+        assert!(once_per(pid, &root).initialized());
     }
 
     #[test]

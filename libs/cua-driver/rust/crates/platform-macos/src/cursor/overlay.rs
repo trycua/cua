@@ -369,6 +369,17 @@ fn paint_bounds_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<[f64; 
     (right > left && bottom > top).then_some([left, top, right, bottom])
 }
 
+/// Whether this frame paints anything on any of these displays. The overlay
+/// windows stay ordered out while it is false.
+fn any_surface_paints(
+    map: &RenderMap,
+    surfaces: impl IntoIterator<Item = SurfaceGeometry>,
+) -> bool {
+    surfaces
+        .into_iter()
+        .any(|geometry| paint_bounds_for(map, geometry).is_some())
+}
+
 /// One frame's pixels and where they sit on their display.
 struct PaintTile {
     /// `[left, top, width, height]` in display-local points.
@@ -1179,7 +1190,7 @@ fn render_loop(
                         hover_changed,
                         next_frame_tick_needed,
                         next_hover_poll_needed,
-                        map.cursors.values().any(cursor_is_externally_visible),
+                        any_surface_paints(map, surfaces.iter().map(|s| s.geometry)),
                     )
                 }
                 None => break,
@@ -2110,6 +2121,28 @@ mod tests {
         assert!(!painted(&map));
         assert!(cursor_may_paint(&map.cursors["sessA"]));
         assert!(cursor_is_externally_visible(&map.cursors["sessA"]));
+    }
+
+    #[test]
+    fn overlay_windows_show_only_while_a_display_gets_pixels() {
+        let main = SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, 400.0, 300.0), 2.0);
+        let left = SurfaceGeometry::new(ScreenFrame::new(-400.0, 0.0, 400.0, 300.0), 1.0);
+        let mut map = empty_map();
+        assert!(!any_surface_paints(&map, [main, left]));
+
+        placed(&mut map, "sessA");
+        assert!(any_surface_paints(&map, [main]));
+
+        // Beyond every display: nothing paints, so the windows stay out.
+        map.cursors.get_mut("sessA").unwrap().core.pos = (-2000.0, 30.0);
+        assert!(!any_surface_paints(&map, [main, left]));
+        map.cursors.get_mut("sessA").unwrap().core.pos = (-200.0, 30.0);
+        assert!(!any_surface_paints(&map, [main]));
+        assert!(any_surface_paints(&map, [main, left]));
+
+        // The idle fade's last frames fall below the painter's cutoff.
+        map.cursors.get_mut("sessA").unwrap().core.idle_alpha = 0.002;
+        assert!(!any_surface_paints(&map, [main, left]));
     }
 
     /// Painting at the tile's origin rounds sub-pixel coordinates apart from

@@ -353,8 +353,8 @@ starts it. `EmbeddedCuaDriverHost` admits it:
 | `0`         | Allow it.                                                              |
 | unset/other | Off for an embedded driver and the SDK's private worker; on otherwise. |
 
-With the tool off, a window ScreenCaptureKit cannot capture returns the native
-error (an off-Space window still goes through SkyLight), and every display
+With the tool off, a window capture still tries ScreenCaptureKit and the
+SkyLight route, and returns their error only when both fail. Every display
 capture goes through ScreenCaptureKit.
 
 Measured on macOS 27 with TextEdit in the background, typing a 185-character

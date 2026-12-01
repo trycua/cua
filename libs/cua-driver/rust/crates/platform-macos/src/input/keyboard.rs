@@ -586,7 +586,7 @@ pub fn type_text_physical_global(
     for events in event_groups {
         let native_events = events
             .iter()
-            .map(|event| create_bare_keyboard_event(event.key_code, event.key_down))
+            .map(physical_text_native_event)
             .collect::<anyhow::Result<Vec<_>>>()?;
         for cg_event in native_events {
             post_hid_key(&cg_event);
@@ -675,6 +675,19 @@ fn create_bare_keyboard_event(key_code: u16, key_down: bool) -> anyhow::Result<C
         }
         Ok(CGEvent::from_ptr(event_ref))
     }
+}
+
+/// One physical text transition with Shift set on the events that hold it.
+/// Every event of a character is created before the first is posted, so the
+/// default source cannot derive Shift for the base key from the Shift down
+/// before it: without the flag, a local target types `Z` as `z`. Remote-input
+/// clients re-derive modifiers from the keycode transitions and ignore it.
+fn physical_text_native_event(event: &PhysicalTextEvent) -> anyhow::Result<CGEvent> {
+    let native = create_bare_keyboard_event(event.key_code, event.key_down)?;
+    if event.shift {
+        native.set_flags(CGEventFlags::CGEventFlagShift);
+    }
+    Ok(native)
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -1391,6 +1404,30 @@ mod tests {
         assert_eq!(physical_key_for_char('!'), Some((18, true)));
         assert_eq!(physical_key_for_char('/'), Some((44, false)));
         assert_eq!(physical_key_for_char('?'), Some((44, true)));
+    }
+
+    #[test]
+    fn physical_text_events_carry_shift_on_the_shifted_key() {
+        let flags = |ch| {
+            physical_text_events(ch)
+                .unwrap()
+                .iter()
+                .map(|event| {
+                    let native = physical_text_native_event(event).unwrap();
+                    (
+                        native.get_integer_value_field(
+                            core_graphics::event::EventField::KEYBOARD_EVENT_KEYCODE,
+                        ),
+                        native.get_flags().contains(CGEventFlags::CGEventFlagShift),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            flags('Z'),
+            vec![(56, true), (6, true), (6, true), (56, false)]
+        );
+        assert_eq!(flags('z'), vec![(6, false), (6, false)]);
     }
 
     #[test]

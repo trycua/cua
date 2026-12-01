@@ -1588,6 +1588,7 @@ mod tests {
             identifier: Some("txt-input".into()),
             help: None,
             actions: vec!["AXConfirm".into()],
+            custom_actions: vec![],
             element_ptr: 0,
             depth: 1,
             parent_element_index: None,
@@ -1598,6 +1599,7 @@ mod tests {
             max_value: None,
             enabled: Some(true),
             selected: None,
+            url: None,
             in_web_content: false,
         }
     }

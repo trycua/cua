@@ -30,12 +30,7 @@ use std::{
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
-    tungstenite::{
-        Error as WsError,
-        error::UrlError,
-        handshake::client::{Request as ClientRequest, Response as ClientResponse},
-        protocol::WebSocketConfig,
-    },
+    tungstenite::{self, error::UrlError, protocol::WebSocketConfig},
 };
 use tower::Service;
 
@@ -226,31 +221,31 @@ pub type RoutedWebSocket = WebSocketStream<MaybeTlsStream<RoutedStream>>;
 /// (callers pass [`crate::SpacesdClient::connect_timeout`]). A
 /// selected proxy that fails is an error, never a direct connection.
 pub async fn connect_websocket(
-    request: ClientRequest,
+    request: tungstenite::handshake::client::Request,
     config: Option<WebSocketConfig>,
     connect_timeout: Duration,
-) -> Result<(RoutedWebSocket, ClientResponse), WsError> {
+) -> Result<(RoutedWebSocket, tungstenite::handshake::client::Response), tungstenite::Error> {
     let uri = request.uri();
     let scheme = match uri.scheme_str() {
         Some("ws") => "http",
         Some("wss") => "https",
-        _ => return Err(WsError::Url(UrlError::UnsupportedUrlScheme)),
+        _ => return Err(tungstenite::Error::Url(UrlError::UnsupportedUrlScheme)),
     };
     let authority = uri
         .authority()
-        .ok_or(WsError::Url(UrlError::NoHostName))?
+        .ok_or(tungstenite::Error::Url(UrlError::NoHostName))?
         .clone();
     let origin = Uri::builder()
         .scheme(scheme)
         .authority(authority)
         .path_and_query("/")
         .build()
-        .map_err(|_| WsError::Url(UrlError::NoHostName))?;
+        .map_err(|_| tungstenite::Error::Url(UrlError::NoHostName))?;
     crate::transport::ensure_crypto_provider();
     let io = ProxyConnector::new(connect_timeout, None)
         .call(origin)
         .await
-        .map_err(WsError::Io)?;
+        .map_err(tungstenite::Error::Io)?;
     tokio_tungstenite::client_async_tls_with_config(
         request,
         RoutedStream(TokioIo::new(io)),

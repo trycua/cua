@@ -1488,7 +1488,7 @@ def all_check_refs() -> List[Tuple[str, str, str]]:
         def crate_trigger(self, *a):
             return True
 
-    full = Changes("HEAD", "HEAD", ["x.rs", "x.py", ".github/workflows/x.yml", "Cargo.toml", "docs/content/x.mdx", "libs/cua/crates/cua-sdk/x.rs", ".github/scripts/x.py", "libs/cua-driver/x.rs", "scripts/images/x.py", "bin/ci", "libs/cua-driver/examples/action-read-overlap/x.py"], full=False)
+    full = Changes("HEAD", "HEAD", ["x.rs", "x.py", ".github/workflows/x.yml", "Cargo.toml", "docs/content/x.mdx", "libs/cua/crates/cua-sdk/x.rs", ".github/scripts/x.py", "libs/cua-driver/x.rs", "scripts/images/x.py", "bin/ci", "libs/cua-driver/examples/action-read-overlap/x.py", "libs/cua-driver/examples/website-task-tools/x.py"], full=False)
     refs = []
     for c in static_checks(full, Dummy()):  # type: ignore[arg-type]
         refs.extend((c.id, wf, text) for wf, text in c.ci)

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -25,8 +26,8 @@ use cua_driver_core::browser::types::{
     NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
 };
 use cua_driver_core::browser::{
-    existing_profile_setup_descriptor, fetch_json_version_ws_url, is_firefox,
-    parse_devtools_active_port, BrowserCursorTracker,
+    existing_profile_setup_descriptor, fetch_json_version_ws_url, is_electron_app_layout,
+    is_firefox, parse_devtools_active_port, BrowserCursorTracker,
 };
 
 use crate::browser_installation_path::{
@@ -41,10 +42,9 @@ use crate::browser_standard_user::{
     browser_launch_context, require_profile_writable, spawn_with_token, with_impersonation,
     BrowserLaunchContext,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, E_ACCESSDENIED, FILETIME, HWND, LPARAM, NO_ERROR,
-    RECT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, E_ACCESSDENIED, FILETIME, HWND, LPARAM, NO_ERROR, RECT,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
@@ -64,8 +64,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
@@ -159,6 +159,12 @@ fn isolated_browser_candidates_from_roots(
             program_files_x86.to_owned(),
             "CN=Microsoft Corporation",
             "O=Microsoft Corporation",
+        ),
+        (
+            program_files.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            program_files.to_owned(),
+            "CN=Brave Software, Inc.",
+            "O=Brave Software, Inc.",
         ),
     ]
 }
@@ -390,6 +396,7 @@ fn authenticode_output(executable: &std::path::Path) -> std::io::Result<std::pro
     };
     let powershell = system32.join(r"WindowsPowerShell\v1.0\powershell.exe");
     std::process::Command::new(powershell)
+        .creation_flags(CREATE_NO_WINDOW.0)
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -645,6 +652,7 @@ fn trusted_windows_installation(
 fn isolated_browser_product_name(executable: &std::path::Path) -> &'static str {
     match browser_product(&executable.to_string_lossy()) {
         BrowserProduct::MicrosoftEdge => "Edge",
+        BrowserProduct::Brave => "Brave",
         _ => "Chrome",
     }
 }
@@ -763,6 +771,7 @@ async fn browser_command_line(pid: u32) -> Result<String, BrowserRefusal> {
         "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction Stop).CommandLine"
     );
     let output = tokio::process::Command::new(powershell)
+        .creation_flags(CREATE_NO_WINDOW.0)
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -1089,7 +1098,7 @@ fn physical_displays() -> Vec<PhysicalDisplay> {
     let mut displays: Vec<PhysicalDisplay> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(collect),
             LPARAM(&mut displays as *mut Vec<PhysicalDisplay> as isize),
@@ -1438,7 +1447,7 @@ fn windows_loopback_listeners(allowed_pids: &[u32]) -> Result<Vec<(u16, u32)>, B
     windows_loopback_listeners_with(allowed_pids, query_tcp_owner_table)
 }
 
-fn system_directory_path() -> Result<PathBuf, BrowserRefusal> {
+pub(crate) fn system_directory_path() -> Result<PathBuf, BrowserRefusal> {
     let mut buffer = [0u16; 32768];
     let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
     if length == 0 || length >= buffer.len() {
@@ -1981,6 +1990,10 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         }
     }
 
+    fn managed_extension_policy(&self, executable: &str) -> Option<String> {
+        crate::browser_managed_policy::managed_extension_policy(executable)
+    }
+
     fn spawn_isolated_browser(
         &self,
         mut command: std::process::Command,
@@ -2096,11 +2109,18 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                 format!("pid {pid} is outside the Windows process-id range"),
             )
         })?;
-        let name = tokio::task::spawn_blocking(move || {
-            crate::win32::list_processes()
+        let (name, electron_app) = tokio::task::spawn_blocking(move || {
+            let name = crate::win32::list_processes()
                 .into_iter()
                 .find(|process| process.pid == pid_u32)
-                .map(|process| process.name)
+                .map(|process| process.name)?;
+            let electron_app = process_identity(pid_u32)
+                .ok()
+                .and_then(|(_, executable)| executable)
+                .is_some_and(|executable| {
+                    is_electron_app_layout(std::path::Path::new(&executable))
+                });
+            Some((name, electron_app))
         })
         .await
         .ok()
@@ -2111,9 +2131,13 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                 format!("browser process {pid} is no longer available"),
             )
         })?;
-        let chromium = is_chromium(&name);
+        let chromium = electron_app || is_chromium(&name);
         let gecko = is_firefox(&name);
-        let product_kind = browser_product(&name);
+        let product_kind = if electron_app {
+            BrowserProduct::Electron
+        } else {
+            browser_product(&name)
+        };
         let command_line = if chromium {
             browser_command_line(pid_u32).await.ok()
         } else {
@@ -2580,6 +2604,24 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         })
     }
 
+    async fn dismiss_abandoned_existing_profile_consent(
+        &self,
+        pid: i64,
+        window_id: u64,
+    ) -> Result<bool, BrowserRefusal> {
+        let Ok(pid) = u32::try_from(pid) else {
+            return Ok(false);
+        };
+        tokio::task::spawn_blocking(move || crate::browser_consent_ui::dismiss(pid, window_id))
+            .await
+            .unwrap_or_else(|join_error| {
+                Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    format!("could not close the abandoned browser consent prompt: {join_error}"),
+                ))
+            })
+    }
+
     async fn handle_existing_profile_consent(
         &self,
         request: BrowserConsentRequest,
@@ -2768,7 +2810,7 @@ mod tests {
             std::path::Path::new(r"D:\Apps"),
             std::path::Path::new(r"E:\Apps32"),
         );
-        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates.len(), 5);
         assert_eq!(
             candidates[0].0,
             PathBuf::from(r"D:\Apps\Google\Chrome\Application\chrome.exe")
@@ -2781,6 +2823,15 @@ mod tests {
             candidates[2].0,
             PathBuf::from(r"D:\Apps\Microsoft\Edge\Application\msedge.exe")
         );
+        assert_eq!(
+            candidates[4].0,
+            PathBuf::from(r"D:\Apps\BraveSoftware\Brave-Browser\Application\brave.exe")
+        );
+        assert_eq!(
+            (candidates[4].2, candidates[4].3),
+            ("CN=Brave Software, Inc.", "O=Brave Software, Inc.")
+        );
+        assert_eq!(isolated_browser_product_name(&candidates[4].0), "Brave");
     }
 
     #[test]
@@ -2815,6 +2866,12 @@ mod tests {
                 "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
                 "CN=Microsoft Corporation",
                 "O=Microsoft Corporation",
+            ),
+            (
+                // the comma in the name is quoted in Windows' rendering
+                r#"CN="Brave Software, Inc.", O="Brave Software, Inc.", L=San Francisco, S=California, C=US"#,
+                "CN=Brave Software, Inc.",
+                "O=Brave Software, Inc.",
             ),
         ] {
             let details = format!("Valid\r\n{subject}\r\n");

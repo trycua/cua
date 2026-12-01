@@ -1,9 +1,9 @@
 {
-  "version": "0.46.1",
-  "tag": "cua-driver-rs-v0.46.1",
-  "asset": "cua-driver-rs-0.46.1-darwin-universal-binary.tar.gz",
-  "bytes": 54474170,
-  "sha256": "7d39975454f3117baa8e20735ff5219dd40bfb97a4ba70a99861975ab07872ac",
+  "version": "0.70.7",
+  "tag": "cua-driver-rs-v0.70.7",
+  "asset": "cua-driver-rs-0.70.7-darwin-universal-binary.tar.gz",
+  "bytes": 44601252,
+  "sha256": "e9b27441c404d58f4dec17ed3781e96780ea690fcfd54d8967c4a3c21e0f4905",
   "teamId": "YCK386LBJ7",
   "files": ["cua-driver", "cua-cursor-theme"]
 }

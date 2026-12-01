@@ -86,6 +86,11 @@ impl Tool for StartRecordingTool {
                 replaced with `[redacted]`, and such turns are not replayed.\n\n\
                 Turn folders are named `turn-00001/`, `turn-00002/`, etc.  Turn \
                 numbering restarts at 1 each time recording is (re-)started.\n\n\
+                `<output_dir>/session.json` describes the whole recording: \
+                `schema_version`, `started_at_unix_ms` (the wall-clock start in \
+                Unix epoch milliseconds, unchanged when recording stops), `video` \
+                and `cursor`. `started_at_monotonic_ms` holds the same value for \
+                older readers; it is not a monotonic clock reading.\n\n\
                 **Video is off by default.** Pass `record_video: true` to also \
                 capture the main display to `<output_dir>/recording.mp4` (H.264 / \
                 30 fps) for the lifetime of the session. The recording is torn \
@@ -167,12 +172,7 @@ impl Tool for StartRecordingTool {
                             The values are held in memory only, never written, and cleared \
                             when recording stops. Screenshots and video are not altered."
                     },
-                    "session": {
-                        "type": "string",
-                        "description": "For multi-call work, prefer a short public session label \
-                            and repeat it on every call that accepts it. Omit it to use the \
-                            authenticated transport's implicit lifecycle session."
-                    }
+                    "session": crate::tool_schema::session_schema()
                 },
                 "additionalProperties": false
             }),
@@ -225,8 +225,9 @@ impl Tool for StartRecordingTool {
                 } else if video_failed {
                     let err = state.last_error.clone().unwrap_or_else(|| "unknown".into());
                     let hint = if crate::video_ffmpeg::find_ffmpeg().is_none() {
-                        "\n\nffmpeg was not found. Call install_ffmpeg (then again with \
-                         confirm=true) to install it, then restart recording."
+                        "\n\nffmpeg was not found. Install it with your package manager \
+                         (brew install ffmpeg, winget install Gyan.FFmpeg, or \
+                         apt/dnf/pacman install ffmpeg), then restart recording."
                     } else {
                         ""
                     };
@@ -470,6 +471,18 @@ impl Tool for ReplayTrajectoryTool {
             ));
         }
 
+        // Actions are read only from inside the trajectory directory, the
+        // scope a capability manifest approved; a turn or action.json linked
+        // elsewhere is reported as a failed turn instead of being followed.
+        let canonical_dir = match std::fs::canonicalize(&dir) {
+            Ok(path) => path,
+            Err(error) => {
+                return ToolResult::error(format!(
+                    "Trajectory directory could not be resolved: {error}"
+                ))
+            }
+        };
+
         let registry = match self.registry.lock().unwrap().upgrade() {
             Some(r) => r,
             None => {
@@ -491,7 +504,9 @@ impl Tool for ReplayTrajectoryTool {
                 .to_owned();
 
             let action_path = turn_dir.join("action.json");
-            let (tool_name, tool_args) = match parse_action_json(&action_path) {
+            let (tool_name, tool_args) = match read_contained_action(&action_path, &canonical_dir)
+                .and_then(|text| parse_action_text(&text))
+            {
                 Ok(v) => v,
                 Err(e) => {
                     failed += 1;
@@ -625,12 +640,49 @@ fn parse_redact_values(value: Option<&Value>) -> Result<crate::recording::Redact
     Ok(crate::recording::Redactions::new(values))
 }
 
-fn parse_action_json(path: &std::path::Path) -> anyhow::Result<(String, Value)> {
-    if !path.exists() {
-        anyhow::bail!("Missing action.json");
+/// Read a turn's action.json only from inside the trajectory directory.
+/// A missing file fails closed. The path is resolved, required to stay in
+/// the directory, and then opened without following a final link, so the
+/// bytes parsed come from a file inside the approved scope.
+fn read_contained_action(
+    path: &std::path::Path,
+    canonical_dir: &std::path::Path,
+) -> anyhow::Result<String> {
+    use std::io::Read;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("Missing action.json")
+        }
+        Err(error) => return Err(error.into()),
     }
-    let text = std::fs::read_to_string(path)?;
-    let obj: Value = serde_json::from_str(&text)?;
+    let canonical = std::fs::canonicalize(path)?;
+    if !canonical.starts_with(canonical_dir) {
+        anyhow::bail!("action.json resolves outside the trajectory directory");
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&canonical)?;
+    if !file.metadata()?.is_file() {
+        anyhow::bail!("action.json is not a regular file");
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+#[cfg(test)]
+fn parse_action_json(path: &std::path::Path) -> anyhow::Result<(String, Value)> {
+    parse_action_text(&std::fs::read_to_string(path)?)
+}
+
+fn parse_action_text(text: &str) -> anyhow::Result<(String, Value)> {
+    let obj: Value = serde_json::from_str(text)?;
     let tool = obj
         .get("tool")
         .and_then(|v| v.as_str())

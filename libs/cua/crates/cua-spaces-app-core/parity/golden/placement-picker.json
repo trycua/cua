@@ -35,7 +35,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 2.9–6.9 GB initially; grows with use"
+          "Disk: 3.1–7.4 GB initially; grows with use"
         ],
         "step": 0,
         "summary": [
@@ -46,13 +46,11 @@
           "Architecture: ARM",
           "Runtime: Container on this Mac (gVisor when installed)",
           "Resources: 2 cores, 4 GB memory",
-          "Disk: About 3–7 GB",
+          "Disk: About 4–8 GB",
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -89,7 +87,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 2.9–6.9 GB initially; grows with use"
+          "Disk: 3.1–7.4 GB initially; grows with use"
         ],
         "step": 0,
         "summary": [
@@ -100,13 +98,11 @@
           "Architecture: ARM",
           "Runtime: Container on this Mac (gVisor when installed)",
           "Resources: 2 cores, 4 GB memory",
-          "Disk: About 3–7 GB",
+          "Disk: About 4–8 GB",
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -142,7 +138,7 @@
         "price": null,
         "resourceFacts": [
           "Kind: Container",
-          "Disk: 3.0–7.2 GB initially; grows with use"
+          "Disk: 3.2–7.7 GB initially; grows with use"
         ],
         "step": 0,
         "summary": [
@@ -155,9 +151,7 @@
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -207,9 +201,7 @@
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -245,7 +237,7 @@
         "price": null,
         "resourceFacts": [
           "Kind: Container",
-          "Disk: 3.0–7.2 GB initially; grows with use"
+          "Disk: 3.2–7.7 GB initially; grows with use"
         ],
         "step": 0,
         "summary": [
@@ -258,9 +250,7 @@
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -296,7 +286,7 @@
         "price": null,
         "resourceFacts": [
           "Kind: Container",
-          "Disk: 3.0–7.2 GB initially; grows with use"
+          "Disk: 3.2–7.7 GB initially; grows with use"
         ],
         "step": 0,
         "summary": [
@@ -309,9 +299,7 @@
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -365,7 +353,7 @@
         ],
         "systemsOff": [
           "macos | macOS | macOS on AWS needs EC2 Mac (24 h minimum); not offered. Ask your agent to deploy the macOS Tahoe 26 image on AWS and add it with cua spaces add. | off",
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
+          "windows | Windows | AWS does not run this image. Ask your agent to deploy the Windows Server 2022 image on AWS and add it with cua spaces add. | off"
         ]
       }
     },
@@ -402,7 +390,7 @@
         "price": null,
         "resourceFacts": [
           "Kind: Container",
-          "Disk: 3.0–7.2 GB initially; grows with use"
+          "Disk: 3.2–7.7 GB initially; grows with use"
         ],
         "step": 0,
         "summary": [
@@ -415,9 +403,7 @@
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -449,7 +435,7 @@
         "price": null,
         "resourceFacts": [
           "Kind: Container",
-          "Disk: 3.0–7.2 GB initially; grows with use"
+          "Disk: 3.2–7.7 GB initially; grows with use"
         ],
         "step": 1,
         "summary": [
@@ -462,9 +448,7 @@
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -496,7 +480,7 @@
         "price": null,
         "resourceFacts": [
           "Kind: Container",
-          "Disk: 3.0–7.2 GB initially; grows with use"
+          "Disk: 3.2–7.7 GB initially; grows with use"
         ],
         "step": 2,
         "summary": [
@@ -509,9 +493,7 @@
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -540,7 +522,7 @@
         "price": null,
         "resourceFacts": [
           "Kind: Container",
-          "Disk: 3.0–7.2 GB initially; grows with use"
+          "Disk: 3.2–7.7 GB initially; grows with use"
         ],
         "step": 3,
         "summary": [
@@ -553,9 +535,7 @@
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -579,7 +559,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 2.9–6.9 GB initially; grows with use"
+          "Disk: 3.1–7.4 GB initially; grows with use"
         ],
         "step": 3,
         "summary": [
@@ -590,13 +570,11 @@
           "Architecture: ARM",
           "Runtime: Container on this Mac (gVisor when installed)",
           "Resources: 2 cores, 4 GB memory",
-          "Disk: About 3–7 GB",
+          "Disk: About 4–8 GB",
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     },
     {
@@ -620,7 +598,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 2.9–6.9 GB initially; grows with use"
+          "Disk: 3.1–7.4 GB initially; grows with use"
         ],
         "step": 3,
         "summary": [
@@ -631,13 +609,11 @@
           "Architecture: ARM",
           "Runtime: Container on this Mac (gVisor when installed)",
           "Resources: 2 cores, 4 GB memory",
-          "Disk: About 3–7 GB",
+          "Disk: About 4–8 GB",
           "Name: dapper-mole",
           "When ready: Open the desktop"
         ],
-        "systemsOff": [
-          "windows | Windows (coming soon) | Windows Spaces are coming soon on Mac. | off"
-        ]
+        "systemsOff": []
       }
     }
   ]

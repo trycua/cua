@@ -11,6 +11,8 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::routes::LinuxPointer as _;
+
 use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
     desktop_to_window_local, drag_steps, foreground_budget, foreground_hyprland_refusal,
@@ -20,7 +22,7 @@ use super::impl_::{
     overlay_snap_to_for, parse_mouse_button, press_x11_drag_start, resolve_cursor_key,
     screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
     synthetic_pointer_is_dropped, unavailable_chromium_background,
-    unavailable_gtk_pointer_background, unavailable_wayland_focused_input_background,
+    unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, CoordinateContext, PointerRoute,
     ToolState,
 };
@@ -253,31 +255,18 @@ impl Tool for DragTool {
                 "desktop drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
                 move || {
-                    if wayland {
-                        crate::wayland::drag_desktop(
-                            &space,
-                            from_x.round() as i32,
-                            from_y.round() as i32,
-                            to_x.round() as i32,
-                            to_y.round() as i32,
-                            steps as u32,
-                            duration_ms,
-                            button,
-                        )
-                    } else {
-                        let modifier_refs: Vec<&str> =
-                            modifiers.iter().map(String::as_str).collect();
-                        crate::input::send_drag_xtest_desktop_with_modifiers(
-                            from_x.round() as i32,
-                            from_y.round() as i32,
-                            to_x.round() as i32,
-                            to_y.round() as i32,
-                            button,
-                            duration_ms,
+                    let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                    crate::routes::routes().drag_desktop(
+                        &space,
+                        crate::routes::DesktopDrag {
+                            from: (from_x.round() as i32, from_y.round() as i32),
+                            to: (to_x.round() as i32, to_y.round() as i32),
                             steps,
-                            &modifier_refs,
-                        )
-                    }
+                            duration_ms,
+                            button,
+                            modifiers: &modifier_refs,
+                        },
+                    )
                 },
             );
             let visual_drag = track_overlay_drag_for(
@@ -324,7 +313,7 @@ impl Tool for DragTool {
             if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
                 return refusal;
             }
-            if let Some(refusal) = unavailable_gtk_pointer_background(pid, delivery) {
+            if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
                 return refusal;
             }
             unavailable_wayland_focused_input_background(delivery, true)

@@ -381,7 +381,11 @@ fn visible_window(backend: &mut dyn Backend, pid: i64) -> Result<Option<i64>, St
                 .and_then(Value::as_bool)
                 .unwrap_or(true)
         })
-        .find_map(|w| w.get("window_id").and_then(Value::as_i64)))
+        .find_map(|w| {
+            w.get("window_id")
+                .and_then(cua_driver_contract::window_id::window_id_from_json)
+                .and_then(|id| i64::try_from(id).ok())
+        }))
 }
 
 fn find_window(backend: &mut dyn Backend, pid: i64) -> Result<i64, String> {
@@ -530,7 +534,6 @@ impl Backend for DaemonBackend {
         crate::cli::launch_daemon_and_wait(
             &self.socket,
             30,
-            false,
             &[],
             crate::history_runtime::preview_admitted_preference(),
         )

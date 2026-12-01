@@ -4,6 +4,7 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
+import Meta from 'gi://Meta';
 import Cairo from 'cairo';
 import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -992,7 +993,13 @@ export default class WinRectsExtension extends Extension {
   // not what the caller asked for, and the caller can see the refusal.
   _prepareForGeometry(window) {
     if (window.is_fullscreen() || !window.allows_move()) return false;
-    if (window.is_maximized()) window.unmaximize();
+    // Mutter 49 replaced get_maximized()/unmaximize(flags) with
+    // is_maximized()/unmaximize(); GNOME 45-48 only have the older pair.
+    if (typeof window.is_maximized === 'function') {
+      if (window.is_maximized()) window.unmaximize();
+    } else if (window.get_maximized()) {
+      window.unmaximize(Meta.MaximizeFlags.BOTH);
+    }
     return true;
   }
 

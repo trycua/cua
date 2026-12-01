@@ -494,6 +494,21 @@ impl Tool for GetWindowStateTool {
                         "root_element_token": bad_tok,
                     }));
                 }
+                Ok(Ok(Err(crate::ax::tree::SubtreeWalkError::RootCheckTimedOut))) => {
+                    let message = format!(
+                        "The {timeout_ms} ms timeout_ms budget ran out while checking that \
+                         root_element_token is still in window_id {window_id}, so nothing was \
+                         read and the current snapshot is unchanged. Retry with a larger \
+                         timeout_ms."
+                    );
+                    return ToolResult::error(message.clone()).with_structured(serde_json::json!({
+                        "status": "refused",
+                        "refusal": { "code": "timeout", "message": message },
+                        "pid": pid,
+                        "window_id": window_id,
+                        "root_element_token": root_element_token.as_deref().unwrap_or_default(),
+                    }));
+                }
                 Ok(Err(e)) => return ToolResult::error(format!("AX tree walk failed: {e}")),
                 Err(_elapsed) => {
                     return ToolResult::error(format!(

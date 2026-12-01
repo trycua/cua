@@ -250,6 +250,9 @@ pub struct AXSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubtreeWalkError {
     StaleRootElement,
+    /// `timeout_ms` ran out while checking that the root is still in the
+    /// window, before any of the subtree was read.
+    RootCheckTimedOut,
 }
 
 const MAX_REGIONS_PER_WALK: usize = 32;
@@ -563,11 +566,24 @@ pub fn walk_subtree_budgeted(
 
         // A retained element that still answers AXRole may have moved to
         // another window since the snapshot that named it; walk it only while
-        // it is still inside this one.
-        if !matched_win.is_some_and(|win| is_within(root_ptr, win)) {
+        // it is still inside this one. The check runs on the walk's clock.
+        budget.start_clock();
+        let placement = match matched_win {
+            // A check that used up the budget leaves nothing to read the
+            // subtree with, so it counts as timed out as well.
+            Some(win) => match root_placement(root_ptr, win, &budget) {
+                RootPlacement::Within if budget.expired() => RootPlacement::TimedOut,
+                placement => placement,
+            },
+            None => RootPlacement::Outside,
+        };
+        if placement != RootPlacement::Within {
             release_all(top_level);
             CFRelease(app_elem as CFTypeRef);
-            return Err(SubtreeWalkError::StaleRootElement);
+            return Err(match placement {
+                RootPlacement::TimedOut => SubtreeWalkError::RootCheckTimedOut,
+                _ => SubtreeWalkError::StaleRootElement,
+            });
         }
 
         let root_is_window =
@@ -624,10 +640,33 @@ pub fn walk_subtree_budgeted(
                 };
                 lines.push((0, format_node_line(&win_node)));
                 nodes.push(win_node);
+            }
 
-                // Inspect direct children of AXWindow (non-recursively) to keep
-                // top-level AXStaticText banners and sibling region tokens live.
-                budget.start_clock();
+            with_menubar_included(false, || {
+                walk_element(
+                    root_ptr,
+                    1,
+                    1,
+                    None,
+                    is_web_content_role(&root_role),
+                    &mut nodes,
+                    &mut lines,
+                    &mut regions,
+                    &mut surfaces,
+                    &mut index_counter,
+                    &mut budget,
+                    &mut depth_truncated,
+                    max_depth.saturating_add(1),
+                    true,
+                );
+            });
+
+            if let Some(win_elem) = matched_win {
+                // With what is left of the budget, read the window's direct
+                // children (non-recursively) for its AXStaticText banners and the
+                // sibling region tokens, and show the banners under the window row.
+                let mut status_lines = Vec::new();
+                let mut status_nodes = Vec::new();
                 for win_child in copy_children(win_elem) {
                     if budget.expired() {
                         budget.stop_for_timeout();
@@ -675,8 +714,8 @@ pub fn walk_subtree_budgeted(
                                 url: None,
                                 in_web_content: false,
                             };
-                            lines.push((1, format_node_line(&st_node)));
-                            nodes.push(st_node);
+                            status_lines.push((1, format_node_line(&st_node)));
+                            status_nodes.push(st_node);
                         }
                     } else if is_semantic_region_role(&child_role) {
                         if let Some(lbl) = copy_string_attr(win_child, "AXTitle")
@@ -738,26 +777,9 @@ pub fn walk_subtree_budgeted(
                     }
                     CFRelease(win_child as CFTypeRef);
                 }
+                lines.splice(1..1, status_lines);
+                nodes.splice(1..1, status_nodes);
             }
-
-            with_menubar_included(false, || {
-                walk_element(
-                    root_ptr,
-                    1,
-                    1,
-                    None,
-                    is_web_content_role(&root_role),
-                    &mut nodes,
-                    &mut lines,
-                    &mut regions,
-                    &mut surfaces,
-                    &mut index_counter,
-                    &mut budget,
-                    &mut depth_truncated,
-                    max_depth.saturating_add(1),
-                    true,
-                );
-            });
         }
 
         release_all(top_level);
@@ -903,6 +925,7 @@ fn walk_tree_with_web_content(
             // container exhausting `max_elements` never hides downstream sibling
             // containers (e.g. Inspector / Footer panes).
             if window_id.is_some()
+                && !budget.expired()
                 && copy_string_attr(child, "AXRole").as_deref() == Some("AXWindow")
             {
                 for win_child in copy_children(child) {
@@ -1154,23 +1177,42 @@ unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
     }
 }
 
-/// Longest `AXParent` chain [`is_within`] follows before giving up.
+/// Longest `AXParent` chain [`root_placement`] follows before giving up.
 const MAX_ANCESTRY_HOPS: usize = 256;
 
-/// Whether `element` is `ancestor` or lies under it by `AXParent`.
-unsafe fn is_within(element: AXUIElementRef, ancestor: AXUIElementRef) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootPlacement {
+    Within,
+    Outside,
+    TimedOut,
+}
+
+/// Whether `element` is `ancestor` or lies under it by `AXParent`, giving up
+/// with [`RootPlacement::TimedOut`] once `budget` has run out.
+unsafe fn root_placement(
+    element: AXUIElementRef,
+    ancestor: AXUIElementRef,
+    budget: &WalkBudget,
+) -> RootPlacement {
     if CFEqual(element as CFTypeRef, ancestor as CFTypeRef) != 0 {
-        return true;
+        return RootPlacement::Within;
     }
     let mut current = copy_element_attr(element, "AXParent");
+    let mut placement = RootPlacement::Outside;
     for _ in 0..MAX_ANCESTRY_HOPS {
-        let Some(parent) = current else {
-            return false;
+        let Some(parent) = current.take() else {
+            break;
         };
+        if budget.expired() {
+            CFRelease(parent as CFTypeRef);
+            placement = RootPlacement::TimedOut;
+            break;
+        }
         set_messaging_timeout(parent);
         if CFEqual(parent as CFTypeRef, ancestor as CFTypeRef) != 0 {
             CFRelease(parent as CFTypeRef);
-            return true;
+            placement = RootPlacement::Within;
+            break;
         }
         current = copy_element_attr(parent, "AXParent");
         CFRelease(parent as CFTypeRef);
@@ -1178,7 +1220,7 @@ unsafe fn is_within(element: AXUIElementRef, ancestor: AXUIElementRef) -> bool {
     if let Some(parent) = current {
         CFRelease(parent as CFTypeRef);
     }
-    false
+    placement
 }
 
 /// Release elements retained by [`copy_top_level`].

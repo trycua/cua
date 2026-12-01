@@ -151,7 +151,7 @@ impl<'a> WalkState<'a> {
 /// the depth budget before the walk reached the panes and toolbars inside
 /// (#6270). Such a node has no row, as before; it also spends no `max_depth`.
 /// The macOS walker collapses unnamed `AXGroup`/`AXScrollArea` the same way.
-fn is_anonymous_wrapper(
+pub(crate) fn is_anonymous_wrapper(
     control_type: &str,
     name: Option<&str>,
     value: Option<&str>,
@@ -171,7 +171,11 @@ fn is_anonymous_wrapper(
 /// Raw and logical depth of a node's children. The rendered indent follows
 /// the raw depth; `max_depth` bounds the logical depth, which an anonymous
 /// wrapper passes through unchanged.
-fn child_depths(depth: usize, logical_depth: usize, anonymous_wrapper: bool) -> (usize, usize) {
+pub(crate) fn child_depths(
+    depth: usize,
+    logical_depth: usize,
+    anonymous_wrapper: bool,
+) -> (usize, usize) {
     let logical = if anonymous_wrapper {
         logical_depth
     } else {
@@ -374,7 +378,7 @@ unsafe fn walk_tree_unsafe(
         let style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) as u32;
         let mask = WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
         if style & mask == mask {
-            return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, budget);
+            return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
         }
     }
 
@@ -447,7 +451,7 @@ unsafe fn walk_tree_unsafe(
         n > 0 && String::from_utf16_lossy(&buf[..n as usize]).starts_with("SAL")
     };
     if sal_class {
-        return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, budget);
+        return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
     }
 
     // Two-call sequence (ElementFromHandle + BuildUpdatedCache) instead of
@@ -546,6 +550,9 @@ unsafe fn walk_tree_unsafe(
                 let mut fallback_nodes: Vec<UiaNode> = Vec::new();
                 let mut fallback_lines: Vec<(usize, String)> = Vec::new();
                 let mut fallback_counter = 0usize;
+                // The fallback's rows replace the primary walk's, so its
+                // matches start from a full `max_elements`.
+                walk_state.budget.restart_matches();
 
                 tracing::debug!(
                     target: "uia",
@@ -574,7 +581,7 @@ unsafe fn walk_tree_unsafe(
 
     let raw_md = render_lines(&lines);
     let tree_markdown = if let Some(q) = query {
-        cua_driver_core::element_query::filter_tree(&raw_md, q)
+        walk_state.budget.filter_query_tree(&raw_md, q)
     } else {
         raw_md
     };

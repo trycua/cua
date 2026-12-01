@@ -71,30 +71,43 @@ const MAX_TOTAL_ELEMENTS: usize = 5000;
 /// Walk the MSAA tree for the window with the given HWND. Used as fallback
 /// for SAL/VCL targets where the UIA walker would hang.
 pub fn walk_msaa_tree(hwnd: u64) -> UiaTreeResult {
-    walk_msaa_tree_budgeted(hwnd, None, &mut WalkBudget::nodes_only(MAX_TOTAL_ELEMENTS))
+    walk_msaa_tree_budgeted(
+        hwnd,
+        None,
+        MAX_DEPTH - 1,
+        &mut WalkBudget::nodes_only(MAX_TOTAL_ELEMENTS),
+    )
 }
 
-/// [`walk_msaa_tree`] under the caller's node and time budget. A `query`
-/// spends `max_elements` on matching rows, as the UIA walker does, and
-/// filters the tree to them.
+/// [`walk_msaa_tree`] under the caller's node and time budget, as the UIA
+/// walker runs: a `query` spends `max_elements` on matching rows and filters
+/// the tree to them, and `max_depth` bounds the logical depth, which an
+/// anonymous wrapper does not spend ([`crate::uia::is_anonymous_wrapper`]).
+/// The raw depth stays capped at [`MAX_DEPTH`], or deeper when `max_depth`
+/// asks for it.
 pub fn walk_msaa_tree_budgeted(
     hwnd: u64,
     query: Option<&str>,
+    max_depth: usize,
     budget: &mut WalkBudget,
 ) -> UiaTreeResult {
     if let Some(q) = query {
         budget.count_matches(q);
     }
-    let mut result = unsafe { walk_unsafe(hwnd, budget) };
+    let mut result = unsafe { walk_unsafe(hwnd, max_depth, budget) };
     // A failed walk's one row says why; keep it whatever the query.
     if let Some(q) = query.filter(|_| !result.nodes.is_empty()) {
-        result.tree_markdown =
-            cua_driver_core::element_query::filter_tree(&result.tree_markdown, q);
+        result.tree_markdown = budget.filter_query_tree(&result.tree_markdown, q);
     }
     result
 }
 
-unsafe fn walk_unsafe(hwnd: u64, budget: &mut WalkBudget) -> UiaTreeResult {
+/// Whether the walk enters a node at raw `depth` and `logical_depth`.
+fn within_depth(depth: usize, logical_depth: usize, max_depth: usize) -> bool {
+    logical_depth <= max_depth && depth < MAX_DEPTH.max(max_depth + 1)
+}
+
+unsafe fn walk_unsafe(hwnd: u64, max_depth: usize, budget: &mut WalkBudget) -> UiaTreeResult {
     let hwnd_win = HWND(hwnd as *mut _);
     let mut raw_root: *mut std::ffi::c_void = null_mut();
     // AccessibleObjectFromWindow returns IAccessible (as `*mut c_void` typed
@@ -121,7 +134,17 @@ unsafe fn walk_unsafe(hwnd: u64, budget: &mut WalkBudget) -> UiaTreeResult {
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut counter = 0usize;
 
-    walk(&root, 0, None, &mut nodes, &mut lines, &mut counter, budget);
+    walk(
+        &root,
+        0,
+        0,
+        max_depth,
+        None,
+        &mut nodes,
+        &mut lines,
+        &mut counter,
+        budget,
+    );
 
     let tree_markdown = render_lines(&lines);
     UiaTreeResult {
@@ -135,13 +158,15 @@ unsafe fn walk_unsafe(hwnd: u64, budget: &mut WalkBudget) -> UiaTreeResult {
 unsafe fn walk(
     acc: &IAccessible,
     depth: usize,
+    logical_depth: usize,
+    max_depth: usize,
     parent_index: Option<usize>,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
     budget: &mut WalkBudget,
 ) {
-    if depth >= MAX_DEPTH || !budget.admit() {
+    if !within_depth(depth, logical_depth, max_depth) || !budget.admit() {
         return;
     }
 
@@ -185,6 +210,18 @@ unsafe fn walk(
     let actions = actions_for(role_int.unwrap_or(0), default_action.as_deref());
     let is_actionable = !actions.is_empty();
     let has_content = name.is_some();
+    let (child_depth, child_logical_depth) = crate::uia::child_depths(
+        depth,
+        logical_depth,
+        crate::uia::is_anonymous_wrapper(
+            &control_type,
+            name.as_deref(),
+            None,
+            None,
+            None,
+            is_actionable,
+        ),
+    );
 
     if is_actionable || has_content {
         // Retain the IAccessible pointer for the cache. Mirror what the UIA
@@ -261,7 +298,9 @@ unsafe fn walk(
                 if let Ok(child_acc) = child_disp.cast::<IAccessible>() {
                     walk(
                         &child_acc,
-                        depth + 1,
+                        child_depth,
+                        child_logical_depth,
+                        max_depth,
                         next_parent,
                         nodes,
                         lines,
@@ -283,7 +322,9 @@ unsafe fn walk(
             if let Ok(child_acc) = child_disp.cast::<IAccessible>() {
                 walk(
                     &child_acc,
-                    depth + 1,
+                    child_depth,
+                    child_logical_depth,
+                    max_depth,
                     parent_index,
                     nodes,
                     lines,
@@ -394,4 +435,22 @@ fn render_lines(lines: &[(usize, String)]) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The MSAA fallback bounds depth as the UIA walker does: `max_depth`
+    /// bounds the logical depth, and the raw cap stays (#6270).
+    #[test]
+    fn max_depth_bounds_the_logical_depth_under_a_raw_cap() {
+        assert!(within_depth(5, 2, 2));
+        assert!(!within_depth(3, 3, 2));
+        assert!(!within_depth(MAX_DEPTH, 2, 2));
+        assert!(within_depth(MAX_DEPTH, MAX_DEPTH, MAX_DEPTH + 5));
+        // The default keeps the historical raw depth.
+        assert!(within_depth(MAX_DEPTH - 1, MAX_DEPTH - 1, MAX_DEPTH - 1));
+        assert!(!within_depth(MAX_DEPTH, MAX_DEPTH, MAX_DEPTH - 1));
+    }
 }

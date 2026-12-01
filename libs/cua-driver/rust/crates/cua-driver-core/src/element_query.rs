@@ -87,7 +87,14 @@ impl Query {
 /// Lines of `markdown` matching `query`, each preceded by its ancestor chain
 /// (by two-space indent), without repeating an ancestor already emitted.
 pub fn filter_tree(markdown: &str, query: &str) -> String {
-    let query = Query::parse(query);
+    filter_tree_capped(markdown, &Query::parse(query), usize::MAX).0
+}
+
+/// [`filter_tree`] keeping only the first `max_matches` matching lines (and
+/// their ancestors). The flag says whether a later match was cut.
+pub fn filter_tree_capped(markdown: &str, query: &Query, max_matches: usize) -> (String, bool) {
+    let mut matched = 0usize;
+    let mut cut = false;
     let mut ancestors: Vec<&str> = Vec::new();
     let mut last_emitted: Vec<Option<&str>> = Vec::new();
     let mut output: Vec<&str> = Vec::new();
@@ -102,6 +109,11 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
         ancestors[depth] = line;
 
         if query.matches(line) {
+            if matched >= max_matches {
+                cut = true;
+                break;
+            }
+            matched += 1;
             for d in 0..depth {
                 if ancestors[d].is_empty() || last_emitted[d] == Some(ancestors[d]) {
                     continue;
@@ -115,11 +127,11 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
     }
 
     if output.is_empty() {
-        return String::new();
+        return (String::new(), cut);
     }
     let mut result = output.join("\n");
     result.push('\n');
-    result
+    (result, cut)
 }
 
 /// Rows of a rendered tree that match `query` themselves, not counting the
@@ -195,6 +207,19 @@ mod tests {
             "- [0] AXWindow \"Xcode\"\n  - [1] AXGroup \"Toolbar\"\n    - [2] AXButton \"Build\"\n  - [4] AXGroup \"Editor\"\n    - [5] AXButton \"Reload plugin\"\n"
         );
         assert_eq!(matching_rows(&filtered, "Build | plugin|"), 2);
+    }
+
+    #[test]
+    fn a_capped_filter_keeps_the_first_matches_and_says_it_cut() {
+        let query = Query::parse("Build|Run|plugin");
+        assert_eq!(
+            filter_tree_capped(TREE, &query, 2),
+            (
+                "- [0] AXWindow \"Xcode\"\n  - [1] AXGroup \"Toolbar\"\n    - [2] AXButton \"Build\"\n    - [3] AXButton \"Run\"\n".to_owned(),
+                true
+            )
+        );
+        assert_eq!(filter_tree_capped(TREE, &query, 3).1, false);
     }
 
     #[test]

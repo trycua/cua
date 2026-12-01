@@ -185,6 +185,36 @@ impl WalkBudget {
         }
     }
 
+    /// Forget the matches counted so far, for a walker that replaces the
+    /// rows it has with another candidate tree (the Windows CoreWindow
+    /// fallback). The clock and visit counts carry on.
+    pub fn restart_matches(&mut self) {
+        if self.query.is_some() {
+            self.matched = 0;
+            if self.stop == Some(WalkStop::NodeBudget) {
+                self.stop = None;
+            }
+        }
+    }
+
+    /// Filter a walked tree to `query` (see
+    /// [`crate::element_query::filter_tree`]). Under
+    /// [`WalkBudget::count_matches`] it keeps at most `max_elements` matching
+    /// rows, and a cut stops the walk with [`WalkStop::NodeBudget`]. A walker
+    /// counts a row it cannot yet render exactly as not matching, so this cap
+    /// is what keeps such rows within `max_elements`.
+    pub fn filter_query_tree(&mut self, markdown: &str, query: &str) -> String {
+        let Some(parsed) = self.query.as_ref() else {
+            return crate::element_query::filter_tree(markdown, query);
+        };
+        let (tree, cut) =
+            crate::element_query::filter_tree_capped(markdown, parsed, self.max_elements);
+        if cut {
+            self.stop.get_or_insert(WalkStop::NodeBudget);
+        }
+        tree
+    }
+
     fn node_budget_spent(&self) -> bool {
         if self.query.is_some() {
             self.matched >= self.max_elements
@@ -415,6 +445,40 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         assert!(!budget.admit());
         assert_eq!(budget.outcome().reason(), Some("timeout"));
+    }
+
+    /// Rows a walker could not count exactly are cut at the filter, and the
+    /// walk says it was cut (#6270).
+    #[test]
+    fn the_query_filter_caps_matches_at_max_elements() {
+        let tree = "- [0] Window \"W\"\n  - [1] Button \"Apply\"\n  - [2] Button \"Apply all\"\n";
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("apply");
+        assert_eq!(
+            budget.filter_query_tree(tree, "apply"),
+            "- [0] Window \"W\"\n  - [1] Button \"Apply\"\n"
+        );
+        assert_eq!(budget.outcome().reason(), Some("node_budget"));
+
+        let mut uncapped = WalkBudget::nodes_only(1);
+        assert_eq!(uncapped.filter_query_tree(tree, "apply").lines().count(), 3);
+        assert!(!uncapped.outcome().truncated());
+    }
+
+    /// A replaced candidate tree's matches do not count against the next.
+    #[test]
+    fn restarting_matches_frees_the_match_budget() {
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("Apply");
+        assert!(budget.admit());
+        budget.observe_row("- Group \"Apply\"");
+        assert!(!budget.admit());
+        budget.restart_matches();
+        assert!(
+            budget.admit(),
+            "the fallback tree starts with the full budget"
+        );
+        assert!(!budget.outcome().truncated());
     }
 
     #[test]

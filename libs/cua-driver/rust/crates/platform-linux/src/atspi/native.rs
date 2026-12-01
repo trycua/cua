@@ -2325,7 +2325,7 @@ async fn collect_visited_bounded_opts<'a>(
             walk_parents.push(parent);
             let v = &visited[pos];
             let row = if indexable {
-                Some(indexed_row(&visited, &walk_parents, pos, indexed_so_far).line)
+                Some(indexed_row(&visited, &walk_parents, pos, indexed_so_far, false).line)
             } else if v.showing && !v.name.is_empty() {
                 Some(display_row(&v.role, &v.name))
             } else {
@@ -2504,7 +2504,15 @@ fn preceding_sibling_label(
 /// "3rd of 4 spin buttons in this window": the control's place among the
 /// showing same-role controls of its top-level, in walk (= visual) order —
 /// what a screenshot shows, so the model can map the rows it sees.
-fn sibling_ordinal(visited: &[Visited<'_>], _parents: &[Option<usize>], pos: usize) -> String {
+///
+/// `with_total: false` gives the ordinal alone ("3rd"), for a walk that has
+/// not yet seen the later siblings.
+fn sibling_ordinal(
+    visited: &[Visited<'_>],
+    _parents: &[Option<usize>],
+    pos: usize,
+    with_total: bool,
+) -> String {
     let role = visited[pos].role.to_ascii_lowercase();
     let same_role = |q: usize| {
         visited[q].frame_ordinal == visited[pos].frame_ordinal
@@ -2513,6 +2521,9 @@ fn sibling_ordinal(visited: &[Visited<'_>], _parents: &[Option<usize>], pos: usi
     };
     let total = (0..visited.len()).filter(|q| same_role(*q)).count();
     let nth = (0..=pos).filter(|q| same_role(*q)).count();
+    if !with_total {
+        return ordinal_word(nth);
+    }
     let plural = if total == 1 {
         role.clone()
     } else {
@@ -2582,7 +2593,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 line,
                 name,
                 unlabelled_note,
-            } = indexed_row(visited, &parents, pos, idx);
+            } = indexed_row(visited, &parents, pos, idx, true);
             md.push_str(&format!("{indent}{line}\n"));
             let mut description_parts: Vec<String> = Vec::new();
             if !v.description.is_empty() {
@@ -2682,15 +2693,18 @@ struct IndexedRow {
 }
 
 /// The row of the indexed node at `pos`, numbered `idx`. `parents` covers
-/// `visited` (see [`true_parents`]). [`render`] prints it and a query walk
-/// counts it, so both see the same text; only the "N of M" total of an
-/// unlabelled control's note can differ, since the walk has not yet seen
-/// the later siblings.
+/// `visited` (see [`true_parents`]). [`render`] prints it with `complete`,
+/// and a query walk counts it without: the walk has not yet seen the later
+/// siblings, so an unlabelled control's row stops after its ordinal ("3rd")
+/// rather than guess the "of M" total. The walk then never charges a row the response
+/// does not match; a row it misses is cut by the capped query filter
+/// ([`super::AtspiTreeResult`]).
 fn indexed_row(
     visited: &[Visited<'_>],
     parents: &[Option<usize>],
     pos: usize,
     idx: usize,
+    complete: bool,
 ) -> IndexedRow {
     let v = &visited[pos];
     let role_lower = v.role.to_ascii_lowercase();
@@ -2710,7 +2724,7 @@ fn indexed_row(
             unlabelled_note = Some(format!(
                 "{UNLABELLED_NOTE_PREFIX} {}; {}",
                 role_lower,
-                sibling_ordinal(visited, parents, pos)
+                sibling_ordinal(visited, parents, pos, complete)
             ));
         }
     }
@@ -2722,7 +2736,12 @@ fn indexed_row(
         v.enabled,
         &v.actions,
     );
-    let line = indexed_row_line(idx, &body, v.collapsed_children, unlabelled_note.as_deref());
+    let mut line = indexed_row_line(idx, &body, v.collapsed_children, unlabelled_note.as_deref());
+    if !complete && unlabelled_note.is_some() {
+        // End at the ordinal: the walk's row is then a prefix of the one
+        // `render` prints, so any text it matches the response matches too.
+        line.pop();
+    }
     IndexedRow {
         line,
         name,

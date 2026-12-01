@@ -487,14 +487,16 @@ fn walk_tree_with_web_content(
         CFRelease(app_elem as CFTypeRef);
     }
 
-    let walk = budget.outcome();
     prune_echo_text_rows(&mut lines);
     let raw_markdown = render_lines(&lines);
+    // The capped filter cuts matches the walk could not charge in time (an
+    // echo row and its matching child confirm at one admission).
     let mut tree_markdown = if let Some(q) = query {
-        cua_driver_core::element_query::filter_tree(&raw_markdown, q)
+        budget.filter_query_tree(&raw_markdown, q)
     } else {
         raw_markdown
     };
+    let walk = budget.outcome();
 
     if let Some(note) = walk.note() {
         tree_markdown.push('\n');
@@ -1694,7 +1696,7 @@ mod tests {
 
 #[cfg(test)]
 mod lean_row_tests {
-    use super::{echo_text_of, observe_surviving_row, prune_echo_text_rows};
+    use super::{echo_text_of, observe_surviving_row, prune_echo_text_rows, render_lines};
     use cua_driver_core::walk_budget::WalkBudget;
 
     fn rows(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
@@ -1744,6 +1746,24 @@ mod lean_row_tests {
         assert!(budget.admit(), "the leaf echo has not counted");
         observe_surviving_row(&mut budget, &lines, 2, "- AXImage");
         assert!(!budget.admit(), "its child made it count");
+
+        // A matching child confirms its echo parent at the same admission,
+        // so the walk ends one match over; the capped filter cuts it.
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        for (depth, line) in [
+            (0, "- [0] AXButton \"Save\" [actions=[AXPress]]"),
+            (1, "- AXStaticText = \"Save\""),
+            (2, "- AXStaticText = \"Save draft\""),
+        ] {
+            observe_surviving_row(&mut budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        }
+        prune_echo_text_rows(&mut lines);
+        let tree = budget.filter_query_tree(&render_lines(&lines), "Save");
+        assert_eq!(tree.lines().count(), 1, "{tree}");
+        assert!(budget.outcome().truncated());
     }
 
     #[test]

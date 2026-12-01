@@ -219,7 +219,7 @@ mod tests {
                 true
             )
         );
-        assert_eq!(filter_tree_capped(TREE, &query, 3).1, false);
+        assert!(!filter_tree_capped(TREE, &query, 3).1);
     }
 
     #[test]

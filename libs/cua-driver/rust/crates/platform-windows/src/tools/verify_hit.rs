@@ -24,7 +24,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
     MOUSE_EVENT_FLAGS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, SetCursorPos};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SetCursorPos,
+    GUITHREADINFO,
+};
 
 struct UiaProbe {
     uia: IUIAutomation,
@@ -177,8 +180,9 @@ fn run_in_com(hwnd: u64, element: &RetainedElement, count: usize) -> Outcome {
 /// sends no pointer move. The pointer is placed with a cursor warp and
 /// allowed to settle (a hover overlay can open under it). Right before every
 /// press the hit test at the point must still find the target, and then the
-/// window must still be in the foreground and the real pointer must be at
-/// the checked point (a `ClipCursor` confinement can hold it elsewhere).
+/// window must still be in the foreground, no window may hold mouse capture,
+/// and the real pointer must be at the checked point (a `ClipCursor`
+/// confinement can hold it elsewhere).
 fn send_checked_click(
     window: HWND,
     x: i32,
@@ -223,6 +227,28 @@ fn send_checked_click(
                 return Err((
                     HitRefusal::ForegroundUnavailable,
                     format!("HWND 0x{hwnd:x} lost the foreground before the press"),
+                ));
+            }
+            // A window holding mouse capture (a drag in progress) receives
+            // the press wherever the pointer is.
+            let mut gui = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let thread = unsafe { GetWindowThreadProcessId(window, None) };
+            if thread == 0 || unsafe { GetGUIThreadInfo(thread, &mut gui) }.is_err() {
+                return Err((
+                    HitRefusal::HitCheckUnavailable,
+                    "the window's mouse capture could not be read".into(),
+                ));
+            }
+            if !gui.hwndCapture.0.is_null() {
+                return Err((
+                    HitRefusal::HitMismatch,
+                    format!(
+                        "HWND 0x{:x} holds mouse capture and would take the press",
+                        gui.hwndCapture.0 as usize
+                    ),
                 ));
             }
             let mut at = POINT::default();

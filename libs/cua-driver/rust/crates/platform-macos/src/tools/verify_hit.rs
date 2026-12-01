@@ -171,31 +171,24 @@ impl HitProbe for AxProbe {
     }
 }
 
-/// Whether the real pointer is at the checked point, right before a press:
-/// the press goes where the pointer is.
-fn pointer_at(x: f64, y: f64) -> Result<(), (HitRefusal, String)> {
+/// Where the real pointer is, right before a press: the press goes there,
+/// so that is the point the last hit test checks.
+fn pointer_location() -> Result<(f64, f64), (HitRefusal, String)> {
     use core_graphics::event::CGEvent;
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-    let at = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+    CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .ok()
         .and_then(|source| CGEvent::new(source).ok())
-        .map(|event| event.location())
+        .map(|event| {
+            let at = event.location();
+            (at.x, at.y)
+        })
         .ok_or_else(|| {
             (
                 HitRefusal::HitCheckUnavailable,
                 "the pointer position could not be read".to_owned(),
             )
-        })?;
-    if (at.x - x).abs() > 1.0 || (at.y - y).abs() > 1.0 {
-        return Err((
-            HitRefusal::HitMismatch,
-            format!(
-                "the pointer is at ({:.0},{:.0}), not at the checked point ({x:.0},{y:.0})",
-                at.x, at.y
-            ),
-        ));
-    }
-    Ok(())
+        })
 }
 
 /// What the blocking part found.
@@ -255,8 +248,11 @@ fn run(
             x,
             y,
             count,
+            // The press event carries the centre, and some toolkits route by
+            // the hardware pointer instead: both must find the target.
             &mut |press| match hit_check::hit_at(&mut probe, &target, x, y)
-                .and_then(|()| pointer_at(x, y))
+                .and_then(|()| pointer_location())
+                .and_then(|(px, py)| hit_check::hit_at(&mut probe, &target, px, py))
             {
                 Ok(()) => Ok(()),
                 Err((refusal, detail)) => {

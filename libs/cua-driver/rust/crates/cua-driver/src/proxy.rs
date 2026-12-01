@@ -831,7 +831,10 @@ async fn handle_proxy_tool_request(
 
         "tools/call" => match req.tool_call() {
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),
-            Ok(call) => {
+            Ok(mut call) => {
+                // Authorize and forward the integer window id a
+                // decimal-string argument names (#5617).
+                cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
                 if let Err(error) = authorize_tool_call(&call.name, &call.args) {
                     return proxy_tool_result_response(
                         id,

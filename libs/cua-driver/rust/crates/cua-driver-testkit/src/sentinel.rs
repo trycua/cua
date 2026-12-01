@@ -116,7 +116,9 @@ impl ForegroundSentinel {
                 .as_array()
                 .and_then(|windows| {
                     windows.iter().find_map(|window| {
-                        let id = window["window_id"].as_u64()?;
+                        let id = cua_driver_contract::window_id::window_id_from_json(
+                            &window["window_id"],
+                        )?;
                         let title = window["title"].as_str().unwrap_or("");
                         title.contains(&expected_title).then(|| TargetWindow {
                             pid: window["pid"].as_u64().unwrap_or(launched_pid as u64) as u32,
@@ -980,7 +982,8 @@ fn sway_target_title(windows: &serde_json::Value, target: TargetWindow) -> Optio
         .iter()
         .find(|window| {
             window["pid"].as_u64() == Some(target.pid as u64)
-                && window["window_id"].as_u64() == Some(target.native_id)
+                && cua_driver_contract::window_id::window_id_from_json(&window["window_id"])
+                    == Some(target.native_id)
         })
         .and_then(|window| window["title"].as_str())
         .or_else(|| {

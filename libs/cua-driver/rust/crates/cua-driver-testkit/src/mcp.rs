@@ -535,7 +535,10 @@ impl McpDriver {
                     }
                     let title = w["title"].as_str().unwrap_or("");
                     if title.contains(title_substr) {
-                        return Some((w["window_id"].as_u64()?, title.to_string()));
+                        return Some((
+                            cua_driver_contract::window_id::window_id_from_json(&w["window_id"])?,
+                            title.to_string(),
+                        ));
                     }
                 }
             }

@@ -296,26 +296,17 @@ async fn e2e_macos_desktop_stream_double_click_selects_a_word() {
     );
 
     let (events, session) = open_desktop(&space, pb::SessionPolicy::AllowActivation).await;
-    let click = |session: &StreamSession| {
-        session
-            .send_input(vec![pointer(
-                InputPointerPhase::Down,
-                Some(InputPointerButton::Left),
-                x,
-                y,
-            )])
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(60));
-        session
-            .send_input(vec![pointer(
-                InputPointerPhase::Up,
-                Some(InputPointerButton::Left),
-                x,
-                y,
-            )])
-            .unwrap();
-    };
-    let copy = |session: &StreamSession| {
+    // Each press and gap is awaited, so the runtime sends every event when it
+    // is issued and the Space sees the gaps a person would leave.
+    async fn click(session: &StreamSession, x: f64, y: f64) {
+        for phase in [InputPointerPhase::Down, InputPointerPhase::Up] {
+            session
+                .send_input(vec![pointer(phase, Some(InputPointerButton::Left), x, y)])
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+    fn copy(session: &StreamSession) {
         let key = |state| InteractiveInputEvent::Key {
             key: "c".into(),
             state,
@@ -325,13 +316,13 @@ async fn e2e_macos_desktop_stream_double_click_selects_a_word() {
         session
             .send_input(vec![key(InputKeyState::Down), key(InputKeyState::Up)])
             .unwrap();
-    };
+    }
 
     // One click: a caret, nothing selected, nothing copied.
     session
         .send_input(vec![pointer(InputPointerPhase::Move, None, x, y)])
         .unwrap();
-    click(&session);
+    click(&session, x, y).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     copy(&session);
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -339,9 +330,9 @@ async fn e2e_macos_desktop_stream_double_click_selects_a_word() {
 
     // Well past the double-click interval, so the next press starts over.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    click(&session);
-    std::thread::sleep(Duration::from_millis(80));
-    click(&session);
+    click(&session, x, y).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    click(&session, x, y).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     copy(&session);
     tokio::time::sleep(Duration::from_millis(500)).await;

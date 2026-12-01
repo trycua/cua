@@ -561,7 +561,7 @@ fn window_matches_launch_key(window: &crate::x11::WindowInfo, query: &str) -> bo
         return false;
     }
     let query = query.to_ascii_lowercase();
-    let program = query.split_whitespace().next().unwrap_or_default();
+    let program = launch_program(&query);
     let stem = program
         .rsplit('/')
         .next()
@@ -572,6 +572,22 @@ fn window_matches_launch_key(window: &crate::x11::WindowInfo, query: &str) -> bo
     class == stem || class_last == last || class.contains(last) || last.contains(class_last)
 }
 
+/// The word of a command line that names the app: the program, past an
+/// `env NAME=value` prefix (snap's `Exec=` lines), or the app id of a
+/// `flatpak run` line.
+fn launch_program(command: &str) -> &str {
+    let mut words = command
+        .split_whitespace()
+        .skip_while(|word| *word == "env" || word.contains('='));
+    let program = words.next().unwrap_or_default();
+    if program.rsplit('/').next() == Some("flatpak") && words.next() == Some("run") {
+        if let Some(app_id) = words.find(|word| !word.starts_with('-')) {
+            return app_id;
+        }
+    }
+    program
+}
+
 /// How long a launch may take to show a window while the launcher process is
 /// still alive (the app is starting; LibreOffice on a small VM needs well over
 /// ten seconds), and once it has exited (a wrapper or D-Bus activation has
@@ -580,10 +596,10 @@ const LAUNCH_STARTING_BUDGET: std::time::Duration = std::time::Duration::from_se
 const LAUNCH_HANDOFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Resolve the window(s) of a launch. Prefers the launcher's own window,
-/// then one of a process it forked; otherwise adopts a newly mapped top-level whose WM_CLASS matches the
-/// launch, whoever owns it: a wrapper script that exec'd the real binary
-/// (`libreoffice` → `soffice.bin`), or the running D-Bus service GNOME apps
-/// hand their request to.
+/// then one of a process it forked; otherwise adopts a newly mapped top-level
+/// whose WM_CLASS matches the launch, whoever owns it: a wrapper script that
+/// exec'd the real binary (`libreoffice` → `soffice.bin`), or the running
+/// D-Bus service GNOME apps hand their request to.
 fn resolve_launched_windows(
     launcher_pid: u32,
     query: &str,
@@ -730,6 +746,14 @@ mod launch_resolution_tests {
         assert!(window_matches_launch(
             &window("Gedit"),
             "/usr/bin/gedit --new-window"
+        ));
+        assert!(window_matches_launch(
+            &window("firefox"),
+            "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/firefox_firefox.desktop /snap/bin/firefox"
+        ));
+        assert!(window_matches_launch(
+            &window("gimp"),
+            "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=gimp-2.10 org.gimp.GIMP"
         ));
         assert!(!window_matches_launch(&window("Gedit"), "nautilus"));
         assert!(!window_matches_launch(

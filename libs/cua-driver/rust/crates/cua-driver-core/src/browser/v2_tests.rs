@@ -38,7 +38,8 @@ use super::tools::{
 use super::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 
 // ── Scripted Chromium fixture ────────────────────────────────────────────────
@@ -1237,6 +1238,7 @@ impl BrowserPlatform for FixturePlatform {
                 owner_pid: pid,
                 detail: None,
             },
+            title_shape: NativeTitleShape::Full,
         })
     }
 

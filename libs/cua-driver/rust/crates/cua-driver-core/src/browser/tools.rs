@@ -3672,7 +3672,9 @@ mod tests {
                 !matches!(pid, 3 | 4),
                 "unsupported browser engines must refuse before native-window probing"
             );
-            use crate::browser::types::{NativeOwnershipMethod, NativeOwnershipProof, Rect};
+            use crate::browser::types::{
+                NativeOwnershipMethod, NativeOwnershipProof, NativeTitleShape, Rect,
+            };
             Ok(NativeWindowInfo {
                 pid,
                 window_id,
@@ -3684,6 +3686,7 @@ mod tests {
                     owner_pid: pid,
                     detail: None,
                 },
+                title_shape: NativeTitleShape::Full,
             })
         }
 

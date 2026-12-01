@@ -143,6 +143,19 @@ pub struct NativeWindowInfo {
     /// read-only correlation even if the numeric values happen to match.
     pub geometry_exact: bool,
     pub ownership: NativeOwnershipProof,
+    #[serde(default)]
+    pub title_shape: NativeTitleShape,
+}
+
+/// How a native window's title shows its active tab's title.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTitleShape {
+    /// The title contains the whole tab title, as in "<tab title> - <product>".
+    #[default]
+    Full,
+    /// "<profile>: <tab title>", cut short with a trailing ellipsis (Dia on macOS).
+    ProfilePrefixedTruncated,
 }
 
 /// How a platform adapter proved that a loopback DevTools endpoint is

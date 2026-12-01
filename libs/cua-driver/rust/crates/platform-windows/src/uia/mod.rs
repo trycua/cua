@@ -321,11 +321,9 @@ unsafe fn walk_tree_unsafe(
     max_depth: usize,
     budget: &mut WalkBudget,
 ) -> UiaTreeResult {
-    // Issue #5783: layered + noactivate + toolwindow overlays (the Wails
-    // floating ball is one) crash inside `CoCreateInstance(&CUIAutomation)`
-    // below — the access violation originates in uiautomationcore.dll, so
-    // this guard has to run before the automation object exists, not merely
-    // before the tree walk. Route those windows straight to the MSAA walker.
+    // Layered + noactivate + toolwindow overlays (the Wails floating ball in
+    // #5783) have been seen to crash uiautomationcore.dll during the subtree
+    // walk, taking the daemon down. Walk them through MSAA, like SAL windows.
     {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,

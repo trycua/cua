@@ -975,7 +975,7 @@
       "type": "string"
      },
      "locked_input": {
-      "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and no element is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses.",
+      "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses.",
       "type": "boolean"
      },
      "pid": {
@@ -1086,7 +1086,7 @@
       "type": "string"
      },
      "locked_input": {
-      "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and no element is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses.",
+      "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses.",
       "type": "boolean"
      },
      "modifiers": {

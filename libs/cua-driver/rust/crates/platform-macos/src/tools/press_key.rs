@@ -414,6 +414,10 @@ impl Tool for PressKeyTool {
             Err(refusal) => return refusal,
         };
 
+        if let (true, Some(wid), Some(_), Some(_)) = (under_lock, window_id, px, py) {
+            return super::locked_pixel_refusal(pid, wid);
+        }
+
         // px form: pixel-click to focus, then the key goes to the focused element.
         // Reuses click's translation + delivery_mode; after it, deliver via the
         // plain background path (the focus-click already handled fronting if fg).
@@ -526,13 +530,10 @@ impl Tool for PressKeyTool {
                         });
                     }
                     // locked_input under a lock: the key alone, only while the
-                    // session is still locked, with nothing read back.
-                    if under_lock {
-                        if !crate::session::screen_locked() {
-                            anyhow::bail!(
-                                "the screen unlocked before the key was sent; nothing was \
-                                 sent. Retry without locked_input"
-                            );
+                    // gate still holds, with nothing read back.
+                    if let Some(wid) = window_id.filter(|_| under_lock) {
+                        if !super::locked_keys_may_send(pid, wid) {
+                            anyhow::bail!("{}", super::LOCKED_KEYS_STOPPED);
                         }
                         crate::input::keyboard::press_key(pid, &key, &m)?;
                         return Ok(false);

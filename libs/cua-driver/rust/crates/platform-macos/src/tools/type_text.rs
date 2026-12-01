@@ -280,6 +280,9 @@ impl Tool for TypeTextTool {
         // coordinate translation + delivery_mode, so it lands on the same pixel a
         // px-click would.
         let used_pixel_focus = px.is_some() && py.is_some();
+        if let (true, Some(wid), true) = (under_lock, window_id, used_pixel_focus) {
+            return super::locked_pixel_refusal(pid, wid);
+        }
         if let (Some(cx), Some(cy)) = (px, py) {
             // The px form has no exact element for a semantic-only write; when
             // the keyboard rung is refused, refuse before the focus click too.
@@ -1568,21 +1571,31 @@ struct KeyboardRoute {
     under_lock: bool,
 }
 
-/// `locked_input` under a lock: pid-routed keys only, each chunk sent while
-/// the session is still locked, with no AX write or read-back. The keys reach
-/// the app's key window as it was before the lock.
-fn type_text_under_lock(pid: i32, text: &str, delay_ms: u64) -> anyhow::Result<TypeTextDelivery> {
+/// `locked_input` under a lock: pid-routed keys only, with no AX write or
+/// read-back, each chunk sent only while [`super::locked_keys_may_send`] holds.
+/// The keys reach the app's key window as it was before the lock.
+fn type_text_under_lock(
+    pid: i32,
+    window_id: u32,
+    text: &str,
+    delay_ms: u64,
+) -> anyhow::Result<TypeTextDelivery> {
     let total = text.chars().count();
-    let sent = crate::input::keyboard::type_text_while(
-        pid,
-        text,
-        delay_ms,
-        crate::session::screen_locked,
-    )?;
+    if let Some(refusal) = synthesis_preflight(TextDeliveryRoute::UnicodeSynthesis, total, delay_ms)
+    {
+        return Ok(TypeTextDelivery::SynthesisRefused {
+            path: PATH_KEY_EVENTS,
+            refusal,
+            ax_attempt: AxAttempt::NotAttempted,
+        });
+    }
+    let sent = crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
+        super::locked_keys_may_send(pid, window_id)
+    })?;
     if sent < total {
         anyhow::bail!(
-            "the screen unlocked after {sent} of {total} characters; nothing more was sent. \
-             Retry without locked_input"
+            "sent {sent} of {total} characters: {}",
+            super::LOCKED_KEYS_STOPPED
         );
     }
     Ok(TypeTextDelivery::Typed(TypeTextOutcome {
@@ -1611,8 +1624,8 @@ fn type_text_blocking(
     is_terminal_target: bool,
     route: KeyboardRoute,
 ) -> anyhow::Result<TypeTextDelivery> {
-    if route.under_lock {
-        return type_text_under_lock(pid, text, delay_ms);
+    if let Some(wid) = route.window_id.filter(|_| route.under_lock) {
+        return type_text_under_lock(pid, wid, text, delay_ms);
     }
     // kitty takes background plain text as an AXValue write, which needs no
     // key window, so it goes before the key-window scope below. Only a write

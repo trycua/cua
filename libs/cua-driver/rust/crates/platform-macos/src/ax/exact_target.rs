@@ -782,7 +782,7 @@ pub fn gather_background_facts(
 /// WindowServer alone; `None` when the target itself is not among them. A
 /// floating panel or other raised surface can be the key window, and under a
 /// lock nothing tells which surfaces can take keys, so each one counts.
-fn locked_on_screen_siblings(
+pub(crate) fn locked_on_screen_siblings(
     window_id: u32,
     on_screen: impl IntoIterator<Item = crate::windows::WindowInfo>,
 ) -> Option<usize> {

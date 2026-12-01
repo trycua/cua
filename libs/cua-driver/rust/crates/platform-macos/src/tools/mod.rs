@@ -779,8 +779,43 @@ pub(crate) async fn gate_background_keys(
 pub(crate) fn locked_input_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "boolean",
-        "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and no element is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses."
+        "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses."
     })
+}
+
+/// Under `locked_input`: the session is still locked and `window_id` is still
+/// its pid's sole on-screen window, as the gate found it. Checked before every
+/// key goes out, since a window can open or the Mac unlock mid-call.
+pub(crate) fn locked_keys_may_send(pid: i32, window_id: u32) -> bool {
+    crate::session::screen_locked()
+        && crate::ax::exact_target::locked_on_screen_siblings(
+            window_id,
+            crate::windows::pid_on_screen_windows_any_layer(pid),
+        ) == Some(0)
+}
+
+/// Stops `locked_input` keys that [`locked_keys_may_send`] no longer allows.
+pub(crate) const LOCKED_KEYS_STOPPED: &str = "the screen unlocked, or another window of the app \
+     came on screen, so no more keys were sent. Check a window screenshot, then retry \
+     (without locked_input once unlocked)";
+
+/// Refuses an `x`,`y` target under `locked_input`: the focus click is pointer
+/// input, which the lock leaves blind.
+pub(crate) fn locked_pixel_refusal(
+    pid: i32,
+    window_id: u32,
+) -> cua_driver_core::protocol::ToolResult {
+    background_refusal_result(
+        pid,
+        window_id,
+        &cua_driver_core::background_input::BackgroundRefusal {
+            code: cua_driver_core::background_input::refusal_codes::SCREEN_LOCKED,
+            reason: "locked_input cannot focus by x,y: the focus click is pointer input, \
+                     which the lock leaves blind. Address the window alone"
+                .to_owned(),
+            advice: None,
+        },
+    )
 }
 
 /// Marks a keyboard result sent under a lock: unverified, nothing could be read.

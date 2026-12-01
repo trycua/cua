@@ -18,9 +18,11 @@
 //! A real screen reader turns the Chromium signal on. Doing that ourselves is
 //! unsafe on GNOME and COSMIC: their session services treat the signal as a user
 //! request and launch Orca. Those desktops therefore get only the generic
-//! `IsEnabled` signal by default. Cinnamon cannot safely receive even that
-//! reduced signal: its settings daemon derives toolkit accessibility from the
-//! screen-reader setting and can enter a high-frequency settings write loop when
+//! `IsEnabled` signal by default. A daemon whose environment names no desktop
+//! (one started from a system unit) treats the session as GNOME when
+//! `org.gnome.Shell` has an owner on the session bus. Cinnamon cannot safely
+//! receive even that reduced signal: its settings daemon derives toolkit
+//! accessibility from the screen-reader setting and can enter a high-frequency settings write loop when
 //! they disagree. Cinnamon therefore receives no advertisement by default.
 //! Other desktops retain the Chromium signal for compatibility, and a caller
 //! can choose either policy explicitly with `CUA_DRIVER_RS_A11Y_ADVERTISE_MODE`.

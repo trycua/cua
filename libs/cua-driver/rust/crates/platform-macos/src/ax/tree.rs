@@ -1694,7 +1694,8 @@ mod tests {
 
 #[cfg(test)]
 mod lean_row_tests {
-    use super::{echo_text_of, prune_echo_text_rows};
+    use super::{echo_text_of, observe_surviving_row, prune_echo_text_rows};
+    use cua_driver_core::walk_budget::WalkBudget;
 
     fn rows(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
         lines.iter().map(|(d, l)| (*d, l.to_string())).collect()

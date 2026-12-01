@@ -597,12 +597,10 @@ struct ChromiumClickRouteStep {
     delay_after_ms: u64,
 }
 
-/// Whether WindowServer hands the `CGEventSetWindowLocation` stamp of a
-/// pid-routed click to the target as its window-local point. macOS 27 does:
-/// a screen-point stamp arrives as `locationInWindow == (screen_x, height -
-/// screen_y)`, so the click lands shifted by the window's origin (AppKit,
-/// Chromium and GPUI windows alike). Earlier releases derived the local point
-/// from the screen stamp themselves.
+/// Whether the background drag stamps the window-local point as its
+/// `CGEventSetWindowLocation` (macOS 27+) rather than the screen point. On
+/// macOS 27 a screen-point stamp arrives as `locationInWindow == (screen_x,
+/// height - screen_y)`, so the drag lands shifted by the window's origin.
 fn window_location_is_window_local() -> bool {
     static WINDOW_LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINDOW_LOCAL.get_or_init(|| {

@@ -787,7 +787,9 @@ impl OrgAccess {
                         let pause = connect_retry_pause(rand::random::<f64>());
                         if started.elapsed() + pause + API_MIN_ATTEMPT <= API_CALL_BUDGET {
                             connect_retries += 1;
-                            self.counters.connect_retries.fetch_add(1, Ordering::Relaxed);
+                            self.counters
+                                .connect_retries
+                                .fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(
                                 connect_retries,
                                 pause_ms = pause.as_millis() as u64,
@@ -875,7 +877,9 @@ impl OrgAccess {
             .as_deref()
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
         let url = format!("{}{path}", base.trim_end_matches('/'));
-        let r = self.send_authed(false, |http| http.post(&url).json(body)).await?;
+        let r = self
+            .send_authed(false, |http| http.post(&url).json(body))
+            .await?;
         if !r.status().is_success() {
             self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
         }
@@ -895,7 +899,9 @@ impl OrgAccess {
             .as_deref()
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
         let url = format!("{}{path}", base.trim_end_matches('/'));
-        let r = self.send_authed(false, |http| http.post(&url).json(body)).await?;
+        let r = self
+            .send_authed(false, |http| http.post(&url).json(body))
+            .await?;
         let status = r.status();
         if status.is_server_error() {
             self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
@@ -1877,9 +1883,10 @@ mod tests {
         assert!(retries(&o) >= 1 && retries(&o) <= API_CONNECT_RETRIES as u64);
         assert_eq!(o.counters.api_errors.load(Ordering::Relaxed), 0);
         assert_eq!(stale(&o), 0);
-        assert!(o
-            .metrics()
-            .contains(&format!("cua_relay_org_api_connect_retries_total {}", retries(&o))));
+        assert!(o.metrics().contains(&format!(
+            "cua_relay_org_api_connect_retries_total {}",
+            retries(&o)
+        )));
     }
 
     /// An API that never accepts a connection: two extra attempts, then one

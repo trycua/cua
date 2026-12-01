@@ -93,16 +93,16 @@ fn title_matches(native_title: &str, title_shape: NativeTitleShape, candidate_ti
     if title_shape != NativeTitleShape::ProfilePrefixedTruncated {
         return native_title.contains(candidate_title);
     }
-    // The "<profile>: " prefix is not part of the tab title, so only the
-    // remainder after it is compared: a tab titled like the profile, or like
-    // the whole native title, must not match. A remainder cut short with an
-    // ellipsis may also start the tab title; the 8-character floor keeps a
-    // near-empty one from matching every tab, and duplicate hits still stay
-    // ambiguous upstream.
+    // Dia shows "<profile>: <tab title>", so the remainder after the profile
+    // prefix must be the tab title exactly: a tab titled like the profile, the
+    // whole native title, or any part of the remainder does not match. A
+    // remainder cut short with an ellipsis may instead start the tab title;
+    // the 8-character floor keeps a near-empty one from matching every tab,
+    // and duplicate hits still stay ambiguous upstream.
     const MIN_TRUNCATED_TITLE: usize = 8;
     let trimmed = native_title.trim_end();
     let remainder = trimmed.split_once(": ").map_or(trimmed, |(_, rest)| rest);
-    if remainder.contains(candidate_title) {
+    if remainder == candidate_title {
         return true;
     }
     remainder.strip_suffix('…').is_some_and(|visible| {
@@ -631,6 +631,14 @@ mod tests {
         // title, profile prefix included, does not.
         assert!(title_matches("Work: Inbox…", TRUNCATED, "Inbox…"));
         assert!(!title_matches("Work: Inbox…", TRUNCATED, "Work: Inbox…"));
+        // Part of the remainder is not the tab title.
+        assert!(!title_matches("Work: (1) U…", TRUNCATED, "(1)"));
+        assert!(!title_matches(
+            "Work: The Thursday Brief…",
+            TRUNCATED,
+            "Brief"
+        ));
+        assert!(!title_matches("Work: Inbox", TRUNCATED, "In"));
         // Only a window that declares the truncated shape gets the prefix rule.
         assert!(!title_matches(
             "Incident: Quarterly forecast…",

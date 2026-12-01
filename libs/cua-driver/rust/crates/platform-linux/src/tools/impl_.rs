@@ -937,20 +937,21 @@ pub(crate) fn checked_element_local_coords(
     Ok((xid, lx, ly))
 }
 
-/// Window-local centre of the token's element on a native Wayland toplevel,
-/// from live AT-SPI bounds and the window's current compositor geometry, so a
-/// window moved since the snapshot is not clicked at its old position.
-/// Refuses a centre outside the window. Blocking.
+/// Window-local centre of the token's observed element on a native Wayland
+/// toplevel, from live AT-SPI bounds and the window's current compositor
+/// geometry, so a window moved since the snapshot is not clicked at its old
+/// position. Rounded to the pixel that is clicked, and refused when that
+/// pixel is outside the window. Blocking.
 pub(crate) fn live_wayland_element_local_coords(
     pid: u32,
     token: &crate::atspi::TokenElement,
     xid: u64,
 ) -> anyhow::Result<(f64, f64)> {
-    let (bx, by, bw, bh) = crate::atspi::live_token_bounds(pid, Some(xid), token)?;
+    let (bx, by, bw, bh) = crate::atspi::observed_token_bounds(pid, xid, token)?;
     let (wx, wy, ww, wh) = crate::wayland::window_geometry(xid)
         .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
-    let lx = f64::from(bx) + f64::from(bw) / 2.0 - f64::from(wx);
-    let ly = f64::from(by) + f64::from(bh) / 2.0 - f64::from(wy);
+    let lx = (f64::from(bx) + f64::from(bw) / 2.0 - f64::from(wx)).round();
+    let ly = (f64::from(by) + f64::from(bh) / 2.0 - f64::from(wy)).round();
     if lx < 0.0 || ly < 0.0 || lx >= f64::from(ww) || ly >= f64::from(wh) {
         return Err(ElementBoundsUnusable {
             idx: token.index,

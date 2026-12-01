@@ -937,43 +937,47 @@ pub(crate) fn checked_element_local_coords(
     Ok((xid, lx, ly))
 }
 
-/// Window-local centre of the token's observed element on a native Wayland
-/// toplevel, from live AT-SPI bounds and the window's current compositor
-/// geometry, so a window moved since the snapshot is not clicked at its old
-/// position. Rounded to the pixel that is clicked, and refused when that
-/// pixel is outside the window. Blocking.
-pub(crate) fn live_wayland_element_local_coords(
+/// A native Wayland target's frame `(x, y, width, height)` and, on Sway, the
+/// origin element extents must be projected through. Sway would otherwise
+/// project through the pid's preferred window, which may be a sibling of the
+/// target, so it is read from one IPC snapshot of the target itself; without
+/// one, refuse rather than fall back. Blocking.
+pub(crate) fn wayland_target_frame(
     pid: u32,
-    token: &crate::atspi::TokenElement,
     xid: u64,
-) -> anyhow::Result<(f64, f64)> {
-    // Sway would project the extents through the pid's preferred window,
-    // which may be a sibling of the target. Read the target's origin and
-    // geometry from one IPC snapshot and project through that origin; with
-    // no exact snapshot of the target, refuse rather than fall back to it.
-    let sway = (crate::wayland::inject_accessibility_offset(pid).is_none()
-        && std::env::var_os("SWAYSOCK").is_some())
-    .then(|| {
-        crate::wayland::sway_ipc::window_for_id(xid)
+) -> anyhow::Result<(Option<(i32, i32)>, (i32, i32, u32, u32))> {
+    if crate::wayland::inject_accessibility_offset(pid).is_none()
+        && std::env::var_os("SWAYSOCK").is_some()
+    {
+        let window = crate::wayland::sway_ipc::window_for_id(xid)
             .filter(|window| window.pid == pid)
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "Sway did not report window {xid} of pid {pid}; no pointer input was sent"
                 )
-            })
-    })
-    .transpose()?;
-    let (origin, (wx, wy, ww, wh)) = match sway {
-        Some(window) => (
+            })?;
+        return Ok((
             Some((window.x, window.y)),
             (window.x, window.y, window.width, window.height),
-        ),
-        None => (
-            None,
-            crate::wayland::window_geometry(xid)
-                .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?,
-        ),
-    };
+        ));
+    }
+    let frame = crate::wayland::window_geometry(xid)
+        .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
+    Ok((None, frame))
+}
+
+/// Window-local centre of the token's observed element on a native Wayland
+/// toplevel, from live AT-SPI bounds and the window's current frame, so a
+/// window moved since the snapshot is not clicked at its old position.
+/// Rounded to the pixel that is clicked, and refused when that pixel is
+/// outside the window. Returns the frame it was checked against. Blocking.
+pub(crate) fn live_wayland_element_local_coords(
+    pid: u32,
+    token: &crate::atspi::TokenElement,
+    xid: u64,
+) -> anyhow::Result<((f64, f64), (i32, i32, u32, u32))> {
+    let (origin, frame) = wayland_target_frame(pid, xid)?;
+    let (wx, wy, ww, wh) = frame;
     let (bx, by, bw, bh) = crate::atspi::observed_token_bounds(pid, xid, token, origin)?;
     let lx = (f64::from(bx) + f64::from(bw) / 2.0 - f64::from(wx)).round();
     let ly = (f64::from(by) + f64::from(bh) / 2.0 - f64::from(wy)).round();
@@ -985,7 +989,7 @@ pub(crate) fn live_wayland_element_local_coords(
         }
         .into());
     }
-    Ok((lx, ly))
+    Ok(((lx, ly), frame))
 }
 
 pub(crate) fn element_screen_center(

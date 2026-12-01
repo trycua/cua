@@ -191,6 +191,21 @@ fn pointer_location() -> Result<(f64, f64), (HitRefusal, String)> {
         })
 }
 
+/// `Ok` while the real pointer is still where it was hit-tested.
+fn pointer_unmoved(tested: (f64, f64)) -> Result<(), (HitRefusal, String)> {
+    let now = pointer_location()?;
+    if (now.0 - tested.0).abs() > 0.0 || (now.1 - tested.1).abs() > 0.0 {
+        return Err((
+            HitRefusal::HitMismatch,
+            format!(
+                "the pointer moved from ({:.0},{:.0}) to ({:.0},{:.0}) during the hit test",
+                tested.0, tested.1, now.0, now.1
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// What the blocking part found.
 enum Outcome {
     Clicked(f64, f64),
@@ -252,8 +267,12 @@ fn run(
             // the hardware pointer instead: both must find the target.
             &mut |press| match hit_check::hit_at(&mut probe, &target, x, y)
                 .and_then(|()| pointer_location())
-                .and_then(|(px, py)| hit_check::hit_at(&mut probe, &target, px, py))
-            {
+                .and_then(|tested| {
+                    hit_check::hit_at(&mut probe, &target, tested.0, tested.1)?;
+                    // The hit test is a cross-process call: the pointer must
+                    // not have moved during it.
+                    pointer_unmoved(tested)
+                }) {
                 Ok(()) => Ok(()),
                 Err((refusal, detail)) => {
                     late = Some((press, refusal, detail));

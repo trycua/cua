@@ -828,8 +828,11 @@ unsafe fn invoke_path_in_background(
             let bound = require_live_menu_window(app, window_id);
             CFRelease(app as CFTypeRef);
             bound?;
-            records_tried = true;
-            if crate::input::skylight::post_window_key_records(pid, None, window_id) {
+            let posted = admission.admit(|| {
+                records_tried = true;
+                crate::input::skylight::post_window_key_records(pid, None, window_id)
+            })?;
+            if posted {
                 primed = true;
                 wait_until_enabled(target);
             }

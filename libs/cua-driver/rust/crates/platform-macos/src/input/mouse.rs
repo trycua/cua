@@ -157,7 +157,7 @@ pub fn click_at_xy_desktop(
     count: usize,
     button: &str,
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, count, button, &[], false)
+    click_at_xy_desktop_inner(prompt, x, y, count, button, &[], false, &|| Ok(()))
 }
 
 /// Global HID click with physical modifier transitions. The caller must guard
@@ -170,7 +170,7 @@ pub fn click_at_xy_desktop_with_modifiers(
     button: &str,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, false)
+    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, false, &|| Ok(()))
 }
 
 /// Global HID modifier click that restores the user's hardware cursor after
@@ -183,7 +183,7 @@ pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
     button: &str,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, true)
+    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, true, &|| Ok(()))
 }
 
 fn click_at_xy_desktop_inner(
@@ -194,6 +194,7 @@ fn click_at_xy_desktop_inner(
     button: &str,
     modifiers: &[&str],
     preserve_cursor: bool,
+    before_down: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, x, y)?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
@@ -251,6 +252,7 @@ fn click_at_xy_desktop_inner(
             dispatch_mouse_event(PostRoute::Hid, 0, &moved);
             std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
         }
+        before_down()?;
 
         for pair_index in 0..count.max(1) {
             let down = CGEvent::new_mouse_event(source.clone(), down_ty, point, btn)
@@ -369,13 +371,16 @@ pub fn scroll_wheel_desktop(
 ///
 /// This is intentionally narrower than the public desktop click path. It is
 /// used only by approved, bounded setup flows after an accessibility element
-/// has proven the exact target point and window.
+/// has proven the exact target point and window. `before_down` runs after the
+/// cursor warp settles, immediately before the mouse-down, and an error from it
+/// cancels the click.
 pub fn click_at_xy_desktop_preserving_cursor(
     prompt: PromptInput,
     x: f64,
     y: f64,
+    before_down: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, 1, "left", &[], true)
+    click_at_xy_desktop_inner(prompt, x, y, 1, "left", &[], true, before_down)
 }
 
 extern "C" {
@@ -2722,7 +2727,7 @@ mod tests {
                 },
             ),
             ("click_at_xy_desktop_preserving_cursor", |prompt| {
-                click_at_xy_desktop_preserving_cursor(prompt, 5.0, 5.0)
+                click_at_xy_desktop_preserving_cursor(prompt, 5.0, 5.0, &|| Ok(()))
             }),
             ("scroll_wheel_desktop", |prompt| {
                 scroll_wheel_desktop(prompt, 5.0, 5.0, -12, 0, 1)

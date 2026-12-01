@@ -267,7 +267,9 @@ export class MediaSession {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    // The Space must not keep a key held past this session.
+    // Input still queued goes out before the socket closes, and the Space
+    // must not keep a key held past this session.
+    this.flushInput();
     this.releaseHeldKeys();
     for (const off of this.detachInput.splice(0)) off();
     this.discardDecoder();

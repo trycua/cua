@@ -526,6 +526,19 @@ describe("MediaSession in the Electron shell (hardware decode, keys, scrolls, ti
     ]);
   });
 
+  it("sends input still queued when the session stops", () => {
+    const { socket, canvas, session } = start();
+    handshake(socket);
+    canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", code: "MetaLeft", metaKey: true }));
+    canvas.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", code: "MetaLeft" }));
+    session.stop();
+    const events = socket.of("interactive_input").flatMap((m) => m.payload!.events as Array<Record<string, unknown>>);
+    expect(events).toEqual([
+      { kind: "key", key: "meta", state: "down", modifiers: ["command"], repeat: false },
+      { kind: "key", key: "meta", state: "up", modifiers: [], repeat: false },
+    ]);
+  });
+
   it("sends a ⌘ chord whole from a Mac, whose key-up Chromium never fires", async () => {
     const { socket, canvas } = start({ wholeCommandChords: true });
     handshake(socket);

@@ -1327,6 +1327,11 @@ fn first_matching_window<E>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    use crate::windows::WindowSpaceView;
+    use core_foundation::{boolean::CFBoolean, number::CFNumber};
+
     /// The lookup takes the first candidate that is the target, releases
     /// every other one it read, and reads no further.
     #[test]
@@ -1339,7 +1344,7 @@ mod tests {
             .inspect(|_| {
                 read.set(read.get() + 1);
             });
-        let found = super::first_matching_window(
+        let found = first_matching_window(
             candidates,
             |&w| w == 42,
             |w| released.borrow_mut().push(w),
@@ -1348,7 +1353,7 @@ mod tests {
         assert_eq!(*released.borrow(), [7]);
         assert_eq!(read.get(), 3, "the candidate after the match is not read");
         let released = RefCell::new(Vec::new());
-        let none = super::first_matching_window(
+        let none = first_matching_window(
             [Some(1_u32), None, Some(2)].into_iter(),
             |&w| w == 42,
             |w| released.borrow_mut().push(w),
@@ -1356,11 +1361,6 @@ mod tests {
         assert_eq!(none, None);
         assert_eq!(*released.borrow(), [1, 2]);
     }
-
-    use super::*;
-
-    use crate::windows::WindowSpaceView;
-    use core_foundation::{boolean::CFBoolean, number::CFNumber};
 
     /// Window 70 is a child of window 7; 71 is a child of 70.
     fn parent_of(window: u32) -> Option<u32> {

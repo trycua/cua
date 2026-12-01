@@ -454,6 +454,13 @@ fn walk_tree_with_web_content(
             }
         }
 
+        // A query read spends `max_elements` on matching rows only, so a
+        // match past a long run of other rows is still reached within
+        // `timeout_ms` (#6270).
+        if let Some(q) = query {
+            budget.count_matches(q);
+        }
+
         // Walk each top-level child at depth 0.
         let shares = SiblingShares::reserve(&mut budget, false, walk_these.len());
         for (position, child) in walk_these.into_iter().enumerate() {
@@ -987,6 +994,7 @@ unsafe fn walk_element(
     } else {
         format_node_line(&node)
     };
+    budget.observe_row(&line);
     lines.push((depth, line));
     nodes.push(node);
     if collapse_here {

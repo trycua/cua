@@ -218,11 +218,11 @@ impl ViewOptions {
     /// when none is saved, while `full_output` and internal observation reads
     /// keep the platform cap.
     ///
-    /// A `query` read filters the walked rows afterwards, so a small node
-    /// budget would hide matches that sit past it (an Electron form field
-    /// after a long list read back as zero matches). The filter already keeps
-    /// the response small, so a query searches with at least the platform
-    /// cap.
+    /// On a `query` read the walkers count `max_elements` against matching
+    /// rows, not visited nodes (`WalkBudget::count_matches`), so a match far
+    /// past `max_elements` non-matching nodes is still found. An explicit
+    /// value caps the matches; without one a query takes the platform cap,
+    /// never the small model-facing default.
     pub fn max_elements(
         &self,
         args: &Value,
@@ -232,12 +232,7 @@ impl ViewOptions {
     ) -> usize {
         let has_query = has_query(args);
         if let Some(n) = args.get("max_elements").and_then(Value::as_u64) {
-            let n = n.max(1) as usize;
-            return if has_query {
-                n.max(limits.max_elements)
-            } else {
-                n
-            };
+            return n.max(1) as usize;
         }
         if has_query || self.full_output || observation_only {
             return limits.max_elements;
@@ -1420,11 +1415,18 @@ mod tests {
         );
     }
 
+    /// An explicit `max_elements` on a query read caps matching rows, which
+    /// the walkers count instead of visited nodes; an omitted one takes the
+    /// platform cap rather than the small model-facing default.
     #[test]
-    fn query_reads_search_past_a_small_node_budget() {
+    fn query_reads_cap_matches_not_nodes() {
         let o = opts(json!({}));
         assert_eq!(
             o.max_elements(&json!({"query": "Log"}), MAC, NONE_SAVED, false),
+            2000
+        );
+        assert_eq!(
+            o.max_elements(&json!({"query": "Log"}), MAC, SAVED, false),
             2000
         );
         assert_eq!(
@@ -1434,7 +1436,7 @@ mod tests {
                 NONE_SAVED,
                 false
             ),
-            2000
+            80
         );
         assert_eq!(
             o.max_elements(

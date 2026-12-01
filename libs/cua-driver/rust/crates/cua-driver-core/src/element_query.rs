@@ -54,10 +54,15 @@ pub fn publish_observations(
 /// A parsed `query`: lowercase alternatives, any one of which must occur in a
 /// row. Blank alternatives (`"a||b"`, a trailing `|`) are dropped; a query with
 /// no non-blank alternative is matched literally.
-struct Query(Vec<String>);
+///
+/// Walkers use it to count matching rows while they walk (see
+/// [`crate::walk_budget::WalkBudget::count_matches`]), so the same predicate
+/// bounds the walk and filters its tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query(Vec<String>);
 
 impl Query {
-    fn parse(query: &str) -> Self {
+    pub fn parse(query: &str) -> Self {
         let lower = query.to_lowercase();
         let alternatives: Vec<String> = lower
             .split('|')
@@ -72,7 +77,8 @@ impl Query {
         }
     }
 
-    fn matches(&self, line: &str) -> bool {
+    /// Whether `line` contains any alternative, ignoring case.
+    pub fn matches(&self, line: &str) -> bool {
         let line = line.to_lowercase();
         self.0.iter().any(|alt| line.contains(alt.as_str()))
     }

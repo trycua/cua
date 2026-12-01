@@ -484,6 +484,19 @@ fn pin_owner(
         .map(|(k, _)| k.clone())
 }
 
+fn win_ptrs(surfaces: &[DisplaySurface]) -> Vec<usize> {
+    surfaces.iter().map(|s| s.win_ptr).collect()
+}
+
+/// Whether a visible cursor sits on one of these displays, so showing the
+/// overlay for it puts pixels on screen.
+fn cursor_paints_on_a_display(
+    state: &RenderState,
+    mut displays: impl Iterator<Item = ScreenFrame>,
+) -> bool {
+    cursor_is_externally_visible(state) && displays.any(|frame| contains(frame, state.core.pos))
+}
+
 /// The first painting cursor the overlay can be shown for: one pinned to a
 /// live target, or a standalone one.
 fn showable_pin(
@@ -1306,9 +1319,7 @@ fn render_loop(
         if (ordered_in || may_be_ordered_in) && !has_pixels {
             OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
             may_be_ordered_in = false;
-            for surface in &surfaces {
-                dispatch_visibility(surface.win_ptr, false, None);
-            }
+            dispatch_visibility(win_ptrs(&surfaces), false, None);
         }
         // A pinned show waits until its target is in the window stack, and is
         // retried on every wake until AppKit confirms it.
@@ -1327,7 +1338,12 @@ fn render_loop(
                             map.cursors
                                 .iter()
                                 .rev()
-                                .filter(|(_, rs)| cursor_is_externally_visible(rs))
+                                .filter(|(_, rs)| {
+                                    cursor_paints_on_a_display(
+                                        rs,
+                                        surfaces.iter().map(|s| s.geometry.frame),
+                                    )
+                                })
                                 .map(|(k, rs)| (k.clone(), rs.core.pinned_wid))
                                 .collect()
                         })
@@ -1360,13 +1376,11 @@ fn render_loop(
                 requested,
                 repin_frames,
             ) {
-                for surface in &surfaces {
-                    MacZOrderEnforcer {
-                        win_ptr: surface.win_ptr,
-                        request,
-                    }
-                    .reassert(pinned_wid);
+                MacZOrderEnforcer {
+                    win_ptrs: win_ptrs(&surfaces),
+                    request,
                 }
+                .reassert(pinned_wid);
                 may_be_ordered_in = true;
                 repin_frames = 0;
             } else if raise_unpinned || show_pending {
@@ -1374,9 +1388,7 @@ fn render_loop(
                 // Raise the normal-level, click-through overlay without
                 // activating the driver so a later foreground application
                 // cannot cover a standalone session cursor.
-                for surface in &surfaces {
-                    dispatch_visibility(surface.win_ptr, true, request);
-                }
+                dispatch_visibility(win_ptrs(&surfaces), true, request);
                 may_be_ordered_in = true;
                 repin_frames = 0;
             } else if repin_frames >= 60 {
@@ -1498,7 +1510,9 @@ fn dispatch_set_layer_contents(layer_ptr: usize, tile: Option<PaintTile>) {
 }
 
 /// Change overlay visibility without activating the driver application.
-fn dispatch_visibility(win_ptr: usize, visible: bool, request: Option<u64>) {
+/// Order every overlay window in or out in one main-queue operation, so a
+/// show settles once for all displays.
+fn dispatch_visibility(win_ptrs: Vec<usize>, visible: bool, request: Option<u64>) {
     use std::ffi::c_void;
 
     #[link(name = "System", kind = "framework")]
@@ -1512,18 +1526,23 @@ fn dispatch_visibility(win_ptr: usize, visible: bool, request: Option<u64>) {
     }
 
     unsafe extern "C" fn visibility_cb(ctx: *mut c_void) {
-        let (win_ptr, visible, request) = *Box::from_raw(ctx as *mut (usize, bool, Option<u64>));
-        let win = win_ptr as *mut objc2::runtime::AnyObject;
+        let (win_ptrs, visible, request) =
+            *Box::from_raw(ctx as *mut (Vec<usize>, bool, Option<u64>));
+        for win_ptr in win_ptrs {
+            let win = win_ptr as *mut objc2::runtime::AnyObject;
+            if visible {
+                let _: () = objc2::msg_send![win, orderFrontRegardless];
+            } else {
+                let _: () =
+                    objc2::msg_send![win, orderOut: std::ptr::null::<objc2::runtime::AnyObject>()];
+            }
+        }
         if visible {
-            let _: () = objc2::msg_send![win, orderFrontRegardless];
             settle_show(request, true);
-        } else {
-            let _: () =
-                objc2::msg_send![win, orderOut: std::ptr::null::<objc2::runtime::AnyObject>()];
         }
     }
 
-    let payload = Box::new((win_ptr, visible, request));
+    let payload = Box::new((win_ptrs, visible, request));
     unsafe {
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(
@@ -1597,7 +1616,9 @@ fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
     windows
 }
 
-fn dispatch_pin_above(win_ptr: usize, target_wid: u64, request: Option<u64>) {
+/// Order every overlay window above `target_wid` in one main-queue
+/// operation, so a show settles once for all displays.
+fn dispatch_pin_above(win_ptrs: Vec<usize>, target_wid: u64, request: Option<u64>) {
     use std::ffi::c_void;
 
     #[link(name = "System", kind = "framework")]
@@ -1611,8 +1632,8 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64, request: Option<u64>) {
     }
 
     unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
-        let (win_ptr, target_wid, raise_front, request): (usize, u64, bool, Option<u64>) =
-            *Box::from_raw(ctx as *mut (usize, u64, bool, Option<u64>));
+        let (win_ptrs, target_wid, raise_front, request): (Vec<usize>, u64, bool, Option<u64>) =
+            *Box::from_raw(ctx as *mut (Vec<usize>, u64, bool, Option<u64>));
         // The target can close between the render thread's snapshot and this
         // callback; ordering against its stale number would still lift the
         // overlay above the user's front app.
@@ -1624,18 +1645,20 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64, request: Option<u64>) {
             settle_show(request, false);
             return;
         }
-        let win = win_ptr as *mut objc2::runtime::AnyObject;
-        // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
-        let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
+        for win_ptr in win_ptrs {
+            let win = win_ptr as *mut objc2::runtime::AnyObject;
+            // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
+            let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
 
-        // Tahoe can leave a normal-level transparent window behind an
-        // already-frontmost cross-process target even after the relative
-        // ordering request. `orderFrontRegardless` does not activate the
-        // driver app. Use it only when the exact target is already the
-        // frontmost visible normal window, so background browser actions do
-        // not put the overlay above the user's foreground app.
-        if raise_front {
-            let _: () = objc2::msg_send![win, orderFrontRegardless];
+            // Tahoe can leave a normal-level transparent window behind an
+            // already-frontmost cross-process target even after the relative
+            // ordering request. `orderFrontRegardless` does not activate the
+            // driver app. Use it only when the exact target is already the
+            // frontmost visible normal window, so background browser actions
+            // do not put the overlay above the user's foreground app.
+            if raise_front {
+                let _: () = objc2::msg_send![win, orderFrontRegardless];
+            }
         }
         settle_show(request, true);
     }
@@ -1651,7 +1674,7 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64, request: Option<u64>) {
     }
     let raise_front =
         target_is_frontmost_visible_window(target_wid, crate::apps::frontmost_pid(), &windows);
-    let payload = Box::new((win_ptr, target_wid, raise_front, request));
+    let payload = Box::new((win_ptrs, target_wid, raise_front, request));
     unsafe {
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(
@@ -1674,7 +1697,7 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64, request: Option<u64>) {
 /// raise the overlay once in the render loop, while this enforcer remains
 /// responsible only for target-relative ordering.
 struct MacZOrderEnforcer {
-    win_ptr: usize,
+    win_ptrs: Vec<usize>,
     /// The show request this ordering settles; `None` for a repin.
     request: Option<u64>,
 }
@@ -1682,7 +1705,7 @@ struct MacZOrderEnforcer {
 impl ZOrderEnforcer for MacZOrderEnforcer {
     fn reassert(&self, target: Option<u64>) {
         if let Some(wid) = target {
-            dispatch_pin_above(self.win_ptr, wid, self.request);
+            dispatch_pin_above(self.win_ptrs.clone(), wid, self.request);
         }
         // target = None → no-op; see struct doc comment.
     }
@@ -2313,6 +2336,32 @@ mod tests {
 
         map.cursors.get_mut("sessB").unwrap().core.placed = false;
         assert_eq!(pin_owner(&map, Some(a), None), None);
+    }
+
+    #[test]
+    fn only_a_cursor_on_a_display_can_take_over_a_show() {
+        let main = ScreenFrame::new(0.0, 0.0, 400.0, 300.0);
+        let left = ScreenFrame::new(-400.0, 0.0, 400.0, 300.0);
+        let mut map = empty_map();
+        placed(&mut map, "sessA");
+        assert!(cursor_paints_on_a_display(
+            &map.cursors["sessA"],
+            [main].into_iter()
+        ));
+        map.cursors.get_mut("sessA").unwrap().core.pos = (-200.0, 30.0);
+        assert!(!cursor_paints_on_a_display(
+            &map.cursors["sessA"],
+            [main].into_iter()
+        ));
+        assert!(cursor_paints_on_a_display(
+            &map.cursors["sessA"],
+            [main, left].into_iter()
+        ));
+        map.cursors.get_mut("sessA").unwrap().core.pos = (-2000.0, 30.0);
+        assert!(!cursor_paints_on_a_display(
+            &map.cursors["sessA"],
+            [main, left].into_iter()
+        ));
     }
 
     #[test]

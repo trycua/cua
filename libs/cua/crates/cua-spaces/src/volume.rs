@@ -113,7 +113,8 @@ impl VolumeAttachment {
             })
             .await;
         if let Some(t) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), t).await;
+            t.abort();
+            let _ = t.await;
         }
         r.map(|_| ())
             .map_err(|e| Error::from(cua_spacesd_client::Error::from(e)))

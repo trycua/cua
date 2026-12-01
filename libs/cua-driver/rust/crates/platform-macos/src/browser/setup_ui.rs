@@ -1642,8 +1642,11 @@ impl SetupUiHandle {
         pid: i32,
         window_id: u32,
     ) -> Result<Option<bool>, BrowserRefusal> {
-        if let Some((window, tab)) = self.dia_tab.take() {
+        // The tab id stays on the handle until the close succeeds, so rollback
+        // keeps proving that exact tab and cleanup can retry the close.
+        if let Some((window, tab)) = self.dia_tab.clone() {
             if close_dia_tab(&window, &tab) {
+                self.dia_tab = None;
                 return Ok(Some(true));
             }
             return Err(self.abort(

@@ -204,12 +204,7 @@ impl Tool for DebugWindowInfoTool {
             }
 
             // ── Build per-window JSON
-            // Single source of truth: the `crate::input` helpers the input
-            // router itself calls, so this diagnostic can never disagree with
-            // the routing it claims to explain. (CUA-543 follow-up: it did — on
-            // Windows 10's classic Notepad `exe_xaml_match` was true from an
-            // exe-name-only match while the same payload reported
-            // `xaml_class_match: false`.)
+            // Use the router's own helpers so this report matches its routing.
             let windows_json: Vec<serde_json::Value> = ctx.hwnds.iter()
                 .map(|&h| {
                     let hwnd = HWND(h as *mut _);
@@ -262,9 +257,6 @@ impl Tool for DebugWindowInfoTool {
                 },
                 "windows": windows_json,
                 "focused_element": focused_info,
-                // Ground truth: the predicate the input router actually calls,
-                // re-evaluated per window. Derived, never a second
-                // hand-maintained list.
                 "xaml_routing_recommended": ctx.hwnds.iter()
                     .any(|&h| crate::input::is_xaml_host_hwnd(h as u64)),
             })

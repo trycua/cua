@@ -48,16 +48,11 @@ use cua_driver_core::type_pacing;
 //      independent evidence supports XAML (packaged image path, or a descendant
 //      XAML host class).
 //
-// Signal 2 used to be treated as sufficient on its own ("the more reliable of
-// the two"), which misfires on Windows 10: `C:\Windows\System32\notepad.exe`
-// there is the classic Win32 Notepad — top-level class `Notepad`, `Edit` child
-// control, menu bar, no XAML anywhere — while Windows 11 ships a WinUI3 Notepad
-// under the same basename from `...\WindowsApps\`. Both keep the legacy
-// `Notepad` window class, so for that basename the .exe name is a HINT, never a
-// verdict; the CUA-543 diagnostic comparison only ever covered the Win 11 build.
-// Signal 1 also only looked at the top-level class, which misses WinUI3 apps
-// hosted inside a plain Win32 frame (they nest the composition bridge as a
-// child HWND) — hence the descendant probe used by signal 3.
+// Cross-session `GetClassNameW` can return nothing, and both Notepads keep the
+// legacy `Notepad` class, so the class check alone misses modern Notepad. The
+// basename alone is wrong too: Windows 10's `C:\Windows\System32\notepad.exe`
+// is classic Win32, while Windows 11 runs a XAML Notepad of the same name from
+// `...\WindowsApps\`.
 
 /// Window classes that identify a XAML / WinUI3 / UWP host. Matched against the
 /// top-level class first, then (for ambiguous basenames) against descendants.
@@ -236,19 +231,19 @@ fn foreign_foreground_error(actual: HWND, detail: &str) -> anyhow::Error {
 /// mechanism). See module docs + CUA-543 for the routing rationale.
 pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
     let h = HWND(hwnd as *mut _);
-    if class_name(h).as_deref().map(is_xaml_host_class).unwrap_or(false) {
+    if class_name(h)
+        .as_deref()
+        .map(is_xaml_host_class)
+        .unwrap_or(false)
+    {
         return true;
     }
-    match owning_exe_basename(h).as_deref() {
-        // Unambiguous UWP / packaged host process: the basename is enough.
-        Some(exe) if exe_basename_is_xaml_host(exe) => true,
-        // Ambiguous basename (`notepad.exe`): the name is only a hint, require
-        // independent evidence before routing away from PostMessage.
-        Some(exe) if exe_basename_is_ambiguous_xaml_host(exe) => {
-            xaml_host_evidence(hwnd, owning_exe_path(h).as_deref())
-        }
-        _ => false,
-    }
+    let Some(path) = owning_exe_path(h) else {
+        return false;
+    };
+    let exe = exe_basename_of(&path);
+    exe_basename_is_xaml_host(&exe)
+        || (exe_basename_is_ambiguous_xaml_host(&exe) && xaml_host_evidence(hwnd, Some(&path)))
 }
 
 const KEY_DELAY_MS: u64 = 4;
@@ -1774,13 +1769,21 @@ mod xaml_host_detection_tests {
             r"c:\program files\windowsapps\microsoft.windowscalculator_11.0_x64__8wekyb3d8bbwe\calculatorapp.exe"
         ));
         assert!(!is_packaged_exe_path(r"C:\Windows\System32\notepad.exe"));
-        assert!(!is_packaged_exe_path(r"C:\Program Files\Notepad++\notepad++.exe"));
+        assert!(!is_packaged_exe_path(
+            r"C:\Program Files\Notepad++\notepad++.exe"
+        ));
     }
 
     #[test]
     fn basename_extraction_handles_both_separators_and_case() {
-        assert_eq!(exe_basename_of(r"C:\Windows\System32\Notepad.EXE"), "notepad.exe");
-        assert_eq!(exe_basename_of("C:/Windows/System32/notepad.exe"), "notepad.exe");
+        assert_eq!(
+            exe_basename_of(r"C:\Windows\System32\Notepad.EXE"),
+            "notepad.exe"
+        );
+        assert_eq!(
+            exe_basename_of("C:/Windows/System32/notepad.exe"),
+            "notepad.exe"
+        );
         assert_eq!(exe_basename_of("notepad.exe"), "notepad.exe");
     }
 
@@ -1795,7 +1798,13 @@ mod xaml_host_detection_tests {
             assert!(is_xaml_host_class(cls), "{cls}");
         }
         // Classic Win32 top-level classes / child controls must NOT match.
-        for cls in ["Notepad", "Edit", "msctls_statusbar32", "MSPaintApp", "Shell_TrayWnd"] {
+        for cls in [
+            "Notepad",
+            "Edit",
+            "msctls_statusbar32",
+            "MSPaintApp",
+            "Shell_TrayWnd",
+        ] {
             assert!(!is_xaml_host_class(cls), "{cls}");
         }
     }

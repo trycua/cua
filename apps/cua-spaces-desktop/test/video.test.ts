@@ -6,7 +6,7 @@
 // and its report math (video-report.ts), with the SwiftUI harness's
 // definitions (fps is presented frames per second over the window).
 import { describe, expect, it } from "vitest";
-import { LINUX_DECODE_FEATURES, applyVideoDecodeSwitches, videoDecodeSwitches } from "../src/gpu";
+import { LINUX_DECODE_FEATURES, applyGpuSwitches, applyVideoDecodeSwitches, isGpuFailure, safeGpuMode, videoDecodeSwitches } from "../src/gpu";
 import { countsVideo, videoBenchEnv } from "../src/video-bench";
 import { distribution, percentile, streamReport, videoReport, type StatsSnapshot } from "../src/video-report";
 
@@ -32,6 +32,43 @@ describe("hardware video decode", () => {
     const added: [string, string?][] = [];
     applyVideoDecodeSwitches({ getSwitchValue: () => "", appendSwitch: (n, v) => void added.push([n, v]) }, "linux", {});
     expect(added).toEqual([["enable-features", LINUX_DECODE_FEATURES.join(",")]]);
+  });
+});
+
+describe("safe GPU mode (#6113)", () => {
+  const failure = { chrome: "152.0.7977.167", reason: "launch-failed", at: "2026-12-01T00:00:00.000Z" };
+
+  it("counts only a failed GPU process, not a quit, a kill or another child", () => {
+    for (const reason of ["crashed", "oom", "launch-failed", "integrity-failure"]) expect(isGpuFailure({ type: "GPU", reason })).toBe(true);
+    for (const reason of ["clean-exit", "killed", "abnormal-exit"]) expect(isGpuFailure({ type: "GPU", reason })).toBe(false);
+    expect(isGpuFailure({ type: "Utility", reason: "crashed" })).toBe(false);
+  });
+
+  it("starts Linux with the GPU off after a GPU failure under the same Chromium, and retries after an update", () => {
+    expect(safeGpuMode("linux", {}, undefined, failure.chrome)).toBe(false);
+    expect(safeGpuMode("linux", {}, failure, failure.chrome)).toBe(true);
+    expect(safeGpuMode("linux", {}, failure, "153.0.0.0")).toBe(false);
+    expect(safeGpuMode("darwin", {}, failure, failure.chrome)).toBe(false);
+    expect(safeGpuMode("win32", {}, failure, failure.chrome)).toBe(false);
+  });
+
+  it("follows CUA_SPACES_GPU over the recorded failure", () => {
+    expect(safeGpuMode("linux", { CUA_SPACES_GPU: "on" }, failure, failure.chrome)).toBe(false);
+    expect(safeGpuMode("linux", { CUA_SPACES_GPU: "off" }, undefined, failure.chrome)).toBe(true);
+  });
+
+  it("turns the GPU, its sandbox and hardware decode off, and leaves a normal launch alone", () => {
+    const run = (safe: boolean) => {
+      const added: [string, string?][] = [];
+      applyGpuSwitches({ getSwitchValue: () => "", appendSwitch: (n, v) => void added.push([n, v]) }, "linux", {}, safe);
+      return added;
+    };
+    expect(run(true)).toEqual([
+      ["disable-gpu", undefined],
+      ["disable-gpu-sandbox", undefined],
+      ["disable-accelerated-video-decode", undefined],
+    ]);
+    expect(run(false)).toEqual([["enable-features", LINUX_DECODE_FEATURES.join(",")]]);
   });
 });
 

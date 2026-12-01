@@ -269,7 +269,6 @@ export class MediaSession {
     }
     // The Space must not keep a key held past this session.
     this.releaseHeldKeys();
-    this.flushInput();
     for (const off of this.detachInput.splice(0)) off();
     this.discardDecoder();
     this.audioPlayer?.close();
@@ -794,9 +793,18 @@ export class MediaSession {
     });
   }
 
-  /** Sends the key-up of every key this viewer pressed and has not released. */
+  /** Sends the key-up of every key this viewer pressed and has not released,
+   * each in a batch of its own after the input already queued: a guest stops
+   * a batch at its first failed event (a key it can't map), and that must not
+   * keep the other keys held. */
   private releaseHeldKeys(): void {
-    for (const event of this.heldKeys.releaseAll()) this.queueInput(event);
+    const releases = this.heldKeys.releaseAll();
+    if (releases.length === 0) return;
+    this.flushInput();
+    for (const event of releases) {
+      this.queueInput(event);
+      this.flushInput();
+    }
   }
 }
 

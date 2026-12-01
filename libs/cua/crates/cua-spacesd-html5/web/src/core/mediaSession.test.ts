@@ -498,11 +498,20 @@ describe("MediaSession in the Electron shell (hardware decode, keys, scrolls, ti
     canvas.dispatchEvent(new FocusEvent("blur"));
     canvas.dispatchEvent(new FocusEvent("blur"));
     await Promise.resolve();
-    const events = socket.of("interactive_input").flatMap((m) => m.payload!.events as Array<Record<string, unknown>>);
-    expect(events.slice(4)).toEqual([
-      { kind: "key", key: "n", state: "up", modifiers: [], repeat: false },
-      { kind: "key", key: "meta", state: "up", modifiers: [], repeat: false },
+    // The presses first, then each release in a batch of its own: a guest
+    // that can't map one key still gets the others' releases.
+    const batches = socket.of("interactive_input").map((m) => m.payload!.events as Array<Record<string, unknown>>);
+    expect(batches.flat().slice(0, 4).map((e) => [e.key, e.state])).toEqual([
+      ["meta", "down"],
+      ["n", "down"],
+      ["shift", "down"],
+      ["shift", "up"],
     ]);
+    expect(batches.slice(-2)).toEqual([
+      [{ kind: "key", key: "n", state: "up", modifiers: [], repeat: false }],
+      [{ kind: "key", key: "meta", state: "up", modifiers: [], repeat: false }],
+    ]);
+    expect(batches.flat()).toHaveLength(6);
   });
 
   it("releases the keys it pressed when the session stops", () => {

@@ -1297,19 +1297,29 @@ pub(super) async fn run_in_background(
 
 /// Mark `result` of a call whose opened menu could not be confirmed closed,
 /// whatever it reports otherwise: the menu may still take the next input.
+/// The warning leads the first text block, which a successful action's
+/// public result carries as its summary; a refusal also gets
+/// `menu_may_be_open`, which `hotkey` reads before falling back to keys.
 fn warn_menu_may_be_open(result: &mut ToolResult, top: &str) {
-    result.content.insert(
-        0,
-        cua_driver_core::protocol::Content::text(format!(
-            "The {top} menu this call opened may still be open: press escape on the window \
-             before other input."
-        )),
+    let warning = format!(
+        "The {top} menu this call opened may still be open: press escape on the window before \
+         other input."
     );
-    let data = result
-        .structured_content
-        .get_or_insert_with(|| serde_json::json!({}));
-    if data.is_object() {
-        data["menu_may_be_open"] = serde_json::json!(true);
+    match result.content.first_mut() {
+        Some(cua_driver_core::protocol::Content::Text { text, .. }) => {
+            *text = format!("{warning} {text}");
+        }
+        _ => result
+            .content
+            .insert(0, cua_driver_core::protocol::Content::text(warning)),
+    }
+    if result.action_record.is_none() {
+        let data = result
+            .structured_content
+            .get_or_insert_with(|| serde_json::json!({}));
+        if data.is_object() {
+            data["menu_may_be_open"] = serde_json::json!(true);
+        }
     }
 }
 
@@ -1531,22 +1541,35 @@ mod tests {
 
     #[test]
     fn a_menu_left_open_is_flagged_on_every_result() {
+        let leads_with_warning = |result: &ToolResult, rest: &str| {
+            let first = serde_json::to_value(&result.content[0]).unwrap();
+            let text = first["text"].as_str().unwrap();
+            assert!(text.starts_with("The Window menu this call opened may still be open"));
+            assert!(text.contains(rest), "{text}");
+        };
         for mut result in [
             background_unavailable("invoke_menu: path segment 2 is disabled".into()),
             refusal("invoke_menu: failed".into()),
-            ToolResult::text("Saved"),
         ] {
             warn_menu_may_be_open(&mut result, "Window");
             assert_eq!(
                 result.structured_content.as_ref().unwrap()["menu_may_be_open"],
                 true
             );
-            let first = serde_json::to_value(&result.content[0]).unwrap();
-            assert!(first["text"]
-                .as_str()
-                .unwrap()
-                .contains("The Window menu this call opened may still be open"));
+            leads_with_warning(&result, "invoke_menu:");
         }
+        // A success: the public result is rebuilt from the action record and
+        // carries only the first text block, so the outcome and the warning
+        // share it.
+        let mut saved = background_success(
+            "Saved the document.".into(),
+            ActionEffect::Confirmed,
+            ActionTransport::MacosAppleEvent,
+            "The app's scripting interface reported the document saved",
+        );
+        warn_menu_may_be_open(&mut saved, "Window");
+        assert_eq!(saved.content.len(), 1);
+        leads_with_warning(&saved, "Saved the document.");
     }
 
     #[test]

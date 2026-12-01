@@ -501,9 +501,7 @@ mod tests {
         // #6386: `launch_app` never elevates, so the guide must give the route.
         let permissions = guide_for("permissions", Platform::Windows).unwrap().text;
         assert!(permissions.contains("### Programs that need administrator rights"));
-        assert!(
-            permissions.contains("`launch_app` never starts a program with administrator rights")
-        );
+        assert!(permissions.contains("`launch_app` never requests administrator rights"));
         assert!(permissions.contains("Start-Process \"C:\\path\\to\\program.exe\" -Verb RunAs"));
         assert!(permissions.contains("Ask the user first"));
         assert!(permissions.contains("`integrity_level: \"High\"`"));

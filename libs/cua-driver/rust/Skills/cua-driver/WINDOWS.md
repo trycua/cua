@@ -484,13 +484,12 @@ your prior tool calls earned.
 
 ### Programs that need administrator rights
 
-`launch_app` never starts a program with administrator rights, and has no
-option to. When the Driver itself is elevated, it launches with a
-standard-user token so the app does not inherit administrator rights
-(#3607). A program that needs them, such as the uninstaller of a
-per-machine install, then fails to start or starts and refuses to
-continue (for example: "This installation can only be uninstalled by a
-user with administrative privileges.").
+`launch_app` never requests administrator rights, and has no option to.
+When the Driver itself is elevated, it launches with a standard-user token
+so the app does not inherit administrator rights (#3607). A program that
+checks for them itself, such as the uninstaller of a per-machine install,
+then starts and refuses to continue (for example: "This installation can
+only be uninstalled by a user with administrative privileges.").
 
 The Driver cannot start such a program for you. The route is:
 

@@ -76,7 +76,7 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> 
 }
 
 /// [`press_key`], with `may_send` checked once the key code is resolved and
-/// both events are built, immediately before key-down. `Ok(false)` when it refused and nothing was
+/// key-down is built and prepared for posting, immediately before it goes out. `Ok(false)` when it refused and nothing was
 /// sent; once key-down is out, key-up always follows.
 pub fn press_key_while(
     pid: i32,
@@ -102,10 +102,11 @@ pub fn press_key_while(
         key_event(down.0, down.1, down.2)?,
         key_event(up.0, up.1, up.2)?,
     );
+    let submit_down = prepare_keyboard_event(pid, &down);
     if !may_send() {
         return Ok(false);
     }
-    post_keyboard_event(pid, &down);
+    submit_down();
     key_gap_sleep();
     post_keyboard_event(pid, &up);
     Ok(true)
@@ -246,8 +247,8 @@ pub fn type_text_with_delay(pid: i32, text: &str, inter_char_delay_ms: u64) -> a
 }
 
 /// [`type_text_with_delay`] that asks `may_send` before every key press (each
-/// batched chunk, or each paced character), once its events are built, and
-/// stops at the first `false`.
+/// batched chunk, or each paced character), once its key-down is built and
+/// prepared for posting, and stops at the first `false`.
 /// Returns how many characters were sent.
 pub fn type_text_while(
     pid: i32,
@@ -270,10 +271,11 @@ pub fn type_text_while(
                     (down, up, 1)
                 }
             };
+            let submit_down = prepare_keyboard_event(pid, &down);
             if !may_send() {
                 return Ok(sent);
             }
-            post_keyboard_event(pid, &down);
+            submit_down();
             key_gap_sleep();
             post_keyboard_event(pid, &up);
             key_gap_sleep();
@@ -284,10 +286,11 @@ pub fn type_text_while(
 
     for ch in text.chars() {
         let (down, up) = char_key_events(&source, ch)?;
+        let submit_down = prepare_keyboard_event(pid, &down);
         if !may_send() {
             return Ok(sent);
         }
-        post_keyboard_event(pid, &down);
+        submit_down();
         key_gap_sleep();
         post_keyboard_event(pid, &up);
         // Additional inter-character delay on top of the internal key gap.
@@ -822,10 +825,19 @@ fn physical_key_for_char(ch: char) -> Option<(u16, bool)> {
 /// Post a keyboard event to `pid` via SLEventPostToPid (with auth message for
 /// Chromium/Electron support) or fall back to CGEvent::post_to_pid.
 pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
+    prepare_keyboard_event(pid, event)();
+}
+
+/// [`post_keyboard_event`] split in two: the transport is prepared now, and
+/// the returned closure only submits, so a check made just before calling it
+/// is the last thing before the post.
+fn prepare_keyboard_event(pid: i32, event: &CGEvent) -> impl FnOnce() + '_ {
     let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
     // attachAuthMessage = true: required for Chromium keyboard on macOS 14+.
-    if !crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, true) {
-        event.post_to_pid(pid as libc::pid_t);
+    let post = crate::input::skylight::prepare_post_to_pid(pid as libc::pid_t, event_ptr, true);
+    move || match post {
+        Some(post) => unsafe { post(pid as libc::pid_t, event_ptr) },
+        None => event.post_to_pid(pid as libc::pid_t),
     }
 }
 

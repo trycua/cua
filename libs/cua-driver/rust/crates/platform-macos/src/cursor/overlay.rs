@@ -1238,7 +1238,7 @@ fn render_loop(
         // display, and ordering the windows in follows it.
         let pin_changed = pinned_wid != last_pinned;
         last_pinned = pinned_wid;
-        if has_pixels && (frame_tick_needed || had_msg || refit) {
+        if became_visible || (has_pixels && (frame_tick_needed || had_msg || refit)) {
             repin_frames += 1;
             let requested = REPIN_REQUESTED.swap(false, Ordering::AcqRel);
             if should_repin(

@@ -19,7 +19,10 @@
 //! entirely: terminals expose `AXTextArea` for their grid but the
 //! `AXSelectedText` write never reaches the pty, so the tool would
 //! report success while the shell sees nothing. We go straight to
-//! CGEvent key-event synthesis (`path: "key_events"`).
+//! CGEvent key-event synthesis (`path: "key_events"`). kitty is the
+//! exception in the background: it drops key events while it has no key
+//! window but commits an `AXValue` write to the pty, so plain text goes
+//! there (`path: "ax"`, see [`crate::terminal::AX_VALUE_INPUT_BUNDLE_IDS`]).
 //!
 //! Pass `delay_ms` when you explicitly need per-character pacing
 //! (e.g., to trigger live-search debounce handlers).
@@ -896,6 +899,9 @@ const UNCHANGED_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(
 
 const DELIVERY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const DELIVERY_DRAIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+/// How long kitty's echo of an AXValue insert is awaited. Only a focused
+/// kitty shows it, so the wait is short.
+const AX_VALUE_ECHO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Keyboard-rung policy for one window-addressed background insert, decided
 /// once by the pure exact-target core before any input is posted.
@@ -1546,6 +1552,18 @@ fn type_text_blocking(
     is_terminal_target: bool,
     route: KeyboardRoute,
 ) -> anyhow::Result<TypeTextDelivery> {
+    // kitty takes background plain text as an AXValue write, which needs no
+    // key window, so it goes before the key-window scope below. Only a write
+    // AX refused outright continues to the key route.
+    if is_terminal_target
+        && !route.delivery_mode.is_foreground()
+        && crate::terminal::takes_ax_value_input(&bundle_id_of(pid), text)
+    {
+        let view = unsafe { kitty_text_view(pid, element_ptr_and_idx, route.window_id) };
+        if let KittyDelivery::Ax(outcome) = kitty_delivery(view.as_ref(), text) {
+            return Ok(TypeTextDelivery::Typed(outcome));
+        }
+    }
     // A window-addressed background insert first makes that window the app's
     // key window, proven by re-reading the app's focused window, BEFORE the
     // focused element is read or any key is posted. Unconfirmed: refuse
@@ -1600,9 +1618,10 @@ fn type_text_in_key_window(
     // An unreadable value is not evidence that the field is empty — and for a
     // window-addressed request it must come from the exact target window,
     // never a same-process sibling.
-    // A background terminal insert has no semantic AX rung: when the
-    // exact-target decision restricted this request to semantic-only, there is
-    // nothing safe to run, and an over-budget synthesis cannot start. Both
+    // A background terminal insert has no semantic AX rung here (kitty's
+    // AXValue write already ran in `type_text_blocking`): when the
+    // exact-target decision restricted this request to semantic-only, there
+    // is nothing safe to run, and an over-budget synthesis cannot start. Both
     // refusals need no read of the target, so they come before any AX call.
     if is_terminal_target && !delivery_mode.is_foreground() {
         if let BackgroundKeyboardPolicy::SemanticOnly(refusal) = &keyboard_policy {
@@ -2079,6 +2098,186 @@ fn type_text_in_key_window(
     }))
 }
 
+/// The text view an `AXValue` insert writes to.
+trait AxTextView {
+    fn value(&self) -> Option<String>;
+    fn set_value(&self, text: &str) -> crate::ax::bindings::AXError;
+}
+
+/// A retained (or borrowed) AX element, released on drop when owned.
+struct AxElement {
+    element: AXUIElementRef,
+    owns: bool,
+}
+
+impl AxTextView for AxElement {
+    fn value(&self) -> Option<String> {
+        unsafe { copy_string_attr(self.element, "AXValue") }
+    }
+
+    fn set_value(&self, text: &str) -> crate::ax::bindings::AXError {
+        unsafe { set_string_attr(self.element, "AXValue", text) }
+    }
+}
+
+impl Drop for AxElement {
+    fn drop(&mut self) {
+        if self.owns {
+            unsafe { CFRelease(self.element as _) };
+        }
+    }
+}
+
+/// How background text for kitty goes in.
+enum KittyDelivery {
+    /// The `AXValue` write was sent, or may have been: never follow it with
+    /// keys, which would type the text twice.
+    Ax(TypeTextOutcome),
+    /// No text view, or AX refused the write before kitty could apply it.
+    Keys,
+}
+
+/// Background text for kitty: an `AXValue` write on its text view, which
+/// kitty commits to the pty as typed text with no key window. Only a write
+/// AX refused outright falls back to keys; an error that could follow an
+/// applied write (a messaging timeout) reports the text as unverified.
+fn kitty_delivery(view: Option<&impl AxTextView>, text: &str) -> KittyDelivery {
+    let Some(view) = view else {
+        return KittyDelivery::Keys;
+    };
+    let before = view.value();
+    let err = view.set_value(text);
+    if ax_value_write_refused(err) {
+        return KittyDelivery::Keys;
+    }
+    // Only a completed write over a readable line can be confirmed: after an
+    // indeterminate error, or from a blank line, kitty gaining focus can
+    // expose a line that already held the text, so no read-back is awaited.
+    let confirmable = err == crate::ax::bindings::kAXErrorSuccess
+        && before.as_deref().is_some_and(|before| !before.is_empty());
+    let deadline = std::time::Instant::now() + AX_VALUE_ECHO_TIMEOUT;
+    let landed = confirmable
+        && loop {
+            let after = view.value();
+            if ax_value_insert_landed(before.as_deref(), after.as_deref(), text) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(DELIVERY_DRAIN_POLL_INTERVAL);
+        };
+    KittyDelivery::Ax(TypeTextOutcome {
+        detail: " via AXValue (kitty commits it to the terminal as typed text)".to_string(),
+        path: PATH_AX,
+        verified: landed,
+        delivered_chars: landed.then(|| text.chars().count()),
+    })
+}
+
+/// Whether AX refused an attribute write before the app could apply it.
+fn ax_value_write_refused(err: crate::ax::bindings::AXError) -> bool {
+    use crate::ax::bindings::{
+        kAXErrorAPIDisabled, kAXErrorAttributeUnsupported, kAXErrorIllegalArgument,
+        kAXErrorInvalidUIElement,
+    };
+    [
+        kAXErrorAttributeUnsupported,
+        kAXErrorIllegalArgument,
+        kAXErrorInvalidUIElement,
+        kAXErrorAPIDisabled,
+    ]
+    .contains(&err)
+}
+
+/// kitty's `AXValue` is the text around its cursor, and only while kitty is
+/// focused: the insert landed when that text, readable before the write, now
+/// holds one more copy of it. A blank value before proves nothing, since
+/// kitty gaining focus can expose a line that already held the text.
+fn ax_value_insert_landed(before: Option<&str>, after: Option<&str>, text: &str) -> bool {
+    let (Some(before), Some(after)) = (before, after) else {
+        return false;
+    };
+    !before.is_empty() && after.matches(text).count() > before.matches(text).count()
+}
+
+/// kitty's text view in `window_id`: the addressed element, the window's
+/// focused element, else the window's first `AXTextArea`, since kitty reports
+/// no focused element while it is not active.
+unsafe fn kitty_text_view(
+    pid: i32,
+    element_ptr_and_idx: Option<(usize, Option<usize>)>,
+    window_id: Option<u32>,
+) -> Option<AxElement> {
+    use crate::ax::bindings::{
+        ax_get_window_id, copy_ax_windows_including, copy_children, AXUIElementCreateApplication,
+    };
+
+    let owned = |element| AxElement {
+        element,
+        owns: true,
+    };
+    if let Some((ptr, _)) = element_ptr_and_idx {
+        return Some(AxElement {
+            element: ptr as AXUIElementRef,
+            owns: false,
+        });
+    }
+    if window_id.is_none() {
+        if let Some(element) = focused_element_of_pid(pid) {
+            return Some(owned(element));
+        }
+    }
+    let window_id = window_id.or_else(|| app_window_id(pid))?;
+    let is_text_area = |element: AXUIElementRef| {
+        copy_string_attr(element, "AXRole").as_deref() == Some("AXTextArea")
+    };
+    if let Some(element) = crate::ax::exact_target::focused_element_in_window(pid, window_id) {
+        if is_text_area(element) {
+            return Some(owned(element));
+        }
+        CFRelease(element as _);
+    }
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        return None;
+    }
+    let windows = copy_ax_windows_including(app, pid, window_id);
+    CFRelease(app as _);
+    let mut found = None;
+    for window in windows {
+        if found.is_none() && ax_get_window_id(window) == Some(window_id) {
+            for child in copy_children(window) {
+                if found.is_none() && is_text_area(child) {
+                    found = Some(child);
+                } else {
+                    CFRelease(child as _);
+                }
+            }
+        }
+        CFRelease(window as _);
+    }
+    found.map(owned)
+}
+
+/// `pid`'s focused window, else its main window: an app that is not active
+/// reports no focused element but still names these windows.
+unsafe fn app_window_id(pid: i32) -> Option<u32> {
+    use crate::ax::bindings::{ax_get_window_id, copy_element_attr, AXUIElementCreateApplication};
+
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        return None;
+    }
+    let window = copy_element_attr(app, "AXFocusedWindow")
+        .or_else(|| copy_element_attr(app, "AXMainWindow"));
+    CFRelease(app as _);
+    let window = window?;
+    let window_id = ax_get_window_id(window);
+    CFRelease(window as _);
+    window_id
+}
+
 /// Whether a focused element takes typed text: a text role, or any element
 /// that exposes a text selection (custom text views do).
 ///
@@ -2251,6 +2450,148 @@ fn no_focused_text_input_refusal(
 
 #[cfg(test)]
 mod tests {
+    /// A kitty text view whose `AXValue` writes return `err`. It reads
+    /// `before` (blank, as an unfocused kitty reads) until written to, then
+    /// `after`.
+    struct FakeView {
+        err: crate::ax::bindings::AXError,
+        before: &'static str,
+        after: &'static str,
+        writes: std::cell::Cell<usize>,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl super::AxTextView for FakeView {
+        fn value(&self) -> Option<String> {
+            self.reads.set(self.reads.get() + 1);
+            let written = self.writes.get() > 0;
+            Some(if written { self.after } else { self.before }.to_string())
+        }
+
+        fn set_value(&self, _: &str) -> crate::ax::bindings::AXError {
+            self.writes.set(self.writes.get() + 1);
+            self.err
+        }
+    }
+
+    fn fake(err: crate::ax::bindings::AXError) -> FakeView {
+        FakeView {
+            err,
+            before: "",
+            after: "",
+            writes: Default::default(),
+            reads: Default::default(),
+        }
+    }
+
+    /// A completed write is verified once kitty's readable line gains the
+    /// text. A line that only became readable proves nothing, and after an
+    /// indeterminate error no read-back counts: kitty gaining focus can expose
+    /// a line that already held the text.
+    #[test]
+    fn only_a_completed_kitty_write_is_verified_from_its_read_back() {
+        use super::{kitty_delivery, KittyDelivery};
+        use crate::ax::bindings::{kAXErrorFailure, kAXErrorSuccess};
+        const CANNOT_COMPLETE: crate::ax::bindings::AXError = -25204;
+        let shown = |err, before| FakeView {
+            before,
+            after: "❯ git status",
+            ..fake(err)
+        };
+        let view = shown(kAXErrorSuccess, "❯ ");
+        let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
+            panic!("a completed write fell back to keys");
+        };
+        assert!(outcome.verified);
+        assert_eq!(outcome.delivered_chars, Some(10));
+        let view = shown(kAXErrorSuccess, "");
+        let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
+            panic!("a completed write fell back to keys");
+        };
+        assert!(!outcome.verified);
+        assert_eq!(outcome.delivered_chars, None);
+        assert_eq!(view.reads.get(), 1, "a blank line awaits no read-back");
+        for err in [CANNOT_COMPLETE, kAXErrorFailure] {
+            let view = shown(err, "❯ ");
+            let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
+                panic!("error {err} fell back to keys");
+            };
+            assert!(!outcome.verified, "error {err}");
+            assert_eq!(outcome.delivered_chars, None, "error {err}");
+            assert_eq!(view.reads.get(), 1, "error {err} awaits no read-back");
+        }
+    }
+
+    /// Keys follow the AXValue write only when AX refused it outright: after
+    /// an indeterminate error, or a write kitty took while unfocused, keys
+    /// could type the text a second time.
+    #[test]
+    fn kitty_text_falls_back_to_keys_only_after_a_refused_ax_write() {
+        use super::{kitty_delivery, KittyDelivery};
+        use crate::ax::bindings::{
+            kAXErrorAPIDisabled, kAXErrorAttributeUnsupported, kAXErrorFailure,
+            kAXErrorIllegalArgument, kAXErrorInvalidUIElement, kAXErrorSuccess,
+        };
+        const CANNOT_COMPLETE: crate::ax::bindings::AXError = -25204;
+        for err in [kAXErrorSuccess, CANNOT_COMPLETE, kAXErrorFailure] {
+            let view = fake(err);
+            let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
+                panic!("error {err} fell back to keys");
+            };
+            assert_eq!(view.writes.get(), 1);
+            assert!(!outcome.verified);
+            assert_eq!(outcome.delivered_chars, None);
+        }
+        for err in [
+            kAXErrorAttributeUnsupported,
+            kAXErrorIllegalArgument,
+            kAXErrorInvalidUIElement,
+            kAXErrorAPIDisabled,
+        ] {
+            let view = fake(err);
+            assert!(matches!(
+                kitty_delivery(Some(&view), "git status"),
+                KittyDelivery::Keys
+            ));
+        }
+        assert!(matches!(
+            kitty_delivery(None::<&FakeView>, "git status"),
+            KittyDelivery::Keys
+        ));
+    }
+
+    #[test]
+    fn a_kitty_insert_lands_only_when_its_line_changed_to_hold_the_text() {
+        use super::ax_value_insert_landed;
+        assert!(ax_value_insert_landed(
+            Some("❯ "),
+            Some("❯ git status"),
+            "git status"
+        ));
+        assert!(!ax_value_insert_landed(Some(""), Some(""), "git status"));
+        assert!(!ax_value_insert_landed(
+            Some("❯ git status"),
+            Some("❯ git status"),
+            "git status"
+        ));
+        assert!(!ax_value_insert_landed(None, None, "git status"));
+        assert!(!ax_value_insert_landed(
+            Some(""),
+            Some("❯ git status"),
+            "git status"
+        ));
+        assert!(!ax_value_insert_landed(
+            Some("❯ git status\n❯ "),
+            Some("❯ git status\n❯ ls"),
+            "git status"
+        ));
+        assert!(ax_value_insert_landed(
+            Some("❯ git status\n❯ "),
+            Some("❯ git status\n❯ git status"),
+            "git status"
+        ));
+    }
+
     #[test]
     fn unfocused_window_needs_a_confirmed_key_window() {
         assert!(super::unfocused_window_accepts_keys(

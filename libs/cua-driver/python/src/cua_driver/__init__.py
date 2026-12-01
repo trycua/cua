@@ -4,7 +4,7 @@ Agents should configure the bundled ``cua-driver mcp`` executable directly
 through their runtime's MCP client instead of importing a language MCP facade.
 """
 
-__version__ = "0.38.0"  # x-release-please-version
+__version__ = "0.70.5"  # x-release-please-version
 
 from ._native import (
     ActionCompletion,
@@ -41,6 +41,7 @@ from ._native import (
     ForeignDriverResponseEnvelope,
     EmbeddedCuaDriverHost,
     EmbeddedDriverConnection,
+    EmbeddedDriverDiagnostics,
     EmbeddedDriverError,
     EmbeddedDriverExit,
     EmbeddedDriverHostOptions,
@@ -136,13 +137,10 @@ from ._native_contract import (
     EndSessionInput,
     EndSessionOutput,
     EffectiveScope,
-    EscalateSessionInput,
-    EscalationReason,
     GetAgentCursorStateInput,
     GetCursorPositionInput,
     GetDesktopStateInput,
     GetScreenSizeInput,
-    GetSessionStateInput,
     HotkeyInput,
     InvokeMenuInput,
     MoveCursorInput,
@@ -156,6 +154,7 @@ from ._native_contract import (
     ScrollDirection,
     ScrollInput,
     SessionStateOutput,
+    SetAgentCursorBadgeInput,
     SetAgentCursorEnabledInput,
     SetAgentCursorMotionInput,
     SetAgentCursorThemeInput,
@@ -338,6 +337,7 @@ __all__ = [
     "ForeignDriverResponseEnvelope",
     "EmbeddedCuaDriverHost",
     "EmbeddedDriverConnection",
+    "EmbeddedDriverDiagnostics",
     "EmbeddedDriverError",
     "EmbeddedDriverExit",
     "EmbeddedDriverHostOptions",
@@ -348,13 +348,10 @@ __all__ = [
     "EffectiveScope",
     "EndSessionInput",
     "EndSessionOutput",
-    "EscalateSessionInput",
-    "EscalationReason",
     "GetCursorPositionInput",
     "GetAgentCursorStateInput",
     "GetDesktopStateInput",
     "GetScreenSizeInput",
-    "GetSessionStateInput",
     "HotkeyInput",
     "InvokeMenuInput",
     "ImageContent",
@@ -373,6 +370,7 @@ __all__ = [
     "ScrollInput",
     "SessionStateOutput",
     "SessionPermissionMode",
+    "SetAgentCursorBadgeInput",
     "SetAgentCursorEnabledInput",
     "SetAgentCursorMotionInput",
     "SetAgentCursorThemeInput",

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Keyed per-session cursor render map shared by every platform overlay.
 //!
 //! Each declared session owns one cursor, keyed by [`CursorKey`]. The macOS,
@@ -291,6 +294,13 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
             .unwrap_or_default()
     }
 
+    /// Whether `key`'s cursor (or the `"default"` cursor) may show its
+    /// session label text.
+    pub fn show_session_label(&self, key: &str) -> bool {
+        self.cursor_or_default(key)
+            .is_none_or(|cursor| cursor.core().show_session_label)
+    }
+
     /// The theme and visual state `key`'s cursor (or the `"default"`
     /// cursor) is painting.
     pub fn theme_state(&self, key: &str) -> Option<CursorThemeState> {
@@ -570,6 +580,35 @@ mod tests {
     }
 
     #[test]
+    fn session_label_visibility_is_per_session_and_ends_with_it() {
+        let mut map = map();
+        let hide = |key: &str| {
+            OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: key.to_owned(),
+                cmd: OverlayCommand::SetSessionLabelVisible(false),
+            })
+        };
+        map.apply_msg(hide("sessA"));
+        map.apply_msg(move_msg("sessB", 10.0, 10.0));
+        assert!(!map.show_session_label("sessA"));
+        assert!(
+            map.show_session_label("sessB"),
+            "another session keeps its label"
+        );
+        assert!(map.show_session_label("sessC"), "the default shows it");
+
+        map.apply_msg(OverlayMsg::Remove("sessA".to_owned()));
+        map.apply_msg(hide("sessA"));
+        assert!(map.show_session_label("sessA"), "an ended session drops it");
+        map.apply_msg(OverlayMsg::Revive("sessA".to_owned()));
+        map.apply_msg(move_msg("sessA", 30.0, 30.0));
+        assert!(
+            map.show_session_label("sessA"),
+            "a recreated session shows it"
+        );
+    }
+
+    #[test]
     fn default_and_empty_keys_are_guarded() {
         let mut map = map();
         for msg in [
@@ -700,13 +739,37 @@ mod tests {
         assert!(!map.needs_frame_tick(), "a finished pulse must park");
     }
 
-    // The resting bob is painted by every adapter through `paint_cursor`, so a
-    // visible resting cursor must keep receiving frames on every platform
-    // until its idle fade hides it.
+    // With `cursor.float` off the cursor rests still: once activity settles,
+    // nothing changes pixels until the idle fade, so the overlay stops
+    // rendering.
+    #[test]
+    fn a_still_resting_cursor_lets_the_overlay_park() {
+        let mut map = map();
+        let core = placed(&mut map, DEFAULT_CURSOR_KEY);
+        core.options_override = Some(crate::CursorOptions::NONE);
+        core.motion.idle_hide_ms = 20_000.0;
+        settle(core);
+        assert!(!core.has_resting_motion());
+
+        let paint = |core: &RenderStateCore| {
+            let mut pixmap = tiny_skia::Pixmap::new(200, 200).unwrap();
+            crate::paint_cursor(&mut pixmap, core, 0.0, 0.0, None, 1.0);
+            pixmap.data().to_vec()
+        };
+        let core = &mut map.cursors[DEFAULT_CURSOR_KEY];
+        let before = paint(core);
+        core.tick_motion(0.4);
+        assert_eq!(before, paint(core), "resting frames are identical");
+    }
+
+    // The resting float (`cursor.float`, on by default) is painted by every adapter
+    // through `paint_cursor`, so a visible resting cursor with it on must keep
+    // receiving frames on every platform until its idle fade hides it.
     #[test]
     fn a_visible_resting_cursor_keeps_ticking_for_its_resting_motion() {
         let mut map = map();
         let core = placed(&mut map, DEFAULT_CURSOR_KEY);
+        core.options_override = Some(crate::CursorOptions::default());
         core.motion.idle_hide_ms = 20_000.0;
         settle(core);
         assert!(core.has_resting_motion());
@@ -728,6 +791,7 @@ mod tests {
     fn resting_motion_stops_for_reduced_motion_hidden_and_faded_cursors() {
         let mut map = map();
         let core = placed(&mut map, DEFAULT_CURSOR_KEY);
+        core.options_override = Some(crate::CursorOptions::ALL_ON);
         core.motion.idle_hide_ms = 20_000.0;
         assert!(core.needs_frame_tick());
 

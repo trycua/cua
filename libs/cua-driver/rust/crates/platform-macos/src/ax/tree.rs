@@ -250,8 +250,8 @@ pub struct AXSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubtreeWalkError {
     StaleRootElement,
-    /// `timeout_ms` ran out while checking that the root is still in the
-    /// window, before any of the subtree was read.
+    /// The budget ran out before the root itself was read: while checking
+    /// that it is still in the window, or before the walk admitted it.
     RootCheckTimedOut,
 }
 
@@ -609,6 +609,27 @@ pub fn walk_subtree_budgeted(
                 );
             });
         } else {
+            with_menubar_included(false, || {
+                walk_element(
+                    root_ptr,
+                    1,
+                    1,
+                    None,
+                    is_web_content_role(&root_role),
+                    &mut nodes,
+                    &mut lines,
+                    &mut regions,
+                    &mut surfaces,
+                    &mut index_counter,
+                    &mut budget,
+                    &mut depth_truncated,
+                    max_depth.saturating_add(1),
+                    true,
+                );
+            });
+
+            // The window row goes above the subtree, read after it so the
+            // root gets the budget first.
             if let Some(win_elem) = matched_win {
                 let win_title = copy_string_attr(win_elem, "AXTitle")
                     .map(|t| t.trim().to_owned())
@@ -638,28 +659,9 @@ pub fn walk_subtree_budgeted(
                     url: None,
                     in_web_content: false,
                 };
-                lines.push((0, format_node_line(&win_node)));
-                nodes.push(win_node);
+                lines.insert(0, (0, format_node_line(&win_node)));
+                nodes.insert(0, win_node);
             }
-
-            with_menubar_included(false, || {
-                walk_element(
-                    root_ptr,
-                    1,
-                    1,
-                    None,
-                    is_web_content_role(&root_role),
-                    &mut nodes,
-                    &mut lines,
-                    &mut regions,
-                    &mut surfaces,
-                    &mut index_counter,
-                    &mut budget,
-                    &mut depth_truncated,
-                    max_depth.saturating_add(1),
-                    true,
-                );
-            });
 
             if let Some(win_elem) = matched_win {
                 // With what is left of the budget, read the window's direct
@@ -667,7 +669,7 @@ pub fn walk_subtree_budgeted(
                 // sibling region tokens, and show the banners under the window row.
                 let mut status_lines = Vec::new();
                 let mut status_nodes = Vec::new();
-                for win_child in copy_children(win_elem) {
+                for win_child in children_within_budget(win_elem, &mut budget) {
                     if budget.expired() {
                         budget.stop_for_timeout();
                         CFRelease(win_child as CFTypeRef);
@@ -727,7 +729,7 @@ pub fn walk_subtree_budgeted(
                         {
                             push_region(&mut regions, win_child, lbl, child_role.clone(), 1, None);
                         } else if child_role == "AXSplitGroup" || child_role == "AXGroup" {
-                            for split_child in copy_children(win_child) {
+                            for split_child in children_within_budget(win_child, &mut budget) {
                                 if budget.expired() {
                                     budget.stop_for_timeout();
                                     CFRelease(split_child as CFTypeRef);
@@ -786,6 +788,11 @@ pub fn walk_subtree_budgeted(
         CFRelease(app_elem as CFTypeRef);
 
         let walk = budget.outcome();
+        // The root itself was never admitted: publishing would replace the
+        // caller's snapshot with one that holds none of the subtree.
+        if walk.nodes_visited == 0 {
+            return Err(SubtreeWalkError::RootCheckTimedOut);
+        }
         prune_echo_text_rows(&mut lines);
         let raw_markdown = render_lines(&lines);
         let mut tree_markdown = if let Some(q) = query {
@@ -928,7 +935,7 @@ fn walk_tree_with_web_content(
                 && !budget.expired()
                 && copy_string_attr(child, "AXRole").as_deref() == Some("AXWindow")
             {
-                for win_child in copy_children(child) {
+                for win_child in children_within_budget(child, &mut budget) {
                     if budget.expired() {
                         budget.stop_for_timeout();
                         CFRelease(win_child as CFTypeRef);
@@ -948,7 +955,7 @@ fn walk_tree_with_web_content(
                         {
                             push_region(&mut regions, win_child, lbl, child_role, 1, None);
                         } else if child_role == "AXSplitGroup" || child_role == "AXGroup" {
-                            for split_child in copy_children(win_child) {
+                            for split_child in children_within_budget(win_child, &mut budget) {
                                 if budget.expired() {
                                     budget.stop_for_timeout();
                                     CFRelease(split_child as CFTypeRef);
@@ -1177,6 +1184,19 @@ unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
     }
 }
 
+/// `element`'s children, or none once `budget` has run out (recorded as a
+/// timeout), so optional context reads never start after the deadline.
+unsafe fn children_within_budget(
+    element: AXUIElementRef,
+    budget: &mut WalkBudget,
+) -> Vec<AXUIElementRef> {
+    if budget.expired() {
+        budget.stop_for_timeout();
+        return Vec::new();
+    }
+    copy_children(element)
+}
+
 /// Longest `AXParent` chain [`root_placement`] follows before giving up.
 const MAX_ANCESTRY_HOPS: usize = 256;
 
@@ -1220,7 +1240,13 @@ unsafe fn root_placement(
     if let Some(parent) = current {
         CFRelease(parent as CFTypeRef);
     }
-    placement
+    // A parent lookup that ran past the deadline may have come back empty
+    // only because it timed out.
+    if placement == RootPlacement::Outside && budget.expired() {
+        RootPlacement::TimedOut
+    } else {
+        placement
+    }
 }
 
 /// Release elements retained by [`copy_top_level`].

@@ -496,10 +496,9 @@ impl Tool for GetWindowStateTool {
                 }
                 Ok(Ok(Err(crate::ax::tree::SubtreeWalkError::RootCheckTimedOut))) => {
                     let message = format!(
-                        "The {timeout_ms} ms timeout_ms budget ran out while checking that \
-                         root_element_token is still in window_id {window_id}, so nothing was \
-                         read and the current snapshot is unchanged. Retry with a larger \
-                         timeout_ms."
+                        "The {timeout_ms} ms timeout_ms budget ran out before the \
+                         root_element_token subtree in window_id {window_id} could be read, so \
+                         the current snapshot is unchanged. Retry with a larger timeout_ms."
                     );
                     return ToolResult::error(message.clone()).with_structured(serde_json::json!({
                         "status": "refused",

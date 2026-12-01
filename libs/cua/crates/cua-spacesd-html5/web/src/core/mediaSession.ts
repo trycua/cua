@@ -30,6 +30,7 @@ import {
   CommandSides,
   decodeControl,
   encodeControl,
+  HeldKeys,
   InputSequencer,
   keyEventToInput,
   MAX_INPUT_BATCH,
@@ -189,6 +190,7 @@ export class MediaSession {
   private flushScheduled = false;
   private lastMove = 0;
   private readonly detachInput: Array<() => void> = [];
+  private readonly heldKeys = new HeldKeys();
   private geometryRevision = 0;
 
   // audio
@@ -265,6 +267,9 @@ export class MediaSession {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    // The Space must not keep a key held past this session.
+    this.releaseHeldKeys();
+    this.flushInput();
     for (const off of this.detachInput.splice(0)) off();
     this.discardDecoder();
     this.audioPlayer?.close();
@@ -763,7 +768,10 @@ export class MediaSession {
     );
     const sides = new CommandSides();
     const send = (input: InteractiveInputEvent | null, asSuper: boolean) => {
-      if (input) this.queueInput(this.options.metaAsControl && !asSuper ? commandAsControl(input) : input);
+      if (!input) return;
+      const sent = this.options.metaAsControl && !asSuper ? commandAsControl(input) : input;
+      this.heldKeys.note(sent);
+      this.queueInput(sent);
     };
     on("keydown", (event) => {
       event.preventDefault();
@@ -777,7 +785,18 @@ export class MediaSession {
       event.preventDefault();
       send(keyEventToInput(event, "up"), sides.rightOnly(event, "up"));
     });
-    on("blur", () => sides.reset());
+    // Focus loss (a click elsewhere, the window deactivated, a host shortcut
+    // such as Super+N that moves focus away): the key-ups go elsewhere, so
+    // the Space would keep those keys held. Release them now.
+    on("blur", () => {
+      sides.reset();
+      this.releaseHeldKeys();
+    });
+  }
+
+  /** Sends the key-up of every key this viewer pressed and has not released. */
+  private releaseHeldKeys(): void {
+    for (const event of this.heldKeys.releaseAll()) this.queueInput(event);
   }
 }
 

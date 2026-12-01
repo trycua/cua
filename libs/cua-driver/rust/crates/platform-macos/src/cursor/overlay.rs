@@ -1089,6 +1089,8 @@ fn render_loop(
                         layout = applied;
                     }
                     refit = true;
+                    // New surfaces start ordered out.
+                    window_visible = false;
                 }
             }
         }
@@ -1196,7 +1198,7 @@ fn render_loop(
         // Repin: immediately on target change, then defensive every ~1 s while
         // the render loop is active. When quiescent, z-order is left unchanged
         // until the next command wakes the loop.
-        if has_pixels && (frame_tick_needed || had_msg) {
+        if has_pixels && (frame_tick_needed || had_msg || refit) {
             repin_frames += 1;
             let pin_changed = pinned_wid != last_pinned;
             last_pinned = pinned_wid;

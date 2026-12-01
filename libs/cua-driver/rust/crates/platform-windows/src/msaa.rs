@@ -94,12 +94,7 @@ pub fn walk_msaa_tree_budgeted(
     if let Some(q) = query {
         budget.count_matches(q);
     }
-    let mut result = unsafe { walk_unsafe(hwnd, max_depth, budget) };
-    // A failed walk's one row says why; keep it whatever the query.
-    if let Some(q) = query.filter(|_| !result.nodes.is_empty()) {
-        result.tree_markdown = budget.filter_query_tree(&result.tree_markdown, q);
-    }
-    result
+    unsafe { walk_unsafe(hwnd, query, max_depth, budget) }
 }
 
 /// Whether the walk enters a node at raw `depth` and `logical_depth`.
@@ -107,7 +102,12 @@ fn within_depth(depth: usize, logical_depth: usize, max_depth: usize) -> bool {
     logical_depth <= max_depth && depth <= MAX_DEPTH.saturating_sub(1).max(max_depth)
 }
 
-unsafe fn walk_unsafe(hwnd: u64, max_depth: usize, budget: &mut WalkBudget) -> UiaTreeResult {
+unsafe fn walk_unsafe(
+    hwnd: u64,
+    query: Option<&str>,
+    max_depth: usize,
+    budget: &mut WalkBudget,
+) -> UiaTreeResult {
     let hwnd_win = HWND(hwnd as *mut _);
     let mut raw_root: *mut std::ffi::c_void = null_mut();
     // AccessibleObjectFromWindow returns IAccessible (as `*mut c_void` typed
@@ -146,7 +146,10 @@ unsafe fn walk_unsafe(hwnd: u64, max_depth: usize, budget: &mut WalkBudget) -> U
         budget,
     );
 
-    let tree_markdown = render_lines(&lines);
+    let tree_markdown = match query {
+        Some(q) => budget.filter_query_rows(&lines, q),
+        None => render_lines(&lines),
+    };
     UiaTreeResult {
         tree_markdown,
         nodes,

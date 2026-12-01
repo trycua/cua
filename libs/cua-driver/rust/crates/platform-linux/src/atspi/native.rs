@@ -2331,10 +2331,10 @@ async fn collect_visited_bounded_opts<'a>(
             } else {
                 None
             };
-            if scoped_frame.is_none_or(|frame| frame == frame_ordinal) {
-                // Each matching line spends one, as the capped filter counts.
-                let lines = row.map_or(0, |row| query.matching_lines(&row));
-                budget = budget.saturating_sub(lines);
+            if scoped_frame.is_none_or(|frame| frame == frame_ordinal)
+                && row.is_some_and(|row| query.matches_row(&row))
+            {
+                budget -= 1;
             }
         }
         if indexable {
@@ -2550,12 +2550,15 @@ fn sibling_ordinal(
 /// the display-only rows the tree shows without an index.
 struct Rendered {
     markdown: String,
+    /// The emitted rows, `(depth, row)`, that `markdown` renders.
+    rows: Vec<(usize, String)>,
     nodes: Vec<AtspiNode>,
     observations: Vec<cua_driver_contract::WindowObservation>,
 }
 
 fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
     let mut md = String::new();
+    let mut rows: Vec<(usize, String)> = Vec::new();
     let mut nodes = Vec::new();
     let mut observations = Vec::new();
     let mut idx = 0usize;
@@ -2595,6 +2598,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 unlabelled_note,
             } = indexed_row(visited, &parents, pos, idx, true);
             md.push_str(&format!("{indent}{line}\n"));
+            rows.push((v.depth, line));
             let mut description_parts: Vec<String> = Vec::new();
             if !v.description.is_empty() {
                 description_parts.push(v.description.clone());
@@ -2635,7 +2639,9 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             });
             idx += 1;
         } else if emit && !v.name.is_empty() && v.showing {
-            md.push_str(&format!("{indent}{}\n", display_row(&v.role, &v.name)));
+            let line = display_row(&v.role, &v.name);
+            md.push_str(&format!("{indent}{line}\n"));
+            rows.push((v.depth, line));
             observations.push(cua_driver_contract::WindowObservation {
                 role: v.role.clone(),
                 depth: v.depth as u32,
@@ -2650,6 +2656,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
 
     Rendered {
         markdown: md,
+        rows,
         nodes,
         observations,
     }
@@ -3113,6 +3120,8 @@ pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
 /// caller's window.
 pub struct WalkedTree {
     pub markdown: String,
+    /// The rows `markdown` renders, `(depth, row)`, for a `query` filter.
+    pub rows: Vec<(usize, String)>,
     pub nodes: Vec<AtspiNode>,
     /// Display-only rows of the walk (shown in `markdown` without an index).
     pub observations: Vec<cua_driver_contract::WindowObservation>,
@@ -3187,6 +3196,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                 dlog!("walk_tree: application lookup timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
                     markdown: String::new(),
+                    rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
                     bounds: Vec::new(),
@@ -3205,6 +3215,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                 dlog!("walk_tree timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
                     markdown: String::new(),
+                    rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
                     bounds: Vec::new(),
@@ -3230,6 +3241,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let walk_elapsed = walk_started.elapsed();
         let Rendered {
             markdown,
+            rows,
             nodes,
             observations,
         } = render(&visited, scoped_frame);
@@ -3278,6 +3290,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
         };
         Ok(Some(WalkedTree {
             markdown,
+            rows,
             nodes,
             observations,
             bounds,

@@ -579,11 +579,10 @@ unsafe fn walk_tree_unsafe(
         }
     }
 
-    let raw_md = render_lines(&lines);
     let tree_markdown = if let Some(q) = query {
-        walk_state.budget.filter_query_tree(&raw_md, q)
+        walk_state.budget.filter_query_rows(&lines, q)
     } else {
-        raw_md
+        render_lines(&lines)
     };
 
     UiaTreeResult {

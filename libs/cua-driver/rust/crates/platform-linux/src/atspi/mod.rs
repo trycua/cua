@@ -158,8 +158,8 @@ impl AtspiTreeResult {
         max_elements: Option<usize>,
     ) -> Self {
         let (md, cut) = match query {
-            Some(q) => cua_driver_core::element_query::filter_tree_capped(
-                &walked.markdown,
+            Some(q) => cua_driver_core::element_query::filter_rows(
+                &walked.rows,
                 &cua_driver_core::element_query::Query::parse(q),
                 max_elements.unwrap_or(usize::MAX),
             ),
@@ -1048,6 +1048,10 @@ mod budget_tests {
             };
         native::WalkedTree {
             markdown: "- [0] frame \"Untitled\"\n  - [1] push button \"OK\"\n".into(),
+            rows: vec![
+                (0, "- [0] frame \"Untitled\"".into()),
+                (1, "- [1] push button \"OK\"".into()),
+            ],
             nodes: vec![
                 node(0, "frame", "Untitled", 0, vec![]),
                 node(1, "push button", "OK", 1, vec!["click".into()]),

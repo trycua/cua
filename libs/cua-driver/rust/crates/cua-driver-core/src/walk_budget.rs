@@ -177,12 +177,16 @@ impl WalkBudget {
     }
 
     /// Report one row the walk emitted, as the tree renders it. Under
-    /// [`WalkBudget::count_matches`] each of its lines that matches the query
-    /// spends one of `max_elements` ([`Query::matching_lines`]), the lines
-    /// [`WalkBudget::filter_query_tree`] caps; otherwise this does nothing.
+    /// [`WalkBudget::count_matches`] a row that matches the query
+    /// ([`Query::matches_row`]) spends one of `max_elements`, the rows
+    /// [`WalkBudget::filter_query_rows`] caps; otherwise this does nothing.
     pub fn observe_row(&mut self, row: &str) {
-        if let Some(query) = &self.query {
-            self.matched += query.matching_lines(row);
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|query| query.matches_row(row))
+        {
+            self.matched += 1;
         }
     }
 
@@ -198,18 +202,17 @@ impl WalkBudget {
         }
     }
 
-    /// Filter a walked tree to `query` (see
-    /// [`crate::element_query::filter_tree`]). Under
-    /// [`WalkBudget::count_matches`] it keeps at most `max_elements` matching
-    /// rows, and a cut stops the walk with [`WalkStop::NodeBudget`]. A walker
-    /// counts a row it cannot yet render exactly as not matching, so this cap
-    /// is what keeps such rows within `max_elements`.
-    pub fn filter_query_tree(&mut self, markdown: &str, query: &str) -> String {
-        let Some(parsed) = self.query.as_ref() else {
-            return crate::element_query::filter_tree(markdown, query);
+    /// Filter the walk's rows, each `(depth, row)` as emitted, to `query`
+    /// (see [`crate::element_query::filter_rows`]) and render them. Under
+    /// [`WalkBudget::count_matches`] it keeps at most `max_elements`
+    /// matching rows, and a cut stops the walk with [`WalkStop::NodeBudget`].
+    /// A walker counts a row it cannot yet render exactly as not matching,
+    /// so this cap is what keeps such rows within `max_elements`.
+    pub fn filter_query_rows(&mut self, rows: &[(usize, String)], query: &str) -> String {
+        let (tree, cut) = match self.query.as_ref() {
+            Some(parsed) => crate::element_query::filter_rows(rows, parsed, self.max_elements),
+            None => crate::element_query::filter_rows(rows, &Query::parse(query), usize::MAX),
         };
-        let (tree, cut) =
-            crate::element_query::filter_tree_capped(markdown, parsed, self.max_elements);
         if cut {
             self.stop.get_or_insert(WalkStop::NodeBudget);
         }
@@ -465,17 +468,27 @@ mod tests {
     /// walk says it was cut (#6270).
     #[test]
     fn the_query_filter_caps_matches_at_max_elements() {
-        let tree = "- [0] Window \"W\"\n  - [1] Button \"Apply\"\n  - [2] Button \"Apply all\"\n";
+        let rows: Vec<(usize, String)> = [
+            (0, "- [0] Window \"W\""),
+            (1, "- [1] Button \"Apply\""),
+            (1, "- [2] Button \"Apply all\""),
+        ]
+        .into_iter()
+        .map(|(d, r)| (d, r.to_owned()))
+        .collect();
         let mut budget = WalkBudget::new(60_000, 1);
         budget.count_matches("apply");
         assert_eq!(
-            budget.filter_query_tree(tree, "apply"),
+            budget.filter_query_rows(&rows, "apply"),
             "- [0] Window \"W\"\n  - [1] Button \"Apply\"\n"
         );
         assert_eq!(budget.outcome().reason(), Some("node_budget"));
 
         let mut uncapped = WalkBudget::nodes_only(1);
-        assert_eq!(uncapped.filter_query_tree(tree, "apply").lines().count(), 3);
+        assert_eq!(
+            uncapped.filter_query_rows(&rows, "apply").lines().count(),
+            3
+        );
         assert!(!uncapped.outcome().truncated());
     }
 

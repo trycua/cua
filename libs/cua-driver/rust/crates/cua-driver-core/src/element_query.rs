@@ -77,12 +77,11 @@ impl Query {
         }
     }
 
-    /// How many physical lines of a rendered row match (a multi-line label
-    /// or value spans several). [`filter_tree`] tests each line on its own,
-    /// and [`filter_tree_capped`] caps these lines, so a walk that charges
-    /// this count agrees with the filter however a row is split.
-    pub fn matching_lines(&self, row: &str) -> usize {
-        row.lines().filter(|line| self.matches(line)).count()
+    /// Whether a rendered row matches: one of its physical lines (a
+    /// multi-line label or value spans several) contains an alternative, as
+    /// [`filter_tree`] tests each line. [`filter_rows`] keeps a row by this.
+    pub fn matches_row(&self, row: &str) -> bool {
+        row.lines().any(|line| self.matches(line))
     }
 
     /// Whether `line` contains any alternative, ignoring case.
@@ -95,16 +94,7 @@ impl Query {
 /// Lines of `markdown` matching `query`, each preceded by its ancestor chain
 /// (by two-space indent), without repeating an ancestor already emitted.
 pub fn filter_tree(markdown: &str, query: &str) -> String {
-    filter_tree_capped(markdown, &Query::parse(query), usize::MAX).0
-}
-
-/// [`filter_tree`] keeping only the first `max_matches` matching lines (and
-/// their ancestors). It counts physical lines, as [`Query::matching_lines`]
-/// does, since a continuation line of a multi-line value can itself look
-/// like a row. The flag says whether a later match was cut.
-pub fn filter_tree_capped(markdown: &str, query: &Query, max_matches: usize) -> (String, bool) {
-    let mut matched = 0usize;
-    let mut cut = false;
+    let query = Query::parse(query);
     let mut ancestors: Vec<&str> = Vec::new();
     let mut last_emitted: Vec<Option<&str>> = Vec::new();
     let mut output: Vec<&str> = Vec::new();
@@ -119,11 +109,6 @@ pub fn filter_tree_capped(markdown: &str, query: &Query, max_matches: usize) -> 
         ancestors[depth] = line;
 
         if query.matches(line) {
-            if matched >= max_matches {
-                cut = true;
-                break;
-            }
-            matched += 1;
             for d in 0..depth {
                 if ancestors[d].is_empty() || last_emitted[d] == Some(ancestors[d]) {
                     continue;
@@ -137,11 +122,49 @@ pub fn filter_tree_capped(markdown: &str, query: &Query, max_matches: usize) -> 
     }
 
     if output.is_empty() {
-        return (String::new(), cut);
+        return String::new();
     }
     let mut result = output.join("\n");
     result.push('\n');
-    (result, cut)
+    result
+}
+
+/// A walk's rows, each `(depth, row)` as the walker emitted it, filtered to
+/// those matching `query` ([`Query::matches_row`]) plus their ancestors, and
+/// rendered with two spaces of indent per depth. Working on the walker's own
+/// rows rather than rendered text keeps a multi-line row whole, so a row
+/// counts once against `max_rows` exactly as the walk charged it. Only the
+/// first `max_rows` matching rows are kept; the flag says whether a later
+/// one was cut.
+pub fn filter_rows(rows: &[(usize, String)], query: &Query, max_rows: usize) -> (String, bool) {
+    let mut chain: Vec<Option<usize>> = Vec::new();
+    let mut emitted = vec![false; rows.len()];
+    let mut output = String::new();
+    let mut matched = 0usize;
+    let mut cut = false;
+    for (position, (depth, row)) in rows.iter().enumerate() {
+        chain.truncate(*depth);
+        chain.resize(*depth, None);
+        chain.push(Some(position));
+        if !query.matches_row(row) {
+            continue;
+        }
+        if matched >= max_rows {
+            cut = true;
+            break;
+        }
+        matched += 1;
+        for &at in chain.iter().flatten() {
+            if !emitted[at] {
+                emitted[at] = true;
+                let (depth, row) = &rows[at];
+                output.push_str(&"  ".repeat(*depth));
+                output.push_str(row);
+                output.push('\n');
+            }
+        }
+    }
+    (output, cut)
 }
 
 /// Rows of a rendered tree that match `query` themselves, not counting the
@@ -219,36 +242,53 @@ mod tests {
         assert_eq!(matching_rows(&filtered, "Build | plugin|"), 2);
     }
 
-    #[test]
-    fn a_capped_filter_keeps_the_first_matches_and_says_it_cut() {
-        let query = Query::parse("Build|Run|plugin");
-        assert_eq!(
-            filter_tree_capped(TREE, &query, 2),
-            (
-                "- [0] AXWindow \"Xcode\"\n  - [1] AXGroup \"Toolbar\"\n    - [2] AXButton \"Build\"\n    - [3] AXButton \"Run\"\n".to_owned(),
-                true
-            )
-        );
-        assert!(!filter_tree_capped(TREE, &query, 3).1);
+    fn rows(rows: &[(usize, &str)]) -> Vec<(usize, String)> {
+        rows.iter().map(|(d, r)| (*d, (*r).to_owned())).collect()
     }
 
-    /// A multi-line row matches line by line, as the filter tests it, never
-    /// across lines; the walk's charge and the capped filter count the same
-    /// lines, even a continuation line that looks like a row (#6270).
+    /// Filtering a walk's own rows keeps a multi-line row whole and counts
+    /// it once, even when a continuation line looks like a row (#6270).
     #[test]
-    fn a_multi_line_row_matches_and_counts_as_the_filter_sees_it() {
-        let query = Query::parse("Alpha\nBeta|Save");
-        assert_eq!(query.matching_lines("- AXStaticText = \"Alpha\nBeta\""), 0);
-        assert_eq!(query.matching_lines("- [1] AXButton \"Save\""), 1);
-
-        let area = "- [0] AXTextArea value=\"Save\n- Save as\"";
+    fn filtering_rows_counts_each_matching_row_once() {
         let save = Query::parse("save");
-        assert_eq!(save.matching_lines(area), 2);
-        let tree = format!("{area}\n- [1] AXButton \"Save\"\n");
-        let (kept, cut) = filter_tree_capped(&tree, &save, 3);
+        let walked = rows(&[
+            (0, "- [0] Window \"Doc\""),
+            (1, "- [1] Edit value=\"Save\nSave as\n- Save copy\""),
+            (1, "- [2] Button \"Save\""),
+            (1, "- [3] Button \"Cancel\""),
+        ]);
+        let (tree, cut) = filter_rows(&walked, &save, 2);
         assert!(!cut);
-        assert_eq!(kept, tree);
-        assert!(filter_tree_capped(&tree, &save, 2).1);
+        assert_eq!(
+            tree,
+            "- [0] Window \"Doc\"\n  - [1] Edit value=\"Save\nSave as\n- Save copy\"\n  - [2] Button \"Save\"\n"
+        );
+        let (tree, cut) = filter_rows(&walked, &save, 1);
+        assert!(cut);
+        assert!(!tree.contains("[2]"), "{tree}");
+
+        // A match never spans lines.
+        let split = Query::parse("Alpha\nBeta|Save");
+        assert!(!split.matches_row("- AXStaticText = \"Alpha\nBeta\""));
+        assert!(split.matches_row("- [1] AXButton \"Save\""));
+    }
+
+    /// An ancestor is the nearest shallower row, even across a depth gap
+    /// left by a wrapper with no row.
+    #[test]
+    fn filtering_rows_keeps_the_true_ancestors() {
+        let walked = rows(&[
+            (0, "- [0] Window \"W\""),
+            (1, "- [1] Group \"Left\""),
+            (2, "- [2] Button \"Old\""),
+            (2, "- Text = \"x\""),
+            (3, "- [3] Button \"Apply\""),
+        ]);
+        let (tree, _) = filter_rows(&walked, &Query::parse("apply"), usize::MAX);
+        assert_eq!(
+            tree,
+            "- [0] Window \"W\"\n  - [1] Group \"Left\"\n    - Text = \"x\"\n      - [3] Button \"Apply\"\n"
+        );
     }
 
     #[test]

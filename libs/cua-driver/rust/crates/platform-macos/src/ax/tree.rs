@@ -488,13 +488,12 @@ fn walk_tree_with_web_content(
     }
 
     prune_echo_text_rows(&mut lines);
-    let raw_markdown = render_lines(&lines);
     // The capped filter cuts matches the walk could not charge in time (an
     // echo row and its matching child confirm at one admission).
     let mut tree_markdown = if let Some(q) = query {
-        budget.filter_query_tree(&raw_markdown, q)
+        budget.filter_query_rows(&lines, q)
     } else {
-        raw_markdown
+        render_lines(&lines)
     };
     let walk = budget.outcome();
 
@@ -1696,7 +1695,7 @@ mod tests {
 
 #[cfg(test)]
 mod lean_row_tests {
-    use super::{echo_text_of, observe_surviving_row, prune_echo_text_rows, render_lines};
+    use super::{echo_text_of, observe_surviving_row, prune_echo_text_rows};
     use cua_driver_core::walk_budget::WalkBudget;
 
     fn rows(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
@@ -1761,7 +1760,7 @@ mod lean_row_tests {
             lines.push((depth, line.to_owned()));
         }
         prune_echo_text_rows(&mut lines);
-        let tree = budget.filter_query_tree(&render_lines(&lines), "Save");
+        let tree = budget.filter_query_rows(&lines, "Save");
         assert_eq!(tree.lines().count(), 1, "{tree}");
         assert!(budget.outcome().truncated());
     }

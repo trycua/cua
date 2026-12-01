@@ -404,36 +404,15 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 
 Select text inside a text element by `element_token`, or place the caret next to it, without typing or fronting the app. Finds `text` (exact, case-sensitive) in the element's AXValue; when it occurs more than once, `prefix`/`suffix` (the text immediately before/after the wanted occurrence) must narrow it to exactly one. `selection_type`: "text" (default) selects the match, "cursor_before"/"cursor_after" put a zero-length caret at its start/end. Sets AXSelectedTextRange (UTF-16 units) and reads it back; `structuredContent` has `range` &#123;location, length&#125;, `selected_text` and `verified`. Refuses with `text_not_found`, `ambiguous_text_match` (with `matches`), `selection_not_settable` (the element has no settable AXSelectedTextRange) or `selection_not_applied` (the read-back differs). Changes only the selection, never the text; follow with type_text or press_key to edit it.
 
-**macOS parameters**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="select_text--macos--element_token"></span>`element_token` | `string` | required | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of a read whose snapshot_id is s0000002a is "s0000002a:11" (also in `structuredContent.elements[].element_token`). Returns an explicit stale error naming the current snapshots once a newer read supersedes it. |
-| <span id="select_text--macos--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Omit it to use the authenticated transport's implicit lifecycle session. |
-
 </Tab>
 <Tab value="Linux">
 
 Not supported on Linux: every call refuses with `unsupported_platform`. On macOS, selects text inside a text element by `element_token` (or places the caret next to it). On Linux, click or use press_key/hotkey to move the selection.
 
-**Linux parameters**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="select_text--linux--element_token"></span>`element_token` | `string` | required | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
-| <span id="select_text--linux--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-
 </Tab>
 <Tab value="Windows">
 
 Not supported on Windows: every call refuses with `unsupported_platform`. On macOS, selects text inside a text element by `element_token` (or places the caret next to it). On Windows, click or use press_key/hotkey to move the selection.
-
-**Windows parameters**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="select_text--windows--element_token"></span>`element_token` | `string` | required | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
-| <span id="select_text--windows--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 
 </Tab>
 </Tabs>
@@ -442,9 +421,11 @@ Not supported on Windows: every call refuses with `unsupported_platform`. On mac
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="select_text--element_token"></span>`element_token` | `string` | required | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
 | <span id="select_text--pid"></span>`pid` | `integer` |  | Target process ID. Optional with element_token (the token carries the pid). |
 | <span id="select_text--prefix"></span>`prefix` | `string` |  | Text that must immediately precede the match. Use it (or suffix) to pick one of several occurrences. |
 | <span id="select_text--selection_type"></span>`selection_type` | `"text" \| "cursor_before" \| "cursor_after"` | `"text"` | "text" selects the match; "cursor_before"/"cursor_after" put a zero-length caret at its start/end. |
+| <span id="select_text--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="select_text--suffix"></span>`suffix` | `string` |  | Text that must immediately follow the match. |
 | <span id="select_text--text"></span>`text` | `string` | required | Exact, case-sensitive text to find in the element's value. |
 | <span id="select_text--window_id"></span>`window_id` | `integer` |  | Window ID. Omit with element_token. |

@@ -566,18 +566,16 @@ fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeo
         (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 as u32) != 0
     };
 
-    let primary_error = match (
-        layered,
-        unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) },
-    ) {
-        (false, Ok(capture)) => return Ok(capture),
-        (false, Err(primary_error))
-            if primary_error.to_string().contains("minimized window") =>
-        {
-            return Err(primary_error);
+    let primary_error = if layered {
+        None
+    } else {
+        match unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) } {
+            Ok(capture) => return Ok(capture),
+            Err(primary_error) if primary_error.to_string().contains("minimized window") => {
+                return Err(primary_error);
+            }
+            Err(primary_error) => Some(primary_error),
         }
-        (false, Err(primary_error)) => Some(primary_error),
-        (true, _) => None,
     };
 
     {

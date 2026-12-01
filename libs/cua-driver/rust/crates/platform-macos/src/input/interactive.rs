@@ -265,13 +265,22 @@ fn run_worker(
 }
 
 /// One pointer sample ready to post: the native event, the point in the
-/// target's own coordinates, the button it concerns, and the click count
-/// stamped on it (`None` for a move or drag).
+/// target's own coordinates, the button it concerns, the click count stamped
+/// on it (`None` for a move or drag), and its click group.
 struct PointerSample {
     event: CGEvent,
     window_local: (f64, f64),
     button: PointerButton,
     click_state: Option<i64>,
+    click_group: i64,
+}
+
+/// A button held down: the click count and group its release carries.
+#[derive(Debug, Clone, Copy)]
+struct HeldPress {
+    button: PointerButton,
+    click_state: i64,
+    click_group: i64,
 }
 
 struct NativeInputState {
@@ -280,8 +289,8 @@ struct NativeInputState {
     pressed_button: Option<PointerButton>,
     click_group_id: i64,
     clicks: ClickCounter,
-    /// Click count of the press in progress (0 when no button is down).
-    click_state: i64,
+    /// Buttons down now, oldest first, each with its own count and group.
+    held: Vec<HeldPress>,
     scroll_residual_x: f64,
     scroll_residual_y: f64,
     bounds: crate::windows::WindowBounds,
@@ -300,7 +309,7 @@ impl NativeInputState {
             pressed_button: None,
             click_group_id: 1,
             clicks: ClickCounter::new(double_click_interval(), CLICK_SLOP_PX),
-            click_state: 0,
+            held: Vec::new(),
             scroll_residual_x: 0.0,
             scroll_residual_y: 0.0,
             bounds,
@@ -422,6 +431,7 @@ impl NativeInputState {
             sample.window_local,
             sample.button,
             sample.click_state,
+            sample.click_group,
         );
         Ok(())
     }
@@ -455,39 +465,60 @@ impl NativeInputState {
             .map_err(|_| native("pointer event creation failed"))?;
         event.set_flags(modifier_flags(modifiers));
 
-        match phase {
+        if !self.held.is_empty() && matches!(phase, PointerPhase::Move | PointerPhase::Up) {
+            // A drag is not a click: a press after it starts over.
+            self.clicks.moved((point.x, point.y));
+        }
+        let (click_state, click_group) = match phase {
             PointerPhase::Down => {
-                self.pressed_button = Some(effective_button);
                 let count = self
                     .clicks
                     .press(effective_button, (point.x, point.y), Instant::now());
-                self.click_state = i64::from(count);
                 if count == 1 {
                     // One click group spans a whole multi-click, as the
                     // tool paths' double-clicks do.
                     self.click_group_id = self.click_group_id.wrapping_add(1).max(1);
                 }
+                let press = HeldPress {
+                    button: effective_button,
+                    click_state: i64::from(count),
+                    click_group: self.click_group_id,
+                };
+                self.held.retain(|held| held.button != effective_button);
+                self.held.push(press);
+                (Some(press.click_state), press.click_group)
             }
-            PointerPhase::Cancel => self.clicks.reset(),
-            PointerPhase::Up | PointerPhase::Move => {}
-        }
-        let click_state = matches!(
-            phase,
-            PointerPhase::Down | PointerPhase::Up | PointerPhase::Cancel
-        )
-        .then_some(self.click_state);
+            PointerPhase::Up | PointerPhase::Cancel => {
+                if phase == PointerPhase::Cancel {
+                    self.clicks.reset();
+                }
+                let released = self
+                    .held
+                    .iter()
+                    .position(|held| held.button == effective_button)
+                    .map(|index| self.held.remove(index));
+                (
+                    Some(released.map_or(1, |held| held.click_state)),
+                    released.map_or(self.click_group_id, |held| held.click_group),
+                )
+            }
+            PointerPhase::Move => (
+                None,
+                self.held
+                    .last()
+                    .map_or(self.click_group_id, |held| held.click_group),
+            ),
+        };
         if let Some(click_state) = click_state {
             event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
         }
-        if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
-            self.pressed_button = None;
-            self.click_state = 0;
-        }
+        self.pressed_button = self.held.last().map(|held| held.button);
         Ok(PointerSample {
             event,
             window_local,
             button: effective_button,
             click_state,
+            click_group,
         })
     }
 
@@ -584,13 +615,14 @@ impl NativeInputState {
     }
 
     /// Post a pointer event; `click_state` is the click count of a press or
-    /// release (`None` for a move or drag).
+    /// release (`None` for a move or drag), `click_group` its click group.
     fn post_pointer(
         &self,
         event: &CGEvent,
         window_local: (f64, f64),
         button: PointerButton,
         click_state: Option<i64>,
+        click_group: i64,
     ) {
         if self.is_foreground() {
             event.post(CGEventTapLocation::HID);
@@ -600,7 +632,7 @@ impl NativeInputState {
                 event,
                 Some(window_local),
                 Some(self.config.window_id),
-                Some(self.click_group_id),
+                Some(click_group),
                 click_state.unwrap_or(0),
                 pointer_button_number(button),
                 if click_state.is_some() { 3 } else { 0 },
@@ -818,6 +850,55 @@ mod tests {
                 .event
                 .get_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE),
             0
+        );
+    }
+
+    #[test]
+    fn a_drag_does_not_count_toward_the_next_click() {
+        let config = InteractiveInputConfig::display(0.0, 0.0, 1024.0, 768.0);
+        let bounds = target_window_bounds(&config).unwrap();
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let mut state = NativeInputState::new(config, source, bounds);
+        let mut sample = |phase, x, y| {
+            state
+                .pointer_event(phase, Some(PointerButton::Left), x, y, &[])
+                .unwrap()
+                .click_state
+        };
+
+        assert_eq!(sample(PointerPhase::Down, 0.5, 0.5), Some(1));
+        assert_eq!(sample(PointerPhase::Move, 0.6, 0.5), None);
+        assert_eq!(sample(PointerPhase::Up, 0.6, 0.5), Some(1));
+        assert_eq!(sample(PointerPhase::Down, 0.5, 0.5), Some(1));
+    }
+
+    #[test]
+    fn each_held_button_releases_with_its_own_count() {
+        let config = InteractiveInputConfig::display(0.0, 0.0, 1024.0, 768.0);
+        let bounds = target_window_bounds(&config).unwrap();
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let mut state = NativeInputState::new(config, source, bounds);
+        let mut sample = |phase, button| {
+            let sample = state
+                .pointer_event(phase, Some(button), 0.5, 0.5, &[])
+                .unwrap();
+            (sample.click_state, sample.click_group)
+        };
+
+        sample(PointerPhase::Down, PointerButton::Left);
+        sample(PointerPhase::Up, PointerButton::Left);
+        let (left, left_group) = sample(PointerPhase::Down, PointerButton::Left);
+        assert_eq!(left, Some(2));
+        let (right, right_group) = sample(PointerPhase::Down, PointerButton::Right);
+        assert_eq!(right, Some(1));
+        assert_ne!(right_group, left_group);
+        assert_eq!(
+            sample(PointerPhase::Up, PointerButton::Left),
+            (Some(2), left_group)
+        );
+        assert_eq!(
+            sample(PointerPhase::Up, PointerButton::Right),
+            (Some(1), right_group)
         );
     }
 

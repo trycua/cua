@@ -275,6 +275,17 @@ impl ClickCounter {
         self.count
     }
 
+    /// The pointer moved to `point` while a button was held. Beyond the slop
+    /// of the last press that is a drag, so the next press starts over.
+    pub fn moved(&mut self, point: (f64, f64)) {
+        if self
+            .last
+            .is_some_and(|last| (point.0 - last.point.0).hypot(point.1 - last.point.1) > self.slop)
+        {
+            self.reset();
+        }
+    }
+
     /// The click count of the last press (0 before the first).
     pub fn count(&self) -> u32 {
         self.count
@@ -690,5 +701,27 @@ mod tests {
         clicks.reset();
         assert_eq!(clicks.count(), 0);
         assert_eq!(clicks.press(PointerButton::Right, (15.0, 10.0), soon), 1);
+    }
+
+    #[test]
+    fn a_drag_beyond_the_slop_ends_the_sequence() {
+        let start = Instant::now();
+        let soon = start + Duration::from_millis(100);
+        let mut clicks = ClickCounter::new(Duration::from_millis(500), 4.0);
+
+        clicks.press(PointerButton::Left, (10.0, 10.0), start);
+        clicks.moved((13.0, 10.0));
+        assert_eq!(
+            clicks.press(PointerButton::Left, (10.0, 10.0), soon),
+            2,
+            "a jitter within the slop is still a click"
+        );
+
+        clicks.moved((40.0, 10.0));
+        assert_eq!(
+            clicks.press(PointerButton::Left, (10.0, 10.0), soon),
+            1,
+            "a press after a drag away and back starts over"
+        );
     }
 }

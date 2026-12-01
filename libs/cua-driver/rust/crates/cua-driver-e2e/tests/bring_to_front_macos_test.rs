@@ -653,7 +653,12 @@ fn increment_button_rect(pid: u32) -> (f64, f64, f64, f64) {
         &format!(
             "repeat with e in (entire contents of window \"{MAIN_TITLE}\")\n\
              try\n\
-             if role of e is \"AXButton\" and title of e is \"Increment\" then\n\
+             set found to false\n\
+             try\n\
+             if (value of attribute \"AXIdentifier\" of e) is \"btn-increment\" then set found to true\n\
+             end try\n\
+             if not found and role of e is \"AXButton\" and name of e is \"Increment\" then set found to true\n\
+             if found then\n\
              set p to position of e\n\
              set s to size of e\n\
              return ((item 1 of p) as text) & \",\" & ((item 2 of p) as text) & \",\" & ((item 1 of s) as text) & \",\" & ((item 2 of s) as text)\n\

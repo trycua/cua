@@ -516,7 +516,35 @@ impl CaptureLookupError {
     }
 }
 
+/// Recovery hint for a capture the caller's session cannot see. Captures
+/// belong to the session that took them, an unnamed one-shot CLI call's
+/// session ends with that call, and an admitted action spends its capture.
+pub const CAPTURE_SESSION_HINT: &str =
+    "Captures belong to the session that took them, and an unnamed one-shot CLI call's \
+     session ends with that call, so pass the same \"session\" label to the capture read and \
+     to this call. If both already share a label, the capture was spent by an earlier action \
+     or its session ended: take a fresh capture in that session.";
+
+impl CaptureLookupError {
+    /// Session recovery hint for misses a missing or mismatched `session`
+    /// label explains; `None` when the session cannot be the cause.
+    pub const fn session_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Unknown | Self::GenerationMismatch => Some(CAPTURE_SESSION_HINT),
+            Self::Expired | Self::TargetMismatch => None,
+        }
+    }
+}
+
 impl CaptureActionError {
+    /// Session recovery hint, when the refusal is a session-explained miss.
+    pub const fn session_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Lookup(lookup) => lookup.session_hint(),
+            _ => None,
+        }
+    }
+
     /// Stable structured `code` reported by every platform adapter when
     /// capture-bound action admission refuses. Adapters must not remap it.
     pub const fn wire_code(&self) -> &'static str {
@@ -538,6 +566,13 @@ pub fn admission_error_code(error: &anyhow::Error) -> &'static str {
     error
         .downcast_ref::<CaptureActionError>()
         .map_or(CAPTURE_ACTION_REFUSED_CODE, CaptureActionError::wire_code)
+}
+
+/// Session recovery hint for an adapter's admission failure, if any.
+pub fn admission_session_hint(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<CaptureActionError>()
+        .and_then(CaptureActionError::session_hint)
 }
 
 #[derive(Clone)]
@@ -2042,6 +2077,33 @@ mod tests {
                 .unwrap()
                 .session_generation(),
             1
+        );
+    }
+
+    #[test]
+    fn session_explained_capture_misses_carry_the_session_hint() {
+        for (error, hinted) in [
+            (CaptureLookupError::Unknown, true),
+            (CaptureLookupError::GenerationMismatch, true),
+            (CaptureLookupError::Expired, false),
+            (CaptureLookupError::TargetMismatch, false),
+        ] {
+            let expected = hinted.then_some(CAPTURE_SESSION_HINT);
+            assert_eq!(error.session_hint(), expected);
+            assert_eq!(
+                admission_session_hint(&anyhow::Error::new(CaptureActionError::Lookup(error))),
+                expected
+            );
+        }
+        assert_eq!(
+            admission_session_hint(&anyhow::Error::new(
+                CaptureActionError::InvalidScreenshotPoint
+            )),
+            None
+        );
+        assert_eq!(
+            admission_session_hint(&anyhow::Error::new(CaptureIdParseError::InvalidFormat)),
+            None
         );
     }
 

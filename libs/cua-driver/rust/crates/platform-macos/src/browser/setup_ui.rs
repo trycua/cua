@@ -341,15 +341,25 @@ fn foreground_click(
     crate::input::skylight::with_foreground_assist(pid, window_id, || {
         std::thread::sleep(Duration::from_millis(60));
         let (x, y) = point()?;
-        // Checked after `point`, which may block, and right before the click.
-        if crate::apps::frontmost_pid() != Some(pid) {
-            anyhow::bail!(lost_foreground);
-        }
-        let under = crate::tools::desktop_pointer_guard::window_under_point(x, y);
-        if under.map(|window| window.window_id) != Some(window_id) {
-            anyhow::bail!("the click point was not over the approved browser window");
-        }
-        crate::input::mouse::click_at_xy_desktop_preserving_cursor(PromptInput::Refuse, x, y)?;
+        // Checked after `point`, which may block, and again after the cursor
+        // warp settles, immediately before the mouse-down.
+        let approved_target = || {
+            if crate::apps::frontmost_pid() != Some(pid) {
+                anyhow::bail!(lost_foreground);
+            }
+            let under = crate::tools::desktop_pointer_guard::window_under_point(x, y);
+            if under.map(|window| window.window_id) != Some(window_id) {
+                anyhow::bail!("the click point was not over the approved browser window");
+            }
+            Ok(())
+        };
+        approved_target()?;
+        crate::input::mouse::click_at_xy_desktop_preserving_cursor(
+            PromptInput::Refuse,
+            x,
+            y,
+            &approved_target,
+        )?;
         std::thread::sleep(Duration::from_millis(60));
         Ok(())
     })

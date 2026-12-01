@@ -102,8 +102,8 @@ moment. If macOS still keeps the item unavailable it refuses with
 `background_unavailable` (then, if the user allows it, `bring_to_front` first).
 One exception: a Save (the ⌘S item) of a document window that stays disabled is
 saved through the app's scripting interface instead, still in the background,
-and the
-result says so; TextEdit disables Save whenever it is behind the user's window.
+and the result says so; TextEdit disables Save whenever it is behind the user's
+window.
 A Save is verified on disk. A background `hotkey` whose combo is a menu item's
 key equivalent (⌘S, ⌘W, ⌘C, ...) in a native app takes the same route, because
 background key events never reach an app's menus; no keys are sent. With `x`,`y`

@@ -717,9 +717,13 @@ fn add_key_window(result: &mut ToolResult, key: Option<u32>) {
     let Some(key) = key else {
         return;
     };
-    if let Some(data) = result.structured_content.as_mut() {
-        data["key_window_id"] = serde_json::json!(key);
+    let Some(data) = result.structured_content.as_mut() else {
+        return;
+    };
+    if data["code"] != super::WINDOW_NOT_KEY || data["window_id"] == key {
+        return;
     }
+    data["key_window_id"] = serde_json::json!(key);
     result
         .content
         .push(cua_driver_core::protocol::Content::text(format!(
@@ -1350,6 +1354,27 @@ mod tests {
             .filter_map(|value| value["text"].as_str().map(str::to_owned))
             .collect();
         assert!(text.contains("retry in the background with window_id 8"));
+    }
+
+    #[test]
+    fn a_key_window_is_named_only_on_window_not_key_for_another_window() {
+        // The requested window is the focused one but was not confirmed key:
+        // retrying with the same id would not help.
+        let result = unbound_menu_window(42, 8, Some(8), Some(8), false);
+        assert!(result
+            .structured_content
+            .unwrap()
+            .get("key_window_id")
+            .is_none());
+        // Another refusal code gets no retry advice.
+        let mut other = refusal("invoke_menu: unrelated".into());
+        add_key_window(&mut other, Some(8));
+        assert!(other
+            .structured_content
+            .unwrap()
+            .get("key_window_id")
+            .is_none());
+        assert_eq!(other.content.len(), 1);
     }
 
     /// Issue #4635: an off-Space window whose sibling holds the menu context

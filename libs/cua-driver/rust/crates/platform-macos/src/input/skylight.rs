@@ -189,11 +189,12 @@ impl WindowKeyScope {
     }
 }
 
-/// Whether the app's key window moved, during the scope, to a window that is
-/// neither the scope's target nor the one it replaced: a dialog or document
-/// the action opened. That window stays key; the caller acts on it next.
-fn key_moved_to_new_window(now: Option<u32>, target: u32, previous: Option<u32>) -> bool {
-    now.is_some_and(|window| window != target && Some(window) != previous)
+/// Whether the app's key window moved, during the scope, to a window that was
+/// not on screen when the scope began: a dialog or document the action
+/// opened. That window stays key; the caller acts on it next. Key that fell
+/// to a window that was already open (the target closed) is handed back.
+fn key_moved_to_new_window(now: Option<u32>, target: u32, order_before: &[u32]) -> bool {
+    now.is_some_and(|window| window != target && !order_before.contains(&window))
 }
 
 impl Drop for WindowKeyScope {
@@ -204,7 +205,7 @@ impl Drop for WindowKeyScope {
         if key_moved_to_new_window(
             key_focus_of_pid(self.pid).window.map(|window| window.own),
             self.target,
-            self.previous,
+            &self.order_before,
         ) {
             return;
         }
@@ -1794,11 +1795,14 @@ mod tests {
         use super::key_moved_to_new_window;
         // Edit Chart (726) opened from the main window (584) while the
         // listing (810) had been key: leave the dialog key.
-        assert!(key_moved_to_new_window(Some(726), 584, Some(810)));
-        // Key still on the scope's target or back on the old window: restore.
-        assert!(!key_moved_to_new_window(Some(584), 584, Some(810)));
-        assert!(!key_moved_to_new_window(Some(810), 584, Some(810)));
-        assert!(!key_moved_to_new_window(None, 584, Some(810)));
+        let before = [810, 584, 333];
+        assert!(key_moved_to_new_window(Some(726), 584, &before));
+        // Key still on the scope's target, back on the old window, or on a
+        // window that was already open (the target closed): restore.
+        assert!(!key_moved_to_new_window(Some(584), 584, &before));
+        assert!(!key_moved_to_new_window(Some(810), 584, &before));
+        assert!(!key_moved_to_new_window(Some(333), 584, &before));
+        assert!(!key_moved_to_new_window(None, 584, &before));
     }
 
     #[test]

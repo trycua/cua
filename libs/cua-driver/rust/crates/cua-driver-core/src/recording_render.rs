@@ -173,22 +173,39 @@ pub fn render(
     let skips: Vec<f64> = segments.iter().filter_map(Segment::skipped_ms).collect();
     let draw_labels = !skips.is_empty() && has_filter(&ffmpeg, "drawtext");
     // Without skips the stream keeps its timeline, so a plain `-vf` chain
-    // does; fast-forward needs a graph that splits and rejoins it.
-    let (filter_flag, filter_graph) = if skips.is_empty() {
+    // does. Fast-forward needs a graph that splits and rejoins it; that graph
+    // grows with every turn, so it goes to ffmpeg as a file rather than one
+    // argument, which a long recording would push past the OS limit.
+    let mut filter_args: Vec<std::ffi::OsString> = Vec::new();
+    let _graph_file = if skips.is_empty() {
         let tail = "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p";
         let chain = if zoom_chain.is_empty() {
             tail.to_string()
         } else {
             format!("{zoom_chain},{tail}")
         };
-        ("-vf", chain)
+        filter_args.extend(["-vf".into(), chain.into()]);
+        None
     } else {
         let graph = build_fast_forward_graph(
             &zoom_chain,
             &segments,
             draw_labels.then_some(traj.metadata.video_height),
         );
-        ("-filter_complex", graph)
+        let mut file = tempfile::Builder::new()
+            .prefix("cua-render-")
+            .suffix(".filtergraph")
+            .tempfile()
+            .map_err(|e| anyhow::anyhow!("create filter graph file: {e}"))?;
+        std::io::Write::write_all(&mut file, graph.as_bytes())
+            .map_err(|e| anyhow::anyhow!("write filter graph file: {e}"))?;
+        filter_args.extend([
+            filter_script_flag(&ffmpeg).into(),
+            file.path().as_os_str().to_owned(),
+            "-map".into(),
+            "[out]".into(),
+        ]);
+        Some(file)
     };
 
     // Build ffmpeg command.
@@ -198,12 +215,8 @@ pub fn render(
         .arg("error")
         .arg("-i")
         .arg(&traj.metadata.video_path)
-        .arg(filter_flag)
-        .arg(&filter_graph);
-    if filter_flag == "-filter_complex" {
-        cmd.arg("-map").arg("[out]");
-    }
-    cmd.arg("-c:v")
+        .args(&filter_args)
+        .arg("-c:v")
         .arg("libx264")
         .arg("-preset")
         .arg("medium") // medium is fine for off-line render
@@ -233,10 +246,15 @@ pub fn render(
     })
 }
 
-/// Build the `-filter_complex` graph that cuts the (optionally zoomed)
-/// stream into `segments`, retimes each skipped stretch to
-/// `SKIP_OUTPUT_MS`, and joins them back together. `label_height` is the
-/// video height when `+N s` labels should be drawn, `None` to leave them out.
+/// Build the filter graph that cuts the (optionally zoomed) stream into
+/// `segments`, retimes each skipped stretch to `SKIP_OUTPUT_MS`, and joins
+/// them back together. `label_height` is the video height when `+N s`
+/// labels should be drawn, `None` to leave them out.
+///
+/// The stream is set to a constant 30 fps with a microsecond time base
+/// before the split. Without that, frames out of zoompan keep durations
+/// that `setpts` does not rescale, and the final `fps` pads the output to
+/// the unscaled end, so a zoomed render came out longer than its source.
 fn build_fast_forward_graph(
     zoom_chain: &str,
     segments: &[Segment],
@@ -248,7 +266,7 @@ fn build_fast_forward_graph(
         graph.push_str(zoom_chain);
         graph.push(',');
     }
-    graph.push_str(&format!("split={n}"));
+    graph.push_str(&format!("fps=30,settb=AVTB,split={n}"));
     for i in 0..n {
         graph.push_str(&format!("[s{i}]"));
     }
@@ -287,6 +305,37 @@ fn build_fast_forward_graph(
         "concat=n={n}:v=1:a=0,fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
     ));
     graph
+}
+
+/// The option that reads a filter graph from a file. ffmpeg 7 added
+/// `-/filter_complex <file>`, and later releases dropped the older
+/// `-filter_complex_script <file>`, which is all that ffmpeg 6 and earlier
+/// understand.
+fn filter_script_flag(ffmpeg: &Path) -> &'static str {
+    let version = Command::new(ffmpeg)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    match ffmpeg_major_version(&version) {
+        Some(major) if major < 7 => "-filter_complex_script",
+        _ => "-/filter_complex",
+    }
+}
+
+/// Major version from `ffmpeg -version` output, such as `6` from
+/// `ffmpeg version 6.1.1-3ubuntu5` or `9` from `ffmpeg version n9.0.2-…`.
+/// `None` for builds from git (`N-12345-g…`), which are current.
+fn ffmpeg_major_version(version_output: &str) -> Option<u32> {
+    let token = version_output.split_whitespace().nth(2)?;
+    let digits: String = token
+        .trim_start_matches('n')
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
 }
 
 /// Whether this ffmpeg build has the named filter (`drawtext` needs
@@ -418,7 +467,7 @@ mod tests {
         let graph = build_fast_forward_graph("zoompan=z='1'", &segments, Some(720));
         assert_eq!(
             graph,
-            "[0:v]zoompan=z='1',split=3[s0][s1][s2];\
+            "[0:v]zoompan=z='1',fps=30,settb=AVTB,split=3[s0][s1][s2];\
              [s0]trim=start=0:end=4.7,setpts=(PTS-STARTPTS)*0.1276595744680851,\
              drawtext=text='+4.7 s':fontsize=51:fontcolor=white:box=1:boxcolor=black@0.6:\
              boxborderw=17:x=(w-tw)/2:y=h-th-102[v0];\
@@ -427,6 +476,26 @@ mod tests {
              drawtext=text='+13 s':fontsize=51:fontcolor=white:box=1:boxcolor=black@0.6:\
              boxborderw=17:x=(w-tw)/2:y=h-th-102[v2];\
              [v0][v1][v2]concat=n=3:v=1:a=0,fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+        );
+    }
+
+    #[test]
+    fn graph_file_flag_follows_the_ffmpeg_version() {
+        assert_eq!(
+            ffmpeg_major_version("ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023"),
+            Some(6)
+        );
+        assert_eq!(
+            ffmpeg_major_version("ffmpeg version n9.0.2-17-g2a571b6068-20260930 Copyright"),
+            Some(9)
+        );
+        assert_eq!(
+            ffmpeg_major_version("ffmpeg version 7.0.2-static https://example"),
+            Some(7)
+        );
+        assert_eq!(
+            ffmpeg_major_version("ffmpeg version N-118000-g1234abcd Copyright"),
+            None
         );
     }
 
@@ -442,7 +511,7 @@ mod tests {
         let graph = build_fast_forward_graph("", &segments, None);
         assert_eq!(
             graph,
-            "[0:v]split=2[s0][s1];\
+            "[0:v]fps=30,settb=AVTB,split=2[s0][s1];\
              [s0]trim=start=0:end=4.7,setpts=(PTS-STARTPTS)*0.1276595744680851[v0];\
              [s1]trim=start=4.7,setpts=PTS-STARTPTS[v1];\
              [v0][v1]concat=n=2:v=1:a=0,fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"

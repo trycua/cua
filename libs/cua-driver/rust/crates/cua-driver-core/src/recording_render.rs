@@ -263,6 +263,10 @@ fn build_fast_forward_graph(
     let n = segments.len();
     let mut graph = String::from("[0:v]");
     if !zoom_chain.is_empty() {
+        // zoompan emits one frame per input frame at its own fixed rate, so
+        // a variable-rate recording has to be constant-rate going in, or
+        // its output timestamps drift away from the turn times.
+        graph.push_str("fps=30,");
         graph.push_str(zoom_chain);
         graph.push(',');
     }
@@ -467,7 +471,7 @@ mod tests {
         let graph = build_fast_forward_graph("zoompan=z='1'", &segments, Some(720));
         assert_eq!(
             graph,
-            "[0:v]zoompan=z='1',fps=30,settb=AVTB,split=3[s0][s1][s2];\
+            "[0:v]fps=30,zoompan=z='1',fps=30,settb=AVTB,split=3[s0][s1][s2];\
              [s0]trim=start=0:end=4.7,setpts=(PTS-STARTPTS)*0.1276595744680851,\
              drawtext=text='+4.7 s':fontsize=51:fontcolor=white:box=1:boxcolor=black@0.6:\
              boxborderw=17:x=(w-tw)/2:y=h-th-102[v0];\

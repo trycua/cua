@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{schema_settings, CaptureScope, EscalationReason, Platform};
+use crate::{schema_settings, CaptureScope, Platform};
 use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -106,8 +106,14 @@ pub fn conforming_error_envelope(structured: Value) -> Value {
 /// The success variant is kept exactly as generated — still closed, so success
 /// payloads stay strictly checked — and the refusal envelope joins it as a
 /// sibling variant.
+///
+/// Integer window-id properties also accept the decimal string the MCP
+/// boundary emits for ids a JSON double cannot hold; see [`crate::window_id`].
 pub fn advertised_output_schema(success: Value) -> Value {
-    serde_json::json!({ "type": "object", "anyOf": [success, refusal_envelope_schema()] })
+    let mut schema =
+        serde_json::json!({ "type": "object", "anyOf": [success, refusal_envelope_schema()] });
+    crate::window_id::accept_decimal_window_ids(&mut schema);
+    schema
 }
 
 pub(crate) fn output_schema_with_additional_properties<T: JsonSchema>(
@@ -179,7 +185,7 @@ impl EffectiveScope {
     }
 }
 
-/// Successful structured result shared by session state and escalation tools.
+/// Capture-scope state carried by the `start_session` result.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
 pub struct SessionStateOutput {
     pub session: String,
@@ -191,10 +197,6 @@ pub struct SessionStateOutput {
     /// Compatibility field: this reports whether this session has unlocked
     /// desktop capture scope. It is not an operating-system lock-screen probe.
     pub desktop_unlocked: bool,
-    #[schemars(required, schema_with = "nullable_escalation_reason_schema")]
-    pub escalation_reason: Option<EscalationReason>,
-    #[schemars(required, schema_with = "nullable_string_schema")]
-    pub escalation_detail: Option<String>,
 }
 
 impl ToolOutput for SessionStateOutput {}
@@ -262,6 +264,9 @@ pub struct StartSessionOutput {
     /// The `cursor_motion` this call applied, echoed as sent. Absent when the call did not set one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_motion: Option<crate::CursorMotionSelection>,
+    /// The `cursor_badge` this call applied, echoed as sent. Absent when the call did not set one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_badge: Option<crate::CursorBadgeSelection>,
 }
 
 impl ToolOutput for StartSessionOutput {}
@@ -343,6 +348,12 @@ pub struct CursorVisualOutput {
     pub preempted_count: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct CursorBadgeOutput {
+    /// Whether the badge may show the session label text.
+    pub show_session_label: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct CursorPointOutput {
     pub x: f64,
@@ -373,6 +384,14 @@ pub struct SetAgentCursorThemeOutput {
 
 impl ToolOutput for SetAgentCursorThemeOutput {}
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct SetAgentCursorBadgeOutput {
+    pub session: String,
+    pub badge: CursorBadgeOutput,
+}
+
+impl ToolOutput for SetAgentCursorBadgeOutput {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct GetAgentCursorStateOutput {
     pub session: String,
@@ -384,6 +403,9 @@ pub struct GetAgentCursorStateOutput {
     pub theme: CursorThemeOutput,
     pub visual_state: CursorVisualOutput,
     pub motion: CursorMotionOutput,
+    /// Badge settings. Absent from daemons that predate badge settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<CursorBadgeOutput>,
 }
 
 impl ToolOutput for GetAgentCursorStateOutput {}
@@ -887,24 +909,6 @@ fn nullable_string_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema
 fn nullable_cursor_point_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let point = generator.subschema_for::<CursorPointOutput>();
     schemars::json_schema!({ "anyOf": [point, { "type": "null" }] })
-}
-
-fn nullable_escalation_reason_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({
-        "anyOf": [
-            {
-                "type": "string",
-                "enum": [
-                    "ax_tree_pixel_mismatch",
-                    "background_delivery_failed",
-                    "foreground_ineffective",
-                    "no_window_target",
-                    "other"
-                ]
-            },
-            { "type": "null" }
-        ]
-    })
 }
 
 #[cfg(test)]

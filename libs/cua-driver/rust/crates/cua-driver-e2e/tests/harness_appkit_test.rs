@@ -3506,13 +3506,12 @@ fn own_menu_window_on_screen(driver: &mut McpDriver, pid: u32) -> bool {
             "list_windows",
             serde_json::json!({"pid": pid, "on_screen_only": true}),
         );
+        assert!(!response.is_error(), "list_windows: {}", response.raw);
         let open = response.structured()["windows"]
             .as_array()
-            .is_some_and(|windows| {
-                windows
-                    .iter()
-                    .any(|window| window["layer"].as_i64() == Some(101))
-            });
+            .unwrap_or_else(|| panic!("list_windows returned no windows array: {}", response.raw))
+            .iter()
+            .any(|window| window["layer"].as_i64() == Some(101));
         if !open || Instant::now() >= deadline {
             return open;
         }

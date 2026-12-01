@@ -98,8 +98,8 @@ documents to satisfy this check. An enabled item is pressed without opening its
 menu. An item the app disables only because it is inactive (TextEdit's Edit >
 Paste) is pressed after the app is told the window is key and the menu levels
 above the item are opened, so AppKit re-validates it; any menu left open is
-closed and the app is told it is no longer active. The menu is on screen for a
-moment. If macOS still keeps the item unavailable it refuses with
+closed (the result says if it may still be open) and the app is told it is no
+longer active. The menu is on screen for a moment. If macOS still keeps the item unavailable it refuses with
 `background_unavailable` (then, if the user allows it, `bring_to_front` first).
 One exception: a Save (the ⌘S item) of a document window that stays disabled is
 saved through the app's scripting interface instead, still in the background,

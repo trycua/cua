@@ -194,24 +194,9 @@ impl WindowKeyScope {
     }
 }
 
-/// Whether the app's key window moved, during the scope, to a window that was
-/// not on screen when the scope began: a dialog or document the action
-/// opened. That window stays key; the caller acts on it next. Key that fell
-/// to a window that was already open (the target closed) is handed back.
-fn key_moved_to_new_window(now: Option<u32>, target: u32, order_before: &[u32]) -> bool {
-    now.is_some_and(|window| window != target && !order_before.contains(&window))
-}
-
 impl Drop for WindowKeyScope {
     fn drop(&mut self) {
         if self.primed == KeyPrime::AlreadyKey {
-            return;
-        }
-        if key_moved_to_new_window(
-            key_focus_of_pid(self.pid).window.map(|window| window.own),
-            self.target,
-            &self.order_before,
-        ) {
             return;
         }
         let Some(previous) = restore_target(
@@ -1793,21 +1778,6 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(max_inside.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_window_the_action_opened_keeps_key_when_the_scope_ends() {
-        use super::key_moved_to_new_window;
-        // Edit Chart (726) opened from the main window (584) while the
-        // listing (810) had been key: leave the dialog key.
-        let before = [810, 584, 333];
-        assert!(key_moved_to_new_window(Some(726), 584, &before));
-        // Key still on the scope's target, back on the old window, or on a
-        // window that was already open (the target closed): restore.
-        assert!(!key_moved_to_new_window(Some(584), 584, &before));
-        assert!(!key_moved_to_new_window(Some(810), 584, &before));
-        assert!(!key_moved_to_new_window(Some(333), 584, &before));
-        assert!(!key_moved_to_new_window(None, 584, &before));
     }
 
     #[test]

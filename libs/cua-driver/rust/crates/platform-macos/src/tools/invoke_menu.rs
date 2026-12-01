@@ -645,6 +645,8 @@ async fn run_admitted<T: Send + 'static>(
 #[derive(Debug, Clone, Copy)]
 struct PressedItem {
     is_save: bool,
+    /// The press ran from an opened menu that could not be confirmed closed.
+    menu_left_open: bool,
 }
 
 /// Whether a menu item's key equivalent is plain Command-S, the Save
@@ -871,7 +873,10 @@ unsafe fn invoke_path_in_background(
         let Some(action) = bound? else {
             menus_before = Some(crate::windows::menu_window_ids(pid).unwrap_or_default());
             return match press_in_opened_menus(pid, window_id, path, admission)? {
-                true => Ok(PressedItem { is_save }),
+                true => Ok(PressedItem {
+                    is_save,
+                    menu_left_open: false,
+                }),
                 false => Err(disabled_in_background(path, is_save)),
             };
         };
@@ -881,17 +886,34 @@ unsafe fn invoke_path_in_background(
                 "invoke_menu: native action for the final menu item failed with AX error {error}"
             )));
         }
-        Ok(PressedItem { is_save })
+        Ok(PressedItem {
+            is_save,
+            menu_left_open: false,
+        })
     })();
     CFRelease(target as CFTypeRef);
+    let mut result = result;
     if let Some(before) = menus_before {
         // The press closes the menu; a disabled item or a failure leaves it
-        // open on the user's screen.
+        // open on the user's screen. Say so when it could not be closed.
         let app = AXUIElementCreateApplication(pid);
-        if !app.is_null() {
+        let closed = if app.is_null() {
+            None
+        } else {
             set_messaging_timeout(app);
-            close_opened_menu(app, pid, &path[0], &before);
+            let closed = close_opened_menu(app, pid, &path[0], &before);
             CFRelease(app as CFTypeRef);
+            closed
+        };
+        if closed != Some(true) {
+            match &mut result {
+                Ok(pressed) => pressed.menu_left_open = true,
+                Err(BackgroundPressError::Other(message))
+                | Err(BackgroundPressError::Disabled { message, .. }) => {
+                    *message = failure_after_press(message.clone(), &path[0], closed);
+                }
+                Err(_) => {}
+            }
         }
     }
     if records_tried {
@@ -1129,9 +1151,22 @@ pub(super) async fn run_in_background(
         result
     })
     .await;
-    let preface = request.preface(&path);
+    let mut preface = request.preface(&path);
+    if matches!(
+        outcome,
+        Ok(Ok(PressedItem {
+            menu_left_open: true,
+            ..
+        }))
+    ) {
+        preface.push_str(&format!(
+            "The {} menu this call opened may still be open: press escape on the window before \
+             other input. ",
+            path[0]
+        ));
+    }
     match outcome {
-        Ok(Ok(PressedItem { is_save: true })) if document.is_some() => {
+        Ok(Ok(PressedItem { is_save: true, .. })) if document.is_some() => {
             let file = document.clone().expect("checked");
             let written = tokio::task::spawn_blocking(move || {
                 crate::apple_events::wait_for_new_mtime(&file, before, Duration::from_secs(2))

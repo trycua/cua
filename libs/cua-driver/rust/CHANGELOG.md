@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.70.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.3...cua-driver-rs-v0.70.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** find a macOS window on another Space through the app's focused and main window ([#8980](https://github.com/trycua/cua/issues/8980)) ([3fef5ad](https://github.com/trycua/cua/commit/3fef5ad472d5fc2cc1fe60939658ebad71ae2201))
+* **cua-driver:** type background text into kitty through AXValue on macOS ([#8977](https://github.com/trycua/cua/issues/8977)) ([50be07f](https://github.com/trycua/cua/commit/50be07fcf715842b49f9b15d1f102fc90c758aa3))
+
 ## [0.70.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.2...cua-driver-rs-v0.70.3) (2026-12-01)
 
 

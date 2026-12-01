@@ -321,6 +321,21 @@ unsafe fn walk_tree_unsafe(
     max_depth: usize,
     budget: &mut WalkBudget,
 ) -> UiaTreeResult {
+    // Layered + noactivate + toolwindow overlays (the Wails floating ball in
+    // #5783) have been seen to crash uiautomationcore.dll during the subtree
+    // walk, taking the daemon down. Walk them through MSAA, like SAL windows.
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+        let hwnd_win = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        let style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) as u32;
+        let mask = WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+        if style & mask == mask {
+            return crate::msaa::walk_msaa_tree_budgeted(hwnd, budget);
+        }
+    }
+
     if let Err(e) = ensure_com() {
         return UiaTreeResult {
             tree_markdown: e,

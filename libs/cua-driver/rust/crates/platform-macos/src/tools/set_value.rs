@@ -240,6 +240,9 @@ impl Tool for SetValueTool {
             Some((element_ptr, Some(element_index))),
             Some(window_id),
         );
+        // WebKit (not Chromium or Electron) web content: a field that ignores
+        // the write may take it once focused.
+        let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
 
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
         // AXValue writes on popups / sliders can cause reflex activations
@@ -261,6 +264,7 @@ impl Tool for SetValueTool {
                         pid,
                         window_id,
                         &value,
+                        webkit_field,
                     )
                 })
                 .await
@@ -670,6 +674,7 @@ fn set_value_blocking(
     pid: i32,
     window_id: u32,
     value: &str,
+    webkit_field: bool,
 ) -> anyhow::Result<SetValueOutcome> {
     let element = element_ptr as AXUIElementRef;
 
@@ -748,10 +753,52 @@ fn set_value_blocking(
                     numeric_target.is_some(),
                 );
             }
+            // WebKit form fields ignore an AXValue write while they are not
+            // the page's focused element and accept it once they are. Focus
+            // moves inside the app only; the app is not activated or raised.
+            let mut focused_retry = false;
+            if webkit_field && !secure && write_not_applied(verified, changed) {
+                let focused =
+                    unsafe { crate::ax::bindings::set_bool_attr_true(element, "AXFocused") };
+                if focused == kAXErrorSuccess
+                    && unsafe { set_string_attr(element, "AXValue", value) } == kAXErrorSuccess
+                {
+                    focused_retry = true;
+                    for _ in 0..NOT_APPLIED_REREADS {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        unsafe {
+                            crate::ax::enablement::flush_pending_web_updates_for_element(
+                                pid, element,
+                            )
+                        };
+                        after = unsafe { copy_string_attr(element, "AXValue") };
+                        (verified, changed) = classify_write(
+                            before.as_deref(),
+                            after.as_deref(),
+                            value,
+                            numeric_target.is_some(),
+                        );
+                        if !write_not_applied(verified, changed) {
+                            break;
+                        }
+                    }
+                }
+            }
+            // kitty exposes no text while it is not focused, yet commits the
+            // write to its pty: a blank read-back there proves nothing.
+            let blank_terminal = blank_ax_value_terminal(
+                &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
+                before.as_deref(),
+                after.as_deref(),
+            );
+            (verified, changed) = honest_verdict(verified, changed, blank_terminal);
             let suffix = match (verified, changed) {
                 (Some(true), Some(false)) => " Value already matched; write was idempotent.",
                 (Some(true), _) => "",
                 (Some(false), _) => " Read-back did not confirm the value; verify via screenshot.",
+                (None, _) if blank_terminal => {
+                    " The terminal shows no text through AX here; could not confirm."
+                }
                 (None, _) => " Value is not readable through AX; could not confirm.",
             };
             // An AX write bypasses NSTextView's edit model, so a document is
@@ -763,7 +810,12 @@ fn set_value_blocking(
             };
             Ok(SetValueOutcome {
                 detail: format!(
-                    "✅ Set AXValue on [{element_index}] {role}.{suffix}{}",
+                    "✅ Set AXValue on [{element_index}] {role}{}.{suffix}{}",
+                    if focused_retry {
+                        " after focusing it (the first write was not applied)"
+                    } else {
+                        ""
+                    },
                     document.note()
                 ),
                 value: after,
@@ -870,6 +922,27 @@ fn watch_field_settle(
 
 /// How often [`watch_field_settle`] re-reads the field.
 const FIELD_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// A terminal that commits `AXValue` writes to its pty (kitty) reads blank
+/// while unfocused, so a blank read-back there proves nothing. Terminal.app
+/// and iTerm2 drop such writes: their blank read-back stays not applied.
+fn blank_ax_value_terminal(bundle_id: &str, before: Option<&str>, after: Option<&str>) -> bool {
+    crate::terminal::commits_ax_value(bundle_id)
+        && crate::terminal::read_back_is_blank(before, after)
+}
+
+/// A blank terminal read-back neither confirms nor denies the write.
+fn honest_verdict(
+    verified: Option<bool>,
+    changed: Option<bool>,
+    blank_terminal: bool,
+) -> (Option<bool>, Option<bool>) {
+    if blank_terminal {
+        (None, None)
+    } else {
+        (verified, changed)
+    }
+}
 
 /// Re-reads (100 ms apart) before an unchanged value counts as not applied.
 const NOT_APPLIED_REREADS: usize = 3;
@@ -1138,20 +1211,12 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
     }
 }
 
-/// Whether a popup belongs to a Chromium renderer (Chrome-family browsers and
-/// Electron apps), whose `<select>` menu is a native popup.
-fn is_chromium_popup_owner(pid: i32) -> bool {
-    let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
-    super::type_text::is_chromium_identity(&bundle_id)
-        || crate::browser::electron_js::ElectronJs::is_electron(pid)
-}
-
 /// Whether pressing `element` would open a Chromium or Electron `<select>`
 /// menu: an `AXPopUpButton` inside web content of a Chromium renderer. The
 /// browser's own toolbar popups have no web-area ancestor and do not match.
 pub(super) fn is_chromium_web_select(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
     unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
-        && is_chromium_popup_owner(pid)
+        && super::type_text::is_chromium_embedder(pid)
         && super::type_text::target_in_web_area(
             pid,
             Some((element as usize, None)),
@@ -1222,7 +1287,7 @@ fn select_chromium_popup_by_typeahead(
     if wanted.is_empty()
         || crate::apps::frontmost_pid() == Some(pid)
         || popup_menu_is_open(popup)
-        || !is_chromium_popup_owner(pid)
+        || !super::type_text::is_chromium_embedder(pid)
     {
         return None;
     }
@@ -1567,10 +1632,10 @@ fn hex_digit(n: u8) -> char {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_surface_trust, apply_verification_label, calc_cell_record, classify_write,
-        file_name_needs_rename, is_file_name_cell, is_get_info_name_field, not_applied_result,
-        write_not_applied, FieldSettle, SetValueOutcome, FIELD_QUIET, GET_INFO_RENAME_ROUTE,
-        LIST_RENAME_ROUTE,
+        apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record,
+        classify_write, file_name_needs_rename, honest_verdict, is_file_name_cell,
+        is_get_info_name_field, not_applied_result, write_not_applied, FieldSettle,
+        SetValueOutcome, FIELD_QUIET, GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
     };
     use std::time::Duration;
 
@@ -1701,6 +1766,44 @@ mod tests {
             "delivery_mode:\"foreground\"",
         ] {
             assert!(reason.contains(needed), "missing {needed:?}: {reason}");
+        }
+    }
+
+    /// kitty applied the write but shows no text while unfocused: the blank
+    /// read-back is unverifiable, not a write the app refused.
+    #[test]
+    fn a_blank_terminal_read_back_is_unverifiable_not_unapplied() {
+        let (verified, changed) = classify_write(Some(""), Some(""), "ax-test", false);
+        assert!(write_not_applied(verified, changed));
+        let (verified, changed) = honest_verdict(verified, changed, true);
+        assert_eq!((verified, changed), (None, None));
+        assert!(!write_not_applied(verified, changed));
+        let (verified, changed) = classify_write(Some(""), Some(""), "x", false);
+        assert_eq!(
+            honest_verdict(verified, changed, false),
+            (verified, changed)
+        );
+    }
+
+    /// Only a terminal that commits AXValue writes gets the blank pass:
+    /// Terminal.app and iTerm2 drop the write, so theirs stays not applied.
+    #[test]
+    fn a_blank_read_back_stays_not_applied_outside_kitty() {
+        assert!(blank_ax_value_terminal(
+            "net.kovidgoyal.kitty",
+            Some(""),
+            Some("")
+        ));
+        for bundle in [
+            "com.apple.Terminal",
+            "com.googlecode.iterm2",
+            "com.apple.TextEdit",
+        ] {
+            let blank = blank_ax_value_terminal(bundle, Some(""), Some(""));
+            assert!(!blank, "{bundle}");
+            let (verified, changed) = classify_write(Some(""), Some(""), "ls", false);
+            let (verified, changed) = honest_verdict(verified, changed, blank);
+            assert!(write_not_applied(verified, changed), "{bundle}");
         }
     }
 

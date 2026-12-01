@@ -1,0 +1,44 @@
+{
+  "arch": "x86_64",
+  "digest": "sha256:9701d7506de0a1a4f88bcfc4e96f0900011a2691108dcbabaedf13cc3827f243",
+  "lanes": {
+    "runc": {
+      "counts": {
+        "fail": 0,
+        "pass": 124,
+        "skip": 11,
+        "warn": 0
+      },
+      "date": "2026-12-01T05:45:32Z",
+      "manifest_sha256": "b39bdbb544e4f2de82981f7e9fdd3bab79a9a8b01e4e95079a4c752e4e2d29f0",
+      "producer": "cua-spacesd",
+      "report": "ghcr.io/trycua/linux@sha256:cf83e690dca76444a17a7863f8b8620cfff93463c43ad1cfd64a90d8d01855fb",
+      "spacesd_version": "0.18.0",
+      "status": "pass",
+      "strict": true,
+      "workflow_run": "https://github.com/trycua/cua/actions/runs/46576021234"
+    },
+    "runsc": {
+      "counts": {
+        "fail": 0,
+        "pass": 127,
+        "skip": 8,
+        "warn": 0
+      },
+      "date": "2026-12-01T05:45:35Z",
+      "manifest_sha256": "b39bdbb544e4f2de82981f7e9fdd3bab79a9a8b01e4e95079a4c752e4e2d29f0",
+      "producer": "cua-spacesd",
+      "report": "ghcr.io/trycua/linux@sha256:8e50a286af9c14d124e4ff4506ab07df50466fb30be07367b9643737cedd143a",
+      "spacesd_version": "0.18.0",
+      "status": "pass",
+      "strict": true,
+      "workflow_run": "https://github.com/trycua/cua/actions/runs/46576021234"
+    }
+  },
+  "os": "linux",
+  "repo": "ghcr.io/trycua/linux",
+  "schema_version": 1,
+  "status": "pass",
+  "updated": "2026-12-01T05:45:35Z",
+  "variant": "rootfs"
+}

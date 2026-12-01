@@ -81,6 +81,10 @@ mod process_selection;
 #[cfg(any(target_os = "windows", test))]
 mod typing_turn;
 
+// Pure restore rule for a foreground scroll; runs its table test on any host.
+#[cfg(any(target_os = "windows", test))]
+mod scroll_turn;
+
 #[cfg(target_os = "windows")]
 pub mod win32;
 

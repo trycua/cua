@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Environment routing below the existing RPC/HTTP TLS connectors. A selected
-//! proxy is mandatory: a configuration or CONNECT failure never becomes direct IO.
+//! Environment routing below the existing RPC/HTTP TLS connectors and the
+//! endpoint WebSockets (media, tunnels). A selected proxy is mandatory: a
+//! configuration or CONNECT failure never becomes direct IO.
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri};
@@ -27,6 +28,15 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{
+        Error as WsError,
+        error::UrlError,
+        handshake::client::{Request as ClientRequest, Response as ClientResponse},
+        protocol::WebSocketConfig,
+    },
+};
 use tower::Service;
 
 #[derive(Clone)]
@@ -200,6 +210,90 @@ async fn connect_tunnel(socket: TokioIo<TcpStream>, origin: &Uri) -> io::Result<
     };
     let (upgraded, ()) = tokio::try_join!(response, drive)?;
     Ok(upgraded)
+}
+
+/// The transport under a [`RoutedWebSocket`]: a direct TCP connection or an
+/// HTTP CONNECT tunnel, chosen by the same environment policy as RPC.
+pub struct RoutedStream(TokioIo<RoutedIo>);
+
+/// A WebSocket opened by [`connect_websocket`].
+pub type RoutedWebSocket = WebSocketStream<MaybeTlsStream<RoutedStream>>;
+
+/// Opens a `ws://` or `wss://` WebSocket the way RPC connects: through the
+/// `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` CONNECT proxy unless `NO_PROXY`
+/// excludes the host, with origin TLS verification, request headers and
+/// subprotocols unchanged. `connect_timeout` bounds TCP and CONNECT setup
+/// (callers pass [`crate::SpacesdClient::connect_timeout`]). A
+/// selected proxy that fails is an error, never a direct connection.
+pub async fn connect_websocket(
+    request: ClientRequest,
+    config: Option<WebSocketConfig>,
+    connect_timeout: Duration,
+) -> Result<(RoutedWebSocket, ClientResponse), WsError> {
+    let uri = request.uri();
+    let scheme = match uri.scheme_str() {
+        Some("ws") => "http",
+        Some("wss") => "https",
+        _ => return Err(WsError::Url(UrlError::UnsupportedUrlScheme)),
+    };
+    let authority = uri
+        .authority()
+        .ok_or(WsError::Url(UrlError::NoHostName))?
+        .clone();
+    let origin = Uri::builder()
+        .scheme(scheme)
+        .authority(authority)
+        .path_and_query("/")
+        .build()
+        .map_err(|_| WsError::Url(UrlError::NoHostName))?;
+    crate::transport::ensure_crypto_provider();
+    let io = ProxyConnector::new(connect_timeout, None)
+        .call(origin)
+        .await
+        .map_err(WsError::Io)?;
+    tokio_tungstenite::client_async_tls_with_config(
+        request,
+        RoutedStream(TokioIo::new(io)),
+        config,
+        None,
+    )
+    .await
+}
+
+impl tokio::io::AsyncRead for RoutedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for RoutedStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, bufs)
+    }
 }
 
 pub(crate) enum RoutedIo {

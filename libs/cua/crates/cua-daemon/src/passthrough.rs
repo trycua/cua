@@ -145,7 +145,7 @@ pub(crate) async fn forward(
         }
         let query = req.uri().query().unwrap_or_default();
         let url = client.endpoint().ws_url(&format!("{path}?{query}"));
-        return relay(ws, url, ws_headers, None).await;
+        return relay(ws, url, ws_headers, None, client.connect_timeout()).await;
     }
     let (mut parts, body) = req.into_parts();
     let pq = match parts.uri.query() {
@@ -368,17 +368,21 @@ pub(crate) async fn bridge_media(
         bridge.upstream_url,
         bridge.headers,
         Some("rcdp.v2".to_string()),
+        bridge.connect_timeout,
     )
     .await
 }
 
 /// Connects upstream first (so auth failures surface as HTTP errors), then
-/// accepts the client upgrade and pumps messages both ways.
+/// accepts the client upgrade and pumps messages both ways. The upstream
+/// socket follows the same `HTTP(S)_PROXY` / `NO_PROXY` routing as the
+/// Space's RPC, and never falls back to a direct connection.
 pub(crate) async fn relay(
     ws: WebSocketUpgrade,
     upstream_url: String,
     headers: Vec<(String, String)>,
     protocol: Option<String>,
+    connect_timeout: std::time::Duration,
 ) -> Response {
     let mut request = match upstream_url.as_str().into_client_request() {
         Ok(r) => r,
@@ -392,7 +396,8 @@ pub(crate) async fn relay(
             request.headers_mut().insert(k, v);
         }
     }
-    let upstream = match tokio_tungstenite::connect_async(request).await {
+    let upstream = match cua_spacesd_client::connect_websocket(request, None, connect_timeout).await
+    {
         Ok((s, _)) => s,
         Err(tungstenite::Error::Http(resp)) => {
             let code =

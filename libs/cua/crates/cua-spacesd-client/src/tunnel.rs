@@ -271,11 +271,7 @@ impl SpacesdClient {
     /// Opens a WebSocket to a driver-relative path (such as the `ws_path` of
     /// a tunnel, hotspot or media ticket) with this client's endpoint, path
     /// prefix and gateway credentials.
-    pub async fn open_websocket(
-        &self,
-        ws_path: &str,
-    ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>>
-    {
+    pub async fn open_websocket(&self, ws_path: &str) -> Result<crate::RoutedWebSocket> {
         let options = &self.inner.options;
         let url = options.endpoint.ws_url(ws_path);
         let mut request = url
@@ -290,7 +286,9 @@ impl SpacesdClient {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_TUNNEL_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_TUNNEL_MESSAGE_BYTES));
-        let connect = tokio_tungstenite::connect_async_with_config(request, Some(config), true);
+        // Same proxy routing as RPC; the outer deadline also covers TLS and the
+        // WebSocket handshake.
+        let connect = crate::connect_websocket(request, Some(config), options.connect_timeout);
         match tokio::time::timeout(options.connect_timeout.max(Duration::from_secs(5)), connect)
             .await
         {
@@ -386,10 +384,7 @@ impl Shared {
         Ok(current.clone())
     }
 
-    async fn open(
-        &self,
-    ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>>
-    {
+    async fn open(&self) -> Result<crate::RoutedWebSocket> {
         let ticket = self.ticket(None).await?;
         match self.client.open_websocket(&ticket.ws_path).await {
             Ok(ws) => Ok(ws),
@@ -455,7 +450,7 @@ async fn accept_loop(
 /// or the forward stops.
 async fn relay(
     inbound: TcpStream,
-    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    ws: crate::RoutedWebSocket,
     stats: &ForwardStats,
     mut stopped: watch::Receiver<bool>,
 ) {

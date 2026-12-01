@@ -584,8 +584,17 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindo
 ///
 /// When `pid` is this process, the raise runs on the AppKit main queue.
 pub fn raise_focused_window_of_pid(pid: i32) -> bool {
+    raise_focused_window_of_pid_if(pid, || true)
+}
+
+/// [`raise_focused_window_of_pid`], raising only if `proceed` still holds
+/// once the window is found, right before `AXRaise`.
+pub fn raise_focused_window_of_pid_if(
+    pid: i32,
+    proceed: impl Fn() -> bool + Send + 'static,
+) -> bool {
     super::main_thread::run_ax_mutation(pid, OWN_WINDOW_RAISE_TIMEOUT, move || {
-        raise_focused_window_of_pid_here(pid)
+        raise_focused_window_of_pid_here(pid, &proceed)
     })
     .unwrap_or(false)
 }
@@ -594,7 +603,7 @@ pub fn raise_focused_window_of_pid(pid: i32) -> bool {
 /// windows; a stalled main thread must not hang the calling worker.
 const OWN_WINDOW_RAISE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn raise_focused_window_of_pid_here(pid: i32) -> bool {
+fn raise_focused_window_of_pid_here(pid: i32, proceed: &dyn Fn() -> bool) -> bool {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -609,7 +618,7 @@ fn raise_focused_window_of_pid_here(pid: i32) -> bool {
             return false;
         };
         AXUIElementSetMessagingTimeout(window, 0.25);
-        let raised = perform_action(window, "AXRaise") == kAXErrorSuccess;
+        let raised = proceed() && perform_action(window, "AXRaise") == kAXErrorSuccess;
         CFRelease(window as CFTypeRef);
         raised
     }

@@ -103,7 +103,8 @@ pub fn restore_order_now(target: i32, front: i32, watch: &UndoWatch) -> bool {
     if !target_above_front(target, front) || !watch.is_armed() {
         return false;
     }
-    crate::ax::bindings::raise_focused_window_of_pid(front)
+    let raise_watch = watch.clone();
+    crate::ax::bindings::raise_focused_window_of_pid_if(front, move || raise_watch.is_armed())
         || (watch.is_armed() && activate_with_all_windows(front))
 }
 

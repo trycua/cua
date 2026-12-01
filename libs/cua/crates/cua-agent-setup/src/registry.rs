@@ -85,7 +85,7 @@ impl Loc {
             let local = env
                 .var("LOCALAPPDATA")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| env.home.join("AppData/Local"));
+                .unwrap_or_else(|| crate::join_rel(&env.home, "AppData/Local"));
             return join(local, rel);
         }
         let root = match self.base {
@@ -95,11 +95,11 @@ impl Loc {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| env.home.join(".config")),
             Base::AppData => match env.os {
-                crate::Os::MacOs => env.home.join("Library/Application Support"),
+                crate::Os::MacOs => crate::join_rel(&env.home, "Library/Application Support"),
                 crate::Os::Windows => env
                     .var("APPDATA")
                     .map(PathBuf::from)
-                    .unwrap_or_else(|| env.home.join("AppData/Roaming")),
+                    .unwrap_or_else(|| crate::join_rel(&env.home, "AppData/Roaming")),
                 crate::Os::Linux => env
                     .var("XDG_CONFIG_HOME")
                     .map(PathBuf::from)
@@ -679,6 +679,32 @@ pub static AGENTS: &[AgentSpec] = &[
             owner_cli: None,
         }),
         unverified: "named profiles (`hermes profile use`) are not configured, only HERMES_HOME or the default home; HERMES_DATA_DIR_SUFFIX is ignored",
+        login: None,
+    },
+    // T3 Code (pingdotgg/t3code): a desktop and web app that drives the
+    // agents already on this computer. It runs Codex's app-server with
+    // Codex's home, so Cua's tools reach it through Codex's config.toml;
+    // it has no MCP config or sign-in of its own (README and
+    // `apps/server/src/provider/CodexManagedRuntime.ts`, v0.1.2, checked
+    // 2026-10-24). State in `~/.t3` (`T3CODE_HOME`).
+    AgentSpec {
+        id: "t3code",
+        name: "T3 Code",
+        aliases: &["t3", "t3-code"],
+        bins: &["t3"],
+        markers: &[Loc::home(".t3").env("T3CODE_HOME", "")],
+        apps: &["T3 Code.app", "T3 Code (Beta).app"],
+        skills: Some(AGENTS_SKILLS),
+        also_reads: &[],
+        mcp: Some(McpSpec {
+            file: Loc::home(".codex/config.toml").env("CODEX_HOME", "config.toml"),
+            alt_files: &[],
+            format: Format::Toml,
+            key_path: &["mcp_servers"],
+            shape: Shape::Plain,
+            owner_cli: None,
+        }),
+        unverified: "that T3 Code's Codex sessions load ~/.codex/config.toml's MCP servers; the app bundle name",
         login: None,
     },
 ];

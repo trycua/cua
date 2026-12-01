@@ -65,6 +65,16 @@ PUBLISHED_INSTALLER_BUMP_RE = re.compile(
     r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?: \[skip ci\])?(?: \(#\d+\))?$",
     re.IGNORECASE,
 )
+# The release workflow's post-publish bookkeeping PR: same-repository branch
+# `post-publish-installer-<run id>-<attempt>` that touches only these files.
+INSTALLER_BOOKKEEPING_BRANCH_RE = re.compile(r"^post-publish-installer-\d+-[1-5]$")
+INSTALLER_BOOKKEEPING_PATHS = frozenset(
+    {
+        ".github/release-state/cua-driver-rs-published-version",
+        "libs/cua-driver/scripts/_install-rust.sh",
+        "libs/cua-driver/scripts/install.ps1",
+    }
+)
 NOREPLY_RE = re.compile(
     r"^(?:\d+\+)?(?P<login>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?)@users\.noreply\.github\.com$",
     re.IGNORECASE,
@@ -82,6 +92,17 @@ PERCEPTION_COMPANION_PATHS = (
     "libs/cua-driver/rust/Cargo.toml",
     "libs/cua-driver/rust/Cargo.lock",
 )
+CLA_STRICT_PATHS = (
+    "apps/cua-spaces/",
+    "apps/cua-spaces-desktop/",
+    "apps/cua-spaces-macos/",
+    "apps/cua-spaces-web/",
+    "libs/cua-spacesd/",
+)
+CLA_WORKFLOW = Path(".github/workflows/cla.yml")
+CLA_SIGNATURES_PATH = "signatures/version1/cla.json"
+CLA_SIGNATURES_BRANCH = "cla-signatures"
+CLA_ALLOWLIST_RE = re.compile(r'^\s*allowlist:\s*"(?P<logins>[^"]*)"\s*$', re.MULTILINE)
 ALLOWED_TITLE_TYPES = RELEASING_TYPES | {
     "build",
     "chore",
@@ -103,6 +124,9 @@ ASSOCIATION_INTERNAL = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 class ReleaseError(RuntimeError):
     """A release invariant failed."""
+
+
+CLA_LOOKUP_ERRORS = (ReleaseError, OSError, ValueError, KeyError, TypeError)
 
 
 @dataclass(frozen=True)
@@ -261,6 +285,17 @@ class GitHubClient:
             )
         return commits
 
+    def pull_files(self, repository: str, number: int) -> list[str]:
+        paths: list[str] = []
+        for page in range(1, 31):
+            batch = list(
+                self.get(f"repos/{repository}/pulls/{number}/files?per_page=100&page={page}")
+            )
+            paths.extend(str(item.get("filename") or "") for item in batch)
+            if len(batch) < 100:
+                break
+        return paths
+
     def file_json(self, repository: str, path: str, ref: str) -> Mapping[str, Any]:
         encoded_path = quote(path.strip("/"), safe="/")
         payload = self.get(f"repos/{repository}/contents/{encoded_path}?ref={quote(ref, safe='')}")
@@ -417,6 +452,32 @@ def release_entries(
             for entry in entries
         ]
     return [entry for entry in entries if entry.change_type in allowed_types]
+
+
+def is_installer_bookkeeping_pr(
+    *,
+    title: str,
+    head_ref: str,
+    head_repository: str,
+    repository: str,
+    changed_paths: Sequence[str],
+) -> bool:
+    """Return whether this is the release workflow's installer-version bookkeeping PR.
+
+    The PR is opened before any label can exist (gh applies labels after the
+    create call, and the app's label event cannot re-run the opened check in
+    time), so the validator recognises it by what it is: a same-repository
+    branch with the workflow's name, the exact bookkeeping title and a diff
+    limited to the three installer-version files. All four must hold.
+    """
+    return (
+        bool(repository)
+        and head_repository == repository
+        and INSTALLER_BOOKKEEPING_BRANCH_RE.match(head_ref) is not None
+        and PUBLISHED_INSTALLER_BUMP_RE.match(title) is not None
+        and bool(changed_paths)
+        and set(changed_paths) <= INSTALLER_BOOKKEEPING_PATHS
+    )
 
 
 def validate_pr_title(
@@ -608,6 +669,148 @@ def unresolved_coauthor_identities(
     return sorted(unresolved.values(), key=lambda item: (item["email"], item["sha"]))
 
 
+def resolve_login(
+    config: Mapping[str, Any],
+    name: str,
+    email: str,
+    linked_login: str = "",
+    github: Any = None,
+) -> str | None:
+    return (
+        linked_login
+        or _normalized_map(config, "coauthorOverrides").get(f"{name.strip()} <{email}>".lower())
+        or login_from_email(email, _normalized_map(config, "identityOverrides"))
+        or lookup_email_login(github, email)
+        or None
+    )
+
+
+def unsigned_cla_contributors(
+    *,
+    repository: str,
+    pull: Mapping[str, Any],
+    commits: Sequence[Mapping[str, Any]],
+    config: Mapping[str, Any],
+    signed: set[str],
+    github: GitHubClient,
+) -> list[str]:
+    problems: list[str] = []
+    bots = _normalized_set(config, "bots")
+    ignored = _normalized_set(config, "ignoredCoauthorEmails")
+    unsigned: dict[str, set[int]] = defaultdict(set)
+
+    def add(number: int, name: str, email: str, linked_login: str = "") -> None:
+        email = email.strip().lower()
+        login = resolve_login(config, name, email, linked_login, github)
+        if email in ignored or (login and (is_bot(login, bots) or login.lower() in signed)):
+            return
+        person = f"@{login}" if login else f"{name.strip()} <{email}> (no GitHub login)"
+        unsigned[person].add(number)
+
+    def add_pull(
+        number: int, source: Mapping[str, Any], items: Iterable[Mapping[str, Any]]
+    ) -> set[int]:
+        add(number, "", "", str((source.get("user") or {}).get("login") or ""))
+        sources = set(source_pull_numbers(str(source.get("body") or ""), repository))
+        for item in items:
+            commit = item.get("commit") or {}
+            author = commit.get("author") or {}
+            linked_author = str((item.get("author") or {}).get("login") or "")
+            add(
+                number, str(author.get("name") or ""), str(author.get("email") or ""), linked_author
+            )
+            message = str(commit.get("message") or "")
+            for match in COAUTHOR_RE.finditer(message):
+                add(number, match.group("name"), match.group("email"))
+            sources.update(source_pull_numbers(message, repository))
+        return sources
+
+    pull_number = int(pull.get("number") or 0)
+    for number in sorted(add_pull(pull_number, pull, commits) - {pull_number}):
+        try:
+            source = github.pull(repository, number)
+            items = github.all_pull_commits(repository, {**source, "number": number})
+        except CLA_LOOKUP_ERRORS as error:
+            problems.append(f"could not read source pull request #{number}: {error}")
+            continue
+        add_pull(number, source, items)
+    return problems + [
+        f"{person} has not signed the CLA; sign it on "
+        + " or ".join(f"#{n}" for n in sorted(numbers))
+        for person, numbers in sorted(unsigned.items())
+    ]
+
+
+def validate_pr_cla(*, repository: str, number: int, config_path: Path, github: GitHubClient) -> None:
+    """Enforce the CLA on Spaces paths; warn about every problem elsewhere."""
+    try:
+        paths = github.pull_files(repository, number)
+    except (ReleaseError, OSError, ValueError) as error:
+        raise ReleaseError(
+            f"cannot read the changed files of pull request #{number}; "
+            f"treating it as touching Spaces paths: {error}"
+        ) from error
+    strict = any(path and path.startswith(CLA_STRICT_PATHS) for path in paths)
+    problems: list[str] = []
+    pull = commits = config = None
+    signed: set[str] | None = None
+    try:
+        pull = github.pull(repository, number)
+        expected = pull.get("changed_files")
+        if not isinstance(expected, int) or expected != len(paths) or not all(paths):
+            problems.append(f"changed files of pull request #{number} are incomplete")
+    except CLA_LOOKUP_ERRORS as error:
+        problems.append(f"could not read pull request #{number}: {error}")
+    names: set[str] | None = None
+    try:
+        entries = github.file_json(repository, CLA_SIGNATURES_PATH, CLA_SIGNATURES_BRANCH).get(
+            "signedContributors"
+        )
+        if isinstance(entries, list):
+            names = {
+                str(entry.get("name") or "").lower() for entry in entries if isinstance(entry, Mapping)
+            }
+        else:
+            problems.append(
+                "signatures/version1/cla.json on cla-signatures has no signedContributors list"
+            )
+    except CLA_LOOKUP_ERRORS as error:
+        problems.append(f"signatures/version1/cla.json on cla-signatures could not be read: {error}")
+    allowed: set[str] | None = None
+    try:
+        match = CLA_ALLOWLIST_RE.search(CLA_WORKFLOW.read_text())
+    except (OSError, ValueError):
+        match = None
+    if match:
+        allowed = {login.strip().lower() for login in match.group("logins").split(",")}
+    else:
+        problems.append(".github/workflows/cla.yml has no readable allowlist")
+    try:
+        config = json.loads(config_path.read_text())
+        if pull is not None:
+            commits = github.all_pull_commits(repository, {**pull, "number": number})
+    except CLA_LOOKUP_ERRORS as error:
+        problems.append(f"could not read the pull request commits or attribution config: {error}")
+    if names is not None and allowed is not None:
+        signed = names | allowed
+    if signed is not None and pull is not None and commits is not None and config is not None:
+        problems += unsigned_cla_contributors(
+            repository=repository,
+            pull=pull,
+            commits=commits,
+            config=config,
+            signed=signed,
+            github=github,
+        )
+    if problems and strict:
+        raise ReleaseError(
+            "CLA is not signed or could not be verified on a pull request touching Spaces paths:\n- "
+            + "\n- ".join(problems)
+        )
+    for problem in problems:
+        print(f"::warning::{problem}")
+
+
 def is_clean_main_sync(github, repository, sha, parents, main_sha) -> bool:
     if len(parents) != 2 or not main_sha:
         return False
@@ -651,7 +854,6 @@ def validate_pr_attribution(
     opt_out = _normalized_set(base_config, "optOutHandles")
     ignored = _normalized_set(base_config, "ignoredCoauthorEmails")
     base_overrides = _normalized_map(base_config, "identityOverrides")
-    coauthor_overrides = _normalized_map(base_config, "coauthorOverrides")
 
     override_errors = [
         f"{email}={login!r} (expected {base_overrides[email]!r})"
@@ -672,22 +874,13 @@ def validate_pr_attribution(
     preserved_authors: list[dict[str, Any]] = []
     early_errors: list[str] = []
 
-    def resolved_login(name: str, email: str, linked_login: str = "") -> str | None:
-        login = (
-            linked_login
-            or coauthor_overrides.get(f"{name.strip()} <{email}>".lower())
-            or login_from_email(email, base_overrides)
-            or lookup_email_login(github, email)
-        )
-        return login or None
-
     commit_shas = {str(item.get("sha") or "") for item in commits}
     credited_coauthors: set[str] = set()
     for item in commits:
         message = str((item.get("commit") or {}).get("message") or "")
         for match in COAUTHOR_RE.finditer(message):
             email = match.group("email").strip().lower()
-            login = resolved_login(match.group("name"), email)
+            login = resolve_login(base_config, match.group("name"), email, "", github)
             if login and email not in ignored:
                 credited_coauthors.add(login.lower())
 
@@ -718,7 +911,7 @@ def validate_pr_attribution(
         author_name = str(author.get("name") or "")
         author_email = str(author.get("email") or "").strip().lower()
         linked_author = str((item.get("author") or {}).get("login") or "").strip()
-        author_login = resolved_login(author_name, author_email, linked_author)
+        author_login = resolve_login(base_config, author_name, author_email, linked_author, github)
         parents = [str(parent.get("sha") or "") for parent in item.get("parents") or []]
         is_base_sync_merge = len(parents) > 1 and any(
             parent and parent not in commit_shas for parent in parents[1:]
@@ -774,7 +967,7 @@ def validate_pr_attribution(
         for match in COAUTHOR_RE.finditer(message):
             name = match.group("name").strip()
             email = match.group("email").strip().lower()
-            login = resolved_login(name, email)
+            login = resolve_login(base_config, name, email, "", github)
             if email in ignored:
                 continue
             if login and (
@@ -1196,6 +1389,29 @@ def extract_changelog_section(changelog: Path, version: str) -> str:
     return match.group(0).rstrip() + "\n"
 
 
+def load_changelog_addenda(path: Path | None, tag: str) -> dict[int, str]:
+    """Pull requests a reviewed file on main accepts as tagged but not in the changelog.
+
+    A pull request that merges after Release Please built its PR is in the tag
+    but not in the immutable changelog. The file lives in the release-control
+    checkout (main), never in the tag, so a reviewed PR is the only way to add
+    an entry. Each entry needs a reason. The release notes still list the pull
+    request because they come from git.
+    """
+    if path is None:
+        return {}
+    entry = json.loads(path.read_text()).get(tag) or {}
+    pulls = entry.get("pull_requests") or {}
+    if not isinstance(pulls, dict):
+        raise ReleaseError(f"{path}: {tag} pull_requests must map a number to a reason")
+    result: dict[int, str] = {}
+    for number, reason in pulls.items():
+        if not str(number).isdigit() or not isinstance(reason, str) or not reason.strip():
+            raise ReleaseError(f"{path}: {tag} needs a numeric pull request and a reason")
+        result[int(number)] = reason.strip()
+    return result
+
+
 def changelog_references_change(
     changelog_section: str,
     pull_number: int,
@@ -1239,6 +1455,7 @@ def build_manifest(
     release_metadata_paths: Sequence[str] = (),
     asset_dir: Path | None = None,
     channel: str = "stable",
+    changelog_addenda: Mapping[int, str] | None = None,
 ) -> dict[str, Any]:
     if channel not in {"stable", "nightly"}:
         raise ReleaseError(f"unsupported release channel: {channel}")
@@ -1345,7 +1562,8 @@ def build_manifest(
             {
                 int(change["pr"])
                 for change in changes
-                if not changelog_references_change(
+                if int(change["pr"]) not in (changelog_addenda or {})
+                and not changelog_references_change(
                     changelog_content,
                     int(change["pr"]),
                     pull_commits[int(change["pr"])],
@@ -1702,6 +1920,7 @@ def collect_command(args: argparse.Namespace) -> None:
         release_metadata_paths=args.release_metadata_path,
         asset_dir=args.asset_dir.resolve() if args.asset_dir else None,
         channel=args.channel,
+        changelog_addenda=load_changelog_addenda(args.changelog_addenda, args.tag),
     )
     write_json(args.output, manifest)
     print(f"wrote {args.output} with {len(manifest['changes'])} changes")
@@ -1726,17 +1945,21 @@ def report_unresolved_command(args: argparse.Namespace) -> None:
     report_unresolved_identities(client, args.repository, identities, config, args.source)
 
 
-def validate_pr_command(args: argparse.Namespace) -> None:
+def pull_request_from_event(args: argparse.Namespace) -> tuple[str, int, GitHubClient]:
     event = json.loads(args.event.read_text())
     event_pull = event.get("pull_request") or {}
     repository = str((event.get("repository") or {}).get("full_name") or "")
     number = int(event_pull.get("number") or event.get("number") or 0)
     if not repository or not number:
         raise ReleaseError("event does not identify a repository and pull request")
-
     client = GitHubClient(
         os.environ.get("GH_TOKEN", ""), os.environ.get("GITHUB_API_URL", "https://api.github.com")
     )
+    return repository, number, client
+
+
+def validate_pr_command(args: argparse.Namespace) -> None:
+    repository, number, client = pull_request_from_event(args)
     pull = client.pull(repository, number)
     head = pull.get("head") or {}
     head_repository = str((head.get("repo") or {}).get("full_name") or "")
@@ -1778,10 +2001,15 @@ def validate_pr_command(args: argparse.Namespace) -> None:
 def report_pr_attribution(args: argparse.Namespace) -> None:
     """Run the PR attribution validation as information only.
 
-    Attribution is best effort: every finding, and any error while checking,
+    The CLA check runs first and enforces the path policy: it fails on Spaces
+    paths (or an unreadable file list). Attribution is best effort: every finding, and any error while checking,
     becomes a warning annotation and step summary. The check always passes so
     the required ``contributor-attribution`` status never blocks a merge.
     """
+    repository, number, client = pull_request_from_event(args)
+    validate_pr_cla(
+        repository=repository, number=number, config_path=args.config, github=client
+    )
     try:
         validate_pr_command(args)
         return
@@ -1829,6 +2057,10 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--title", required=True)
     validate.add_argument("--require-release", action="store_true")
     validate.add_argument("--allow-non-release", action="store_true")
+    validate.add_argument("--head-ref", default="")
+    validate.add_argument("--head-repository", default="")
+    validate.add_argument("--repository", default="")
+    validate.add_argument("--changed-path", action="append", default=[])
     validate.add_argument("--forbid-any-releasing-title", action="store_true")
     validate.add_argument("--pull-body", default="")
 
@@ -1862,6 +2094,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="version or changelog file a no-release release-control PR may edit",
     )
     collect.add_argument("--changelog", type=Path, required=True)
+    collect.add_argument(
+        "--changelog-addenda",
+        type=Path,
+        help="reviewed JSON on main naming pull requests a tag carries that its changelog lacks",
+    )
     collect.add_argument(
         "--config", type=Path, default=Path(".github/release-attribution-config.json")
     )
@@ -1900,7 +2137,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             validate_pr_title(
                 args.title,
                 require_release=args.require_release,
-                allow_non_release=args.allow_non_release,
+                allow_non_release=args.allow_non_release
+                or is_installer_bookkeeping_pr(
+                    title=args.title,
+                    head_ref=args.head_ref,
+                    head_repository=args.head_repository,
+                    repository=args.repository,
+                    changed_paths=args.changed_path,
+                ),
                 forbid_any_releasing_title=args.forbid_any_releasing_title,
                 pull_body=args.pull_body,
             )

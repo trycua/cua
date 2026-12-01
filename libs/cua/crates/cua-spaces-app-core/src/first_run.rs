@@ -3,7 +3,7 @@
 
 //! The first run every app shows: a few short screens, agent first.
 //!
-//! 1. **Welcome.** "Your computers, shared by your team and its agents." One button.
+//! 1. **Welcome.** "Combine all your computers into one supercomputer." One button.
 //! 2. **Pick your agent.** The agents found on this computer, in the order
 //!    [`PREFERENCE`] gives (Hermes, Claude Code, Codex, Cursor, then the
 //!    rest), one Connect each. Nothing is connected until its button is
@@ -16,8 +16,8 @@
 //!    the result. It is the app's install plan ([`crate::installer`]):
 //!    nothing is written before Install, and the file is the channel's
 //!    (`cua`, or `cua-local` for Cua Spaces Local).
-//! 3. **Connect your other devices** (optional). Signing in lets your other
-//!    computers and your cloud reach this computer's Spaces. "Not now" skips
+//! 3. **Add your other computers** (optional). Signing in lets your other
+//!    computers and your cloud use this computer's Spaces. "Not now" skips
 //!    it: this computer works without an account.
 //! 4. **Share this Mac's screen** (only a signed-in Mac that shares its
 //!    screen). Screen Recording and Accessibility, one row each, with Allow
@@ -67,11 +67,10 @@ const FIRST_PROMPT_OTHER: &str = "List my computers and tell me what's on this c
 const FIRST_PROMPT_PC: &str = "List my computers and tell me what's on this PC";
 
 /// The try screen's request: the agent makes a Space on this computer.
-pub const TRY_PROMPT: &str =
-    "Make a Linux Space on this Mac and stream the desktop in a new window.";
+pub const TRY_PROMPT: &str = "Make a Linux Space on this Mac and show its desktop in a new window.";
 const TRY_PROMPT_OTHER: &str =
-    "Make a Linux Space on this computer and stream the desktop in a new window.";
-const TRY_PROMPT_PC: &str = "Make a Linux Space on this PC and stream the desktop in a new window.";
+    "Make a Linux Space on this computer and show its desktop in a new window.";
+const TRY_PROMPT_PC: &str = "Make a Linux Space on this PC and show its desktop in a new window.";
 
 /// The CLI's name when the host did not say (the released app's,
 /// `CuaChannel::cli_name`). A Local build's host passes its own.
@@ -100,7 +99,7 @@ pub enum FirstRunStep {
     Connect,
     /// Install the Cua CLI (only while it is not installed).
     Cli,
-    /// Connect your other devices.
+    /// Add your other computers.
     Devices,
     /// Share this Mac's screen: Screen Recording and Accessibility. Only on
     /// a signed-in Mac that shares its screen ([`asks_permissions`]).
@@ -169,7 +168,10 @@ pub fn steps(input: &FirstRunInput) -> Vec<FirstRunStep> {
     if asks_permissions(input) {
         out.push(FirstRunStep::Permissions);
     }
-    out.push(FirstRunStep::Setup);
+    // Ask first has no "Try it" screen: the person asks in the ask-first Space.
+    if !input.ask_first {
+        out.push(FirstRunStep::Setup);
+    }
     out
 }
 
@@ -190,6 +192,9 @@ pub struct FirstRunAgent {
     /// The settings file Cua adds itself to (`~/.claude.json`), when the
     /// agent has one.
     pub mcp_config: Option<String>,
+    /// Its row of the connection status (`agents.status`, CONTRACT §4),
+    /// when the host answers it: "Connected" only when that says so.
+    pub connection: Option<crate::connection::ConnectionInput>,
 }
 
 /// A permission this computer still needs (`host.status`'s hint: the host
@@ -268,7 +273,7 @@ pub struct FirstRunPlan {
     pub metered: bool,
     /// `free`, `pro`, `team`.
     pub plan: String,
-    /// Free's connections at once (default 2).
+    /// Free's computers in use at once (default 2).
     pub sessions_limit: Option<u32>,
     /// Free's remote hours a month (default 20).
     pub hours_limit: Option<u32>,
@@ -307,6 +312,10 @@ pub struct FirstRunInput {
     pub connecting_agent: Option<String>,
     /// Adding Cua to the agent's settings failed with this.
     pub connect_error: Option<String>,
+    /// Advanced setup on Pick your agent: paths and per-item ticks
+    /// (CUA-2267). Simple, the default, is one Connect each.
+    #[serde(default)]
+    pub advanced: bool,
     /// The agent was running when its settings changed (none: not known;
     /// no process check exists yet).
     pub agent_open_before_setup: Option<bool>,
@@ -315,6 +324,14 @@ pub struct FirstRunInput {
     pub signed_in: bool,
     /// Sign-in is waiting for the browser.
     pub signing_in: bool,
+    /// While signing in by a code: the code to enter on the sign-in page
+    /// (none: the browser flow).
+    pub sign_in_code: Option<String>,
+    /// The last sign-in didn't finish, for this reason (none: it did, it is
+    /// still running, or none was tried). Shown on the screen with what to
+    /// do next, never only in a sidebar the first run does not show
+    /// (CUA-3144).
+    pub sign_in_failure: Option<crate::sign_in::SignInFailure>,
     /// `host.status` (none: not read yet).
     pub host: Option<FirstRunHost>,
     /// The host setup is running (after sign-in).
@@ -329,6 +346,21 @@ pub struct FirstRunInput {
     /// The CLI's name (`SettingsSnapshot.cli`: `CuaChannel::cli_name`);
     /// none: the install plan's file name, else `cua`.
     pub cli_name: Option<String>,
+    /// Ask first is on: there is no "Try it in your agent" screen. The last
+    /// screen's button opens the ask-first Space, which is already being
+    /// prepared, and the person asks there.
+    #[serde(default)]
+    pub ask_first: bool,
+}
+
+/// The label of the button that ends the first run: "Open Cua" on the last
+/// screen of an ask-first run, "Continue" on every other.
+fn continue_label(input: &FirstRunInput, step: FirstRunStep) -> &'static str {
+    if input.ask_first && steps(input).last() == Some(&step) {
+        "Open Cua"
+    } else {
+        "Continue"
+    }
 }
 
 /// The CLI's name for `input`: the host's, else the install plan's file
@@ -366,7 +398,7 @@ fn button(id: &str, label: &str) -> FirstRunButton {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WelcomeView {
-    /// "Your computers, shared by your team and its agents."
+    /// "Combine all your computers into one supercomputer."
     pub title: String,
     pub lede: String,
     /// "Get started" (`start`).
@@ -386,7 +418,7 @@ pub struct AgentPick {
     /// "Connect" (`connect`, with `agent`), none once connected or while
     /// it runs.
     pub action: Option<FirstRunButton>,
-    /// "Connected", "Adding Cua…".
+    /// "Connected", "Connecting…".
     pub note: Option<String>,
 }
 
@@ -448,6 +480,18 @@ pub struct ConnectView {
     /// "Skip" (none once an agent is connected).
     pub secondary: Option<FirstRunButton>,
     pub error: Option<String>,
+    /// The one line under the agents: what Connect does (Simple), or that
+    /// ticked sign-ins are copied (Advanced).
+    #[serde(default)]
+    pub consent: String,
+    /// The quiet link at the right of the buttons: "Advanced" in Simple
+    /// (`advanced`), "Simple" in Advanced (`simple`).
+    #[serde(default)]
+    pub mode: Option<FirstRunButton>,
+    /// Advanced: each agent's file and its sign-in are shown and ticked
+    /// one by one; Simple: one Connect each, no paths.
+    #[serde(default)]
+    pub advanced: bool,
 }
 
 /// A row of screen 3 (what signing in connects).
@@ -462,17 +506,17 @@ pub struct DeviceRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevicesView {
-    /// "Connect your other devices.", "This Mac is in your account."
+    /// "Add your other computers.", "This Mac is in your account."
     pub title: String,
     pub lede: String,
     pub rows: Vec<DeviceRow>,
     /// The sign-in waiting, or this computer being added to the account.
     pub status: Option<CheckRow>,
-    /// "Sign in to connect" (`sign-in`), or "Continue" once signed in.
+    /// "Sign in" (`sign-in`), or "Continue" once signed in.
     pub primary: FirstRunButton,
     /// "Not now" (`not-now`) before sign-in.
     pub secondary: Option<FirstRunButton>,
-    /// "This Mac works without it."
+    /// "Not now keeps Cua on this Mac only. You can sign in later."
     pub note: Option<String>,
 }
 
@@ -494,7 +538,8 @@ pub struct CheckRow {
     pub state: RowState,
     pub title: String,
     pub note: String,
-    /// The fix: `restart-check`, `connect`, `sign-in`, `open-settings`,
+    /// The fix: `restart-check`, `connect`, `sign-in`, `sign-in-code`,
+    /// `reopen-sign-in`, `open-settings`,
     /// `set-up`.
     pub action: Option<FirstRunButton>,
     /// The Settings pane `open-settings` opens.
@@ -781,7 +826,7 @@ pub fn try_prompt_tabs(os: &str) -> Vec<PromptTab> {
         .map(|(id, label, kind)| PromptTab {
             id: id.into(),
             label: label.into(),
-            text: format!("Make {kind} Space on {place} and stream the desktop in a new window."),
+            text: format!("Make {kind} Space on {place} and show its desktop in a new window."),
         })
         .collect()
 }
@@ -910,20 +955,51 @@ fn agent_picks(input: &FirstRunInput) -> Vec<AgentPick> {
         .into_iter()
         .map(|id| {
             let row = agents.iter().find(|a| a.agent == id);
-            // Connected here: Cua is in its settings. A run that pressed
-            // Connect and is waiting for the setup to say so counts too.
-            let is_connected = row.is_some_and(|a| a.configured)
-                || (connected.contains(&id) && input.agents.is_some() && !input.connecting);
+            let status = row.and_then(|a| a.connection.as_ref());
+            // Connected here: the connection status says so (Cua's entry is
+            // there and answers). Without one, Cua is in its settings, or a
+            // run pressed Connect and waits for the setup to say so.
+            let is_connected = match status {
+                // Connected and waiting for its own sign-in is still connected;
+                // a broken entry (Reconnect, Disconnect) is not.
+                Some(c) => match c.state.as_str() {
+                    "connected" => true,
+                    "attention" => !c
+                        .problem
+                        .as_ref()
+                        .is_some_and(|p| p.action == "reconnect" || p.action == "disconnect"),
+                    _ => false,
+                },
+                None => {
+                    row.is_some_and(|a| a.configured)
+                        || (connected.contains(&id) && input.agents.is_some() && !input.connecting)
+                }
+            };
+            let problem = status
+                .filter(|c| c.state == "attention")
+                .and_then(|c| c.problem.as_ref())
+                .filter(|p| p.action == "reconnect" || p.action == "disconnect");
             let busy = input.connecting
                 && input.connecting_agent.as_deref().is_none_or(|a| a == id)
                 && !row.is_some_and(|a| a.configured);
             AgentPick {
                 name: name_of(agents, &id),
-                file: row.and_then(|a| a.mcp_config.as_deref()).map(tilde),
+                // Simple shows no paths; Advanced names the file Connect changes.
+                file: input
+                    .advanced
+                    .then(|| row.and_then(|a| a.mcp_config.as_deref()).map(tilde))
+                    .flatten(),
                 connected: is_connected,
-                action: (!is_connected && !busy).then(|| button("connect", "Connect")),
+                action: (!is_connected && !busy).then(|| match problem {
+                    // Gone from This Mac: take Cua out of its settings.
+                    Some(p) if p.action == "disconnect" => button("disconnect", "Disconnect"),
+                    Some(_) => button("connect", "Reconnect"),
+                    None => button("connect", "Connect"),
+                }),
                 note: if busy {
-                    Some("Adding Cua…".into())
+                    Some("Connecting…".into())
+                } else if let Some(p) = problem {
+                    Some(p.line.clone())
                 } else if is_connected {
                     Some("Connected".into())
                 } else {
@@ -969,7 +1045,7 @@ fn credentials(input: &FirstRunInput, connected: &[String]) -> Vec<CredentialRow
             error: (!a.signed_in)
                 .then(|| input.agent_sign_in_error.clone())
                 .flatten()
-                .map(|e| format!("Couldn't start the sign-in: {e}")),
+                .map(|e| format!("Couldn't start sign-in: {e}")),
         });
     }
     let Some(keys) = input
@@ -990,7 +1066,7 @@ fn credentials(input: &FirstRunInput, connected: &[String]) -> Vec<CredentialRow
         out.push(CredentialRow {
             id: format!("key:{provider}"),
             title: format!("{} key", row.title),
-            note: format!("For {} in your Spaces", name_of(agents, id)),
+            note: format!("{} uses it in your Spaces", name_of(agents, id)),
             status: row.set.then(|| "Saved".into()),
             ok: row.set,
             action: (!row.set).then(|| button("add-key", "Add key")),
@@ -1010,11 +1086,11 @@ fn default_or(name: &str, id: &str) -> String {
     }
 }
 
-fn welcome_view(input: &FirstRunInput) -> WelcomeView {
-    let place = this_computer(&input.host_os);
+fn welcome_view(_input: &FirstRunInput) -> WelcomeView {
     WelcomeView {
-        title: "Your computers, shared by your team and its agents.".into(),
-        lede: format!("Run agents in Spaces on {place}, or on any computer your team connects."),
+        title: "Combine all your computers into one supercomputer.".into(),
+        // The shipped welcome (first-run-new) carries the product line; this one says nothing twice.
+        lede: String::new(),
         primary: button("start", "Get started"),
     }
 }
@@ -1047,9 +1123,9 @@ fn connect_view(input: &FirstRunInput) -> ConnectView {
         lede: if input.agents.is_none() {
             format!("Looking for agents on {place}…")
         } else if none {
-            format!("No agents found on {place}.")
+            format!("No agents found on {place}. Install one, or use Cua from a terminal.")
         } else {
-            format!("Found on {place}. You can add more later.")
+            format!("Cua found these on {place}. Connect the ones you want to use with Cua.")
         },
         agents: list,
         alternatives: if none {
@@ -1063,8 +1139,8 @@ fn connect_view(input: &FirstRunInput) -> ConnectView {
                 },
                 AgentAlternative {
                     id: "cli".into(),
-                    title: "Use the CLI".into(),
-                    note: format!("Make a Space on {place} from a terminal."),
+                    title: "Use the Terminal".into(),
+                    note: format!("Make a Space on {place} from the command line."),
                     url: None,
                     command: Some(cli_first_space(&cli_name(input))),
                 },
@@ -1072,14 +1148,31 @@ fn connect_view(input: &FirstRunInput) -> ConnectView {
         } else {
             vec![]
         },
+        consent: if none || input.agents.is_none() {
+            String::new()
+        } else if input.advanced {
+            format!("Ticked sign-ins are copied to Keyvault on {}.", cap(place))
+        } else {
+            format!("{SIMPLE_CONSENT} on {}.", cap(place))
+        },
+        mode: (!none && input.agents.is_some()).then(|| {
+            if input.advanced {
+                button("simple", "Simple")
+            } else {
+                button("advanced", "Advanced")
+            }
+        }),
+        advanced: input.advanced,
         credentials: credentials(input, &connected),
-        credentials_note: format!("They stay on {place}."),
+        credentials_note: format!("Sign-ins and keys stay on {place}."),
         primary: button("continue", "Continue"),
-        secondary: connected.is_empty().then(|| button("skip", "Skip")),
+        // Continue works with nothing connected, and "Skip for now" stays at
+        // the top: no second Skip here (CUA-2267).
+        secondary: None,
         error: input
             .connect_error
             .as_ref()
-            .map(|e| format!("Couldn't add Cua: {e}")),
+            .map(|e| format!("Couldn't connect Cua: {e}")),
     }
 }
 
@@ -1096,14 +1189,7 @@ fn account_row(input: &FirstRunInput) -> Option<CheckRow> {
         settings_url: None,
     };
     if !input.signed_in {
-        return input.signing_in.then(|| {
-            row(
-                RowState::Checking,
-                "Signing in".into(),
-                "Finish signing in to Cua in your browser.".into(),
-                None,
-            )
-        });
+        return sign_in_row(input);
     }
     let Some(host) = &input.host else {
         return Some(row(
@@ -1127,7 +1213,7 @@ fn account_row(input: &FirstRunInput) -> Option<CheckRow> {
             format!("Add {place} to your account"),
             host.error.as_ref().map_or_else(
                 || "It takes a few seconds.".into(),
-                |e| format!("It didn't work: {e}"),
+                |e| format!("Couldn't add it: {e}"),
             ),
             Some(button(
                 "set-up",
@@ -1141,9 +1227,59 @@ fn account_row(input: &FirstRunInput) -> Option<CheckRow> {
     }
     Some(row(
         RowState::Ok,
-        format!("{} is in your account", cap(place)),
-        "Your other computers can reach its Spaces.".into(),
+        "Ready to share".into(),
+        "Its Spaces appear on every computer signed in to your account.".into(),
         None,
+    ))
+}
+
+/// Screen 3's sign-in line before this computer is signed in: waiting
+/// (with the way out when the browser tab was closed or opened in the
+/// wrong browser), or why it didn't finish with the next step. Every way a
+/// sign-in ends shows here: the first run has no sidebar to show it in.
+fn sign_in_row(input: &FirstRunInput) -> Option<CheckRow> {
+    use crate::sign_in::{FAILED_TITLE, SignInFailure, reason_text};
+    let row = |state, title: &str, note: String, action: Option<FirstRunButton>| CheckRow {
+        id: "account".into(),
+        state,
+        title: title.into(),
+        note,
+        action,
+        settings_url: None,
+    };
+    if input.signing_in {
+        let code = input.sign_in_code.as_deref().filter(|c| !c.is_empty());
+        return Some(match code {
+            Some(code) => row(
+                RowState::Checking,
+                "Signing in",
+                format!("Enter the code {code} on the sign-in page."),
+                Some(button("reopen-sign-in", "Open the page")),
+            ),
+            None => row(
+                RowState::Checking,
+                "Signing in",
+                "Finish signing in to Cua in your browser.".into(),
+                Some(button("sign-in-code", "Use a code instead")),
+            ),
+        });
+    }
+    let reason = input.sign_in_failure?;
+    let note = match reason_text(reason) {
+        "" => "Try again, or use a code instead.".to_string(),
+        why => why.to_string(),
+    };
+    // A code helps when the browser can't get back here; not when the
+    // person declined, is offline, or this computer can't save it.
+    let code = matches!(
+        reason,
+        SignInFailure::NotConfirmed | SignInFailure::CodeRejected | SignInFailure::Unknown
+    );
+    Some(row(
+        RowState::Fix,
+        FAILED_TITLE,
+        note,
+        code.then(|| button("sign-in-code", "Use a code instead")),
     ))
 }
 
@@ -1152,7 +1288,7 @@ fn devices_view(input: &FirstRunInput) -> DevicesView {
     let rows = vec![
         DeviceRow {
             title: "Your other computers".into(),
-            note: format!("They join {place}'s pool"),
+            note: "Sign in with the same account".into(),
         },
         DeviceRow {
             title: "Your cloud".into(),
@@ -1168,22 +1304,33 @@ fn devices_view(input: &FirstRunInput) -> DevicesView {
             } else {
                 format!("Adding {place} to your account.")
             },
-            lede: "Sign in on your other computers, and they reach its Spaces.".into(),
+            lede: "Sign in on your other computers to use its Spaces.".into(),
             rows,
             status,
-            primary: button("continue", "Continue"),
+            primary: button("continue", continue_label(input, FirstRunStep::Devices)),
             secondary: None,
             note: None,
         };
     }
     DevicesView {
-        title: "Connect your other devices.".into(),
-        lede: format!("Sign in once, and your other computers reach {place}'s Spaces."),
+        title: "Add your other computers.".into(),
+        lede: format!(
+            "Sign in to Cua here and on your other computers. Then they can all use {place}'s Spaces."
+        ),
         rows,
         status: account_row(input),
-        primary: button("sign-in", "Sign in to connect"),
+        primary: button(
+            "sign-in",
+            if input.sign_in_failure.is_some() && !input.signing_in {
+                "Try again"
+            } else {
+                "Sign in"
+            },
+        ),
         secondary: Some(button("not-now", "Not now")),
-        note: Some(format!("{} works without it.", cap(place))),
+        note: Some(format!(
+            "Not now keeps Cua on {place} only. You can sign in later."
+        )),
     }
 }
 
@@ -1200,7 +1347,11 @@ pub fn asks_permissions(input: &FirstRunInput) -> bool {
             .is_none_or(|h| h.share_desktop != Some(false))
 }
 
-/// The two permissions a shared screen needs, as rows: also what Settings
+/// The host's permission id for macOS Local Network access.
+pub const LOCAL_NETWORK: &str = "local-network";
+
+/// The permissions a shared screen needs (two, and Local Network where macOS
+/// Spaces run), as rows: also what Settings
 /// shows later (the same words and buttons).
 pub fn permissions_view(input: &FirstRunInput) -> PermissionsView {
     let place = this_computer(&input.host_os);
@@ -1215,7 +1366,13 @@ pub fn permissions_view(input: &FirstRunInput) -> PermissionsView {
         .host
         .as_ref()
         .filter(|h| h.configured && !input.host_setting_up);
-    let rows: Vec<CheckRow> = [
+    // The host lists a "local-network" entry (granted or not) when macOS Spaces
+    // can run on this Mac, and the page then asks for it with the other two.
+    let local_network = input
+        .host
+        .as_ref()
+        .is_some_and(|h| h.permissions.iter().any(|p| p.id == LOCAL_NETWORK));
+    let mut wanted = vec![
         // Plain words, not the panes' names: macOS renames them (Accessibility
         // is "Device Control and Data Access" from macOS 27), and Allow opens
         // the right one anyway.
@@ -1231,43 +1388,60 @@ pub fn permissions_view(input: &FirstRunInput) -> PermissionsView {
             format!("So they can click and type on {place}."),
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
         ),
-    ]
-    .into_iter()
-    .map(|(id, title, note, pane)| {
-        let (state, note, action, settings_url) = match known {
-            None => (
-                RowState::Checking,
-                format!("Adding {place} to your account first…"),
-                None,
-                None,
-            ),
-            Some(host) => match missing_permission(host, id) {
-                Some(p) => (
-                    RowState::Fix,
-                    note,
-                    Some(button("allow", "Allow")),
-                    Some(p.settings_url.unwrap_or_else(|| pane.into())),
+    ];
+    if local_network {
+        wanted.push((
+            LOCAL_NETWORK,
+            "Run Spaces on this Mac".to_string(),
+            "So the macOS Spaces you create here can start and connect.".to_string(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork",
+        ));
+    }
+    let count = wanted.len();
+    let rows: Vec<CheckRow> = wanted
+        .into_iter()
+        .map(|(id, title, note, pane)| {
+            let (state, note, action, settings_url) = match known {
+                None => (
+                    RowState::Checking,
+                    format!("Adding {place} to your account first…"),
+                    None,
+                    None,
                 ),
-                None => (RowState::Ok, "Allowed".into(), None, None),
-            },
-        };
-        CheckRow {
-            id: id.into(),
-            state,
-            title,
-            note,
-            action,
-            settings_url,
-        }
-    })
-    .collect();
+                Some(host) => match missing_permission(host, id) {
+                    Some(p) => (
+                        RowState::Fix,
+                        note,
+                        Some(button("allow", "Allow")),
+                        Some(p.settings_url.unwrap_or_else(|| pane.into())),
+                    ),
+                    None => (RowState::Ok, "Allowed".into(), None, None),
+                },
+            };
+            CheckRow {
+                id: id.into(),
+                state,
+                title,
+                note,
+                action,
+                settings_url,
+            }
+        })
+        .collect();
     let all = rows.iter().all(|r| r.state == RowState::Ok);
     PermissionsView {
         title: format!("Share {place}'s screen."),
-        lede: format!("To let your team and agents see and use {place}, allow two permissions."),
+        lede: if count == 2 {
+            format!("Allow two permissions so your team and agents can see and use {place}.")
+        } else {
+            format!(
+                "Allow three permissions so your team and agents can see and use {place}, and \
+                 so macOS Spaces can run on it."
+            )
+        },
         rows,
-        note: format!("Allow opens System Settings and shows you where to turn on {app}."),
-        primary: all.then(|| button("continue", "Continue")),
+        note: format!("Allow opens System Settings, where you turn on {app}."),
+        primary: all.then(|| button("continue", continue_label(input, FirstRunStep::Permissions))),
         secondary: (!all).then(|| button("not-now", "Not now")),
     }
 }
@@ -1315,7 +1489,7 @@ fn computer_row(input: &FirstRunInput) -> CheckRow {
             format!("Set up {place}"),
             &host.error.as_ref().map_or_else(
                 || format!("Cua needs to add {place} to your account. It takes a few seconds."),
-                |e| format!("Setting it up didn't work: {e}"),
+                |e| format!("Couldn't set it up: {e}"),
             ),
             Some(button(
                 "set-up",
@@ -1331,7 +1505,7 @@ fn computer_row(input: &FirstRunInput) -> CheckRow {
         return row(
             RowState::Fix,
             format!("Start Cua on {place}"),
-            "Cua's background service isn't running.",
+            "Cua isn't running in the background.",
             Some(button("set-up", "Start")),
         );
     }
@@ -1439,7 +1613,7 @@ fn extra_view(input: &FirstRunInput) -> ExtraView {
         "creating" => ExtraView {
             action: Some(button("cancel", "Cancel")),
             fraction: e.fraction.map(|f| f.clamp(0.0, 1.0)),
-            footnote: Some("You can press Done now. We'll let you know when it's ready.".into()),
+            footnote: Some("You can press Done. We'll tell you when it's ready.".into()),
             ..base(
                 "creating",
                 format!("Making {name} in the background"),
@@ -1450,7 +1624,7 @@ fn extra_view(input: &FirstRunInput) -> ExtraView {
             "ready",
             format!("{name} is ready"),
             format!(
-                "A fresh {} computer inside {place}.",
+                "A separate {} computer on {place}.",
                 os_label(e.os.as_deref().unwrap_or(""))
             ),
         ),
@@ -1496,7 +1670,7 @@ fn extra_view(input: &FirstRunInput) -> ExtraView {
                 ..base(
                     "choose",
                     "Make a first Space".into(),
-                    format!("A fresh computer inside {place}. One click starts it."),
+                    format!("A separate computer on {place}. Pick a system to start it."),
                 )
             }
         }
@@ -1515,7 +1689,7 @@ fn setup_view(input: &FirstRunInput) -> SetupView {
     let Some(lead) = lead_of(input) else {
         return SetupView {
             title: "Try a first Space.".into(),
-            lede: format!("Spaces run on {place}, away from your files and your mouse."),
+            lede: format!("Spaces run on {place}."),
             prompt: None,
             status: None,
             extra: Some(extra_view(input)),
@@ -1536,27 +1710,43 @@ fn setup_view(input: &FirstRunInput) -> SetupView {
             id: "agent".into(),
             state: RowState::Checking,
             title: format!("Waiting for {name}…"),
-            note: format!("If {name} was already open, restart it."),
+            note: format!("If {name} was already open, restart it so it can find Cua."),
             action: None,
             settings_url: None,
         },
     };
+    // The last button names the choice (CUA-2267): skip while the agent
+    // hasn't used Cua, continue once it has. The step id stays `done`.
+    let primary = PrimaryView {
+        label: if input.agent_used_at.is_some() {
+            "Continue to the app".into()
+        } else {
+            SKIP_TRY_LATER.into()
+        },
+        ..done
+    };
     SetupView {
         title: format!("Try it in {name}."),
-        lede: format!("Paste this. {name} makes the Space itself."),
+        lede: format!("Paste this in {name} now, or try it later from Home."),
         prompt: Some(PromptView {
             heading: format!("Paste this in {name}"),
             text: try_prompt(&input.host_os).into(),
-            note: format!("It runs on {place}."),
+            note: format!("The Space runs on {place}."),
             copy: Some("Copy".into()),
             tabs: try_prompt_tabs(&input.host_os),
             selected: Some("linux".into()),
         }),
         status: Some(status),
         extra: None,
-        primary: done,
+        primary,
     }
 }
+
+/// The try step's button while the agent hasn't used Cua yet.
+pub const SKIP_TRY_LATER: &str = "Skip, I'll try it later";
+
+/// What Simple's Connect does, in one line (the consent).
+pub const SIMPLE_CONSENT: &str = "Connect adds Cua to the agent and copies its sign-in to Keyvault";
 
 /// The plan card for a moment after the first success: Teams for someone
 /// who entered teammates' emails and isn't on Teams, else Pro for Free.
@@ -1575,7 +1765,7 @@ pub fn upsell(plan: &FirstRunPlan, agent_used: bool) -> Option<UpsellCard> {
     if plan.teammates && kind != "teams" {
         return Some(UpsellCard {
             plan: "teams".into(),
-            title: "Working with others?".into(),
+            title: "Teams".into(),
             lines: vec![
                 "Teams gives your team computers you share, with roles and device approval.".into(),
             ],
@@ -1594,8 +1784,10 @@ pub fn upsell(plan: &FirstRunPlan, agent_used: bool) -> Option<UpsellCard> {
         plan: "pro".into(),
         title: "More remote hours with Pro".into(),
         lines: vec![
-            format!("Free: {hours} remote hours a month · {sessions} connections at once"),
-            format!("Pro: {PRO_HOURS} remote hours a month · {PRO_SESSIONS} connections at once"),
+            format!("Free: {hours} remote hours a month · {sessions} computers in use at once"),
+            format!(
+                "Pro: {PRO_HOURS} remote hours a month · {PRO_SESSIONS} computers in use at once"
+            ),
         ],
         price: "$18 a month".into(),
         cta: button("upsell", "Try Pro"),
@@ -1631,6 +1823,8 @@ pub fn view(input: &FirstRunInput) -> FirstRunView {
     // its screen is not shared) shows the try screen instead.
     let step = if all.contains(&input.step) {
         input.step
+    } else if input.ask_first {
+        all.last().copied().unwrap_or(FirstRunStep::Welcome)
     } else {
         FirstRunStep::Setup
     };
@@ -1684,7 +1878,7 @@ pub fn cli_view(input: &FirstRunInput) -> CliView {
     } else if let Some(plan) = cli.plan.as_ref().filter(|p| p.source.is_some()) {
         format!("Not installed. Install puts it at {}.", tilde(&plan.target))
     } else {
-        "This app can't install it here.".to_string()
+        "This app can't install the command here.".to_string()
     };
     let can_install = !installed && cli.plan.as_ref().is_some_and(|p| p.source.is_some());
     CliView {
@@ -1693,7 +1887,9 @@ pub fn cli_view(input: &FirstRunInput) -> CliView {
         } else {
             "Use Cua from the Terminal.".into()
         },
-        lede: format!("Type {name} in Terminal to make and use Spaces, for you and your agents."),
+        lede: format!(
+            "Type {name} in Terminal to make and use Spaces. Your agents can use it too."
+        ),
         facts,
         status,
         installed,
@@ -1795,8 +1991,8 @@ pub fn todos(input: &FirstRunInput) -> FirstRunTodos {
     let extra_done = matches!(input.extra.phase.as_str(), "creating" | "ready");
     items.push(FirstRunTodo {
         id: "extra".into(),
-        title: "Give your agent its own Space (optional)".into(),
-        note: format!("A fresh computer inside {place}, away from your files and your mouse."),
+        title: "Make a first Space (optional)".into(),
+        note: format!("A separate computer on {place}."),
         done: extra_done,
         optional: true,
         action: (!extra_done).then(|| button("add", "Add a Space")),
@@ -1804,11 +2000,11 @@ pub fn todos(input: &FirstRunInput) -> FirstRunTodos {
     });
     items.push(FirstRunTodo {
         id: "sign-in".into(),
-        title: "Connect your other devices (optional)".into(),
+        title: "Add your other computers (optional)".into(),
         note: if input.signed_in {
             "Signed in to Cua.".into()
         } else {
-            format!("Sign in, and your other computers reach {place}'s Spaces.")
+            format!("Sign in to use {place}'s Spaces from your other computers.")
         },
         done: input.signed_in,
         optional: true,
@@ -1928,6 +2124,10 @@ mod tests {
                     env: (*env).into(),
                     last4: "1234".into(),
                     added_ms: 1,
+                    expired: false,
+                    label: None,
+                    region: None,
+                    fields: Default::default(),
                 })
                 .collect(),
             ..Default::default()
@@ -1950,6 +2150,123 @@ mod tests {
 
     fn agents_of(c: &ConnectView) -> Vec<String> {
         c.agents.iter().map(|a| a.agent.clone()).collect()
+    }
+
+    #[test]
+    fn ask_first_has_no_try_it_screen_and_the_last_screen_opens_cua() {
+        let mut i = input(FirstRunStep::Devices, vec![claude(true)]);
+        // Off: the Try it screen is last, as before.
+        assert_eq!(steps(&i).last(), Some(&FirstRunStep::Setup));
+        i.ask_first = true;
+        // Signed out: no permissions screen, so Add your other machines is last.
+        assert_eq!(
+            steps(&i),
+            vec![
+                FirstRunStep::Welcome,
+                FirstRunStep::Connect,
+                FirstRunStep::Devices
+            ]
+        );
+        assert!(!steps(&i).contains(&FirstRunStep::Setup));
+        assert_eq!(view(&i).dots, 3);
+        // Signed in and not sharing the screen: still no permissions screen; the button ends the run.
+        i.signed_in = true;
+        i.host = Some(FirstRunHost {
+            configured: true,
+            share_desktop: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(view(&i).devices.unwrap().primary.label, "Open Cua");
+        // A Mac that shares its screen asks for permissions last: Continue on Devices, Open Cua there.
+        i.host = Some(FirstRunHost {
+            configured: true,
+            ..Default::default()
+        });
+        assert_eq!(steps(&i).last(), Some(&FirstRunStep::Permissions));
+        assert_eq!(view(&i).devices.unwrap().primary.label, "Continue");
+        i.step = FirstRunStep::Permissions;
+        assert_eq!(
+            view(&i).permissions.unwrap().primary.map(|b| b.label),
+            Some("Open Cua".to_string())
+        );
+        // A run saved on the removed screen shows the last one.
+        i.step = FirstRunStep::Setup;
+        assert_eq!(view(&i).step, FirstRunStep::Permissions);
+    }
+
+    #[test]
+    fn every_page_in_every_branch_has_its_action_and_every_agent_row_its_state_or_action() {
+        for ask_first in [false, true] {
+            for signed_in in [false, true] {
+                for cli_missing in [false, true] {
+                    let mut base = input(
+                        FirstRunStep::Welcome,
+                        vec![claude(false), codex(false, false), hermes()],
+                    );
+                    base.ask_first = ask_first;
+                    base.signed_in = signed_in;
+                    if signed_in {
+                        base.host = Some(FirstRunHost {
+                            configured: true,
+                            ..Default::default()
+                        });
+                    }
+                    if cli_missing {
+                        base.cli.plan = Some(crate::installer::CliInstallPlan {
+                            source: Some("/app/cua".into()),
+                            target: "/usr/local/bin/cua".into(),
+                            ..Default::default()
+                        });
+                    }
+                    let all = steps(&base);
+                    assert_eq!(all.contains(&FirstRunStep::Setup), !ask_first);
+                    for st in all {
+                        let mut i = base.clone();
+                        i.step = st;
+                        let v = view(&i);
+                        let what = format!(
+                            "ask_first {ask_first}, signed_in {signed_in}, cli_missing {cli_missing}, {st:?}"
+                        );
+                        assert_eq!(v.step, st, "{what}");
+                        match st {
+                            FirstRunStep::Welcome => {
+                                assert!(!v.welcome.unwrap().primary.label.is_empty(), "{what}")
+                            }
+                            FirstRunStep::Connect => {
+                                let c = v.connect.unwrap();
+                                assert!(!c.primary.label.is_empty(), "{what}: Continue");
+                                assert!(!c.agents.is_empty(), "{what}");
+                                for a in &c.agents {
+                                    assert!(
+                                        a.connected || a.action.is_some() || a.note.is_some(),
+                                        "{what}: {} has no state or action",
+                                        a.name
+                                    );
+                                }
+                            }
+                            FirstRunStep::Cli => {
+                                let c = v.cli.unwrap();
+                                assert!(c.primary.is_some(), "{what}");
+                            }
+                            FirstRunStep::Devices => {
+                                let d = v.devices.unwrap();
+                                assert!(!d.primary.label.is_empty(), "{what}");
+                            }
+                            FirstRunStep::Permissions => {
+                                let p = v.permissions.unwrap();
+                                assert!(
+                                    p.primary.is_some() || p.secondary.is_some(),
+                                    "{what}: no Continue and no Not now"
+                                );
+                            }
+                            FirstRunStep::Setup => {
+                                assert!(v.setup.is_some(), "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1977,7 +2294,7 @@ mod tests {
         let w = view(&input(FirstRunStep::Welcome, vec![])).welcome.unwrap();
         assert_eq!(
             w.title,
-            "Your computers, shared by your team and its agents."
+            "Combine all your computers into one supercomputer."
         );
         assert_eq!(w.primary.id, "start");
     }
@@ -2017,11 +2334,28 @@ mod tests {
             assert!(!a.connected, "{}", a.agent);
             assert_eq!(a.action.as_ref().unwrap().id, "connect");
         }
+        // Simple (the default) shows no paths and says what Connect does;
+        // Advanced names each file, and the link switches back.
+        assert!(c.agents.iter().all(|a| a.file.is_none()));
+        assert_eq!(
+            c.consent,
+            "Connect adds Cua to the agent and copies its sign-in to Keyvault on This Mac."
+        );
+        assert_eq!(c.mode.as_ref().unwrap().id, "advanced");
+        let c = connect(&FirstRunInput {
+            advanced: true,
+            ..i.clone()
+        });
+        assert_eq!(c.mode.as_ref().unwrap().label, "Simple");
+        assert_eq!(
+            c.consent,
+            "Ticked sign-ins are copied to Keyvault on This Mac."
+        );
         let files: Vec<Option<String>> = c.agents.iter().map(|a| a.file.clone()).collect();
         assert_eq!(files[0].as_deref(), Some("~/.hermes/config.yaml"));
         assert_eq!(files[1].as_deref(), Some("~/.claude.json"));
         assert_eq!(files[2].as_deref(), Some("~/.codex/config.toml"));
-        assert_eq!(c.secondary.as_ref().unwrap().id, "skip");
+        assert!(c.secondary.is_none());
         assert_eq!(lead_agent(i.agents.as_deref().unwrap()), "hermes");
         assert_eq!(view(&i).art.agent, "hermes");
     }
@@ -2100,7 +2434,7 @@ mod tests {
         };
         let c = connect(&i);
         let codex = c.agents.iter().find(|a| a.agent == "codex").unwrap();
-        assert_eq!(codex.note.as_deref(), Some("Adding Cua…"));
+        assert_eq!(codex.note.as_deref(), Some("Connecting…"));
         assert!(codex.action.is_none());
         let hermes = c.agents.iter().find(|a| a.agent == "hermes").unwrap();
         assert!(hermes.action.is_some());
@@ -2110,7 +2444,7 @@ mod tests {
         };
         assert_eq!(
             connect(&failed).error.as_deref(),
-            Some("Couldn't add Cua: no write access")
+            Some("Couldn't connect Cua: no write access")
         );
     }
 
@@ -2179,19 +2513,22 @@ mod tests {
     fn signing_in_is_optional_and_says_what_it_connects() {
         let mut i = input(FirstRunStep::Devices, vec![]);
         let d = view(&i).devices.unwrap();
-        assert_eq!(d.title, "Connect your other devices.");
+        assert_eq!(d.title, "Add your other computers.");
         assert_eq!(
             d.lede,
-            "Sign in once, and your other computers reach this Mac's Spaces."
+            "Sign in to Cua here and on your other computers. Then they can all use this Mac's Spaces."
         );
         let rows: Vec<&str> = d.rows.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(rows, ["Your other computers", "Your cloud"]);
         assert_eq!(
             (d.primary.id.as_str(), d.primary.label.as_str()),
-            ("sign-in", "Sign in to connect")
+            ("sign-in", "Sign in")
         );
         assert_eq!(d.secondary.as_ref().unwrap().id, "not-now");
-        assert_eq!(d.note.as_deref(), Some("This Mac works without it."));
+        assert_eq!(
+            d.note.as_deref(),
+            Some("Not now keeps Cua on this Mac only. You can sign in later.")
+        );
         assert!(d.status.is_none());
 
         i.signing_in = true;
@@ -2221,7 +2558,7 @@ mod tests {
         let ok = d.status.unwrap();
         assert_eq!(
             (ok.state, ok.title.as_str()),
-            (RowState::Ok, "This Mac is in your account")
+            (RowState::Ok, "Ready to share")
         );
 
         // No permission is asked here, even when one is missing.
@@ -2234,6 +2571,104 @@ mod tests {
             view(&i).devices.unwrap().status.unwrap().state,
             RowState::Ok
         );
+    }
+
+    /// Every way a sign-in on screen 3 ends is on the screen with a next
+    /// step, never a silent "Sign in" again (CUA-3144): the first run has no
+    /// sidebar or toast to show it in.
+    #[test]
+    fn every_sign_in_state_shows_on_the_screen_with_a_next_step() {
+        use crate::sign_in::SignInFailure;
+        let mut i = input(FirstRunStep::Devices, vec![]);
+
+        // Waiting for the browser: the way out if the tab was closed or
+        // opened in another browser.
+        i.signing_in = true;
+        let d = view(&i).devices.unwrap();
+        let w = d.status.unwrap();
+        assert_eq!(
+            (w.state, w.title.as_str(), w.note.as_str()),
+            (
+                RowState::Checking,
+                "Signing in",
+                "Finish signing in to Cua in your browser."
+            )
+        );
+        let a = w.action.unwrap();
+        assert_eq!(
+            (a.id.as_str(), a.label.as_str()),
+            ("sign-in-code", "Use a code instead")
+        );
+        assert_eq!(d.primary.label, "Sign in");
+
+        // Waiting for a code: the code, and the page to enter it on.
+        i.sign_in_code = Some("4F2-91K".into());
+        let w = view(&i).devices.unwrap().status.unwrap();
+        assert_eq!(w.note, "Enter the code 4F2-91K on the sign-in page.");
+        assert_eq!(w.action.unwrap().id, "reopen-sign-in");
+
+        // It failed: why, Try again, and a code where a code helps.
+        i.signing_in = false;
+        i.sign_in_code = None;
+        for reason in SignInFailure::ALL {
+            i.sign_in_failure = Some(reason);
+            let d = view(&i).devices.unwrap();
+            let f = d.status.unwrap_or_else(|| panic!("{reason:?} is silent"));
+            assert_eq!(f.state, RowState::Fix, "{reason:?}");
+            assert_eq!(f.title, "Sign-in didn't finish");
+            assert!(!f.note.is_empty(), "{reason:?} has no words");
+            for raw in ["HTTP", "error", "`", "{", "_", "OIDC", "token"] {
+                assert!(!f.note.contains(raw), "{reason:?} shows {raw:?}");
+            }
+            assert_eq!(
+                (d.primary.id.as_str(), d.primary.label.as_str()),
+                ("sign-in", "Try again"),
+                "{reason:?}"
+            );
+            assert_eq!(d.secondary.as_ref().unwrap().id, "not-now");
+            let code = f.action.map(|a| a.id);
+            let helps = matches!(
+                reason,
+                SignInFailure::NotConfirmed | SignInFailure::CodeRejected | SignInFailure::Unknown
+            );
+            assert_eq!(code.as_deref() == Some("sign-in-code"), helps, "{reason:?}");
+        }
+        i.sign_in_failure = Some(SignInFailure::CouldNotSave);
+        assert_eq!(
+            view(&i).devices.unwrap().status.unwrap().note,
+            "This computer couldn't save the sign-in. Unlock your keychain, then try again."
+        );
+
+        // Trying again is waiting again, not the old failure.
+        i.signing_in = true;
+        let d = view(&i).devices.unwrap();
+        assert_eq!(d.status.unwrap().state, RowState::Checking);
+        assert_eq!(d.primary.label, "Sign in");
+
+        // Signed in: the failure is gone.
+        i.signing_in = false;
+        i.signed_in = true;
+        let d = view(&i).devices.unwrap();
+        assert_ne!(d.status.unwrap().title, "Sign-in didn't finish");
+    }
+
+    /// The shells' JSON for the new fields: camelCase, absent in older ones.
+    #[test]
+    fn the_sign_in_fields_read_from_the_page() {
+        let i: FirstRunInput = serde_json::from_value(serde_json::json!({
+            "step": "devices",
+            "hostOs": "macos",
+            "signInFailure": "couldNotSave",
+            "signInCode": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            i.sign_in_failure,
+            Some(crate::sign_in::SignInFailure::CouldNotSave)
+        );
+        let old: FirstRunInput =
+            serde_json::from_value(serde_json::json!({"step": "devices"})).unwrap();
+        assert_eq!(old.sign_in_failure, None);
     }
 
     /// Where Back and Continue go from `v`.
@@ -2284,7 +2719,7 @@ mod tests {
         assert_eq!(p.title, "Share this Mac's screen.");
         assert_eq!(
             p.lede,
-            "To let your team and agents see and use this Mac, allow two permissions."
+            "Allow two permissions so your team and agents can see and use this Mac."
         );
         assert_eq!(
             p.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
@@ -2323,6 +2758,47 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_that_runs_macos_spaces_also_asks_for_local_network() {
+        let mut i = FirstRunInput {
+            step: FirstRunStep::Permissions,
+            host_os: "macos".into(),
+            signed_in: true,
+            host: Some(FirstRunHost {
+                configured: true,
+                running: true,
+                permissions: vec![FirstRunPermission {
+                    id: LOCAL_NETWORK.into(),
+                    granted: false,
+                    settings_url: None,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p = view(&i).permissions.unwrap();
+        assert_eq!(
+            p.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["screen-recording", "accessibility", "local-network"]
+        );
+        // The two the host does not list are granted; Local Network is not.
+        assert_eq!(p.rows[0].state, RowState::Ok);
+        assert_eq!(p.rows[2].state, RowState::Fix);
+        assert!(
+            p.rows[2]
+                .settings_url
+                .as_deref()
+                .is_some_and(|u| u.contains("Privacy_LocalNetwork"))
+        );
+        assert!(p.lede.starts_with("Allow three permissions"));
+        assert!(p.primary.is_none());
+        // Granted: listed, and no longer in the way.
+        i.host.as_mut().unwrap().permissions[0].granted = true;
+        let p = view(&i).permissions.unwrap();
+        assert_eq!(p.rows[2].state, RowState::Ok);
+        assert_eq!(p.primary.unwrap().id, "continue");
+    }
+
+    #[test]
     fn no_permissions_screen_without_a_shared_mac_screen() {
         let mut i = FirstRunInput {
             step: FirstRunStep::Permissions,
@@ -2358,14 +2834,23 @@ mod tests {
         };
         let s = view(&i).setup.unwrap();
         assert_eq!(s.title, "Try it in Hermes.");
-        assert_eq!(s.lede, "Paste this. Hermes makes the Space itself.");
-        let p = s.prompt.unwrap();
+        assert_eq!(
+            s.lede,
+            "Paste this in Hermes now, or try it later from Home."
+        );
+        let p = s.prompt.clone().unwrap();
         assert_eq!(p.text, TRY_PROMPT);
         assert_eq!(p.copy.as_deref(), Some("Copy"));
         assert_eq!(s.status.as_ref().unwrap().title, "Waiting for Hermes…");
         assert!(s.primary.enabled);
+        // The last button names the choice: skip until Hermes used Cua, then continue.
+        assert_eq!(
+            (s.primary.id.as_str(), s.primary.label.as_str()),
+            ("done", "Skip, I'll try it later")
+        );
         i.agent_used_at = Some("18:12".into());
         let s = view(&i).setup.unwrap();
+        assert_eq!(s.primary.label, "Continue to the app");
         let st = s.status.unwrap();
         assert_eq!(
             (st.state, st.title.as_str()),
@@ -2393,15 +2878,15 @@ mod tests {
             [
                 (
                     "macos",
-                    "Make a macOS Space on this Mac and stream the desktop in a new window."
+                    "Make a macOS Space on this Mac and show its desktop in a new window."
                 ),
                 (
                     "linux",
-                    "Make a Linux Space on this Mac and stream the desktop in a new window."
+                    "Make a Linux Space on this Mac and show its desktop in a new window."
                 ),
                 (
                     "omarchy",
-                    "Make an Omarchy Space on this Mac and stream the desktop in a new window."
+                    "Make an Omarchy Space on this Mac and show its desktop in a new window."
                 ),
             ]
         );

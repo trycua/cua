@@ -20,6 +20,7 @@ public partial class MainWindow : Window
     private int _counter;
     private int _accelCount;
     private int _clickCount;
+    private int _rightClickCount;
     private bool _targetPointerSeen;
     private readonly ScenariosManifest _manifest;
     private readonly string? _fixtureStatePath;
@@ -46,6 +47,7 @@ public partial class MainWindow : Window
         {
             _accelCount++;
             LblAccelCount.Text = $"accel_fired={_accelCount}";
+            PublishFixtureState();
         }));
 
         Loaded += OnLoaded;
@@ -223,6 +225,7 @@ public partial class MainWindow : Window
 
     private void OnTargetDoubleClick(object sender, MouseButtonEventArgs e)
     {
+        if (e.ChangedButton != MouseButton.Left) return;
         // Belt + suspenders: Button raises MouseDoubleClick separately from
         // the second MouseLeftButtonDown. Capturing both means even
         // back-end implementations that fire only one path still register.
@@ -233,7 +236,8 @@ public partial class MainWindow : Window
 
     private void OnTargetRightDown(object sender, MouseButtonEventArgs e)
     {
-        LblLastAction.Text = "last_action=right_click";
+        _rightClickCount++;
+        LblLastAction.Text = $"last_action=right_click modifiers={Keyboard.Modifiers} right_clicks={_rightClickCount}";
         PublishFixtureState();
     }
 
@@ -247,6 +251,7 @@ public partial class MainWindow : Window
             ["lbl-counter"] = new { text = LblCounter?.Text ?? "counter=0" },
             ["lbl-last-action"] = new { text = LblLastAction?.Text ?? "last_action=none" },
             ["lbl-click-count"] = new { text = LblClickCount?.Text ?? "clicks=0" },
+            ["lbl-accel-count"] = new { text = LblAccelCount?.Text ?? "accel_fired=0" },
             ["txt-input"] = new { text = TxtInput?.Text ?? "" },
             ["txt-deferred-input"] = new { text = TxtDeferredInput?.Text ?? "" },
             ["txt-multiline-input"] = new { text = TxtMultilineInput?.Text ?? "" },
@@ -273,7 +278,9 @@ public partial class MainWindow : Window
 
     private void OnSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        LblSliderValue.Text = $"slider_value={(int)e.NewValue}";
+        // Keyboard.Modifiers reads live GetKeyState, so a thumb drag with held
+        // keys reports them for each move.
+        LblSliderValue.Text = $"slider_value={(int)e.NewValue} modifiers={Keyboard.Modifiers}";
     }
 
     private void UpdateChkState()

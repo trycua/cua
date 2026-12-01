@@ -75,10 +75,24 @@ public final class LocalNetworkGate {
         set { defaults.set(newValue, forKey: Self.askedKey) }
     }
 
+    /// The last check started: the next one waits for it, then checks
+    /// again, so one explanation shows at a time.
+    private var last: Task<Void, Error>?
+
     /// Returns when the create may go ahead; throws `LocalNetworkRefusal`
     /// (the create fails at once with it) or `CuaError.Cancelled` (Cancel
     /// on the explanation).
     public func check() async throws {
+        let before = last
+        let task = Task { @MainActor in
+            _ = try? await before?.value
+            try await self.checkOnce()
+        }
+        last = task
+        try await task.value
+    }
+
+    private func checkOnce() async throws {
         let routes = await probe.routes()
         // Not explained yet: no connect before the explanation (one would
         // make macOS ask first).
@@ -103,16 +117,17 @@ public final class LocalNetworkGate {
 
     /// Makes macOS ask (a connect while access is undecided) and waits for
     /// the answer: allowed as soon as a connect goes out; otherwise what a
-    /// connect finds once the prompt is gone (or never came).
+    /// connect finds once the prompt is gone (or never came). A prompt
+    /// already on screen counts: an earlier connect (at launch, say) may
+    /// have made macOS ask before the explanation did.
     func waitForAnswer() async -> AppLocalNetworkAccess {
-        let before = probe.promptsShowing()
         let start = Date()
         var appeared = false
         while true {
             let access = await probe.access()
             if access == .allowed { return access }
             let elapsed = Date().timeIntervalSince(start)
-            if probe.promptsShowing() > before {
+            if probe.promptsShowing() > 0 {
                 appeared = true
             } else if appeared || elapsed >= promptAppears {
                 return access
@@ -159,7 +174,12 @@ public struct LiveLocalNetworkProbe: LocalNetworkProbing {
     }
 
     public func access() async -> AppLocalNetworkAccess {
-        guard let host = LiveLocalNetworkPermission.firstSubnetHost() else { return .unknown }
+        // The router (the default gateway) answers a connect, even to refuse
+        // it; the first host of the subnet may be an address nobody has, and
+        // a connect to it stalls and says nothing.
+        let table = await routes()
+        guard let host = LiveLocalNetworkPermission.defaultGateway(inRoutes: table)
+            ?? LiveLocalNetworkPermission.firstSubnetHost() else { return .unknown }
         let queue = DispatchQueue(label: "com.trycua.cua-spaces.local-network.check")
         return await withCheckedContinuation { (done: CheckedContinuation<AppLocalNetworkAccess, Never>) in
             // Port 9 (discard): nothing has to listen; a refusal comes back
@@ -231,7 +251,9 @@ public enum LiveLocalNetworkPermission {
         for cursor in sequence(first: first, next: { $0.pointee.ifa_next }) {
             let ifa = cursor.pointee
             let flags = Int32(ifa.ifa_flags)
-            let name = String(cString: ifa.ifa_name)
+            // An interface with no name cannot be one of ours: skip it.
+            guard let cname = ifa.ifa_name else { continue }
+            let name = String(cString: cname)
             guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
                   !isTunnelOrBridge(name),
                   let addr = ifa.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET),
@@ -239,6 +261,20 @@ public enum LiveLocalNetworkPermission {
             let ip = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
             let m = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
             if let host = subnetHost(ip: ip, mask: m) { return host }
+        }
+        return nil
+    }
+
+    /// The default route's gateway in `netstat -rn -f inet` output, when it
+    /// is an IPv4 address on a real network (not a VPN's tunnel, not a
+    /// `link#` route).
+    static func defaultGateway(inRoutes netstat: String) -> String? {
+        for line in netstat.split(separator: "\n") {
+            let cols = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard cols.count >= 4, cols[0] == "default",
+                  !isTunnelOrBridge(String(cols[3])) else { continue }
+            let parts = cols[1].split(separator: ".", omittingEmptySubsequences: false)
+            if parts.count == 4, parts.allSatisfy({ UInt8($0) != nil }) { return String(cols[1]) }
         }
         return nil
     }

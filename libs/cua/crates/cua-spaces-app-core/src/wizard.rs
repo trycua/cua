@@ -44,16 +44,30 @@ impl LocalEngine {
     /// Tile description.
     pub fn label(&self) -> String {
         match self {
-            LocalEngine::Container => "Container on this Mac (gVisor when installed)".into(),
+            LocalEngine::Container => "Linux, on this Mac".into(),
             LocalEngine::Qemu => "QEMU virtual machine on this Mac".into(),
             LocalEngine::Lume => "Lume virtual machine (Apple silicon)".into(),
             LocalEngine::External(n) => format!("{} on this Mac", external_runtime_label(n)),
         }
     }
 
-    /// [`Self::label`] in a shell on `os` ("Container on this PC ...").
+    /// [`Self::label`] in a shell on `os` ("Linux, on this PC").
     pub fn label_on(&self, os: SpaceOs) -> String {
-        let label = self.label();
+        Self::on(self.label(), os)
+    }
+
+    /// The engine as a developer names it, for the Summary's Advanced rows
+    /// (the plain [`Self::label`] everywhere else).
+    pub fn technical_label_on(&self, os: SpaceOs) -> String {
+        match self {
+            LocalEngine::Container => {
+                Self::on("Container on this Mac (gVisor when installed)".into(), os)
+            }
+            _ => self.label_on(os),
+        }
+    }
+
+    fn on(label: String, os: SpaceOs) -> String {
         if os == SpaceOs::Macos {
             label
         } else {
@@ -289,33 +303,6 @@ fn external_runtime_detail(name: &str) -> Option<String> {
         .filter(|d| !d.is_empty())
 }
 
-/// The image list's cloud engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CloudEngine {
-    /// gVisor containers.
-    Gvisor,
-    /// KubeVirt VMs.
-    Kubevirt,
-}
-
-impl CloudEngine {
-    /// Tile description.
-    pub fn label(self) -> &'static str {
-        match self {
-            CloudEngine::Gvisor => "gVisor container in Cua Cloud",
-            CloudEngine::Kubevirt => "Virtual machine in Cua Cloud",
-        }
-    }
-
-    fn runtime(self) -> Runtime {
-        match self {
-            CloudEngine::Gvisor => Runtime::Gvisor,
-            CloudEngine::Kubevirt => Runtime::Kubevirt,
-        }
-    }
-}
-
 /// The catalog's image tier (canonical images only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -350,13 +337,16 @@ pub struct SandboxImage {
     pub spacesd: bool,
     /// Local engine.
     pub local: Option<LocalEngine>,
-    /// Cloud engine.
-    pub cloud: Option<CloudEngine>,
     /// `slim`, `full` or `xcode` (canonical images only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<ImageTier>,
     /// Offered in pickers.
     pub published: bool,
+    /// `windows-iso`: nothing is pulled; the image is built on this computer
+    /// on first use (an unattended Windows install). Offered in pickers
+    /// though not published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_build: Option<String>,
     /// The guest's distribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distro: Option<ImageDistro>,
@@ -459,7 +449,9 @@ fn base_catalog() -> &'static Catalog {
             .collect();
         let images: Vec<SandboxImage> = all
             .iter()
-            .filter(|i| i.published && offered.contains(&i.group.as_str()))
+            .filter(|i| {
+                (i.published || i.local_build.is_some()) && offered.contains(&i.group.as_str())
+            })
             .cloned()
             .collect();
         let groups = file
@@ -510,9 +502,9 @@ fn with_external(base: &Catalog, runtimes: &[ExternalRuntimeInfo]) -> Catalog {
                 summary: r.description.clone().unwrap_or_else(|| r.label.clone()),
                 spacesd: true,
                 local: Some(LocalEngine::External(r.name.clone())),
-                cloud: None,
                 tier: None,
                 published: true,
+                local_build: None,
                 distro: None,
                 arch: r.arch.clone(),
                 sizes: None,
@@ -613,6 +605,12 @@ pub fn image_distro(image_ref: &str) -> Option<ImageDistro> {
     catalog_fact(image_ref, |i| i.distro.clone()).flatten()
 }
 
+/// Whether the catalog lists `image_ref` as built on this computer on first
+/// use (`local_build`) rather than pulled.
+pub fn image_builds_locally(image_ref: &str) -> bool {
+    catalog_fact(image_ref, |i| i.local_build.is_some()).unwrap_or(false)
+}
+
 /// Container or VM, as the catalog lists `image_ref`.
 pub fn image_kind(image_ref: &str) -> Option<SpaceKind> {
     catalog_fact(image_ref, |i| i.variant)
@@ -700,7 +698,8 @@ pub fn validate_image_ref(text: &str) -> Option<String> {
         return Some("An image reference has no spaces.".into());
     }
     if let Some(e) = catalog().all.iter().find(|i| i.image_ref == r) {
-        return (!e.published).then(|| "This image is not published yet.".into());
+        return (!e.published && e.local_build.is_none())
+            .then(|| "This image is not published yet.".into());
     }
     let (name_tag, digest) = match r.split_once('@') {
         Some((n, d)) => (n, Some(d)),
@@ -771,7 +770,6 @@ pub fn can_place(image: &SandboxImage, on: Location) -> bool {
         return on == Location::Local;
     }
     match on {
-        Location::Cloud => crate::model::CLOUD_SPACES_OFFERED && image.cloud.is_some(),
         Location::Local => image.local.is_some(),
         // Whether the connected cloud runs it is its own answer
         // ([`cloud_offer`]); every image is a candidate. A machine of
@@ -896,6 +894,10 @@ pub struct HostLoad {
     /// Why it takes nothing now (empty: it does).
     #[serde(default)]
     pub problem: String,
+    /// The kinds it creates (`container`, `vm`, `microvm`), as it reports
+    /// them; empty when it does not say.
+    #[serde(default)]
+    pub kinds: Vec<String>,
 }
 
 /// The one short line under a machine of yours in the sidebar: "Paused"
@@ -1074,14 +1076,9 @@ pub fn ttl_text(ttl_hours: u32) -> String {
     }
 }
 
-/// The connected clouds the wizard offers: none while the "Your cloud"
-/// experiment is off (they stay connected; the wizard does not show them).
+/// The connected clouds the wizard offers: all of them.
 pub fn offered_clouds(env: &WizardEnv) -> &[ConnectedCloud] {
-    if env.experiments.your_cloud {
-        &env.clouds
-    } else {
-        &[]
-    }
+    &env.clouds
 }
 
 /// The connected cloud the wizard creates in: the chosen one, else the
@@ -1108,7 +1105,6 @@ pub fn selected_host<'a>(state: &WizardState, env: &'a WizardEnv) -> Option<&'a 
 /// automatically).
 pub fn runtime_options(image: &SandboxImage, on: Location) -> Vec<Runtime> {
     match on {
-        Location::Cloud => image.cloud.map(|c| vec![c.runtime()]).unwrap_or_default(),
         Location::Local => match &image.local {
             Some(LocalEngine::External(n)) => vec![Runtime::Other(n.clone())],
             Some(LocalEngine::Container) => vec![Runtime::Auto, Runtime::Gvisor, Runtime::Runc],
@@ -1157,6 +1153,255 @@ pub fn kind_options(image: &SandboxImage, on: Location) -> Vec<KindOption> {
         .collect()
 }
 
+/// Whether `image` can boot as a microVM: a Linux container image (any OCI
+/// rootfs), which a microVM boots with its own kernel.
+pub fn microvm_capable(image: &SandboxImage) -> bool {
+    image.os == SpaceOs::Linux
+        && image.variant == SpaceKind::Container
+        && image.local == Some(LocalEngine::Container)
+}
+
+/// The microVM runtimes ready on this machine (from the runtime doctor's
+/// ready rows), in the order `auto` picks them: on a Mac cua's own monitor
+/// before Apple's Containerization. `None` while not checked.
+pub fn local_microvm_runtimes(env: &WizardEnv) -> Option<Vec<Runtime>> {
+    microvm_runtimes_of(env.local_backends.as_deref())
+}
+
+fn microvm_runtimes_of(ready: Option<&[String]>) -> Option<Vec<Runtime>> {
+    let ready = ready?;
+    Some(
+        [Runtime::Vz, Runtime::Containerization, Runtime::Firecracker]
+            .into_iter()
+            .filter(|r| ready.iter().any(|b| b == r.as_str()))
+            .collect(),
+    )
+}
+
+/// Whether one of your machines says it creates microVMs.
+pub fn host_runs_microvm(host: &SpaceHost) -> bool {
+    host.load
+        .as_ref()
+        .is_some_and(|l| l.kinds.iter().any(|k| k == SpaceKind::Microvm.as_str()))
+}
+
+/// The microVM runtime a machine of yours uses: Apple's Containerization on
+/// a Mac, Firecracker on Linux (what its job runner offers).
+fn host_microvm_runtime(host: &SpaceHost) -> Option<Runtime> {
+    match host.os.as_str() {
+        "macos" => Some(Runtime::Containerization),
+        "linux" => Some(Runtime::Firecracker),
+        _ => None,
+    }
+}
+
+/// Why a microVM cannot run where the Space would, as a phrase after
+/// "MicroVM" ("needs macOS 26"). `None` while this machine is being
+/// checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MicrovmBlock {
+    /// This machine's runtimes are not read yet.
+    Checking,
+    /// Why not, as a phrase after "MicroVM".
+    Why(String),
+}
+
+impl MicrovmBlock {
+    /// The disabled tile's one line.
+    fn detail(&self) -> String {
+        match self {
+            MicrovmBlock::Checking => OFFER_NOT_CHECKED.to_string(),
+            MicrovmBlock::Why(w) => {
+                let mut c = w.chars();
+                match c.next() {
+                    Some(f) => format!("{}{}.", f.to_uppercase(), c.as_str()),
+                    None => String::new(),
+                }
+            }
+        }
+    }
+}
+
+/// Why this machine cannot run microVMs, from its runtime doctor (`os` is
+/// its system): a Mac needs Apple silicon and macOS 26 (or cua's own
+/// monitor), Linux needs KVM and passt (Firecracker installs on first
+/// use), Windows has no microVMs.
+fn local_microvm_block(env: &WizardEnv, os: SpaceOs) -> MicrovmBlock {
+    let probe = LocalProbe {
+        backends: env.local_backends.as_deref(),
+        details: env.local_details.as_ref(),
+        host_arch: env.host_arch.as_deref(),
+    };
+    microvm_block_of(&probe, os)
+}
+
+/// What this machine's runtime doctor said: its ready backends, why the
+/// others are not, and its architecture.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalProbe<'a> {
+    /// Ready backends (none: not read yet).
+    pub backends: Option<&'a [String]>,
+    /// Why each other backend is not ready.
+    pub details: Option<&'a std::collections::HashMap<String, String>>,
+    /// `arm64`, `amd64`.
+    pub host_arch: Option<&'a str>,
+}
+
+fn microvm_block_of(probe: &LocalProbe<'_>, os: SpaceOs) -> MicrovmBlock {
+    if probe.backends.is_none() {
+        return MicrovmBlock::Checking;
+    }
+    let detail = |b: &str| {
+        probe
+            .details
+            .and_then(|d| d.get(b))
+            .cloned()
+            .unwrap_or_default()
+    };
+    MicrovmBlock::Why(match os {
+        SpaceOs::Macos if arch_word(probe.host_arch) == Some("amd64") => {
+            "needs a Mac with Apple silicon".into()
+        }
+        SpaceOs::Macos if detail("containerization").contains("another install") => {
+            "needs Apple's container services, which another install holds".into()
+        }
+        SpaceOs::Macos => "needs macOS 26".into(),
+        // Firecracker and the kernel install on the first create; only what
+        // the host must have itself blocks a microVM here.
+        SpaceOs::Linux => {
+            let fc = detail("firecracker");
+            if fc.is_empty() || fc.contains("/dev/kvm") {
+                "needs Linux with KVM".into()
+            } else if fc.contains("passt") {
+                "needs passt: sudo apt-get install passt".into()
+            } else {
+                "needs the microVM tools: see cua runtime doctor".into()
+            }
+        }
+        // A PC: the microVM is QEMU on the Windows Hypervisor Platform, and the
+        // doctor says which piece is missing (the feature, QEMU, the guest init).
+        SpaceOs::Windows => {
+            let fc = detail("firecracker");
+            if fc.is_empty() {
+                "needs the Windows Hypervisor Platform: see cua runtime doctor".into()
+            } else {
+                fc
+            }
+        }
+        _ => "needs a Mac or Linux with KVM".into(),
+    })
+}
+
+/// Why `host` cannot run microVMs, as a phrase after "MicroVM".
+fn host_microvm_why(host: &SpaceHost) -> String {
+    match host.os.as_str() {
+        _ if !host.online => format!("needs {} online", host.name),
+        "macos" => format!("needs macOS 26 on {}", host.name),
+        "linux" => format!("needs Linux with KVM on {}", host.name),
+        _ => format!("is not offered by {}", host.name),
+    }
+}
+
+/// Where the Space would run can boot `image` as a microVM: the runtimes
+/// the Runtime menu offers besides Automatic (empty: the machine picks), or
+/// why not.
+fn microvm_support(
+    state: &WizardState,
+    env: &WizardEnv,
+    os: SpaceOs,
+) -> Result<Vec<Runtime>, MicrovmBlock> {
+    if !microvm_capable(&container_of(state)) {
+        return Err(MicrovmBlock::Why("runs Linux images only".into()));
+    }
+    let local = || match local_microvm_runtimes(env) {
+        Some(r) if !r.is_empty() => Ok(r),
+        _ => Err(local_microvm_block(env, os)),
+    };
+    match state.placement {
+        Location::Local => local(),
+        Location::Host => match selected_host(state, env) {
+            Some(h) if h.online && host_runs_microvm(h) => Ok(vec![]),
+            Some(h) => Err(MicrovmBlock::Why(host_microvm_why(h))),
+            None => Err(MicrovmBlock::Why(
+                "needs a machine that runs microVMs".into(),
+            )),
+        },
+        Location::Auto => {
+            if local().is_ok() || env.hosts.iter().any(|h| h.online && host_runs_microvm(h)) {
+                Ok(vec![])
+            } else {
+                Err(MicrovmBlock::Why(
+                    "needs one of your machines to run microVMs".into(),
+                ))
+            }
+        }
+        Location::Yours => Err(MicrovmBlock::Why(match selected_cloud(state, env) {
+            Some(c) => format!("is not offered on {}", c.title),
+            None => "is not offered in your cloud".into(),
+        })),
+    }
+}
+
+/// The container image of the chosen family (a microVM boots it): the
+/// image itself, or the container variant of a VM image's family.
+fn container_of(state: &WizardState) -> SandboxImage {
+    let base = base_of(state);
+    if base.variant == SpaceKind::Container {
+        return image_of(state);
+    }
+    let family = family_of(&base).to_string();
+    catalog()
+        .images
+        .iter()
+        .find(|i| family_of(i) == family && i.variant == SpaceKind::Container)
+        .cloned()
+        .unwrap_or(base)
+}
+
+/// The Space is a microVM: asked for, and where it runs can boot one.
+fn microvm_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> bool {
+    state.microvm
+        && image_of(state).variant == SpaceKind::Container
+        && microvm_support(state, env, os).is_ok()
+}
+
+/// Whether this machine runs microVMs, for Settings, Advanced, Runtimes:
+/// New Space only greys MicroVM out, and the reason (or the runtime it
+/// uses) is told here, where the runtimes are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicrovmStatus {
+    /// This machine's runtimes are not read yet.
+    Checking,
+    /// Ready, on these runtimes (in the order `auto` picks them).
+    Ready(Vec<Runtime>),
+    /// Why not, as a sentence ("Needs macOS 26.").
+    Blocked(String),
+}
+
+/// [`MicrovmStatus`] of this machine (`os` is its system), from its
+/// runtime doctor.
+pub fn local_microvm_status(env: &WizardEnv, os: SpaceOs) -> MicrovmStatus {
+    microvm_status_of(
+        &LocalProbe {
+            backends: env.local_backends.as_deref(),
+            details: env.local_details.as_ref(),
+            host_arch: env.host_arch.as_deref(),
+        },
+        os,
+    )
+}
+
+/// [`local_microvm_status`] from the doctor's own answer.
+pub fn microvm_status_of(probe: &LocalProbe<'_>, os: SpaceOs) -> MicrovmStatus {
+    match microvm_runtimes_of(probe.backends) {
+        Some(r) if !r.is_empty() => MicrovmStatus::Ready(r),
+        _ => match microvm_block_of(probe, os) {
+            MicrovmBlock::Checking => MicrovmStatus::Checking,
+            b => MicrovmStatus::Blocked(b.detail()),
+        },
+    }
+}
+
 /// Can this Mac run `image` locally, given the ready backends?
 pub fn local_runtime_ready(image: &SandboxImage, backends: &[String]) -> bool {
     image
@@ -1185,6 +1430,12 @@ fn local_engine_detail(image: &SandboxImage, env: &WizardEnv) -> Option<String> 
     })
 }
 
+/// What a Windows PC without QEMU is told (the same words as the daemon's
+/// preflight, `cua_vmm::preflight::QEMU_MISSING_WINDOWS`).
+const WINDOWS_QEMU_MISSING: &str = "Virtual computers on Windows need a free program called QEMU, \
+    and it isn't installed on this PC. Install it from qemu.org (the Windows download), then try \
+    again.";
+
 /// This Mac can run `image` now: a local runtime answers, and one of the
 /// image's engines is among the doctor's ready ones. While that list is not
 /// known, every engine counts as ready except QEMU: the app never installs
@@ -1192,10 +1443,37 @@ fn local_engine_detail(image: &SandboxImage, env: &WizardEnv) -> Option<String> 
 /// that would download only for the create to fail.
 fn local_ready(image: &SandboxImage, env: &WizardEnv) -> bool {
     env.local_available
+        && !lume_needs_apple_silicon(image, env)
         && match env.local_backends.as_ref() {
             Some(b) => local_runtime_ready(image, b),
             None => image.local != Some(LocalEngine::Qemu),
         }
+}
+
+/// A macOS VM (Lume) asked of a machine known not to have Apple silicon:
+/// whatever the runtime list says, it can't run here.
+fn lume_needs_apple_silicon(image: &SandboxImage, env: &WizardEnv) -> bool {
+    image.local == Some(LocalEngine::Lume) && arch_word(env.host_arch.as_deref()) == Some("amd64")
+}
+
+/// Whether `image` has a build for this machine's architecture (an image that
+/// lists none, or a machine whose architecture is unknown, passes).
+fn has_build_for_host(image: &SandboxImage, env: &WizardEnv) -> bool {
+    match arch_word(env.host_arch.as_deref()) {
+        Some(a) => image.arch.is_empty() || image.arch.iter().any(|x| x == a),
+        None => true,
+    }
+}
+
+/// Windows on a Mac: only an image built on this computer (`windows:11`) with
+/// a build for the Mac's architecture runs (ARM64 Windows 11 on Apple
+/// silicon, hardware accelerated). The published Server image is x64 and a
+/// Mac with Apple silicon could only emulate it.
+fn windows_runs_on_this_mac(image: &SandboxImage, env: &WizardEnv) -> bool {
+    image.os == SpaceOs::Windows
+        && image.local_build.is_some()
+        && arch_word(env.host_arch.as_deref()).is_some()
+        && has_build_for_host(image, env)
 }
 
 /// The first machine of yours that can run `image` now (online, not at a
@@ -1256,14 +1534,15 @@ fn runtime_switch(image: &SandboxImage, env: &WizardEnv) -> Option<RuntimeSwitch
 }
 
 /// The one line under "Run on" when nothing can run the Space here and
-/// none of your machines is listed: how another Mac of yours joins.
-pub const OTHER_MAC_HINT: &str = "To use another Mac, open Cua Spaces on it, choose Set up for \
-     access and turn on Spaces for your devices. It then shows up here.";
+/// none of your computers is listed: how another Mac of yours joins (the
+/// same words as the first run's "Add another computer").
+pub const OTHER_MAC_HINT: &str =
+    "To use another Mac, install Cua Spaces on it and sign in. It then shows up here.";
 
-/// [`OTHER_MAC_HINT`] on Windows and Linux, where the other machine may be
+/// [`OTHER_MAC_HINT`] on Windows and Linux, where the other computer may be
 /// any computer.
-pub const OTHER_COMPUTER_HINT: &str = "To use another computer, open Cua Spaces on it, choose \
-     Set up for access and turn on Spaces for your devices. It then shows up here.";
+pub const OTHER_COMPUTER_HINT: &str =
+    "To use another computer, install Cua Spaces on it and sign in. It then shows up here.";
 
 /// The line under "Run on" naming how another machine joins, in the words
 /// of the system the app runs on.
@@ -1351,7 +1630,7 @@ pub fn friendly_add_error(raw: &str) -> String {
     .any(|k| l.contains(k))
     {
         return format!(
-            "The Space rejected the token. Check the spacesd token (CUA_ENV_TOKEN). ({raw})"
+            "This Space didn\u{2019}t accept the access token. Add it again. (CUA_ENV_TOKEN: {raw})"
         );
     }
     if [
@@ -1388,46 +1667,19 @@ fn default_memory_gb(image: &SandboxImage) -> u32 {
 pub const STEPS: [&str; 4] = ["System", "Resources", "Options", "Summary"];
 /// Memory slider bounds, GB (local).
 pub const MEMORY_GB_RANGE: (u32, u32) = (2, 16);
-/// vCPU slider bounds for Cua Cloud: the everyday range.
-pub const CLOUD_CPU_RANGE: (u32, u32) = (1, 8);
-/// Memory slider bounds for Cua Cloud, GB: the everyday range (1-32 GB);
-/// desktops start at 2.
-pub const CLOUD_MEMORY_GB_RANGE: (u32, u32) = (2, 32);
-
-/// Cua Cloud rates for this account.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudPricing {
-    /// USD per reserved vCPU per hour.
-    pub vcpu_hour_usd: f64,
-    /// USD per reserved GB (GiB) of memory per hour.
-    pub memory_gib_hour_usd: f64,
-}
-
-/// `About $0.18/hour` for `cpus` vCPUs and `memory_gb` GB at `pricing`,
-/// or `None` without usable rates (never a guess).
-pub fn price_text(pricing: Option<&CloudPricing>, cpus: u32, memory_gb: u32) -> Option<String> {
-    let p = pricing.filter(|p| {
-        p.vcpu_hour_usd.is_finite()
-            && p.memory_gib_hour_usd.is_finite()
-            && p.vcpu_hour_usd > 0.0
-            && p.memory_gib_hour_usd > 0.0
-    })?;
-    let usd = f64::from(cpus) * p.vcpu_hour_usd + f64::from(memory_gb) * p.memory_gib_hour_usd;
-    Some(if usd < 0.005 {
-        "Under $0.01/hour".to_string()
-    } else {
-        format!("About ${usd:.2}/hour")
-    })
-}
-
+/// vCPU slider bounds on a machine of yours or in your cloud: the everyday
+/// range.
+pub const REMOTE_CPU_RANGE: (u32, u32) = (1, 8);
+/// Memory slider bounds there, GB: the everyday range (1-32 GB); desktops
+/// start at 2.
+pub const REMOTE_MEMORY_GB_RANGE: (u32, u32) = (2, 32);
 /// The sliders' bounds where the Space runs: `(cpus, memory GB)`.
 fn size_ranges(placement: Location, env: &WizardEnv) -> ((u32, u32), (u32, u32)) {
     match placement {
         // A machine of yours: the everyday range (its own size is not known
         // here; it refuses what it cannot run).
-        Location::Cloud | Location::Yours | Location::Host | Location::Auto => {
-            (CLOUD_CPU_RANGE, CLOUD_MEMORY_GB_RANGE)
+        Location::Yours | Location::Host | Location::Auto => {
+            (REMOTE_CPU_RANGE, REMOTE_MEMORY_GB_RANGE)
         }
         Location::Local => ((1, env.max_cpus.max(1)), MEMORY_GB_RANGE),
     }
@@ -1445,8 +1697,6 @@ fn effective_size(state: &WizardState, env: &WizardEnv) -> (u32, u32) {
 pub struct WizardEnv {
     /// Where "Run on" starts (Settings, `cua config set default.on`).
     pub default_location: Location,
-    /// Signed in (or client credentials).
-    pub cloud_available: bool,
     /// A local container backend or Lume exists.
     pub local_available: bool,
     /// Why local is unavailable.
@@ -1477,17 +1727,14 @@ pub struct WizardEnv {
     /// when known.
     #[serde(default)]
     pub storage: Option<LocalStorage>,
-    /// This account's Cua Cloud rates, when known (no estimate without).
-    #[serde(default)]
-    pub cloud_pricing: Option<CloudPricing>,
     /// The user's connected clouds (`cloud_status`), for "Your cloud"
-    /// (offered only while its experiment is on: [`offered_clouds`]).
+    /// ([`offered_clouds`]).
     #[serde(default)]
     pub clouds: Vec<ConnectedCloud>,
     /// The user's machines that provide Spaces (`Spaces.hosts()`).
     #[serde(default)]
     pub hosts: Vec<SpaceHost>,
-    /// Settings, Experiments ("Your cloud" decides whether clouds show).
+    /// Settings, Experiments (the daemon-enforced switches the wizard reads).
     #[serde(default)]
     pub experiments: crate::experiments::Experiments,
     /// The GPU option of each runtime that has one (the SDK's
@@ -1585,7 +1832,7 @@ pub enum WizardMode {
 }
 
 /// The "Connect by address" form.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressForm {
     /// `host:port`.
     pub url: String,
@@ -1597,6 +1844,18 @@ pub struct AddressForm {
     pub busy: bool,
     /// The last error, in words.
     pub error: Option<String>,
+}
+
+impl std::fmt::Debug for AddressForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddressForm")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("name", &self.name)
+            .field("busy", &self.busy)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 /// The wizard's state.
@@ -1641,6 +1900,10 @@ pub struct WizardState {
     pub advanced: bool,
     /// Runtime as chosen (the effective one is in the view).
     pub runtime_choice: Runtime,
+    /// MicroVM is chosen as the kind: the container image booted with its
+    /// own kernel, where the machine can (else it is a container).
+    #[serde(default)]
+    pub microvm: bool,
     /// The connected cloud chosen for "Your cloud" (`aws`); `None`: the
     /// default one.
     #[serde(default)]
@@ -1696,17 +1959,15 @@ pub struct ResourceEdit {
     pub text: String,
 }
 
-/// The name an unnamed Space gets: `space-` and ten hex digits, the form
-/// the SDK gives one it names itself (`cua_spaces::Spaces::create`). The
-/// wizard picks it when it opens, shows it, and creates the Space with it.
+/// The name an unnamed Space gets: a friendly `adjective-animal`
+/// (`cua_spaces_contract::names`), the form the SDK gives one it names
+/// itself. The wizard picks it when it opens, shows it, and creates the
+/// Space with it.
 pub fn generated_space_name(seed: Option<u64>) -> String {
-    let n = seed.unwrap_or_else(|| {
-        use std::hash::{BuildHasher, Hasher};
-        std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish()
-    });
-    format!("space-{:010x}", n & 0xff_ffff_ffff)
+    match seed {
+        Some(s) => cua_spaces_contract::names::pet_name_seeded(s, |_| false),
+        None => cua_spaces_contract::names::pet_name(|_| false),
+    }
 }
 
 /// An input to the wizard.
@@ -1857,13 +2118,11 @@ pub enum WizardAction {
     },
 }
 
-/// `location`, or this Mac when the apps do not offer it
-/// ([`crate::model::CLOUD_SPACES_OFFERED`]), no cloud of the user's is
-/// offered ([`offered_clouds`]), or it names no machine (a default is
-/// never one of your machines).
+/// `location`, or this Mac when no cloud of the user's is offered
+/// ([`offered_clouds`]) or it names no machine (a default is never one of
+/// your machines).
 fn offered_location(location: Location, env: &WizardEnv) -> Location {
     match location {
-        Location::Cloud if !crate::model::CLOUD_SPACES_OFFERED => Location::Local,
         Location::Yours if offered_clouds(env).is_empty() => Location::Local,
         Location::Host | Location::Auto => Location::Local,
         l => l,
@@ -1894,6 +2153,7 @@ pub fn initial(env: &WizardEnv) -> WizardState {
         open_when_ready: true,
         advanced: false,
         runtime_choice: Runtime::Auto,
+        microvm: false,
         cloud: None,
         host: None,
         gpu: false,
@@ -1929,6 +2189,7 @@ fn image_of(state: &WizardState) -> SandboxImage {
             summary: String::new(),
             tier: None,
             published: false,
+            local_build: None,
             distro: None,
             arch: vec![],
             sizes: None,
@@ -2003,17 +2264,27 @@ fn rebase(state: &mut WizardState, image_ref: &str) {
     state.memory_gb = default_memory_gb(&next);
     state.disk_gb = None;
     // Follow the image to where it can run (the choice when possible).
-    if !can_place(&next, state.placement) {
-        let other = state.placement.other();
-        if can_place(&next, other) {
-            state.placement = other;
-            state.picked = true;
-        }
+    if !can_place(&next, state.placement) && can_place(&next, Location::Local) {
+        state.placement = Location::Local;
+        state.picked = true;
     }
 }
 
 /// Advances the wizard. `env` decides whether Continue is allowed.
 pub fn reduce(state: &WizardState, action: &WizardAction, env: &WizardEnv) -> WizardState {
+    reduce_on(state, action, env, SpaceOs::Macos)
+}
+
+/// [`reduce`] in a shell on `os`. Continue is allowed by the view the person
+/// sees ([`view_on`]), so the shell must name its system here too: judged as
+/// a Mac, an image built for a Mac's processor looks refused and Continue
+/// silently did nothing on a Windows PC.
+pub fn reduce_on(
+    state: &WizardState,
+    action: &WizardAction,
+    env: &WizardEnv,
+    os: SpaceOs,
+) -> WizardState {
     let mut s = state.clone();
     match action {
         WizardAction::SyncDefault { location } => {
@@ -2022,10 +2293,18 @@ pub fn reduce(state: &WizardState, action: &WizardAction, env: &WizardEnv) -> Wi
             }
         }
         WizardAction::ChooseOs { os } => {
+            s.microvm = false;
             let images = &catalog().images;
+            // Of the system's images, the first this machine has a build for
+            // (Windows 11 on an Apple silicon Mac, not the x64 Server image).
             let first = images
                 .iter()
-                .find(|i| i.os == *os && can_place(i, s.placement))
+                .find(|i| i.os == *os && can_place(i, s.placement) && has_build_for_host(i, env))
+                .or_else(|| {
+                    images
+                        .iter()
+                        .find(|i| i.os == *os && can_place(i, s.placement))
+                })
                 .or_else(|| images.iter().find(|i| i.os == *os))
                 .map(|i| i.image_ref.clone());
             if let Some(r) = first {
@@ -2109,8 +2388,6 @@ pub fn reduce(state: &WizardState, action: &WizardAction, env: &WizardEnv) -> Wi
                     s.placement = Location::Local;
                 } else if on == "auto" {
                     s.placement = Location::Auto;
-                } else if on == "cloud" {
-                    s.placement = Location::Cloud;
                 } else {
                     s.placement = Location::Yours;
                     s.cloud = Some(on.clone());
@@ -2118,7 +2395,27 @@ pub fn reduce(state: &WizardState, action: &WizardAction, env: &WizardEnv) -> Wi
             }
         }
         WizardAction::ToggleAdvanced => s.advanced = !s.advanced,
+        // A microVM boots the family's container image, where the machine
+        // can (the tile is greyed out otherwise).
+        WizardAction::ChooseKind {
+            kind: SpaceKind::Microvm,
+        } => {
+            let mut next = s.clone();
+            next.microvm = true;
+            let container = container_of(&next);
+            if microvm_support(&next, env, SpaceOs::Macos).is_ok() {
+                if container.image_ref != base_of(&next).image_ref {
+                    if custom_ref(&next).is_some() {
+                        rebase(&mut next, &container.image_ref);
+                    } else {
+                        choose_image(&mut next, &container.image_ref);
+                    }
+                }
+                s = next;
+            }
+        }
         WizardAction::ChooseKind { kind } => {
+            s.microvm = false;
             let image = base_of(&s);
             if let Some(o) = kind_options(&image, s.placement)
                 .into_iter()
@@ -2168,7 +2465,7 @@ pub fn reduce(state: &WizardState, action: &WizardAction, env: &WizardEnv) -> Wi
             // A typed value is used first (one that breaks the limits
             // keeps the step, with why).
             commit_resource(&mut s, env);
-            if s.step < 3 && view(&s, env).can_continue {
+            if s.step < 3 && view_on(&s, env, os).can_continue {
                 s.step += 1;
             }
         }
@@ -2329,17 +2626,21 @@ pub struct CreatePlan {
     /// For one of your machines: its id (`on="host:<id>"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// The image (its variant is the kind).
+    /// The image (its variant is the kind, unless [`Self::kind`] says).
     pub image: SandboxImage,
+    /// The kind when it is not the image's variant: a microVM boots a
+    /// container image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SpaceKind>,
     /// Engine (`auto` unless chosen).
     pub runtime: Runtime,
     /// Name, when given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// vCPUs (local and Cua Cloud).
+    /// vCPUs (local and remote).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<u32>,
-    /// Memory MB (local and Cua Cloud).
+    /// Memory MB (local and remote).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u32>,
     /// Local VMs only: grow the disk to this many GB (larger than the
@@ -2394,7 +2695,7 @@ pub struct CreateSpaceArgs {
     /// The SDK's `on`: `local`, `cloud`, `auto`, `host:<machine>`, or a
     /// connected cloud's word (`aws`, `gcp`, `hetzner`, `modal`).
     pub on: String,
-    /// `container` / `vm`.
+    /// `container` / `vm` / `microvm`.
     pub kind: SpaceKind,
     /// Engine.
     pub runtime: Runtime,
@@ -2427,7 +2728,7 @@ pub fn create_args(plan: &CreatePlan) -> CreateSpaceArgs {
             Location::Host => format!("host:{}", plan.host.as_deref().unwrap_or_default()),
             p => p.as_str().to_string(),
         },
-        kind: plan.image.variant,
+        kind: plan.kind.unwrap_or(plan.image.variant),
         runtime: plan.runtime.clone(),
         name: plan.name.clone(),
         cpus: plan.cpus,
@@ -2442,7 +2743,6 @@ pub fn create_args(plan: &CreatePlan) -> CreateSpaceArgs {
 /// container's by its runtime), or the cloud's.
 fn gpu_runtime(image: &SandboxImage, placement: Location, runtime: &Runtime) -> &'static str {
     match placement {
-        Location::Cloud => "cloud",
         // Your cloud's machine types carry no GPU option (yet): no row.
         Location::Yours => "yours",
         // Nor do your other machines (their runtimes are not this Mac's),
@@ -2515,7 +2815,7 @@ pub struct AddressView {
 }
 
 /// The `add` call "Add Space" makes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressSubmit {
     /// `host:port`, trimmed.
     pub url: String,
@@ -2523,6 +2823,16 @@ pub struct AddressSubmit {
     pub token: Option<String>,
     /// Name, when given.
     pub name: Option<String>,
+}
+
+impl std::fmt::Debug for AddressSubmit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddressSubmit")
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 /// One preset in the image suggestions.
@@ -2570,7 +2880,7 @@ pub struct ImageFieldView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WizardField {
     /// `os`, `image`, `placement`, `kind`, `runtime`, `connect-cloud`,
-    /// `connect-by-address`, `cpus`, `memory`, `disk`, `name`,
+    /// `cpus`, `memory`, `disk`, `name`,
     /// `open-when-ready`, `address`, `token`, `address-name`.
     pub id: String,
     /// Label (or the link's title).
@@ -2637,6 +2947,10 @@ pub struct WizardView {
     pub host: Option<String>,
     /// Why the chosen placement cannot be used.
     pub placement_error: Option<String>,
+    /// Beside `placement_error` when a cloud of yours cannot run the image:
+    /// the line to give an agent that runs it there by hand (Copy).
+    #[serde(default)]
+    pub placement_prompt: Option<String>,
     /// One line under "Run on" when This Mac cannot run the Space and no
     /// machine of yours is listed: how another Mac joins.
     #[serde(default)]
@@ -2647,7 +2961,7 @@ pub struct WizardView {
     pub runtime_switch: Option<RuntimeSwitch>,
     /// Advanced shown.
     pub advanced: bool,
-    /// Kind tiles.
+    /// Kind tiles: Container, Virtual machine, MicroVM.
     pub kind_tiles: Vec<Tile>,
     /// Runtime menu.
     pub runtimes: Vec<MenuOption>,
@@ -2738,14 +3052,19 @@ pub struct WizardView {
     pub labels: WizardLabels,
 }
 
-fn runtime_word(r: &Runtime, variant: SpaceKind, os: SpaceOs) -> String {
+fn runtime_word(r: &Runtime, kind: SpaceKind, os: SpaceOs) -> String {
+    // On a PC the microVM runtime is QEMU on the Windows Hypervisor Platform.
+    let label = match (r, os) {
+        (Runtime::Firecracker, SpaceOs::Windows) => "QEMU (Windows Hypervisor Platform)".into(),
+        _ => r.label(),
+    };
     format!(
         "{} {} on {}",
-        r.label(),
-        if variant == SpaceKind::Vm {
-            "virtual machine"
-        } else {
-            "container"
+        label,
+        match kind {
+            SpaceKind::Vm => "virtual machine",
+            SpaceKind::Microvm => "microVM",
+            SpaceKind::Container => "container",
         },
         os.this_machine_lower()
     )
@@ -2796,7 +3115,6 @@ fn field(id: &str, label: &str) -> WizardField {
 /// The current step's fields, in order.
 fn fields(
     state: &WizardState,
-    env: &WizardEnv,
     image_error: Option<String>,
     placement_error: Option<String>,
     name_error: Option<String>,
@@ -2847,13 +3165,7 @@ fn fields(
             },
         ]
         .into_iter()
-        // Connecting a cloud only with the "Your cloud" experiment.
-        .chain(
-            env.experiments
-                .your_cloud
-                .then(|| field("connect-cloud", CONNECT_CLOUD_LABEL)),
-        )
-        .chain([field("connect-by-address", "Connect by address\u{2026}")])
+        .chain(std::iter::once(field("connect-cloud", CONNECT_CLOUD_LABEL)))
         .collect(),
         // The cloud picks the machine: no sliders, its facts only.
         (WizardMode::Create, 1) if yours => vec![],
@@ -2913,6 +3225,16 @@ pub fn size_text(bytes: u64) -> String {
     }
 }
 
+/// `3.3–7.3 GB`, `900 MB–2.1 GB`: a range, its unit said once when both ends
+/// share it.
+pub fn size_range_text(low: u64, high: u64) -> String {
+    let (a, b) = (size_text(low), size_text(high));
+    match (a.rsplit_once(' '), b.rsplit_once(' ')) {
+        (Some((n, ua)), Some((_, ub))) if ua == ub => format!("{n}\u{2013}{b}"),
+        _ => format!("{a}\u{2013}{b}"),
+    }
+}
+
 /// `ARM`, `x64` (an OCI or Rust architecture name; others as they are).
 pub fn arch_label(arch: &str) -> String {
     crate::model::arch_label(arch).unwrap_or(arch).to_string()
@@ -2928,6 +3250,58 @@ fn arch_label_on(os: SpaceOs, arch: &str) -> String {
 /// The platform that runs ([`crate::model::run_arch`]).
 fn run_arch(image: &SandboxImage, placement: Location, host: Option<&str>) -> Option<String> {
     crate::model::run_arch(&image.arch, placement == Location::Local, host)
+}
+
+/// A container Space's disk range on this machine, bytes: what it takes at
+/// first (the unpacked image plus the one-time Linux runtime download) up to
+/// what it can take as it fills. The one place this is worked out: the
+/// wizard's Disk row and the empty home's Linux card both read it.
+pub fn container_footprint(s: &PlatformSize, runtime_download: u64) -> (u64, u64) {
+    let low = s.unpacked.saturating_add(runtime_download);
+    let high = low.saturating_add(s.disk).saturating_add(s.download);
+    (low, high)
+}
+
+/// The one-time Linux runtime download the first Linux Space needs, bytes
+/// (the managed runtime image; the wizard reads the live figure from the
+/// storage probe, this is the figure a fresh Mac gets).
+pub const LINUX_RUNTIME_DOWNLOAD_BYTES: u64 = 477_884_184;
+
+/// What the first Linux Space on a fresh Mac takes, measured on a Mac mini
+/// on 25 Oct 2026 (CUA-2281): about 180 s for the 456 MB runtime plus the
+/// 1.1 GB image (download, unpack, runtime start), so bytes per second over
+/// the whole first create.
+pub const FIRST_RUN_BYTES_PER_SEC: f64 = 9_100_000.0;
+
+/// Seconds a Linux Space takes to start once its image is on the Mac
+/// (container create, start, cua-spacesd: 1 + 0.3 + 0.2 + 3.5 + 0.1 s
+/// measured through the SDK, rounded up).
+pub const CACHED_START_SECS: f64 = 6.0;
+
+/// Seconds the first Linux Space takes: the downloads at the measured first
+/// run's pace.
+pub fn first_run_seconds(download: u64, runtime_download: u64) -> f64 {
+    (download.saturating_add(runtime_download)) as f64 / FIRST_RUN_BYTES_PER_SEC + CACHED_START_SECS
+}
+
+/// "About 3 minutes", "About 1 minute", "A few seconds": a duration the way
+/// a person would say it, rounded to the minute.
+pub fn duration_text(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return String::new();
+    }
+    if secs < 20.0 {
+        return "A few seconds".into();
+    }
+    if secs < 50.0 {
+        return "Under a minute".into();
+    }
+    let mins = (secs / 60.0).round().max(1.0) as u64;
+    match mins {
+        1 => "About 1 minute".into(),
+        m if m < 60 => format!("About {m} minutes"),
+        m => format!("About {} h {} min", m / 60, m % 60),
+    }
 }
 
 /// The image's sizes on `arch` (else its first platform).
@@ -3023,6 +3397,9 @@ struct DiskView {
     note: Option<String>,
     /// The chosen size is not the image's.
     resized: bool,
+    /// A container Space's Disk as one short line ("About 4\u{2013}8 GB"),
+    /// from the same range as the full row.
+    disk_short: Option<String>,
 }
 
 fn disk_view(state: &WizardState, image: &SandboxImage, env: &WizardEnv, os: SpaceOs) -> DiskView {
@@ -3071,15 +3448,18 @@ fn disk_view(state: &WizardState, image: &SandboxImage, env: &WizardEnv, os: Spa
             size_text(runtime_download)
         )
     });
+    let mut disk_short = None;
     if let Some(s) = size {
         if bounds.is_none() {
-            let initial = s.unpacked.saturating_add(runtime_download);
             let footprint = if image.local == Some(LocalEngine::Container) {
-                format!(
-                    "{}–{} initially; grows with use",
-                    size_text(initial),
-                    size_text(initial.saturating_add(s.disk).saturating_add(s.download))
-                )
+                let (low, high) = container_footprint(s, runtime_download);
+                let (a, b) = (low.div_ceil(GIB), high.div_ceil(GIB));
+                disk_short = Some(if a == b {
+                    format!("About {a} GB")
+                } else {
+                    format!("About {a}\u{2013}{b} GB")
+                });
+                format!("{} initially; grows with use", size_range_text(low, high))
             } else {
                 size_text(s.disk)
             };
@@ -3141,6 +3521,7 @@ fn disk_view(state: &WizardState, image: &SandboxImage, env: &WizardEnv, os: Spa
         arch,
         note,
         resized,
+        disk_short,
     }
 }
 
@@ -3203,8 +3584,7 @@ pub const AUTO_PLACEMENT_DETAIL: &str =
 /// The "Run on" menu: Auto (while you have a machine that provides
 /// Spaces), This Mac, each machine of yours that provides Spaces (disabled
 /// with why while offline, not sharing or at its limit), then each
-/// connected cloud while the "Your cloud" experiment is on (Cua Cloud
-/// first, while the apps offer it).
+/// connected cloud while the "Your cloud" experiment is on.
 pub fn placement_options(state: &WizardState, env: &WizardEnv) -> Vec<PlacementOption> {
     placement_options_on(state, env, SpaceOs::Macos)
 }
@@ -3259,23 +3639,6 @@ pub fn placement_options_on(
                 .unwrap_or_else(|| via_text(h).into()),
         });
     }
-    if crate::model::CLOUD_SPACES_OFFERED {
-        out.push(PlacementOption {
-            id: "cloud".into(),
-            label: Location::Cloud.label().into(),
-            group: "clouds".into(),
-            selected: placement == Location::Cloud,
-            enabled: can_place(&image, Location::Cloud),
-            detail: if !env.cloud_available {
-                "Sign in to Cua to create cloud Spaces.".to_string()
-            } else {
-                image
-                    .cloud
-                    .map(|c| c.label().to_string())
-                    .unwrap_or_else(|| "Not available for this image yet.".into())
-            },
-        });
-    }
     let chosen = selected_cloud(state, env).map(|c| c.name.as_str());
     for c in offered_clouds(env) {
         out.push(PlacementOption {
@@ -3290,10 +3653,12 @@ pub fn placement_options_on(
     out
 }
 
-/// The Windows tile's title on a Mac host.
-const WINDOWS_SOON_TITLE: &str = "Windows (coming soon)";
-/// Its tooltip.
-const WINDOWS_SOON_DETAIL: &str = "Windows Spaces are coming soon on Mac.";
+/// Why an x64 Windows image does not run on a Mac with Apple silicon.
+const WINDOWS_ARM_ONLY_ON_MAC: &str = "This Mac runs ARM64 Windows at full speed. This image is x64 Windows, which it could only emulate, taking hours. Choose Windows 11.";
+
+/// Why Windows is not offered on a Mac whose processor Cua cannot read: the
+/// build to install depends on it (ARM64 on Apple silicon, x64 on Intel).
+const WINDOWS_MAC_ARCH_UNKNOWN: &str = "Cua could not tell which processor this Mac has, so it cannot pick the Windows build to install.";
 
 /// The wizard as drawn.
 pub fn view(state: &WizardState, env: &WizardEnv) -> WizardView {
@@ -3308,7 +3673,20 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
     let state = &eff;
     let image = image_of(state);
     let placement = state.placement;
-    let engines = runtime_options(&image, placement);
+    let micro = microvm_support(state, env, os);
+    let microvm = microvm_on(state, env, os);
+    // What the Space is: a microVM boots the container image.
+    let kind = if microvm {
+        SpaceKind::Microvm
+    } else {
+        image.variant
+    };
+    let engines = match &micro {
+        Ok(ready) if microvm => std::iter::once(Runtime::Auto)
+            .chain(ready.iter().cloned())
+            .collect(),
+        _ => runtime_options(&image, placement),
+    };
     let runtime = if engines.contains(&state.runtime_choice) {
         state.runtime_choice.clone()
     } else {
@@ -3327,13 +3705,15 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
         None => Some(YOUR_CLOUD_CONNECT_DETAIL.to_string()),
     };
     let placeable = can_place(&image, placement);
-    let local_ready = local_ready(&image, env);
-    let runtime_switch = (placement == Location::Local)
+    // A microVM is chosen only where it can run.
+    let local_ready = (microvm && placement == Location::Local) || local_ready(&image, env);
+    let runtime_switch = (placement == Location::Local && !microvm)
         .then(|| runtime_switch(&image, env))
         .flatten();
     // Your other machines cannot run an external runtime provider's image.
     let placement_hint = (placement == Location::Local
         && !local_ready
+        && !microvm
         && image.local.is_some()
         && !matches!(image.local, Some(LocalEngine::External(_)))
         && usable_host(&image, env).is_none())
@@ -3352,12 +3732,11 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
     })
     .filter(|h| !h.is_empty());
     let placement_ready = match placement {
-        Location::Cloud => env.cloud_available,
         Location::Local => local_ready,
         Location::Yours => offer.is_some(),
         Location::Host => host.is_some() && host_why.is_none(),
         // This Mac or a machine of yours that can take it now.
-        Location::Auto => local_ready || usable_host(&image, env).is_some(),
+        Location::Auto => microvm || local_ready || usable_host(&image, env).is_some(),
     };
     let name = state.name.trim().to_string();
     let name_invalid = !name.is_empty() && !valid_space_name(&name);
@@ -3374,10 +3753,18 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
     });
     let custom = custom_ref(state).is_some();
     let image_error = validate_image_ref(&state.image_text);
-    let disk = disk_view(state, &image, env, os);
-    let windows_soon = os == SpaceOs::Macos && image.os == SpaceOs::Windows;
+    let mut disk = disk_view(state, &image, env, os);
+    if microvm {
+        for f in disk.facts.iter_mut().filter(|f| f.id == "kind") {
+            f.value = kind.label().into();
+        }
+    }
+    // A Windows image this Mac has no build for (x64 Server on Apple silicon).
+    let windows_blocked = os == SpaceOs::Macos
+        && image.os == SpaceOs::Windows
+        && !windows_runs_on_this_mac(&image, env);
     let can_continue = image.os != SpaceOs::Unknown
-        && !windows_soon
+        && !windows_blocked
         && match state.step {
             0 => placeable && placement_ready && image_error.is_none(),
             1 => disk.error.is_none() && resource_edit.as_ref().is_none_or(|e| e.error.is_none()),
@@ -3389,8 +3776,8 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
     let host_os = os;
     let os_tiles = [
         (SpaceOs::Linux, "Linux", "Ubuntu desktop with cua-spacesd"),
-        (SpaceOs::Windows, "Windows", "Windows Server VM"),
         (SpaceOs::Macos, "macOS", "Apple silicon VM through Lume"),
+        (SpaceOs::Windows, "Windows", "Windows Server VM"),
     ]
     .into_iter()
     .map(|(os, title, detail)| {
@@ -3403,18 +3790,22 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
                 reasons.into_iter().next()
             })
             .flatten();
-        // Windows Spaces are not offered from a Mac yet: shown, not chosen.
-        let soon = host_os == SpaceOs::Macos && os == SpaceOs::Windows;
+        // Windows Spaces on a Mac: offered where an image built here has a build
+        // for this Mac (Windows 11 on Apple silicon). Greyed out, with why, on
+        // a Mac whose processor is unknown.
+        let no_build = host_os == SpaceOs::Macos
+            && os == SpaceOs::Windows
+            && !images.iter().any(|i| windows_runs_on_this_mac(i, env));
         Tile {
             id: os.as_str().into(),
-            title: if soon { WINDOWS_SOON_TITLE } else { title }.into(),
-            detail: if soon {
-                WINDOWS_SOON_DETAIL.to_string()
+            title: title.into(),
+            detail: if no_build {
+                WINDOWS_MAC_ARCH_UNKNOWN.to_string()
             } else {
                 why.clone().unwrap_or_else(|| detail.into())
             },
             pressed: pressed_os == Some(os),
-            enabled: !soon && images.iter().any(|i| i.os == os) && why.is_none(),
+            enabled: !no_build && images.iter().any(|i| i.os == os) && why.is_none(),
         }
     })
     .collect();
@@ -3424,8 +3815,12 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
         .find(|o| o.selected)
         .map(|o| o.id.clone())
         .unwrap_or_else(|| "local".into());
+    let placement_prompt = (!placement_ready && placeable && placement == Location::Yours)
+        .then_some(cloud)
+        .flatten()
+        .filter(|c| cloud_refusal(&image, c).is_some())
+        .map(|c| crate::agent_prompts::add_machine_prompt(&image, &c.title));
     let placement_error = (!placement_ready && placeable).then(|| match placement {
-        Location::Cloud => "Sign in to use Cua Cloud.".to_string(),
         Location::Yours => match cloud {
             Some(c) => cloud_refusal(&image, c)
                 .unwrap_or_else(|| format!("{} does not run this image.", c.title)),
@@ -3433,8 +3828,8 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
         },
         Location::Host => host_why
             .clone()
-            .unwrap_or_else(|| "Choose a computer.".to_string()),
-        Location::Auto => "None of your computers can take it now.".to_string(),
+            .unwrap_or_else(|| "Choose a machine.".to_string()),
+        Location::Auto => "None of your machines can take it now.".to_string(),
         Location::Local if runtime_switch.is_some() => match image.local {
             Some(LocalEngine::Container) => {
                 format!(
@@ -3447,6 +3842,9 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
                 os.this_machine()
             ),
         },
+        Location::Local if lume_needs_apple_silicon(&image, env) => {
+            MACOS_NEEDS_APPLE_SILICON.to_string()
+        }
         Location::Local => {
             if let Some(LocalEngine::External(n)) = &image.local {
                 let label = external_runtime_label(n);
@@ -3460,9 +3858,31 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
                     Some(LocalEngine::Qemu) => "QEMU",
                     _ => "container",
                 };
-                match local_engine_detail(&image, env) {
-                    Some(why) => format!("{} cannot run {what} Spaces: {why}.", os.this_machine()),
-                    None => format!("{} cannot run {what} Spaces.", os.this_machine()),
+                let why = local_engine_detail(&image, env);
+                if image.local == Some(LocalEngine::Qemu)
+                    && os == SpaceOs::Windows
+                    && why
+                        .as_deref()
+                        .is_none_or(|w| w.starts_with("QEMU not found"))
+                {
+                    // Cua never installs QEMU on Windows: say what to get.
+                    WINDOWS_QEMU_MISSING.to_string()
+                } else if image.local == Some(LocalEngine::Qemu)
+                    && os == SpaceOs::Macos
+                    && image.os == SpaceOs::Windows
+                {
+                    // Windows on a Mac runs in QEMU with Apple's hypervisor.
+                    match why {
+                        Some(why) => format!("Needs QEMU: {why}."),
+                        None => "Needs QEMU, which is not installed on this Mac.".to_string(),
+                    }
+                } else {
+                    match why {
+                        Some(why) => {
+                            format!("{} cannot run {what} Spaces: {why}.", os.this_machine())
+                        }
+                        None => format!("{} cannot run {what} Spaces.", os.this_machine()),
+                    }
                 }
             } else {
                 env.local_reason
@@ -3472,61 +3892,84 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
             }
         }
     });
-    let kind_tiles = [SpaceKind::Container, SpaceKind::Vm]
+    // A Windows image this Mac could only emulate (Server, or Windows 10, on
+    // Apple silicon): said in words, with the one that runs natively.
+    let windows_hint = (windows_blocked
+        && image.os == SpaceOs::Windows
+        && images.iter().any(|i| windows_runs_on_this_mac(i, env)))
+    .then(|| WINDOWS_ARM_ONLY_ON_MAC.to_string());
+    let placement_error = windows_hint.or(placement_error);
+    let mut kind_tiles: Vec<Tile> = [SpaceKind::Container, SpaceKind::Vm]
         .into_iter()
-        .map(|kind| {
-            let option = kinds.iter().find(|k| k.kind == kind);
+        .map(|k| {
+            let option = kinds.iter().find(|o| o.kind == k);
             // In your cloud, a kind it cannot run is greyed out with why.
             let why = option.filter(|_| yours).and_then(|o| refusal(&o.image));
             Tile {
-                id: kind.as_str().into(),
-                title: kind.label().into(),
+                id: k.as_str().into(),
+                title: k.label().into(),
                 detail: why.clone().unwrap_or_default(),
-                pressed: image.variant == kind,
+                pressed: kind == k,
                 enabled: option.is_some() && why.is_none(),
             }
         })
         .collect();
+    // MicroVM where the machine can boot one, else greyed out. Why not is
+    // Settings' (Advanced, Runtimes: `local_microvm_status`), not New Space's.
+    kind_tiles.push(Tile {
+        id: SpaceKind::Microvm.as_str().into(),
+        title: SpaceKind::Microvm.label().into(),
+        detail: String::new(),
+        pressed: microvm,
+        enabled: micro.is_ok(),
+    });
+    // The runtime a microVM runs on: the one chosen, else the one the
+    // machine picks.
+    let microvm_runtime = match placement {
+        _ if !microvm => None,
+        Location::Local if runtime != Runtime::Auto => Some(runtime.clone()),
+        Location::Local => engines.get(1).cloned(),
+        Location::Host => host.and_then(host_microvm_runtime),
+        _ => None,
+    };
     let engine_text = match placement {
-        Location::Cloud => image
-            .cloud
-            .map(|c| c.label().to_string())
-            .unwrap_or_else(|| "Not available in Cua Cloud yet".into()),
         Location::Local => match &image.local {
+            _ if microvm => {
+                runtime_word(microvm_runtime.as_ref().unwrap_or(&Runtime::Auto), kind, os)
+            }
             // A provider is its own engine: "macOS VMs on this Mac".
             Some(l @ LocalEngine::External(_)) => l.label_on(os),
-            Some(l) if runtime == Runtime::Auto => l.label_on(os),
+            Some(l) if runtime == Runtime::Auto => l.technical_label_on(os),
             Some(_) => runtime_word(&runtime, image.variant, os),
             None => format!("Not available on {}", os.this_machine_lower()),
         },
         Location::Yours => match offer {
             Some(o) if !o.machine_type.is_empty() => {
-                format!("{} on {}", image.variant.label(), o.machine_type)
+                format!("{} on {}", kind.label(), o.machine_type)
             }
-            _ => image.variant.label().to_string(),
+            _ => kind.label().to_string(),
         },
         // The machine picks its own engine.
-        Location::Host => match host {
-            Some(h) => format!("{} on {}", image.variant.label(), h.name),
-            None => image.variant.label().to_string(),
+        Location::Host => match (host, &microvm_runtime) {
+            (Some(h), Some(r)) => format!("{} {} on {}", r.label(), kind.label(), h.name),
+            (Some(h), None) => format!("{} on {}", kind.label(), h.name),
+            _ => kind.label().to_string(),
         },
-        Location::Auto => image.variant.label().to_string(),
+        Location::Auto => kind.label().to_string(),
     };
     let cores = |n: u32| format!("{n} {}", if n == 1 { "core" } else { "cores" });
     let local = placement == Location::Local;
     let (cpus, memory_gb) = effective_size(state, env);
     let ((min_cpus, max_cpus), (min_memory_gb, max_memory_gb)) = size_ranges(placement, env);
     // No price on the user's own hardware (this Mac, one of your machines,
-    // or a machine added by address): only placements that bill show one.
+    // or a machine added by address): only a cloud of yours shows one.
     let price = if local
         || matches!(placement, Location::Host | Location::Auto)
         || state.mode == WizardMode::Address
     {
         None
-    } else if yours {
-        offer.and_then(|o| cloud_price_text(o.usd_per_hour))
     } else {
-        price_text(env.cloud_pricing.as_ref(), cpus, memory_gb)
+        offer.and_then(|o| cloud_price_text(o.usd_per_hour))
     };
     // When a Space in your cloud deletes itself.
     let lifetime = cloud.filter(|_| yours).map(|c| ttl_text(c.ttl_hours));
@@ -3554,7 +3997,11 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
             value: match (cloud.filter(|_| yours), host) {
                 (Some(c), _) => c.label.clone(),
                 (None, Some(h)) => h.name.clone(),
-                _ => placement.label_on(os).into(),
+                _ => match &image.local {
+                    // "Linux, on this Mac": the plain words, not the engine's.
+                    Some(l @ LocalEngine::Container) if local => l.label_on(os),
+                    _ => placement.label_on(os).into(),
+                },
             },
             copy: None,
             help: None,
@@ -3562,7 +4009,7 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
         },
         Fact {
             label: "Kind".into(),
-            value: image.variant.label().into(),
+            value: kind.label().into(),
             copy: None,
             help: None,
             warning: None,
@@ -3610,9 +4057,14 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
             .filter(|_| local && image.local == Some(LocalEngine::Container))
             .map(|f| Fact {
                 label: f.label.clone(),
-                value: f.value.clone(),
+                // One short line; the full breakdown is the tooltip.
+                value: disk.disk_short.clone().unwrap_or_else(|| f.value.clone()),
                 copy: None,
-                help: f.help.clone(),
+                help: disk
+                    .disk_short
+                    .as_ref()
+                    .map(|_| f.value.clone())
+                    .or_else(|| f.help.clone()),
                 warning: None,
             }),
     );
@@ -3635,7 +4087,12 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
             warning: None,
         });
     }
-    let (gpu, gpu_option) = gpu_row(state, env, &image, &runtime);
+    // No GPU option on a microVM.
+    let (gpu, gpu_option) = if microvm {
+        (None, None)
+    } else {
+        gpu_row(state, env, &image, &runtime)
+    };
     if let Some(row) = gpu.as_ref().filter(|r| r.on) {
         summary.push(Fact {
             label: "GPU".into(),
@@ -3673,6 +4130,7 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
         cloud: cloud.filter(|_| yours).map(|c| c.name.clone()),
         host: host.map(|h| h.id.clone()),
         image: image.clone(),
+        kind: microvm.then_some(SpaceKind::Microvm),
         runtime: runtime.clone(),
         name: (!space_name.is_empty()).then(|| space_name.clone()),
         // In your cloud the machine type sets the size.
@@ -3725,6 +4183,7 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
         cloud: cloud.map(|c| c.name.clone()),
         host: host.map(|h| h.id.clone()),
         placement_error,
+        placement_prompt,
         placement_hint,
         runtime_switch,
         advanced: state.advanced,
@@ -3810,7 +4269,6 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
         },
         fields: fields(
             state,
-            env,
             image_error,
             placement_error_for_fields,
             name_error,
@@ -3825,25 +4283,245 @@ pub fn view_on(state: &WizardState, env: &WizardEnv, os: SpaceOs) -> WizardView 
     }
 }
 
+/* ---- First Space: one click from an empty list ------------------------- */
+
+/// A one-click create on this machine with the wizard's defaults: the first
+/// run's "Give your agent its own Space" card and the Spaces page offer it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirstSpaceOffer {
+    /// `linux`, `omarchy`, `macos`: what the person picks.
+    pub id: String,
+    /// The guest system (`linux`, `macos`): its icon.
+    pub os: SpaceOs,
+    /// The catalog's image reference.
+    pub image: String,
+    /// "Ubuntu 24.04", "Omarchy", "macOS Tahoe 26".
+    pub name: String,
+    /// "1.2 GB download", "Already downloaded"; none when not measured.
+    pub size: Option<String>,
+    /// "about 2 min", "10 to 30 min the first time".
+    pub time: String,
+    /// Why it can't be created here now (the wizard's words). Only Linux is
+    /// ever offered blocked: the others are left out instead.
+    pub blocked: Option<String>,
+    /// The create's arguments: the wizard's plan with its defaults.
+    pub args: CreateSpaceArgs,
+}
+
+/// What the offers say while this machine's runtimes or free space are not
+/// read yet: a VM that may not fit or run here is not offered until they are.
+pub const OFFER_NOT_CHECKED: &str = "Still checking this machine.";
+
+/// Why a macOS VM can't run on a host of this architecture, or none.
+pub const MACOS_NEEDS_APPLE_SILICON: &str = "macOS Spaces need a Mac with Apple silicon.";
+
+/// `arm64` or `amd64` for an architecture name (`aarch64`, `x86_64`, `x64`).
+pub(crate) fn arch_word(arch: Option<&str>) -> Option<&'static str> {
+    match arch?.to_ascii_lowercase().as_str() {
+        "arm64" | "aarch64" => Some("arm64"),
+        "amd64" | "x86_64" | "x64" => Some("amd64"),
+        _ => None,
+    }
+}
+
+/// The catalog's Linux slim tier as a container (about 0.5 GB to pull), when
+/// published: what the first Linux Space of Ask first is, because that is the Space
+/// the daemon keeps ready (Warm start).
+fn slim_linux_ref() -> Option<String> {
+    catalog()
+        .images
+        .iter()
+        .find(|i| {
+            i.published
+                && i.os == SpaceOs::Linux
+                && i.tier == Some(ImageTier::Slim)
+                && i.group == "canonical"
+                && !i.image_ref.ends_with("-disk")
+        })
+        .map(|i| i.image_ref.clone())
+}
+
+/// The catalog's Omarchy (an amd64 VM), when published.
+fn omarchy_ref() -> Option<String> {
+    catalog()
+        .images
+        .iter()
+        .find(|i| {
+            i.published
+                && i.distro.as_ref().is_some_and(|d| d.id == "omarchy")
+                && !i.image_ref.ends_with("-disk")
+        })
+        .map(|i| i.image_ref.clone())
+}
+
+/// The catalog's full macOS (the slim one is about as big), when published.
+fn macos_ref() -> Option<String> {
+    let catalog = catalog();
+    let mac: Vec<&SandboxImage> = catalog
+        .images
+        .iter()
+        .filter(|i| i.published && i.os == SpaceOs::Macos && i.group == "canonical")
+        .collect();
+    mac.iter()
+        .find(|i| i.tier != Some(ImageTier::Slim))
+        .or_else(|| mac.first())
+        .map(|i| i.image_ref.clone())
+}
+
+/// The Spaces a person can create here in one click, in order: Linux (a
+/// small download, ready in a couple of minutes), then Omarchy on an x64
+/// machine, then macOS on a Mac with Apple silicon. Each is the wizard's
+/// own plan for that image on this machine, so the same rules apply.
+///
+/// Only Linux is offered when it can't be created (with the reason, so the
+/// person can fix it). Omarchy and macOS are offered only where they can
+/// run now: the right architecture, a ready runtime, and room on the disk
+/// for the catalog's download plus the unpacked image (less what is already
+/// pulled). Until this machine's runtimes and free space are read, they are
+/// left out rather than offered on a guess.
+pub fn first_space_offers(env: &WizardEnv, host_os: SpaceOs) -> Vec<FirstSpaceOffer> {
+    let local = WizardEnv {
+        default_location: Location::Local,
+        ..env.clone()
+    };
+    let arch = arch_word(local.host_arch.as_deref());
+    let mut linux = view_on(&initial(&local), &local, host_os).image.image_ref;
+    // The Space Warm start keeps ready is the slim tier: the first Linux Space is made
+    // from it too, so Create claims it.
+    if let Some(slim) = slim_linux_ref() {
+        linux = slim;
+    }
+    let mut wanted: Vec<(&str, String)> = vec![("linux", linux)];
+    if arch == Some("amd64")
+        && let Some(r) = omarchy_ref()
+    {
+        wanted.push(("omarchy", r));
+    }
+    if host_os == SpaceOs::Macos
+        && arch == Some("arm64")
+        && let Some(r) = macos_ref()
+    {
+        wanted.push(("macos", r));
+    }
+    let pulled: Vec<String> = local
+        .storage
+        .as_ref()
+        .map(|s| s.pulled.clone())
+        .unwrap_or_default();
+    let mut offers = vec![];
+    for (id, image_ref) in wanted {
+        let Some((system, blocked)) = local_plan(&local, host_os, &image_ref) else {
+            continue;
+        };
+        let checked = local.storage.is_some() && local.local_backends.is_some();
+        let blocked = if id == "linux" || checked {
+            blocked
+        } else {
+            Some(OFFER_NOT_CHECKED.to_string())
+        };
+        if id != "linux" && blocked.is_some() {
+            continue;
+        }
+        let cached = local.storage.is_some() && pulled.contains(&image_ref);
+        let size = if cached {
+            Some("Already downloaded".to_string())
+        } else {
+            platform_size(&system.image, arch)
+                .map(|p| format!("{} download", size_text(p.download)))
+        };
+        let time = match (id, cached) {
+            ("linux", true) => "under a minute",
+            ("linux", false) => "about 2 min",
+            ("omarchy", true) => "under a minute",
+            ("omarchy", false) => "about 3 min the first time",
+            (_, true) => "a few minutes",
+            (_, false) => "10 to 30 min the first time",
+        };
+        offers.push(FirstSpaceOffer {
+            id: id.into(),
+            os: system.image.os,
+            image: image_ref,
+            name: system.image.name.clone(),
+            size,
+            time: time.into(),
+            blocked,
+            args: create_args(&system.plan),
+        });
+    }
+    offers
+}
+
+/// The wizard's own plan for `image_ref` on this machine with its defaults,
+/// and why it can't be created here (a system this machine can't run, no
+/// runtime, no room), or none. `None` when the catalog has no such image.
+pub(crate) fn local_plan(
+    env: &WizardEnv,
+    host_os: SpaceOs,
+    image_ref: &str,
+) -> Option<(WizardView, Option<String>)> {
+    let mut state = reduce(
+        &initial(env),
+        &WizardAction::ChooseImage {
+            image_ref: image_ref.into(),
+        },
+        env,
+    );
+    state = reduce(
+        &state,
+        &WizardAction::ChoosePlacement { on: "local".into() },
+        env,
+    );
+    let system = view_on(&state, env, host_os);
+    if system.image.image_ref != image_ref {
+        return None;
+    }
+    let resources = view_on(
+        &WizardState {
+            step: 1,
+            ..state.clone()
+        },
+        env,
+        host_os,
+    );
+    let blocked = if system.can_continue {
+        resources.resources_error.clone()
+    } else {
+        Some(
+            system
+                .placement_error
+                .clone()
+                .unwrap_or_else(|| format!("{} can\u{2019}t run it.", host_os.this_machine())),
+        )
+    };
+    Some((system, blocked))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `s` placed in Cua Cloud, which the apps do not offer
-    /// ([`crate::model::CLOUD_SPACES_OFFERED`]) and `reduce` refuses: the
-    /// cloud paths stay covered for when they do.
+    /// `s` placed in the user's own cloud (no estimate of its own: the
+    /// remote paths of the view).
     fn in_cloud(s: &WizardState) -> WizardState {
         WizardState {
-            placement: Location::Cloud,
+            placement: Location::Yours,
             picked: true,
             ..s.clone()
+        }
+    }
+
+    /// `e` with one connected cloud of the user's, so a placement in it holds.
+    fn with_cloud(e: &WizardEnv) -> WizardEnv {
+        WizardEnv {
+            clouds: vec![aws()],
+            ..e.clone()
         }
     }
 
     fn env() -> WizardEnv {
         WizardEnv {
             default_location: Location::Local,
-            cloud_available: false,
             local_available: true,
             local_reason: None,
             local_backends: Some(vec!["docker".into()]),
@@ -3853,29 +4531,11 @@ mod tests {
             lume_source: None,
             linux_source: None,
             storage: None,
-            cloud_pricing: None,
             clouds: vec![],
             hosts: vec![],
-            experiments: your_cloud_off(),
+            experiments: Default::default(),
             gpus: None,
             name_seed: Some(0x2a),
-        }
-    }
-
-    /// The "Your cloud" experiment turned off (the tests' baseline; it is on
-    /// by default).
-    fn your_cloud_off() -> crate::experiments::Experiments {
-        crate::experiments::Experiments {
-            your_cloud: false,
-            ..Default::default()
-        }
-    }
-
-    /// The "Your cloud" experiment on.
-    fn your_cloud_on() -> crate::experiments::Experiments {
-        crate::experiments::Experiments {
-            your_cloud: true,
-            ..Default::default()
         }
     }
 
@@ -4020,7 +4680,6 @@ mod tests {
     /// This Mac: 212 GB free on the startup disk, 40 GB in Colima.
     fn storage_env() -> WizardEnv {
         WizardEnv {
-            cloud_available: true,
             local_backends: None,
             storage: Some(LocalStorage {
                 reserve_bytes: 5 * GIB,
@@ -4034,8 +4693,212 @@ mod tests {
         }
     }
 
+    /// A Mac as the app sees it after its probes: runtimes and free space
+    /// read, nothing pulled yet.
+    fn probed_mac(free_gb: u64, arch: &str) -> WizardEnv {
+        WizardEnv {
+            local_backends: Some(vec!["lume".into(), "managed".into()]),
+            host_arch: Some(arch.into()),
+            storage: Some(LocalStorage {
+                reserve_bytes: 5 * GIB,
+                lume: Some(vol(free_gb, "Macintosh HD")),
+                qemu: Some(vol(free_gb, "Macintosh HD")),
+                container: Some(vol(free_gb.min(60), "Colima")),
+                pulled: vec![],
+                linux_runtime_download_bytes: 480 << 20,
+            }),
+            ..env()
+        }
+    }
+
+    fn offer_ids(env: &WizardEnv, os: SpaceOs) -> Vec<String> {
+        first_space_offers(env, os)
+            .into_iter()
+            .map(|o| o.id)
+            .collect()
+    }
+
     #[test]
-    fn windows_is_coming_soon_on_a_mac_and_cannot_continue() {
+    fn a_mac_with_room_offers_linux_then_macos_with_real_sizes() {
+        let offers = first_space_offers(&probed_mac(200, "arm64"), SpaceOs::Macos);
+        let ids: Vec<&str> = offers.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["linux", "macos"]);
+        assert!(offers.iter().all(|o| o.blocked.is_none()));
+        let mac = &offers[1];
+        assert_eq!(mac.image, "ghcr.io/trycua/macos:26");
+        // The catalog's arm64 download, as the wizard words sizes.
+        let download = find_image(&mac.image)
+            .and_then(|i| platform_size(&i, Some("arm64")).map(|p| p.download))
+            .unwrap();
+        assert_eq!(mac.size, Some(format!("{} download", size_text(download))));
+        assert_eq!(mac.time, "10 to 30 min the first time");
+        assert_eq!(mac.args.on, "local");
+        assert_eq!(offers[0].time, "about 2 min");
+    }
+
+    #[test]
+    fn a_mac_without_room_for_the_macos_download_offers_linux_only() {
+        // About 23 GB free: room for the download alone, not for the
+        // download plus the unpacked image plus the reserve.
+        assert_eq!(
+            offer_ids(&probed_mac(23, "arm64"), SpaceOs::Macos),
+            ["linux"]
+        );
+        assert_eq!(
+            offer_ids(&probed_mac(40, "arm64"), SpaceOs::Macos),
+            ["linux"]
+        );
+        // The need is the catalog's download plus unpacked, plus the reserve.
+        let mac = find_image("ghcr.io/trycua/macos:26").unwrap();
+        let p = platform_size(&mac, Some("arm64")).unwrap();
+        let need_gb = (p.download + p.unpacked + 5 * GIB).div_ceil(GIB);
+        assert_eq!(
+            offer_ids(&probed_mac(need_gb - 1, "arm64"), SpaceOs::Macos),
+            ["linux"]
+        );
+        assert_eq!(
+            offer_ids(&probed_mac(need_gb + 1, "arm64"), SpaceOs::Macos),
+            ["linux", "macos"]
+        );
+        // Already pulled: only the reserve is needed, and it says so.
+        let mut e = probed_mac(20, "arm64");
+        e.storage.as_mut().unwrap().pulled = vec!["ghcr.io/trycua/macos:26".into()];
+        let offers = first_space_offers(&e, SpaceOs::Macos);
+        assert_eq!(offers[1].size.as_deref(), Some("Already downloaded"));
+        assert_eq!(offers[1].time, "a few minutes");
+    }
+
+    #[test]
+    fn an_intel_mac_offers_linux_and_omarchy_only_where_a_vm_runtime_is_ready() {
+        // No QEMU: Linux only (no macOS on Intel, no Omarchy without a VM).
+        assert_eq!(
+            offer_ids(&probed_mac(500, "x86_64"), SpaceOs::Macos),
+            ["linux"]
+        );
+        let mut e = probed_mac(500, "amd64");
+        e.local_backends = Some(vec!["qemu".into(), "managed".into()]);
+        assert_eq!(offer_ids(&e, SpaceOs::Macos), ["linux", "omarchy"]);
+        // The wizard itself refuses a macOS VM there, in plain words.
+        let s = reduce(
+            &initial(&e),
+            &WizardAction::ChooseImage {
+                image_ref: "ghcr.io/trycua/macos:26".into(),
+            },
+            &e,
+        );
+        let v = view_on(&s, &e, SpaceOs::Macos);
+        assert!(!v.can_continue);
+        assert_eq!(
+            v.placement_error.as_deref(),
+            Some(MACOS_NEEDS_APPLE_SILICON)
+        );
+    }
+
+    #[test]
+    fn an_amd64_linux_pc_with_kvm_offers_linux_then_omarchy() {
+        let e = WizardEnv {
+            local_backends: Some(vec!["qemu".into(), "docker".into()]),
+            host_arch: Some("amd64".into()),
+            storage: Some(LocalStorage {
+                reserve_bytes: 5 * GIB,
+                lume: None,
+                qemu: Some(vol(100, "/")),
+                container: Some(vol(100, "/")),
+                pulled: vec![],
+                linux_runtime_download_bytes: 0,
+            }),
+            ..env()
+        };
+        let offers = first_space_offers(&e, SpaceOs::Linux);
+        let ids: Vec<&str> = offers.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["linux", "omarchy"]);
+        // The Linux Space Home creates for a new agent is the slim tier, which the daemon
+        // keeps ready at the same size (Warm start; `cua_daemon::local::warm_pools_image`
+        // asserts the same reference), so a change to either must change both.
+        assert_eq!(offers[0].image, "ghcr.io/trycua/linux:24.04-slim");
+        assert_eq!(offers[0].os, SpaceOs::Linux);
+        assert_eq!(
+            (offers[0].args.cpus, offers[0].args.memory_mb),
+            (Some(2), Some(4096))
+        );
+        assert_eq!(offers[0].args.image, "ghcr.io/trycua/linux:24.04-slim");
+        let o = &offers[1];
+        assert_eq!(o.image, "ghcr.io/trycua/omarchy:edge");
+        assert_eq!(o.os, SpaceOs::Linux);
+        assert!(o.size.as_deref().is_some_and(|s| s.ends_with(" download")));
+        assert_eq!(o.args.kind, SpaceKind::Vm);
+        // No room for Omarchy's disk: hidden.
+        let mut tight = e.clone();
+        tight.storage.as_mut().unwrap().qemu = Some(vol(3, "/"));
+        assert_eq!(offer_ids(&tight, SpaceOs::Linux), ["linux"]);
+        // An arm64 Linux PC: no Omarchy (amd64 only), no macOS.
+        let arm = WizardEnv {
+            host_arch: Some("aarch64".into()),
+            ..e
+        };
+        assert_eq!(offer_ids(&arm, SpaceOs::Linux), ["linux"]);
+    }
+
+    /// A Mac hosts macOS guests up to its own version. The Mac app runs only
+    /// on macOS versions at or above every macOS the catalog offers, so any
+    /// Mac that runs the app can host the offered macOS: no version check is
+    /// needed in the offer. This guards that: raising the catalog's macOS
+    /// past the app's minimum needs a host-version check first.
+    #[test]
+    fn every_offered_macos_runs_on_every_mac_the_app_runs_on() {
+        let plist = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../apps/cua-spaces-macos/Support/Info.plist");
+        let Ok(text) = std::fs::read_to_string(&plist) else {
+            return; // a published crate without the app's sources
+        };
+        let min = text
+            .split("<key>LSMinimumSystemVersion</key>")
+            .nth(1)
+            .and_then(|r| r.split("<string>").nth(1))
+            .and_then(|r| r.split(['.', '<']).next())
+            .and_then(|m| m.trim().parse::<u32>().ok())
+            .expect("the app's Info.plist names its minimum macOS");
+        for i in catalog().images.iter().filter(|i| i.os == SpaceOs::Macos) {
+            let major: u32 = i
+                .image_ref
+                .rsplit(':')
+                .next()
+                .and_then(|t| t.split(['-', '.']).next())
+                .and_then(|m| m.parse().ok())
+                .unwrap_or_else(|| panic!("{} names its macOS version", i.image_ref));
+            assert!(
+                major <= min,
+                "{} is macOS {major}, newer than the app's minimum macOS {min}",
+                i.image_ref
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_but_linux_is_offered_before_the_probes_answer() {
+        // Runtimes or free space not read yet: no guess at a 24 GB macOS.
+        let mut e = probed_mac(500, "arm64");
+        e.storage = None;
+        assert_eq!(offer_ids(&e, SpaceOs::Macos), ["linux"]);
+        let mut e = probed_mac(500, "arm64");
+        e.local_backends = None;
+        assert_eq!(offer_ids(&e, SpaceOs::Macos), ["linux"]);
+        // Linux is always offered, with why when it can't be made.
+        let none = WizardEnv {
+            local_available: false,
+            local_reason: Some("No local runtime found.".into()),
+            ..probed_mac(500, "arm64")
+        };
+        let offers = first_space_offers(&none, SpaceOs::Macos);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(
+            offers[0].blocked.as_deref(),
+            Some("No local runtime found.")
+        );
+    }
+
+    #[test]
+    fn windows_on_a_mac_is_the_image_built_here_and_server_is_refused_in_words() {
         let e = env();
         let s = reduce(
             &initial(&e),
@@ -4044,13 +4907,114 @@ mod tests {
             },
             &e,
         );
+        // Apple silicon: the Windows tile is offered, and its image is Windows
+        // 11 (ARM64, built here), not the x64 Server image.
         let mac = view_on(&s, &e, SpaceOs::Macos);
         let tile = mac.os_tiles.iter().find(|t| t.id == "windows").unwrap();
-        assert!(!tile.enabled && tile.title.contains("coming soon"));
+        assert!(tile.enabled && tile.title == "Windows", "{tile:?}");
+        assert_eq!(mac.image.image_ref, "ghcr.io/trycua/windows:11");
+        // Server 2022 is x64: refused with the reason and the way out.
+        let server = reduce(
+            &s,
+            &WizardAction::ChooseImage {
+                image_ref: "ghcr.io/trycua/windows:2022".into(),
+            },
+            &e,
+        );
+        let v = view_on(&server, &e, SpaceOs::Macos);
+        assert!(!v.can_continue);
+        assert!(
+            v.placement_error
+                .as_deref()
+                .is_some_and(|m| m.contains("Choose Windows 11")),
+            "{:?}",
+            v.placement_error
+        );
+        // A Mac whose processor is not known cannot pick a build: greyed out
+        // with why, never "coming soon".
+        let unknown = WizardEnv {
+            host_arch: None,
+            ..env()
+        };
+        let u = reduce(
+            &initial(&unknown),
+            &WizardAction::ChooseOs {
+                os: SpaceOs::Windows,
+            },
+            &unknown,
+        );
+        let mac = view_on(&u, &unknown, SpaceOs::Macos);
+        let tile = mac.os_tiles.iter().find(|t| t.id == "windows").unwrap();
+        assert!(!tile.enabled && tile.title == "Windows", "{tile:?}");
+        assert_eq!(tile.detail, WINDOWS_MAC_ARCH_UNKNOWN);
         assert!(!mac.can_continue);
+        // QEMU not ready on a Mac that has a build: Continue waits with the
+        // reason, and the tile stays selectable.
+        let no_qemu = WizardEnv {
+            local_backends: Some(vec!["container".into()]),
+            ..env()
+        };
+        let q = reduce(
+            &initial(&no_qemu),
+            &WizardAction::ChooseOs {
+                os: SpaceOs::Windows,
+            },
+            &no_qemu,
+        );
+        let v = view_on(&q, &no_qemu, SpaceOs::Macos);
+        assert!(v.os_tiles.iter().any(|t| t.id == "windows" && t.enabled));
+        assert!(!v.can_continue);
+        assert!(
+            v.placement_error
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Needs QEMU")),
+            "{:?}",
+            v.placement_error
+        );
+        let ready = WizardEnv {
+            local_backends: Some(vec!["qemu".into()]),
+            ..env()
+        };
+        let r = reduce(
+            &initial(&ready),
+            &WizardAction::ChooseOs {
+                os: SpaceOs::Windows,
+            },
+            &ready,
+        );
+        assert!(view_on(&r, &ready, SpaceOs::Macos).can_continue);
         let win = view_on(&s, &e, SpaceOs::Windows);
         let tile = win.os_tiles.iter().find(|t| t.id == "windows").unwrap();
         assert_eq!(tile.title, "Windows");
+    }
+
+    /// Continue is judged for the system the shell runs on: on a Windows PC
+    /// the Windows image advances the wizard (judged as a Mac it silently
+    /// stayed on the first step), and on a Mac it still does not.
+    #[test]
+    fn continue_advances_a_windows_image_on_a_windows_pc() {
+        let e = WizardEnv {
+            local_backends: Some(vec!["qemu".into()]),
+            ..env()
+        };
+        let s = reduce_on(
+            &initial(&e),
+            &WizardAction::ChooseImage {
+                image_ref: "ghcr.io/trycua/windows:2022".into(),
+            },
+            &e,
+            SpaceOs::Windows,
+        );
+        let s = reduce_on(
+            &s,
+            &WizardAction::ChoosePlacement { on: "local".into() },
+            &e,
+            SpaceOs::Windows,
+        );
+        assert!(view_on(&s, &e, SpaceOs::Windows).can_continue);
+        let next = |os| reduce_on(&s, &WizardAction::Next, &e, os).step;
+        assert_eq!(next(SpaceOs::Windows), 1);
+        assert_eq!(next(SpaceOs::Macos), 0);
     }
 
     /// A Windows VM runs on QEMU, which the app never installs: on a PC
@@ -4076,10 +5040,7 @@ mod tests {
             local_backends: None,
             ..env()
         };
-        assert_eq!(
-            blocked(&unknown).as_deref(),
-            Some("This PC cannot run QEMU Spaces.")
-        );
+        assert_eq!(blocked(&unknown).as_deref(), Some(WINDOWS_QEMU_MISSING));
         // Docker Desktop is up, QEMU is not: the doctor's reason.
         let docker_only = WizardEnv {
             local_backends: Some(vec!["container".into()]),
@@ -4092,13 +5053,7 @@ mod tests {
             ),
             ..env()
         };
-        assert_eq!(
-            blocked(&docker_only).as_deref(),
-            Some(
-                "This PC cannot run QEMU Spaces: QEMU not found; missing: qemu-system-x86_64 \
-                 / qemu-img."
-            )
-        );
+        assert_eq!(blocked(&docker_only).as_deref(), Some(WINDOWS_QEMU_MISSING));
         // A Linux container is still offered with the same env.
         let linux = reduce(
             &initial(&unknown),
@@ -4156,6 +5111,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn plain_words_first_and_the_engine_as_a_developer_names_it() {
+        assert_eq!(LocalEngine::Container.label(), "Linux, on this Mac");
+        assert_eq!(
+            LocalEngine::Container.label_on(SpaceOs::Windows),
+            "Linux, on this PC"
+        );
+        assert_eq!(
+            LocalEngine::Container.technical_label_on(SpaceOs::Macos),
+            "Container on this Mac (gVisor when installed)"
+        );
+        assert_eq!(duration_text(190.0), "About 3 minutes");
+        assert_eq!(duration_text(200.0), "About 3 minutes");
+        assert_eq!(duration_text(30.0), "Under a minute");
+        assert_eq!(duration_text(100.0), "About 2 minutes");
+    }
+
     fn on(image_ref: &str, e: &WizardEnv) -> WizardState {
         let s = reduce(
             &initial(e),
@@ -4192,7 +5164,8 @@ mod tests {
 
     #[test]
     fn every_offered_image_has_sizes() {
-        for i in picker_images() {
+        // A local build has no published size: it is measured on first use.
+        for i in picker_images().iter().filter(|i| i.local_build.is_none()) {
             let s = i
                 .sizes
                 .as_ref()
@@ -4214,9 +5187,8 @@ mod tests {
         assert_eq!(
             v.resource_facts[2].value,
             format!(
-                "{}–{} initially; grows with use (download {})",
-                size_text(p.unpacked),
-                size_text(p.unpacked + p.disk + p.download),
+                "{} initially; grows with use (download {})",
+                size_range_text(p.unpacked, p.unpacked + p.disk + p.download),
                 size_text(p.download)
             )
         );
@@ -4237,21 +5209,30 @@ mod tests {
                 && f.value
                     .contains("includes 455 MB one-time Linux runtime download")
         }));
-        assert!(v.summary.iter().any(|f| {
-            f.label == "Disk"
-                && f.value
-                    .contains("includes 455 MB one-time Linux runtime download")
-        }));
-        assert!(v.summary.iter().any(
-            |f| f.label == "Disk" && f.value.starts_with(&size_text(p.unpacked + (455 << 20)))
-        ));
-        e.storage.as_mut().unwrap().linux_runtime_download_bytes = 0;
-        assert!(
-            !view(&s, &e)
-                .summary
-                .iter()
-                .any(|f| f.value.contains("one-time Linux runtime download"))
+        // The Summary shows one short line; the full breakdown is its tooltip.
+        let disk = v.summary.iter().find(|f| f.label == "Disk").unwrap();
+        let (low, high) = container_footprint(&p, 455 << 20);
+        assert_eq!(
+            disk.value,
+            format!(
+                "About {}\u{2013}{} GB",
+                low.div_ceil(GIB),
+                high.div_ceil(GIB)
+            )
         );
+        assert!(
+            disk.help
+                .as_deref()
+                .unwrap()
+                .contains("includes 455 MB one-time Linux runtime download")
+        );
+        e.storage.as_mut().unwrap().linux_runtime_download_bytes = 0;
+        assert!(!view(&s, &e).summary.iter().any(|f| {
+            f.value.contains("one-time Linux runtime download")
+                || f.help
+                    .as_deref()
+                    .is_some_and(|h| h.contains("one-time Linux runtime download"))
+        }));
         let mac = on("ghcr.io/trycua/macos:15", &e);
         e.storage.as_mut().unwrap().linux_runtime_download_bytes = 455 << 20;
         assert!(
@@ -4267,9 +5248,9 @@ mod tests {
                 .all(|f| f.label != "Download" && f.label != "Disk")
         );
         let mut remote = s;
-        remote.placement = Location::Cloud;
+        remote.placement = Location::Yours;
         assert!(
-            !view(&remote, &e)
+            !view(&remote, &with_cloud(&e))
                 .resource_facts
                 .iter()
                 .any(|f| f.value.contains("one-time Linux runtime download"))
@@ -4307,9 +5288,8 @@ mod tests {
                 (
                     "Disk".into(),
                     format!(
-                        "{}–{} initially; grows with use (download {})",
-                        size_text(p.unpacked),
-                        size_text(p.unpacked + p.disk + p.download),
+                        "{} initially; grows with use (download {})",
+                        size_range_text(p.unpacked, p.unpacked + p.disk + p.download),
                         size_text(p.download)
                     )
                 ),
@@ -4326,9 +5306,8 @@ mod tests {
         assert_eq!(
             v.resource_facts[2].value,
             format!(
-                "{}–{} initially; grows with use",
-                size_text(p.unpacked),
-                size_text(p.unpacked + p.disk + p.download)
+                "{} initially; grows with use",
+                size_range_text(p.unpacked, p.unpacked + p.disk + p.download)
             )
         );
     }
@@ -4453,17 +5432,13 @@ mod tests {
         );
         assert_eq!(other.disk_gb, None);
         let cloud = in_cloud(&s);
-        let v = view(&cloud, &e);
+        let v = view(&cloud, &with_cloud(&e));
         assert!(!v.disk_editable && v.plan.disk_gb.is_none());
         assert_eq!(
             facts(&v),
             [
                 ("Kind".into(), "Virtual machine".into()),
-                ("Architecture".into(), "x64".into()),
-                (
-                    "Disk".into(),
-                    size_text(sizes("ghcr.io/trycua/linux:24.04-disk", "amd64").disk)
-                ),
+                ("Deletes itself".into(), "After 8 hours".into()),
             ]
         );
     }
@@ -4571,10 +5546,10 @@ mod tests {
         .summary;
         let a = summary.iter().find(|f| f.label == "Architecture").unwrap();
         assert_eq!(a.value, "x64 (emulated)");
-        // No warning in the cloud, or on an x64 Mac.
+        // No warning in your cloud, or on an x64 Mac.
         let cloud = in_cloud(&s);
         assert!(
-            view(&cloud, &e)
+            view(&cloud, &with_cloud(&e))
                 .resource_facts
                 .iter()
                 .all(|f| f.symbol.is_none())
@@ -4610,7 +5585,11 @@ mod tests {
     #[test]
     fn catalog_is_the_shared_image_list() {
         let images = picker_images();
-        assert!(images.iter().all(|i| i.published));
+        assert!(
+            images
+                .iter()
+                .all(|i| i.published || i.local_build.is_some())
+        );
         assert_eq!(images[0].image_ref, "ghcr.io/trycua/linux:24.04");
         assert!(picker_groups().iter().all(|g| !g.images.is_empty()));
     }
@@ -4622,7 +5601,6 @@ mod tests {
             runtime_options(&linux, Location::Local),
             [Runtime::Auto, Runtime::Gvisor, Runtime::Runc]
         );
-        assert_eq!(runtime_options(&linux, Location::Cloud), [Runtime::Gvisor]);
         let kinds = kind_options(&linux, Location::Local);
         assert_eq!(kinds.len(), 2);
         assert_eq!(kinds[1].image.image_ref, "ghcr.io/trycua/linux:24.04-disk");
@@ -4708,26 +5686,10 @@ mod tests {
         }
     }
 
-    /// Cua Cloud's default rates.
-    const RATES: CloudPricing = CloudPricing {
-        vcpu_hour_usd: 0.044625,
-        memory_gib_hour_usd: 0.0223125,
-    };
-
-    fn cloud_env(pricing: Option<CloudPricing>) -> WizardEnv {
-        WizardEnv {
-            default_location: Location::Cloud,
-            cloud_available: true,
-            cloud_pricing: pricing,
-            ..env()
-        }
-    }
-
     #[test]
-    fn a_linked_cloud_is_in_run_on_by_default() {
+    fn a_linked_cloud_is_in_run_on() {
         let e = WizardEnv {
             clouds: vec![aws()],
-            experiments: Default::default(),
             ..env()
         };
         let v = view(&initial(&e), &e);
@@ -4736,50 +5698,21 @@ mod tests {
             Some("aws [clouds] AWS \u{b7} us-west-2"),
             "a fresh install lists the linked cloud"
         );
-        let off = WizardEnv {
-            experiments: your_cloud_off(),
-            ..e
-        };
-        assert!(
-            !menu(&view(&initial(&off), &off))
-                .iter()
-                .any(|m| m.starts_with("aws "))
-        );
     }
 
     #[test]
     fn your_cloud_is_disabled_until_one_is_connected() {
-        // A Cua Cloud default still starts on this Mac, and there is no
-        // Cua Cloud tile while the apps do not offer it.
-        let e = WizardEnv {
-            default_location: Location::Cloud,
-            cloud_available: true,
-            ..env()
-        };
+        let e = env();
         let s = initial(&e);
         assert_eq!(s.placement, Location::Local);
         let v = view(&s, &e);
         let ids: Vec<&str> = v.placements.iter().map(|o| o.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            ["local"],
-            "This Mac only: no Cua Cloud, nothing connected"
-        );
+        assert_eq!(ids, ["local"], "This Mac only: nothing connected");
         assert!(v.placements[0].selected && v.placements[0].enabled);
         assert_eq!(v.placement_id, "local");
         assert!(
-            v.fields.iter().all(|f| f.id != "connect-cloud"),
-            "Connect a cloud only with the experiment"
-        );
-        let with = WizardEnv {
-            experiments: your_cloud_on(),
-            ..e.clone()
-        };
-        assert!(
-            view(&s, &with)
-                .fields
-                .iter()
-                .any(|f| f.id == "connect-cloud")
+            v.fields.iter().any(|f| f.id == "connect-cloud"),
+            "Connect a cloud is always offered"
         );
         let picked = reduce(
             &s,
@@ -4789,14 +5722,6 @@ mod tests {
             &e,
         );
         assert_eq!(picked.placement, Location::Local);
-        let synced = reduce(
-            &s,
-            &WizardAction::SyncDefault {
-                location: Location::Cloud,
-            },
-            &e,
-        );
-        assert_eq!(synced.placement, Location::Local);
         let yours_default = WizardEnv {
             default_location: Location::Yours,
             ..e
@@ -4808,7 +5733,6 @@ mod tests {
     fn a_connected_cloud_runs_what_it_offers_with_its_cost_and_lifetime() {
         let e = WizardEnv {
             clouds: vec![aws()],
-            experiments: your_cloud_on(),
             ..env()
         };
         let s = initial(&e);
@@ -4828,10 +5752,14 @@ mod tests {
             "each cloud is its own entry: no second menu"
         );
         // Systems and kinds it cannot run are greyed out with why.
-        let soon = v.os_tiles.iter().find(|t| t.id == "windows").unwrap();
-        assert!(!soon.enabled);
-        assert_eq!(soon.title, "Windows (coming soon)");
-        assert_eq!(soon.detail, "Windows Spaces are coming soon on Mac.");
+        let win = v.os_tiles.iter().find(|t| t.id == "windows").unwrap();
+        assert!(!win.enabled);
+        assert_eq!(win.title, "Windows");
+        assert!(
+            win.detail.starts_with("Windows on AWS is not offered yet."),
+            "{}",
+            win.detail
+        );
         // Off a Mac, the cloud's own reason shows.
         let v_linux = view_on(&s, &e, SpaceOs::Linux);
         let win = v_linux.os_tiles.iter().find(|t| t.id == "windows").unwrap();
@@ -4904,7 +5832,6 @@ mod tests {
         let e = WizardEnv {
             default_location: Location::Yours,
             clouds: vec![aws(), gcp],
-            experiments: your_cloud_on(),
             ..env()
         };
         let s = initial(&e);
@@ -4957,6 +5884,16 @@ mod tests {
             err.starts_with("Google Cloud does not run this image. Ask your agent to deploy the ")
         );
         assert!(err.ends_with(" image on Google Cloud and add it with cua spaces add."));
+        // The same refusal comes with the line to copy: one line, one link.
+        let prompt = v.placement_prompt.as_deref().unwrap();
+        assert!(prompt.starts_with("Run the "), "{prompt}");
+        assert!(
+            prompt.ends_with(
+                " image on Google Cloud and add it to my Cua Spaces: https://cua.ai/docs/agents/add-a-machine"
+            ),
+            "{prompt}"
+        );
+        assert!(!prompt.contains('\n'));
         assert_eq!(ttl_text(0), "Never");
     }
 
@@ -5063,6 +6000,16 @@ mod tests {
             ("runtime.lume", "builtin", "Use built-in Lume")
         );
         assert_eq!(v.placement_hint.as_deref(), Some(OTHER_MAC_HINT));
+        // Plain words that match today's app: no Machines page, no "Set up for access" switch to find.
+        for hint in [OTHER_MAC_HINT, OTHER_COMPUTER_HINT] {
+            assert!(
+                hint.contains("install Cua Spaces on it and sign in"),
+                "{hint}"
+            );
+            for gone in ["machines", "Set up for access"] {
+                assert!(!hint.contains(gone), "{hint}");
+            }
+        }
         // Off a Mac, the other machine is any computer.
         for os in [SpaceOs::Windows, SpaceOs::Linux] {
             assert_eq!(
@@ -5185,11 +6132,11 @@ mod tests {
         );
     }
 
-    /// The "Run on" menu lists This Mac and your machines; your clouds
-    /// unless "Your cloud" was turned off (it is on by default). Disabled machines say why.
+    /// The "Run on" menu lists This Mac, your machines and your clouds.
+    /// Disabled machines say why.
     #[test]
-    fn the_run_on_menu_lists_every_machine_and_clouds_unless_the_experiment_is_off() {
-        let mut e = WizardEnv {
+    fn the_run_on_menu_lists_every_machine_and_cloud() {
+        let e = WizardEnv {
             hosts: hosts(),
             clouds: vec![aws()],
             ..env()
@@ -5204,41 +6151,27 @@ mod tests {
                 "host:m-mini [hosts] Mac mini",
                 "host:lab [hosts] lab",
                 "host:m-studio [hosts] Studio (offline) (disabled)",
-            ],
-            "no cloud with the experiment off, though AWS is connected"
+                "aws [clouds] AWS \u{b7} us-west-2",
+            ]
         );
         let studio = &v.placements[4];
         assert_eq!(studio.detail, "Studio is offline.");
         assert_eq!(v.placements[0].detail, AUTO_PLACEMENT_DETAIL);
         assert_eq!(v.placements[2].detail, "Through the Cua relay");
         assert_eq!(v.placements[3].detail, "Over Tailscale or your network");
-        // A cloud cannot be chosen while hidden, nor an offline machine.
-        let s1 = reduce(&s, &WizardAction::ChoosePlacement { on: "aws".into() }, &e);
-        assert_eq!(s1.placement, Location::Local);
+        // An offline machine cannot be chosen.
         let s1 = reduce(
-            &s1,
+            &s,
             &WizardAction::ChoosePlacement {
                 on: "host:m-studio".into(),
             },
             &e,
         );
         assert_eq!(s1.placement, Location::Local);
-        // With the experiment: the connected cloud, after the machines.
-        e.experiments = your_cloud_on();
-        let v = view(&s, &e);
-        assert_eq!(
-            menu(&v).last().map(String::as_str),
-            Some("aws [clouds] AWS \u{b7} us-west-2")
-        );
-        assert_eq!(v.placements.len(), 6);
-        // Off again while AWS is chosen: back on this Mac, AWS untouched.
+        // The connected cloud can.
         let on_aws = reduce(&s, &WizardAction::ChoosePlacement { on: "aws".into() }, &e);
         assert_eq!(view(&on_aws, &e).placement_id, "aws");
-        e.experiments = your_cloud_off();
-        let v = view(&on_aws, &e);
-        assert_eq!(v.placement_id, "local");
-        assert_eq!(create_args(&v.plan).on, "local");
-        assert_eq!(e.clouds.len(), 1, "still connected");
+        assert_eq!(v.placements.len(), 6);
     }
 
     /// Auto ("the least-loaded of your machines") is offered only while you
@@ -5322,6 +6255,350 @@ mod tests {
         assert_eq!(create_args(&view(&s, &gone).plan).on, "local");
     }
 
+    fn microvm_tile(v: &WizardView) -> &Tile {
+        v.kind_tiles.iter().find(|t| t.id == "microvm").unwrap()
+    }
+
+    /// A Mac whose runtime doctor reports `ready`, with `details` for the
+    /// rows that are not.
+    fn mac_env(ready: &[&str], details: &[(&str, &str)]) -> WizardEnv {
+        WizardEnv {
+            local_backends: Some(ready.iter().map(|b| b.to_string()).collect()),
+            local_details: Some(
+                details
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+            ..env()
+        }
+    }
+
+    /// MicroVM is a third kind: offered where this machine's doctor reports
+    /// a microVM runtime ready, and it creates `kind="microvm"` from the
+    /// container image (what `cua sandbox create --kind microvm` sends).
+    #[test]
+    fn microvm_is_offered_where_this_machine_runs_one() {
+        let e = mac_env(&["docker", "lume", "containerization"], &[]);
+        let s = initial(&e);
+        let v = view(&s, &e);
+        assert_eq!(
+            v.kind_tiles
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["container", "vm", "microvm"]
+        );
+        let t = microvm_tile(&v);
+        assert_eq!(
+            (t.title.as_str(), t.enabled, t.pressed),
+            ("MicroVM", true, false)
+        );
+
+        let s = reduce(
+            &s,
+            &WizardAction::ChooseKind {
+                kind: SpaceKind::Microvm,
+            },
+            &e,
+        );
+        let v = view(&s, &e);
+        assert!(microvm_tile(&v).pressed);
+        assert!(!v.kind_tiles[0].pressed);
+        assert_eq!(
+            v.image.variant,
+            SpaceKind::Container,
+            "it boots the container image"
+        );
+        let args = create_args(&v.plan);
+        assert_eq!(args.kind, SpaceKind::Microvm);
+        assert_eq!(args.runtime, Runtime::Auto);
+        assert_eq!(args.on, "local");
+        assert_eq!(
+            serde_json::to_value(&args).unwrap()["kind"],
+            serde_json::json!("microvm")
+        );
+        // The runtime menu: Automatic and the microVM runtimes ready here.
+        assert_eq!(
+            v.runtimes
+                .iter()
+                .map(|r| r.value.as_str())
+                .collect::<Vec<_>>(),
+            ["auto", "containerization"]
+        );
+        assert!(v.runtime_enabled);
+        let fact = |label: &str| {
+            v.summary
+                .iter()
+                .find(|f| f.label == label)
+                .map(|f| f.value.clone())
+        };
+        assert_eq!(fact("Kind").as_deref(), Some("MicroVM"));
+        assert_eq!(
+            fact("Runtime").as_deref(),
+            Some("Apple Containerization microVM on this Mac")
+        );
+        assert!(v.can_continue);
+
+        // Back to a container: a plain container again.
+        let s = reduce(
+            &s,
+            &WizardAction::ChooseKind {
+                kind: SpaceKind::Container,
+            },
+            &e,
+        );
+        let v = view(&s, &e);
+        assert_eq!(create_args(&v.plan).kind, SpaceKind::Container);
+        assert!(!microvm_tile(&v).pressed);
+    }
+
+    /// cua's own monitor comes before Apple's Containerization (the order
+    /// `auto` picks them), and a runtime picked in the menu is sent.
+    #[test]
+    fn microvm_runtime_follows_the_doctor_and_the_menu() {
+        let e = mac_env(&["docker", "vz", "containerization"], &[]);
+        let s = reduce(
+            &initial(&e),
+            &WizardAction::ChooseKind {
+                kind: SpaceKind::Microvm,
+            },
+            &e,
+        );
+        let v = view(&s, &e);
+        assert_eq!(
+            v.runtimes
+                .iter()
+                .map(|r| r.value.as_str())
+                .collect::<Vec<_>>(),
+            ["auto", "vz", "containerization"]
+        );
+        // Settings, Advanced, Runtimes says which runtimes run them.
+        assert_eq!(
+            local_microvm_status(&e, SpaceOs::Macos),
+            MicrovmStatus::Ready(vec![Runtime::Vz, Runtime::Containerization])
+        );
+        let s = reduce(
+            &s,
+            &WizardAction::SetRuntime {
+                runtime: Runtime::Containerization,
+            },
+            &e,
+        );
+        let v = view(&s, &e);
+        assert_eq!(create_args(&v.plan).runtime, Runtime::Containerization);
+        // On Linux with KVM: Firecracker.
+        let linux = WizardEnv {
+            host_arch: Some("amd64".into()),
+            ..mac_env(&["docker", "firecracker"], &[])
+        };
+        let s = reduce(
+            &initial(&linux),
+            &WizardAction::ChooseKind {
+                kind: SpaceKind::Microvm,
+            },
+            &linux,
+        );
+        let v = view_on(&s, &linux, SpaceOs::Linux);
+        assert_eq!(
+            local_microvm_status(&linux, SpaceOs::Linux),
+            MicrovmStatus::Ready(vec![Runtime::Firecracker])
+        );
+        assert_eq!(create_args(&v.plan).kind, SpaceKind::Microvm);
+    }
+
+    /// Where no microVM runtime is ready, MicroVM is greyed out with no
+    /// words in New Space (Settings, Advanced, Runtimes says why), and
+    /// choosing it does nothing.
+    #[test]
+    fn microvm_is_greyed_out_and_settings_says_why() {
+        let cases: [(WizardEnv, SpaceOs, &str); 8] = [
+            // A Mac before macOS 26 without cua's monitor.
+            (
+                mac_env(
+                    &["docker", "lume"],
+                    &[(
+                        "containerization",
+                        "Apple's Containerization runs on Apple silicon Macs (macOS 26 or later)",
+                    )],
+                ),
+                SpaceOs::Macos,
+                "Needs macOS 26.",
+            ),
+            (
+                WizardEnv {
+                    host_arch: Some("amd64".into()),
+                    ..mac_env(&["docker"], &[])
+                },
+                SpaceOs::Macos,
+                "Needs a Mac with Apple silicon.",
+            ),
+            (
+                mac_env(
+                    &["docker"],
+                    &[(
+                        "firecracker",
+                        "microVMs need /dev/kvm (read-write) on this Linux host",
+                    )],
+                ),
+                SpaceOs::Linux,
+                "Needs Linux with KVM.",
+            ),
+            (
+                // Firecracker installs on the first create; passt is the host's.
+                mac_env(
+                    &["docker"],
+                    &[(
+                        "firecracker",
+                        "microVM Spaces need passt for their network. Install it (Ubuntu and Debian: sudo apt-get install passt; Fedora: sudo dnf install passt), then create the Space again; missing: pasta (passt)",
+                    )],
+                ),
+                SpaceOs::Linux,
+                "Needs passt: sudo apt-get install passt.",
+            ),
+            (
+                mac_env(
+                    &["docker"],
+                    &[(
+                        "firecracker",
+                        "Firecracker microVMs are not set up; missing: debugfs (e2fsprogs)",
+                    )],
+                ),
+                SpaceOs::Linux,
+                "Needs the microVM tools: see cua runtime doctor.",
+            ),
+            (
+                mac_env(&["docker"], &[]),
+                SpaceOs::Windows,
+                "Needs the Windows Hypervisor Platform: see cua runtime doctor.",
+            ),
+            (
+                mac_env(
+                    &["docker"],
+                    &[(
+                        "firecracker",
+                        "microVMs need the Windows feature Windows Hypervisor Platform",
+                    )],
+                ),
+                SpaceOs::Windows,
+                "MicroVMs need the Windows feature Windows Hypervisor Platform.",
+            ),
+            (
+                WizardEnv {
+                    local_backends: None,
+                    ..env()
+                },
+                SpaceOs::Macos,
+                OFFER_NOT_CHECKED,
+            ),
+        ];
+        for (e, os, why) in cases {
+            let s = initial(&e);
+            let v = view_on(&s, &e, os);
+            let t = microvm_tile(&v);
+            assert!(!t.enabled, "{why}");
+            // New Space only greys it out; Settings, Advanced, Runtimes says why.
+            assert_eq!(t.detail, "", "{why}");
+            assert_eq!(
+                local_microvm_status(&e, os),
+                if why == OFFER_NOT_CHECKED {
+                    MicrovmStatus::Checking
+                } else {
+                    MicrovmStatus::Blocked(why.to_string())
+                },
+            );
+            let chosen = reduce(
+                &s,
+                &WizardAction::ChooseKind {
+                    kind: SpaceKind::Microvm,
+                },
+                &e,
+            );
+            assert!(!chosen.microvm, "{why}");
+            assert_eq!(
+                create_args(&view_on(&chosen, &e, os).plan).kind,
+                SpaceKind::Container
+            );
+        }
+        // A macOS image is never a microVM.
+        let e = mac_env(&["docker", "lume", "vz"], &[]);
+        let s = reduce(
+            &initial(&e),
+            &WizardAction::ChooseOs { os: SpaceOs::Macos },
+            &e,
+        );
+        let v = view(&s, &e);
+        assert!(!microvm_tile(&v).enabled);
+        assert_eq!(microvm_tile(&v).detail, "");
+    }
+
+    /// On one of your machines, MicroVM follows the kinds it reports.
+    #[test]
+    fn microvm_on_your_machine_follows_its_kinds() {
+        let load = |kinds: &[&str]| HostLoad {
+            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            ..Default::default()
+        };
+        let linux = SpaceHost {
+            os: "linux".into(),
+            load: Some(load(&["container", "microvm"])),
+            ..host("box", "Linux box", "relay", true)
+        };
+        let mini = SpaceHost {
+            load: Some(load(&["container", "vm"])),
+            ..host("mini", "Mac mini", "relay", true)
+        };
+        let e = WizardEnv {
+            hosts: vec![linux, mini],
+            ..mac_env(&["docker", "lume"], &[])
+        };
+        let on = |id: &str| {
+            reduce(
+                &initial(&e),
+                &WizardAction::ChoosePlacement {
+                    on: format!("host:{id}"),
+                },
+                &e,
+            )
+        };
+        let s = reduce(
+            &on("box"),
+            &WizardAction::ChooseKind {
+                kind: SpaceKind::Microvm,
+            },
+            &e,
+        );
+        let v = view(&s, &e);
+        assert!(microvm_tile(&v).pressed);
+        let args = create_args(&v.plan);
+        assert_eq!(
+            (args.on.as_str(), args.kind),
+            ("host:box", SpaceKind::Microvm)
+        );
+        let v = view(&on("mini"), &e);
+        assert!(!microvm_tile(&v).enabled);
+        assert_eq!(microvm_tile(&v).detail, "");
+        // Moving to a machine without microVMs makes it a container.
+        let moved = reduce(
+            &s,
+            &WizardAction::ChoosePlacement {
+                on: "host:mini".into(),
+            },
+            &e,
+        );
+        assert_eq!(
+            create_args(&view(&moved, &e).plan).kind,
+            SpaceKind::Container
+        );
+        // Auto: one of them runs microVMs.
+        let auto = reduce(
+            &initial(&e),
+            &WizardAction::ChoosePlacement { on: "auto".into() },
+            &e,
+        );
+        assert!(microvm_tile(&view(&auto, &e)).enabled);
+    }
+
     /// A machine's sidebar line: what runs there and its CPU, "Paused"
     /// while it takes nothing, nothing while offline or unreported.
     #[test]
@@ -5333,6 +6610,7 @@ mod tests {
             memory_free_mb: 16_384,
             spaces: 3,
             problem: String::new(),
+            kinds: vec![],
         };
         let busy = SpaceHost {
             load: Some(load.clone()),
@@ -5541,96 +6819,6 @@ mod tests {
     }
 
     #[test]
-    fn cloud_spaces_are_sized_within_the_everyday_range_and_priced() {
-        let e = cloud_env(Some(RATES));
-        let mut s = in_cloud(&reduce(&initial(&e), &WizardAction::Next, &e));
-        let v = view(&s, &e);
-        assert_eq!(v.step, 1);
-        let ids: Vec<&str> = v.fields.iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["cpus", "memory"], "sliders, no disk in the cloud");
-        assert_eq!((v.min_cpus, v.max_cpus), CLOUD_CPU_RANGE);
-        assert_eq!((v.min_memory_gb, v.max_memory_gb), CLOUD_MEMORY_GB_RANGE);
-        // Linux defaults: 2 vCPUs + 4 GB = $0.08925 + $0.08925.
-        assert_eq!(v.price.as_deref(), Some("About $0.18/hour"));
-        s = reduce(&s, &WizardAction::SetCpus { cpus: 64 }, &e);
-        s = reduce(&s, &WizardAction::SetMemory { memory_gb: 1024 }, &e);
-        let v = view(&s, &e);
-        assert_eq!(
-            (v.cpus, v.memory_gb),
-            (8, 32),
-            "clamped to the everyday cloud range"
-        );
-        assert_eq!(v.price.as_deref(), Some("About $1.07/hour"));
-        s = reduce(&s, &WizardAction::SetCpus { cpus: 0 }, &e);
-        s = reduce(&s, &WizardAction::SetMemory { memory_gb: 0 }, &e);
-        let v = view(&s, &e);
-        assert_eq!((v.cpus, v.memory_gb), (1, 2));
-        assert_eq!(v.price.as_deref(), Some("About $0.09/hour"));
-        // The plan and the SDK call carry the cloud size.
-        let args = create_args(&v.plan);
-        assert_eq!(
-            (args.cpus, args.memory_mb, args.disk_gb),
-            (Some(1), Some(2048), None)
-        );
-        s.step = 3;
-        let v = view(&s, &e);
-        let fact = |l: &str| {
-            v.summary
-                .iter()
-                .find(|f| f.label == l)
-                .map(|f| f.value.clone())
-        };
-        assert_eq!(fact("Resources").as_deref(), Some("1 core, 2 GB memory"));
-        assert_eq!(fact("Cost").as_deref(), Some("About $0.09/hour"));
-    }
-
-    #[test]
-    fn no_cloud_rates_no_estimate_and_no_price_locally() {
-        let e = cloud_env(None);
-        let mut s = in_cloud(&reduce(&initial(&e), &WizardAction::Next, &e));
-        assert_eq!(view(&s, &e).price, None, "never a guessed price");
-        s.step = 3;
-        assert!(view(&s, &e).summary.iter().all(|f| f.label != "Cost"));
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let p = CloudPricing {
-                vcpu_hour_usd: bad,
-                ..RATES
-            };
-            assert_eq!(price_text(Some(&p), 2, 4), None, "{bad}");
-        }
-        let e = WizardEnv {
-            cloud_pricing: Some(RATES),
-            ..env()
-        };
-        let s = reduce(&initial(&e), &WizardAction::Next, &e);
-        assert_eq!(view(&s, &e).price, None, "no price on your own hardware");
-        // A machine added by address is your hardware too.
-        let s = reduce(&s, &WizardAction::ShowAddress, &e);
-        assert_eq!(view(&s, &e).price, None);
-    }
-
-    #[test]
-    fn a_size_follows_the_placement_limits() {
-        // 16 GB chosen locally is kept in the cloud; 12 vCPUs fit neither
-        // this 8-core Mac nor the cloud cap.
-        let e = WizardEnv {
-            cloud_available: true,
-            max_cpus: 12,
-            cloud_pricing: Some(RATES),
-            ..env()
-        };
-        let mut s = reduce(&initial(&e), &WizardAction::SetCpus { cpus: 12 }, &e);
-        s = reduce(&s, &WizardAction::SetMemory { memory_gb: 16 }, &e);
-        assert_eq!((view(&s, &e).cpus, view(&s, &e).memory_gb), (12, 16));
-        s = in_cloud(&s);
-        let v = view(&s, &e);
-        assert_eq!((v.cpus, v.memory_gb), (CLOUD_CPU_RANGE.1, 16));
-        assert_eq!(v.plan.cpus, Some(CLOUD_CPU_RANGE.1));
-        // 8 x 0.044625 + 16 x 0.0223125 = 0.714.
-        assert_eq!(v.price.as_deref(), Some("About $0.71/hour"));
-    }
-
-    #[test]
     fn address_shapes() {
         assert!(looks_like_address("10.0.0.5:3211"));
         assert!(looks_like_address("https://host.example/"));
@@ -5638,7 +6826,10 @@ mod tests {
         assert!(!looks_like_address("host name"));
         assert!(!looks_like_address(""));
         assert!(!looks_like_address("host:abc"));
-        assert!(friendly_add_error("status: Unauthenticated").starts_with("The Space rejected"));
+        assert!(
+            friendly_add_error("status: Unauthenticated")
+                .starts_with("This Space didn\u{2019}t accept")
+        );
     }
 
     fn act(s: &WizardState, a: WizardAction) -> WizardState {
@@ -5753,7 +6944,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|i| i["published"].as_bool() == Some(true))
+            .filter(|i| i["published"].as_bool() == Some(true) || i["local_build"].is_string())
             .filter_map(|i| i["ref"].as_str().map(str::to_string))
             .collect();
         for r in refs("slim").iter().chain(refs("").iter()) {
@@ -5819,11 +7010,19 @@ mod tests {
         // the text, nothing is highlighted; Down highlights the first match.
         s = act(&s, WizardAction::SetImageText { text: "win".into() });
         let v = view(&s, &env());
-        assert_eq!(rows(&v), ["ghcr.io/trycua/windows:2022"]);
+        assert_eq!(
+            rows(&v),
+            [
+                "ghcr.io/trycua/windows:2022",
+                "ghcr.io/trycua/windows:11",
+                "ghcr.io/trycua/windows:2025",
+                "ghcr.io/trycua/windows:2019",
+                "ghcr.io/trycua/windows:10"
+            ]
+        );
         assert!(pressed_os(&v).is_empty(), "typing unselects the OS");
         assert!(!v.image_field.groups[0].rows[0].highlighted);
         s = act(&s, WizardAction::MoveImageSuggestion { delta: 1 });
-        s = act(&s, WizardAction::MoveImageSuggestion { delta: 5 });
         s = act(&s, WizardAction::PickImageSuggestion);
         let v = view(&s, &env());
         assert_eq!(v.image.image_ref, "ghcr.io/trycua/windows:2022");
@@ -5908,7 +7107,7 @@ mod tests {
                 "placement",
                 "kind",
                 "runtime",
-                "connect-by-address"
+                "connect-cloud"
             ]
         );
         let s1 = reduce(&s, &WizardAction::Next, &e);
@@ -6104,10 +7303,10 @@ mod tests {
     fn an_unnamed_space_shows_and_gets_its_generated_name() {
         let e = env();
         let s = initial(&e);
-        assert_eq!(s.generated_name, "space-000000002a");
-        assert_eq!(generated_space_name(Some(u64::MAX)), "space-ffffffffff");
+        assert_eq!(s.generated_name, generated_space_name(Some(42)));
+        assert!(cua_spaces_contract::names::is_pet_name(&s.generated_name));
         let other = generated_space_name(None);
-        assert!(other.starts_with("space-") && other.len() == 16 && valid_space_name(&other));
+        assert!(cua_spaces_contract::names::is_pet_name(&other) && valid_space_name(&other));
         let mut s = s;
         for _ in 0..2 {
             s = reduce(&s, &WizardAction::Next, &e);
@@ -6118,22 +7317,19 @@ mod tests {
             .iter()
             .find(|f| f.id == "name")
             .and_then(|f| f.placeholder.clone());
-        assert_eq!(placeholder.as_deref(), Some("space-000000002a"));
-        assert_eq!(v.space_name, "space-000000002a");
+        assert_eq!(placeholder.as_deref(), Some("dapper-mole"));
+        assert_eq!(v.space_name, "dapper-mole");
         let name_row = |v: &WizardView| {
             v.summary
                 .iter()
                 .find(|f| f.label == "Name")
                 .map(|f| f.value.clone())
         };
-        assert_eq!(name_row(&v).as_deref(), Some("space-000000002a"));
-        assert_eq!(
-            create_args(&v.plan).name.as_deref(),
-            Some("space-000000002a")
-        );
+        assert_eq!(name_row(&v).as_deref(), Some("dapper-mole"));
+        assert_eq!(create_args(&v.plan).name.as_deref(), Some("dapper-mole"));
         assert_eq!(
             creating_text(&v.plan),
-            "Creating space-000000002a. It appears in the list when it is ready."
+            "Creating dapper-mole. It appears in the list when it is ready."
         );
         let named = view(
             &reduce(
@@ -6156,5 +7352,391 @@ mod tests {
         let v = view(&old, &e);
         assert_eq!(name_row(&v).as_deref(), Some("Chosen automatically"));
         assert_eq!(v.plan.name, None);
+    }
+
+    // ---- the example prompts, per host (`first_prompts`) -----------------------
+
+    use crate::first_prompts::{self as fp, Cap, FALLBACK, FirstPrompts, LIBRARY};
+
+    fn prompts_for(env: &WizardEnv, os: SpaceOs) -> FirstPrompts {
+        fp::choose_for(env, os)
+    }
+
+    fn example_ids(p: &FirstPrompts) -> Vec<&str> {
+        p.examples.iter().map(|e| e.id.as_str()).collect()
+    }
+
+    fn card_ids(p: &FirstPrompts) -> Vec<&str> {
+        p.suggestions.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    /// A PC (Windows or Linux) as the app sees it after its probes.
+    fn pc(arch: &str, backends: &[&str]) -> WizardEnv {
+        WizardEnv {
+            local_backends: Some(backends.iter().map(|b| b.to_string()).collect()),
+            host_arch: Some(arch.into()),
+            storage: Some(LocalStorage {
+                reserve_bytes: 5 * GIB,
+                lume: None,
+                qemu: Some(vol(200, "/")),
+                container: Some(vol(200, "/")),
+                pulled: vec![],
+                linux_runtime_download_bytes: 0,
+            }),
+            ..env()
+        }
+    }
+
+    /// Every host profile the choice is tested on, with the os it runs.
+    fn profiles() -> Vec<(&'static str, WizardEnv, SpaceOs)> {
+        let mut mac_none = probed_mac(200, "arm64");
+        mac_none.local_backends = Some(vec![]);
+        mac_none.storage = None;
+        let mut no_macos_room = probed_mac(30, "arm64");
+        no_macos_room.local_backends = Some(vec!["lume".into(), "managed".into()]);
+        let mut mac_vm = probed_mac(200, "arm64");
+        mac_vm.local_backends = Some(vec![
+            "lume".into(),
+            "managed".into(),
+            "containerization".into(),
+        ]);
+        vec![
+            (
+                "mac arm64 with macOS",
+                probed_mac(200, "arm64"),
+                SpaceOs::Macos,
+            ),
+            ("mac arm64 with microVM", mac_vm, SpaceOs::Macos),
+            (
+                "mac arm64 without room for macOS",
+                no_macos_room,
+                SpaceOs::Macos,
+            ),
+            ("mac intel", probed_mac(200, "x86_64"), SpaceOs::Macos),
+            (
+                "windows with qemu",
+                pc("amd64", &["qemu", "docker"]),
+                SpaceOs::Windows,
+            ),
+            (
+                "windows without qemu",
+                pc("amd64", &["docker"]),
+                SpaceOs::Windows,
+            ),
+            (
+                "linux with kvm",
+                pc("amd64", &["qemu", "docker", "firecracker"]),
+                SpaceOs::Linux,
+            ),
+            (
+                "linux without kvm",
+                pc("amd64", &["docker"]),
+                SpaceOs::Linux,
+            ),
+            ("linux arm64", pc("arm64", &["docker"]), SpaceOs::Linux),
+            ("no runtime read yet", env(), SpaceOs::Macos),
+            ("no runtime at all", mac_none, SpaceOs::Macos),
+        ]
+    }
+
+    #[test]
+    fn the_examples_per_host_profile() {
+        let by = |name: &str| {
+            let (_, e, os) = profiles().into_iter().find(|p| p.0 == name).unwrap();
+            prompts_for(&e, os)
+        };
+        const REAL: [&str; 3] = [FALLBACK, "trip-weekend", "two-space-load"];
+        let with = |extra: &[&str]| -> Vec<String> {
+            REAL.iter()
+                .chain(extra.iter())
+                .map(|s| s.to_string())
+                .collect()
+        };
+        let ids = |p: &FirstPrompts| {
+            example_ids(p)
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        // A Mac that can make a macOS Space, image not downloaded: the fast Linux job leads; the two-system one is still reachable.
+        let mac = by("mac arm64 with macOS");
+        assert!(mac.caps.macos && !mac.caps.windows && !mac.caps.macos_cached);
+        assert_eq!(ids(&mac), with(&["cross-os-prices-macos"]));
+        assert_eq!(
+            card_ids(&mac),
+            ["tests-linux-macos", "bug-macos", "order-tracking"]
+        );
+        let slow = mac
+            .examples
+            .iter()
+            .find(|x| x.id == "cross-os-prices-macos")
+            .unwrap();
+        assert!(slow.why.ends_with("The first run downloads an image."));
+        assert!(!mac.examples[0].why.contains("downloads an image"));
+        // The macOS image is already downloaded: the two-system job leads and says nothing of a download.
+        let mut cached = probed_mac(20, "arm64");
+        cached.storage.as_mut().unwrap().pulled = vec!["ghcr.io/trycua/macos:26".into()];
+        let c = prompts_for(&cached, SpaceOs::Macos);
+        assert!(c.caps.macos_cached);
+        assert_eq!(example_ids(&c)[0], "cross-os-prices-macos");
+        assert!(!c.examples[0].why.contains("downloads an image"));
+        // A Windows image already pulled leads on a PC.
+        let mut wc = pc("amd64", &["qemu", "docker"]);
+        wc.storage.as_mut().unwrap().pulled = vec!["ghcr.io/trycua/windows:2022".into()];
+        assert_eq!(
+            example_ids(&prompts_for(&wc, SpaceOs::Windows))[0],
+            "cross-os-prices-windows"
+        );
+        // With microVMs too: ten Spaces at once is on offer.
+        let vm = by("mac arm64 with microVM");
+        assert!(vm.caps.kvm);
+        assert_eq!(
+            ids(&vm),
+            with(&["fan-out-pricing", "cross-os-prices-macos"])
+        );
+        // No room for the macOS image, or an Intel Mac: no macOS example or card.
+        for name in ["mac arm64 without room for macOS", "mac intel"] {
+            let p = by(name);
+            assert!(!p.caps.macos, "{name}");
+            assert_eq!(ids(&p), with(&[]), "{name}");
+            assert_eq!(
+                card_ids(&p),
+                ["order-tracking", "server-ui-load", "untrusted-pr"],
+                "{name}"
+            );
+        }
+        // A Windows PC with QEMU: Linux and Windows jobs are on offer.
+        let win = by("windows with qemu");
+        assert!(win.caps.windows);
+        assert_eq!(ids(&win), with(&["cross-os-prices-windows"]));
+        assert_eq!(
+            card_ids(&win),
+            ["tests-linux-windows", "bug-windows", "order-tracking"]
+        );
+        let nowin = by("windows without qemu");
+        assert!(!nowin.caps.windows);
+        assert_eq!(ids(&nowin), with(&[]));
+        // Linux with and without KVM.
+        let kvm = by("linux with kvm");
+        assert!(kvm.caps.kvm);
+        assert_eq!(example_ids(&kvm)[0], FALLBACK);
+        let nokvm = by("linux without kvm");
+        assert!(!nokvm.caps.kvm && !nokvm.caps.macos);
+        // Nothing read yet, or no runtime: the fallback leads, alone with the plain Linux jobs.
+        for name in ["no runtime read yet", "no runtime at all"] {
+            let p = by(name);
+            assert_eq!(ids(&p), with(&[]), "{name}");
+            assert!(!p.caps.macos && !p.caps.windows && !p.caps.kvm, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_lede_names_only_a_system_this_host_can_run() {
+        const WIN: &str = "Reproduce this bug on a fresh Windows Space";
+        const MAC: &str = "Reproduce this bug on a fresh macOS Space";
+        const LIN: &str = "Reproduce this bug on a fresh Linux Space";
+        for (name, e, os) in profiles() {
+            let p = prompts_for(&e, os);
+            let want = if p.caps.windows {
+                WIN
+            } else if p.caps.macos {
+                MAC
+            } else {
+                LIN
+            };
+            assert_eq!(p.lede, want, "{name}");
+            // Never a system the host cannot make.
+            assert!(!p.lede.contains("Windows") || p.caps.windows, "{name}");
+            assert!(!p.lede.contains("macOS") || p.caps.macos, "{name}");
+        }
+        let lede = |n: &str| {
+            let (_, e, os) = profiles().into_iter().find(|p| p.0 == n).unwrap();
+            prompts_for(&e, os).lede
+        };
+        assert_eq!(lede("mac arm64 with macOS"), MAC);
+        assert_eq!(lede("windows with qemu"), WIN);
+        assert_eq!(lede("linux with kvm"), WIN);
+        for n in [
+            "mac intel",
+            "mac arm64 without room for macOS",
+            "linux without kvm",
+            "windows without qemu",
+            "no runtime read yet",
+        ] {
+            assert_eq!(lede(n), LIN, "{n}");
+        }
+    }
+
+    #[test]
+    fn every_host_always_has_the_fallback_and_never_a_job_it_cannot_do() {
+        for (name, e, os) in profiles() {
+            let p = prompts_for(&e, os);
+            assert!(
+                p.examples[0].id == FALLBACK || p.caps.macos_cached || p.caps.windows_cached,
+                "{name}"
+            );
+            assert!(p.examples.iter().any(|x| x.id == FALLBACK), "{name}");
+            assert!(p.suggestions.len() >= 3, "{name}");
+            for x in p
+                .examples
+                .iter()
+                .map(|x| (&x.id, &x.needs))
+                .chain(p.suggestions.iter().map(|s| (&s.id, &s.needs)))
+            {
+                for c in x.1 {
+                    let ok = match c {
+                        Cap::MacosSpace => p.caps.macos,
+                        Cap::WindowsSpace => p.caps.windows,
+                        Cap::Kvm => p.caps.kvm,
+                        _ => true,
+                    };
+                    assert!(ok, "{name}: {} needs {c:?}", x.0);
+                }
+            }
+            // The first example never needs a download: only an image already here leads.
+            let lead = LIBRARY.iter().find(|e| e.id == p.examples[0].id).unwrap();
+            let needs_image = (lead.needs.contains(&Cap::MacosSpace) && !p.caps.macos_cached)
+                || (lead.needs.contains(&Cap::WindowsSpace) && !p.caps.windows_cached);
+            assert!(!needs_image, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_library_is_valid_for_a_real_host_and_its_tags_match_its_words() {
+        let mut seen = std::collections::HashSet::new();
+        for e in LIBRARY {
+            assert!(seen.insert(e.id), "duplicate {}", e.id);
+            let has = |c: Cap| e.needs.contains(&c);
+            // Valid for at least one host profile.
+            let fits_some = profiles().into_iter().any(|(_, env, os)| {
+                let p = prompts_for(&env, os);
+                e.needs.iter().all(|c| match c {
+                    Cap::MacosSpace => p.caps.macos,
+                    Cap::WindowsSpace => p.caps.windows,
+                    Cap::Kvm => p.caps.kvm,
+                    _ => true,
+                })
+            });
+            assert!(fits_some, "{} fits no host profile", e.id);
+            // Tags match the words.
+            assert_eq!(
+                has(Cap::MacosSpace),
+                e.text.contains("macOS") || e.text.contains("Safari"),
+                "{}",
+                e.id
+            );
+            assert_eq!(
+                has(Cap::WindowsSpace),
+                e.text.contains("Windows") || e.text.contains("Edge"),
+                "{}",
+                e.id
+            );
+            assert_eq!(has(Cap::LinuxSpace), e.text.contains("Linux"), "{}", e.id);
+            assert_eq!(has(Cap::Kvm), e.id == "fan-out-pricing", "{}", e.id);
+            // A prompt the person completes ends with ': ' and is tagged for it; a copyable one is complete.
+            assert_eq!(e.text.ends_with(": "), has(Cap::FillIn), "{}", e.id);
+            // A login is always asked for through the Keyvault or the visible browser window, never typed to the agent.
+            assert_eq!(has(Cap::Account), e.text.contains("Keyvault"), "{}", e.id);
+            let asks_login = has(Cap::Account)
+                || (e.text.contains("sign in") && !e.text.contains("not sign in"));
+            if asks_login {
+                assert!(
+                    e.text.contains("browser window")
+                        && e.text.contains("never ask me to type a password"),
+                    "{}",
+                    e.id
+                );
+            }
+            // Real tasks, not a toy: no stand-in page that only gets fetched and described, and long enough to be specific.
+            let l = e.text.to_lowercase();
+            assert!(
+                !l.contains("example.com")
+                    && !l.contains("example.org")
+                    && !l.contains("page's title")
+                    && !l.contains("first sentence"),
+                "{} is a toy page",
+                e.id
+            );
+            assert!(
+                e.text.len() >= 200,
+                "{} is too short to be a real task",
+                e.id
+            );
+            let does = [
+                "compare",
+                "write",
+                "load test",
+                "download",
+                "reproduce",
+                "build",
+                "find out",
+                "tell me",
+                "research",
+                "watch",
+                "check",
+                "fill in",
+                "bring up",
+                "run the job",
+                "try an unfamiliar",
+            ];
+            assert!(
+                does.iter().any(|w| l.contains(w)),
+                "{} asks for no real work",
+                e.id
+            );
+            // Never a made-up issue number, repository, vendor claim, brand of model or middle dot.
+            assert!(
+                !l.contains('#')
+                    && !l.contains("issue ")
+                    && !l.contains("github.com/")
+                    && !e.text.contains('\u{b7}'),
+                "{}",
+                e.id
+            );
+            assert!(
+                !l.contains("claude")
+                    && !l.contains("gpt")
+                    && !l.contains("openai")
+                    && !l.contains("device"),
+                "{}",
+                e.id
+            );
+            assert!(
+                fp::FAMILIES
+                    .iter()
+                    .any(|f| f.0 == e.family && !f.1.is_empty()),
+                "{} has no provenance note",
+                e.id
+            );
+            // Onboarding's one example sentence: only the bug-on-platform entries have one, naming exactly their system.
+            assert_eq!(
+                e.lede.is_empty(),
+                e.family != "bug-on-platform",
+                "{} lede",
+                e.id
+            );
+            assert!(
+                e.lede.is_empty() || has(Cap::MacosSpace) == e.lede.contains("macOS"),
+                "{} lede",
+                e.id
+            );
+            assert!(
+                e.lede.is_empty() || has(Cap::WindowsSpace) == e.lede.contains("Windows"),
+                "{} lede",
+                e.id
+            );
+            assert!(!e.why.is_empty() && !e.title.is_empty() && !e.detail.is_empty());
+        }
+        assert!(fp::FAMILIES.len() >= 8 && fp::FAMILIES.len() <= 12);
+        for (f, _) in fp::FAMILIES {
+            assert!(
+                LIBRARY.iter().any(|e| e.family == *f),
+                "family {f} has no entry"
+            );
+        }
+        // The fallback: Linux only, copyable, no login, a real task.
+        let fb = LIBRARY.iter().find(|e| e.id == FALLBACK).unwrap();
+        assert_eq!(fb.needs, &[Cap::LinuxSpace]);
+        assert!(!fb.text.ends_with(": "));
     }
 }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Exact macOS setup for Chrome's per-instance remote-debugging toggle.
 
 use std::time::{Duration, Instant};
@@ -11,6 +14,7 @@ use cua_driver_core::browser::{
     BrowserProduct, BrowserRefusal, BrowserRefusalCode, BrowserSetupDescriptor,
     EXISTING_PROFILE_SETUP_READY_TIMEOUT,
 };
+use cua_driver_core::security_prompt::PromptInput;
 
 use crate::ax::bindings::{
     copy_binary_attr, copy_string_attr, element_screen_center, focused_element_of_pid,
@@ -20,9 +24,21 @@ use crate::ax::tree::{
     walk_native_chrome_bounded, walk_tree, AXNode, TreeWalkResult, DEFAULT_MAX_ELEMENTS,
 };
 
-fn refusal(code: BrowserRefusalCode, message: impl Into<String>) -> BrowserRefusal {
-    BrowserRefusal::new(code, message)
+/// Products whose remote-debugging checkbox can ignore AXPress, so a single
+/// foreground-assisted click on the exact control is allowed as a fallback.
+fn uses_trusted_checkbox_fallback(product: BrowserProduct) -> bool {
+    matches!(
+        product,
+        BrowserProduct::MicrosoftEdge | BrowserProduct::Brave
+    )
 }
+
+/// How long one setup step waits for the browser's accessibility tree to
+/// show its effect (a new tab, an omnibox suggestion, a checkbox rollback).
+/// Each wait polls and returns as soon as the change appears, so this only
+/// bounds slow browsers: with ~40 tabs open, Brave took about 2.8 s to expose
+/// a new tab, past the previous 2 s limit.
+const SETUP_UI_UPDATE_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn field_equals(node: &AXNode, expected: &str) -> bool {
     [
@@ -142,7 +158,7 @@ fn unique_actionable(
     match matches.as_slice() {
         [] => Ok(None),
         [(_, node)] => Ok(Some(node.element_ptr)),
-        _ => Err(refusal(
+        _ => Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!("multiple exact {role} controls matched {label:?}"),
         )),
@@ -255,7 +271,7 @@ fn exact_setup_checkbox(
     descriptor: &BrowserSetupDescriptor,
 ) -> Result<Option<usize>, BrowserRefusal> {
     if tree.truncated {
-        return Err(refusal(
+        return Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "{}'s setup accessibility proof was truncated",
@@ -275,7 +291,7 @@ fn unique_omnibox(
     descriptor: &BrowserSetupDescriptor,
 ) -> Result<usize, BrowserRefusal> {
     unique_actionable(nodes, "AXTextField", "Address and search bar", "AXPress")?.ok_or_else(|| {
-        refusal(
+        BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "the approved {} window has no exact address-and-search field",
@@ -325,7 +341,7 @@ fn exact_omnibox_suggestion(
         0 => return Ok(None),
         1 => {}
         _ => {
-            return Err(refusal(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 format!(
                     "{} exposed multiple exact address fields containing the setup URL",
@@ -345,7 +361,7 @@ fn exact_omnibox_suggestion(
         [] => return Ok(None),
         [(index, popup)] => (*index, *popup),
         _ => {
-            return Err(refusal(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 format!(
                     "{} exposed multiple exact omnibox suggestion popups",
@@ -374,7 +390,7 @@ fn exact_omnibox_suggestion(
     match matches.as_slice() {
         [] => Ok(None),
         [(_, node)] => Ok(Some(node.element_ptr)),
-        _ => Err(refusal(
+        _ => Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "{} exposed multiple exact setup URL suggestions",
@@ -389,7 +405,7 @@ fn new_tab_button(
     descriptor: &BrowserSetupDescriptor,
 ) -> Result<usize, BrowserRefusal> {
     unique_actionable(nodes, "AXButton", "New Tab", "AXPress")?.ok_or_else(|| {
-        refusal(
+        BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "the approved {} window has no exact New Tab button",
@@ -447,7 +463,7 @@ fn select_new_tab_close_button(
         [(index, tab)] => (*index, *tab),
         [] => return Ok(None),
         _ => {
-            return Err(refusal(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 format!(
                     "{} exposed multiple new tab candidates",
@@ -478,14 +494,14 @@ fn select_new_tab_close_button(
     );
     match close_buttons.as_slice() {
         [(_, node)] => Ok(Some(node.element_ptr)),
-        [] => Err(refusal(
+        [] => Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "the newly created {} tab has no exact Close button",
                 descriptor.product_name
             ),
         )),
-        _ => Err(refusal(
+        _ => Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "the newly created {} tab has multiple Close buttons",
@@ -643,7 +659,7 @@ fn unique_pixel_checkbox(
     let [(center_x, center_y, state)] = matches else {
         return match matches.len() {
             0 => Ok(None),
-            _ => Err(refusal(
+            _ => Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 format!(
                     "{}'s exact setup page exposed multiple checkbox-shaped controls in the bounded trusted region",
@@ -840,7 +856,7 @@ fn exact_pixel_setup_checkbox(
         return Ok(None);
     }
     if tree.truncated {
-        return Err(refusal(
+        return Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "{}'s setup accessibility proof was truncated",
@@ -863,7 +879,7 @@ fn exact_pixel_setup_checkbox(
     .filter_map(|(_, node)| node.frame)
     .collect::<Vec<_>>();
     let [window_frame] = window_frames.as_slice() else {
-        return Err(refusal(
+        return Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "{}'s exact setup tab did not expose one native window frame",
@@ -887,7 +903,7 @@ fn exact_pixel_setup_checkbox(
     .filter_map(|(_, node)| node.frame)
     .collect::<Vec<_>>();
     let [omnibox_frame] = omnibox_frames.as_slice() else {
-        return Err(refusal(
+        return Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "{}'s exact setup tab did not expose one address-field frame",
@@ -896,7 +912,7 @@ fn exact_pixel_setup_checkbox(
         ));
     };
     let capture_bounds = crate::windows::window_bounds_by_id(window_id).ok_or_else(|| {
-        refusal(
+        BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "{}'s exact setup window disappeared before capture",
@@ -911,7 +927,7 @@ fn exact_pixel_setup_checkbox(
         capture_bounds.height,
     ];
     if !frames_agree(*window_frame, capture_frame, 1.0) {
-        return Err(refusal(
+        return Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "{}'s native and captured setup-window bounds disagree",
@@ -920,7 +936,7 @@ fn exact_pixel_setup_checkbox(
         ));
     }
     let png = crate::capture::screenshot_window_bytes(window_id).map_err(|error| {
-        refusal(
+        BrowserRefusal::new(
             BrowserRefusalCode::BrowserRouteUnavailable,
             format!(
                 "could not capture {}'s exact setup window: {error}",
@@ -930,7 +946,7 @@ fn exact_pixel_setup_checkbox(
     })?;
     let screenshot = image::load_from_memory(&png)
         .map_err(|error| {
-            refusal(
+            BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRouteUnavailable,
                 format!(
                     "could not decode {}'s exact setup window: {error}",
@@ -945,7 +961,7 @@ fn exact_pixel_setup_checkbox(
         (screenshot.width(), screenshot.height()),
     )
     .map_err(|cause| {
-        refusal(
+        BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
                 "{}'s setup screenshot geometry was refused: {cause}",
@@ -1105,7 +1121,7 @@ fn checkbox_state(value: Option<bool>) -> Result<CheckboxState, BrowserRefusal> 
     match value {
         Some(false) => Ok(CheckboxState::Off),
         Some(true) => Ok(CheckboxState::On),
-        None => Err(refusal(
+        None => Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             "the exact remote-debugging checkbox had an unknown checked state",
         )),
@@ -1142,7 +1158,7 @@ impl SetupUiHandle {
         ) {
             return true;
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + SETUP_UI_UPDATE_TIMEOUT;
         let mut pressed_rollback = false;
         let mut trusted_fallback_attempted = false;
         loop {
@@ -1163,7 +1179,7 @@ impl SetupUiHandle {
                                 } else {
                                     Some(false)
                                 }
-                            } else if self.descriptor.product == BrowserProduct::MicrosoftEdge
+                            } else if uses_trusted_checkbox_fallback(self.descriptor.product)
                                 && !trusted_fallback_attempted
                             {
                                 let center =
@@ -1186,7 +1202,9 @@ impl SetupUiHandle {
                                             );
                                         }
                                         crate::input::mouse::click_at_xy_desktop_preserving_cursor(
-                                            x, y,
+                                            PromptInput::Refuse,
+                                            x,
+                                            y,
                                         )?;
                                         std::thread::sleep(Duration::from_millis(60));
                                         Ok(())
@@ -1315,7 +1333,7 @@ impl SetupUiHandle {
         Err(self.abort(
             pid,
             window_id,
-            refusal(
+            BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 format!(
                     "{}'s exact temporary-tab Close action became stale before AXPress",
@@ -1362,7 +1380,7 @@ pub fn retain_pending(
         return Err(handle.abort(
             pid,
             window_id,
-            refusal(
+            BrowserRefusal::new(
                 BrowserRefusalCode::BrowserBindingAmbiguous,
                 "another approved browser setup is already pending for this exact window",
             ),
@@ -1378,7 +1396,7 @@ pub fn commit_pending(pid: i32, window_id: u32) -> Result<bool, BrowserRefusal> 
         .unwrap()
         .remove(&(pid, window_id))
         .ok_or_else(|| {
-            refusal(
+            BrowserRefusal::new(
                 BrowserRefusalCode::BrowserBindingStale,
                 "the exact pending browser setup cleanup handle is missing",
             )
@@ -1441,7 +1459,7 @@ fn set_remote_debugging(
             };
             if pressed != kAXErrorSuccess {
                 release_actionable_nodes(&initial.nodes);
-                return Err(refusal(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserWrongTargetRefused,
                     format!(
                         "{}'s exact New Tab action became stale before AXPress",
@@ -1449,7 +1467,7 @@ fn set_remote_debugging(
                     ),
                 ));
             }
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + SETUP_UI_UPDATE_TIMEOUT;
             let (created, close_button) = loop {
                 let created = walk_tree(pid, Some(window_id), None);
                 match new_tab_close_button(&initial.nodes, &created.nodes, descriptor) {
@@ -1461,7 +1479,7 @@ fn set_remote_debugging(
                     Ok(None) => {
                         release_actionable_nodes(&initial.nodes);
                         release_actionable_nodes(&created.nodes);
-                        return Err(refusal(
+                        return Err(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserWrongTargetRefused,
                             format!(
                                 "{} did not expose exactly one newly created tab",
@@ -1521,7 +1539,7 @@ fn set_remote_debugging(
                 return Err(handle.abort(
                     pid,
                     window_id,
-                    refusal(
+                    BrowserRefusal::new(
                         BrowserRefusalCode::BrowserWrongTargetRefused,
                         format!(
                             "{}'s exact address field became stale before AXPress",
@@ -1539,7 +1557,7 @@ fn set_remote_debugging(
                 return Err(handle.abort(
                     pid,
                     window_id,
-                    refusal(
+                    BrowserRefusal::new(
                         BrowserRefusalCode::BrowserWrongTargetRefused,
                         format!(
                             "{}'s exact address field rejected the fixed setup URL",
@@ -1564,7 +1582,7 @@ fn set_remote_debugging(
                 return Err(handle.abort(
                     pid,
                     window_id,
-                    refusal(
+                    BrowserRefusal::new(
                         BrowserRefusalCode::BrowserWrongTargetRefused,
                         format!(
                             "{}'s exact address field did not retain the fixed setup URL",
@@ -1622,7 +1640,7 @@ fn set_remote_debugging(
             if confirmed || typed_in_background {
                 unsafe { CFRelease(omnibox as CFTypeRef) };
             } else {
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + SETUP_UI_UPDATE_TIMEOUT;
                 let suggestion = loop {
                     let popup = walk_tree(pid, Some(window_id), None);
                     match exact_omnibox_suggestion(&popup.nodes, descriptor) {
@@ -1651,7 +1669,7 @@ fn set_remote_debugging(
                             return Err(handle.abort(
                                 pid,
                                 window_id,
-                                refusal(
+                                BrowserRefusal::new(
                                     BrowserRefusalCode::BrowserWrongTargetRefused,
                                     format!(
                                         "{}'s exact fixed-URL suggestion became stale before AXPress",
@@ -1708,7 +1726,11 @@ fn set_remote_debugging(
                                         "the exact address field did not own keyboard focus"
                                     );
                                 }
-                                crate::input::keyboard::press_key_global("a", &["cmd"])?;
+                                crate::input::keyboard::press_key_global(
+                                    PromptInput::Refuse,
+                                    "a",
+                                    &["cmd"],
+                                )?;
                                 std::thread::sleep(Duration::from_millis(30));
                                 crate::input::keyboard::type_text(pid, descriptor.setup_url)?;
                                 // The omnibox applies queued keystrokes
@@ -1730,7 +1752,11 @@ fn set_remote_debugging(
                                         descriptor.setup_url.chars().count()
                                     );
                                 }
-                                crate::input::keyboard::press_key_global("return", &[])?;
+                                crate::input::keyboard::press_key_global(
+                                    PromptInput::Refuse,
+                                    "return",
+                                    &[],
+                                )?;
                                 std::thread::sleep(Duration::from_millis(100));
                                 Ok(())
                             },
@@ -1749,7 +1775,7 @@ fn set_remote_debugging(
                             return Err(handle.abort(
                                 pid,
                                 window_id,
-                                refusal(
+                                BrowserRefusal::new(
                                     BrowserRefusalCode::BrowserWrongTargetRefused,
                                     format!(
                                         "could not navigate the exact approved {} setup tab: {error}",
@@ -1819,7 +1845,7 @@ fn set_remote_debugging(
                                 unsafe { perform_action(element as AXUIElementRef, "AXPress") };
                             release_actionable_nodes(&tree.nodes);
                             if pressed != kAXErrorSuccess {
-                                return Err(handle.abort(pid, window_id, refusal(
+                                return Err(handle.abort(pid, window_id, BrowserRefusal::new(
                                     BrowserRefusalCode::BrowserWrongTargetRefused,
                                     "the exact remote-debugging checkbox became stale before AXPress",
                                 )));
@@ -1827,7 +1853,7 @@ fn set_remote_debugging(
                             continue;
                         }
 
-                        if descriptor.product == BrowserProduct::MicrosoftEdge
+                        if uses_trusted_checkbox_fallback(descriptor.product)
                             && !handle.trusted_checkbox_fallback_attempted
                         {
                             let center =
@@ -1838,7 +1864,7 @@ fn set_remote_debugging(
                                 return Err(handle.abort(
                                     pid,
                                     window_id,
-                                    refusal(
+                                    BrowserRefusal::new(
                                         BrowserRefusalCode::BrowserWrongTargetRefused,
                                         "the exact remote-debugging checkbox had no stable screen center",
                                     ),
@@ -1856,7 +1882,11 @@ fn set_remote_debugging(
                                             "the approved browser lost foreground before the setup click"
                                         );
                                     }
-                                    crate::input::mouse::click_at_xy_desktop_preserving_cursor(x, y)?;
+                                    crate::input::mouse::click_at_xy_desktop_preserving_cursor(
+                                        PromptInput::Refuse,
+                                        x,
+                                        y,
+                                    )?;
                                     std::thread::sleep(Duration::from_millis(60));
                                     Ok(())
                                 },
@@ -1866,7 +1896,8 @@ fn set_remote_debugging(
                                     Ok(())
                                 } else {
                                     Err(anyhow::anyhow!(
-                                        "the bounded Microsoft Edge foreground assist was unavailable"
+                                        "the bounded {} foreground assist was unavailable",
+                                        descriptor.product_name
                                     ))
                                 }
                             });
@@ -1874,10 +1905,11 @@ fn set_remote_debugging(
                                 return Err(handle.abort(
                                     pid,
                                     window_id,
-                                    refusal(
+                                    BrowserRefusal::new(
                                         BrowserRefusalCode::BrowserWrongTargetRefused,
                                         format!(
-                                            "could not toggle the exact Microsoft Edge remote-debugging checkbox: {error}"
+                                            "could not toggle the exact {} remote-debugging checkbox: {error}",
+                                            descriptor.product_name
                                         ),
                                     ),
                                 ));
@@ -1910,7 +1942,7 @@ fn set_remote_debugging(
                         return Err(handle.abort(
                             pid,
                             window_id,
-                            refusal(
+                            BrowserRefusal::new(
                                 BrowserRefusalCode::BrowserWrongTargetRefused,
                                 format!(
                                     "the exact {} remote-debugging checkbox changed identity after the setup click",
@@ -1956,7 +1988,7 @@ fn set_remote_debugging(
                             return Err(handle.abort(
                                 pid,
                                 window_id,
-                                refusal(
+                                BrowserRefusal::new(
                                     BrowserRefusalCode::BrowserWrongTargetRefused,
                                     format!(
                                         "could not toggle the exact {} remote-debugging checkbox: {error}",
@@ -1983,7 +2015,7 @@ fn set_remote_debugging(
             return Err(handle.abort(
                 pid,
                 window_id,
-                refusal(
+                BrowserRefusal::new(
                     BrowserRefusalCode::BrowserWrongTargetRefused,
                     format!(
                         "the exact {} remote-debugging setup page did not become ready",
@@ -2022,6 +2054,32 @@ mod tests {
         existing_profile_setup_descriptor(BrowserProduct::GoogleChrome).unwrap()
     }
 
+    #[test]
+    fn setup_ui_steps_allow_slow_browsers_within_the_overall_setup_budget() {
+        // Brave with ~40 tabs took ~2.8 s to expose a new tab in the AX tree.
+        assert!(SETUP_UI_UPDATE_TIMEOUT >= Duration::from_secs(5));
+        assert!(
+            SETUP_UI_UPDATE_TIMEOUT
+                <= cua_driver_core::browser::EXISTING_PROFILE_SETUP_READY_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn trusted_checkbox_fallback_is_limited_to_edge_and_brave() {
+        assert!(uses_trusted_checkbox_fallback(
+            BrowserProduct::MicrosoftEdge
+        ));
+        assert!(uses_trusted_checkbox_fallback(BrowserProduct::Brave));
+        for product in [
+            BrowserProduct::GoogleChrome,
+            BrowserProduct::Chromium,
+            BrowserProduct::Vivaldi,
+            BrowserProduct::Other,
+        ] {
+            assert!(!uses_trusted_checkbox_fallback(product));
+        }
+    }
+
     fn node(role: &str, title: Option<&str>, value: Option<&str>, actions: &[&str]) -> AXNode {
         AXNode {
             element_index: (!actions.is_empty()).then_some(0),
@@ -2029,9 +2087,12 @@ mod tests {
             title: title.map(str::to_owned),
             value: value.map(str::to_owned),
             description: None,
+            placeholder: None,
+            subrole: None,
             identifier: None,
             help: None,
             actions: actions.iter().map(|value| (*value).to_owned()).collect(),
+            custom_actions: vec![],
             element_ptr: 7,
             depth: 0,
             parent_element_index: None,
@@ -2042,6 +2103,7 @@ mod tests {
             max_value: None,
             enabled: None,
             selected: None,
+            url: None,
             in_web_content: false,
         }
     }
@@ -2058,8 +2120,10 @@ mod tests {
             tree_markdown: String::new(),
             nodes,
             truncated: false,
+            depth_truncated: false,
             walk: cua_driver_core::walk_budget::WalkBudget::nodes_only(0).outcome(),
             window_scope: Some(crate::ax::WindowScope::Matched),
+            ax_enumeration: None,
         }
     }
 
@@ -2390,11 +2454,13 @@ mod tests {
             tree_markdown: String::new(),
             nodes: Vec::new(),
             truncated: true,
+            depth_truncated: false,
             walk: cua_driver_core::walk_budget::WalkOutcome::timed_out(
                 1000,
                 std::time::Duration::from_millis(1000),
             ),
             window_scope: Some(crate::ax::WindowScope::Matched),
+            ax_enumeration: None,
         };
         assert!(
             exact_pixel_setup_checkbox(0, &truncated, 0, chrome(), false)

@@ -13,9 +13,10 @@ import type {
   AppCliInstallPlan,
   AppCreateAction,
   AppCreatesState,
+  AppRuntimeKindInput,
+  AppRuntimesInput,
   AppCreateSpaceArgs,
   AppGpuChoice,
-  AppCloudPricing,
   AppLocalStorage,
   AppMachinePageRow,
   AppMachinesPageInput,
@@ -37,7 +38,10 @@ import type {
   LocalStorage,
   SpaceCreateProgress,
 } from "../native/generated/index";
-import type { LocalRuntimes, SpacesBackend } from "./backend";
+import type { BulkResult, CreatingElsewhereRow, ListRead, LocalRuntimes, SpacesBackend } from "./backend";
+
+/** How many Spaces a bulk delete or leave works on at the same time. */
+const BULK_CONCURRENCY = 3;
 import { AgentsModel, type AgentSetupRunning, type ToolRunner } from "./agents";
 import { ChecklistModel } from "./checklist";
 import type { CloudModel } from "./cloud";
@@ -46,7 +50,7 @@ import { TeamsModel } from "./teams";
 import { NotchActivity } from "./activity";
 import { createErrorVariant, daemonAnswered, isCancelled, sdkErrorKind, words } from "./errors";
 import type { HostModel } from "./host";
-import { KeyvaultModel } from "./keyvault";
+import { brokerWords, KeyvaultModel } from "./keyvault";
 import type { AccountRunning, SignInOptions, TelemetryRunning } from "./services";
 import type { StartupModel } from "./startup";
 import { SignInRuns, type SignInEnd } from "./sign-in";
@@ -148,7 +152,7 @@ export class AppModel {
   bannerIsError = false;
   /** The signed-in account. */
   identity: string | null;
-  /** Cua Cloud can be used. */
+  /** A Cua account is signed in (or client credentials are set). */
   cloudConfigured = false;
   signIn: AppSignInPhase;
   /** The page a waiting sign-in finishes on. */
@@ -168,10 +172,16 @@ export class AppModel {
   runningMacosVms: number | null = null;
   lumeSource: string | null = null;
   linuxSource: string | null = null;
+  /** Settings, Advanced: each kind of Space's runtime setting and what is installed for it, once read. */
+  runtimeKinds: AppRuntimeKindInput[] | null = null;
+  /** Settings, Advanced: the runtime doctor's answer, once read. */
+  runtimeDoctor: LocalRuntimes | null = null;
   /** Your machines that provide Spaces, as New Space last read them. */
   hosts: AppSpaceHost[] = [];
   /** Windows or Linux without a usable local runtime: why, and the fix New Space offers (null when one is ready). */
   runtimeAdvice: WindowsRuntimeAdvice | null = null;
+  /** Windows: the app's own engine is installed but waits for a restart, so local Spaces can't be made yet. */
+  private restartBlocksLocal = false;
   readonly windowsRuntime: WindowsRuntime | null;
   readonly linuxRuntime: LinuxRuntime | null;
   /** How long one read of the registry may take before a refresh gives up on it (s). */
@@ -194,7 +204,7 @@ export class AppModel {
   readonly servicesInNow: () => boolean;
 
   private listWatchedSince = Date.now();
-  private rowsInFlight: Promise<import("../native/generated/index").AppSpaceRow[]> | null = null;
+  private rowsInFlight: Promise<ListRead> | null = null;
   private hostInFlight: Promise<void> | null = null;
   private createTicker: NodeJS.Timeout | null = null;
   private readonly listeners = new Set<(change: ModelChange) => void>();
@@ -310,14 +320,17 @@ export class AppModel {
 
   /** What the Machines page is listed from (`machines::MachinesPageInput`), the same for its rows and its view. */
   get machinesPageInput(): AppMachinesPageInput {
-    const devices = this.devices.snapshot === null ? [] : this.devices.input.devices.map((d) => ({
-      id: d.id,
-      name: d.name,
-      platform: d.platform ?? "",
-      lastSeen: d.lastSeen,
-      current: d.current,
-      state: d.state,
-    }));
+    const devices =
+      this.devices.snapshot === null
+        ? []
+        : this.devices.input.devices.map((d) => ({
+            id: d.id,
+            name: d.name,
+            platform: d.platform ?? "",
+            lastSeen: d.lastSeen,
+            current: d.current,
+            state: d.state,
+          }));
     return {
       hostOs: this.hostOs,
       spaces: this.spaces,
@@ -424,7 +437,7 @@ export class AppModel {
 
   /** The detail as this machine sees it (`appSpaceDetailFor`). */
   detail(space: AppSpace): AppSpaceDetail {
-    return this.native.appSpaceDetailFor(space, this.usage.get(space.id), this.hostArch, this.settings.experiments, this.devices.accessNotice);
+    return this.native.appSpaceDetailFor(space, this.usage.get(space.id), this.hostArch, this.devices.accessNotice);
   }
 
   /** The Spaces whose desktop can be shown (running and reachable). */
@@ -534,8 +547,10 @@ export class AppModel {
     if (done.ok && this.hostInFlight === task) this.hostInFlight = null;
   }
 
-  private async readRows() {
-    const task = this.rowsInFlight ?? this.backend.rows();
+  private async readRows(): Promise<ListRead> {
+    const b = this.backend;
+    const task: Promise<ListRead> =
+      this.rowsInFlight ?? (b.listRead ? b.listRead() : b.rows().then((rows) => ({ rows, incomplete: false, reaching: 0, stale: false, notice: "" })));
     this.rowsInFlight = task;
     const result = await withTimeout(this.listTimeout, () => task);
     // Still running after the timeout: the next refresh waits on the same read.
@@ -546,21 +561,70 @@ export class AppModel {
 
   /** Re-reads the registry (and the host). Bounded: a daemon that stopped answering leaves the list as it was. */
   async refresh(): Promise<void> {
-    await this.refreshHost();
-    const cloud = await this.backend.cloudAvailable().catch(() => false);
-    if (cloud !== this.cloudConfigured) {
-      this.cloudConfigured = cloud;
-      this.changed("session");
-    }
+    // The host's reads run beside the list, never ahead of it: this machine's
+    // Spaces show as soon as the daemon lists them ("This machine" joins
+    // them once the host answered).
+    const hostRead = this.refreshHost().then(() => {
+      if (this.loaded) {
+        this.recompose();
+        this.changed("spaces");
+      }
+    });
+    const cloudRead = this.backend
+      .loggedIn()
+      .catch(() => false)
+      .then((cloud) => {
+        if (cloud !== this.cloudConfigured) {
+          this.cloudConfigured = cloud;
+          this.changed("session");
+        }
+      });
     try {
-      const rows = await this.readRows();
+      await this.readList();
+    } finally {
+      await Promise.all([hostRead, cloudRead]);
+      this.followIncompleteList();
+    }
+  }
+
+  /** Some of your computers have not answered the last read yet (`Spaces.list_known`). */
+  listIncomplete = false;
+  /** How many computers are still being reached (0 when unknown). */
+  listReaching = 0;
+  /** Your other computers' rows are the last known ones, not yet confirmed. */
+  listStale = false;
+  /** What your other computers are creating now (CUA-2349), less what the list already has a row for. */
+  creatingElsewhere: CreatingElsewhereRow[] = [];
+  private incompleteFollow: ReturnType<typeof setTimeout> | null = null;
+
+  /** While some of your computers have not answered, the list is read again
+   * soon (each read waits a moment for them in the daemon), not at the next poll. */
+  private followIncompleteList(): void {
+    if (!this.listIncomplete || this.incompleteFollow) return;
+    this.incompleteFollow = setTimeout(() => {
+      this.incompleteFollow = null;
+      void this.refresh();
+    }, 500);
+  }
+
+  private async readList(): Promise<void> {
+    try {
+      const list = await this.readRows();
       this.lastListOk = Date.now();
       this.lastListAnswer = this.lastListOk;
-      this.registrySpaces = this.native.appRowsToSpaces(rows, AppModel.nowMs());
+      this.registrySpaces = this.native.appRowsToSpaces(list.rows, AppModel.nowMs());
       this.creates = this.native.appCreatesSettle(this.creates, this.registrySpaces);
       this.recompose();
       this.loaded = true;
-      this.rosterError = null;
+      this.listIncomplete = list.incomplete;
+      this.listReaching = list.reaching;
+      this.listStale = list.stale;
+      // A create this app asked another computer for already has its own pending row.
+      this.creatingElsewhere = (list.creating ?? []).filter(
+        (c) => !this.spaces.some((s) => s.name === c.name && (s.host === c.machineId || this.native.appCreatesIsPending(s.id))),
+      );
+      // Your other computers could not be read: their rows are the last known ones.
+      this.rosterError = list.notice ? "Could not reach your other machines. Their Spaces may be out of date." : null;
       if (this.selectedSpaceId === null) {
         const first = this.sidebar.selectedId;
         if (first) this.selectedSpaceId = first;
@@ -587,16 +651,38 @@ export class AppModel {
 
   // MARK: New Space
 
+  /** What Settings, Advanced's runtime rows are laid out from (`runtimes::section`): every kind, "Checking…" until read. */
+  runtimesInput(): AppRuntimesInput {
+    const os =
+      process.platform === "darwin"
+        ? this.native.AppSpaceOs.Macos
+        : process.platform === "win32"
+          ? this.native.AppSpaceOs.Windows
+          : this.native.AppSpaceOs.Linux;
+    return {
+      os,
+      hostArch: this.hostArch,
+      localBackends: this.runtimeDoctor?.ready,
+      localDetails: this.runtimeDoctor?.details,
+      kinds: this.runtimeKinds ?? undefined,
+    };
+  }
+
+  /** Reads each kind's runtime setting, what is installed and the doctor (each bounded). */
+  async readRuntimes(): Promise<void> {
+    const [doctor, kinds] = await Promise.all([this.backend.localRuntimes(), this.backend.runtimeKinds()]);
+    if (doctor) this.runtimeDoctor = doctor;
+    if (kinds) this.runtimeKinds = kinds;
+  }
+
   /** What New Space knows, freshly probed; every probe runs at once and each is bounded. */
   async newSpaceEnv(): Promise<AppWizardEnv> {
     const b = this.backend;
-    const [runtimes, storage, pricing, gpus, hosts, cloud, lume, linux, vms] = await Promise.all([
+    const [runtimes, storage, gpus, hosts, lume, linux, vms] = await Promise.all([
       b.localRuntimes(),
       b.localStorage(),
-      b.cloudPricing(),
       b.gpuChoices(),
       b.hosts(),
-      b.cloudAvailable(),
       b.lumeSource(),
       b.linuxSource(),
       b.runningMacosVms(),
@@ -608,16 +694,33 @@ export class AppModel {
     // Lume did not answer this time: keep what it said last.
     this.runningMacosVms = vms ?? this.runningMacosVms;
     await this.readRuntimeAdvice(runtimes);
-    return this.wizardEnv(cloud, runtimes, storage, pricing, gpus);
+    return this.wizardEnv(runtimes, storage, gpus);
   }
 
   /** Windows: what is missing for local Spaces and what the app can do about it. */
   private async readRuntimeAdvice(runtimes: LocalRuntimes | null): Promise<void> {
     if (!runtimes) return;
     const w = this.windowsRuntime;
+    this.restartBlocksLocal = false;
     if (runtimes.ready.length > 0) {
+      // Only the app's own engine, and Windows still has to restart for it: it is not ready yet.
+      if (w && runtimes.ready.every((r) => r === "managed") && (await w.restartWanted().catch(() => false))) {
+        this.restartBlocksLocal = true;
+        this.runtimeAdvice = await w.advice().catch(() => null);
+        return;
+      }
       w?.settled();
       this.runtimeAdvice = null;
+      return;
+    }
+    // Windows: Cua Spaces runs its own engine in WSL 2 and never offers Docker Desktop.
+    // When the doctor says why it cannot, that is the reason; WSL 2 not set up is one
+    // click here (one Windows prompt), anything else (virtualization off, no disk) is
+    // the doctor's own words.
+    const managed = runtimes.details.get("managed");
+    if (process.platform === "win32" && managed && /wsl|virtual|not enough disk space/i.test(managed)) {
+      const setUp = /not installed|Windows feature|wsl --install|Virtual Machine Platform/i.test(managed);
+      this.runtimeAdvice = setUp && w ? await w.advice().catch(() => ({ reason: managed, fix: null })) : { reason: managed, fix: null };
       return;
     }
     if (w) this.runtimeAdvice = await w.advice().catch(() => null);
@@ -629,7 +732,7 @@ export class AppModel {
     return this.runtimeAdvice?.fix ?? null;
   }
 
-  /** Runs a New Space fix ("Install Docker Desktop"); the page reads the options again to follow it. */
+  /** Runs a New Space fix ("Set up Linux support"); the page reads the options again to follow it. */
   fixRuntime(action: RuntimeFixAction): void {
     if (action === "restart-app") {
       if (!this.linuxRuntime) throw new Error("no runtime fix on this system");
@@ -642,24 +745,17 @@ export class AppModel {
 
   /** What New Space knows without asking anything: the env while the live services are still starting. */
   knownNewSpaceEnv(): AppWizardEnv {
-    return this.wizardEnv(false, null, null, null, null);
+    return this.wizardEnv(null, null, null);
   }
 
-  private wizardEnv(
-    available: boolean,
-    runtimes: LocalRuntimes | null,
-    storage: LocalStorage | null,
-    pricing: AppCloudPricing | null,
-    gpus: AppGpuChoice[] | null,
-  ): AppWizardEnv {
-    const backends = runtimes?.ready;
+  private wizardEnv(runtimes: LocalRuntimes | null, storage: LocalStorage | null, gpus: AppGpuChoice[] | null): AppWizardEnv {
+    const backends = this.restartBlocksLocal ? [] : runtimes?.ready;
     const env: AppWizardEnv = {
       defaultLocation: this.settings.defaultLocation,
-      cloudAvailable: available,
       localAvailable: backends ? backends.length > 0 : true,
       localReason:
         backends && backends.length === 0
-          ? (this.runtimeAdvice?.reason ?? noLocalRuntimeReason(process.platform, runtimes?.details.get("container")))
+          ? (this.runtimeAdvice?.reason ?? noLocalRuntimeReason(process.platform, runtimes?.details.get("container"), runtimes?.details.get("managed")))
           : undefined,
       localBackends: backends,
       localDetails: runtimes?.details,
@@ -668,7 +764,6 @@ export class AppModel {
       lumeSource: this.lumeSource ?? undefined,
       linuxSource: this.linuxSource ?? undefined,
       storage: storage ? wizardStorage(storage) : undefined,
-      cloudPricing: available ? (pricing ?? undefined) : undefined,
       clouds: this.cloud.clouds,
       hosts: this.hosts,
       experiments: this.settings.experiments,
@@ -720,7 +815,7 @@ export class AppModel {
     // on vmnet): ask now, while the person who pressed Create is here.
     if (args.on === "local") this.host.requestLocalNetwork();
     const machine = args.on.startsWith("host:") ? args.on.slice("host:".length) : undefined;
-    const provider = args.on === "cloud" ? this.native.AppSpaceProvider.Cloud : args.on === "local" ? this.native.AppSpaceProvider.Local : this.native.AppSpaceProvider.Relay;
+    const provider = args.on === "local" ? this.native.AppSpaceProvider.Local : this.native.AppSpaceProvider.Relay;
     this.sendCreate(
       new this.native.AppCreateAction.Start({
         id: pendingId,
@@ -770,7 +865,10 @@ export class AppModel {
       return id;
     } catch (error) {
       if (isCancelled(error)) this.sendCreate(new this.native.AppCreateAction.CancelDone({ id: pendingId }));
-      else this.sendCreate(new this.native.AppCreateAction.Fail({ id: pendingId, error: words(error), errorVariant: createErrorVariant(error), now: AppModel.nowMs() }));
+      else
+        this.sendCreate(
+          new this.native.AppCreateAction.Fail({ id: pendingId, error: words(error), errorVariant: createErrorVariant(error), now: AppModel.nowMs() }),
+        );
       throw error;
     }
   }
@@ -836,6 +934,63 @@ export class AppModel {
         this.show(this.native.appDeleteFailedText(space.name, words(error)), true);
       }
     })();
+  }
+
+  /**
+   * Bulk delete or leave (after the page's confirmation): every row shows
+   * Deleting at once and goes as its own result comes back, at most three
+   * at a time; one failure never stops the rest. One result per id, in
+   * order; ids that are not listed answer not found.
+   */
+  async bulk(ids: string[], leave: boolean): Promise<BulkResult[]> {
+    const results = new Map<string, BulkResult>();
+    const todo: AppSpace[] = [];
+    for (const id of ids) {
+      const space = this.spaces.find((s) => s.id === id);
+      if (!space) results.set(id, { id, ok: false, error: `No Space ${id}.` });
+      else if (this.isDeleting(id)) results.set(id, { id, ok: false, error: `${space.name} is already going.` });
+      else todo.push(space);
+    }
+    if (todo.length > 0 && !leave) this.recordFeature("space_delete");
+    for (const space of todo) {
+      this.sendCreate(new this.native.AppCreateAction.DeleteStart({ id: space.id, now: AppModel.nowMs() }));
+      this.usage.delete(space.id);
+      this.thumbnails.remove(space.id);
+    }
+    const one = async (space: AppSpace) => {
+      let r: BulkResult;
+      try {
+        const [first] = leave ? await this.backend.leave([space.id]) : await this.backend.deleteMany([space.id]);
+        r = first ?? { id: space.id, ok: false, error: "No answer." };
+      } catch (error) {
+        r = { id: space.id, ok: false, error: words(error) };
+      }
+      results.set(space.id, { ...r, id: space.id });
+      this.sendCreate(new (r.ok ? this.native.AppCreateAction.DeleteDone : this.native.AppCreateAction.DeleteFail)({ id: space.id }));
+    };
+    const queue = [...todo];
+    await Promise.all(
+      Array.from({ length: Math.min(BULK_CONCURRENCY, queue.length) }, async () => {
+        for (let next = queue.shift(); next; next = queue.shift()) await one(next);
+      }),
+    );
+    if (todo.length > 0) await this.refresh();
+    return ids.map((id) => results.get(id) ?? { id, ok: false, error: "No answer." });
+  }
+
+  /**
+   * Gives a Space a new name (its id stays the same), then reads the list
+   * again so every view shows it. A refusal (a Space shared with you, a
+   * name taken or against the rule) throws in plain words; nothing changes.
+   */
+  async rename(space: AppSpace, name: string): Promise<void> {
+    try {
+      await this.backend.rename(space.id, name);
+    } catch (error) {
+      // The SDK's sentence without its kind ("permission denied: ...").
+      throw new Error(brokerWords(error));
+    }
+    await this.refresh();
   }
 
   /** The power button: turns the Space off (suspended or stopped, as its provider can) or back on. */
@@ -983,5 +1138,12 @@ export class AppModel {
 /** The SDK's storage probe as the wizard env takes it. */
 export function wizardStorage(s: LocalStorage): AppLocalStorage {
   const volume = (v: LocalStorage["lume"]) => (v ? { availableBytes: v.availableBytes, totalBytes: v.totalBytes, name: v.name } : undefined);
-  return { reserveBytes: s.reserveBytes, lume: volume(s.lume), qemu: volume(s.qemu), container: volume(s.container), pulled: s.pulled, linuxRuntimeDownloadBytes: s.linuxRuntimeDownloadBytes };
+  return {
+    reserveBytes: s.reserveBytes,
+    lume: volume(s.lume),
+    qemu: volume(s.qemu),
+    container: volume(s.container),
+    pulled: s.pulled,
+    linuxRuntimeDownloadBytes: s.linuxRuntimeDownloadBytes,
+  };
 }

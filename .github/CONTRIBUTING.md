@@ -80,16 +80,21 @@ GitHub issue form. Longer proposals and diagrams remain in this repository under
 2. Keep changes scoped to the component that owns the behavior.
 3. Add or update tests that observe the public effect of the change.
 4. Run the applicable commands in [`TESTING.md`](../docs/contributing/TESTING.md).
+   Before you push, run `bin/ci`: it runs the CI checks your change affects and
+   prints the fix for each failure (see [`CI.md`](../docs/contributing/CI.md#run-the-checks-locally-first-binci)).
 5. Run the formatters and linters owned by the changed component.
 6. Open a focused pull request that explains behavior, validation, and known gaps.
 
 ### Contributor License Agreement
 
-Before a pull request can be merged, its author must accept the
-[Contributor License Agreement](../legal/CLA.md) once. The **CI: CLA** check comments on
-your first pull request with instructions; reply with the sentence it gives you
-to sign. The agreement applies to your later contributions, and you keep
-ownership of your work. Maintainers and automation accounts are exempt.
+Contributors accept the [Contributor License Agreement](../legal/CLA.md) once. The
+**CI: CLA** check comments on your first pull request with instructions; reply with
+the sentence it gives you to sign. The agreement applies to your later contributions,
+and you keep ownership of your work. Maintainers and automation accounts are exempt.
+
+The required `contributor-attribution` check enforces the CLA. It fails when a pull
+request touching the Cua Spaces apps or `libs/cua-spacesd` has an unsigned or
+unverifiable contributor, and it only warns elsewhere.
 
 ### Agent-Assisted Contributions
 

@@ -288,3 +288,137 @@ async fn a_pairing_code_sets_up_the_machine_once_and_a_failed_download_does_not_
     assert_eq!(stage, SetupStage::Register);
     assert_eq!(e.http_status(), Some(401), "{e}");
 }
+
+/// The Mac the user just signed in on is enrolled by that sign-in, so its
+/// own host registration carries the device's session and is not listed as
+/// a new computer to confirm; one without the session still is.
+#[tokio::test]
+async fn a_signed_in_devices_own_registration_is_confirmed() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", Some("ada@example.com"));
+    relay.require_devices(true);
+    relay.fresh_sign_in("user-1");
+    let auth = DeviceAuth::new(
+        &relay.url,
+        Arc::new(StaticToken("acct".into())),
+        Arc::new(crate::device::MemoryKeySlot::default()),
+        "mini",
+    )
+    .unwrap();
+    auth.enroll().await.unwrap();
+    let session = auth.session().await.unwrap();
+    let account = StaticToken("acct".into());
+
+    let own = fixture();
+    let mut opts = own.opts(&relay.url);
+    opts.device_session = Some(session);
+    let status = own.host().setup(opts, &account).await.unwrap();
+    let id = status.machine_id.unwrap();
+    assert!(relay.machine(&id).unwrap().confirmed);
+
+    let unproven = fixture();
+    let status = unproven
+        .host()
+        .setup(unproven.opts(&relay.url), &account)
+        .await
+        .unwrap();
+    let id = status.machine_id.unwrap();
+    assert!(
+        !relay.machine(&id).unwrap().confirmed,
+        "no device proof keeps the warning"
+    );
+}
+
+/// A first setup that fails after registering leaves nothing behind: the
+/// relay no longer lists the computer, `host status` says it is not set
+/// up, and setting up again registers the same computer.
+#[tokio::test]
+async fn a_first_setup_that_fails_after_registering_is_rolled_back() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("good", "user-1", None);
+    let f = fixture();
+    *f.manager.fail_start.lock().unwrap() = true;
+    let (stage, _) = f
+        .host()
+        .setup_staged(f.opts(&relay.url), &StaticToken("good".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(stage, SetupStage::Service);
+    assert_eq!(relay.register_calls(), 1);
+    let id = std::fs::read_to_string(f.home.join("spacesd").join("id")).unwrap();
+    let id = id.trim();
+    assert!(relay.machine(id).is_none(), "no ghost on the relay");
+    assert!(f.host().pending_removals().is_empty());
+    for file in ["config.json", "host.json", "machine-token"] {
+        assert!(
+            !f.home.join("host").join(file).exists(),
+            "{file} left behind"
+        );
+    }
+    assert!(
+        f.manager
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&"uninstall".to_string())
+    );
+    assert!(!f.host().status().await.unwrap().configured);
+
+    // Setting up again resumes: the same computer, online.
+    *f.manager.fail_start.lock().unwrap() = false;
+    let status = f
+        .host()
+        .setup(f.opts(&relay.url), &StaticToken("good".into()))
+        .await
+        .unwrap();
+    assert!(status.configured);
+    assert_eq!(status.machine_id.as_deref(), Some(id));
+    assert!(relay.machine(id).is_some());
+}
+
+/// The relay cannot be told the first setup failed: the removal waits
+/// (status and the next setup retry it) instead of leaving a ghost.
+#[tokio::test]
+async fn a_rollback_the_relay_cannot_take_now_is_retried() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("good", "user-1", None);
+    let f = fixture();
+    *f.manager.fail_start.lock().unwrap() = true;
+    relay.fail_deletes(&[503]);
+    f.host()
+        .setup(f.opts(&relay.url), &StaticToken("good".into()))
+        .await
+        .unwrap_err();
+    let id = std::fs::read_to_string(f.home.join("spacesd").join("id")).unwrap();
+    let id = id.trim().to_string();
+    assert_eq!(
+        f.host().pending_removals(),
+        vec![(relay.url.trim_end_matches('/').to_string(), id.clone())]
+    );
+    assert!(f.host().finish_removals(None).await.is_empty());
+    assert!(relay.machine(&id).is_none());
+}
+
+/// A machine already set up keeps its registration and configuration when
+/// setting it up again fails: its status still describes it.
+#[tokio::test]
+async fn a_failed_setup_again_keeps_the_machine_that_was_set_up() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("good", "user-1", None);
+    let f = fixture();
+    let first = f
+        .host()
+        .setup(f.opts(&relay.url), &StaticToken("good".into()))
+        .await
+        .unwrap();
+    let id = first.machine_id.unwrap();
+    *f.manager.fail_start.lock().unwrap() = true;
+    f.host()
+        .setup(f.opts(&relay.url), &StaticToken("good".into()))
+        .await
+        .unwrap_err();
+    assert!(relay.machine(&id).is_some());
+    let status = f.host().status().await.unwrap();
+    assert!(status.configured);
+    assert_eq!(status.machine_id.as_deref(), Some(id.as_str()));
+}

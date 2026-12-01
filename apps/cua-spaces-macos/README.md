@@ -1,21 +1,25 @@
-# Cua Spaces for macOS (SwiftUI)
+# Cua Spaces for macOS
 
-A native macOS 26 app for Spaces and the Keyvault. It is a thin SwiftUI shell
-over the same app core as the Tauri app (`apps/cua-spaces`): every product
-decision lives in `libs/cua/crates/cua-spaces-app-core`, reached through the
-cua SDK's Swift package (`libs/cua/swift`, module `CuaSDK`). The views only
-render and do platform glue.
+A macOS 26 app for Spaces and the Keyvault: a thin Swift shell that hosts the
+shared React UI (`apps/cua-spaces-web`) in a `WKWebView`, the same UI the
+Electron app shows. Every product decision lives in
+`libs/cua/crates/cua-spaces-app-core`, reached through the cua SDK's Swift
+package (`libs/cua/swift`, module `CuaSDK`). The shell keeps only what has to
+be native: the menu bar extra, the notch panel, permission (TCC) prompts and
+the PermissionFlow guide, Touch ID, the Keychain, launch at login, the Sparkle
+updater, URL schemes, notifications, video (a Space's desktop in its own
+window) and the bridge to the app core.
 
 | Surface | What it is |
 |---|---|
-| Main window | Sidebar with Spaces (one section per location; a dragged window drops on a row) and the Keyvault (All, Waiting, Access, Recent, one row per site) with the global Keyvault switch; Space detail with the live desktop, per-window streams, picture in picture, agent runs and the Teleport drop well |
-| New Space | Step-by-step sheet: System, Resources, Options, Summary; Connect by address |
-| Keyvault | Sidebar and list: categories, a site's accounts with their unattended switches, approval sheets |
-| Onboarding | The shared web onboarding (`/onboarding` in `apps/cua-spaces-web`), in the New UI window, whether or not the New UI setting is on; the app draws none of its own. The page asks and finishes it through `onboarding.get` and `onboarding.complete` (the state is `onboarding.json`); a Space it creates posts a "<Space> is ready" notification (`notifyWhenReady`) that opens the Space. With the New UI off, the window gives way to the native one when the first run ends. A launch (or a window that opens again) while it is not done opens `/onboarding?due=1`: the page goes to Spaces instead when the person chose "Skip for now" (kept in the page's storage), so the welcome does not come back at every launch; Settings → Welcome and the sidebar's "Finish setting up" open it without `due` and always show it |
-| Devices | Settings → Devices: this Mac's enrollment (enrolled until, grace ends, needs enrollment), the account's devices with Rename and Revoke, Recent Access; the Enroll sheet (sign in again, or a one-time code approved from an enrolled device), the approval sheet for a device asking to join (a notification too; Approve asks for Touch ID or the login password), and a banner in the main window when this Mac needs enrolling |
+| Main window | The shared web UI (`apps/cua-spaces-web`) in a `WKWebView` (below): Spaces, a Space's page, New Space, Machines, Agents, the Keyvault, Cua Volume, Settings. A real window dragged onto a Space tile drops on it |
+| Space window | A Space's desktop in its own native window (video stays native) |
+| Onboarding | The shared web onboarding (`/onboarding` in `apps/cua-spaces-web`), in the web UI window; the app draws none of its own. The page asks and finishes it through `onboarding.get` and `onboarding.complete` (the state is `onboarding.json`); a Space it creates posts a "<Space> is ready" notification (`notifyWhenReady`) that opens the Space. A launch (or a window that opens again) while it is not done opens `/onboarding?due=1`: the page goes to Spaces instead when the person chose "Skip for now" (kept in the page's storage), so the welcome does not come back at every launch. The app's first launch on a Mac (no `onboarding.json` yet) opens `/onboarding?fresh=1` instead, which forgets a "Skip for now" the page kept from an earlier install; Settings → Welcome and the sidebar's "Finish setting up" open it without `due` and always show it |
+| Devices | Settings → Trusted devices: this Mac's enrollment (enrolled until, grace ends, needs enrollment), the account's devices with Rename and Revoke, Recent Access; the Enroll sheet (sign in again, or a one-time code approved from an enrolled device), the approval sheet for a device asking to join (a notification too, which opens this page; Approve asks for Touch ID or the login password), and a banner on every page when this Mac needs enrolling |
 | Menu bar | The Cua mark (template); status line, Open, New Space, Settings, Quit |
 | Launch at login | Settings → General: `SMAppService.mainApp`, showing what macOS reports (on, off, waiting for approval with a button to Login Items, not found); the first run's Done page (the web onboarding's) ticks it. A login launch opens without the main window, and the app's daemon (host Spaces, persistent agents, Cua Volume) starts with it |
 | Join with a code | `host.joinWithCode` runs the bundled `cua host setup --pair <code>` (3 minute limit); `cua://add/<CODE>` opens Machines at `?join=<CODE>` and the page asks before joining |
+| Installer cleanup | A launch from an Applications folder ejects mounted read-only volumes that hold Cua Spaces (`InstallerCleanup`); the downloaded installer is left alone |
 | Notch panel | The "N Spaces" tab, Space tiles with live thumbnails, and the Teleport prompt; hover opens it after 300 ms, a dragged window or file drops on a tile. Window drags need Accessibility; the panel says so with an Open Settings button |
 | Teams billing | Settings shows a failed-payment notice for a Teams plan, and adding a team computer without a paid plan fails at once with an Upgrade button (owner) or "Ask the team owner" (member) |
 
@@ -28,12 +32,12 @@ Command shortcuts back to the Mac. Shortcuts macOS reserves (⌘Tab, ⌘Space,
 event tap and the Accessibility permission. Policy: `KeyCapture` in
 `libs/spaces-app-swift`.
 
-## One core, two shells
+## One core, one UI
 
 ```
-apps/cua-spaces (Tauri)        apps/cua-spaces-macos (SwiftUI)
-  React: render only             SwiftUI: render only
-  src/model/*.ts over wasm       view models over UniFFI
+apps/cua-spaces-desktop (Electron)   apps/cua-spaces-macos (Swift shell)
+  apps/cua-spaces-web in Chromium      apps/cua-spaces-web in WKWebView
+  bridge over the Node binding         bridge over UniFFI (WebUIBridge)
           \                           /
       libs/cua/crates/cua-spaces-app-core
       (Space list, wizard, teleport, Keyvault, onboarding, notch)
@@ -48,7 +52,7 @@ core's crate docs.
 
 ```sh
 # The cua SDK library (release) for the Swift package:
-cd libs/cua && cargo build --release -p cua-sdk && node scripts/stage-uniffi-library.mjs --only=swift
+cd libs/cua && cargo build --release -p cua-sdk-native && node scripts/stage-uniffi-library.mjs --only=swift
 cd ../../apps/cua-spaces-macos
 swift build                      # the package
 scripts/test.sh                  # unit, parity and snapshot tests (swift-testing)
@@ -92,8 +96,7 @@ UI tests (XCUITest) need Xcode: `xcodegen generate` (project.yml), then
 
 Environment (debug builds only; release builds ignore every `CUA_SPACES_*` hook):
 `CUA_SPACES_FIXTURES=1` runs on fixtures (no daemon, no Space, an in-memory login item whose status `CUA_SPACES_LOGIN_ITEM` sets: `enabled`, `notRegistered`, `requiresApproval`, `notFound`; a relay allowance `CUA_SPACES_RELAY_USAGE` sets: `reached`, `team`, `none`, default the free plan within it);
-`CUA_SPACES_START_VIEW` opens `new-space`, `keyvault`, `approval`, `settings-devices`, `settings-about`, `device-approval` (with `CUA_SPACES_APPROVE_CODE`), `device-enroll`, `device-enroll-code`,
-`onboarding`, `stream` (the Space detail at its Stream section), `window-pip` (the same, with the first window popped out), `teleport-picker` (the Space's teleport picker; set `CUA_TELEPORT_APP_ROOTS` to fixture apps for images), `run-timeline` (an agent run's conversation from the Space's Agents section; fixtures give `local:aurora` two runs) or a notch state (`notch-open`, which springs
+`CUA_SPACES_START_VIEW` opens the web UI window at a page (`new-space`, `keyvault`, `approval`, `settings`, `settings-devices`, `settings-about`, `device-approval`, `device-enroll`, `onboarding`, `space`, `this-machine`; see `AppEnvironment.applyStartView`) or a notch state (`notch-open`, which springs
 open 1.5 s after launch, `notch-hover`, `notch-permission`,
 `notch-drag-target`, `notch-drop`); `CUA_SPACES_SELECT`
 selects a Space; `CUA_SPACES_CREATE=<image>[,<name>]` creates one on this
@@ -108,28 +111,19 @@ run (with a throwaway `HOME`). State lives under `$HOME/Library/Application Supp
 `CuaSpacesMac --check-launch-only` loads the app's libraries, prints its version and exits
 (`scripts/check-launch.sh`; release builds too).
 
-## New UI
+## The web UI window
 
-The New UI (the `web_ui` experiment) makes
-`WebUIWindowController` (`Sources/CuaSpacesMacKit/WebHost`) the main window: a
-`WKWebView` with the shared React UI (`apps/cua-spaces-web`) in a window
-without a title bar. Turning it on puts that window where the native one was
-(same frame) and closes the native one; turning it off does the reverse
-(`MainWindowSwitch`). While it is on, everything that opens the main window
-opens it instead, at the matching page (`MainUIRouter`): the Dock icon, the
-menu bar item, the notch, File, New Space (⌘N), the View menu, Help, Getting
-Started and the app's notifications; the native window, opened any other way
-(the Window menu), gives way to it. The notch, the menu bar extra, Touch ID, the updater and video stay
-native; a Space's desktop opens in its native window.
+`WebUIWindowController` (`Sources/CuaSpacesMacKit/WebHost`) is the app's only
+main window: a `WKWebView` with the shared React UI (`apps/cua-spaces-web`) in
+a window without a title bar. Everything that opens the main window opens it,
+at the matching page (`MainUIRouter`): a launch (the first run at
+`/onboarding?due=1` while it is due; never at login), the Dock icon, the menu
+bar item, the notch, File, New Space (⌘N), the View menu, Help, Getting
+Started, ⌘⇧Space and the app's notifications (a Space that came up: its page;
+a machine asking to be added: Machines; an agent: Agents). A Space's
+desktop opens in its own native window (video stays native).
 
-It is on by default on the Beta update channel (the setting Sparkle uses)
-from the 0.8.1 betas, and on every channel from 0.8.1 (0.8.0 shipped without it)
-(`experiments::new_ui_default`). Settings, Experiments, "Use classic UI"
-(`experiment:classic_ui`) is the way back; it saves the user's choice
-(`AppSettings.new_ui`), which later launches keep. Only a choice is saved:
-an older build's saved `webUi: false` was its default, so it reads as no
-choice, and a saved `true` is kept (`settings::load`). A beta's first launch
-starts on the Beta channel (`settings::first_launch_channel`).
+There is no native main window and no switch back.
 
 - Release: `scripts/build-app.sh` copies the web build (`apps/cua-spaces-web/dist`,
   or `CUA_WEBUI_DIST`) to `Contents/Resources/WebUI`, served at
@@ -176,13 +170,13 @@ under the web bridge's operation names in `WebUIBridge+Pages.swift`, each to
 the view model or service its native screen uses. New Space runs in the
 page: `spaces.createOptions` is the env the native sheet opens with
 (`AppModel.newSpaceEnv`) and `spaces.create` runs its create
-(`AppModel.runCreate`). While the `web_ui` experiment is on, every New Space
-item (⌘N, the menu bar, the toolbar, a machine's "New Space on…") opens the
-New UI window's wizard (`spaces.newRequested`); the native sheet is the
-fallback when it is off. The app menu's Settings command (⌘,) opens the New UI's
-Settings (`settings.openRequested`) while its window is the key window (or, with no key
-window, the frontmost one), even when its web view has no focus; with any other window
-in front it opens the native Settings scene (`WebUIWindowController.openSettings`).
+(`AppModel.runCreate`). Every New Space item (⌘N, the menu bar, a machine's
+"New Space on…") opens the window's wizard (`spaces.newRequested`). Settings
+is only the page's (Account, General, Connectors, Trusted devices,
+Advanced, About): the app menu's "Settings…" (⌘,), the menu bar item, the
+notch and the command palette all open it in the web UI window
+(`MainUIRouter.openSettings`, `WebUIWindowController.openSettings`; an open
+window gets `settings.openRequested`). There is no native Settings window.
 Keyvault unlocks use the native
 prompt and the daemon's Touch ID; a passphrase never crosses the bridge.
 
@@ -331,14 +325,31 @@ the released app on your production account, your build on staging, both
 signed in and both hosting this Mac.
 
 ```sh
-scripts/install-local.sh                 # debug build, then opens the app
+scripts/install-local.sh                 # fast build (Rust dev-fast, Swift debug), then opens the app
 scripts/install-local.sh --release       # release configuration
+scripts/install-local.sh --development   # fast dev loop: Rust `dev-fast` profile + Swift debug (dev hooks, CUA_WEBUI_DEV=1)
 scripts/install-local.sh --no-launch     # install without opening it
 scripts/install-local.sh --with-lume-local   # also install lume-local
 scripts/install-local.sh --prefix DIR    # app in DIR/Applications, cua-local in DIR/.local/bin
 scripts/install-local.sh --skip-web-build    # use the web UI already built in apps/cua-spaces-web/dist
 scripts/install-local.sh --setup-signing # do the one-time signing setup on a new Keychain without asking
 ```
+
+Which build to use:
+
+- **Default**: Rust with the `dev-fast` Cargo profile (defined in `libs/cua`
+  and `libs/cua-spacesd`: `opt-level = 1`, incremental, no LTO, output in
+  `target/dev-fast`) and Swift debug. The dev hooks work, and a one-file Rust
+  change rebuilds in seconds.
+- **`--development`**: the same Rust and Swift builds, set up for live reload of
+  the web UI. Run the web
+  dev server (`pnpm dev` in `apps/cua-spaces-web`) and launch the app with
+  `CUA_WEBUI_DEV=1`. Do not hand these builds to anyone.
+- **`--release`**: everything fully optimised, no dev hooks. Use it to check
+  what ships (performance, the release bundle checks). Release-grade builds are
+  opt-in; nothing else asks for them. `--rust-profile release|dev-fast` picks the
+  Rust profile whatever the other flags say, and `--build-only` builds, signs
+  and checks the app without installing it (for timing a build).
 
 It first checks what the build needs and lists everything that is missing in
 one message, with what to run: the Xcode command line tools, `cmake`, Rust
@@ -393,6 +404,18 @@ certificate that Cua Driver's local install uses
 the app is signed ad hoc and macOS asks for Screen Recording and Accessibility
 again after every rebuild; the script says so, and clears the stale rows for the
 Local bundle id only. `--require-stable-signing` stops instead of signing ad hoc.
+
+The certificate lives in a Keychain the script owns,
+`~/Library/Keychains/cua-spaces-local-signing.keychain-db`, with an empty password
+(it only signs development builds of Cua Spaces Local on this Mac), so a locked
+login Keychain, SSH or a VM does not stop it and nothing is asked to unlock it. The
+script writes nothing to your login Keychain and leaves the search list alone; it
+keeps using a stable local certificate that is already in the login Keychain, or the
+`cua-driver-signing` Keychain of Cua Driver's local install, so permissions already
+granted survive. `CUA_LOCAL_SIGNING_OWN_KEYCHAIN=0` turns the owned Keychain off. When
+nothing works the app is signed ad hoc and the script says why in one line, with the
+command to run (`--setup-signing` for the one-time trust prompt, or
+`security unlock-keychain ...` when an SSH session left the Keychain locked).
 
 On a new Keychain the certificate is created but codesign cannot use it until
 macOS trusts it for code signing, its Keychain is in your search list and
@@ -531,17 +554,34 @@ update found by a scheduled check downloads and extracts at once; Sparkle's
 ready-to-install reply is then held, and nothing restarts the app until the
 page calls `update.install` ("Restart to update"). With "check for and
 download updates automatically" on (the default), Sparkle's silent path reaches the same state through
-`updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)`. The page
+`updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)`, which returns false so Sparkle also installs the downloaded update when the app quits. "Restart to update" resumes that update through a check
+(`UpdateUserDriver.installNow`); builds 0.20.0 to 0.22.0 lacked that resume and the button did nothing (quitting still installed the update; a user on one of them
+quits and reopens Cua Spaces). If the app is still running 6 seconds after the click, it quits itself so Sparkle's installer applies the staged update, and if
+it still runs 6 seconds later the state is an error telling the user to quit from the menu bar and reopen. `scripts/test-update-restart.sh` is the upgrade test: it
+installs the previous release, offers it the new build through a local appcast signed with a throwaway key, presses "Restart to update" and checks the new
+version runs (`--legacy` for a release with the dead button); the release workflow runs it in verify-release. The page
 reads the state with `update.get` (`{status, currentVersion, version,
 percent, notesUrl, message}`; status is `idle`, `checking`, `available`,
 `downloading`, `downloaded` or `error`) and refetches on the `update.changed`
 event. Check Now (Settings, About) is quiet too: nothing found ends silently,
-and only an error from a check the user started shows a small "Update Error!"
-alert; background errors are logged. Usage telemetry records `found`,
+an error is logged and kept in the state (a plain line in the menus; no dialog).
+"Check for Updates…" is in the app menu and the menu bar menu too; both menus,
+the menu bar icon's up-arrow badge and Settings read the one `UpdatesModel`
+(`UpdateMenuItem`): a found update reads "Version X available" with "Click to
+install" or "Restart to update" under it. Usage telemetry records `found`,
 `not_found`, `downloaded`, `installed` and `failed`.
 
-Channels: an `X.Y.Z-suffix` release is a `beta` item, which only apps set to
-"Update to: Beta" (`AppSettings.updateChannel`) are offered.
+Channels (Settings, Advanced, Updates; `AppSettings.updateChannel`): Stable
+reads `SUFeedURL`, the appcast on the rolling `cua-spaces-latest` release.
+Nightly reads the nightly appcast on the rolling `cua-spaces-nightly` release
+(`feedURLString(for:)`, built by `nightly-cua-spaces.yml` from main every
+night) and installs only its `nightly` items. There are no betas any more:
+the settings file still stores Nightly as `beta`, so a release from before
+Nightly reads the file instead of starting over, and every build reads `beta`
+as Nightly. A prerelease's first launch starts on Nightly. Back on Stable, a
+nightly build stays until the next stable release passes it; Settings offers
+"Download Stable" to go back now. About shows a nightly's build day
+("Version 0.21.0-nightly.20261105.42+55e1f5d, built 5 Nov 2026").
 
 After an update, the first launch (the settings file's `lastSeenVersion`
 changed) runs the bundled `cua agents update` (skill folders and MCP entries
@@ -550,6 +590,10 @@ running daemon when its executable is inside this bundle, with one notice
 only if either failed.
 
 ### Release versions
+
+There are no betas: pre-release builds are the Nightly channel
+(`nightly-cua-spaces.yml`, its own `cua-spaces-nightly` release and feeds;
+see [docs/contributing/releasing-cua-spaces.md](../../docs/contributing/releasing-cua-spaces.md)).
 
 Release Please drives the `cua-spaces` component from this directory: a
 releasable conventional commit (`fix:`, `feat:`) that touches

@@ -21,7 +21,7 @@ Every harness E2E result should identify these dimensions:
 | --- | --- |
 | OS | `windows`, `macos`, `linux` |
 | Window system | Win32/UIA, AppKit/AX, X11/AT-SPI, Wayland/AT-SPI, WebView/CDP |
-| Harness | Electron, Tauri, WPF, WinUI3, WebView2, AppKit, SwiftUI, WKWebView, GTK3 |
+| Harness | Electron, Tauri, WPF, WinForms, WinUI3, WebView2, AppKit, SwiftUI, WKWebView, GTK3 |
 | Action targeting | `ax`, `px`, `page`, `not_applicable` |
 | Delivery | `background`, `foreground`, `N/A` |
 | Scope | `window`, `desktop`, `N/A` |
@@ -169,10 +169,17 @@ Windows native harnesses are repo-local applications built from source:
 | Harness | Source test | Coverage |
 | --- | --- | --- |
 | WPF | `harness_wpf_test.rs` | UIA controls, text, keys, pointer actions, scroll, drag, popups, menus, modal windows; foreground single-line and multiline text integrity |
+| WinForms | `harness_wpf_test.rs` (WPF binary's `--winforms-keyboard` mode) | Exact native-control background keys without activation; windowless-link pre-effect refusal; explicit foreground keys to the exact control |
 | WinUI3 | `harness_winui3_test.rs` | XAML controls, text, checkbox/radio, slider, combo, popup; foreground single-line and multiline text integrity |
 | WebView2 | `harness_web_test.rs` | Window discovery, CDP page access, JavaScript, DOM click path |
 | Desktop target | `desktop_scope_windows_test.rs` | Per-call window/desktop modality, full-display capture, screen-absolute click/scroll, and strict rejection |
 | Desktop invariants | Testkit `DesktopObserver` plus typed launch/capture/cursor owners | Cross-cutting focus, z-order, minimized-launch, screenshot, cursor, and desktop checks |
+
+The WinForms keyboard rows observe native `KeyDown`/`KeyUp` receipts, exact-control
+Unicode text fallback, a decoy control, passive `GotFocus`/`LostFocus` transition
+counts, and `Activated` events across the complete call. Background
+rows also use the existing foreground sentinel and desktop-side-effect
+oracles, so a transient activation cannot be hidden by restoring foreground.
 
 Native controls use AX/UIA state as their oracle. The foreground typing rows
 also compare each fixture's real `TextBox.Text` values from an isolated,
@@ -196,6 +203,7 @@ background delivery and attach desktop-side-effect oracles.
 | Desktop target | `desktop_scope_macos_test.rs` | Per-call window/desktop modality, screen-absolute action delivery, and strict rejection |
 | Installed-app launch/focus | `installed_app_launch_macos_test.rs` | Real Calculator/TextEdit launch and focus behavior in the canonical logged-in lane |
 | Installed-app text | `installed_app_textedit_macos_test.rs` | Real TextEdit AX background write and verification in the canonical logged-in lane |
+| Installed-app remote input | `screen_sharing_macos_test.rs` | Foreground pixel `type_text` into one exact, minimized Screen Sharing window, checked against local VNC servers |
 
 The AppKit `snapshot_publication` regression holds a fixture PNG write with FIFO
 backpressure while replacing a button at the same AX index. It exercises the
@@ -216,10 +224,15 @@ transient-panel AX discovery gap.
 
 | Harness | Source test | Window system | Coverage |
 | --- | --- | --- | --- |
-| Electron | `cross_platform_behavior_test.rs` | X11 and hosted Sway | Shared web action matrix |
-| Tauri | `cross_platform_behavior_test.rs` | X11 and hosted Sway | Shared web action matrix |
+| Electron | `cross_platform_behavior_test.rs` | X11, hosted Sway, and nested niri | Shared web action matrix |
+| Tauri | `cross_platform_behavior_test.rs` | X11, hosted Sway, and nested niri | Shared web action matrix |
 | GTK3 | `harness_gtk3_test.rs` | X11/AT-SPI and Wayland/AT-SPI where configured | Native GTK controls and input |
 | Desktop target | `desktop_scope_linux_test.rs` | X11/Wayland | Per-call window/desktop modality, screen-absolute action delivery, and strict rejection |
+| Wayland presentation | `wayland_presentation_latency_test.rs` | Hosted Sway (native Wayland only) | Causal latency attribution across the presentation boundary: input received, state changed, surface commit, compositor `presented`/`discarded`, Driver return |
+
+The presentation cell is latency *attribution*, not a performance gate. It
+proves which layer owns a wait; it asserts no throughput or timing budget, and
+one lane's rows are not a cross-compositor claim.
 
 Nix provides the Linux build and desktop environment. X11 and Wayland are
 separate matrix dimensions because their capture and input contracts differ.
@@ -263,6 +276,7 @@ allowed, and the desktop-side-effect oracles pass.
 | Windows Harness E2E | Active Windows user session | `scripts/ci/windows/run-rust-e2e.ps1 -RequireGui` |
 | Linux X11 Harness E2E | Nix X11 session | `scripts/ci/linux/run-rust-e2e.sh` |
 | Linux Sway Harness E2E | Controlled wlroots session | `scripts/ci/linux/run-rust-e2e-wayland.sh` |
+| Linux niri Harness E2E | Nested niri in a headless cage | `CUA_E2E_WAYLAND_SESSION=niri scripts/ci/linux/run-rust-e2e-wayland.sh` |
 | Linux nested-compositor E2E | Controlled experimental session | `scripts/ci/linux/run-rust-e2e-inject.sh` |
 | Linux representative desktop E2E | Existing GNOME, KDE, or Xorg login | `scripts/ci/linux/run-rust-e2e-desktop.sh <desktop>` |
 | macOS Harness E2E | Maintainer Lume SIP-off worker with a logged-in session and inherited grants, or a disposable worker prepared with the checked-in macOS consent seed helper | `libs/cua-driver/tests/runners/macos-lume/run-all.sh` |

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Guest-side dispatch for an already authorized, private service carrier.
 //!
 //! This module opens no listener and authenticates no credentials. The service
@@ -402,6 +405,7 @@ fn remote_tool(name: &str) -> bool {
             | "set_agent_cursor_enabled"
             | "set_agent_cursor_motion"
             | "set_agent_cursor_theme"
+            | "set_agent_cursor_badge"
     )
 }
 

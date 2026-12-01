@@ -183,14 +183,17 @@ impl GestureFolder {
                 } => {
                     let point = (*x_normalized, *y_normalized);
                     let button = button.unwrap_or(PointerButton::Left);
+                    let pixels = (point.0 * f64::from(extent.0), point.1 * f64::from(extent.1));
                     match phase {
-                        PointerPhase::Move => {}
+                        PointerPhase::Move => {
+                            if self.press.is_some() {
+                                self.clicks.moved(pixels);
+                            }
+                        }
                         PointerPhase::Down => {
                             if self.clicks.count() >= MAX_CLICK_COUNT {
                                 self.clicks.reset();
                             }
-                            let pixels =
-                                (point.0 * f64::from(extent.0), point.1 * f64::from(extent.1));
                             self.press = Some(Press {
                                 button,
                                 from: point,
@@ -425,6 +428,29 @@ mod tests {
         assert_eq!(
             folder.fold(&press(0.51, 0.5), EXTENT, at),
             vec![click(0.51, 0.5, 1)]
+        );
+    }
+
+    #[test]
+    fn a_held_press_moved_beyond_the_slop_and_back_ends_the_click_sequence() {
+        let mut folder = GestureFolder::new();
+        let at = Instant::now();
+        assert_eq!(
+            folder.fold(
+                &[
+                    pointer(PointerPhase::Down, 0.5, 0.5),
+                    pointer(PointerPhase::Move, 0.6, 0.5),
+                    pointer(PointerPhase::Move, 0.5, 0.5),
+                    pointer(PointerPhase::Up, 0.5, 0.5),
+                ],
+                EXTENT,
+                at,
+            ),
+            vec![click(0.5, 0.5, 1)]
+        );
+        assert_eq!(
+            folder.fold(&press(0.5, 0.5), EXTENT, at),
+            vec![click(0.5, 0.5, 1)]
         );
     }
 

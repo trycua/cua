@@ -90,23 +90,29 @@ fn title_matches(native_title: &str, title_shape: NativeTitleShape, candidate_ti
     if candidate_title.is_empty() {
         return false;
     }
-    if native_title.contains(candidate_title) {
+    if title_shape != NativeTitleShape::ProfilePrefixedTruncated {
+        return native_title.contains(candidate_title);
+    }
+    if native_title == candidate_title {
         return true;
     }
-    if title_shape != NativeTitleShape::ProfilePrefixedTruncated {
-        return false;
-    }
-    // Only the whole visible remainder after the profile prefix may start the
-    // tab title. The 8-character floor keeps a near-empty remainder from
-    // matching every tab; duplicate hits still stay ambiguous upstream.
+    // The "<profile>: " prefix is not part of the tab title, so only the
+    // visible remainder is compared: a tab titled like the profile must not
+    // match. A truncated remainder must start the tab title, and the
+    // 8-character floor keeps a near-empty one from matching every tab;
+    // duplicate hits still stay ambiguous upstream.
     const MIN_TRUNCATED_TITLE: usize = 8;
-    native_title
-        .trim_end()
-        .strip_suffix('…')
-        .and_then(|stem| stem.split_once(": "))
-        .is_some_and(|(_, visible)| {
-            visible.chars().count() >= MIN_TRUNCATED_TITLE && candidate_title.starts_with(visible)
-        })
+    let trimmed = native_title.trim_end();
+    let (stem, truncated) = match trimmed.strip_suffix('…') {
+        Some(stem) => (stem, true),
+        None => (trimmed, false),
+    };
+    let visible = stem.split_once(": ").map_or(stem, |(_, visible)| visible);
+    if truncated {
+        visible.chars().count() >= MIN_TRUNCATED_TITLE && candidate_title.starts_with(visible)
+    } else {
+        visible.contains(candidate_title)
+    }
 }
 
 /// Prove the selected page in one already-correlated browser window without
@@ -609,7 +615,7 @@ mod tests {
             TRUNCATED,
             "Amazon.co.uk"
         ));
-        // A Chrome title like "Loading…" has no profile prefix, and a tail
+        // A short remainder like "Loading…" is too little to go on, and a tail
         // that starts mid-title is not the visible remainder.
         assert!(!title_matches(
             "Loading…",
@@ -622,6 +628,10 @@ mod tests {
             "Thursday Brief - October 22"
         ));
 
+        // The profile name is not the tab title.
+        assert!(!title_matches("Work: Invoic…", TRUNCATED, "Work"));
+        assert!(!title_matches("Work: Inbox", TRUNCATED, "Work"));
+        assert!(title_matches("Work: Inbox", TRUNCATED, "Inbox"));
         // Only a window that declares the truncated shape gets the prefix rule.
         assert!(!title_matches(
             "Incident: Quarterly forecast…",

@@ -88,7 +88,7 @@
       "type": "integer"
      },
      "max_elements": {
-      "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250, or the saved get_window_state.max_elements (2 000 with query or full_output:true); the response states when the tree was cut.",
+      "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250, or the saved get_window_state.max_elements (2 000 with full_output:true); the response states when the tree was cut. With query it caps the rows that match instead (default 2 000): rows that do not match cost nothing, and timeout_ms bounds the search.",
       "minimum": 1,
       "type": "integer"
      },

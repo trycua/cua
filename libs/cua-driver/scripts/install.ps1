@@ -702,6 +702,10 @@ function Test-IsEmptyDirectory([string]$path) {
 }
 
 function Ensure-Junction([string]$linkPath, [string]$targetPath) {
+    # PowerShell's location and .NET's working directory can differ, so make
+    # both absolute before the Test-Path checks and the .NET calls below.
+    $linkPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($linkPath)
+    $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($targetPath)
     if (Test-Path -LiteralPath $linkPath) {
         if (Test-IsJunction $linkPath) {
             $existingTarget = Get-JunctionTarget $linkPath

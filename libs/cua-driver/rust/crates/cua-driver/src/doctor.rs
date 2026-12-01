@@ -223,14 +223,21 @@ fn probe_home_dir(cua_home: Option<&Path>, config_home: Option<&Path>) -> Probe 
     let Some(cua_home) = cua_home else {
         return Probe::warn("home dir", "neither HOME nor USERPROFILE set");
     };
+    let with_config = |probe: Probe| match config_home {
+        Some(config_home) if config_home != cua_home => probe.with_detail(format!(
+            "config.json: {}",
+            config_home.join("config.json").display()
+        )),
+        _ => probe,
+    };
     if !cua_home.exists() {
-        return Probe::warn(
+        return with_config(Probe::warn(
             "home dir",
             format!(
                 "{} does not exist yet (created on first run)",
                 cua_home.display()
             ),
-        );
+        ));
     }
     let releases = cua_home.join("packages").join("releases");
     // Only count subdirectories — bare files inside `releases/` (stray
@@ -244,21 +251,14 @@ fn probe_home_dir(cua_home: Option<&Path>, config_home: Option<&Path>) -> Probe 
                 .count()
         })
         .unwrap_or(0);
-    let probe = Probe::ok(
+    with_config(Probe::ok(
         "home dir",
         format!(
             "{} ({release_count} release dir{} cached)",
             cua_home.display(),
             if release_count == 1 { "" } else { "s" },
         ),
-    );
-    match config_home {
-        Some(config_home) if config_home != cua_home => probe.with_detail(format!(
-            "config.json: {}",
-            config_home.join("config.json").display()
-        )),
-        _ => probe,
-    }
+    ))
 }
 
 /// Probe the same effective persisted/environment state as `telemetry status`.
@@ -825,6 +825,11 @@ mod tests {
                 .as_str()
             )
         );
+
+        let missing = package_home.path().join("not-yet");
+        let warned = probe_home_dir(Some(&missing), Some(config_home.path()));
+        assert_eq!(warned.status, Status::Warn);
+        assert_eq!(split.detail, warned.detail);
 
         let same = probe_home_dir(Some(package_home.path()), Some(package_home.path()));
         assert_eq!(same.detail, None);

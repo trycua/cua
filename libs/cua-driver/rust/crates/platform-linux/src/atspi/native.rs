@@ -8894,11 +8894,12 @@ mod coord_tests {
     use super::OP_DEADLINE;
     use super::{
         activation_index, before_snapshot_deadline, bounded_blocking,
-        combine_wayland_content_offsets, counts_as_showing, hyprland_document_top_inset,
-        indexed_row_attrs, is_activation_action, is_enabled_state, is_indexable_capabilities,
-        is_passive_role, is_showing_state, is_web_process_bus, listing_state,
-        prefer_authoritative_wayland_origin, project_screen_extents, rebase_renderer_window_offset,
-        scoped_component_nodes, screen_extent_rebase, select_click_target, select_web_document,
+        combine_wayland_content_offsets, counts_as_showing, descend_into_children,
+        hyprland_document_top_inset, indexed_row_attrs, is_activation_action, is_anonymous_wrapper,
+        is_enabled_state, is_indexable_capabilities, is_passive_role, is_showing_state,
+        is_web_process_bus, listing_state, prefer_authoritative_wayland_origin,
+        project_screen_extents, rebase_renderer_window_offset, scoped_component_nodes,
+        screen_extent_rebase, select_click_target, select_web_document, walked_row,
         wayland_window_origin, ApplicationSelection,
     };
     use atspi::{State, StateSet};

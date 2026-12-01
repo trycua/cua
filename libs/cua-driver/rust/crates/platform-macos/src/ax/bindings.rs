@@ -1150,8 +1150,9 @@ const AX_WINDOW_IDS_TIMEOUT_SECONDS: f32 = 0.25;
 /// main window is id 42); alt-tab-macos probes the same order of magnitude.
 const MAX_REMOTE_TOKEN_ELEMENT_ID: u64 = 2_000;
 
-/// Wall-clock ceiling for one remote-token probe, so an unresponsive app
-/// cannot stall a snapshot or an action decision.
+/// Wall-clock ceiling for finding an off-Space window, shared by the attribute
+/// lookup and the remote-token probe, so an unresponsive app cannot stall a
+/// snapshot or an action decision.
 const REMOTE_TOKEN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Per-candidate AX messaging timeout during the probe, in seconds.
@@ -1177,10 +1178,13 @@ fn remote_token_bytes(pid: i32, element_id: u64) -> [u8; 20] {
 /// # Safety
 ///
 /// The caller must release any returned element exactly once with `CFRelease`.
-pub unsafe fn copy_ax_window_by_remote_token(pid: i32, window_id: u32) -> Option<AXUIElementRef> {
-    let started = std::time::Instant::now();
+pub unsafe fn copy_ax_window_by_remote_token(
+    pid: i32,
+    window_id: u32,
+    deadline: std::time::Instant,
+) -> Option<AXUIElementRef> {
     for element_id in 0..MAX_REMOTE_TOKEN_ELEMENT_ID {
-        if started.elapsed() > REMOTE_TOKEN_PROBE_DEADLINE {
+        if std::time::Instant::now() > deadline {
             return None;
         }
         let token =
@@ -1266,9 +1270,10 @@ pub unsafe fn copy_ax_windows_including_or_error(
     if should_probe_off_space_window(listed, || {
         crate::windows::window_space_view_by_id(window_id)
     }) {
+        let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
         windows.extend(
-            copy_app_window_by_attribute(app, window_id)
-                .or_else(|| copy_ax_window_by_remote_token(pid, window_id)),
+            copy_app_window_by_attribute(pid, window_id, deadline)
+                .or_else(|| copy_ax_window_by_remote_token(pid, window_id, deadline)),
         );
     }
     (windows, error)
@@ -1278,35 +1283,66 @@ pub unsafe fn copy_ax_windows_including_or_error(
 /// it is `window_id`. AX keeps these for a window on another Space, so they
 /// find the usual target (the window the user last worked in) without the
 /// remote-token probe, whose id range and deadline a large app can exceed.
-/// Returns a retained element the caller must release.
+/// It shares the probe's `deadline`: each read waits at most the time left,
+/// so an app that stops answering cannot hold the lookup past it. Returns a
+/// retained element the caller must release.
 ///
 /// # Safety
 ///
-/// `app` must be a valid application element, and the caller must release
-/// any returned element exactly once with `CFRelease`.
+/// The caller must release any returned element exactly once with `CFRelease`.
 unsafe fn copy_app_window_by_attribute(
-    app: AXUIElementRef,
+    pid: i32,
     window_id: u32,
+    deadline: std::time::Instant,
 ) -> Option<AXUIElementRef> {
+    let within_deadline = |element: AXUIElementRef| {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(element, left.as_secs_f32());
+        true
+    };
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        return None;
+    }
+    let read_app = |attribute: &str| {
+        if within_deadline(app) {
+            copy_element_attr(app, attribute)
+        } else {
+            None
+        }
+    };
     let focused_element_window = || {
-        let element = copy_element_attr(app, "AXFocusedUIElement")?;
-        let window = copy_element_attr(element, "AXWindow");
+        let element = read_app("AXFocusedUIElement")?;
+        let window = if within_deadline(element) {
+            copy_element_attr(element, "AXWindow")
+        } else {
+            None
+        };
         CFRelease(element as CFTypeRef);
         window
     };
-    let candidates = std::iter::once_with(|| copy_element_attr(app, "AXFocusedWindow"))
-        .chain(std::iter::once_with(|| {
-            copy_element_attr(app, "AXMainWindow")
-        }))
+    let candidates = std::iter::once_with(|| read_app("AXFocusedWindow"))
+        .chain(std::iter::once_with(|| read_app("AXMainWindow")))
         .chain(std::iter::once_with(focused_element_window));
-    first_matching_window(
+    let found = first_matching_window(
         candidates,
         |&window| {
-            copy_string_attr(window, "AXRole").as_deref() == Some("AXWindow")
+            within_deadline(window)
+                && copy_string_attr(window, "AXRole").as_deref() == Some("AXWindow")
                 && ax_get_window_id(window) == Some(window_id)
         },
         |window| CFRelease(window as CFTypeRef),
-    )
+    );
+    CFRelease(app as CFTypeRef);
+    // The snapshot walk reads the whole subtree through this element; give it
+    // the system default timeout, as the remote-token probe does.
+    if let Some(window) = found {
+        AXUIElementSetMessagingTimeout(window, 0.0);
+    }
+    found
 }
 
 /// The first present candidate that `is_target` accepts, releasing every

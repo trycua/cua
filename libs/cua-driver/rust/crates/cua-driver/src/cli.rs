@@ -1970,9 +1970,8 @@ fn restart_managed_daemon_if_present(grants: &[String]) -> Result<bool, LaunchDa
             kind: LaunchDaemonErrorKind::Failed,
             reason: LaunchDaemonReason::LaunchAgentNotLoaded,
             message: format!(
-                "the {label} LaunchAgent is installed but not loaded; run `launchctl load {}` \
-                 to start the daemon",
-                plist.display()
+                "the {label} LaunchAgent is installed but not loaded; run \
+                 `launchctl load \"$HOME/Library/LaunchAgents/{label}.plist\"` to start the daemon"
             ),
         }),
         _ => Ok(false),

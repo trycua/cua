@@ -662,6 +662,24 @@ impl RenderState {
 // ── Win32 message-loop thread ─────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
+const NON_RUDE_HWND_PROP: windows::core::PCWSTR = windows::core::w!("NonRudeHWND");
+
+/// Mark the overlay window with `NonRudeHWND` so Windows Explorer's shell
+/// full-screen detector does not demote `Shell_TrayWnd` (`WS_EX_TOPMOST`) or
+/// report `QUNS_BUSY` when this virtual-screen-sized borderless overlay sits
+/// over an otherwise empty monitor.
+#[cfg(target_os = "windows")]
+unsafe fn mark_non_rude_hwnd(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    let _ = SetPropW(
+        hwnd,
+        NON_RUDE_HWND_PROP,
+        Some(HANDLE(1 as *mut core::ffi::c_void)),
+    );
+}
+
+#[cfg(target_os = "windows")]
 fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
     use windows::core::PCWSTR;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -742,8 +760,10 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     }
     let hwnd = hwnd.unwrap();
 
-    // Show without activation.
+    // Mark before showing so Explorer never treats the virtual-screen overlay
+    // as a full-screen ("rude") window on empty monitors.
     unsafe {
+        mark_non_rude_hwnd(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
@@ -1545,6 +1565,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = RemovePropW(hwnd, NON_RUDE_HWND_PROP);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -2297,5 +2318,46 @@ mod tests {
             !map.needs_frame_tick(),
             "fully faded cursor must be quiescent"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mark_non_rude_hwnd_sets_and_clears_shell_property() {
+        use windows::core::w;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetPropW, RemovePropW, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Cua.NonRudeTest"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create hidden test window");
+
+            assert!(GetPropW(hwnd, NON_RUDE_HWND_PROP).is_invalid());
+            mark_non_rude_hwnd(hwnd);
+            assert_eq!(
+                GetPropW(hwnd, NON_RUDE_HWND_PROP),
+                HANDLE(1 as *mut core::ffi::c_void)
+            );
+
+            let removed = RemovePropW(hwnd, NON_RUDE_HWND_PROP).expect("remove NonRudeHWND prop");
+            assert_eq!(removed, HANDLE(1 as *mut core::ffi::c_void));
+            assert!(GetPropW(hwnd, NON_RUDE_HWND_PROP).is_invalid());
+
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

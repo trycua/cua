@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.71.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.7...cua-driver-rs-v0.71.0) (2026-12-01)
+
+
+### Features
+
+* **cua-driver:** add Move to the GNOME Wayland helper ([#9034](https://github.com/trycua/cua/issues/9034)) ([8e3e24e](https://github.com/trycua/cua/commit/8e3e24e488dfd03eb249263483a78b930fbb3306))
+* **cua-driver:** fast-forward idle time in recording render ([#9031](https://github.com/trycua/cua/issues/9031)) ([73fe8c4](https://github.com/trycua/cua/commit/73fe8c4fc39df20ba89e2963775b271344248ffa))
+* **cua-driver:** macOS background type_text and press_key take an opt-in locked_input flag that sends the keys while the screen is locked ([#9020](https://github.com/trycua/cua/issues/9020)) ([087a908](https://github.com/trycua/cua/commit/087a908e25cfdf6a6312c8b4841d4ac890c3b249))
+
+
+### Bug Fixes
+
+* **cua-driver:** a macOS display capture wakes a display that is off, or refuses with display_asleep ([#9019](https://github.com/trycua/cua/issues/9019)) ([6f187a7](https://github.com/trycua/cua/commit/6f187a7ef0311e83f241527065e7d4edfb2235e4))
+* **cua-driver:** honor CUA_DRIVER_RS_HOME in doctor and replace an empty bin dir on Windows install ([#9045](https://github.com/trycua/cua/issues/9045)) ([f3f28ae](https://github.com/trycua/cua/commit/f3f28aedcda78963049a11d39b67450117f1d2e8))
+* **cua-driver:** keep idle macOS overlays out of window cycling ([#9030](https://github.com/trycua/cua/issues/9030)) ([5be24c0](https://github.com/trycua/cua/commit/5be24c0a94c7e5c27ff56cd66117d541f88462f8))
+* **cua-driver:** measure Windows pointer injection from the virtual desktop origin ([#9041](https://github.com/trycua/cua/issues/9041)) ([74b578a](https://github.com/trycua/cua/commit/74b578af9c8bd263e6b86ed76072129921dc0d23)), closes [#1981](https://github.com/trycua/cua/issues/1981)
+* **cua-driver:** the macOS key-window records never defocus the window they make key ([#9015](https://github.com/trycua/cua/issues/9015)) ([c88726d](https://github.com/trycua/cua/commit/c88726dcd054a119c4a6b3b579c3de47327bc31b))
+* **cua-driver:** update Wayland helper safety test for API 13 (CUA-4953) ([#9052](https://github.com/trycua/cua/issues/9052)) ([3b566a9](https://github.com/trycua/cua/commit/3b566a9822dab09132e0df0812ac66b40e1657d4))
+
 ## [0.70.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.6...cua-driver-rs-v0.70.7) (2026-12-01)
 
 

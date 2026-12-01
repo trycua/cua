@@ -484,6 +484,17 @@ fn pin_owner(
         .map(|(k, _)| k.clone())
 }
 
+/// The first painting cursor the overlay can be shown for: one pinned to a
+/// live target, or a standalone one.
+fn showable_pin(
+    candidates: impl IntoIterator<Item = (CursorKey, Option<u64>)>,
+    live: impl Fn(u64) -> bool,
+) -> Option<(CursorKey, Option<u64>)> {
+    candidates
+        .into_iter()
+        .find(|(_, pin)| pin.is_none_or(&live))
+}
+
 fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
     let outcome = map.apply_msg(msg);
     if let MsgOutcome::Removed { key, .. } = &outcome {
@@ -1173,8 +1184,8 @@ fn render_loop(
         // NSWindow can occupy only one z-band, so the last-active cursor's
         // target wins. `arrived` collects the keys whose path just ended.
         let (
-            pinned_wid,
-            raise_unpinned,
+            mut pinned_wid,
+            mut raise_unpinned,
             arrived,
             had_msg,
             hover_changed,
@@ -1305,6 +1316,31 @@ fn render_loop(
         if show_pending {
             show_request += 1;
             OVERLAY_ORDER.store((show_request << 2) | SHOW_REQUESTED, Ordering::Release);
+            // The owner's target closed: show for another painting cursor
+            // whose target is live, or a standalone one, instead.
+            if let Some(wid) = pinned_wid {
+                let stack = stack_without_overlays();
+                if !target_in_stack(wid, &stack) {
+                    let candidates: Vec<(CursorKey, Option<u64>)> = {
+                        let guard = RENDER.lock().unwrap();
+                        guard.as_ref().map_or_else(Vec::new, |map| {
+                            map.cursors
+                                .iter()
+                                .rev()
+                                .filter(|(_, rs)| cursor_is_externally_visible(rs))
+                                .map(|(k, rs)| (k.clone(), rs.core.pinned_wid))
+                                .collect()
+                        })
+                    };
+                    if let Some((key, pin)) =
+                        showable_pin(candidates, |wid| target_in_stack(wid, &stack))
+                    {
+                        owner = Some(key);
+                        pinned_wid = pin;
+                        raise_unpinned = pin.is_none();
+                    }
+                }
+            }
         }
 
         // Repin: immediately on target change, then defensive every ~1 s while
@@ -1555,6 +1591,12 @@ fn target_in_stack(target_wid: u64, windows: &[crate::windows::WindowInfo]) -> b
         .any(|window| u64::from(window.window_id) == target_wid && window.is_on_screen)
 }
 
+fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
+    let mut windows = crate::windows::visible_windows();
+    windows.retain(|window| !is_overlay_window(window.window_id));
+    windows
+}
+
 fn dispatch_pin_above(win_ptr: usize, target_wid: u64, request: Option<u64>) {
     use std::ffi::c_void;
 
@@ -1598,8 +1640,7 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64, request: Option<u64>) {
         settle_show(request, true);
     }
 
-    let mut windows = crate::windows::visible_windows();
-    windows.retain(|window| !is_overlay_window(window.window_id));
+    let windows = stack_without_overlays();
     // A target that closed or left the screen (a dialog the action dismissed)
     // has no place in the stack: AppKit orders a window relative to an unknown
     // window number above every window of its level, which put the agent
@@ -2272,6 +2313,22 @@ mod tests {
 
         map.cursors.get_mut("sessB").unwrap().core.placed = false;
         assert_eq!(pin_owner(&map, Some(a), None), None);
+    }
+
+    #[test]
+    fn a_show_skips_a_closed_target_for_a_live_or_standalone_cursor() {
+        let live = |wid: u64| wid == 7;
+        let a = "sessA".to_owned();
+        let b = "sessB".to_owned();
+        assert_eq!(
+            showable_pin([(a.clone(), Some(9)), (b.clone(), Some(7))], live),
+            Some((b.clone(), Some(7)))
+        );
+        assert_eq!(
+            showable_pin([(a.clone(), Some(9)), (b.clone(), None)], live),
+            Some((b, None))
+        );
+        assert_eq!(showable_pin([(a, Some(9))], live), None);
     }
 
     /// Painting at the tile's origin rounds sub-pixel coordinates apart from

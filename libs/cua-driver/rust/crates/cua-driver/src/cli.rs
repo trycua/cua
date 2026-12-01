@@ -970,7 +970,11 @@ pub fn parse_command() -> Command {
         }
         Some("recording") => {
             let subcommand = pos.next().unwrap_or("status").to_string();
-            let rest: Vec<String> = pos.map(str::to_owned).collect();
+            let rest: Vec<String> = if subcommand == "render" {
+                recording_render_args(&args)
+            } else {
+                pos.map(str::to_owned).collect()
+            };
             Command::Recording {
                 subcommand,
                 args: rest,
@@ -3561,29 +3565,106 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
         }
 
         other => {
-            eprintln!("Unknown recording subcommand '{other}'. Valid: start <dir>, stop, status, render <input-dir> <out.mp4> [--no-zoom] [--scale N]");
+            eprintln!("Unknown recording subcommand '{other}'. Valid: start <dir>, stop, status, render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]");
             process::exit(64);
         }
     }
 }
 
-/// `cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N]`
+/// The words after `recording render`, flags included. The global parser
+/// keeps only positionals, which would drop `--no-zoom`, `--scale N`, and
+/// `--fast-forward`; global value options such as `--socket` are left out.
+fn recording_render_args(args: &[String]) -> Vec<String> {
+    let mut positional_count = 0;
+    let mut index = 0;
+    while index < args.len() && positional_count < 2 {
+        let arg = args[index].as_str();
+        if VALUE_FLAGS.contains(&arg) {
+            index += 1;
+        } else if !arg.starts_with('-') {
+            positional_count += 1;
+        }
+        index += 1;
+    }
+    let mut out = Vec::new();
+    let mut tail = args[index.min(args.len())..].iter();
+    while let Some(arg) = tail.next() {
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            tail.next();
+        } else if !VALUE_FLAGS
+            .iter()
+            .any(|flag| arg.strip_prefix(flag).is_some_and(|v| v.starts_with('=')))
+        {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// Parsed `recording render` words.
+#[derive(Debug, PartialEq)]
+struct RecordingRenderArgs {
+    positionals: Vec<String>,
+    no_zoom: bool,
+    scale: f64,
+    fast_forward: bool,
+}
+
+fn parse_recording_render_args(args: &[String]) -> RecordingRenderArgs {
+    let mut parsed = RecordingRenderArgs {
+        positionals: Vec::new(),
+        no_zoom: false,
+        scale: 2.0,
+        fast_forward: false,
+    };
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        let scale_value = match a.as_str() {
+            "--no-zoom" => {
+                parsed.no_zoom = true;
+                None
+            }
+            "--fast-forward" => {
+                parsed.fast_forward = true;
+                None
+            }
+            "--scale" => iter.next().map(String::as_str),
+            other => {
+                if let Some(value) = other.strip_prefix("--scale=") {
+                    Some(value)
+                } else {
+                    if !other.starts_with('-') {
+                        parsed.positionals.push(other.to_owned());
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(f) = scale_value.and_then(|v| v.parse::<f64>().ok()) {
+            parsed.scale = f;
+        }
+    }
+    parsed
+}
+
+/// `cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]`
 /// Pure file-to-file work — does NOT go through the daemon.
 ///
-/// Note on flag parsing: the global cua-driver CLI parser strips
-/// recognised flags before this subcommand sees them, leaving only
-/// positionals. So instead of `--output <out>` (which the parser
-/// would consume and lose) we accept the output path as the second
-/// positional. `--no-zoom` and `--scale N` survive because their
-/// values are inline (no separate value token).
+/// The output path is the second positional rather than `--output <out>`.
+/// `args` holds the words after `render`, flags included (see
+/// [`recording_render_args`]).
 fn run_recording_render(args: &[String]) {
-    // First positional = input dir, second positional = output mp4.
-    let positionals: Vec<&String> = args.iter().filter(|s| !s.starts_with("--")).collect();
+    let RecordingRenderArgs {
+        positionals,
+        no_zoom,
+        scale,
+        fast_forward,
+    } = parse_recording_render_args(args);
     let input_dir = match positionals.first() {
         Some(s) if !s.is_empty() => std::path::PathBuf::from(s),
         _ => {
             eprintln!(
-                "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N]"
+                "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]"
             );
             process::exit(64);
         }
@@ -3592,44 +3673,42 @@ fn run_recording_render(args: &[String]) {
         Some(s) if !s.is_empty() => std::path::PathBuf::from(s),
         _ => {
             eprintln!(
-                "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N]"
+                "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]"
             );
             eprintln!("(second positional argument is the output path)");
             process::exit(64);
         }
     };
-    let mut no_zoom = false;
-    let mut scale: f64 = 2.0;
-    let mut iter = args.iter();
-    while let Some(a) = iter.next() {
-        match a.as_str() {
-            "--no-zoom" => no_zoom = true,
-            "--scale" => {
-                if let Some(v) = iter.next() {
-                    if let Ok(f) = v.parse::<f64>() {
-                        scale = f;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 
     let opts = cua_driver_core::recording_render::RenderOptions {
         no_zoom,
         default_scale: scale,
+        fast_forward,
     };
     println!(
-        "Rendering {} -> {}{}",
+        "Rendering {} -> {}{}{}",
         input_dir.display(),
         output_path.display(),
-        if no_zoom { " (no-zoom baseline)" } else { "" }
+        if no_zoom { " (no-zoom baseline)" } else { "" },
+        if fast_forward { " (fast-forward)" } else { "" }
     );
     match cua_driver_core::recording_render::render(&input_dir, &output_path, &opts) {
         Ok(res) => {
             println!("✅ Wrote {}", res.output_path.display());
             println!("   input_duration_ms: {:.0}", res.input_duration_ms);
             println!("   zoom_region_count: {}", res.zoom_region_count);
+            if fast_forward {
+                println!(
+                    "   fast_forwarded: {} stretches, {:.1} s",
+                    res.skipped_count,
+                    res.skipped_ms / 1000.0
+                );
+                if !res.skip_labels_drawn {
+                    eprintln!(
+                        "warning: this ffmpeg has no drawtext filter, so skipped stretches carry no '+N s' label"
+                    );
+                }
+            }
         }
         Err(e) => {
             eprintln!("Render failed: {e}");
@@ -5124,7 +5203,10 @@ fn cli_docs_literal() -> serde_json::Value {
                             {"name":"out-mp4","help":"Output MP4 path.","type":"Path","is_optional":false}
                         ],
                         "options":[{"name":"scale","short_name":null,"help":"Scale factor for rendered frames.","type":"Number","default_value":null,"is_optional":true}],
-                        "flags":[{"name":"no-zoom","short_name":null,"help":"Disable cursor/action zoom effects in the rendered video.","default_value":false}],
+                        "flags":[
+                            {"name":"no-zoom","short_name":null,"help":"Disable cursor/action zoom effects in the rendered video.","default_value":false},
+                            {"name":"fast-forward","short_name":null,"help":"Play each recorded action and the 1.5 s after it at real speed, and squeeze each idle stretch between actions into 0.6 s labelled with its real length.","default_value":false}
+                        ],
                         "subcommands":[]
                     }
                 ]
@@ -6744,6 +6826,7 @@ mod tests {
                 "--scale",
                 "2",
                 "--no-zoom",
+                "--fast-forward",
             ],
             &["history", "delete", "--yes"],
             &["history", "show", "42", "--json"],
@@ -6798,6 +6881,53 @@ mod tests {
         for argv in accepted {
             assert_eq!(options_error(argv), None, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn recording_render_flags_survive_the_global_parser() {
+        let argv = args(&[
+            "--socket",
+            "/s",
+            "recording",
+            "render",
+            "in",
+            "--scale",
+            "2.5",
+            "out.mp4",
+            "--fast-forward",
+            "--no-zoom",
+            "--socket=/t",
+        ]);
+        let tail = recording_render_args(&argv);
+        assert_eq!(
+            tail,
+            args(&[
+                "in",
+                "--scale",
+                "2.5",
+                "out.mp4",
+                "--fast-forward",
+                "--no-zoom"
+            ])
+        );
+        assert_eq!(
+            parse_recording_render_args(&tail),
+            RecordingRenderArgs {
+                positionals: args(&["in", "out.mp4"]),
+                no_zoom: true,
+                scale: 2.5,
+                fast_forward: true,
+            }
+        );
+        assert_eq!(
+            parse_recording_render_args(&args(&["in", "out.mp4", "--scale=3"])),
+            RecordingRenderArgs {
+                positionals: args(&["in", "out.mp4"]),
+                no_zoom: false,
+                scale: 3.0,
+                fast_forward: false,
+            }
+        );
     }
 
     #[test]

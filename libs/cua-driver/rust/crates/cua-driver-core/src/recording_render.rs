@@ -28,6 +28,14 @@
 //! plus the standard `pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p`
 //! tail for codec compatibility.
 //!
+//! ## Fast-forward
+//!
+//! With `fast_forward`, the zoomed stream is cut into the segments that
+//! [`crate::recording_fast_forward::plan`] returns: each recorded turn and
+//! its settle window play at real speed, and each idle stretch is retimed to
+//! a fixed short length with a `+N s` label giving its real duration. The
+//! cut happens after zoompan, so zoom timing still reads source time.
+//!
 //! `sendcmd` issues commands like `crop w 800` at exact timestamps. We
 //! sample the zoom curve at 30 Hz (matching the recorded framerate)
 //! and write one command set per sample — produces smooth animation
@@ -37,6 +45,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::recording_fast_forward::{self, Segment, SegmentKind};
 use crate::recording_loader::{load, LoadError};
 use crate::recording_zoom::{generate_zoom_regions, ZoomRegion};
 use crate::video_ffmpeg::{find_ffmpeg, find_ffprobe};
@@ -52,6 +61,9 @@ pub struct RenderOptions {
     pub no_zoom: bool,
     /// Zoom scale at the peak of each region. `2.0` is 2× magnification.
     pub default_scale: f64,
+    /// Play idle time between recorded turns fast, labelled with how long
+    /// it really took. Off by default.
+    pub fast_forward: bool,
 }
 
 impl Default for RenderOptions {
@@ -59,6 +71,7 @@ impl Default for RenderOptions {
         Self {
             no_zoom: false,
             default_scale: DEFAULT_ZOOM_SCALE,
+            fast_forward: false,
         }
     }
 }
@@ -68,6 +81,13 @@ pub struct RenderResult {
     pub output_path: PathBuf,
     pub input_duration_ms: f64,
     pub zoom_region_count: usize,
+    /// Idle stretches fast-forwarded (0 unless `fast_forward`).
+    pub skipped_count: usize,
+    /// Real length of all fast-forwarded stretches, in ms.
+    pub skipped_ms: f64,
+    /// False when stretches were skipped but this ffmpeg has no `drawtext`
+    /// filter, so the `+N s` labels could not be drawn.
+    pub skip_labels_drawn: bool,
 }
 
 /// Render a recording directory at `input_dir` into a polished mp4 at
@@ -103,9 +123,9 @@ pub fn render(
         std::fs::create_dir_all(parent).ok();
     }
 
-    let filter_chain = if regions.is_empty() {
-        // Pure transcode path.
-        "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p".to_string()
+    // Zoom stage, on the source timeline. Empty when there is no zoom.
+    let zoom_chain = if regions.is_empty() {
+        String::new()
     } else {
         // **Per-frame** smooth zoom via the `zoompan` filter. Earlier
         // attempts using `crop`'s `w`/`h` expressions silently failed
@@ -136,14 +156,39 @@ pub fn render(
             format!("z:\n{zoom_expr}\n\nx:\n{x_expr}\n\ny:\n{y_expr}\n"),
         );
         format!(
-            "zoompan=z='{z}':x='{x}':y='{y}':d=1:s={w}x{h}:fps=30,\
-             pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p",
+            "zoompan=z='{z}':x='{x}':y='{y}':d=1:s={w}x{h}:fps=30",
             z = zoom_expr,
             x = x_expr,
             y = y_expr,
             w = traj.metadata.video_width,
             h = traj.metadata.video_height,
         )
+    };
+
+    let segments = if opts.fast_forward {
+        recording_fast_forward::plan(&traj.turn_spans, (in_dur > 0.0).then_some(in_dur))
+    } else {
+        Vec::new()
+    };
+    let skips: Vec<f64> = segments.iter().filter_map(Segment::skipped_ms).collect();
+    let draw_labels = !skips.is_empty() && has_filter(&ffmpeg, "drawtext");
+    // Without skips the stream keeps its timeline, so a plain `-vf` chain
+    // does; fast-forward needs a graph that splits and rejoins it.
+    let (filter_flag, filter_graph) = if skips.is_empty() {
+        let tail = "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p";
+        let chain = if zoom_chain.is_empty() {
+            tail.to_string()
+        } else {
+            format!("{zoom_chain},{tail}")
+        };
+        ("-vf", chain)
+    } else {
+        let graph = build_fast_forward_graph(
+            &zoom_chain,
+            &segments,
+            draw_labels.then_some(traj.metadata.video_height),
+        );
+        ("-filter_complex", graph)
     };
 
     // Build ffmpeg command.
@@ -153,9 +198,12 @@ pub fn render(
         .arg("error")
         .arg("-i")
         .arg(&traj.metadata.video_path)
-        .arg("-vf")
-        .arg(&filter_chain)
-        .arg("-c:v")
+        .arg(filter_flag)
+        .arg(&filter_graph);
+    if filter_flag == "-filter_complex" {
+        cmd.arg("-map").arg("[out]");
+    }
+    cmd.arg("-c:v")
         .arg("libx264")
         .arg("-preset")
         .arg("medium") // medium is fine for off-line render
@@ -179,7 +227,82 @@ pub fn render(
         output_path: output_path.to_owned(),
         input_duration_ms: in_dur,
         zoom_region_count: regions.len(),
+        skipped_count: skips.len(),
+        skipped_ms: skips.iter().sum(),
+        skip_labels_drawn: skips.is_empty() || draw_labels,
     })
+}
+
+/// Build the `-filter_complex` graph that cuts the (optionally zoomed)
+/// stream into `segments`, retimes each skipped stretch to
+/// `SKIP_OUTPUT_MS`, and joins them back together. `label_height` is the
+/// video height when `+N s` labels should be drawn, `None` to leave them out.
+fn build_fast_forward_graph(
+    zoom_chain: &str,
+    segments: &[Segment],
+    label_height: Option<u32>,
+) -> String {
+    let n = segments.len();
+    let mut graph = String::from("[0:v]");
+    if !zoom_chain.is_empty() {
+        graph.push_str(zoom_chain);
+        graph.push(',');
+    }
+    graph.push_str(&format!("split={n}"));
+    for i in 0..n {
+        graph.push_str(&format!("[s{i}]"));
+    }
+    graph.push(';');
+    for (i, seg) in segments.iter().enumerate() {
+        let start_s = seg.start_ms / 1000.0;
+        let trim = match seg.end_ms {
+            Some(end) => format!("trim=start={start_s}:end={}", end / 1000.0),
+            None => format!("trim=start={start_s}"),
+        };
+        let retime = match (seg.kind, seg.skipped_ms()) {
+            (SegmentKind::Skip, Some(len)) if len > 0.0 => {
+                let factor = recording_fast_forward::SKIP_OUTPUT_MS / len;
+                let mut f = format!("setpts=(PTS-STARTPTS)*{factor}");
+                if let Some(h) = label_height {
+                    let size = if h > 0 { (h / 14).max(16) } else { 32 };
+                    f.push_str(&format!(
+                        ",drawtext=text='{label}':fontsize={size}:fontcolor=white:\
+                         box=1:boxcolor=black@0.6:boxborderw={pad}:\
+                         x=(w-tw)/2:y=h-th-{margin}",
+                        label = recording_fast_forward::skip_label(len),
+                        pad = size / 3,
+                        margin = size * 2,
+                    ));
+                }
+                f
+            }
+            _ => "setpts=PTS-STARTPTS".to_string(),
+        };
+        graph.push_str(&format!("[s{i}]{trim},{retime}[v{i}];"));
+    }
+    for i in 0..n {
+        graph.push_str(&format!("[v{i}]"));
+    }
+    graph.push_str(&format!(
+        "concat=n={n}:v=1:a=0,fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+    ));
+    graph
+}
+
+/// Whether this ffmpeg build has the named filter (`drawtext` needs
+/// libfreetype, which minimal builds leave out).
+fn has_filter(ffmpeg: &Path, name: &str) -> bool {
+    let Ok(out) = Command::new(ffmpeg)
+        .args(["-hide_banner", "-filters"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(name))
 }
 
 /// Build the three `zoompan` expressions (`z`, `x`, `y`) that drive
@@ -276,4 +399,53 @@ fn probe_duration_ms(video_path: &Path) -> Option<f64> {
     let s = String::from_utf8_lossy(&out.stdout);
     let secs: f64 = s.trim().parse().ok()?;
     Some(secs * 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording_fast_forward::{plan, TurnSpan};
+
+    #[test]
+    fn fast_forward_graph_retimes_and_labels_each_skip() {
+        let segments = plan(
+            &[TurnSpan {
+                start_ms: 5000.0,
+                end_ms: 5200.0,
+            }],
+            Some(20000.0),
+        );
+        let graph = build_fast_forward_graph("zoompan=z='1'", &segments, Some(720));
+        assert_eq!(
+            graph,
+            "[0:v]zoompan=z='1',split=3[s0][s1][s2];\
+             [s0]trim=start=0:end=4.7,setpts=(PTS-STARTPTS)*0.1276595744680851,\
+             drawtext=text='+4.7 s':fontsize=51:fontcolor=white:box=1:boxcolor=black@0.6:\
+             boxborderw=17:x=(w-tw)/2:y=h-th-102[v0];\
+             [s1]trim=start=4.7:end=6.7,setpts=PTS-STARTPTS[v1];\
+             [s2]trim=start=6.7:end=20,setpts=(PTS-STARTPTS)*0.045112781954887216,\
+             drawtext=text='+13 s':fontsize=51:fontcolor=white:box=1:boxcolor=black@0.6:\
+             boxborderw=17:x=(w-tw)/2:y=h-th-102[v2];\
+             [v0][v1][v2]concat=n=3:v=1:a=0,fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+        );
+    }
+
+    #[test]
+    fn fast_forward_graph_without_drawtext_still_retimes() {
+        let segments = plan(
+            &[TurnSpan {
+                start_ms: 5000.0,
+                end_ms: 5200.0,
+            }],
+            None,
+        );
+        let graph = build_fast_forward_graph("", &segments, None);
+        assert_eq!(
+            graph,
+            "[0:v]split=2[s0][s1];\
+             [s0]trim=start=0:end=4.7,setpts=(PTS-STARTPTS)*0.1276595744680851[v0];\
+             [s1]trim=start=4.7,setpts=PTS-STARTPTS[v1];\
+             [v0][v1]concat=n=2:v=1:a=0,fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+        );
+    }
 }

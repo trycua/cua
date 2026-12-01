@@ -705,6 +705,20 @@ impl Tool for GetWindowStateTool {
             Ok(display_only) => display_only,
             Err(refusal) => return refusal,
         };
+        // Accepted for a portable call shape, but only macOS walks a menu bar
+        // separately, so it is validated here and otherwise ignored.
+        if let Err(refusal) = cua_driver_core::window_state_view::include_menubar(&args) {
+            return refusal;
+        }
+        match cua_driver_core::window_state_view::root_element_token(&args) {
+            Ok(Some(_)) => {
+                return cua_driver_core::window_state_view::root_element_token_unsupported_on_platform(
+                    "linux",
+                )
+            }
+            Ok(None) => {}
+            Err(refusal) => return refusal,
+        }
         use cua_driver_core::tool_args::ArgsExt;
         let pid = match args.require_u32("pid") {
             Ok(v) => v,
@@ -1427,6 +1441,7 @@ impl Tool for GetWindowStateTool {
                                 query: query.clone(),
                                 max_elements,
                                 max_depth,
+                                ..Default::default()
                             },
                             focus_probe: None,
                         },

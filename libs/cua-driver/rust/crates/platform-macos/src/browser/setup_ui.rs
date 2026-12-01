@@ -299,13 +299,7 @@ fn dia_remote_debugging_on(pid: i32) -> Option<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
         Err(_) => return None,
     };
-    let Some(port) = text
-        .lines()
-        .next()
-        .and_then(|line| line.trim().parse::<u16>().ok())
-    else {
-        return Some(false);
-    };
+    let port = text.lines().next()?.trim().parse::<u16>().ok()?;
     let output = std::process::Command::new("/usr/sbin/lsof")
         .args(["-nP", "-a", "-t", "-sTCP:LISTEN"])
         .arg(format!("-p{pid}"))
@@ -315,16 +309,17 @@ fn dia_remote_debugging_on(pid: i32) -> Option<bool> {
     listener_owned_by(
         output.status.code(),
         &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
         pid,
     )
 }
 
-/// Read `lsof -t` for one loopback listener: it exits 1 with no output when
-/// nothing listens there, and any other failure leaves the state unknown.
-fn listener_owned_by(exit_code: Option<i32>, owners: &str, pid: i32) -> Option<bool> {
-    match (exit_code, owners.trim()) {
-        (Some(0), owners) => Some(owners == pid.to_string()),
-        (Some(1), "") => Some(false),
+/// Read `lsof -t` for one loopback listener: it exits 1 with no output at all
+/// when nothing listens there, and any other answer leaves the state unknown.
+fn listener_owned_by(exit_code: Option<i32>, owners: &str, errors: &str, pid: i32) -> Option<bool> {
+    match (exit_code, owners.trim(), errors.trim()) {
+        (Some(0), owners, _) => Some(owners == pid.to_string()),
+        (Some(1), "", "") => Some(false),
         _ => None,
     }
 }
@@ -340,10 +335,11 @@ fn foreground_click(
 ) -> anyhow::Result<bool> {
     crate::input::skylight::with_foreground_assist(pid, window_id, || {
         std::thread::sleep(Duration::from_millis(60));
+        let (x, y) = point()?;
+        // Checked after `point`, which may block, and right before the click.
         if crate::apps::frontmost_pid() != Some(pid) {
             anyhow::bail!(lost_foreground);
         }
-        let (x, y) = point()?;
         crate::input::mouse::click_at_xy_desktop_preserving_cursor(PromptInput::Refuse, x, y)?;
         std::thread::sleep(Duration::from_millis(60));
         Ok(())
@@ -356,18 +352,25 @@ fn foreground_click(
 fn click_dia_checkbox(
     pid: i32,
     window_id: u32,
+    nodes: &[AXNode],
     element: usize,
     tab: Option<&(String, String)>,
     descriptor: &BrowserSetupDescriptor,
 ) -> Result<(), BrowserRefusal> {
+    // A setup page that was already open has no tab of ours; its window still
+    // has to show the setup URL in its active tab.
+    let window = tab
+        .map(|(window, _)| window.clone())
+        .or_else(|| dia_window_id(nodes));
     foreground_click(
         pid,
         window_id,
         "Dia lost foreground before the setup click",
         || {
-            let still_setup_tab = tab.is_none_or(|(window, tab)| {
+            let still_setup_tab = window.as_deref().is_some_and(|window| {
                 dia_active_tab(window).is_some_and(|(active, url)| {
-                    &active == tab && url.eq_ignore_ascii_case(descriptor.setup_url)
+                    tab.is_none_or(|(_, tab)| &active == tab)
+                        && url.eq_ignore_ascii_case(descriptor.setup_url)
                 })
             });
             if !still_setup_tab {
@@ -1456,6 +1459,7 @@ impl SetupUiHandle {
                             let clicked = click_dia_checkbox(
                                 pid,
                                 window_id,
+                                &tree.nodes,
                                 element,
                                 self.dia_tab.as_ref(),
                                 self.descriptor,
@@ -2185,6 +2189,7 @@ fn set_remote_debugging(
                     let clicked = click_dia_checkbox(
                         pid,
                         window_id,
+                        &tree.nodes,
                         element,
                         handle.dia_tab.as_ref(),
                         descriptor,
@@ -3487,12 +3492,16 @@ mod tests {
 
     #[test]
     fn dia_listener_state_is_unknown_unless_lsof_answers_cleanly() {
-        assert_eq!(listener_owned_by(Some(0), "4242\n", 4242), Some(true));
-        assert_eq!(listener_owned_by(Some(0), "777\n", 4242), Some(false));
-        assert_eq!(listener_owned_by(Some(1), "", 4242), Some(false));
-        assert_eq!(listener_owned_by(Some(1), "4242", 4242), None);
-        assert_eq!(listener_owned_by(Some(2), "", 4242), None);
-        assert_eq!(listener_owned_by(None, "", 4242), None);
+        assert_eq!(listener_owned_by(Some(0), "4242\n", "", 4242), Some(true));
+        assert_eq!(listener_owned_by(Some(0), "777\n", "", 4242), Some(false));
+        assert_eq!(listener_owned_by(Some(1), "", "", 4242), Some(false));
+        assert_eq!(
+            listener_owned_by(Some(1), "", "lsof: WARNING: can't stat()", 4242),
+            None
+        );
+        assert_eq!(listener_owned_by(Some(1), "4242", "", 4242), None);
+        assert_eq!(listener_owned_by(Some(2), "", "", 4242), None);
+        assert_eq!(listener_owned_by(None, "", "", 4242), None);
     }
 
     #[test]

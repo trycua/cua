@@ -2192,9 +2192,14 @@ fn ax_value_write_refused(err: crate::ax::bindings::AXError) -> bool {
 }
 
 /// kitty's `AXValue` is the text around its cursor, and only while kitty is
-/// focused: the insert landed when that text now holds it and has changed.
+/// focused: the insert landed when that text, readable before the write, now
+/// holds one more copy of it. A blank value before proves nothing, since
+/// kitty gaining focus can expose a line that already held the text.
 fn ax_value_insert_landed(before: Option<&str>, after: Option<&str>, text: &str) -> bool {
-    after.is_some_and(|after| after.contains(text) && before != Some(after))
+    let (Some(before), Some(after)) = (before, after) else {
+        return false;
+    };
+    !before.is_empty() && after.matches(text).count() > before.matches(text).count()
 }
 
 /// kitty's text view in `window_id`: the addressed element, the window's
@@ -2446,10 +2451,12 @@ fn no_focused_text_input_refusal(
 
 #[cfg(test)]
 mod tests {
-    /// A kitty text view whose `AXValue` writes return `err`. It reads blank,
-    /// as an unfocused kitty does, and reads `after` once written to.
+    /// A kitty text view whose `AXValue` writes return `err`. It reads
+    /// `before` (blank, as an unfocused kitty reads) until written to, then
+    /// `after`.
     struct FakeView {
         err: crate::ax::bindings::AXError,
+        before: &'static str,
         after: &'static str,
         writes: std::cell::Cell<usize>,
     }
@@ -2457,7 +2464,7 @@ mod tests {
     impl super::AxTextView for FakeView {
         fn value(&self) -> Option<String> {
             let written = self.writes.get() > 0;
-            Some(if written { self.after } else { "" }.to_string())
+            Some(if written { self.after } else { self.before }.to_string())
         }
 
         fn set_value(&self, _: &str) -> crate::ax::bindings::AXError {
@@ -2469,31 +2476,40 @@ mod tests {
     fn fake(err: crate::ax::bindings::AXError) -> FakeView {
         FakeView {
             err,
+            before: "",
             after: "",
             writes: Default::default(),
         }
     }
 
-    /// A write AX completed is verified once kitty shows the text. After an
-    /// indeterminate error the same read-back proves nothing: kitty gaining
-    /// focus can expose a line that already held the text.
+    /// A completed write is verified once kitty's readable line gains the
+    /// text. A line that only became readable proves nothing, and after an
+    /// indeterminate error no read-back counts: kitty gaining focus can expose
+    /// a line that already held the text.
     #[test]
     fn only_a_completed_kitty_write_is_verified_from_its_read_back() {
         use super::{kitty_delivery, KittyDelivery};
         use crate::ax::bindings::{kAXErrorFailure, kAXErrorSuccess};
         const CANNOT_COMPLETE: crate::ax::bindings::AXError = -25204;
-        let shown = |err| FakeView {
+        let shown = |err, before| FakeView {
+            before,
             after: "❯ git status",
             ..fake(err)
         };
-        let view = shown(kAXErrorSuccess);
+        let view = shown(kAXErrorSuccess, "❯ ");
         let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
             panic!("a completed write fell back to keys");
         };
         assert!(outcome.verified);
         assert_eq!(outcome.delivered_chars, Some(10));
+        let view = shown(kAXErrorSuccess, "");
+        let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
+            panic!("a completed write fell back to keys");
+        };
+        assert!(!outcome.verified);
+        assert_eq!(outcome.delivered_chars, None);
         for err in [CANNOT_COMPLETE, kAXErrorFailure] {
-            let view = shown(err);
+            let view = shown(err, "❯ ");
             let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
                 panic!("error {err} fell back to keys");
             };
@@ -2555,6 +2571,21 @@ mod tests {
             "git status"
         ));
         assert!(!ax_value_insert_landed(None, None, "git status"));
+        assert!(!ax_value_insert_landed(
+            Some(""),
+            Some("❯ git status"),
+            "git status"
+        ));
+        assert!(!ax_value_insert_landed(
+            Some("❯ git status\n❯ "),
+            Some("❯ git status\n❯ ls"),
+            "git status"
+        ));
+        assert!(ax_value_insert_landed(
+            Some("❯ git status\n❯ "),
+            Some("❯ git status\n❯ git status"),
+            "git status"
+        ));
     }
 
     #[test]

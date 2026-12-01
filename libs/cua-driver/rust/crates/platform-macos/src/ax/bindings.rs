@@ -1168,6 +1168,45 @@ fn remote_token_bytes(pid: i32, element_id: u64) -> [u8; 20] {
     token
 }
 
+/// Sets `element`'s AX messaging timeout to the time left before `deadline`,
+/// at most `ceiling` seconds when given. Returns false, leaving the timeout
+/// alone, once the deadline has passed.
+///
+/// # Safety
+///
+/// `element` must be a valid AX element.
+unsafe fn cap_messaging_timeout(
+    element: AXUIElementRef,
+    deadline: std::time::Instant,
+    ceiling: Option<f32>,
+) -> bool {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return false;
+    }
+    let seconds = left.as_secs_f32();
+    AXUIElementSetMessagingTimeout(element, ceiling.map_or(seconds, |c| seconds.min(c)));
+    true
+}
+
+/// Whether `element` is an `AXWindow` whose CGWindowID is `window_id`, with
+/// each of the two reads capped to the time left before `deadline`.
+///
+/// # Safety
+///
+/// `element` must be a valid AX element.
+unsafe fn is_window_with_id(
+    element: AXUIElementRef,
+    window_id: u32,
+    deadline: std::time::Instant,
+    ceiling: Option<f32>,
+) -> bool {
+    cap_messaging_timeout(element, deadline, ceiling)
+        && copy_string_attr(element, "AXRole").as_deref() == Some("AXWindow")
+        && cap_messaging_timeout(element, deadline, ceiling)
+        && ax_get_window_id(element) == Some(window_id)
+}
+
 /// Find the `AXWindow` element for `window_id` when `AXWindows` omits it —
 /// macOS drops windows on other Spaces from that list. Probes the app's AX
 /// element ids through `_AXUIElementCreateWithRemoteToken` and returns only an
@@ -1193,10 +1232,12 @@ pub unsafe fn copy_ax_window_by_remote_token(
         if element.is_null() {
             continue;
         }
-        AXUIElementSetMessagingTimeout(element, REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS);
-        if copy_string_attr(element, "AXRole").as_deref() == Some("AXWindow")
-            && ax_get_window_id(element) == Some(window_id)
-        {
+        if is_window_with_id(
+            element,
+            window_id,
+            deadline,
+            Some(REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS),
+        ) {
             // The snapshot walk reads the whole subtree through this element;
             // restore the system default so slow apps are not cut off at the
             // probe's per-candidate timeout (issue #4082).
@@ -1295,14 +1336,7 @@ unsafe fn copy_app_window_by_attribute(
     window_id: u32,
     deadline: std::time::Instant,
 ) -> Option<AXUIElementRef> {
-    let within_deadline = |element: AXUIElementRef| {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            return false;
-        }
-        AXUIElementSetMessagingTimeout(element, left.as_secs_f32());
-        true
-    };
+    let within_deadline = |element: AXUIElementRef| cap_messaging_timeout(element, deadline, None);
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
         return None;
@@ -1329,11 +1363,7 @@ unsafe fn copy_app_window_by_attribute(
         .chain(std::iter::once_with(focused_element_window));
     let found = first_matching_window(
         candidates,
-        |&window| {
-            within_deadline(window)
-                && copy_string_attr(window, "AXRole").as_deref() == Some("AXWindow")
-                && ax_get_window_id(window) == Some(window_id)
-        },
+        |&window| is_window_with_id(window, window_id, deadline, None),
         |window| CFRelease(window as CFTypeRef),
     );
     CFRelease(app as CFTypeRef);

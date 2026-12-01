@@ -998,6 +998,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 std::thread::spawn(move || {
                     let deadline = std::time::Instant::now() + ISOLATED_LAUNCH_GUARD_WINDOW;
                     let came_forward = std::sync::atomic::AtomicBool::new(false);
+                    let launch_watch = watch.clone();
                     std::thread::scope(|s| {
                         s.spawn(|| {
                             watch_self_activation(
@@ -1011,10 +1012,14 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                         while !guard_stop.load(std::sync::atomic::Ordering::SeqCst)
                             && std::time::Instant::now() < deadline
                         {
-                            // Once the user puts a third app in front, the
-                            // prior app is no longer the one to restore.
-                            if crate::input::skylight::front_process_pid()
-                                .is_some_and(|front| front != prior && front != child_pid)
+                            // One-shot: once the driver activates an app or the
+                            // watch leaves a change alone, or the user puts a
+                            // third app in front, the prior app is no longer
+                            // the one to restore.
+                            if !launch_watch.epoch().is_current()
+                                || launch_watch.has_left()
+                                || crate::input::skylight::front_process_pid()
+                                    .is_some_and(|front| front != prior && front != child_pid)
                             {
                                 break;
                             }

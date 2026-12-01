@@ -110,3 +110,6 @@ try {
         Remove-Item -LiteralPath $root -Recurse -Force
     }
 }
+
+# The refusal cases leave $LASTEXITCODE at 1; the step passes only on reaching here.
+exit 0

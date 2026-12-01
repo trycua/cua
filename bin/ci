@@ -878,6 +878,10 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
         add(Check("read-overlap-tests", "action and read overlap example tests",
                   "python3 -m unittest discover -s libs/cua-driver/examples/action-read-overlap -p 'test_*.py' -q",
                   ci=(("ci-test-scripts.yml", "python3 -m unittest discover -s libs/cua-driver/examples/action-read-overlap"),)))
+    if changes.touches(r"^libs/cua-driver/examples/website-task-tools/"):
+        add(Check("website-task-tools-tests", "website task tools example tests",
+                  "python3 -m unittest discover -s libs/cua-driver/examples/website-task-tools -p 'test_*.py' -q",
+                  ci=(("ci-test-scripts.yml", "python3 -m unittest discover -s libs/cua-driver/examples/website-task-tools"),)))
     if changes.touches(r"^\.github/scripts/"):
         add(Check("gh-scripts-tests", ".github/scripts tests",
                   "cd .github/scripts && uv run --no-project -q --with pytest --with cryptography --with jsonschema --with pyyaml --with toml pytest tests/ -q",

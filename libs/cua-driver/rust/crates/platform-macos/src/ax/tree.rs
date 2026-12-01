@@ -608,6 +608,13 @@ pub fn walk_subtree_budgeted(
                     true,
                 );
             });
+            // The root itself was never admitted: publishing would replace the
+            // caller's snapshot with one that holds none of the subtree.
+            if budget.outcome().nodes_visited == 0 {
+                release_all(top_level);
+                CFRelease(app_elem as CFTypeRef);
+                return Err(SubtreeWalkError::RootCheckTimedOut);
+            }
         } else {
             with_menubar_included(false, || {
                 walk_element(
@@ -627,11 +634,23 @@ pub fn walk_subtree_budgeted(
                     true,
                 );
             });
+            // The root itself was never admitted: publishing would replace the
+            // caller's snapshot with one that holds none of the subtree.
+            if budget.outcome().nodes_visited == 0 {
+                release_all(top_level);
+                CFRelease(app_elem as CFTypeRef);
+                return Err(SubtreeWalkError::RootCheckTimedOut);
+            }
 
             // The window row goes above the subtree, read after it so the
             // root gets the budget first.
+            // Its title, identifier and frame are optional and are not read
+            // once the budget is spent.
             if let Some(win_elem) = matched_win {
-                let win_title = copy_string_attr(win_elem, "AXTitle")
+                let read_header = !budget.expired();
+                let win_title = read_header
+                    .then(|| copy_string_attr(win_elem, "AXTitle"))
+                    .flatten()
                     .map(|t| t.trim().to_owned())
                     .filter(|t| !t.is_empty());
                 let win_node = AXNode {
@@ -642,14 +661,16 @@ pub fn walk_subtree_budgeted(
                     description: None,
                     placeholder: None,
                     subrole: None,
-                    identifier: copy_string_attr(win_elem, "AXIdentifier"),
+                    identifier: read_header
+                        .then(|| copy_string_attr(win_elem, "AXIdentifier"))
+                        .flatten(),
                     help: None,
                     actions: vec![],
                     custom_actions: vec![],
                     element_ptr: win_elem as usize,
                     depth: 0,
                     parent_element_index: None,
-                    frame: element_screen_rect(win_elem),
+                    frame: read_header.then(|| element_screen_rect(win_elem)).flatten(),
                     value_state: None,
                     value_description: None,
                     min_value: None,
@@ -659,6 +680,9 @@ pub fn walk_subtree_budgeted(
                     url: None,
                     in_web_content: false,
                 };
+                if !read_header {
+                    budget.stop_for_timeout();
+                }
                 lines.insert(0, (0, format_node_line(&win_node)));
                 nodes.insert(0, win_node);
             }
@@ -788,11 +812,6 @@ pub fn walk_subtree_budgeted(
         CFRelease(app_elem as CFTypeRef);
 
         let walk = budget.outcome();
-        // The root itself was never admitted: publishing would replace the
-        // caller's snapshot with one that holds none of the subtree.
-        if walk.nodes_visited == 0 {
-            return Err(SubtreeWalkError::RootCheckTimedOut);
-        }
         prune_echo_text_rows(&mut lines);
         let raw_markdown = render_lines(&lines);
         let mut tree_markdown = if let Some(q) = query {
@@ -1194,7 +1213,15 @@ unsafe fn children_within_budget(
         budget.stop_for_timeout();
         return Vec::new();
     }
-    copy_children(element)
+    let children = copy_children(element);
+    // A fetch that ran past the deadline may be cut short; drop it rather
+    // than report partial context as complete.
+    if budget.expired() {
+        budget.stop_for_timeout();
+        release_all(children);
+        return Vec::new();
+    }
+    children
 }
 
 /// Longest `AXParent` chain [`root_placement`] follows before giving up.

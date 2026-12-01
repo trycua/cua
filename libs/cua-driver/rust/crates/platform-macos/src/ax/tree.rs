@@ -1744,7 +1744,15 @@ unsafe fn walk_element(
         return;
     }
 
-    let children = attrs.children();
+    // A node read attribute by attribute fetches its children with a
+    // request of its own; once the budget is spent (the sheet or popover
+    // subrole read above may have spent it), that request is not started.
+    let children = if matches!(attrs, NodeAttributes::Single(_)) && budget.expired() {
+        budget.stop_for_timeout();
+        Vec::new()
+    } else {
+        attrs.children()
+    };
     drop(attrs);
     let shares = SiblingShares::reserve(budget, in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {

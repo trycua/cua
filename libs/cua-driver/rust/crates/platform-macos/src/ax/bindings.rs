@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Raw FFI bindings to the macOS Accessibility API (AXUIElement).
 //!
 //! We call the C-level AX API directly rather than using a crate wrapper,
@@ -12,7 +15,7 @@
 
 use core_foundation::{
     array::CFArrayRef,
-    base::{CFRelease, CFRetain, CFTypeID, CFTypeRef},
+    base::{CFIndex, CFRelease, CFRetain, CFTypeID, CFTypeRef},
     string::CFStringRef,
 };
 use std::os::raw::{c_int, c_void};
@@ -28,11 +31,20 @@ pub type AXUIElementRef = *mut __AXUIElement;
 pub type AXError = c_int;
 pub const kAXErrorSuccess: AXError = 0;
 pub const kAXErrorFailure: AXError = -25200;
+pub const kAXErrorIllegalArgument: AXError = -25201;
 pub const kAXErrorInvalidUIElement: AXError = -25202;
+pub const kAXErrorInvalidUIElementObserver: AXError = -25203;
+pub const kAXErrorCannotComplete: AXError = -25204;
 pub const kAXErrorAttributeUnsupported: AXError = -25205;
 pub const kAXErrorActionUnsupported: AXError = -25206;
-pub const kAXErrorNoValue: AXError = -25212;
+pub const kAXErrorNotificationUnsupported: AXError = -25207;
+pub const kAXErrorNotImplemented: AXError = -25208;
+pub const kAXErrorNotificationAlreadyRegistered: AXError = -25209;
+pub const kAXErrorNotificationNotRegistered: AXError = -25210;
 pub const kAXErrorAPIDisabled: AXError = -25211;
+pub const kAXErrorNoValue: AXError = -25212;
+pub const kAXErrorParameterizedAttributeUnsupported: AXError = -25213;
+pub const kAXErrorNotEnoughPrecision: AXError = -25214;
 
 // ── AXValue opaque type ──────────────────────────────────────────────────────
 
@@ -55,6 +67,13 @@ extern "C" {
         element: AXUIElementRef,
         attribute: CFStringRef,
         value: *mut CFTypeRef,
+    ) -> AXError;
+    pub fn AXUIElementCopyAttributeValues(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        index: CFIndex,
+        max_values: CFIndex,
+        values: *mut CFArrayRef,
     ) -> AXError;
     pub fn AXUIElementCopyAttributeNames(
         element: AXUIElementRef,
@@ -306,7 +325,7 @@ pub struct StringishAttrValue {
 }
 
 /// Convert a borrowed CF value without taking ownership of it.
-unsafe fn coerce_stringish_value(value: CFTypeRef) -> Option<StringishAttrValue> {
+pub(crate) unsafe fn coerce_stringish_value(value: CFTypeRef) -> Option<StringishAttrValue> {
     use core_foundation::boolean::CFBoolean;
     use core_foundation::number::CFNumber;
     let type_id = core_foundation::base::CFGetTypeID(value);
@@ -531,12 +550,14 @@ pub unsafe fn focused_element_of_pid(pid: i32) -> Option<AXUIElementRef> {
     Some(value as AXUIElementRef)
 }
 
-/// Return the CGWindowID of the application's focused AX window.
+/// The application's focused AX window, as the ids it answers to: a focused
+/// sheet (Finder's Go to Folder, a Save sheet) is both itself and the window
+/// it is attached to, because keys addressed to that window go to the sheet.
 ///
 /// This is a narrow read-only proof used before global keyboard delivery: an
 /// already focused exact window must not be re-activated, because doing so can
 /// make a focus-proxy renderer drop its current key target.
-pub fn focused_window_id_of_pid(pid: i32) -> Option<u32> {
+pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindowId> {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -545,7 +566,7 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<u32> {
         let window = copy_element_attr(app, "AXFocusedWindow");
         CFRelease(app as CFTypeRef);
         let window = window?;
-        let window_id = ax_get_window_id(window);
+        let window_id = super::exact_target::owning_window_id(window);
         CFRelease(window as CFTypeRef);
         window_id
     }
@@ -560,7 +581,29 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<u32> {
 /// the alternative, is only a request under cooperative activation; Chromium
 /// keeps its window above it, and when it is honoured the user's app gets a
 /// fresh `didBecomeActive`.
+///
+/// When `pid` is this process, the raise runs on the AppKit main queue.
 pub fn raise_focused_window_of_pid(pid: i32) -> bool {
+    raise_focused_window_of_pid_if(pid, || true)
+}
+
+/// [`raise_focused_window_of_pid`], raising only if `proceed` still holds
+/// once the window is found, right before `AXRaise`.
+pub fn raise_focused_window_of_pid_if(
+    pid: i32,
+    proceed: impl Fn() -> bool + Send + 'static,
+) -> bool {
+    super::main_thread::run_ax_mutation(pid, OWN_WINDOW_RAISE_TIMEOUT, move || {
+        raise_focused_window_of_pid_here(pid, &proceed)
+    })
+    .unwrap_or(false)
+}
+
+/// Bound on waiting for the main queue to raise one of this process's own
+/// windows; a stalled main thread must not hang the calling worker.
+const OWN_WINDOW_RAISE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn raise_focused_window_of_pid_here(pid: i32, proceed: &dyn Fn() -> bool) -> bool {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -575,7 +618,7 @@ pub fn raise_focused_window_of_pid(pid: i32) -> bool {
             return false;
         };
         AXUIElementSetMessagingTimeout(window, 0.25);
-        let raised = perform_action(window, "AXRaise") == kAXErrorSuccess;
+        let raised = proceed() && perform_action(window, "AXRaise") == kAXErrorSuccess;
         CFRelease(window as CFTypeRef);
         raised
     }
@@ -586,7 +629,16 @@ pub fn raise_focused_window_of_pid(pid: i32) -> bool {
 /// is what moves the key window between siblings; a front-process change on
 /// its own leaves AppKit's key window where it was. No other window of the
 /// process is addressed.
+///
+/// When `pid` is this process, the raise runs on the AppKit main queue.
 pub fn raise_exact_window_of_pid(pid: i32, window_id: u32) -> bool {
+    super::main_thread::run_ax_mutation(pid, OWN_WINDOW_RAISE_TIMEOUT, move || {
+        raise_exact_window_of_pid_here(pid, window_id)
+    })
+    .unwrap_or(false)
+}
+
+fn raise_exact_window_of_pid_here(pid: i32, window_id: u32) -> bool {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -634,26 +686,117 @@ pub fn focused_element_window_id_of_pid(pid: i32) -> Option<u32> {
     }
 }
 
+/// Whether `pid`'s keyboard focus is in an inline editor of `target`: a text
+/// field drawn in its own WindowServer window whose parent is `target`.
+/// Finder's rename field is one: its AX parent is the application (it has no
+/// `AXWindow`), so only WindowServer's parent record ties it to the window.
+pub fn inline_editor_open(pid: i32, target: u32) -> bool {
+    let (role, window) = focused_role_and_window(pid);
+    is_inline_editor(
+        role.as_deref(),
+        window,
+        target,
+        crate::input::skylight::window_parent_id,
+    )
+}
+
+/// The role and own WindowServer window of `pid`'s focused element.
+fn focused_role_and_window(pid: i32) -> (Option<String>, Option<u32>) {
+    // Short reads: a busy app must not stretch foreground delivery.
+    const READ_TIMEOUT_SECONDS: f32 = 0.2;
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return (None, None);
+        }
+        AXUIElementSetMessagingTimeout(app, READ_TIMEOUT_SECONDS);
+        let element = copy_element_attr(app, "AXFocusedUIElement");
+        CFRelease(app as CFTypeRef);
+        let Some(element) = element else {
+            return (None, None);
+        };
+        AXUIElementSetMessagingTimeout(element, READ_TIMEOUT_SECONDS);
+        let role = copy_string_attr(element, "AXRole");
+        let window = ax_get_window_id(element);
+        CFRelease(element as CFTypeRef);
+        (role, window)
+    }
+}
+
+/// [`inline_editor_open`]'s decision, with an injectable WindowServer parent
+/// lookup.
+fn is_inline_editor(
+    role: Option<&str>,
+    window: Option<u32>,
+    target: u32,
+    parent_of: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    role == Some("AXTextField")
+        && window.is_some_and(|window| window != target && parent_of(window) == Some(target))
+}
+
 /// Get the children of an AX element.
 ///
 /// # Safety
 ///
 /// `element` must be valid, and the caller must release every returned element.
 pub unsafe fn copy_children(element: AXUIElementRef) -> Vec<AXUIElementRef> {
+    copy_children_checked(element).unwrap_or_default()
+}
+
+/// Copy children while preserving read failures for mutation admission.
+///
+/// # Safety
+/// `element` must be valid; release every element in a successful result.
+pub unsafe fn copy_children_checked(
+    element: AXUIElementRef,
+) -> Result<Vec<AXUIElementRef>, AXError> {
     let attr = CFStr::new("AXChildren");
     let mut value: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
     if err != kAXErrorSuccess || value.is_null() {
+        return Err(if err == kAXErrorSuccess {
+            kAXErrorFailure
+        } else {
+            err
+        });
+    }
+    retained_elements(value)
+}
+
+/// Get at most the first `max` children of an AX element. Only those are
+/// read from the application.
+///
+/// # Safety
+///
+/// `element` must be valid, and the caller must release every returned element.
+pub unsafe fn copy_children_limited(element: AXUIElementRef, max: usize) -> Vec<AXUIElementRef> {
+    let attr = CFStr::new("AXChildren");
+    let mut value: CFArrayRef = std::ptr::null();
+    let err = AXUIElementCopyAttributeValues(
+        element,
+        attr.as_concrete_TypeRef(),
+        0,
+        CFIndex::try_from(max).unwrap_or(CFIndex::MAX),
+        &mut value,
+    );
+    if err != kAXErrorSuccess || value.is_null() {
         return vec![];
     }
+    retained_elements(value as CFTypeRef).unwrap_or_default()
+}
+
+/// The AX elements of a +1 `CFArray`, each retained for the caller. Consumes
+/// `value`; anything else is released and is an error.
+unsafe fn retained_elements(value: CFTypeRef) -> Result<Vec<AXUIElementRef>, AXError> {
     let cf_array_type_id = CFArray::<CFTypeRef>::type_id();
     if core_foundation::base::CFGetTypeID(value) != cf_array_type_id {
         CFRelease(value);
-        return vec![];
+        return Err(kAXErrorFailure);
     }
     let arr = CFArray::<CFTypeRef>::wrap_under_create_rule(value as _);
     let ax_type_id = AXUIElementGetTypeID();
-    (0..arr.len())
+    Ok((0..arr.len())
         .filter_map(|i| {
             let item = *arr.get(i)?;
             if core_foundation::base::CFGetTypeID(item) == ax_type_id {
@@ -664,7 +807,7 @@ pub unsafe fn copy_children(element: AXUIElementRef) -> Vec<AXUIElementRef> {
                 None
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Copy an AX element-valued attribute. The returned element is retained and
@@ -688,6 +831,37 @@ pub unsafe fn copy_element_attr(
         return None;
     }
     Some(value as AXUIElementRef)
+}
+
+/// Whether `element` answers a read of `attr_name` with no value or as
+/// unsupported. A failed read is not an absence.
+///
+/// # Safety
+///
+/// `element` must be a valid `AXUIElementRef`.
+pub unsafe fn attr_is_absent(element: AXUIElementRef, attr_name: &str) -> bool {
+    let attr = CFStr::new(attr_name);
+    let mut value: CFTypeRef = std::ptr::null();
+    let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
+    if !value.is_null() {
+        CFRelease(value);
+    }
+    err == kAXErrorNoValue || err == kAXErrorAttributeUnsupported
+}
+
+/// Whether `element` no longer exists: a read answers `kAXErrorInvalidUIElement`.
+///
+/// # Safety
+///
+/// `element` must be a valid (retained) `AXUIElementRef`.
+pub unsafe fn element_destroyed(element: AXUIElementRef) -> bool {
+    let attr = CFStr::new("AXRole");
+    let mut value: CFTypeRef = std::ptr::null();
+    let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
+    if !value.is_null() {
+        CFRelease(value);
+    }
+    err == kAXErrorInvalidUIElement
 }
 
 /// Perform an AX action using a string attribute name.
@@ -790,6 +964,13 @@ pub unsafe fn set_bool_attr_true(element: AXUIElementRef, attr_name: &str) -> AX
 pub enum AccessibilityOptIn {
     ManualAccessibility,
     EnhancedUserInterface,
+    /// `AXManualAccessibility` is unsupported and the app is neither Chromium
+    /// nor Electron: nothing was written, and nothing needs enabling.
+    NotNeeded,
+    /// The app rejected the `AXEnhancedUserInterface` write, yet reads it back as set.
+    Deferred,
+    /// The app rejected both attributes.
+    Refused,
     NotAccepted,
 }
 
@@ -799,13 +980,31 @@ pub enum AccessibilityOptIn {
 /// `AXManualAccessibility` is the modern opt-in with no screen-reader side
 /// effects; `AXEnhancedUserInterface` is the legacy fallback some Electron
 /// builds expose instead (the modern attribute returns
-/// `kAXErrorAttributeUnsupported` on those builds).
+/// `kAXErrorAttributeUnsupported` on those builds). Native AppKit and Catalyst
+/// apps also accept the legacy attribute and switch into screen-reader mode
+/// for the rest of their life, so it is written only when
+/// `is_chromium_family` says the app is Chromium or Electron.
 ///
 /// # Safety
 ///
 /// `app_element` must be a valid, live application `AXUIElementRef`.
-pub unsafe fn enable_chromium_accessibility(app_element: AXUIElementRef) -> AccessibilityOptIn {
-    let manual = set_bool_attr_true(app_element, "AXManualAccessibility");
+pub unsafe fn enable_chromium_accessibility(
+    app_element: AXUIElementRef,
+    is_chromium_family: impl FnOnce() -> bool,
+) -> AccessibilityOptIn {
+    choose_accessibility_opt_in(
+        |attr| set_bool_attr_true(app_element, attr),
+        is_chromium_family,
+        |attr| copy_bool_attr(app_element, attr) == Some(true),
+    )
+}
+
+fn choose_accessibility_opt_in(
+    mut set_true: impl FnMut(&str) -> AXError,
+    is_chromium_family: impl FnOnce() -> bool,
+    reads_true: impl FnOnce(&str) -> bool,
+) -> AccessibilityOptIn {
+    let manual = set_true("AXManualAccessibility");
     if manual == kAXErrorSuccess {
         return AccessibilityOptIn::ManualAccessibility;
     }
@@ -815,10 +1014,15 @@ pub unsafe fn enable_chromium_accessibility(app_element: AXUIElementRef) -> Acce
         // fallback, and don't claim enablement happened.
         return AccessibilityOptIn::NotAccepted;
     }
-    if set_bool_attr_true(app_element, "AXEnhancedUserInterface") == kAXErrorSuccess {
+    if !is_chromium_family() {
+        return AccessibilityOptIn::NotNeeded;
+    }
+    if set_true("AXEnhancedUserInterface") == kAXErrorSuccess {
         AccessibilityOptIn::EnhancedUserInterface
+    } else if reads_true("AXEnhancedUserInterface") {
+        AccessibilityOptIn::Deferred
     } else {
-        AccessibilityOptIn::NotAccepted
+        AccessibilityOptIn::Refused
     }
 }
 
@@ -846,20 +1050,32 @@ pub unsafe fn ax_get_window_id(element: AXUIElementRef) -> Option<u32> {
 ///
 /// `element` must be valid, and the caller must release every returned element.
 pub unsafe fn copy_ax_windows(element: AXUIElementRef) -> Vec<AXUIElementRef> {
+    copy_ax_windows_or_error(element).unwrap_or_default()
+}
+
+/// # Safety
+///
+/// `element` must be valid, and the caller must release every returned element.
+pub unsafe fn copy_ax_windows_or_error(
+    element: AXUIElementRef,
+) -> Result<Vec<AXUIElementRef>, AXError> {
     let attr = CFStr::new("AXWindows");
     let mut value: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
-    if err != kAXErrorSuccess || value.is_null() {
-        return vec![];
+    if err != kAXErrorSuccess {
+        return Err(err);
+    }
+    if value.is_null() {
+        return Ok(vec![]);
     }
     let cf_array_type_id = CFArray::<CFTypeRef>::type_id();
     if core_foundation::base::CFGetTypeID(value) != cf_array_type_id {
         CFRelease(value);
-        return vec![];
+        return Ok(vec![]);
     }
     let arr = CFArray::<CFTypeRef>::wrap_under_create_rule(value as _);
     let ax_type_id = AXUIElementGetTypeID();
-    (0..arr.len())
+    Ok((0..arr.len())
         .filter_map(|i| {
             let item = *arr.get(i)?;
             if core_foundation::base::CFGetTypeID(item) == ax_type_id {
@@ -869,7 +1085,28 @@ pub unsafe fn copy_ax_windows(element: AXUIElementRef) -> Vec<AXUIElementRef> {
                 None
             }
         })
-        .collect()
+        .collect())
+}
+
+pub fn ax_error_name(error: AXError) -> &'static str {
+    match error {
+        kAXErrorFailure => "kAXErrorFailure",
+        kAXErrorIllegalArgument => "kAXErrorIllegalArgument",
+        kAXErrorInvalidUIElement => "kAXErrorInvalidUIElement",
+        kAXErrorInvalidUIElementObserver => "kAXErrorInvalidUIElementObserver",
+        kAXErrorCannotComplete => "kAXErrorCannotComplete",
+        kAXErrorAttributeUnsupported => "kAXErrorAttributeUnsupported",
+        kAXErrorActionUnsupported => "kAXErrorActionUnsupported",
+        kAXErrorNotificationUnsupported => "kAXErrorNotificationUnsupported",
+        kAXErrorNotImplemented => "kAXErrorNotImplemented",
+        kAXErrorNotificationAlreadyRegistered => "kAXErrorNotificationAlreadyRegistered",
+        kAXErrorNotificationNotRegistered => "kAXErrorNotificationNotRegistered",
+        kAXErrorAPIDisabled => "kAXErrorAPIDisabled",
+        kAXErrorNoValue => "kAXErrorNoValue",
+        kAXErrorParameterizedAttributeUnsupported => "kAXErrorParameterizedAttributeUnsupported",
+        kAXErrorNotEnoughPrecision => "kAXErrorNotEnoughPrecision",
+        _ => "unknown AXError",
+    }
 }
 
 /// CGWindowIDs of `pid`'s `AXWindows`, or `None` when that list cannot be
@@ -922,8 +1159,9 @@ const AX_WINDOW_IDS_TIMEOUT_SECONDS: f32 = 0.25;
 /// main window is id 42); alt-tab-macos probes the same order of magnitude.
 const MAX_REMOTE_TOKEN_ELEMENT_ID: u64 = 2_000;
 
-/// Wall-clock ceiling for one remote-token probe, so an unresponsive app
-/// cannot stall a snapshot or an action decision.
+/// Wall-clock ceiling for finding an off-Space window, shared by the attribute
+/// lookup and the remote-token probe, so an unresponsive app cannot stall a
+/// snapshot or an action decision.
 const REMOTE_TOKEN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Per-candidate AX messaging timeout during the probe, in seconds.
@@ -939,6 +1177,45 @@ fn remote_token_bytes(pid: i32, element_id: u64) -> [u8; 20] {
     token
 }
 
+/// Sets `element`'s AX messaging timeout to the time left before `deadline`,
+/// at most `ceiling` seconds when given. Returns false, leaving the timeout
+/// alone, once the deadline has passed.
+///
+/// # Safety
+///
+/// `element` must be a valid AX element.
+unsafe fn cap_messaging_timeout(
+    element: AXUIElementRef,
+    deadline: std::time::Instant,
+    ceiling: Option<f32>,
+) -> bool {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return false;
+    }
+    let seconds = left.as_secs_f32();
+    AXUIElementSetMessagingTimeout(element, ceiling.map_or(seconds, |c| seconds.min(c)));
+    true
+}
+
+/// Whether `element` is an `AXWindow` whose CGWindowID is `window_id`, with
+/// each of the two reads capped to the time left before `deadline`.
+///
+/// # Safety
+///
+/// `element` must be a valid AX element.
+unsafe fn is_window_with_id(
+    element: AXUIElementRef,
+    window_id: u32,
+    deadline: std::time::Instant,
+    ceiling: Option<f32>,
+) -> bool {
+    cap_messaging_timeout(element, deadline, ceiling)
+        && copy_string_attr(element, "AXRole").as_deref() == Some("AXWindow")
+        && cap_messaging_timeout(element, deadline, ceiling)
+        && ax_get_window_id(element) == Some(window_id)
+}
+
 /// Find the `AXWindow` element for `window_id` when `AXWindows` omits it —
 /// macOS drops windows on other Spaces from that list. Probes the app's AX
 /// element ids through `_AXUIElementCreateWithRemoteToken` and returns only an
@@ -949,10 +1226,13 @@ fn remote_token_bytes(pid: i32, element_id: u64) -> [u8; 20] {
 /// # Safety
 ///
 /// The caller must release any returned element exactly once with `CFRelease`.
-pub unsafe fn copy_ax_window_by_remote_token(pid: i32, window_id: u32) -> Option<AXUIElementRef> {
-    let started = std::time::Instant::now();
+pub unsafe fn copy_ax_window_by_remote_token(
+    pid: i32,
+    window_id: u32,
+    deadline: std::time::Instant,
+) -> Option<AXUIElementRef> {
     for element_id in 0..MAX_REMOTE_TOKEN_ELEMENT_ID {
-        if started.elapsed() > REMOTE_TOKEN_PROBE_DEADLINE {
+        if std::time::Instant::now() > deadline {
             return None;
         }
         let token =
@@ -961,10 +1241,12 @@ pub unsafe fn copy_ax_window_by_remote_token(pid: i32, window_id: u32) -> Option
         if element.is_null() {
             continue;
         }
-        AXUIElementSetMessagingTimeout(element, REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS);
-        if copy_string_attr(element, "AXRole").as_deref() == Some("AXWindow")
-            && ax_get_window_id(element) == Some(window_id)
-        {
+        if is_window_with_id(
+            element,
+            window_id,
+            deadline,
+            Some(REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS),
+        ) {
             // The snapshot walk reads the whole subtree through this element;
             // restore the system default so slow apps are not cut off at the
             // probe's per-candidate timeout (issue #4082).
@@ -1016,23 +1298,228 @@ pub unsafe fn copy_ax_windows_including(
     pid: i32,
     window_id: u32,
 ) -> Vec<AXUIElementRef> {
-    let mut windows = copy_ax_windows(app);
+    copy_ax_windows_including_or_error(app, pid, window_id).0
+}
+
+/// # Safety
+///
+/// `app` must be the valid application element of `pid`, and the caller must
+/// release every returned element.
+pub unsafe fn copy_ax_windows_including_or_error(
+    app: AXUIElementRef,
+    pid: i32,
+    window_id: u32,
+) -> (Vec<AXUIElementRef>, Option<AXError>) {
+    let (mut windows, error) = match copy_ax_windows_or_error(app) {
+        Ok(windows) => (windows, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     let listed = windows
         .iter()
         .any(|&window| ax_get_window_id(window) == Some(window_id));
     if should_probe_off_space_window(listed, || {
         crate::windows::window_space_view_by_id(window_id)
     }) {
-        windows.extend(copy_ax_window_by_remote_token(pid, window_id));
+        let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+        windows.extend(
+            copy_app_window_by_attribute(pid, window_id, deadline)
+                .or_else(|| copy_ax_window_by_remote_token(pid, window_id, deadline)),
+        );
     }
-    windows
+    (windows, error)
+}
+
+/// The app's focused window, main window, or focused element's window when
+/// it is `window_id`. AX keeps these for a window on another Space, so they
+/// find the usual target (the window the user last worked in) without the
+/// remote-token probe, whose id range and deadline a large app can exceed.
+/// It shares the probe's `deadline`: each read waits at most the time left,
+/// so an app that stops answering cannot hold the lookup past it. Returns a
+/// retained element the caller must release.
+///
+/// # Safety
+///
+/// The caller must release any returned element exactly once with `CFRelease`.
+unsafe fn copy_app_window_by_attribute(
+    pid: i32,
+    window_id: u32,
+    deadline: std::time::Instant,
+) -> Option<AXUIElementRef> {
+    let within_deadline = |element: AXUIElementRef| cap_messaging_timeout(element, deadline, None);
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        return None;
+    }
+    let read_app = |attribute: &str| {
+        if within_deadline(app) {
+            copy_element_attr(app, attribute)
+        } else {
+            None
+        }
+    };
+    let focused_element_window = || {
+        let element = read_app("AXFocusedUIElement")?;
+        let window = if within_deadline(element) {
+            copy_element_attr(element, "AXWindow")
+        } else {
+            None
+        };
+        CFRelease(element as CFTypeRef);
+        window
+    };
+    let candidates = std::iter::once_with(|| read_app("AXFocusedWindow"))
+        .chain(std::iter::once_with(|| read_app("AXMainWindow")))
+        .chain(std::iter::once_with(focused_element_window));
+    let found = first_matching_window(
+        candidates,
+        |&window| is_window_with_id(window, window_id, deadline, None),
+        |window| CFRelease(window as CFTypeRef),
+    );
+    CFRelease(app as CFTypeRef);
+    // The snapshot walk reads the whole subtree through this element; give it
+    // the system default timeout, as the remote-token probe does.
+    if let Some(window) = found {
+        AXUIElementSetMessagingTimeout(window, 0.0);
+    }
+    found
+}
+
+/// The first present candidate that `is_target` accepts, releasing every
+/// other one it reads. Later candidates are not read once one matches.
+fn first_matching_window<E>(
+    candidates: impl Iterator<Item = Option<E>>,
+    is_target: impl Fn(&E) -> bool,
+    release: impl Fn(E),
+) -> Option<E> {
+    for candidate in candidates.flatten() {
+        if is_target(&candidate) {
+            return Some(candidate);
+        }
+        release(candidate);
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::windows::WindowSpaceView;
     use core_foundation::{boolean::CFBoolean, number::CFNumber};
+
+    /// The lookup takes the first candidate that is the target, releases
+    /// every other one it read, and reads no further.
+    #[test]
+    fn the_first_matching_window_wins_and_the_rest_are_released() {
+        use std::cell::{Cell, RefCell};
+        let read = Cell::new(0);
+        let released = RefCell::new(Vec::new());
+        let candidates = [None, Some(7_u32), Some(42), Some(9)]
+            .into_iter()
+            .inspect(|_| {
+                read.set(read.get() + 1);
+            });
+        let found =
+            first_matching_window(candidates, |&w| w == 42, |w| released.borrow_mut().push(w));
+        assert_eq!(found, Some(42));
+        assert_eq!(*released.borrow(), [7]);
+        assert_eq!(read.get(), 3, "the candidate after the match is not read");
+        let released = RefCell::new(Vec::new());
+        let none = first_matching_window(
+            [Some(1_u32), None, Some(2)].into_iter(),
+            |&w| w == 42,
+            |w| released.borrow_mut().push(w),
+        );
+        assert_eq!(none, None);
+        assert_eq!(*released.borrow(), [1, 2]);
+    }
+
+    /// Window 70 is a child of window 7; 71 is a child of 70.
+    fn parent_of(window: u32) -> Option<u32> {
+        match window {
+            70 => Some(7),
+            71 => Some(70),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_focused_text_field_in_a_child_window_is_an_inline_editor() {
+        assert!(is_inline_editor(
+            Some("AXTextField"),
+            Some(70),
+            7,
+            parent_of
+        ));
+    }
+
+    #[test]
+    fn other_focus_is_not_an_inline_editor() {
+        // A field in the window itself (a toolbar search field), a button in
+        // the child, a field in another window's child, a field in an
+        // unrelated window, an unknown window, an unreadable role.
+        for (role, window) in [
+            (Some("AXTextField"), Some(7)),
+            (Some("AXButton"), Some(70)),
+            (Some("AXTextField"), Some(71)),
+            (Some("AXTextField"), Some(80)),
+            (Some("AXTextField"), None),
+            (None, Some(70)),
+        ] {
+            assert!(!is_inline_editor(role, window, 7, parent_of));
+        }
+        // The parent lookup failed.
+        assert!(!is_inline_editor(Some("AXTextField"), Some(70), 7, |_| {
+            None
+        }));
+    }
+
+    /// The legacy attribute is written only to Chromium or Electron apps.
+    #[test]
+    fn enhanced_user_interface_is_written_only_for_chromium_family_apps() {
+        let run = |manual: AXError, chromium: bool| {
+            let mut written = Vec::new();
+            let opt_in = choose_accessibility_opt_in(
+                |attr| {
+                    written.push(attr.to_string());
+                    if attr == "AXManualAccessibility" {
+                        manual
+                    } else {
+                        kAXErrorSuccess
+                    }
+                },
+                || chromium,
+                |_| false,
+            );
+            (opt_in, written)
+        };
+        let manual_only = vec!["AXManualAccessibility".to_string()];
+        // A native app (TextEdit, Calculator, Stocks) rejects the modern
+        // attribute and must not get the legacy one.
+        assert_eq!(
+            run(kAXErrorAttributeUnsupported, false),
+            (AccessibilityOptIn::NotNeeded, manual_only.clone())
+        );
+        // An Electron build without the modern attribute keeps the fallback.
+        assert_eq!(
+            run(kAXErrorAttributeUnsupported, true),
+            (
+                AccessibilityOptIn::EnhancedUserInterface,
+                vec![
+                    "AXManualAccessibility".to_string(),
+                    "AXEnhancedUserInterface".to_string()
+                ]
+            )
+        );
+        assert_eq!(
+            run(kAXErrorSuccess, false),
+            (AccessibilityOptIn::ManualAccessibility, manual_only.clone())
+        );
+        assert_eq!(
+            run(kAXErrorFailure, true),
+            (AccessibilityOptIn::NotAccepted, manual_only)
+        );
+    }
 
     #[test]
     fn remote_token_layout_is_pid_zero_coco_element_id() {

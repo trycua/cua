@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 use async_trait::async_trait;
 use cua_driver_contract::ScrollInput;
 use cua_driver_core::{
@@ -8,6 +11,8 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::routes::LinuxPointer as _;
+
 use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
     desktop_to_window_local, explicit_keyboard_cursor_target, foreground_budget,
@@ -17,9 +22,9 @@ use super::impl_::{
     keyboard_window_center, named_session_cursor_key, prove_token_element, resolve_cursor_key,
     resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
     spawn_blocking_bounded, spawn_isolated_hyprland, stale_observed_element,
-    unavailable_chromium_background, unavailable_gtk_pointer_background,
-    unavailable_wayland_focused_input_background, unavailable_webkit_background,
-    window_local_to_screen, window_screen_center, ToolState,
+    synthetic_pointer_is_dropped, unavailable_chromium_background,
+    unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
+    unavailable_webkit_background, window_local_to_screen, window_screen_center, ToolState,
 };
 
 /// Wheel detents for a compositor scroll: one per line. On niri a page is
@@ -259,7 +264,7 @@ impl Tool for ScrollTool {
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
                     "x":{"type":"number","description":"Window-local screenshot-pixel X of the scroll target. Pass with y and without element_token."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y of the scroll target. Pass with x and without element_token."},
-                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates. Default \"window\"."},
+                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\"). Default \"window\"."},
                     "coordinate_frame": coordinate_frame_schema(),
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
@@ -289,7 +294,7 @@ impl Tool for ScrollTool {
                 crate::wayland::niri::is_session(),
             );
             let display = direction.clone();
-            let wayland = crate::wayland::wayland_input_enabled();
+            let wayland = crate::wayland::is_wayland();
             let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
                 Ok(space) => space,
@@ -310,11 +315,13 @@ impl Tool for ScrollTool {
                 "desktop scroll",
                 foreground_budget(ticks as usize),
                 move || {
-                    if wayland {
-                        crate::wayland::scroll_desktop(&space, x, y, &direction, ticks)
-                    } else {
-                        crate::input::send_scroll_xtest_desktop(x, y, &direction, amount)
-                    }
+                    crate::routes::routes().scroll_desktop(
+                        &space,
+                        (x, y),
+                        &direction,
+                        ticks,
+                        amount,
+                    )
                 },
             )
             .await;
@@ -492,7 +499,7 @@ impl Tool for ScrollTool {
             // event at the resolved element instead of reporting a silent
             // success. Other AX targets keep their semantic route before any
             // coordinate-based compositor fallback.
-            if !(crate::wayland::wayland_input_enabled() && is_webkitgtk_embedder(pid)) {
+            if !(crate::wayland::is_wayland() && is_webkitgtk_embedder(pid)) {
                 let direction_for_ax = direction.clone();
                 let ax_result = tokio::task::spawn_blocking(move || {
                     crate::atspi::scroll_token(pid, &element, &direction_for_ax, amount, by)
@@ -615,7 +622,7 @@ impl Tool for ScrollTool {
             };
         }
 
-        if crate::wayland::wayland_input_enabled() {
+        if crate::wayland::is_wayland() {
             if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, false) {
                 return refusal;
             }
@@ -659,7 +666,7 @@ impl Tool for ScrollTool {
                     crate::interaction::with_target_foreground(
                         pid,
                         xid,
-                        crate::interaction::pointer_gesture_restore(),
+                        crate::interaction::session_policy().gesture,
                         || {
                             crate::wayland::scroll_at(
                                 xid,
@@ -684,7 +691,7 @@ impl Tool for ScrollTool {
         if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
             return refusal;
         }
-        if let Some(refusal) = unavailable_gtk_pointer_background(pid, delivery) {
+        if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
             return refusal;
         }
 
@@ -737,11 +744,11 @@ impl Tool for ScrollTool {
             "scroll",
             foreground_budget(amount_u32 as usize),
             move || -> anyhow::Result<()> {
-                if crate::wayland::wayland_input_enabled() {
+                if crate::wayland::is_wayland() {
                     return crate::interaction::with_target_foreground(
                         pid,
                         xid,
-                        crate::interaction::pointer_gesture_restore(),
+                        crate::interaction::session_policy().gesture,
                         || crate::wayland::scroll(xid, &direction_for_wayland, amount_u32),
                     );
                 }
@@ -780,6 +787,15 @@ impl Tool for ScrollTool {
                                 Err(error) if crate::input::is_uinput_unavailable(&error) => {
                                     return Err(error)
                                 }
+                                // GTK, Qt and VCL drop the synthetic Button4-7
+                                // fallback: report the failed wheel instead of
+                                // a scroll that moved nothing (#7369).
+                                Err(error) if synthetic_pointer_is_dropped(pid) => {
+                                    return Err(error.context(
+                                        "the agent pointer's wheel was not delivered, and this \
+                                         app drops synthetic wheel events",
+                                    ))
+                                }
                                 Err(e) => tracing::warn!("MPX scroll fell back to XSendEvent: {e}"),
                             }
                         }
@@ -802,6 +818,7 @@ impl Tool for ScrollTool {
                     crate::interaction::with_x11_foreground(
                         xid,
                         crate::input::ForegroundOptions::pointer(),
+                        crate::interaction::session_policy().gesture,
                         || {
                             crate::input::send_click_xtest_desktop(
                                 point.0 as i32,
@@ -825,9 +842,14 @@ impl Tool for ScrollTool {
         };
         match result {
             Ok(Ok(())) => ToolResult::text(format!(
-                "Scrolled {direction} {amount} ticks (delivery_mode={mode_label})."
+                "Sent {amount} wheel detent(s) {direction} (delivery_mode={mode_label}); the \
+                 scroll position is not verified, so confirm it from fresh state."
             ))
-            .with_structured(json!({ "verified": false, "delivery_mode": mode_label })),
+            .with_structured(json!({
+                "verified": false,
+                "effect": "unverifiable",
+                "delivery_mode": mode_label,
+            })),
             Ok(Err(e)) => input_error_result(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Exact macOS setup for Chrome's per-instance remote-debugging toggle.
 
 use std::time::{Duration, Instant};
@@ -11,6 +14,7 @@ use cua_driver_core::browser::{
     BrowserProduct, BrowserRefusal, BrowserRefusalCode, BrowserSetupDescriptor,
     EXISTING_PROFILE_SETUP_READY_TIMEOUT,
 };
+use cua_driver_core::security_prompt::PromptInput;
 
 use crate::ax::bindings::{
     copy_binary_attr, copy_string_attr, element_screen_center, focused_element_of_pid,
@@ -19,6 +23,22 @@ use crate::ax::bindings::{
 use crate::ax::tree::{
     walk_native_chrome_bounded, walk_tree, AXNode, TreeWalkResult, DEFAULT_MAX_ELEMENTS,
 };
+
+/// Products whose remote-debugging checkbox can ignore AXPress, so a single
+/// foreground-assisted click on the exact control is allowed as a fallback.
+fn uses_trusted_checkbox_fallback(product: BrowserProduct) -> bool {
+    matches!(
+        product,
+        BrowserProduct::MicrosoftEdge | BrowserProduct::Brave
+    )
+}
+
+/// How long one setup step waits for the browser's accessibility tree to
+/// show its effect (a new tab, an omnibox suggestion, a checkbox rollback).
+/// Each wait polls and returns as soon as the change appears, so this only
+/// bounds slow browsers: with ~40 tabs open, Brave took about 2.8 s to expose
+/// a new tab, past the previous 2 s limit.
+const SETUP_UI_UPDATE_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn field_equals(node: &AXNode, expected: &str) -> bool {
     [
@@ -1138,7 +1158,7 @@ impl SetupUiHandle {
         ) {
             return true;
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + SETUP_UI_UPDATE_TIMEOUT;
         let mut pressed_rollback = false;
         let mut trusted_fallback_attempted = false;
         loop {
@@ -1159,7 +1179,7 @@ impl SetupUiHandle {
                                 } else {
                                     Some(false)
                                 }
-                            } else if self.descriptor.product == BrowserProduct::MicrosoftEdge
+                            } else if uses_trusted_checkbox_fallback(self.descriptor.product)
                                 && !trusted_fallback_attempted
                             {
                                 let center =
@@ -1182,7 +1202,9 @@ impl SetupUiHandle {
                                             );
                                         }
                                         crate::input::mouse::click_at_xy_desktop_preserving_cursor(
-                                            x, y,
+                                            PromptInput::Refuse,
+                                            x,
+                                            y,
                                         )?;
                                         std::thread::sleep(Duration::from_millis(60));
                                         Ok(())
@@ -1445,7 +1467,7 @@ fn set_remote_debugging(
                     ),
                 ));
             }
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + SETUP_UI_UPDATE_TIMEOUT;
             let (created, close_button) = loop {
                 let created = walk_tree(pid, Some(window_id), None);
                 match new_tab_close_button(&initial.nodes, &created.nodes, descriptor) {
@@ -1618,7 +1640,7 @@ fn set_remote_debugging(
             if confirmed || typed_in_background {
                 unsafe { CFRelease(omnibox as CFTypeRef) };
             } else {
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + SETUP_UI_UPDATE_TIMEOUT;
                 let suggestion = loop {
                     let popup = walk_tree(pid, Some(window_id), None);
                     match exact_omnibox_suggestion(&popup.nodes, descriptor) {
@@ -1704,7 +1726,11 @@ fn set_remote_debugging(
                                         "the exact address field did not own keyboard focus"
                                     );
                                 }
-                                crate::input::keyboard::press_key_global("a", &["cmd"])?;
+                                crate::input::keyboard::press_key_global(
+                                    PromptInput::Refuse,
+                                    "a",
+                                    &["cmd"],
+                                )?;
                                 std::thread::sleep(Duration::from_millis(30));
                                 crate::input::keyboard::type_text(pid, descriptor.setup_url)?;
                                 // The omnibox applies queued keystrokes
@@ -1726,7 +1752,11 @@ fn set_remote_debugging(
                                         descriptor.setup_url.chars().count()
                                     );
                                 }
-                                crate::input::keyboard::press_key_global("return", &[])?;
+                                crate::input::keyboard::press_key_global(
+                                    PromptInput::Refuse,
+                                    "return",
+                                    &[],
+                                )?;
                                 std::thread::sleep(Duration::from_millis(100));
                                 Ok(())
                             },
@@ -1823,7 +1853,7 @@ fn set_remote_debugging(
                             continue;
                         }
 
-                        if descriptor.product == BrowserProduct::MicrosoftEdge
+                        if uses_trusted_checkbox_fallback(descriptor.product)
                             && !handle.trusted_checkbox_fallback_attempted
                         {
                             let center =
@@ -1852,7 +1882,11 @@ fn set_remote_debugging(
                                             "the approved browser lost foreground before the setup click"
                                         );
                                     }
-                                    crate::input::mouse::click_at_xy_desktop_preserving_cursor(x, y)?;
+                                    crate::input::mouse::click_at_xy_desktop_preserving_cursor(
+                                        PromptInput::Refuse,
+                                        x,
+                                        y,
+                                    )?;
                                     std::thread::sleep(Duration::from_millis(60));
                                     Ok(())
                                 },
@@ -1862,7 +1896,8 @@ fn set_remote_debugging(
                                     Ok(())
                                 } else {
                                     Err(anyhow::anyhow!(
-                                        "the bounded Microsoft Edge foreground assist was unavailable"
+                                        "the bounded {} foreground assist was unavailable",
+                                        descriptor.product_name
                                     ))
                                 }
                             });
@@ -1873,7 +1908,8 @@ fn set_remote_debugging(
                                     BrowserRefusal::new(
                                         BrowserRefusalCode::BrowserWrongTargetRefused,
                                         format!(
-                                            "could not toggle the exact Microsoft Edge remote-debugging checkbox: {error}"
+                                            "could not toggle the exact {} remote-debugging checkbox: {error}",
+                                            descriptor.product_name
                                         ),
                                     ),
                                 ));
@@ -2018,6 +2054,32 @@ mod tests {
         existing_profile_setup_descriptor(BrowserProduct::GoogleChrome).unwrap()
     }
 
+    #[test]
+    fn setup_ui_steps_allow_slow_browsers_within_the_overall_setup_budget() {
+        // Brave with ~40 tabs took ~2.8 s to expose a new tab in the AX tree.
+        assert!(SETUP_UI_UPDATE_TIMEOUT >= Duration::from_secs(5));
+        assert!(
+            SETUP_UI_UPDATE_TIMEOUT
+                <= cua_driver_core::browser::EXISTING_PROFILE_SETUP_READY_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn trusted_checkbox_fallback_is_limited_to_edge_and_brave() {
+        assert!(uses_trusted_checkbox_fallback(
+            BrowserProduct::MicrosoftEdge
+        ));
+        assert!(uses_trusted_checkbox_fallback(BrowserProduct::Brave));
+        for product in [
+            BrowserProduct::GoogleChrome,
+            BrowserProduct::Chromium,
+            BrowserProduct::Vivaldi,
+            BrowserProduct::Other,
+        ] {
+            assert!(!uses_trusted_checkbox_fallback(product));
+        }
+    }
+
     fn node(role: &str, title: Option<&str>, value: Option<&str>, actions: &[&str]) -> AXNode {
         AXNode {
             element_index: (!actions.is_empty()).then_some(0),
@@ -2025,9 +2087,12 @@ mod tests {
             title: title.map(str::to_owned),
             value: value.map(str::to_owned),
             description: None,
+            placeholder: None,
+            subrole: None,
             identifier: None,
             help: None,
             actions: actions.iter().map(|value| (*value).to_owned()).collect(),
+            custom_actions: vec![],
             element_ptr: 7,
             depth: 0,
             parent_element_index: None,
@@ -2038,6 +2103,7 @@ mod tests {
             max_value: None,
             enabled: None,
             selected: None,
+            url: None,
             in_web_content: false,
         }
     }
@@ -2057,6 +2123,7 @@ mod tests {
             depth_truncated: false,
             walk: cua_driver_core::walk_budget::WalkBudget::nodes_only(0).outcome(),
             window_scope: Some(crate::ax::WindowScope::Matched),
+            ax_enumeration: None,
         }
     }
 
@@ -2393,6 +2460,7 @@ mod tests {
                 std::time::Duration::from_millis(1000),
             ),
             window_scope: Some(crate::ax::WindowScope::Matched),
+            ax_enumeration: None,
         };
         assert!(
             exact_pixel_setup_checkbox(0, &truncated, 0, chrome(), false)

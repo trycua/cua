@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
@@ -55,8 +58,8 @@ impl Tool for DebugWindowInfoTool {
         };
 
         let outcome = tokio::task::spawn_blocking(move || -> serde_json::Value {
-            use std::collections::HashSet;
-            use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, BOOL, TRUE};
+            use windows::core::BOOL;
+            use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, TRUE};
             use windows::Win32::System::Com::{
                 CoCreateInstance, CoInitializeEx, CoUninitialize,
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -108,7 +111,7 @@ impl Tool for DebugWindowInfoTool {
                         if ok.is_ok() && len > 0 {
                             let path = String::from_utf16_lossy(&buf[..len as usize]);
                             let base = path
-                                .rsplit(|c: char| c == '\\' || c == '/')
+                                .rsplit(['\\', '/'])
                                 .next()
                                 .unwrap_or(&path)
                                 .to_ascii_lowercase();
@@ -201,36 +204,37 @@ impl Tool for DebugWindowInfoTool {
             }
 
             // ── Build per-window JSON
-            let xaml_classes: HashSet<&str> = [
-                "ApplicationFrameWindow",
-                "WinUIDesktopWin32WindowClass",
-                "Windows.UI.Core.CoreWindow",
-                "Microsoft.UI.Content.DesktopChildSiteBridge",
-            ].iter().copied().collect();
-            let xaml_exes: HashSet<&str> = [
-                "notepad.exe", "calculatorapp.exe", "calc.exe",
-                "applicationframehost.exe", "photos.exe", "systemsettings.exe",
-            ].iter().copied().collect();
-
+            // Use the router's own helpers so this report matches its routing.
             let windows_json: Vec<serde_json::Value> = ctx.hwnds.iter()
                 .map(|&h| {
                     let hwnd = HWND(h as *mut _);
                     let cls = class_name(hwnd);
                     let title = window_title(hwnd);
                     let xaml_class_match = cls.as_deref()
-                        .map(|c| xaml_classes.contains(c))
+                        .map(crate::input::is_xaml_host_class)
                         .unwrap_or(false);
+                    let xaml_descendant_match = crate::input::has_xaml_descendant_window(h as u64);
                     serde_json::json!({
                         "hwnd": h,
                         "class_name": cls,
                         "title": title,
                         "xaml_class_match": xaml_class_match,
+                        "xaml_descendant_match": xaml_descendant_match,
                     })
                 })
                 .collect();
 
-            let exe_xaml_match = exe_basename.as_deref()
-                .map(|e| xaml_exes.contains(e))
+            let exe_packaged_path = exe_path
+                .as_deref()
+                .map(crate::input::is_packaged_exe_path)
+                .unwrap_or(false);
+            let exe_descendant_evidence = ctx.hwnds.iter()
+                .any(|&h| crate::input::has_xaml_descendant_window(h as u64));
+            // An unambiguous UWP basename decides alone; an ambiguous one
+            // (`notepad.exe`) needs corroboration — see `AMBIGUOUS_XAML_HOST_EXES`.
+            let exe_xaml_match = exe_path
+                .as_deref()
+                .map(|p| crate::input::exe_path_routes_as_xaml(p, || exe_descendant_evidence))
                 .unwrap_or(false);
 
             let daemon_pid = unsafe { GetCurrentProcessId() };
@@ -245,11 +249,15 @@ impl Tool for DebugWindowInfoTool {
                 "exe_path": exe_path,
                 "exe_basename": exe_basename,
                 "exe_xaml_match": exe_xaml_match,
+                "exe_xaml_evidence": {
+                    "packaged_path": exe_packaged_path,
+                    "xaml_descendant_class": exe_descendant_evidence,
+                },
                 "windows": windows_json,
                 "focused_element": focused_info,
+                // The exe verdict also covers a process with no visible window.
                 "xaml_routing_recommended": exe_xaml_match
-                    || windows_json.iter()
-                        .any(|w| w.get("xaml_class_match").and_then(|v| v.as_bool()).unwrap_or(false)),
+                    || ctx.hwnds.iter().any(|&h| crate::input::is_xaml_host_hwnd(h as u64)),
             })
         }).await;
 

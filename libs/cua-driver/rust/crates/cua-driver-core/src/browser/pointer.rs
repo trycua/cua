@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Extended browser pointer actions.
 //!
 //! This module deliberately shares the exact-or-refused posture of the
@@ -12,12 +15,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::action_record::{ActionExecutionRecord, ActualDelivery};
 use crate::protocol::ToolResult;
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef};
 use crate::tool_args::ArgsExt;
 
+use super::action_outcome::BrowserAction;
 use super::cdp_ws::CdpConnection;
 use super::engine::{BrowserEngine, ValidatedTab};
+use super::input::{
+    confirm_ref_point, ref_point, refuse_in_focus_emulation, trusted_ref_point,
+    trusted_ref_point_in_place,
+};
 use super::platform::BrowserVisualActionKind;
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::required_session_schema;
@@ -220,21 +229,29 @@ struct ResolvedRef {
     cdp_session: String,
 }
 
+/// A pointer gesture the page acknowledged, with no readback of its effect.
+fn delivered(action: BrowserAction, delivery: ActualDelivery) -> ActionExecutionRecord {
+    action
+        .unverifiable(delivery)
+        .build()
+        .expect("a browser pointer record satisfies the stable contract")
+}
+
 fn same_exact_frame(left: &FrameRef, right: &FrameRef) -> bool {
     left.kind == right.kind
         && left.oopif_target_id == right.oopif_target_id
         && left.identity == right.identity
 }
 
-fn stale(message: impl Into<String>) -> ToolResult {
-    BrowserRefusal::new(BrowserRefusalCode::BrowserRefStale, message).to_tool_result()
+fn stale(message: impl Into<String>) -> BrowserRefusal {
+    BrowserRefusal::new(BrowserRefusalCode::BrowserRefStale, message)
 }
 
 async fn resolve_object(
     conn: &CdpConnection,
     cdp_session: &str,
     backend_node_id: i64,
-) -> Result<String, ToolResult> {
+) -> Result<String, BrowserRefusal> {
     let resolved = conn
         .call(
             Some(cdp_session),
@@ -249,45 +266,6 @@ async fn resolve_object(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| stale("the ref's node has no live object in the page"))
-}
-
-async fn point_for_ref(
-    conn: &CdpConnection,
-    cdp_session: &str,
-    backend_node_id: i64,
-) -> Result<(f64, f64), ToolResult> {
-    let _ = conn
-        .call(
-            Some(cdp_session),
-            "DOM.scrollIntoViewIfNeeded",
-            json!({ "backendNodeId": backend_node_id }),
-        )
-        .await;
-    let model = conn
-        .call(
-            Some(cdp_session),
-            "DOM.getBoxModel",
-            json!({ "backendNodeId": backend_node_id }),
-        )
-        .await
-        .map_err(|_| stale("the ref's node has no live layout box"))?;
-    quad_center(&model).ok_or_else(|| stale("the ref's node returned an unusable layout box"))
-}
-
-fn quad_center(box_model: &Value) -> Option<(f64, f64)> {
-    let quad = box_model.get("model")?.get("content")?.as_array()?;
-    if quad.len() < 8 {
-        return None;
-    }
-    let values = quad
-        .iter()
-        .take(8)
-        .map(Value::as_f64)
-        .collect::<Option<Vec<_>>>()?;
-    Some((
-        (values[0] + values[2] + values[4] + values[6]) / 4.0,
-        (values[1] + values[3] + values[5] + values[7]) / 4.0,
-    ))
 }
 
 pub struct BrowserPointerTool {
@@ -339,12 +317,11 @@ impl BrowserPointerTool {
         validated: &ValidatedTab,
         external: &str,
         action: PointerAction,
-    ) -> Result<ResolvedRef, ToolResult> {
+    ) -> Result<ResolvedRef, BrowserRefusal> {
         let entry = self
             .engine
             .store
-            .resolve_ref(session, target_id, tab_id, external)
-            .map_err(|refusal| refusal.to_tool_result())?;
+            .resolve_ref(session, target_id, tab_id, external)?;
         let declared = ref_declares_pointer_action(&entry.actions, action);
         if entry.semantic && !declared {
             let required = if action == PointerAction::Scroll {
@@ -355,14 +332,12 @@ impl BrowserPointerTool {
             return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserActionUnavailable,
                 format!("semantic ref {external} does not declare the {required} action"),
-            )
-            .to_tool_result());
+            ));
         }
         let cdp_session = self
             .engine
             .frame_session_for_mutation(session, target_id, tab_id, validated, &entry.frame)
-            .await
-            .map_err(|refusal| refusal.to_tool_result())?;
+            .await?;
         Ok(ResolvedRef {
             external: external.to_owned(),
             backend_node_id: entry.backend_node_id,
@@ -371,7 +346,7 @@ impl BrowserPointerTool {
         })
     }
 
-    fn trusted_background_refusal(&self, validated: &ValidatedTab) -> Option<ToolResult> {
+    fn trusted_background_refusal(&self, validated: &ValidatedTab) -> Option<BrowserRefusal> {
         if validated.record.cdp_window_id.is_some() {
             if let Some(limitation) = self
                 .engine
@@ -392,8 +367,7 @@ impl BrowserPointerTool {
                         "alternative_requires_ref": true,
                         "alternative_delivery_mode": "foreground",
                         "trusted_delivery_attempted": false,
-                    }))
-                    .to_tool_result(),
+                    })),
                 );
             }
         }
@@ -407,15 +381,12 @@ impl BrowserPointerTool {
         validated: &ValidatedTab,
         origin: &ResolvedRef,
         destination: Option<&ResolvedRef>,
-    ) -> ToolResult {
+        action: BrowserAction,
+    ) -> Result<ToolResult, BrowserRefusal> {
         let conn = &validated.conn;
-        let object_id =
-            match resolve_object(conn, &origin.cdp_session, origin.backend_node_id).await {
-                Ok(id) => id,
-                Err(result) => return result,
-            };
+        let object_id = resolve_object(conn, &origin.cdp_session, origin.backend_node_id).await?;
 
-        if let Ok((x, y)) = point_for_ref(conn, &origin.cdp_session, origin.backend_node_id).await {
+        if let Ok((x, y)) = ref_point(conn, &origin.cdp_session, origin.backend_node_id).await {
             self.engine
                 .visualize_browser_action(
                     session,
@@ -469,24 +440,19 @@ impl BrowserPointerTool {
             ),
             PointerAction::Drag => {
                 let destination_argument = if let Some(destination) = destination {
-                    let object_id = match resolve_object(
+                    let object_id = resolve_object(
                         conn,
                         &destination.cdp_session,
                         destination.backend_node_id,
                     )
-                    .await
-                    {
-                        Ok(id) => id,
-                        Err(result) => return result,
-                    };
+                    .await?;
                     json!([{ "objectId": object_id }, { "value": Value::Null }, { "value": Value::Null }])
                 } else if let Some(Location::Coordinates(x, y)) = &request.destination {
                     if origin.frame.kind != FrameKind::Main {
-                        return BrowserRefusal::new(
+                        return Err(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserWrongTargetRefused,
                             "coordinate drag destinations are only provably in the same frame for a main-frame origin; use destination_ref for iframe or OOPIF drag",
-                        )
-                        .to_tool_result();
+                        ));
                     }
                     json!([{ "value": Value::Null }, { "value": x }, { "value": y }])
                 } else {
@@ -519,7 +485,7 @@ impl BrowserPointerTool {
                         || value.pointer("/result/value").and_then(Value::as_bool)
                             != Some(false)) =>
             {
-                ToolResult::text(format!(
+                Ok(ToolResult::text(format!(
                     "dispatched synthetic {} in {}",
                     request.action.as_str(),
                     validated.tab.tab_id
@@ -532,29 +498,27 @@ impl BrowserPointerTool {
                     None,
                     None,
                 ))
+                .with_action_record(delivered(action, ActualDelivery::Background)))
             }
-            Ok(value) if value.get("exceptionDetails").is_some() => BrowserRefusal::new(
+            Ok(value) if value.get("exceptionDetails").is_some() => Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserActionUnavailable,
                 format!(
                     "synthetic {} raised a page-side exception and delivery was not proven",
                     request.action.as_str()
                 ),
-            )
-            .to_tool_result(),
-            Ok(_) if request.action == PointerAction::Drag => BrowserRefusal::new(
+            )),
+            Ok(_) if request.action == PointerAction::Drag => Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 "the drag destination did not resolve in the origin ref's exact document",
-            )
-            .to_tool_result(),
-            Ok(_) => BrowserRefusal::new(
+            )),
+            Ok(_) => Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserActionUnavailable,
                 "the synthetic scroll target did not move, so delivery was not proven",
-            )
-            .to_tool_result(),
-            Err(error) => ToolResult::error(format!(
+            )),
+            Err(error) => Ok(ToolResult::error(format!(
                 "synthetic {} failed: {error}",
                 request.action.as_str()
-            )),
+            ))),
         }
     }
 
@@ -594,7 +558,8 @@ impl BrowserPointerTool {
         validated: &ValidatedTab,
         origin_ref: Option<&ResolvedRef>,
         destination_ref: Option<&ResolvedRef>,
-    ) -> ToolResult {
+        action: BrowserAction,
+    ) -> Result<ToolResult, BrowserRefusal> {
         let conn = &validated.conn;
         let cdp_session = origin_ref
             .map(|reference| reference.cdp_session.as_str())
@@ -602,23 +567,26 @@ impl BrowserPointerTool {
         let origin = match (&request.origin, origin_ref) {
             (Location::Coordinates(x, y), None) => (*x, *y),
             (Location::Ref(_), Some(reference)) => {
-                match point_for_ref(conn, &reference.cdp_session, reference.backend_node_id).await {
-                    Ok(point) => point,
-                    Err(result) => return result,
-                }
+                trusted_ref_point(conn, &reference.cdp_session, reference.backend_node_id).await?
             }
             _ => unreachable!("origin resolution matches request"),
         };
         let destination = match (&request.destination, destination_ref) {
             (Some(Location::Coordinates(x, y)), None) => Some((*x, *y)),
-            (Some(Location::Ref(_)), Some(reference)) => {
-                match point_for_ref(conn, &reference.cdp_session, reference.backend_node_id).await {
-                    Ok(point) => Some(point),
-                    Err(result) => return result,
-                }
-            }
+            (Some(Location::Ref(_)), Some(reference)) => Some(
+                trusted_ref_point(conn, &reference.cdp_session, reference.backend_node_id).await?,
+            ),
             (None, None) => None,
             _ => unreachable!("destination resolution matches request"),
+        };
+        // Scrolling the destination ref into view can move the origin, so
+        // prove the origin again where it now is, without scrolling.
+        let origin = match (origin_ref, destination_ref) {
+            (Some(reference), Some(_)) => {
+                trusted_ref_point_in_place(conn, &reference.cdp_session, reference.backend_node_id)
+                    .await?
+            }
+            _ => origin,
         };
 
         self.engine
@@ -640,13 +608,28 @@ impl BrowserPointerTool {
             )
             .await
         {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!("the target tab could not enter CDP focus emulation: {error}"),
-            )
-            .to_tool_result();
+            ));
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
+        let rechecks = [
+            origin_ref.map(|reference| (reference, origin)),
+            destination_ref.zip(destination),
+        ];
+        for (reference, point) in rechecks.into_iter().flatten() {
+            if let Err(refusal) = confirm_ref_point(
+                conn,
+                &reference.cdp_session,
+                reference.backend_node_id,
+                point,
+            )
+            .await
+            {
+                return Err(refuse_in_focus_emulation(conn, cdp_session, refusal).await);
+            }
+        }
 
         let delivery = self
             .dispatch_trusted(conn, cdp_session, request, origin, destination)
@@ -659,25 +642,23 @@ impl BrowserPointerTool {
             )
             .await;
         if let Err(error) = delivery {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!(
                     "trusted {} failed ({error}); no synthetic fallback was attempted",
                     request.action.as_str()
                 ),
-            )
-            .to_tool_result();
+            ));
         }
         if let Err(error) = cleanup {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!(
                     "trusted {} was acknowledged but focus emulation could not be restored ({error}); delivery is unknown and must not be retried automatically",
                     request.action.as_str()
                 ),
             )
-            .with_detail(json!({ "delivery": "unknown", "retryable": false }))
-            .to_tool_result();
+            .with_detail(json!({ "delivery": "unknown", "retryable": false })));
         }
 
         let synthetic_origin = ResolvedRef {
@@ -691,7 +672,12 @@ impl BrowserPointerTool {
                 .unwrap_or_else(FrameRef::main_unproven),
             cdp_session: cdp_session.to_owned(),
         };
-        ToolResult::text(format!(
+        let delivery = if request.foreground {
+            ActualDelivery::Foreground
+        } else {
+            ActualDelivery::Background
+        };
+        Ok(ToolResult::text(format!(
             "dispatched trusted {} in {}",
             request.action.as_str(),
             validated.tab.tab_id
@@ -704,6 +690,7 @@ impl BrowserPointerTool {
             Some(origin),
             destination,
         ))
+        .with_action_record(delivered(action, delivery)))
     }
 
     async fn dispatch_trusted(
@@ -769,7 +756,7 @@ impl Tool for BrowserPointerTool {
         args: &Value,
     ) -> ProtectedResourceOwnership {
         if adapter_id == "browser_bound_input" {
-            browser_resource_ownership(&self.engine, args)
+            browser_resource_ownership(&self.engine, args).await
         } else {
             ProtectedResourceOwnership::UserOwned
         }
@@ -779,7 +766,7 @@ impl Tool for BrowserPointerTool {
         &self,
         adapter_id: &str,
         args: &Value,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
         if adapter_id == "browser_bound_input" {
             browser_protected_resource_scope(&self.engine, args, "browser_pointer").await
         } else {
@@ -788,48 +775,47 @@ impl Tool for BrowserPointerTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let action = BrowserAction::pointer(&args);
+        action.finish(self.run(args, action).await)
+    }
+}
+
+impl BrowserPointerTool {
+    async fn run(&self, args: Value, action: BrowserAction) -> Result<ToolResult, BrowserRefusal> {
         let target_id = match args.require_str("target_id") {
             Ok(value) => value,
-            Err(error) => return error,
+            Err(error) => return Ok(error),
         };
         let tab_id = match args.require_str("tab_id") {
             Ok(value) => value,
-            Err(error) => return error,
+            Err(error) => return Ok(error),
         };
         let session = match explicit_session(&args) {
             Ok(value) => value,
-            Err(error) => return error,
+            Err(error) => return Ok(error),
         };
         let request = match parse_request(&args) {
             Ok(value) => value,
-            Err(error) => return ToolResult::error(error),
+            Err(error) => return Ok(ToolResult::error(error)),
         };
 
-        let _mutation = match self
+        let _mutation = self
             .engine
             .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
+            .await?;
+        let validated = self
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(value) => value,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
+            .await?;
         if request.route == InputRoute::Trusted && !request.foreground {
             if let Some(refusal) = self.trusted_background_refusal(&validated) {
-                return refusal;
+                return Err(refusal);
             }
         }
 
         let origin_ref = match &request.origin {
-            Location::Ref(external) => match self
-                .resolve_ref(
+            Location::Ref(external) => Some(
+                self.resolve_ref(
                     &session,
                     &target_id,
                     &tab_id,
@@ -837,16 +823,13 @@ impl Tool for BrowserPointerTool {
                     external,
                     request.action,
                 )
-                .await
-            {
-                Ok(reference) => Some(reference),
-                Err(result) => return result,
-            },
+                .await?,
+            ),
             Location::Coordinates(_, _) => None,
         };
         let destination_ref = match &request.destination {
-            Some(Location::Ref(external)) => match self
-                .resolve_ref(
+            Some(Location::Ref(external)) => Some(
+                self.resolve_ref(
                     &session,
                     &target_id,
                     &tab_id,
@@ -854,11 +837,8 @@ impl Tool for BrowserPointerTool {
                     external,
                     request.action,
                 )
-                .await
-            {
-                Ok(reference) => Some(reference),
-                Err(result) => return result,
-            },
+                .await?,
+            ),
             _ => None,
         };
 
@@ -866,22 +846,20 @@ impl Tool for BrowserPointerTool {
             if !same_exact_frame(&origin.frame, &destination.frame)
                 || origin.cdp_session != destination.cdp_session
             {
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserWrongTargetRefused,
                     "drag origin and destination refs must belong to the exact same live frame",
-                )
-                .to_tool_result();
+                ));
             }
         }
         if request.action == PointerAction::Drag
             && origin_ref.is_none()
             && destination_ref.is_some()
         {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 "a coordinate drag origin cannot prove it shares a frame with destination_ref; use two refs or two coordinate pairs",
-            )
-            .to_tool_result();
+            ));
         }
         if request.action == PointerAction::Drag
             && matches!(&request.destination, Some(Location::Coordinates(_, _)))
@@ -889,11 +867,10 @@ impl Tool for BrowserPointerTool {
                 .as_ref()
                 .is_some_and(|reference| reference.frame.kind != FrameKind::Main)
         {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 "a viewport-coordinate drag destination is only in the same provable frame as a main-frame ref; use destination_ref for iframe or OOPIF drag",
-            )
-            .to_tool_result();
+            ));
         }
 
         match request.route {
@@ -904,6 +881,7 @@ impl Tool for BrowserPointerTool {
                     &validated,
                     origin_ref.as_ref().expect("dom route requires ref"),
                     destination_ref.as_ref(),
+                    action,
                 )
                 .await
             }
@@ -914,6 +892,7 @@ impl Tool for BrowserPointerTool {
                     &validated,
                     origin_ref.as_ref(),
                     destination_ref.as_ref(),
+                    action,
                 )
                 .await
             }
@@ -1003,18 +982,6 @@ mod tests {
             &pointer,
             PointerAction::RightClick
         ));
-    }
-
-    #[test]
-    fn quad_center_rejects_malformed_models() {
-        assert_eq!(
-            quad_center(&json!({ "model": { "content": [0, 0, 10, 0, 10, 20, 0, 20] } })),
-            Some((5.0, 10.0))
-        );
-        assert_eq!(
-            quad_center(&json!({ "model": { "content": [0, 0] } })),
-            None
-        );
     }
 
     #[test]

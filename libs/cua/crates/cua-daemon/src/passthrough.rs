@@ -57,7 +57,7 @@ pub(crate) fn encode_segment(s: &str) -> String {
         .replace("%3A", ":")
 }
 
-fn error_response(e: Error, grpc: bool) -> Response {
+pub(crate) fn error_response(e: Error, grpc: bool) -> Response {
     if grpc {
         let mut r: Response<AxumBody> = e.to_status().into_http();
         r.headers_mut().insert(
@@ -83,7 +83,7 @@ pub fn space_key(id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id.as_bytes())
 }
 
-fn space_from_key(key: &str) -> Result<String, Error> {
+pub(crate) fn space_from_key(key: &str) -> Result<String, Error> {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(key.as_bytes())
@@ -100,14 +100,14 @@ const WS_ROUTES: [&str; 4] = [
     cua_proto::metadata::VOLUME_WS_PATH,
 ];
 
-fn is_grpc(req: &Request<AxumBody>) -> bool {
+pub(crate) fn is_grpc(req: &Request<AxumBody>) -> bool {
     req.headers()
         .get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|c| c.starts_with("application/grpc"))
 }
 
-async fn split_upgrade(
+pub(crate) async fn split_upgrade(
     req: Request<AxumBody>,
 ) -> Result<(Request<AxumBody>, Option<WebSocketUpgrade>), Box<Response>> {
     let is_upgrade = req
@@ -127,7 +127,7 @@ async fn split_upgrade(
 }
 
 /// Forwards one request (or WebSocket) to a spacesd connection.
-async fn forward(
+pub(crate) async fn forward(
     client: &cua_spacesd_client::SpacesdClient,
     ws_headers: Vec<(String, String)>,
     rest: &str,
@@ -145,7 +145,7 @@ async fn forward(
         }
         let query = req.uri().query().unwrap_or_default();
         let url = client.endpoint().ws_url(&format!("{path}?{query}"));
-        return relay(ws, url, ws_headers, None).await;
+        return relay(ws, url, ws_headers, None, client.connect_timeout()).await;
     }
     let (mut parts, body) = req.into_parts();
     let pq = match parts.uri.query() {
@@ -368,17 +368,21 @@ pub(crate) async fn bridge_media(
         bridge.upstream_url,
         bridge.headers,
         Some("rcdp.v2".to_string()),
+        bridge.connect_timeout,
     )
     .await
 }
 
 /// Connects upstream first (so auth failures surface as HTTP errors), then
-/// accepts the client upgrade and pumps messages both ways.
+/// accepts the client upgrade and pumps messages both ways. The upstream
+/// socket follows the same `HTTP(S)_PROXY` / `NO_PROXY` routing as the
+/// Space's RPC, and never falls back to a direct connection.
 pub(crate) async fn relay(
     ws: WebSocketUpgrade,
     upstream_url: String,
     headers: Vec<(String, String)>,
     protocol: Option<String>,
+    connect_timeout: std::time::Duration,
 ) -> Response {
     let mut request = match upstream_url.as_str().into_client_request() {
         Ok(r) => r,
@@ -392,7 +396,8 @@ pub(crate) async fn relay(
             request.headers_mut().insert(k, v);
         }
     }
-    let upstream = match tokio_tungstenite::connect_async(request).await {
+    let upstream = match cua_spacesd_client::connect_websocket(request, None, connect_timeout).await
+    {
         Ok((s, _)) => s,
         Err(tungstenite::Error::Http(resp)) => {
             let code =

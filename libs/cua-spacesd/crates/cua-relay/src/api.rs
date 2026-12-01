@@ -7,12 +7,21 @@
 //! - `GET  /v1/info`
 //! - `POST /v1/machines` (account): register a machine, get its token.
 //! - `GET  /v1/machines` (account): owned + shared machines.
-//! - `GET | PATCH | DELETE /v1/machines/{id}`
+//! - `GET | PATCH | DELETE /v1/machines/{id}`: removing a computer detaches
+//!   the Spaces it provided (records whose `host` it is): they are kept, not
+//!   listed and refused (403, "its computer was removed from the account")
+//!   until the computer registers again with the same id.
+//!   `DELETE ...?spaces=delete` (owner, not a computer token) also removes
+//!   them and cuts their connections; the computer deletes them the next
+//!   time it dials the relay ([`crate::pending_deletions`]).
 //! - `POST /v1/machines/{id}/stop-sharing` | `start-sharing` (owner or the
 //!   machine itself): cut every client and refuse new ones, or resume.
 //! - `POST /v1/machines/{id}/leave` (anyone it is shared with, never the
 //!   owner): take yourself off it. A direct share is removed from the
 //!   allowlist or viewers; a team machine is hidden from your listing.
+//!
+//! Default Space settings and their resolution live in [`crate::spaces`]:
+//! `GET | PUT /v1/spaces/settings` and `GET /v1/spaces/default?here=`.
 //!
 //! Account callers other than registration need an enrolled client device
 //! (see [`crate::devices`]). A machine token only serves its own machine:
@@ -25,7 +34,7 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -146,6 +155,26 @@ pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Response 
     (status, Json(serde_json::json!({"error": message.into()}))).into_response()
 }
 
+/// [`error`] with a stable `code` next to the reason, for a refusal the
+/// apps answer with a screen of their own (the reason stays for people and
+/// older apps; the code is what an app matches on).
+pub(crate) fn coded_error(
+    status: StatusCode,
+    code: &'static str,
+    message: impl Into<String>,
+) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"error": message.into(), "code": code})),
+    )
+        .into_response()
+}
+
+/// The `code` of the refusal of a new computer that arrived with neither an
+/// enrolled device's signature, a sign-in that proved a second factor, nor
+/// a pairing code (S5): the apps ask the person to confirm it is them.
+pub const NEW_COMPUTER_NEEDS_PROOF: &str = "new_computer_needs_proof";
+
 fn directory_error(e: DirectoryError) -> Response {
     let status = match &e {
         DirectoryError::Invalid(_) => StatusCode::BAD_REQUEST,
@@ -186,6 +215,17 @@ impl Caller {
         }
     }
 
+    /// A phone must have signed in just now to do this (see
+    /// [`crate::device_api::phone_needs_recent_sign_in`]).
+    pub(crate) fn phone_needs_recent_sign_in(&self, relay: &Relay) -> Result<(), Response> {
+        match self {
+            Caller::Account(who, Ok(g)) => {
+                crate::device_api::phone_needs_recent_sign_in(relay, who, g.device())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The acting device (enrolled account device) or `machine`.
     pub(crate) fn actor(&self) -> Option<String> {
         match self {
@@ -211,14 +251,14 @@ pub(crate) async fn caller(relay: &Relay, headers: &HeaderMap) -> Result<Caller,
     let machine_token = bearer(headers, header::AUTHORIZATION.as_str())
         .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX));
     if let Some(token) = machine_token {
-        return relay
-            .directory
-            .machine_for_token(token)
-            .map(Caller::Machine)
-            .ok_or_else(|| {
-                auth_log::rejected(headers, Route::Machines, Reason::UnknownMachineToken, None);
-                error(StatusCode::UNAUTHORIZED, "invalid computer token")
-            });
+        let record = relay.directory.machine_for_token(token).ok_or_else(|| {
+            auth_log::rejected(headers, Route::Machines, Reason::UnknownMachineToken, None);
+            error(StatusCode::UNAUTHORIZED, "invalid computer token")
+        })?;
+        if relay.directory.is_detached(&record) {
+            return Err(error(StatusCode::FORBIDDEN, DETACHED_MESSAGE));
+        }
+        return Ok(Caller::Machine(record));
     }
     let Some(oidc) = &relay.config.oidc else {
         return Err(error(
@@ -430,6 +470,14 @@ async fn register(
             "computer id is connected with a relay token",
         );
     }
+    // Deleted means deleted: a Space its owner deleted with its computer is
+    // not registered again before that computer has deleted it.
+    if relay.pending_deletions.is_pending_space(&body.id) {
+        return error(
+            StatusCode::GONE,
+            "this Space was deleted; its computer deletes it the next time it comes online",
+        );
+    }
     let existing = relay.directory.get(&body.id);
     let existed = existing.is_some();
     // Registering a new machine needs only the account (hosting never
@@ -503,6 +551,7 @@ async fn register(
             .ok()
             .and_then(|g| g.device().map(str::to_owned)),
     };
+    let is_new = existing.is_none();
     let old_allow = existing.map(|r| r.allow).unwrap_or_default();
     // A brand-new machine still needs only the account token (hosting never
     // enrolls the host as a client), but one that arrives with neither an
@@ -518,6 +567,24 @@ async fn register(
         Ok(crate::device_api::Gate::Device(_)) | Ok(crate::device_api::Gate::Off)
     ) || who.mfa
         || pairing.as_ref().is_some_and(|p| p.proven);
+    // With phone support on, a new computer is added from an enrolled device
+    // or with a pairing code, never by a token alone (a stolen token could
+    // otherwise plant a computer that looks like the owner's), and a phone
+    // adds none.
+    if relay.config.push.is_some() {
+        if let Ok(crate::device_api::Gate::Device(d)) = &device {
+            if relay.devices.is_phone(d) {
+                return error(StatusCode::FORBIDDEN, "a phone does not host computers");
+            }
+        }
+        if is_new && !proven {
+            return coded_error(
+                StatusCode::FORBIDDEN,
+                NEW_COMPUTER_NEEDS_PROOF,
+                "add computers from a computer you already added, or with a pairing code",
+            );
+        }
+    }
     let meta = body.meta.clone();
     // Metadata is checked before anything is registered.
     if let Some(meta) = meta.clone() {
@@ -530,7 +597,7 @@ async fn register(
     }
     // Single use: of two registrations racing on one code only one spends it.
     if let Some(p) = &pairing {
-        if let Err(e) = relay.pairing.spend(&p.id, &body.id) {
+        if let Err(e) = relay.pairing.spend(&p.id, &body.id).await {
             return error(StatusCode::UNAUTHORIZED, e.to_string());
         }
     }
@@ -538,27 +605,30 @@ async fn register(
         .as_ref()
         .and_then(|p| p.name.clone())
         .or_else(|| body.name.clone());
-    let registered = relay.directory.register(
-        &who,
-        &body.id,
-        name.as_deref(),
-        body.allow.as_deref(),
-        proven,
-    );
+    let registered = relay
+        .directory
+        .register(
+            &who,
+            &body.id,
+            name.as_deref(),
+            body.allow.as_deref(),
+            proven,
+        )
+        .await;
     if let (Err(_), Some(p)) = (&registered, &pairing) {
         relay.pairing.unspend(&p.id);
     }
     match registered {
         Ok((record, token)) => {
             let record = match body.host.as_deref() {
-                Some(host) => match relay.directory.set_host(&record.id, Some(host)) {
+                Some(host) => match relay.directory.set_host(&record.id, Some(host)).await {
                     Ok(r) => r,
                     Err(e) => return directory_error(e),
                 },
                 None => record,
             };
             let record = match meta {
-                Some(meta) => match relay.directory.set_meta(&record.id, meta) {
+                Some(meta) => match relay.directory.set_meta(&record.id, meta).await {
                     Ok(r) => r,
                     Err(e) => return directory_error(e),
                 },
@@ -604,16 +674,19 @@ async fn register(
                 .as_ref()
                 .and_then(|p| p.team.as_deref().map(|t| (p, t)))
             {
-                let added = relay.teams.add_machine(
-                    team,
-                    &crate::teams::Actor {
-                        who: &who,
-                        device: p.created_by.as_deref(),
-                    },
-                    &record,
-                    None,
-                    None,
-                );
+                let added = relay
+                    .teams
+                    .add_machine(
+                        team,
+                        &crate::teams::Actor {
+                            who: &who,
+                            device: p.created_by.as_deref(),
+                        },
+                        &record,
+                        None,
+                        None,
+                    )
+                    .await;
                 if let Err(e) = added {
                     tracing::info!(machine = %record.id, error = %e, "pairing code: not added to its team");
                     relay.devices.audit(
@@ -677,85 +750,13 @@ async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
                     .unwrap_or_default();
                 relay
                     .teams
-                    .accept_email_invites(&crate::teams::Actor { who, device }, &name);
+                    .accept_email_invites(&crate::teams::Actor { who, device }, &name)
+                    .await;
             }
-            // The account's own and shared machines, then its teams'.
-            let mut visible: Vec<(MachineRecord, Role, Option<String>)> = relay
-                .directory
-                .visible_to(who)
-                .into_iter()
-                .map(|(r, role)| (r, role, None))
-                .collect();
-            // Organizations (shadow / org): each org's machine list from
-            // the Spaces API. Listing is not access: opening one still asks
-            // the API (member, device approval).
-            let mut org_listed: Vec<(MachineRecord, String)> = Vec::new();
-            if source.evaluates_orgs() {
-                for org in &who.orgs {
-                    let Ok(ids) = relay.org.org_machines(org.key()).await else {
-                        continue;
-                    };
-                    for machine in ids {
-                        if visible.iter().any(|(r, ..)| r.id == machine)
-                            || org_listed.iter().any(|(r, _)| r.id == machine)
-                        {
-                            continue;
-                        }
-                        let Some(r) = relay.directory.get(&machine) else {
-                            continue;
-                        };
-                        // Listed only while the record's owner is a member
-                        // of the same org (a binding takes any id).
-                        let owner_in_org = relay
-                            .org
-                            .access(&r.owner.id, org.key(), &machine, None)
-                            .await
-                            .is_ok_and(|a| a.member);
-                        if owner_in_org {
-                            org_listed.push((r, org.key().to_owned()));
-                        }
-                    }
-                }
-            }
-            if source == crate::org_access::TeamsSource::Org {
-                for (r, org) in org_listed {
-                    visible.push((r, Role::Shared, Some(org)));
-                }
-            } else {
-                let own = visible.len();
-                for (machine, team) in relay.teams.machines_for(&who.account) {
-                    if visible.iter().any(|(r, ..)| r.id == machine) {
-                        continue;
-                    }
-                    // Only while the team's grant on it still holds.
-                    if let Some(r) = relay.directory.get(&machine) {
-                        if relay
-                            .machine_role(&r, who)
-                            .is_some_and(|(_, t)| t.contains(&team))
-                        {
-                            visible.push((r, Role::Shared, Some(team)));
-                        }
-                    }
-                }
-                if source == crate::org_access::TeamsSource::Shadow {
-                    let file: std::collections::BTreeSet<&str> =
-                        visible[own..].iter().map(|(r, ..)| r.id.as_str()).collect();
-                    let org: std::collections::BTreeSet<&str> =
-                        org_listed.iter().map(|(r, _)| r.id.as_str()).collect();
-                    for m in file.symmetric_difference(&org) {
-                        let decision = if org.contains(m) {
-                            crate::org_access::OrgDecision::Granted { org: String::new() }
-                        } else {
-                            crate::org_access::OrgDecision::NotShared
-                        };
-                        relay
-                            .org
-                            .shadow("list", &who.user, m, file.contains(m), &decision);
-                    }
-                }
-            }
-            // A team machine the caller left stays out of their listing.
-            visible.retain(|(r, _, team)| team.is_none() || !r.hidden_from(&who.account));
+            let mut visible = visible_machines(&relay, who, source).await;
+            // A Space whose computer was removed from the account stays
+            // stored but is not listed (see [`Directory::is_detached`]).
+            visible.retain(|(r, ..)| !relay.directory.is_detached(r));
             visible
                 .into_iter()
                 .map(|(r, role, team)| {
@@ -779,6 +780,95 @@ async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
         );
     }
     finish(&relay, &caller, response)
+}
+
+/// Every machine `who` can see, with the role and the team (or org) it
+/// reaches it through: their own and directly shared ones, then their
+/// teams' (or organizations'), minus team machines they left. Detached
+/// Spaces are included; callers that list drop them.
+pub(crate) async fn visible_machines(
+    relay: &Relay,
+    who: &Identity,
+    source: crate::org_access::TeamsSource,
+) -> Vec<(MachineRecord, Role, Option<String>)> {
+    // The account's own and shared machines, then its teams'.
+    let mut visible: Vec<(MachineRecord, Role, Option<String>)> = relay
+        .directory
+        .visible_to(who)
+        .into_iter()
+        .map(|(r, role)| (r, role, None))
+        .collect();
+    // Organizations (shadow / org): each org's machine list from
+    // the Spaces API. Listing is not access: opening one still asks
+    // the API (member, device approval).
+    let mut org_listed: Vec<(MachineRecord, String)> = Vec::new();
+    if source.evaluates_orgs() {
+        for org in &who.orgs {
+            let Ok(ids) = relay.org.org_machines(org.key()).await else {
+                continue;
+            };
+            for machine in ids {
+                if visible.iter().any(|(r, ..)| r.id == machine)
+                    || org_listed.iter().any(|(r, _)| r.id == machine)
+                {
+                    continue;
+                }
+                let Some(r) = relay.directory.get(&machine) else {
+                    continue;
+                };
+                // Listed only while the record's owner is a member
+                // of the same org (a binding takes any id).
+                let owner_in_org = relay
+                    .org
+                    .access(&r.owner.id, org.key(), &machine, None)
+                    .await
+                    .is_ok_and(|a| a.member);
+                if owner_in_org {
+                    org_listed.push((r, org.key().to_owned()));
+                }
+            }
+        }
+    }
+    if source == crate::org_access::TeamsSource::Org {
+        for (r, org) in org_listed {
+            visible.push((r, Role::Shared, Some(org)));
+        }
+    } else {
+        let own = visible.len();
+        for (machine, team) in relay.teams.machines_for(&who.account) {
+            if visible.iter().any(|(r, ..)| r.id == machine) {
+                continue;
+            }
+            // Only while the team's grant on it still holds.
+            if let Some(r) = relay.directory.get(&machine) {
+                if relay
+                    .machine_role(&r, who)
+                    .is_some_and(|(_, t)| t.contains(&team))
+                {
+                    visible.push((r, Role::Shared, Some(team)));
+                }
+            }
+        }
+        if source == crate::org_access::TeamsSource::Shadow {
+            let file: std::collections::BTreeSet<&str> =
+                visible[own..].iter().map(|(r, ..)| r.id.as_str()).collect();
+            let org: std::collections::BTreeSet<&str> =
+                org_listed.iter().map(|(r, _)| r.id.as_str()).collect();
+            for m in file.symmetric_difference(&org) {
+                let decision = if org.contains(m) {
+                    crate::org_access::OrgDecision::Granted { org: String::new() }
+                } else {
+                    crate::org_access::OrgDecision::NotShared
+                };
+                relay
+                    .org
+                    .shadow("list", &who.user, m, file.contains(m), &decision);
+            }
+        }
+    }
+    // A team machine the caller left stays out of their listing.
+    visible.retain(|(r, _, team)| team.is_none() || !r.hidden_from(&who.account));
+    visible
 }
 
 /// `x-cua-device-enrollment` on a listing for a device that is not
@@ -805,9 +895,19 @@ fn locked_view(relay: &Relay, record: &MachineRecord, role: Role) -> MachineView
         allow: Vec::new(),
         viewers: Vec::new(),
         clients: Vec::new(),
-        host: record.host.clone(),
+        // With phone support on, a token with no enrolled device learns names, not
+        // which Space belongs to which computer or what a computer reports.
+        host: if relay.config.push.is_some() {
+            None
+        } else {
+            record.host.clone()
+        },
         confirmed: record.confirmed,
-        meta: record.meta.clone(),
+        meta: if relay.config.push.is_some() {
+            Default::default()
+        } else {
+            record.meta.clone()
+        },
         team: None,
     }
 }
@@ -866,6 +966,9 @@ async fn patch_one(
     if let Err(r) = caller.require_device() {
         return r;
     }
+    if let Err(r) = caller.phone_needs_recent_sign_in(&relay) {
+        return r;
+    }
     let (before, role) = match authorize(&caller, &relay, &id) {
         Ok(v) => v,
         Err(r) => return r,
@@ -879,7 +982,7 @@ async fn patch_one(
         return r;
     }
     let actor = caller.actor();
-    match relay.directory.update(&id, &patch) {
+    match relay.directory.update(&id, &patch).await {
         Ok(record) => {
             apply_sharing(&relay, &record);
             audit_allow_changes(&relay, &record, &before.allow, actor.as_deref());
@@ -902,11 +1005,27 @@ async fn patch_one(
     }
 }
 
+/// The message for a Space whose computer was removed from the account.
+pub const DETACHED_MESSAGE: &str = "its computer was removed from the account";
+
+/// `DELETE /v1/machines/{id}`: removes the computer. Spaces it provided
+/// (records whose `host` is this id) are kept but detached: not listed, not
+/// reachable, back unchanged when the computer registers again with the
+/// same id. `?spaces=delete` also removes those records (the computer's
+/// owner only) and cuts their connections, and records them as pending
+/// deletions ([`crate::pending_deletions`]) first: the computer deletes
+/// them, files included, the next time it dials the relay.
 async fn delete_one(
     State(relay): State<Relay>,
     Path(id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
+    let delete_spaces = match query.get("spaces").map(String::as_str) {
+        None => false,
+        Some("delete") => true,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "spaces: delete"),
+    };
     let caller = match caller(&relay, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
@@ -914,17 +1033,77 @@ async fn delete_one(
     if let Err(r) = caller.require_device() {
         return r;
     }
-    let (_, role) = match authorize(&caller, &relay, &id) {
+    if let Err(r) = caller.phone_needs_recent_sign_in(&relay) {
+        return r;
+    }
+    let (record, role) = match authorize(&caller, &relay, &id) {
         Ok(v) => v,
         Err(r) => return r,
     };
     if let Err(r) = require_owner(role) {
         return r;
     }
-    match relay.directory.remove(&id) {
+    if delete_spaces && matches!(caller, Caller::Machine(_)) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "a computer token cannot delete its Spaces; use your account",
+        );
+    }
+    // The intent is durable before any record goes: a failed write refuses
+    // the removal, so no Space is forgotten without its delete pending.
+    if delete_spaces {
+        let spaces = relay
+            .directory
+            .children_of(&id)
+            .into_iter()
+            .map(|c| crate::pending_deletions::PendingSpace {
+                id: c.id,
+                name: c.name,
+            })
+            .collect();
+        if let Err(e) = relay
+            .pending_deletions
+            .record(
+                &id,
+                &record.owner.id,
+                &record.token_sha256,
+                caller.actor().or_else(|| Some(record.owner.id.clone())),
+                spaces,
+            )
+            .await
+        {
+            tracing::error!(machine = %id, error = %e, "pending deletions not recorded");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not record the Spaces to delete; nothing was removed",
+            );
+        }
+    }
+    match relay.directory.remove(&id).await {
         Ok(removed) => {
             relay.drop_machine(&id);
             relay.teams.forget_machine(&id);
+            // Its Spaces lose their computer: cut them either way, then
+            // forget them only when asked to.
+            for child in relay.directory.children_of(&id) {
+                relay.drop_machine(&child.id);
+                if !delete_spaces {
+                    continue;
+                }
+                match relay.directory.remove(&child.id).await {
+                    Ok(_) | Err(DirectoryError::NotFound) => {
+                        relay.teams.forget_machine(&child.id);
+                        relay.devices.audit(
+                            &child.owner.id,
+                            AuditEvent::new("machine_removed")
+                                .device(caller.actor().as_deref())
+                                .machine(&child.id)
+                                .detail(format!("Space of removed computer {id}")),
+                        );
+                    }
+                    Err(e) => return directory_error(e),
+                }
+            }
             tracing::info!(machine = %id, "machine removed");
             relay.devices.audit(
                 &removed.owner.id,
@@ -944,6 +1123,9 @@ async fn set_sharing(relay: Relay, id: String, headers: HeaderMap, sharing: bool
         Err(r) => return r,
     };
     if let Err(r) = caller.require_device() {
+        return r;
+    }
+    if let Err(r) = caller.phone_needs_recent_sign_in(&relay) {
         return r;
     }
     let (before, role) = match authorize(&caller, &relay, &id) {
@@ -969,7 +1151,7 @@ async fn set_sharing(relay: Relay, id: String, headers: HeaderMap, sharing: bool
             "sharing was stopped from your account; start it again from your account",
         );
     }
-    match relay.directory.set_sharing(&id, sharing, by) {
+    match relay.directory.set_sharing(&id, sharing, by).await {
         Ok(record) => {
             apply_sharing(&relay, &record);
             if before.sharing != record.sharing {
@@ -1002,6 +1184,9 @@ async fn confirm(
     if let Err(r) = caller.require_device() {
         return r;
     }
+    if let Err(r) = caller.phone_needs_recent_sign_in(&relay) {
+        return r;
+    }
     let (before, role) = match authorize(&caller, &relay, &id) {
         Ok(v) => v,
         Err(r) => return r,
@@ -1012,7 +1197,7 @@ async fn confirm(
     if before.confirmed {
         return Json(view(&relay, &headers, &before, Role::Owner)).into_response();
     }
-    match relay.directory.confirm(&id) {
+    match relay.directory.confirm(&id).await {
         Ok(record) => {
             relay.devices.audit(
                 &record.owner.id,
@@ -1069,6 +1254,9 @@ async fn leave(State(relay): State<Relay>, Path(id): Path<String>, headers: Head
     if let Err(r) = caller.require_device() {
         return r;
     }
+    if let Err(r) = caller.phone_needs_recent_sign_in(&relay) {
+        return r;
+    }
     let (record, role) = match authorize(&caller, &relay, &id) {
         Ok(v) => v,
         Err(r) => return r,
@@ -1084,7 +1272,7 @@ async fn leave(State(relay): State<Relay>, Path(id): Path<String>, headers: Head
     let record = if removed.is_empty() {
         record
     } else {
-        match relay.directory.remove_shares(&id, &removed) {
+        match relay.directory.remove_shares(&id, &removed).await {
             Ok(Some(r)) => r,
             Ok(None) => record,
             Err(e) => return directory_error(e),
@@ -1095,7 +1283,7 @@ async fn leave(State(relay): State<Relay>, Path(id): Path<String>, headers: Head
         .machine_role(&record, &who)
         .and_then(|(_, teams)| teams.into_iter().next());
     if hidden_team.is_some() {
-        if let Err(e) = relay.directory.hide_for(&id, &who.account) {
+        if let Err(e) = relay.directory.hide_for(&id, &who.account).await {
             return directory_error(e);
         }
     }

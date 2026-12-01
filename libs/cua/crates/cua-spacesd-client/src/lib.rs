@@ -21,8 +21,9 @@
 //!   scheme-specific value permits `ALL_PROXY`. Unauthenticated HTTP proxies
 //!   use CONNECT for both HTTP and HTTPS origins. Origin TLS verification stays
 //!   enabled. Proxy credentials, HTTPS/SOCKS proxies and CGI proxy use are refused;
-//!   a selected proxy failure never falls back to a direct connection. This does
-//!   not change the separate WebSocket media and tunnel transports.
+//!   a selected proxy failure never falls back to a direct connection. Media
+//!   and tunnel WebSockets to an endpoint ([`connect_websocket`]) follow the
+//!   same policy.
 //! - Auth: `authorization: Bearer <token>`; `x-cua-principal-bin`; through
 //!   a gateway (the relay) the gateway bearer, with the env token moved to
 //!   `x-cua-env-authorization`.
@@ -56,6 +57,7 @@ pub use computer::{
     DESKTOP_COMPONENT, DesktopReadiness, KeySpec, MediaOptions, MediaSession, Screenshot,
     ScreenshotOptions,
 };
+pub use connector::{RoutedStream, RoutedWebSocket, connect_websocket};
 pub use egress::EgressPolicy;
 pub use endpoint::{Endpoint, EndpointKind};
 pub use error::{Error, ErrorDetails, Result};
@@ -67,8 +69,8 @@ pub use http::{
     DEFAULT_HTTP_RESPONSE_LIMIT, DEFAULT_HTTP_TIMEOUT, HttpCall, HttpReply, MAX_HTTP_REQUEST_BYTES,
 };
 pub use process::{
-    Command, DEFAULT_PROCESS_KEEPALIVE, ExitStatus, Output, PROCESS_RUN_AS_FEATURE, ProcessEvent,
-    ProcessHandle, ProcessRef, Replay, RunAsMode,
+    Command, DEFAULT_PROCESS_KEEPALIVE, ExitStatus, Output, PROCESS_RUN_AS_FEATURE,
+    PROCESS_START_DEADLINE, ProcessEvent, ProcessHandle, ProcessRef, Replay, RunAsMode,
 };
 pub use record::{RecordOptions, Recorded, ScreenRecording, find_ffmpeg};
 pub use transport::{

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.70.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.6...cua-driver-rs-v0.70.7) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** a Linux launch settles on a window of a process its launcher forked ([#9004](https://github.com/trycua/cua/issues/9004)) ([2b8403a](https://github.com/trycua/cua/commit/2b8403ab2b3bd22f4ba1a8967633d75e88e4776e))
+* **cua-driver:** print AutomationId on display-only Windows get_window_state rows ([#9009](https://github.com/trycua/cua/issues/9009)) ([76b73d8](https://github.com/trycua/cua/commit/76b73d890af0f5214d54e728ee2f143b401faf91))
+* **cua-driver:** stamp the window-local point on macOS background clicks before macOS 27 ([#9008](https://github.com/trycua/cua/issues/9008)) ([acca6cd](https://github.com/trycua/cua/commit/acca6cd2ebc02b1e97f0f46a7803c91ac0a53ed9))
+
 ## [0.70.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.5...cua-driver-rs-v0.70.6) (2026-12-01)
 
 

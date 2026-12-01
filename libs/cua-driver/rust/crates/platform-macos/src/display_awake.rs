@@ -28,9 +28,9 @@
 //! 600); `0`, `off` or `false` turns the guard off.
 //!
 //! A display that is already off stays off under the guard, and while it is
-//! off WindowServer lists no active display: a ScreenCaptureKit display
-//! capture then completes with neither an image nor an error, which the
-//! `screencapturekit` Swift bridge traps on (SIGILL). [`wake_for_capture`]
+//! off WindowServer lists no active display, so a display capture has nothing
+//! to read (`captureImage(in:)` then completes with neither an image nor an
+//! error, which the `screencapturekit` Swift bridge traps on). [`wake_for_capture`]
 //! declares user activity to turn the display on before such a capture, and
 //! refuses with [`DisplayAsleep`] when it stays off. A display that comes on
 //! shows the login shield first: on an unlocked Mac the capture waits for it to
@@ -335,11 +335,6 @@ mod tests {
         );
         assert!(!held);
         assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    #[test]
-    fn display_asleep_names_its_code() {
-        assert!(DisplayAsleep.to_string().starts_with(DISPLAY_ASLEEP));
     }
 
     /// Holding and releasing the real assertion works and leaves nothing

@@ -141,10 +141,7 @@ impl Tool for GetDesktopStateTool {
         let (png, file_path, screenshot_width, screenshot_height, full_size, overlay_capture) =
             match res {
                 Ok(Ok(v)) => v,
-                Ok(Err(e)) if e.is::<crate::display_awake::DisplayAsleep>() => {
-                    return display_asleep(format!("Desktop screenshot failed: {e}"));
-                }
-                Ok(Err(e)) => return ToolResult::error(format!("Desktop screenshot failed: {e}")),
+                Ok(Err(e)) => return capture_failed(e),
                 Err(e) => return ToolResult::error(format!("Desktop screenshot task error: {e}")),
             };
 
@@ -207,7 +204,13 @@ impl Tool for GetDesktopStateTool {
     }
 }
 
-fn display_asleep(message: String) -> ToolResult {
+/// A display that stayed off is a typed `display_asleep` refusal; any other
+/// capture failure is a plain error.
+fn capture_failed(error: anyhow::Error) -> ToolResult {
+    let message = format!("Desktop screenshot failed: {error}");
+    if !error.is::<crate::display_awake::DisplayAsleep>() {
+        return ToolResult::error(message);
+    }
     ToolResult::error(message.clone()).with_structured(serde_json::json!({
         "status": "refused",
         "code": crate::display_awake::DISPLAY_ASLEEP,
@@ -247,15 +250,18 @@ mod tests {
 
     #[test]
     fn a_display_that_stays_off_is_a_typed_refusal() {
-        let message = format!(
-            "Desktop screenshot failed: {}",
-            crate::display_awake::DisplayAsleep
-        );
-        let refused = display_asleep(message.clone());
+        let refused = capture_failed(anyhow::Error::from(crate::display_awake::DisplayAsleep));
         assert_eq!(refused.is_error, Some(true));
         let structured = refused.structured_content.unwrap();
+        assert_eq!(structured["status"], "refused");
         assert_eq!(structured["code"], "display_asleep");
-        assert_eq!(structured["refusal"]["message"], message.as_str());
+        assert_eq!(structured["refusal"]["code"], "display_asleep");
+        let message = structured["refusal"]["message"].as_str().unwrap();
+        assert!(message.starts_with("Desktop screenshot failed: display_asleep: "));
+
+        let failed = capture_failed(anyhow::anyhow!("SCShareableContent::get failed"));
+        assert_eq!(failed.is_error, Some(true));
+        assert!(failed.structured_content.is_none());
     }
 
     #[test]

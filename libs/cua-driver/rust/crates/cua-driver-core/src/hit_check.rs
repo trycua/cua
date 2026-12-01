@@ -31,6 +31,8 @@ pub fn verify_hit_schema() -> Value {
             target or inside it. Otherwise nothing is sent and the click is refused with \
             hit_mismatch, hit_check_unavailable or foreground_unavailable. Valid with the default \
             press action, the left button, no modifier and no x/y; it is foreground delivery. \
+            With count above 1 the hit test runs again before every press, and a press whose \
+            check fails is not sent; the result then names the clicks sent (effect partial). \
             Default false."
     })
 }
@@ -249,6 +251,65 @@ pub fn check_settled<P: HitProbe>(
     }
 }
 
+/// How a run of presses ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Presses {
+    /// Every press was checked and sent.
+    Sent,
+    /// The check before the first press failed: nothing was sent.
+    Refused(HitRefusal, String),
+    /// `sent` presses went out, then the check before the next one failed
+    /// and the rest were not sent (`effect: "partial"`, `clicks_sent`).
+    Stopped {
+        sent: usize,
+        refusal: HitRefusal,
+        detail: String,
+    },
+    /// Sending press `sent + 1` failed; it may have been partly delivered.
+    Failed { sent: usize, error: String },
+}
+
+/// Send `count` presses, running `check` right before each one: `count`
+/// applies as for a pixel click, and every press needs its own passing
+/// check, so one hit test never covers a press after something changed.
+pub fn press_each(
+    count: usize,
+    mut check: impl FnMut(usize) -> Result<(), (HitRefusal, String)>,
+    mut press: impl FnMut(usize) -> Result<(), String>,
+) -> Presses {
+    for index in 0..count.max(1) {
+        if let Err((refusal, detail)) = check(index) {
+            return if index == 0 {
+                Presses::Refused(refusal, detail)
+            } else {
+                Presses::Stopped {
+                    sent: index,
+                    refusal,
+                    detail,
+                }
+            };
+        }
+        if let Err(error) = press(index) {
+            return Presses::Failed { sent: index, error };
+        }
+    }
+    Presses::Sent
+}
+
+/// The error a stopped multi-click returns: some presses were sent.
+pub fn stopped(sent: usize, count: usize, refusal: HitRefusal, detail: &str) -> ToolResult {
+    ToolResult::error(format!(
+        "click: verify_hit sent {sent} of {count} presses, then stopped: {} ({detail})",
+        refusal.message()
+    ))
+    .with_structured(json!({
+        "code": refusal.code(),
+        "verify_hit": true,
+        "clicks_sent": sent,
+        "effect": "partial",
+    }))
+}
+
 /// Hit-test one point: `Ok` only when the element there is the target or
 /// inside it. An adapter whose posting step moves the pointer first runs
 /// this again after the move, immediately before the button goes down.
@@ -400,6 +461,88 @@ mod tests {
         let refused = check_settled(&mut probe, &1, budget, |_| sleeps += 1);
         assert_eq!(refused.unwrap_err().0, HitRefusal::HitCheckUnavailable);
         assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn every_press_needs_its_own_passing_check() {
+        let mut pressed = Vec::new();
+        assert_eq!(
+            press_each(
+                3,
+                |_| Ok(()),
+                |i| {
+                    pressed.push(i);
+                    Ok(())
+                }
+            ),
+            Presses::Sent
+        );
+        assert_eq!(pressed, [0, 1, 2]);
+
+        // Covered before the first press: nothing is sent.
+        let mut pressed = 0;
+        let outcome = press_each(
+            2,
+            |_| Err((HitRefusal::HitMismatch, "covered".into())),
+            |_| {
+                pressed += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            outcome,
+            Presses::Refused(HitRefusal::HitMismatch, "covered".into())
+        );
+        assert_eq!(pressed, 0);
+
+        // The first press opens something over the target: the second
+        // press is checked, fails and is not sent.
+        let mut probe = Fake::default();
+        let covered = std::cell::Cell::new(false);
+        let mut pressed = 0;
+        let outcome = press_each(
+            2,
+            |_| {
+                if covered.get() {
+                    probe.hit = Some(Ok(Some(9)));
+                }
+                hit_at(&mut probe, &1, 10.0, 20.0)
+            },
+            |_| {
+                pressed += 1;
+                covered.set(true);
+                Ok(())
+            },
+        );
+        let Presses::Stopped { sent, refusal, .. } = outcome else {
+            panic!("expected a stop after the first press: {outcome:?}");
+        };
+        assert_eq!((sent, refusal, pressed), (1, HitRefusal::HitMismatch, 1));
+
+        let failed = press_each(
+            2,
+            |_| Ok(()),
+            |i| {
+                if i == 1 {
+                    Err("SendInput".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(
+            failed,
+            Presses::Failed {
+                sent: 1,
+                error: "SendInput".into()
+            }
+        );
+
+        let result = stopped(1, 2, HitRefusal::HitMismatch, "covered");
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["effect"], "partial");
+        assert_eq!(structured["clicks_sent"], 1);
+        assert_eq!(structured["code"], "hit_mismatch");
     }
 
     #[test]

@@ -171,6 +171,33 @@ impl HitProbe for AxProbe {
     }
 }
 
+/// Whether the real pointer is at the checked point, right before a press:
+/// the press goes where the pointer is.
+fn pointer_at(x: f64, y: f64) -> Result<(), (HitRefusal, String)> {
+    use core_graphics::event::CGEvent;
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    let at = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .ok()
+        .and_then(|source| CGEvent::new(source).ok())
+        .map(|event| event.location())
+        .ok_or_else(|| {
+            (
+                HitRefusal::HitCheckUnavailable,
+                "the pointer position could not be read".to_owned(),
+            )
+        })?;
+    if (at.x - x).abs() > 1.0 || (at.y - y).abs() > 1.0 {
+        return Err((
+            HitRefusal::HitMismatch,
+            format!(
+                "the pointer is at ({:.0},{:.0}), not at the checked point ({x:.0},{y:.0})",
+                at.x, at.y
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// What the blocking part found.
 enum Outcome {
     Clicked(f64, f64),
@@ -228,7 +255,9 @@ fn run(
             x,
             y,
             count,
-            &mut |press| match hit_check::hit_at(&mut probe, &target, x, y) {
+            &mut |press| match hit_check::hit_at(&mut probe, &target, x, y)
+                .and_then(|()| pointer_at(x, y))
+            {
                 Ok(()) => Ok(()),
                 Err((refusal, detail)) => {
                     late = Some((press, refusal, detail));
@@ -327,16 +356,7 @@ pub(super) async fn click(
             sent,
             refusal,
             detail,
-        } => ToolResult::error(format!(
-            "verify_hit posted {sent} of {count} clicks, then stopped: {} ({detail})",
-            refusal.message()
-        ))
-        .with_structured(serde_json::json!({
-            "code": refusal.code(),
-            "verify_hit": true,
-            "clicks_sent": sent,
-            "effect": "partial",
-        })),
+        } => hit_check::stopped(sent, count, refusal, &detail),
         Outcome::PostFailed(error) => crate::security_prompt::tool_result(&error)
             .unwrap_or_else(|| ToolResult::error(format!(
                 "verify_hit click failed after the hit test passed; input may have been sent: {error}"

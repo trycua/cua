@@ -21,13 +21,10 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, SetCursorPos};
 
 struct UiaProbe {
     uia: IUIAutomation,
@@ -176,10 +173,12 @@ fn run_in_com(hwnd: u64, element: &RetainedElement, count: usize) -> Outcome {
     })
 }
 
-/// The SendInput click for `verify_hit`: it never activates a window. The
-/// pointer is placed and allowed to settle first (a hover overlay can open
-/// under it), and right before every press the window must still be in the
-/// foreground and the hit test at the point must still find the target.
+/// The SendInput click for `verify_hit`: it never activates a window and
+/// sends no pointer move. The pointer is placed with a cursor warp and
+/// allowed to settle (a hover overlay can open under it). Right before every
+/// press the hit test at the point must still find the target, and then the
+/// window must still be in the foreground and the real pointer must be at
+/// the checked point (a `ClipCursor` confinement can hold it elsewhere).
 fn send_checked_click(
     window: HWND,
     x: i32,
@@ -191,21 +190,12 @@ fn send_checked_click(
     if let Some(message) = crate::input::post_message_blocked_by_uipi(hwnd) {
         return Outcome::Refused(HitRefusal::ForegroundUnavailable, message);
     }
-    let (vd_x, vd_y, vd_w, vd_h) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
-        )
-    };
-    let (dx, dy) = crate::virtualdesk::to_virtualdesk_absolute(x, y, vd_x, vd_y, vd_w, vd_h);
-    let mouse = |flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32| INPUT {
+    let button = |flags: MOUSE_EVENT_FLAGS| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                dx,
-                dy,
+                dx: 0,
+                dy: 0,
                 mouseData: 0,
                 dwFlags: flags,
                 time: 0,
@@ -213,56 +203,78 @@ fn send_checked_click(
             },
         },
     };
-    let move_to = mouse(
-        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        dx,
-        dy,
-    );
-    let down = mouse(MOUSEEVENTF_LEFTDOWN, 0, 0);
-    let up = mouse(MOUSEEVENTF_LEFTUP, 0, 0);
+    let events = [button(MOUSEEVENTF_LEFTDOWN), button(MOUSEEVENTF_LEFTUP)];
+    let size = std::mem::size_of::<INPUT>() as i32;
 
-    // A cursor warp, not a synthesized event; the press waits for the
-    // pointer's hover state to settle.
     let _ = unsafe { SetCursorPos(x, y) };
     std::thread::sleep(POINTER_SETTLE);
-    let size = std::mem::size_of::<INPUT>() as i32;
-    for press in 0..count.max(1) {
-        let stale = if unsafe { GetForegroundWindow() } != window {
-            Some((
-                HitRefusal::ForegroundUnavailable,
-                format!("HWND 0x{hwnd:x} lost the foreground before the press"),
-            ))
-        } else {
-            recheck(x, y).err()
-        };
-        if let Some((refusal, detail)) = stale {
-            return if press == 0 {
-                Outcome::Refused(
-                    refusal,
-                    format!("{detail}; the pointer was moved to the point, but no click was sent"),
-                )
+    let presses = hit_check::press_each(
+        count,
+        |press| {
+            // The gap between presses comes before the check, so the check
+            // stays right before its press.
+            if press > 0 {
+                std::thread::sleep(PRESS_GAP);
+            }
+            recheck(x, y)?;
+            // The hit test is a cross-process call: read the foreground
+            // and the pointer after it, right before the press.
+            if unsafe { GetForegroundWindow() } != window {
+                return Err((
+                    HitRefusal::ForegroundUnavailable,
+                    format!("HWND 0x{hwnd:x} lost the foreground before the press"),
+                ));
+            }
+            let mut at = POINT::default();
+            if unsafe { GetCursorPos(&mut at) }.is_err() {
+                return Err((
+                    HitRefusal::HitCheckUnavailable,
+                    "the pointer position could not be read".into(),
+                ));
+            }
+            if (at.x, at.y) != (x, y) {
+                return Err((
+                    HitRefusal::HitMismatch,
+                    format!(
+                        "the pointer is held at ({},{}), not at the checked point ({x},{y})",
+                        at.x, at.y
+                    ),
+                ));
+            }
+            Ok(())
+        },
+        |press| {
+            let sent = unsafe { SendInput(&events, size) };
+            if sent as usize == events.len() {
+                Ok(())
             } else {
-                Outcome::Stopped {
-                    sent: press,
-                    refusal,
-                    detail,
-                }
-            };
-        }
-        let events = [move_to, down, up];
-        let sent = unsafe { SendInput(&events, size) };
-        if sent as usize != events.len() {
-            return Outcome::PostFailed(anyhow::anyhow!(
-                "SendInput inserted {sent} of {} events for press {}",
-                events.len(),
-                press + 1
-            ));
-        }
-        if press + 1 < count {
-            std::thread::sleep(PRESS_GAP);
+                Err(format!(
+                    "SendInput inserted {sent} of {} events for press {}",
+                    events.len(),
+                    press + 1
+                ))
+            }
+        },
+    );
+    match presses {
+        hit_check::Presses::Sent => Outcome::Clicked(x, y),
+        hit_check::Presses::Refused(refusal, detail) => Outcome::Refused(
+            refusal,
+            format!("{detail}; the pointer was moved to the point, but no click was sent"),
+        ),
+        hit_check::Presses::Stopped {
+            sent,
+            refusal,
+            detail,
+        } => Outcome::Stopped {
+            sent,
+            refusal,
+            detail,
+        },
+        hit_check::Presses::Failed { sent, error } => {
+            Outcome::PostFailed(anyhow::anyhow!("{error} (after {sent} complete presses)"))
         }
     }
-    Outcome::Clicked(x, y)
 }
 
 /// `click` with `verify_hit: true` on an element token.
@@ -297,16 +309,7 @@ pub(super) async fn click(
             sent,
             refusal,
             detail,
-        }) => ToolResult::error(format!(
-            "verify_hit sent {sent} of {count} clicks, then stopped: {} ({detail})",
-            refusal.message()
-        ))
-        .with_structured(json!({
-            "code": refusal.code(),
-            "verify_hit": true,
-            "clicks_sent": sent,
-            "effect": "partial",
-        })),
+        }) => hit_check::stopped(sent, count, refusal, &detail),
         Ok(Outcome::PostFailed(error)) => ToolResult::error(format!(
             "verify_hit click failed after the hit test passed; input may have been sent: {error}"
         )),

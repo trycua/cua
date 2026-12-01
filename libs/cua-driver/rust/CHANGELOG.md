@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.70.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.2...cua-driver-rs-v0.70.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **ci:** retry installer release downloads on non-standard HTTP statuses ([#8973](https://github.com/trycua/cua/issues/8973)) ([32a0202](https://github.com/trycua/cua/commit/32a0202ddf16de95ef80f04733b1c0f66282d25d))
+* **cua-driver:** handle layered overlay windows in Windows capture, UIA and desktop drag ([#8963](https://github.com/trycua/cua/issues/8963)) ([1864fd7](https://github.com/trycua/cua/commit/1864fd7e00e4b131cf70a908f293146aadc1546f))
+* **cua-driver:** keep the agent cursor below the user's front window when its target closes ([#8956](https://github.com/trycua/cua/issues/8956)) ([3198115](https://github.com/trycua/cua/commit/31981152443de69c9f67f534b5b5db9b98b3f136))
+* **cua-driver:** run background macOS menu commands that need the key window ([#8957](https://github.com/trycua/cua/issues/8957)) ([0663cc0](https://github.com/trycua/cua/commit/0663cc06330092e49fc02d12b736959320035e23))
+* **cua-driver:** run screencapture by absolute path and let hosts turn it off ([#8972](https://github.com/trycua/cua/issues/8972)) ([073c106](https://github.com/trycua/cua/commit/073c10649fbac2b64d23fbe2a636b9c9a25c120b))
+* **cua-driver:** start the macOS LaunchAgent instead of a second daemon ([#8968](https://github.com/trycua/cua/issues/8968)) ([e350869](https://github.com/trycua/cua/commit/e3508699555f06900ab155432a978ef8a4c32b55))
+
 ## [0.70.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.1...cua-driver-rs-v0.70.2) (2026-12-01)
 
 

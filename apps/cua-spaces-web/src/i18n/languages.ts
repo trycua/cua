@@ -21,7 +21,10 @@ export interface UiLanguage {
 
 /** English is the source and the fallback. Add a language here when its
  * files are under `locales/<code>/`. */
-export const LANGUAGES: readonly UiLanguage[] = [{ code: "en", endonym: "English", status: "reviewed" }];
+export const LANGUAGES: readonly UiLanguage[] = [
+  { code: "en", endonym: "English", status: "reviewed" },
+  { code: "zh-Hans", endonym: "简体中文", status: "draft" },
+];
 
 export const FALLBACK_LOCALE = "en";
 

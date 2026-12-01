@@ -1,0 +1,16 @@
+{
+  "ci.page.title": "CI Runners",
+  "ci.off.title": "CI Runners 已关闭",
+  "ci.off.body": "此功能目前为实验性功能。请运行 cua experiments enable ci-runners 开启。",
+  "ci.unavailable.title": "此处不可用",
+  "ci.unavailable.body": "此窗口暂时无法访问 Cua CI。请从 Cua Spaces 应用中打开。",
+  "ci.error.read_title": "无法读取 CI Runners",
+  "ci.autopilot.goal": "目标",
+  "ci.autopilot.budget": "预算",
+  "ci.connect.token_placeholder": "github_pat_",
+  "ci.jobs.timeline_aria": "{wait}，{run}",
+  "ci.jobs.reading_log": "正在读取日志",
+  "ci.jobs.empty_log": "这台电脑上没有记录到此作业的日志。",
+  "ci.repositories.hide": "隐藏",
+  "ci.repositories.choose": "选择"
+}

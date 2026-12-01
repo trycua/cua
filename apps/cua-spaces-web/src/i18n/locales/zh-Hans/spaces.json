@@ -1,0 +1,21 @@
+{
+  "spaces.power.suspend": "挂起",
+  "spaces.power.resume": "恢复",
+  "spaces.power.turn_off": "关闭",
+  "spaces.power.turn_on": "开启",
+  "spaces.status.failed": "失败",
+  "spaces.status.cancelling": "正在取消…",
+  "spaces.status.this_mac": "这台 Mac",
+  "spaces.status.running": "运行中",
+  "spaces.status.local": "本地",
+  "spaces.status.approval": "需要批准",
+  "spaces.status.suspended": "已挂起",
+  "spaces.status.starting": "正在启动",
+  "spaces.status.deleting": "正在删除…",
+  "spaces.status.stopped": "已停止",
+  "spaces.status.stopped_reason": "已停止：{reason}",
+  "spaces.status.suspending": "正在挂起…",
+  "spaces.status.resuming": "正在恢复…",
+  "spaces.status.turning_off": "正在关闭…",
+  "spaces.status.turning_on": "正在开启…"
+}

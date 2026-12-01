@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.71.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.71.0...cua-driver-rs-v0.71.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** guard isolated macOS browser launches against focus steal ([#9048](https://github.com/trycua/cua/issues/9048)) ([3beaec8](https://github.com/trycua/cua/commit/3beaec8c5bd4aa614662242cde0c7222f34db1de))
+
 ## [0.71.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.7...cua-driver-rs-v0.71.0) (2026-12-01)
 
 

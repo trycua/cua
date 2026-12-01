@@ -1344,11 +1344,8 @@ mod tests {
             .inspect(|_| {
                 read.set(read.get() + 1);
             });
-        let found = first_matching_window(
-            candidates,
-            |&w| w == 42,
-            |w| released.borrow_mut().push(w),
-        );
+        let found =
+            first_matching_window(candidates, |&w| w == 42, |w| released.borrow_mut().push(w));
         assert_eq!(found, Some(42));
         assert_eq!(*released.borrow(), [7]);
         assert_eq!(read.get(), 3, "the candidate after the match is not read");

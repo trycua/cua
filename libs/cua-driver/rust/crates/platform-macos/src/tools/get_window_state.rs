@@ -174,14 +174,15 @@ fn off_space_staleness_note(
         );
     }
     own_renderer.then_some(
-        "This window is on another Space and its app pauses painting while hidden, so \
-         this screenshot can show an older state; the accessibility tree is the better \
+        "This window is on another Space and its app bundles a renderer that can pause \
+         painting while hidden, so this screenshot may show an older state; the \
+         accessibility tree is the better \
          signal but can lag too, so confirm an action's effect in a later read or after \
          the window is shown.",
     )
 }
 
-/// Bundled frameworks of apps that draw with their own renderer, which stops
+/// Bundled frameworks of apps that draw with their own renderer, which can stop
 /// painting while the window is not visible: ANGLE (Chromium-based apps,
 /// WeChat), Electron, CEF and Qt.
 const OWN_RENDERER_FRAMEWORKS: &[&str] = &[

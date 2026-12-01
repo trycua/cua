@@ -223,6 +223,32 @@ pub fn check<P: HitProbe>(
     Ok((x, y))
 }
 
+/// How long [`check_settled`] lets a just-fronted window's stacking settle.
+pub const SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_millis(600);
+const SETTLE_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// [`check`] right after fronting: the window server can report the window
+/// focused before its stacking reaches the hit test, so a `hit_mismatch` is
+/// retried until `budget` runs out. Every other answer returns at once, and
+/// nothing passes without a hit test that finds the target.
+pub fn check_settled<P: HitProbe>(
+    probe: &mut P,
+    target: &P::Element,
+    budget: std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<(f64, f64), (HitRefusal, String)> {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        match check(probe, target) {
+            Err((HitRefusal::HitMismatch, _)) if waited < budget => {
+                sleep(SETTLE_STEP);
+                waited += SETTLE_STEP;
+            }
+            verdict => return verdict,
+        }
+    }
+}
+
 /// Hit-test one point: `Ok` only when the element there is the target or
 /// inside it. An adapter whose posting step moves the pointer first runs
 /// this again after the move, immediately before the button goes down.
@@ -273,6 +299,8 @@ mod tests {
         parent_error_at: Option<u32>,
         same_error: bool,
         parent_reads: usize,
+        /// Answers for successive hit tests, before `hit` takes over.
+        hits: std::collections::VecDeque<Result<Option<u32>, String>>,
     }
 
     impl HitProbe for Fake {
@@ -281,6 +309,9 @@ mod tests {
             self.centre.clone().unwrap_or(Ok(Some((10.0, 20.0))))
         }
         fn hit(&mut self, _: f64, _: f64) -> Result<Option<u32>, String> {
+            if let Some(next) = self.hits.pop_front() {
+                return next;
+            }
             self.hit.clone().unwrap_or(Ok(Some(1)))
         }
         fn parent(&mut self, element: &u32) -> Result<Option<u32>, String> {
@@ -335,6 +366,40 @@ mod tests {
         };
         assert!(!hits_target(&mut probe, 100, &(deepest + 1)).unwrap());
         assert_eq!(probe.parent_reads, MAX_ANCESTORS);
+    }
+
+    #[test]
+    fn a_just_fronted_window_gets_the_settle_budget_and_no_more() {
+        let budget = std::time::Duration::from_millis(200);
+        // Covered for two reads, then the fronted target is on top.
+        let mut probe = Fake {
+            hits: [Ok(Some(9)), Ok(Some(9))].into_iter().collect(),
+            ..Fake::default()
+        };
+        let mut slept = Vec::new();
+        assert_eq!(
+            check_settled(&mut probe, &1, budget, |step| slept.push(step)),
+            Ok((10.0, 20.0))
+        );
+        assert_eq!(slept.len(), 2);
+        // Covered for good: refused once the budget is spent.
+        let mut probe = Fake {
+            hit: Some(Ok(Some(9))),
+            ..Fake::default()
+        };
+        let mut slept = std::time::Duration::ZERO;
+        let refused = check_settled(&mut probe, &1, budget, |step| slept += step);
+        assert_eq!(refused.unwrap_err().0, HitRefusal::HitMismatch);
+        assert_eq!(slept, budget);
+        // A failed read is not retried.
+        let mut probe = Fake {
+            hit: Some(Err("ElementFromPoint failed".into())),
+            ..Fake::default()
+        };
+        let mut sleeps = 0;
+        let refused = check_settled(&mut probe, &1, budget, |_| sleeps += 1);
+        assert_eq!(refused.unwrap_err().0, HitRefusal::HitCheckUnavailable);
+        assert_eq!(sleeps, 0);
     }
 
     #[test]

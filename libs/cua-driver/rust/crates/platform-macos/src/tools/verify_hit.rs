@@ -201,7 +201,12 @@ fn run(
     let fronted = crate::input::skylight::with_foreground_hid_activation(pid, window_id, || {
         // First check before anything moves: a refusal here leaves the
         // pointer where it was.
-        let (x, y) = match hit_check::check(&mut probe, &target) {
+        let (x, y) = match hit_check::check_settled(
+            &mut probe,
+            &target,
+            hit_check::SETTLE_BUDGET,
+            std::thread::sleep,
+        ) {
             Ok(point) => point,
             Err(refusal) => {
                 checked = Some(Err(refusal));

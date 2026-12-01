@@ -143,7 +143,12 @@ fn run_in_com(hwnd: u64, element: &RetainedElement, count: usize) -> Outcome {
             format!("Windows did not bring HWND 0x{hwnd:x} to the foreground"),
         );
     }
-    let (x, y) = match hit_check::check(&mut probe, target) {
+    let (x, y) = match hit_check::check_settled(
+        &mut probe,
+        target,
+        hit_check::SETTLE_BUDGET,
+        std::thread::sleep,
+    ) {
         Ok((x, y)) => (x as i32, y as i32),
         Err((refusal, detail)) => return Outcome::Refused(refusal, detail),
     };

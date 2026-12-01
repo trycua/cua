@@ -140,7 +140,7 @@ mod video_start {
             )
             .unwrap();
         recording.finish_turn_with_outcome(pending, "Pressed a", None, false);
-        recording.stop_owner(None).unwrap();
+        recording.stop(StopBy::Anyone).unwrap();
 
         let action: Value = serde_json::from_slice(
             &std::fs::read(directory.path().join("turn-00001").join("action.json")).unwrap(),

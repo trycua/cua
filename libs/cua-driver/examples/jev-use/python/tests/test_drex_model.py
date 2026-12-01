@@ -236,6 +236,27 @@ class CliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("require --model s1 or drex", result.stderr)
 
+    def test_verifier_does_not_bind_a_drex_screenshot_for_the_caller(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(BASE / "verify_decision_cli.py"),
+                "--model",
+                "drex",
+                "--screenshot",
+                str(SCREENSHOT),
+            ],
+            text=True,
+            capture_output=True,
+            env={k: v for k, v in os.environ.items() if k != "NACE_API_KEY"},
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(
+            "--model drex needs --screenshot and --screenshot-capture-id together", result.stderr
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

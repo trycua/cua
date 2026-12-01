@@ -139,6 +139,8 @@ carries no pixels. A capture ID that differs from the request's returns
 `error` before any request is sent; as with multimodal S1, the adapter checks
 the identity but cannot authenticate the image contents. Send only screenshots
 you intend to share with that service, and keep `NACE_API_KEY` out of CI.
+`verify_decision_cli.py --model drex` accepts the same pair and never fills in
+the capture ID for you; it must equal the fixture's.
 
 TypeScript callers use `typescript/drex_model.ts`: `chooseBoundedWithDrex` is
 the twin of `chooseBoundedWithTypeSafe`, and `DrexDecisionModel` scores a

@@ -30,9 +30,20 @@ def main() -> None:
             "(drex sends it to the remote provider)"
         ),
     )
+    parser.add_argument(
+        "--screenshot-capture-id",
+        help=(
+            "drex only, required with --screenshot: the capture ID you confirm the image "
+            "belongs to; it must equal the fixture capture"
+        ),
+    )
     args = parser.parse_args()
     if args.screenshot is not None and args.model not in {"s1", "drex"}:
         parser.error("--screenshot requires --model s1 or drex")
+    if args.model == "drex" and (args.screenshot is None) != (args.screenshot_capture_id is None):
+        parser.error("--model drex needs --screenshot and --screenshot-capture-id together")
+    if args.model != "drex" and args.screenshot_capture_id is not None:
+        parser.error("--screenshot-capture-id applies only to --model drex")
 
     root = Path(__file__).resolve().parent
     fixture_name = {
@@ -51,7 +62,7 @@ def main() -> None:
             "--screenshot",
             str(args.screenshot),
             "--screenshot-capture-id",
-            request["capture_id"],
+            args.screenshot_capture_id if args.model == "drex" else request["capture_id"],
         ]
     result = subprocess.run(
         command,

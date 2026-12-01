@@ -206,7 +206,10 @@ cua-driver serve \
 
 For a standalone standard-mode launch instead, use
 `cua-driver mcp --grant existing-profile` or
-`cua-driver serve --grant existing-profile`. Then request the exact window:
+`cua-driver serve --grant existing-profile`. On macOS with the
+[LaunchAgent](/cua-driver/guides/operate#keep-it-running) installed, `mcp`
+starts the agent's daemon instead, so put `--grant existing-profile` in the
+agent's `serve` arguments. Then request the exact window:
 
 ```jsonc skip="pseudo"
 browser_prepare({

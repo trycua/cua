@@ -5,6 +5,7 @@ import { app } from "electron";
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import * as path from "node:path";
 import type { ThemeSource } from "./channels";
+import type { GpuFailure } from "./gpu";
 
 export interface WindowBounds {
   x?: number;
@@ -49,6 +50,8 @@ export interface Settings {
   globalShortcut?: string;
   /** Present once the Swift app's state was taken over (macOS). */
   swiftMigration?: SwiftMigration;
+  /** Linux: the GPU process failed under this Chromium, so launches start with the GPU off (gpu.ts). */
+  gpuFailure?: GpuFailure;
 }
 
 const file = () => path.join(app.getPath("userData"), "settings.json");

@@ -40,8 +40,9 @@ fn def() -> &'static ToolDef {
              `delivery_mode` ladder as click/type_text — it does NOT raise the \
              window by default:\n\
              • `background` (default): post the combo to the target pid WITHOUT \
-               fronting or raising it — uses the macOS 14+ auth-message envelope so \
-               Chromium/Electron accept it as trusted live input. With an AX target, \
+               fronting or raising it — uses the macOS 14+ auth-message envelope. \
+               Chromium/Electron renderers often drop it anyway; an unverifiable \
+               result for one carries `escalation.recommended: \"foreground\"`. With an AX target, \
                focus that exact element first. No top-level focus steal. \
                `window_id` here only targets the combo; it does not raise. Background \
                key events never reach a native app's menus, so when the combo is a \
@@ -435,6 +436,7 @@ impl Tool for HotkeyTool {
                         wid,
                         item.path,
                         super::invoke_menu::MenuRequest::KeyEquivalent(key_display.clone()),
+                        false,
                     )
                     .await;
                     // Only unavailable background menus may fall back to keys;
@@ -679,12 +681,24 @@ impl Tool for HotkeyTool {
                 } else {
                     ""
                 };
+                let chromium_embedder = !fg
+                    && tokio::task::spawn_blocking(move || {
+                        super::type_text::is_chromium_embedder(pid)
+                    })
+                    .await
+                    .unwrap_or(false);
+                let structured = delivered_structured(fg, chromium_embedder);
+                let note = if structured.get("escalation").is_some() {
+                    format!(" {}", super::CHROMIUM_BACKGROUND_KEY_NOTE)
+                } else {
+                    String::new()
+                };
                 ToolResult::text(format!(
                     "Pressed {key_display} on pid {pid}{label}. Read the window before \
-                     sending it again.{}",
+                     sending it again.{note}{}",
                     changes.result_suffix()
                 ))
-                .with_structured(delivered_structured(fg))
+                .with_structured(structured)
             }
             Ok(Err(e)) => crate::security_prompt::tool_result(&e)
                 .unwrap_or_else(|| ToolResult::error(format!("hotkey failed: {e}"))),
@@ -693,21 +707,27 @@ impl Tool for HotkeyTool {
     }
 }
 
+/// Keys may follow only a plain `background_unavailable`: not while a menu
+/// the menu route opened may still be open and would take them.
 fn menu_allows_key_fallback(result: &ToolResult) -> bool {
+    let data = result.structured_content.as_ref();
     result.is_error == Some(true)
-        && result
-            .structured_content
-            .as_ref()
-            .and_then(|v| v["code"].as_str())
-            == Some("background_unavailable")
+        && data.and_then(|v| v["code"].as_str()) == Some("background_unavailable")
+        && data.and_then(|v| v["menu_may_be_open"].as_bool()) != Some(true)
 }
 
-fn delivered_structured(foreground: bool) -> Value {
-    serde_json::json!({
+fn delivered_structured(foreground: bool, chromium_embedder: bool) -> Value {
+    let mut structured = serde_json::json!({
         "path": if foreground { "key_events_fg" } else { "key_events" },
         "verified": false,
         "effect": "unverifiable",
-    })
+    });
+    if let Some(escalation) =
+        super::chromium_background_key_escalation(foreground, chromium_embedder)
+    {
+        structured["escalation"] = escalation;
+    }
+    structured
 }
 
 #[cfg(test)]
@@ -745,16 +765,55 @@ mod tests {
         }
         assert!(!menu_allows_key_fallback(&ToolResult::error("unknown")));
         assert!(!menu_allows_key_fallback(&ToolResult::text("done")));
+        // A menu the route opened may still be open: keys would land in it.
+        let open = ToolResult::error("refused").with_structured(serde_json::json!({
+            "code": "background_unavailable",
+            "menu_may_be_open": true
+        }));
+        assert!(!menu_allows_key_fallback(&open));
     }
 
     #[test]
     fn a_delivered_combo_suggests_no_resend() {
-        for foreground in [false, true] {
-            let structured = delivered_structured(foreground);
-            assert!(structured.get("escalation").is_none());
-            assert_eq!(structured["effect"], "unverifiable");
-            assert_eq!(structured["verified"], false);
+        for (foreground, path) in [(false, "key_events"), (true, "key_events_fg")] {
+            assert_eq!(
+                delivered_structured(foreground, false),
+                serde_json::json!({
+                    "path": path,
+                    "verified": false,
+                    "effect": "unverifiable",
+                })
+            );
         }
+    }
+
+    #[test]
+    fn a_background_combo_to_a_chromium_app_recommends_foreground() {
+        assert_eq!(
+            delivered_structured(false, true),
+            serde_json::json!({
+                "path": "key_events",
+                "verified": false,
+                "effect": "unverifiable",
+                "escalation": {
+                    "recommended": "foreground",
+                    "reason": super::super::CHROMIUM_BACKGROUND_KEY_NOTE,
+                    "requires": ["window_id"]
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn a_foreground_combo_to_a_chromium_app_suggests_no_resend() {
+        assert_eq!(
+            delivered_structured(true, true),
+            serde_json::json!({
+                "path": "key_events_fg",
+                "verified": false,
+                "effect": "unverifiable",
+            })
+        );
     }
 
     #[tokio::test]

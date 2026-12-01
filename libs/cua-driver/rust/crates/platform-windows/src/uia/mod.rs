@@ -5,7 +5,7 @@
 //!
 //! Produces the same Markdown format as the macOS AX tree:
 //!   `INDENT- [N] ControlType "Name" [value="..." id=... actions=[...]]`
-//!   `INDENT- ControlType = "Value"` (non-indexed read-only elements)
+//!   `INDENT- ControlType "Name" = "Value" [id=... enabled=false]` (non-indexed read-only elements)
 //!
 //! Uses IUIAutomation COM interface (available Windows 7+).
 //! Uses IUIAutomationCacheRequest to batch-fetch all properties in one RPC
@@ -13,11 +13,12 @@
 //!  take >4s when reading each property individually).
 
 use cua_driver_core::walk_budget::WalkBudget;
-use windows::core::{Interface, BSTR, HRESULT};
+use windows::core::{Interface, HRESULT};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, TRUE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
@@ -320,6 +321,21 @@ unsafe fn walk_tree_unsafe(
     max_depth: usize,
     budget: &mut WalkBudget,
 ) -> UiaTreeResult {
+    // Layered + noactivate + toolwindow overlays (the Wails floating ball in
+    // #5783) have been seen to crash uiautomationcore.dll during the subtree
+    // walk, taking the daemon down. Walk them through MSAA, like SAL windows.
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+        let hwnd_win = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        let style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) as u32;
+        let mask = WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+        if style & mask == mask {
+            return crate::msaa::walk_msaa_tree_budgeted(hwnd, budget);
+        }
+    }
+
     if let Err(e) = ensure_com() {
         return UiaTreeResult {
             tree_markdown: e,
@@ -499,8 +515,10 @@ unsafe fn walk_tree_unsafe(
                 );
 
                 if fallback_nodes.iter().any(|n| n.element_index.is_some()) {
-                    nodes = fallback_nodes;
+                    release_walk_nodes(std::mem::replace(&mut nodes, fallback_nodes));
                     lines = fallback_lines;
+                } else {
+                    release_walk_nodes(fallback_nodes);
                 }
             }
         }
@@ -599,14 +617,11 @@ unsafe fn walk_root_by_pid(
         // pattern below for VT_BOOL.
         let pid: u32 = match elem.GetCurrentPropertyValue(UIA_ProcessIdPropertyId) {
             Ok(v) => {
-                let raw = v.as_raw();
-                if raw.Anonymous.Anonymous.vt != 3
-                /* VT_I4 */
-                {
+                if v.vt() != VT_I4 {
                     walk_state.mark_incomplete();
                     continue;
                 }
-                raw.Anonymous.Anonymous.Anonymous.lVal as u32
+                v.Anonymous.Anonymous.Anonymous.lVal as u32
             }
             Err(e) => {
                 tracing::debug!(target: "uia", "root child {i} ProcessId read failed: {e}");
@@ -997,10 +1012,8 @@ fn read_cached_bstr(
 ) -> Option<String> {
     unsafe {
         let variant = element.GetCachedPropertyValue(property_id).ok()?;
-        if variant.as_raw().Anonymous.Anonymous.vt == 8 {
-            let bstr = BSTR::from_raw(variant.as_raw().Anonymous.Anonymous.Anonymous.bstrVal);
-            let s = bstr.to_string();
-            std::mem::forget(bstr);
+        if variant.vt() == VT_BSTR {
+            let s = variant.Anonymous.Anonymous.Anonymous.bstrVal.to_string();
             if s.trim().is_empty() {
                 None
             } else {
@@ -1027,7 +1040,7 @@ fn read_cached_is_password(element: &IUIAutomationElement) -> Option<bool> {
     unsafe {
         variant_bool(
             &element
-                .GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, TRUE)
+                .GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, TRUE.as_bool())
                 .ok()?,
         )
     }
@@ -1035,9 +1048,9 @@ fn read_cached_is_password(element: &IUIAutomationElement) -> Option<bool> {
 
 /// A `VT_BOOL` variant's value; `None` for any other type, including the
 /// not-supported sentinel.
-unsafe fn variant_bool(variant: &windows::core::VARIANT) -> Option<bool> {
-    if variant.as_raw().Anonymous.Anonymous.vt == 11 {
-        Some(variant.as_raw().Anonymous.Anonymous.Anonymous.boolVal != 0)
+unsafe fn variant_bool(variant: &VARIANT) -> Option<bool> {
+    if variant.vt() == VT_BOOL {
+        Some(variant.Anonymous.Anonymous.Anonymous.boolVal.as_bool())
     } else {
         None
     }
@@ -1216,8 +1229,18 @@ pub(crate) fn format_node_line(node: &UiaNode) -> String {
         if let Some(v) = &node.value {
             s.push_str(&format!(" = \"{}\"", v));
         }
+        let mut attrs = Vec::new();
+        if let Some(id) = &node.automation_id {
+            attrs.push(format!("id={}", id));
+        }
+        if node.enabled == Some(false) {
+            attrs.push("enabled=false".to_owned());
+        }
         if node.is_password == Some(true) {
-            s.push_str(" [password]");
+            attrs.push("password".to_owned());
+        }
+        if !attrs.is_empty() {
+            s.push_str(&format!(" [{}]", attrs.join(" ")));
         }
     }
     s
@@ -1431,5 +1454,59 @@ mod tests {
         assert!(!state.complete);
         assert_eq!(state.budget.outcome().reason(), Some("timeout"));
         assert_eq!(state.budget.outcome().nodes_visited, 0);
+    }
+
+    fn display_only(control_type: &str, name: &str, automation_id: &str) -> UiaNode {
+        UiaNode {
+            element_index: None,
+            control_type: control_type.to_owned(),
+            name: Some(name.to_owned()),
+            value: None,
+            automation_id: Some(automation_id.to_owned()),
+            help_text: None,
+            actions: vec![],
+            enabled: Some(true),
+            selected: None,
+            is_password: None,
+            element_ptr: 0,
+            center_x: 0,
+            center_y: 0,
+            rect: None,
+            msaa_role: None,
+            depth: 2,
+            parent_element_index: None,
+            in_web_content: false,
+        }
+    }
+
+    #[test]
+    fn display_only_rows_keep_their_automation_id() {
+        // A read-only label: the text alone cannot say which label it is.
+        let label = display_only("Text", "RP-20417", "lblAgent");
+        assert_eq!(
+            format_node_line(&label),
+            "- Text \"RP-20417\" [id=lblAgent]"
+        );
+
+        // A disabled read-only row says so, as an indexed row does.
+        let mut status = display_only("Text", "Offline", "lblStatus");
+        status.value = Some("since 10:15".to_owned());
+        status.enabled = Some(false);
+        assert_eq!(
+            format_node_line(&status),
+            "- Text \"Offline\" = \"since 10:15\" [id=lblStatus enabled=false]"
+        );
+
+        let mut secret = display_only("Edit", "PIN", "txtPin");
+        secret.is_password = Some(true);
+        assert_eq!(
+            format_node_line(&secret),
+            "- Edit \"PIN\" [id=txtPin password]"
+        );
+
+        let mut bare = display_only("Text", "Agent:", "");
+        bare.automation_id = None;
+        bare.enabled = None;
+        assert_eq!(format_node_line(&bare), "- Text \"Agent:\"");
     }
 }

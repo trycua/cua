@@ -1028,8 +1028,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                             // watch leaves a change alone, or the user puts a
                             // third app in front, the prior app is no longer
                             // the one to restore.
-                            if !launch_watch.epoch().is_current()
-                                || launch_watch.has_left()
+                            if !launch_watch.is_armed()
                                 || crate::input::skylight::front_process_pid()
                                     .is_some_and(|front| front != prior && front != child_pid)
                             {
@@ -1037,9 +1036,13 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                             }
                             std::thread::sleep(ISOLATED_LAUNCH_GUARD_SLICE);
                         }
+                        // Disarm the shared watch first: a restore the
+                        // watcher has already started rechecks it before
+                        // each step.
+                        launch_watch.leave();
                         guard_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                        drop(lease);
                     });
-                    drop(lease);
                 });
             }
         }

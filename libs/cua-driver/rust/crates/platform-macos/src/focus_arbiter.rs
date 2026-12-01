@@ -143,6 +143,11 @@ impl UndoWatch {
         !self.has_left() && self.0.armed.is_current()
     }
 
+    /// Leave every change alone from now on, as after a `Leave`.
+    pub fn leave(&self) {
+        *self.left() = true;
+    }
+
     /// Whether this watch has left a change alone.
     pub fn has_left(&self) -> bool {
         *self.left()
@@ -210,6 +215,10 @@ mod tests {
         let watch = UndoWatch::armed_at(armed);
         assert_eq!(watch.decide_with(|| armed, || true), Decision::Leave);
         assert!(!watch.is_armed());
+        let watch = UndoWatch::armed_at(armed);
+        watch.leave();
+        assert!(!watch.is_armed());
+        assert_eq!(watch.decide_with(|| armed, || false), Decision::Leave);
     }
 
     #[test]

@@ -273,6 +273,143 @@ pub struct Space {
     /// (that machine created it) or `elsewhere` (another device did).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_delete: Option<String>,
+    /// Who it belongs to, who else has it and what you may do with it
+    /// ([`crate::spaces::access`]). Absent reads as yours with nobody else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<SpaceAccess>,
+    /// The home that warms in the background for Home's prompt box, until a
+    /// person writes into it: no list shows it (not the Spaces list, the
+    /// sidebar, the palette, the menu bar item or the notch; see
+    /// [`crate::spaces::openable_spaces`]). Its own page still opens. The
+    /// SDK and `cua spaces ls` still return it, marked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The Space it is a child of (its id): the Spaces page nests it under that Space. Absent for a
+    /// top-level Space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+/// Whose a Space is, as the Spaces page groups it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpaceAccessKind {
+    /// You own it (shared or not).
+    Mine,
+    /// Someone shared it with you.
+    WithMe,
+    /// A team's Space.
+    Team,
+}
+
+/// What someone may do in a Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpaceAccessRole {
+    /// It is theirs.
+    Owner,
+    /// Full use.
+    Editor,
+    /// Watch only.
+    Viewer,
+}
+
+/// Someone (or a team) a Space of yours is shared with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpacePerson {
+    /// An email or account id as shared, or `team:<key>`.
+    pub who: String,
+    /// A name to show, when known (a team's name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Editor or viewer.
+    pub role: SpaceAccessRole,
+    /// A whole team.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub team: bool,
+}
+
+/// Who a Space belongs to, who else has it, and what you may do with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceAccess {
+    /// Yours, shared with you, or a team's.
+    pub kind: SpaceAccessKind,
+    /// What you may do.
+    pub role: SpaceAccessRole,
+    /// Shared with you or a team's: the owner's name (display name, else
+    /// the email's local part).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    /// The owner's email, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_email: Option<String>,
+    /// A team's: the team's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    /// The meta line: "This Mac", "Sam's Mac mini", "QA".
+    pub place: String,
+    /// Yours: who has it.
+    #[serde(default)]
+    pub people: Vec<SpacePerson>,
+    /// Turn it on and off.
+    pub can_power: bool,
+    /// Teleport an app into it.
+    pub can_teleport: bool,
+    /// Share it.
+    pub can_share: bool,
+    /// Rename it.
+    pub can_rename: bool,
+    /// Delete it (yours, or a team's you made).
+    pub can_delete: bool,
+    /// Leave it (shared with you, or a team's you did not make).
+    pub can_leave: bool,
+}
+
+/// What the SDK says about who owns a relay Space and who else has it
+/// ([`SpaceRow::sharing`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceSharingFacts {
+    /// The owner's account id.
+    #[serde(default)]
+    pub owner_id: String,
+    /// The owner's email, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_email: Option<String>,
+    /// The owner's display name, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    /// `owner`, `editor` or `viewer`.
+    pub role: String,
+    /// The team you reach it through (its key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// That team's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    /// Owner view: who may use it.
+    #[serde(default)]
+    pub editors: Vec<String>,
+    /// Owner view: who may only watch.
+    #[serde(default)]
+    pub viewers: Vec<String>,
+    /// Owner view: the teams it is shared with.
+    #[serde(default)]
+    pub teams: Vec<SpaceTeamFact>,
+}
+
+/// A team a Space is shared with ([`SpaceSharingFacts::teams`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceTeamFact {
+    /// The team's key.
+    pub key: String,
+    /// Its name.
+    pub name: String,
+    /// `editor` or `viewer`.
+    pub role: String,
 }
 
 /// How a Space turns off: the SDK's `power` words.
@@ -363,6 +500,9 @@ pub enum CreateFixAction {
     OpenUrl,
     /// Opens the failed create's details (the diagnostic report to review).
     Details,
+    /// Asks for a Windows ISO the person downloaded (the host's file picker),
+    /// remembers it for the image, and runs the create again with it.
+    ChooseWindowsIso,
 }
 
 /// The fix for a create that keeps failing the same way: one plain
@@ -379,6 +519,16 @@ pub struct CreateFix {
     /// The command to copy or the page to open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Keep Try again next to the button: the fix is something to do first
+    /// (download a file), after which the same create is tried again.
+    #[serde(default)]
+    pub keep_retry: bool,
+    /// A second button beside the first: its words (with `link_url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_label: Option<String>,
+    /// The page that second button opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_url: Option<String>,
 }
 
 /// One row of the SDK's `list_spaces`.
@@ -389,6 +539,10 @@ pub struct SpaceRow {
     pub id: String,
     /// Name spacesd reported.
     pub name: String,
+    /// The name it was given with Rename (the SDK's
+    /// `SpaceInfo.display_name`): shown in place of `name` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// Location word.
     pub provider: String,
     /// spacesd version.
@@ -423,6 +577,10 @@ pub struct SpaceRow {
     /// `aarch64`, `amd64`, `x86_64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
+    /// The SDK's `SpaceInfo.hidden` (label `cua.hidden`): the home warming
+    /// for Home's prompt box. No list shows it ([`Space::hidden`]).
+    #[serde(default)]
+    pub hidden: bool,
     /// Answered the last connect.
     pub reachable: bool,
     /// Why not.
@@ -457,6 +615,12 @@ pub struct SpaceRow {
     /// recorded it; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// A relay Space: who owns it and who else has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<SpaceSharingFacts>,
+    /// The Space it is a child of (its id), as the daemon records the tree; absent for a top-level Space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// `arm64` or `amd64` for any spelling of a CPU architecture (`aarch64`,
@@ -579,7 +743,7 @@ impl Location {
         match self {
             Location::Local => os.this_machine(),
             Location::Yours => "Your cloud",
-            Location::Host => "Your computer",
+            Location::Host => "Your machine",
             Location::Auto => "Auto",
         }
     }
@@ -596,7 +760,7 @@ impl Location {
     }
 }
 
-/// Container or virtual machine.
+/// Container, virtual machine or microVM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpaceKind {
@@ -604,14 +768,19 @@ pub enum SpaceKind {
     Container,
     /// A virtual machine.
     Vm,
+    /// A microVM: a container image booted with its own kernel
+    /// (Firecracker on Linux with KVM; on a Mac, Virtualization.framework
+    /// through cua-vz or Apple's Containerization).
+    Microvm,
 }
 
 impl SpaceKind {
-    /// "Container" / "Virtual machine".
+    /// "Container" / "Virtual machine" / "MicroVM".
     pub fn label(self) -> &'static str {
         match self {
             SpaceKind::Container => "Container",
             SpaceKind::Vm => "Virtual machine",
+            SpaceKind::Microvm => "MicroVM",
         }
     }
 
@@ -620,6 +789,7 @@ impl SpaceKind {
         match self {
             SpaceKind::Container => "container",
             SpaceKind::Vm => "vm",
+            SpaceKind::Microvm => "microvm",
         }
     }
 }
@@ -640,6 +810,13 @@ pub enum Runtime {
     Qemu,
     /// Lume.
     Lume,
+    /// Firecracker: a microVM on Linux with KVM.
+    Firecracker,
+    /// Virtualization.framework through cua's own monitor (`cua-vz`): a
+    /// microVM on an Apple silicon Mac.
+    Vz,
+    /// Apple's Containerization: a microVM on a Mac with macOS 26.
+    Containerization,
     /// An external runtime provider installed on this machine, by its name
     /// (the `<name>` of its `cua-runtime-<name>` executable).
     Other(String),
@@ -666,6 +843,9 @@ impl Runtime {
             Runtime::Runc => "runc".into(),
             Runtime::Qemu => "QEMU".into(),
             Runtime::Lume => "Lume".into(),
+            Runtime::Firecracker => "Firecracker".into(),
+            Runtime::Vz => "Virtualization.framework".into(),
+            Runtime::Containerization => "Apple Containerization".into(),
             Runtime::Other(n) => crate::wizard::external_runtime_label(n),
         }
     }
@@ -678,6 +858,9 @@ impl Runtime {
             Runtime::Runc => "runc",
             Runtime::Qemu => "qemu",
             Runtime::Lume => "lume",
+            Runtime::Firecracker => "firecracker",
+            Runtime::Vz => "vz",
+            Runtime::Containerization => "containerization",
             Runtime::Other(n) => n,
         }
     }
@@ -691,6 +874,9 @@ impl Runtime {
             "runc" => Runtime::Runc,
             "qemu" => Runtime::Qemu,
             "lume" => Runtime::Lume,
+            "firecracker" => Runtime::Firecracker,
+            "vz" => Runtime::Vz,
+            "containerization" => Runtime::Containerization,
             w if valid_runtime_word(w) => Runtime::Other(w.to_string()),
             _ => return None,
         })
@@ -723,6 +909,9 @@ mod runtime_tests {
             ("runc", Runtime::Runc),
             ("qemu", Runtime::Qemu),
             ("lume", Runtime::Lume),
+            ("firecracker", Runtime::Firecracker),
+            ("vz", Runtime::Vz),
+            ("containerization", Runtime::Containerization),
             ("acme", Runtime::Other("acme".into())),
             ("acme-2", Runtime::Other("acme-2".into())),
         ] {

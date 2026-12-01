@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Background keyboard injection via PostMessage.
 //!
 //! WM_CHAR — posts a character code; simpler and more reliable for text entry.
@@ -10,7 +13,7 @@
 //! the system input queue, not posted messages. This module exposes
 //! [`is_xaml_host_hwnd`] so callers (e.g. the `type_text` tool) can route
 //! around the PostMessage path for those targets — see CUA-543 and
-//! `tools::impl_::TypeTextTool` for the routing logic. The actual UIA
+//! `tools::type_text::TypeTextTool` for the routing logic. The actual UIA
 //! `ValuePattern.SetValue` injection lives in the tools layer alongside
 //! the existing `set_value` tool; this module deliberately stays
 //! Win32-only so the unit tests don't depend on UIA initialisation.
@@ -18,20 +21,23 @@
 use anyhow::{bail, Result};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{BOOL, FALSE, HWND, LPARAM, TRUE, WPARAM};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, TRUE, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowThreadProcessId,
-    IsChild, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextW,
+    GetWindowThreadProcessId, IsChild, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
+use crate::typing_turn::{restores_previous, ForegroundNotRestored, TypingTurn};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
+use cua_driver_core::type_pacing;
 
 // ── XAML / UWP host detection ────────────────────────────────────────────────
 //
@@ -124,7 +130,7 @@ fn owning_exe_path(hwnd: HWND) -> Option<String> {
 /// Lowercased basename of an image path (`C:\Windows\System32\Notepad.EXE` ->
 /// `notepad.exe`).
 pub fn exe_basename_of(path: &str) -> String {
-    path.rsplit(|c: char| c == '\\' || c == '/')
+    path.rsplit(['\\', '/'])
         .next()
         .unwrap_or(path)
         .to_ascii_lowercase()
@@ -187,7 +193,7 @@ pub fn has_xaml_descendant_window(hwnd: u64) -> bool {
     let mut found = false;
     unsafe {
         let _ = EnumChildWindows(
-            parent,
+            Some(parent),
             Some(find_xaml_class),
             LPARAM(&mut found as *mut bool as isize),
         );
@@ -202,6 +208,27 @@ pub fn xaml_host_evidence(hwnd: u64, exe_path: Option<&str>) -> bool {
         return true;
     }
     has_xaml_descendant_window(hwnd)
+}
+
+/// Names a window as `<title> (<process>)` so a refusal says which foreign
+/// window, such as a system modal, holds the foreground.
+fn window_label(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return "no foreground window".to_string();
+    }
+    let mut title = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, &mut title) };
+    let title = String::from_utf16_lossy(&title[..n.max(0) as usize]);
+    let exe = owning_exe_basename(hwnd).unwrap_or_else(|| "unknown process".to_string());
+    format!("{title} ({exe})")
+}
+
+fn foreign_foreground_error(actual: HWND, detail: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "foreign window holds the foreground: {label}; {detail} Nothing was retried; the \
+         foreground owner must be closed or dismissed before the rest can be sent.",
+        label = window_label(actual),
+    )
 }
 
 /// `true` iff the given HWND should bypass the PostMessage keyboard
@@ -261,7 +288,7 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
     let mut target_threads = vec![parent_thread];
     unsafe {
         let _ = EnumChildWindows(
-            parent,
+            Some(parent),
             Some(collect_thread),
             LPARAM(&mut target_threads as *mut Vec<u32> as isize),
         );
@@ -295,7 +322,7 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
             depth += 1;
             current = next;
         }
-        if current == parent && best.as_ref().map_or(true, |(d, _)| depth > *d) {
+        if current == parent && best.as_ref().is_none_or(|(d, _)| depth > *d) {
             best = Some((depth, focused));
         }
     }
@@ -331,7 +358,7 @@ pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
     let code = ch as u32 as usize;
     unsafe {
-        PostMessageW(h, WM_CHAR, WPARAM(code), LPARAM(1))?;
+        PostMessageW(Some(h), WM_CHAR, WPARAM(code), LPARAM(1))?;
     }
     Ok(())
 }
@@ -350,12 +377,18 @@ pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
 /// line of multi-line `type_text` input into a single run (visible in the
 /// LibreOffice Writer ode-to-a-background-cursor screenshot).
 unsafe fn post_enter_keystroke(h: HWND) -> Result<()> {
-    let vk = windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+    post_vk_keystroke(h, windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN)
+}
+
+/// Post `vk` as a WM_KEYDOWN/WM_KEYUP pair to `h`, with the hold gap
+/// [`post_enter_keystroke`] explains. Used for the keys `type_text` keeps
+/// real: Return and Tab.
+unsafe fn post_vk_keystroke(h: HWND, vk: VIRTUAL_KEY) -> Result<()> {
     let scan = MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC);
     let lp_down = 1u32 | (scan << 16);
     let lp_up = lp_down | (1u32 << 30) | (1u32 << 31);
     PostMessageW(
-        h,
+        Some(h),
         WM_KEYDOWN,
         WPARAM(vk.0 as usize),
         LPARAM(lp_down as isize),
@@ -368,7 +401,12 @@ unsafe fn post_enter_keystroke(h: HWND) -> Result<()> {
     // next character — visible in the "ABC\nDEF\nGHI" repro as "ABC / DEF /
     // (gap) / HI".
     sleep(Duration::from_millis(KEY_DELAY_MS));
-    PostMessageW(h, WM_KEYUP, WPARAM(vk.0 as usize), LPARAM(lp_up as isize))?;
+    PostMessageW(
+        Some(h),
+        WM_KEYUP,
+        WPARAM(vk.0 as usize),
+        LPARAM(lp_up as isize),
+    )?;
     Ok(())
 }
 
@@ -395,39 +433,117 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     // Resolve focused-child once at entry — re-querying per-character would
     // race with text-insertion side effects on the focus.
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
+    post_text_messages(h, text, inter_char_ms)
+}
 
-    let mut prev_was_cr = false;
-    for ch in text.chars() {
-        match ch {
-            // `\r\n` (Windows-style line ending) → single Enter. The `\r`
-            // does the Enter; the following `\n` is consumed silently.
-            '\n' if prev_was_cr => {
-                prev_was_cr = false;
-            }
-            '\n' | '\r' => {
-                unsafe {
-                    post_enter_keystroke(h)?;
+fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
+    let units = text_units(text);
+    let batched = type_pacing::is_batched(inter_char_ms);
+    // Batched: up to BATCH_UNITS posts, then one pump barrier, so the target
+    // never holds more than a batch and the call returns with a settled field.
+    // Paced: one unit per range, each followed by its pause.
+    let ranges = if batched {
+        type_pacing::plan_chunks(&unit_kinds(&units), type_pacing::BATCH_UNITS)
+    } else {
+        (0..units.len()).map(|i| i..i + 1).collect()
+    };
+    let mut since_barrier = 0usize;
+    for range in ranges {
+        let batch_len = range.len();
+        for unit in &units[range] {
+            match unit {
+                // The Enter keystroke makes the target's TranslateMessage append a
+                // WM_CHAR(0x0D) to ITS queue when it dispatches the WM_KEYDOWN.
+                // Anything we post before that lands ahead of the Return and the
+                // text is reordered. Wait for the target to pump (twice, because a
+                // sent message can overtake the posted keydown) before moving on.
+                // Tab is the same: a real key press that the target translates.
+                TextUnit::Return | TextUnit::Tab => {
+                    unsafe {
+                        match unit {
+                            TextUnit::Tab => post_vk_keystroke(
+                                h,
+                                windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB,
+                            )?,
+                            _ => post_enter_keystroke(h)?,
+                        }
+                    }
+                    wait_for_target_pump(h);
+                    // Extra settle after Enter: paragraph creation in rich
+                    // editors (VCL Writer, Scintilla, RichEdit) is heavier than
+                    // a single-character insert.
+                    sleep(Duration::from_millis(if batched {
+                        KEY_DELAY_MS
+                    } else {
+                        KEY_DELAY_MS + inter_char_ms + 20
+                    }));
+                    since_barrier = 0;
                 }
-                prev_was_cr = ch == '\r';
-                // Extra settle after Enter — paragraph creation in rich
-                // editors (VCL Writer, Scintilla, RichEdit) is heavier than
-                // a single-character insert, so the baseline KEY_DELAY_MS +
-                // inter_char_ms is not enough on slower hosts. The extra
-                // 20 ms covers the queue drain without noticeably slowing
-                // multi-line typing.
-                sleep(Duration::from_millis(KEY_DELAY_MS + inter_char_ms + 20));
-            }
-            _ => {
-                prev_was_cr = false;
-                let code = ch as u32 as usize;
-                unsafe {
-                    PostMessageW(h, WM_CHAR, WPARAM(code), LPARAM(1))?;
+                // One UTF-16 unit per WM_CHAR. A supplementary scalar (emoji) is a
+                // high then a low surrogate; posting the scalar value in a single
+                // WM_CHAR is truncated by the target and shows up as garbage.
+                TextUnit::Packet(code) => {
+                    unsafe {
+                        PostMessageW(Some(h), WM_CHAR, WPARAM(*code as usize), LPARAM(1))?;
+                    }
+                    since_barrier += 1;
+                    if !batched {
+                        sleep(Duration::from_millis(KEY_DELAY_MS + inter_char_ms));
+                        // Bound the target's backlog so the read-back after the
+                        // call sees a settled field, and so a hung target aborts
+                        // the call.
+                        if since_barrier >= POST_CHUNK_UNITS {
+                            wait_for_target_pump(h);
+                            since_barrier = 0;
+                        }
+                    }
                 }
-                sleep(Duration::from_millis(KEY_DELAY_MS + inter_char_ms));
             }
         }
+        if batched && since_barrier > 0 {
+            wait_for_target_pump(h);
+            // A pump round trip does not prove the target has dispatched the
+            // posted characters: sent messages are serviced ahead of posted
+            // ones. Give it time to drain the batch, so the backlog stays
+            // bounded to one batch; the caller's read-back repairs the rest.
+            sleep(Duration::from_millis(
+                BATCH_DRAIN_MS_PER_UNIT * batch_len as u64,
+            ));
+            since_barrier = 0;
+        }
     }
+    wait_for_target_pump(h);
     Ok(())
+}
+
+/// Drain time per posted unit at the end of a batched `WM_CHAR` batch.
+const BATCH_DRAIN_MS_PER_UNIT: u64 = 2;
+
+/// Posted characters between two pump barriers.
+const POST_CHUNK_UNITS: usize = 32;
+
+/// Round-trip `WM_NULL` to `h`'s thread twice. Sent messages are serviced
+/// whenever the target's message loop next retrieves a message, so this
+/// returns once the target has gone around its loop after everything posted
+/// so far. Bounded and best effort: a hung target just times out.
+fn wait_for_target_pump(h: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
+    };
+    for _ in 0..2 {
+        let mut out = 0usize;
+        let _ = unsafe {
+            SendMessageTimeoutW(
+                h,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                250,
+                Some(&mut out),
+            )
+        };
+    }
 }
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.
@@ -441,10 +557,26 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
     // the renderer; mirror the WM_CHAR path and retarget to that child when
     // the target thread exposes one.
     let target = focused_descendant(hwnd_win).unwrap_or(hwnd_win);
-    let vk = key_name_to_vk(key)?;
+    post_key_messages(target, key, modifiers)
+}
+
+/// Post to an already admitted native control, without retargeting to a
+/// focused descendant. Element-addressed background keys must not fall back
+/// to the frame's previously focused (possibly different) control.
+pub fn post_key_to_hwnd(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        anyhow::bail!(msg);
+    }
+    post_key_messages(HWND(hwnd as *mut _), key, modifiers)
+}
+
+fn post_key_messages(target: HWND, key: &str, modifiers: &[&str]) -> Result<()> {
+    let (vk, scan) = match resolve_press(target, key, modifiers)? {
+        Press::Key { vk, scan } => (vk, scan),
+        Press::Text(ch) => return post_text_messages(target, &ch.to_string(), 0),
+    };
     let has_alt = modifiers.iter().any(|m| *m == "alt" || *m == "menu");
 
-    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) };
     let repeat_lp = |scan: u32, extended: bool, key_up: bool| {
         let mut lp: u32 = 1; // repeat count
         lp |= scan << 16;
@@ -470,7 +602,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
         for mvk in &mod_vks {
             let ms = MapVirtualKeyW(mvk.0 as u32, MAPVK_VK_TO_VSC);
             PostMessageW(
-                target,
+                Some(target),
                 down_msg,
                 WPARAM(mvk.0 as usize),
                 repeat_lp(ms, false, false),
@@ -478,7 +610,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
         }
         // Press key.
         PostMessageW(
-            target,
+            Some(target),
             down_msg,
             WPARAM(vk.0 as usize),
             repeat_lp(scan, is_extended(vk), false),
@@ -486,7 +618,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
         sleep(Duration::from_millis(KEY_DELAY_MS));
         // Release key.
         PostMessageW(
-            target,
+            Some(target),
             up_msg,
             WPARAM(vk.0 as usize),
             repeat_lp(scan, is_extended(vk), true),
@@ -495,7 +627,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
         for mvk in mod_vks.iter().rev() {
             let ms = MapVirtualKeyW(mvk.0 as u32, MAPVK_VK_TO_VSC);
             PostMessageW(
-                target,
+                Some(target),
                 up_msg,
                 WPARAM(mvk.0 as usize),
                 repeat_lp(ms, false, true),
@@ -554,7 +686,10 @@ pub fn send_key_synthesized_after_focus(
         // diagnostic early than silently no-op.
         bail!(msg);
     }
-    let key_vk = key_name_to_vk(key)?;
+    let (key_vk, key_scan) = match resolve_press(target, key, modifiers)? {
+        Press::Key { vk, scan } => (vk, scan),
+        Press::Text(ch) => return send_text_synthesized_after_focus(hwnd, &ch.to_string(), focus),
+    };
     let mod_vks: Vec<VIRTUAL_KEY> = modifiers.iter().filter_map(|m| modifier_vk(m)).collect();
 
     // Build the INPUT sequence: modifiers down, key down, key up, modifiers up
@@ -564,14 +699,17 @@ pub fn send_key_synthesized_after_focus(
     for mvk in &mod_vks {
         events.push(key_input(*mvk, false));
     }
-    events.push(key_input(key_vk, false));
-    events.push(key_input(key_vk, true));
+    events.push(scanned_key_input(key_vk, key_scan, false));
+    events.push(scanned_key_input(key_vk, key_scan, true));
     for mvk in mod_vks.iter().rev() {
         events.push(key_input(*mvk, true));
     }
 
-    with_confirmed_foreground(target, "key delivery", focus, |_, _| unsafe {
+    with_confirmed_foreground(target, "key delivery", focus, |_, _, turn| unsafe {
         let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+        if sent > 0 {
+            *turn = TypingTurn::Undrained;
+        }
         if sent as usize != events.len() {
             bail!(
                 "SendInput inserted only {sent} of {} events. Windows blocked the \
@@ -597,7 +735,7 @@ pub fn send_key_synthesized_after_focus(
 /// `send_key_synthesized` returns, so the caller gets an honest error instead
 /// of a false success. Required for VCL/LibreOffice document grids and other
 /// targets where PostMessage WM_CHAR is silently dropped.
-/// Attached delivery paces one UTF-16 unit or line break at a time.
+/// Attached delivery sends batches of UTF-16 units and keys, each read-confirmed.
 pub fn send_text_synthesized(hwnd: u64, text: &str) -> Result<()> {
     send_text_synthesized_after_focus(hwnd, text, || Ok(()))
 }
@@ -607,6 +745,19 @@ pub fn send_text_synthesized(hwnd: u64, text: &str) -> Result<()> {
 pub fn send_text_synthesized_after_focus(
     hwnd: u64,
     text: &str,
+    focus: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    send_text_synthesized_paced_after_focus(hwnd, text, type_pacing::DEFAULT_DELAY_MS, focus)
+}
+
+/// [`send_text_synthesized_after_focus`] with the `delay_ms` contract: 0 sends
+/// batches of up to [`type_pacing::BATCH_UNITS`] units per SendInput (each
+/// batch read-confirmed through the drain sentinel), a positive value sends
+/// one unit at a time and pauses `delay_ms` after each.
+pub fn send_text_synthesized_paced_after_focus(
+    hwnd: u64,
+    text: &str,
+    delay_ms: u64,
     focus: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let target = HWND(hwnd as *mut _);
@@ -628,37 +779,76 @@ pub fn send_text_synthesized_after_focus(
     }
     let n = units.len();
 
-    with_confirmed_foreground(target, "text delivery", focus, |att, ft| unsafe {
+    with_confirmed_foreground(target, "text delivery", focus, |att, ft, turn| unsafe {
         if let Some(att) = att {
-            for (k, unit) in units.iter().enumerate() {
+            let ranges = if type_pacing::is_batched(delay_ms) {
+                type_pacing::plan_chunks(&unit_kinds(&units), type_pacing::BATCH_UNITS)
+            } else {
+                (0..n).map(|i| i..i + 1).collect()
+            };
+            for range in ranges {
+                let k = range.start;
+                let batch = &units[range.clone()];
                 let actual = GetForegroundWindow();
                 if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64) {
-                    bail!(
-                        "foreground_lost: foreground moved to HWND {h:?} after {k} of {n} \
-                         text units were read; the remaining {remaining} were not sent. \
-                         Nothing was retried; inspect the target before sending the rest.",
-                        h = actual.0,
-                        remaining = n - k,
-                    );
+                    *turn = TypingTurn::Lost;
+                    return Err(foreign_foreground_error(
+                        actual,
+                        &format!(
+                            "{k} of {n} text units were read and the remaining {remaining} were \
+                             not sent.",
+                            remaining = n - k,
+                        ),
+                    ));
                 }
-                match att.send_and_await_read(&unit_events(unit), Duration::from_secs(2)) {
+                let events = batch_events(batch);
+                let read = att.send_and_await_read(&events, Duration::from_secs(2));
+                *turn = match read {
+                    UnitRead::Read => TypingTurn::Drained,
+                    UnitRead::Short(0) => *turn,
+                    UnitRead::Short(_) | UnitRead::Stalled => TypingTurn::Undrained,
+                };
+                let first = k + 1;
+                let last = range.end;
+                match read {
                     UnitRead::Read => {}
                     UnitRead::Short(sent) => bail!(
-                        "SendInput inserted only {sent} of 4 key events for text unit {} of {n} \
-                         ({k} earlier units were read). Windows blocked the rest: the target \
-                         runs at a higher integrity level than the Driver (UIPI), or the input \
-                         desktop is locked or showing a secure prompt. To drive an elevated \
-                         app, run the Driver elevated (the default autostart daemon is).",
-                        k + 1
+                        "SendInput inserted only {sent} of {total} key events for text units \
+                         {first}..{last} of {n} ({k} earlier units were read). Windows blocked \
+                         the rest: the target runs at a higher integrity level than the Driver \
+                         (UIPI), or the input desktop is locked or showing a secure prompt. To \
+                         drive an elevated app, run the Driver elevated (the default autostart \
+                         daemon is).",
+                        total = events.len()
                     ),
-                    UnitRead::Stalled => bail!(
-                        "text_delivery_stalled: the target did not read text unit {} of {n} \
-                         within 2000 ms; {k} earlier units were read. Unit {} was inserted \
-                         and may still appear, possibly in the previously foreground window. \
-                         Nothing was retried; inspect the target before sending the rest.",
-                        k + 1,
-                        k + 1
-                    ),
+                    UnitRead::Stalled => {
+                        // A stall with a foreign window in front is that window
+                        // swallowing the input, not a slow target: name it.
+                        let actual = GetForegroundWindow();
+                        if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64)
+                        {
+                            return Err(foreign_foreground_error(
+                                actual,
+                                &format!(
+                                    "the target did not read text units {first}..{last} of {n} \
+                                     within 2000 ms; {k} earlier units were read. Those units \
+                                     were inserted and may still appear in another window."
+                                ),
+                            ));
+                        }
+                        bail!(
+                            "text_delivery_stalled: the target did not read text units \
+                             {first}..{last} of {n} within 2000 ms; {k} earlier units were read. \
+                             Those units were inserted and may still appear in the target. \
+                             Nothing was retried; inspect the target before sending the rest. \
+                             Foreground window now: {fg}. {detail}",
+                            fg = window_label(actual),
+                            detail = att.stall_detail(actual),
+                        )
+                    }
+                }
+                if delay_ms > 0 && last < n {
+                    sleep(Duration::from_millis(delay_ms));
                 }
             }
             return Ok(());
@@ -668,6 +858,9 @@ pub fn send_text_synthesized_after_focus(
             events.extend_from_slice(&unit_events(unit)[..2]);
         }
         let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+        if sent > 0 {
+            *turn = TypingTurn::Undrained;
+        }
         if sent as usize != events.len() {
             bail!(
                 "SendInput inserted only {sent} of {} key events. Windows blocked \
@@ -695,17 +888,77 @@ fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
     }
 }
 
+/// The active and focus HWNDs of `hwnd`'s GUI thread, as that thread's own
+/// input queue records them. Read without attaching.
+fn gui_thread_active_and_focus(hwnd: HWND) -> Option<(HWND, HWND)> {
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if thread == 0 {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+    Some((info.hwndActive, info.hwndFocus))
+}
+
+/// Whether `foreground`'s thread has processed its own activation.
+///
+/// `GetForegroundWindow` changes the moment `SetForegroundWindow` succeeds,
+/// but the target thread only becomes active when it reads the activation
+/// event Windows queued for it; until then its queue has no active or focus
+/// window. Attaching to the queue in that interval hands the pending
+/// activation, and every key routed by it, to the attached driver thread,
+/// which never reads input: the target stays inactive and reads nothing
+/// until the attachment is dropped (cua#8543). The queue's own active window
+/// is the observable proof that activation was processed.
+fn thread_activation_processed(foreground: HWND) -> bool {
+    gui_thread_active_and_focus(foreground).is_some_and(|(active, _)| active == foreground)
+}
+
+fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if thread_activation_processed(foreground) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(10));
+    }
+}
+
+fn activation_not_processed_error(
+    target: HWND,
+    foreground: HWND,
+    operation: &str,
+) -> anyhow::Error {
+    let (active, focus) = gui_thread_active_and_focus(foreground).unwrap_or_default();
+    anyhow::anyhow!(
+        "foreground_unavailable: HWND {:?} is foreground for {operation} but its thread did \
+         not process the activation within 500 ms (its queue's active HWND {:?}, focus HWND \
+         {:?}); no input was sent. Target HWND {:?}.",
+        foreground.0,
+        active.0,
+        focus.0,
+        target.0
+    )
+}
+
 /// Run one system-queue input transaction while `target`, or a live visible
 /// same-process window whose owner chain reaches `target`, is foreground.
 /// Foreground and optional child focus are checked against
 /// external Win32/UIA state instead of inferred from API return values or a
-/// fixed settle delay. The prior foreground is restored on every body/focus
-/// result after activation succeeds.
+/// fixed settle delay. The body records in `turn` what it inserted; the prior
+/// foreground is restored only as [`restores_previous`] allows, and a failed
+/// turn that keeps it returns [`ForegroundNotRestored`].
 fn with_confirmed_foreground<T>(
     target: HWND,
     operation: &str,
     focus: impl FnOnce() -> Result<()>,
-    body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget) -> Result<T>,
+    body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
 ) -> Result<T> {
     let previous = unsafe { GetForegroundWindow() };
     let _ = unsafe { crate::input::force_foreground_assisted(target) };
@@ -723,6 +976,15 @@ fn with_confirmed_foreground<T>(
             actual.0
         );
     }
+    // Focus and input both need the target's queue to be active, not just
+    // the foreground pointer. Confirm it without attaching.
+    if !wait_for_thread_activation(target, Duration::from_millis(500)) {
+        let error = activation_not_processed_error(target, target, operation);
+        if !previous.0.is_null() && previous != target {
+            let _ = unsafe { SetForegroundWindow(previous) };
+        }
+        return Err(error);
+    }
 
     let Some(foreground_target) = crate::win32::capture_foreground_target(target.0 as usize as u64)
     else {
@@ -737,7 +999,8 @@ fn with_confirmed_foreground<T>(
     };
 
     let mut attachment: Option<InputQueueAttachment> = None;
-    let result = (|| {
+    let mut turn = TypingTurn::NotSent;
+    let mut result = (|| {
         focus()?;
         let deadline = Instant::now() + Duration::from_millis(250);
         let actual = loop {
@@ -762,22 +1025,53 @@ fn with_confirmed_foreground<T>(
                 actual.0
             );
         }
+        // The focus step may have moved the foreground to an owned window;
+        // that window's thread must also have processed its activation before
+        // the queue is shared (see `thread_activation_processed`).
+        if !wait_for_thread_activation(actual, Duration::from_millis(500)) {
+            return Err(activation_not_processed_error(target, actual, operation));
+        }
         // Attach before inserting anything: attaching resets the shared key
         // state, which must not race with modifiers the body is about to send.
         attachment = InputQueueAttachment::attach(actual);
-        body(attachment.as_ref(), foreground_target)
+        body(attachment.as_ref(), foreground_target, &mut turn)
     })();
 
     // Keep the target foreground until its thread has read every inserted
     // event; restoring earlier hands the unread tail to another window (#4477).
-    match (&result, attachment.as_ref()) {
-        (Ok(_), Some(attachment)) => {
-            attachment.wait_for_drain(Duration::from_secs(2));
-        }
-        (Ok(_), None) => sleep(Duration::from_millis(40)),
-        _ => {}
+    // Paced text already saw each unit read, so it skips the final drain.
+    if result.is_ok() && turn != TypingTurn::Drained {
+        turn = match attachment.as_ref() {
+            Some(attachment) if attachment.wait_for_drain(Duration::from_secs(2)) => {
+                TypingTurn::Drained
+            }
+            Some(attachment) => {
+                // Same evidence as a stalled text unit: whether the target
+                // thread still answers messages (busy in its own handler vs.
+                // waiting on input it never gets) and where its focus is.
+                let actual = unsafe { GetForegroundWindow() };
+                result = Err(anyhow::anyhow!(
+                    "input_delivery_stalled: Windows did not confirm that the target read the \
+                     {operation} input within 2000 ms. It was inserted and may still appear in \
+                     the target. Nothing was retried; inspect the target before repeating it. \
+                     Foreground window now: {fg}. {detail}",
+                    fg = window_label(actual),
+                    detail = attachment.stall_detail(actual),
+                ));
+                TypingTurn::Undrained
+            }
+            None => {
+                sleep(Duration::from_millis(40));
+                TypingTurn::Settled
+            }
+        };
     }
     drop(attachment);
+    if !restores_previous(turn) {
+        // Marked even when the target was already in front: a caller that
+        // fronted it (browser setup) must not restore its own prior window.
+        return result.map_err(|error| ForegroundNotRestored { error, turn }.into());
+    }
     if !previous.0.is_null() && previous != target {
         let _ = unsafe { SetForegroundWindow(previous) };
     }
@@ -797,9 +1091,162 @@ enum UnitRead {
 
 /// The caller's thread attached to the foreground thread's input queue for
 /// the duration of one foreground input transaction; detaches on drop.
+///
+/// Attaching makes this thread part of the target's input processing: the
+/// two threads share one input queue, and Windows processes that queue in
+/// order. Anything it queues for this thread (a sent message, or an event
+/// for this thread in the shared queue) sits ahead of the target's keys
+/// until this thread retrieves it. A thread that
+/// holds the attachment and only answers sent messages therefore freezes the
+/// target it waits on: the target stays responsive to sent messages but
+/// reads no input until the attachment is dropped (release gate run
+/// 45363565804). Every wait below goes through [`Self::idle`], which pumps
+/// this thread's own queue completely, as `AttachThreadInput` requires of
+/// every attached thread. Windows only returns this thread's own messages
+/// there; input routed to the target's windows stays with the target. Input
+/// routed to this thread instead (it owns no window, so it should never get
+/// any) is counted in `misrouted_input` and never reported as read.
+///
+/// Attach only once the target thread has processed its activation
+/// ([`thread_activation_processed`]): a pending activation in the shared
+/// queue leaves it without a focus window, so keys and the activation itself
+/// wait on this thread, which never reads input.
 struct InputQueueAttachment {
     own_thread: u32,
     target_thread: u32,
+    serviced: std::cell::Cell<u32>,
+    /// Messages this thread retrieved from its own queue, from just before
+    /// attaching.
+    pumped: std::cell::Cell<u32>,
+    /// Input messages Windows routed to this thread instead of the target.
+    misrouted_input: std::cell::Cell<u32>,
+    /// Records the messages other threads send this thread while attached,
+    /// so a stall names them.
+    sent_log: Option<SentMessageLog>,
+    /// This thread's `GetQueueStatus` before and right after attaching.
+    queue_before: u32,
+    queue_attached: u32,
+}
+
+/// The calling thread's queue status (high word: kinds queued now; low word:
+/// kinds added since the last check), for stall evidence.
+fn own_queue_status() -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GetQueueStatus, QS_ALLINPUT};
+    unsafe { GetQueueStatus(QS_ALLINPUT) }
+}
+
+/// Retrieve and dispatch every message Windows has for the calling thread,
+/// bounded per call. `PeekMessage` with no filter also delivers sent
+/// messages and processes the events queued for this thread; it never
+/// returns input that belongs to another thread's window. Input it does
+/// return was routed to this thread, is not dispatched (this thread has no
+/// window that wants it), and is counted in `misrouted_input`.
+fn pump_own_queue(pumped: &std::cell::Cell<u32>, misrouted_input: &std::cell::Cell<u32>) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, MSG, PM_REMOVE, WM_INPUT, WM_KEYFIRST, WM_KEYLAST,
+        WM_MOUSEFIRST, WM_MOUSELAST,
+    };
+    for _ in 0..64 {
+        let mut msg = MSG::default();
+        if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            return;
+        }
+        pumped.set(pumped.get().saturating_add(1));
+        let input = (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message)
+            || (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message)
+            || msg.message == WM_INPUT;
+        if input {
+            misrouted_input.set(misrouted_input.get().saturating_add(1));
+            continue;
+        }
+        unsafe {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+thread_local! {
+    /// (message, receiving window class) -> count, filled by
+    /// [`record_sent_message`] while a [`SentMessageLog`] is installed.
+    static SENT_MESSAGES: std::cell::RefCell<std::collections::BTreeMap<(u32, String), u32>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+unsafe extern "system" fn record_sent_message(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, CWPSTRUCT};
+    // HC_ACTION is 0; wParam is zero when another thread sent the message.
+    if code == 0 && wparam.0 == 0 && lparam.0 != 0 {
+        let cwp = &*(lparam.0 as *const CWPSTRUCT);
+        let class = class_name(cwp.hwnd).unwrap_or_else(|| format!("{:?}", cwp.hwnd.0));
+        SENT_MESSAGES.with(|log| {
+            *log.borrow_mut().entry((cwp.message, class)).or_default() += 1;
+        });
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// A `WH_CALLWNDPROC` hook on the calling thread only (no DLL, no other
+/// process): it observes the sent messages this thread dispatches.
+struct SentMessageLog(windows::Win32::UI::WindowsAndMessaging::HHOOK);
+
+impl SentMessageLog {
+    fn install() -> Option<Self> {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_CALLWNDPROC};
+        SENT_MESSAGES.with(|log| log.borrow_mut().clear());
+        unsafe {
+            SetWindowsHookExW(
+                WH_CALLWNDPROC,
+                Some(record_sent_message),
+                None,
+                GetCurrentThreadId(),
+            )
+        }
+        .ok()
+        .map(Self)
+    }
+
+    /// The most frequent sent messages, as `0xMSG to Class xN`.
+    fn summary() -> String {
+        SENT_MESSAGES.with(|log| {
+            let log = log.borrow();
+            let mut entries: Vec<_> = log.iter().collect();
+            entries.sort_by(|a, b| b.1.cmp(a.1));
+            entries
+                .iter()
+                .take(4)
+                .map(|((message, class), count)| format!("0x{message:04x} to {class} x{count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    }
+}
+
+impl Drop for SentMessageLog {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(self.0) };
+    }
+}
+
+/// The calling thread's COM apartment, for stall evidence.
+fn own_apartment() -> &'static str {
+    use windows::Win32::System::Com::{
+        CoGetApartmentType, APTTYPE, APTTYPEQUALIFIER, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA,
+        APTTYPE_STA,
+    };
+    let mut kind = APTTYPE(0);
+    let mut qualifier = APTTYPEQUALIFIER(0);
+    match unsafe { CoGetApartmentType(&mut kind, &mut qualifier) } {
+        Err(_) => "none",
+        Ok(()) if kind == APTTYPE_STA || kind == APTTYPE_MAINSTA => "STA",
+        Ok(()) if kind == APTTYPE_MTA => "MTA",
+        Ok(()) if kind == APTTYPE_NA => "NA",
+        Ok(()) => "other",
+    }
 }
 
 impl InputQueueAttachment {
@@ -810,12 +1257,106 @@ impl InputQueueAttachment {
         if target_thread == 0 || target_thread == own_thread {
             return None;
         }
+        // Retrieve what is already queued for this thread (this thread just
+        // shared the previous foreground thread's queue for the handoff in
+        // `force_foreground_attached`) before it joins the target's queue.
+        let pumped = std::cell::Cell::new(0);
+        pump_own_queue(&pumped, &std::cell::Cell::new(0));
+        let before = own_queue_status();
         unsafe { AttachThreadInput(own_thread, target_thread, true) }
             .as_bool()
-            .then_some(Self {
+            .then(|| Self {
                 own_thread,
                 target_thread,
+                serviced: std::cell::Cell::new(0),
+                pumped,
+                misrouted_input: std::cell::Cell::new(0),
+                sent_log: SentMessageLog::install(),
+                queue_before: before,
+                queue_attached: own_queue_status(),
             })
+    }
+
+    /// Pump this thread's own share of the attached queue: sent messages,
+    /// queued events and posted messages. Counts the steps that found a sent
+    /// message waiting.
+    fn pump(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetQueueStatus, QS_SENDMESSAGE};
+        let pending = unsafe { GetQueueStatus(QS_SENDMESSAGE) } >> 16 & QS_SENDMESSAGE.0;
+        if pending != 0 {
+            self.serviced.set(self.serviced.get().saturating_add(1));
+        }
+        pump_own_queue(&self.pumped, &self.misrouted_input);
+    }
+
+    /// Whether the target read the inserted sentinel: its toggle bit in the
+    /// shared key state flipped, and no input went to this thread instead
+    /// (this thread reading the sentinel would flip it too).
+    fn read_by_target(&self, toggled: bool) -> bool {
+        toggled && self.misrouted_input.get() == 0
+    }
+
+    /// One bounded wait step while attached: pump this thread's queue first.
+    fn idle(&self, step: Duration) {
+        self.pump();
+        if step.is_zero() {
+            std::thread::yield_now();
+        } else {
+            sleep(step);
+        }
+    }
+
+    /// Diagnostic for a stall: how many times this thread had to answer a
+    /// message sent to it while attached, and whether the target thread
+    /// answers a WM_NULL within 200 ms.
+    fn stall_detail(&self, target: HWND) -> String {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_NULL,
+        };
+        let responsive = unsafe {
+            SendMessageTimeoutW(
+                target,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                200,
+                None,
+            )
+        }
+        .0 != 0;
+        let (active, focus) = gui_thread_active_and_focus(target).unwrap_or_default();
+        let sent = if self.sent_log.is_some() {
+            SentMessageLog::summary()
+        } else {
+            "not recorded".to_owned()
+        };
+        format!(
+            "Driver thread ({apartment}) answered {} sent-message batch(es) [{sent}] and \
+             retrieved {} message(s) of its own ({} of them input meant for the target) while \
+             attached; target thread {} WM_NULL within 200 ms; its queue's active HWND {:?}, \
+             focus HWND {:?}, caption {}; driver queue status 0x{:08x} before attach, \
+             0x{:08x} attached, 0x{:08x} now.",
+            self.serviced.get(),
+            self.pumped.get(),
+            self.misrouted_input.get(),
+            if responsive {
+                "answered"
+            } else {
+                "did not answer"
+            },
+            active.0,
+            focus.0,
+            if caption_active(target) {
+                "active"
+            } else {
+                "inactive"
+            },
+            self.queue_before,
+            self.queue_attached,
+            own_queue_status(),
+            apartment = own_apartment(),
+        )
     }
 
     /// Block until the foreground thread has retrieved all input inserted so
@@ -835,7 +1376,7 @@ impl InputQueueAttachment {
         }
         let deadline = Instant::now() + timeout;
         loop {
-            if toggled() != before {
+            if self.read_by_target(toggled() != before) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -845,7 +1386,7 @@ impl InputQueueAttachment {
                 );
                 return false;
             }
-            sleep(Duration::from_millis(5));
+            self.idle(Duration::from_millis(5));
         }
     }
 
@@ -860,19 +1401,31 @@ impl InputQueueAttachment {
         let deadline = Instant::now() + timeout;
         loop {
             let state = unsafe { GetKeyState(DRAIN_SENTINEL_VK.0 as i32) };
-            if (state & 1) != before && state >= 0 {
+            if self.read_by_target((state & 1) != before && state >= 0) {
                 return UnitRead::Read;
             }
             if Instant::now() >= deadline {
                 return UnitRead::Stalled;
             }
-            std::thread::yield_now();
+            self.idle(Duration::ZERO);
         }
     }
 }
 
+/// Whether `hwnd`'s frame is drawn active: set when its thread handles
+/// `WM_NCACTIVATE(TRUE)` for a foreground activation.
+fn caption_active(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO};
+    let mut info = WINDOWINFO {
+        cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowInfo(hwnd, &mut info) }.is_ok() && info.dwWindowStatus & 1 != 0
+}
+
 impl Drop for InputQueueAttachment {
     fn drop(&mut self) {
+        self.sent_log = None;
         use windows::Win32::System::Threading::AttachThreadInput;
         let _ = unsafe { AttachThreadInput(self.own_thread, self.target_thread, false) };
     }
@@ -900,6 +1453,21 @@ fn sentinel_key_input(up: bool) -> INPUT {
 enum TextUnit {
     Packet(u16),
     Return,
+    Tab,
+}
+
+/// The planner's view of `units`: a high surrogate stays with its low one,
+/// and Return and Tab are batch boundaries.
+fn unit_kinds(units: &[TextUnit]) -> Vec<type_pacing::UnitKind> {
+    use type_pacing::UnitKind;
+    units
+        .iter()
+        .map(|unit| match unit {
+            TextUnit::Return | TextUnit::Tab => UnitKind::Key,
+            TextUnit::Packet(0xD800..=0xDBFF) => UnitKind::Lead,
+            TextUnit::Packet(_) => UnitKind::Text,
+        })
+        .collect()
 }
 
 /// One readable VK_PACKET, or one Return. A supplementary scalar is two Packets (high, low).
@@ -915,6 +1483,10 @@ fn text_units(text: &str) -> Vec<TextUnit> {
                 units.push(TextUnit::Return);
                 prev_was_cr = ch == '\r';
             }
+            '\t' => {
+                prev_was_cr = false;
+                units.push(TextUnit::Tab);
+            }
             _ => {
                 prev_was_cr = false;
                 let mut buf = [0u16; 2];
@@ -929,12 +1501,30 @@ fn text_units(text: &str) -> Vec<TextUnit> {
 
 /// The unit's key events followed by the drain sentinel, inserted by one SendInput.
 fn unit_events(unit: &TextUnit) -> [INPUT; 4] {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
-    let (d, u) = match unit {
+    let (d, u) = unit_down_up(unit);
+    [d, u, sentinel_key_input(false), sentinel_key_input(true)]
+}
+
+fn unit_down_up(unit: &TextUnit) -> (INPUT, INPUT) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
+    match unit {
         TextUnit::Packet(c) => (unicode_key_input(*c, false), unicode_key_input(*c, true)),
         TextUnit::Return => (key_input(VK_RETURN, false), key_input(VK_RETURN, true)),
-    };
-    [d, u, sentinel_key_input(false), sentinel_key_input(true)]
+        TextUnit::Tab => (key_input(VK_TAB, false), key_input(VK_TAB, true)),
+    }
+}
+
+/// One batch's key events followed by one drain sentinel, for a single SendInput.
+fn batch_events(units: &[TextUnit]) -> Vec<INPUT> {
+    let mut events = Vec::with_capacity(units.len() * 2 + 2);
+    for unit in units {
+        let (d, u) = unit_down_up(unit);
+        events.push(d);
+        events.push(u);
+    }
+    events.push(sentinel_key_input(false));
+    events.push(sentinel_key_input(true));
+    events
 }
 
 /// Build a single Unicode keyboard INPUT struct for one UTF-16 code unit,
@@ -963,7 +1553,12 @@ fn unicode_key_input(unit: u16, up: bool) -> INPUT {
 /// or up (`up = true`). Uses scancode + EXTENDEDKEY where applicable so the
 /// target sees a hardware-like keystroke.
 fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
-    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) };
+    scanned_key_input(vk, scan, up)
+}
+
+fn scanned_key_input(vk: VIRTUAL_KEY, scan: u32, up: bool) -> INPUT {
+    let scan = scan as u16;
     let mut flags: KEYBD_EVENT_FLAGS = KEYBD_EVENT_FLAGS(0);
     // Scancode is more reliable than VK for some apps. EXTENDEDKEY flag
     // makes arrow / nav / right-side modifier keys work correctly.
@@ -1035,6 +1630,47 @@ fn is_extended(vk: VIRTUAL_KEY) -> bool {
             | VK_NUMLOCK
             | VK_SNAPSHOT
     )
+}
+
+/// A key press resolved for one target window.
+enum Press {
+    /// A virtual key and its scan code on the layout that translates it.
+    Key { vk: VIRTUAL_KEY, scan: u32 },
+    /// A character the target's layout cannot type with one unshifted key;
+    /// it goes through `type_text`'s Unicode path instead.
+    Text(char),
+}
+
+/// A single printable character with no modifiers must type that character,
+/// so it is resolved on the target thread's keyboard layout (#6181): on Thai
+/// Kedmanee VK_3 types '-', and on AZERTY '3' needs Shift. Named keys and
+/// chords such as ctrl+s stay on their virtual keys.
+fn resolve_press(target: HWND, key: &str, modifiers: &[&str]) -> Result<Press> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MapVirtualKeyExW, VkKeyScanExW,
+    };
+    let mut chars = key.chars();
+    if let (Some(ch), None, true) = (chars.next(), chars.next(), modifiers.is_empty()) {
+        if !ch.is_control() {
+            // Letter names are case-insensitive, as on the other platforms:
+            // "A" types what "a" types and does not add Shift.
+            let ch = ch.to_ascii_lowercase();
+            let hkl = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, None)) };
+            let vk = u16::try_from(ch as u32).ok().and_then(|unit| {
+                crate::keycodes::unshifted_layout_key(unsafe { VkKeyScanExW(unit, hkl) })
+            });
+            return Ok(match vk {
+                Some(vk) => Press::Key {
+                    vk: VIRTUAL_KEY(vk),
+                    scan: unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, Some(hkl)) },
+                },
+                None => Press::Text(ch),
+            });
+        }
+    }
+    let vk = key_name_to_vk(key)?;
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) };
+    Ok(Press::Key { vk, scan })
 }
 
 fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
@@ -1237,6 +1873,54 @@ mod text_unit_tests {
     }
 
     #[test]
+    fn tab_is_a_key_of_its_own() {
+        assert!(matches!(
+            text_units("a\tb").as_slice(),
+            [
+                TextUnit::Packet(0x61),
+                TextUnit::Tab,
+                TextUnit::Packet(0x62)
+            ]
+        ));
+        for input in &unit_events(&TextUnit::Tab)[..2] {
+            let flags = unsafe { input.Anonymous.ki.dwFlags };
+            assert_eq!(flags.0 & KEYEVENTF_UNICODE.0, 0);
+        }
+    }
+
+    #[test]
+    fn batches_never_split_a_surrogate_pair_or_cross_a_key() {
+        let text = format!(
+            "{}\u{1F600}\n{}\t{}",
+            "a".repeat(15),
+            "b".repeat(40),
+            "\u{1F642}".repeat(9)
+        );
+        let units = text_units(&text);
+        let kinds = unit_kinds(&units);
+        let mut next = 0;
+        for range in type_pacing::plan_chunks(&kinds, type_pacing::BATCH_UNITS) {
+            assert_eq!(range.start, next);
+            next = range.end;
+            let batch = &units[range];
+            assert!(batch.len() <= type_pacing::BATCH_UNITS);
+            // A batch holds either one key or only packets, and ends on a
+            // pair boundary.
+            let keys = batch
+                .iter()
+                .filter(|u| !matches!(u, TextUnit::Packet(_)))
+                .count();
+            assert!(keys == 0 || batch.len() == 1);
+            if let Some(TextUnit::Packet(last)) = batch.last() {
+                assert!(!(0xD800..=0xDBFF).contains(last));
+            }
+            // One SendInput per batch: two events per unit plus the sentinel pair.
+            assert_eq!(batch_events(batch).len(), batch.len() * 2 + 2);
+        }
+        assert_eq!(next, units.len());
+    }
+
+    #[test]
     fn empty_text_has_no_units() {
         assert!(text_units("").is_empty());
     }
@@ -1266,5 +1950,758 @@ mod text_unit_tests {
             let flags = unsafe { input.Anonymous.ki.dwFlags };
             assert_eq!(flags.0 & KEYEVENTF_UNICODE.0, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod post_text_unit_tests {
+    use super::*;
+
+    fn packets(text: &str) -> Vec<Option<u16>> {
+        text_units(text)
+            .into_iter()
+            .map(|u| match u {
+                TextUnit::Packet(c) => Some(c),
+                TextUnit::Return | TextUnit::Tab => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn supplementary_scalar_is_two_surrogate_units() {
+        assert_eq!(packets("\u{1F600}"), vec![Some(0xD83D), Some(0xDE00)]);
+    }
+
+    #[test]
+    fn crlf_is_one_return_and_symbols_survive() {
+        assert_eq!(
+            packets("a\r\nb\n~é"),
+            vec![Some(97), None, Some(98), None, Some(126), Some(0xE9)]
+        );
+    }
+}
+
+/// Micro-benchmark and correctness check for background `WM_CHAR` text
+/// delivery into a real EDIT control. Run on a Windows desktop session:
+/// `cargo test -p platform-windows --lib bench_post_type_text -- --ignored --nocapture`
+#[cfg(test)]
+mod type_text_bench {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowTextLengthW, GetWindowTextW,
+        PeekMessageW, SetWindowTextW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WS_POPUP,
+    };
+
+    /// An EDIT control with its own message pump on a worker thread.
+    struct Edit {
+        hwnd: HWND,
+        stop: Arc<AtomicBool>,
+        pump: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Edit {
+        fn new() -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let pump_stop = stop.clone();
+            let (tx, rx) = mpsc::channel();
+            let pump = std::thread::spawn(move || unsafe {
+                let instance = GetModuleHandleW(None).expect("module handle");
+                // ES_MULTILINE (0x4) so a long text is not clipped to one line.
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WINDOW_STYLE(WS_POPUP.0 | 0x0004),
+                    0,
+                    0,
+                    400,
+                    200,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .expect("create EDIT control");
+                tx.send(hwnd.0 as isize).expect("send handle");
+                let mut msg = MSG::default();
+                while !pump_stop.load(Ordering::Acquire) {
+                    if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        // Like a real application loop: a posted WM_KEYDOWN
+                        // becomes the WM_CHAR the control inserts.
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    } else {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                }
+                let _ = DestroyWindow(hwnd);
+            });
+            let hwnd = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("EDIT control created");
+            Self {
+                hwnd: HWND(hwnd as *mut _),
+                stop,
+                pump: Some(pump),
+            }
+        }
+
+        fn text(&self) -> String {
+            unsafe {
+                let len = GetWindowTextLengthW(self.hwnd);
+                let mut buf = vec![0u16; len as usize + 1];
+                let got = GetWindowTextW(self.hwnd, &mut buf);
+                String::from_utf16_lossy(&buf[..got as usize])
+            }
+        }
+
+        fn clear(&self) {
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, w!(""));
+            }
+        }
+    }
+
+    impl Drop for Edit {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(pump) = self.pump.take() {
+                let _ = pump.join();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark; needs an interactive Windows desktop session"]
+    fn bench_post_type_text() {
+        let edit = Edit::new();
+        let text = "The quick brown fox jumps over the lazy dog, then types 1234567890 in a field.";
+        let n = text.chars().count();
+        // 30 is the old default; 0 is the new one.
+        for (label, delay_ms) in [
+            ("paced (before, delay_ms=30)", 30u64),
+            ("batched (after, delay_ms=0)", 0),
+        ] {
+            let mut runs = Vec::new();
+            for _ in 0..9 {
+                edit.clear();
+                let started = Instant::now();
+                post_type_text_with_delay(edit.hwnd.0 as u64, text, delay_ms).expect("post");
+                runs.push(started.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(
+                    edit.text(),
+                    text,
+                    "{label}: every character landed in order"
+                );
+            }
+            runs.sort_by(|a, b| a.total_cmp(b));
+            eprintln!(
+                "BENCH wm_char {label} chars={n} p50_ms={:.1} min_ms={:.1} max_ms={:.1}",
+                runs[4], runs[0], runs[8]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an interactive Windows desktop session"]
+    fn batched_post_keeps_order_with_a_tab_between_batches() {
+        let edit = Edit::new();
+        let text = "alpha beta gamma delta epsilon\tzeta eta theta iota kappa lambda";
+        post_type_text_with_delay(edit.hwnd.0 as u64, text, 0).expect("post");
+        assert_eq!(edit.text(), text);
+    }
+}
+
+/// A driver thread attached to the target's input queue must answer messages
+/// the target sends it while it waits for the target to read input. Before
+/// this, the wait spun without servicing sent messages, so a target that sent
+/// one froze until the driver detached, read nothing within 2000 ms and the
+/// driver reported `text_delivery_stalled` (WPF harness, run 45020095461: the
+/// text appeared right after the stall, with the caret frozen during it).
+#[cfg(test)]
+mod attached_wait_services_sent_messages {
+    use super::*;
+    use std::sync::mpsc;
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, SendMessageTimeoutW, MSG,
+        PM_REMOVE, SMTO_NORMAL, WINDOW_EX_STYLE, WM_NULL, WS_POPUP,
+    };
+
+    fn popup() -> HWND {
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create popup")
+        }
+    }
+
+    #[test]
+    fn attached_wait_answers_a_message_the_target_sends() {
+        // The waiting thread owns a window the target can send to.
+        let own = popup();
+        let own_addr = own.0 as isize;
+        let (target_tx, target_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel();
+        let target = std::thread::spawn(move || unsafe {
+            let hwnd = popup();
+            target_tx.send(hwnd.0 as isize).expect("send target hwnd");
+            go_rx.recv().expect("start signal");
+            let started = Instant::now();
+            let answered = SendMessageTimeoutW(
+                HWND(own_addr as *mut _),
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_NORMAL,
+                3000,
+                None,
+            )
+            .0 != 0;
+            done_tx
+                .send((answered, started.elapsed()))
+                .expect("send result");
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        let target_hwnd = HWND(target_rx.recv().expect("target hwnd") as *mut _);
+        let attachment = InputQueueAttachment::attach(target_hwnd).expect("attach input queues");
+        go_tx.send(()).expect("start target");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if let Ok(result) = done_rx.try_recv() {
+                break Some(result);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            attachment.idle(Duration::from_millis(5));
+        };
+        drop(attachment);
+        let (answered, elapsed) = result.unwrap_or_else(|| {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("target finished")
+        });
+        target.join().expect("target thread");
+        unsafe {
+            let _ = DestroyWindow(own);
+        }
+        assert!(answered, "the target's sent message was never answered");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the attached wait answered the target's sent message only after {elapsed:?}"
+        );
+    }
+}
+
+/// While attached, the driver thread must take everything Windows queues for
+/// it, not only sent messages: whatever it leaves sits in the shared queue
+/// ahead of the target's input (release gate run 45363565804: the target
+/// answered WM_NULL yet read none of the 16 inserted units until the driver
+/// detached). Input it is handed instead of the target never counts as read.
+#[cfg(test)]
+mod attached_wait_pumps_own_queue {
+    use super::*;
+    use std::sync::mpsc;
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, PostThreadMessageW, MSG,
+        PM_NOREMOVE, PM_REMOVE, WINDOW_EX_STYLE, WM_APP, WS_POPUP,
+    };
+
+    fn popup() -> HWND {
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create popup")
+        }
+    }
+
+    /// A pumping target thread with one window, alive until `stop` is sent.
+    fn target_thread() -> (HWND, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (hwnd_tx, hwnd_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let join = std::thread::spawn(move || unsafe {
+            let hwnd = popup();
+            hwnd_tx.send(hwnd.0 as isize).expect("send hwnd");
+            while stop_rx.try_recv().is_err() {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                sleep(Duration::from_millis(5));
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        let hwnd = HWND(hwnd_rx.recv().expect("target hwnd") as *mut _);
+        (hwnd, stop_tx, join)
+    }
+
+    #[test]
+    fn attached_wait_retrieves_a_message_posted_to_the_driver_thread() {
+        let (target, stop, join) = target_thread();
+        let attachment = InputQueueAttachment::attach(target).expect("attach input queues");
+        let before = attachment.pumped.get();
+        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP + 7, WPARAM(0), LPARAM(0)) }
+            .expect("post to the driver thread");
+        attachment.idle(Duration::ZERO);
+        let mut msg = MSG::default();
+        let left =
+            unsafe { PeekMessageW(&mut msg, None, WM_APP + 7, WM_APP + 7, PM_NOREMOVE) }.as_bool();
+        let pumped = attachment.pumped.get() - before;
+        drop(attachment);
+        let _ = stop.send(());
+        join.join().expect("target thread");
+        assert!(
+            !left,
+            "the attached wait left a message queued for the driver thread"
+        );
+        assert!(pumped >= 1, "the attached wait retrieved nothing");
+    }
+
+    #[test]
+    fn input_handed_to_the_driver_thread_is_never_read_by_the_target() {
+        let (target, stop, join) = target_thread();
+        let own = popup();
+        let attachment = InputQueueAttachment::attach(target).expect("attach input queues");
+        assert!(attachment.read_by_target(true));
+        unsafe { PostMessageW(Some(own), WM_KEYDOWN, WPARAM(0x41), LPARAM(1)) }
+            .expect("post a key to the driver thread's window");
+        attachment.idle(Duration::ZERO);
+        let misrouted = attachment.misrouted_input.get();
+        let read = attachment.read_by_target(true);
+        drop(attachment);
+        unsafe {
+            let _ = DestroyWindow(own);
+        }
+        let _ = stop.send(());
+        join.join().expect("target thread");
+        assert_eq!(misrouted, 1);
+        assert!(
+            !read,
+            "a sentinel toggle cannot prove the target read input"
+        );
+    }
+}
+
+#[cfg(test)]
+mod thread_activation_tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+    };
+
+    #[test]
+    fn a_window_its_thread_has_not_activated_is_not_ready_for_attachment() {
+        // GetForegroundWindow can already name a window whose thread has not
+        // read its activation; only the thread's own active HWND proves it.
+        // A fresh, never-activated window is that state.
+        let hwnd = unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create popup")
+        };
+        let ready = thread_activation_processed(hwnd);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        assert!(!ready);
+        assert!(!thread_activation_processed(HWND(std::ptr::null_mut())));
+    }
+}
+
+/// A target whose UI thread is busy when the driver brings it to the
+/// foreground: the activation stays queued until the thread pumps again.
+/// Foreground text must still reach it once it does (WPF harness, release
+/// gate run 45363565804: 0 of 32 units read while the title bar stayed
+/// inactive, then the window activated the moment the driver detached).
+#[cfg(test)]
+mod busy_target_activation_tests {
+    use super::*;
+    use std::sync::{mpsc, Mutex};
+    use windows::core::w;
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        PostQuitMessage, PostThreadMessageW, RegisterClassW, TranslateMessage, MSG,
+        WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE,
+    };
+
+    const WM_BUSY: u32 = WM_APP + 1;
+    const WM_SELF_ACTIVATE: u32 = WM_APP + 2;
+    static TYPED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_CHAR => {
+                TYPED.lock().unwrap().push(wparam.0 as u16);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn register() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: GetModuleHandleW(None).expect("module handle").into(),
+                lpszClassName: w!("CuaBusyTargetActivation"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0, "register window class");
+        });
+    }
+
+    /// A top-level window on its own pumping thread. A posted `WM_BUSY`
+    /// makes the thread stop pumping until `release` is signalled.
+    struct UiThread {
+        hwnd: HWND,
+        thread_id: u32,
+        busy: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl UiThread {
+        fn spawn(x: i32) -> Self {
+            register();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (busy_tx, busy_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let join = std::thread::spawn(move || unsafe {
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("CuaBusyTargetActivation"),
+                    w!("cua busy target"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    x,
+                    100,
+                    300,
+                    200,
+                    None,
+                    None,
+                    Some(GetModuleHandleW(None).expect("module handle").into()),
+                    None,
+                )
+                .expect("create window");
+                ready_tx
+                    .send((hwnd.0 as isize, GetCurrentThreadId()))
+                    .expect("send hwnd");
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.hwnd.0.is_null() && msg.message == WM_SELF_ACTIVATE {
+                        // A window its own thread activates while another
+                        // app is foreground: active in its queue only.
+                        let _ = SetActiveWindow(hwnd);
+                        let _ = SetFocus(Some(hwnd));
+                        busy_tx.send(()).expect("self-activated");
+                        continue;
+                    }
+                    if msg.hwnd.0.is_null() && msg.message == WM_BUSY {
+                        busy_tx.send(()).expect("busy");
+                        let _ = release_rx.recv();
+                        continue;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            });
+            let (hwnd, thread_id) = ready_rx.recv().expect("window ready");
+            Self {
+                hwnd: HWND(hwnd as *mut _),
+                thread_id,
+                busy: busy_rx,
+                release: release_tx,
+                join: Some(join),
+            }
+        }
+
+        fn block(&self) {
+            unsafe { PostThreadMessageW(self.thread_id, WM_BUSY, WPARAM(0), LPARAM(0)) }
+                .expect("post busy");
+            self.busy
+                .recv_timeout(Duration::from_secs(5))
+                .expect("ui thread blocked");
+        }
+
+        fn activate_itself(&self) {
+            unsafe { PostThreadMessageW(self.thread_id, WM_SELF_ACTIVATE, WPARAM(0), LPARAM(0)) }
+                .expect("post self-activate");
+            self.busy
+                .recv_timeout(Duration::from_secs(5))
+                .expect("ui thread self-activated");
+        }
+
+        fn unblock(&self) {
+            let _ = self.release.send(());
+        }
+    }
+
+    impl Drop for UiThread {
+        fn drop(&mut self) {
+            self.unblock();
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    fn state(label: &str, hwnd: HWND) {
+        let (active, focus) = gui_thread_active_and_focus(hwnd).unwrap_or_default();
+        let mut fg_info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = unsafe { GetGUIThreadInfo(0, &mut fg_info) };
+        eprintln!(
+            "[busy-target] {label}: fg={:?} target={:?} queue_active={:?} queue_focus={:?} \
+             caption_active={} activation_processed={} fg_thread_active={:?} \
+             fg_thread_focus={:?}",
+            unsafe { GetForegroundWindow() }.0,
+            hwnd.0,
+            active.0,
+            focus.0,
+            caption_active(hwnd),
+            thread_activation_processed(hwnd),
+            fg_info.hwndActive.0,
+            fg_info.hwndFocus.0,
+        );
+    }
+
+    fn bring_forward(hwnd: HWND) {
+        let _ = unsafe { crate::input::force_foreground_assisted(hwnd) };
+        assert!(
+            wait_for_exact_foreground(hwnd, Duration::from_secs(2)),
+            "window did not become foreground"
+        );
+    }
+
+    fn wait_caption(hwnd: HWND, active: bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if caption_active(hwnd) == active {
+                return true;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// A target that activated itself while in the background (as WPF does
+    /// on `Window.Activate`) has an active and focused window in its own
+    /// queue before the driver brings it forward, so that queue state does
+    /// not prove the foreground activation was processed.
+    #[test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    fn foreground_text_reaches_a_target_that_activated_itself_in_the_background() {
+        self_activated_case(true);
+    }
+
+    #[test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    fn foreground_text_reaches_an_idle_target_that_activated_itself_in_the_background() {
+        self_activated_case(false);
+    }
+
+    fn self_activated_case(busy: bool) {
+        let target = UiThread::spawn(100);
+        let other = UiThread::spawn(500);
+        bring_forward(target.hwnd);
+        assert!(wait_caption(target.hwnd, true), "target never activated");
+        bring_forward(other.hwnd);
+        assert!(wait_caption(target.hwnd, false), "target never deactivated");
+        target.activate_itself();
+        state("target self-activated in background", target.hwnd);
+
+        if busy {
+            target.block();
+        }
+        TYPED.lock().unwrap().clear();
+        let hwnd = target.hwnd.0 as usize as u64;
+        let typing = std::thread::spawn(move || send_text_synthesized(hwnd, "abc"));
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(300) {
+            state("self-activated, activation pending", target.hwnd);
+            sleep(Duration::from_millis(50));
+        }
+        target.unblock();
+        let result = typing.join().expect("typing thread");
+        state("self-activated, after typing", target.hwnd);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && TYPED.lock().unwrap().len() < 3 {
+            sleep(Duration::from_millis(10));
+        }
+        let typed = String::from_utf16_lossy(&TYPED.lock().unwrap());
+        eprintln!(
+            "[busy-target] self-activated result={:?} typed={typed:?} after {:?}",
+            result.as_ref().map_err(|e| e.to_string()),
+            started.elapsed()
+        );
+        drop(other);
+        drop(target);
+        result.expect("foreground text delivery");
+        assert_eq!(typed, "abc");
+    }
+
+    /// The window the driver takes the foreground from belongs to a thread
+    /// that is busy (not reading its queue) during the switch.
+    #[test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    fn foreground_text_reaches_a_target_when_the_previous_foreground_is_busy() {
+        let target = UiThread::spawn(100);
+        let other = UiThread::spawn(500);
+        bring_forward(target.hwnd);
+        assert!(wait_caption(target.hwnd, true), "target never activated");
+        bring_forward(other.hwnd);
+        assert!(wait_caption(target.hwnd, false), "target never deactivated");
+        other.block();
+        TYPED.lock().unwrap().clear();
+        let hwnd = target.hwnd.0 as usize as u64;
+        let started = Instant::now();
+        let typing = std::thread::spawn(move || send_text_synthesized(hwnd, "abc"));
+        while started.elapsed() < Duration::from_millis(300) {
+            state("previous busy, typing", target.hwnd);
+            sleep(Duration::from_millis(50));
+        }
+        other.unblock();
+        let result = typing.join().expect("typing thread");
+        state("previous busy, after typing", target.hwnd);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && TYPED.lock().unwrap().len() < 3 {
+            sleep(Duration::from_millis(10));
+        }
+        let typed = String::from_utf16_lossy(&TYPED.lock().unwrap());
+        eprintln!(
+            "[busy-target] previous busy result={:?} typed={typed:?} after {:?}",
+            result.as_ref().map_err(|e| e.to_string()),
+            started.elapsed()
+        );
+        drop(other);
+        drop(target);
+        result.expect("foreground text delivery");
+        assert_eq!(typed, "abc");
+    }
+
+    #[test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    fn foreground_text_reaches_a_target_busy_when_activated() {
+        let target = UiThread::spawn(100);
+        let other = UiThread::spawn(500);
+
+        // The target has been active before, then lost the foreground: its
+        // queue still remembers an active window.
+        bring_forward(target.hwnd);
+        assert!(wait_caption(target.hwnd, true), "target never activated");
+        state("target active", target.hwnd);
+        bring_forward(other.hwnd);
+        assert!(wait_caption(target.hwnd, false), "target never deactivated");
+        state("target in background", target.hwnd);
+
+        // The target's UI thread is busy when the driver activates it.
+        target.block();
+        TYPED.lock().unwrap().clear();
+        let hwnd = target.hwnd.0 as usize as u64;
+        let typing = std::thread::spawn(move || send_text_synthesized(hwnd, "abc"));
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(300) {
+            state("activation pending", target.hwnd);
+            sleep(Duration::from_millis(50));
+        }
+        target.unblock();
+        let result = typing.join().expect("typing thread");
+        state("after typing", target.hwnd);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && TYPED.lock().unwrap().len() < 3 {
+            sleep(Duration::from_millis(10));
+        }
+        let typed = String::from_utf16_lossy(&TYPED.lock().unwrap());
+        eprintln!(
+            "[busy-target] result={:?} typed={typed:?} after {:?}",
+            result.as_ref().map_err(|e| e.to_string()),
+            started.elapsed()
+        );
+        drop(other);
+        drop(target);
+        result.expect("foreground text delivery");
+        assert_eq!(typed, "abc");
     }
 }

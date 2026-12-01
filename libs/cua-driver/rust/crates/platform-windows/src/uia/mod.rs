@@ -59,8 +59,8 @@ pub struct UiaNode {
     pub automation_id: Option<String>,
     pub help_text: Option<String>,
     pub actions: Vec<String>,
-    /// Enabled state reported by UIA. `None` is reserved for fallback
-    /// backends that cannot establish it.
+    /// Effective enabled state: the UIA-reported state, forced false under a
+    /// disabled ancestor in the same window. `None` when the state is unknown.
     pub enabled: Option<bool>,
     /// Toggle/selection state when the element exposes one of those patterns.
     pub selected: Option<bool>,
@@ -466,6 +466,7 @@ unsafe fn walk_tree_unsafe(
         0,
         None,
         false,
+        true,
         &mut nodes,
         &mut lines,
         &mut counter,
@@ -643,7 +644,9 @@ unsafe fn walk_root_by_pid(
                 continue;
             }
         };
-        walk_cached_bounded(&cached, 0, None, false, nodes, lines, counter, walk_state);
+        walk_cached_bounded(
+            &cached, 0, None, false, true, nodes, lines, counter, walk_state,
+        );
     }
 }
 
@@ -653,6 +656,7 @@ unsafe fn walk_cached_bounded(
     depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
+    ancestors_enabled: bool,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
@@ -662,11 +666,12 @@ unsafe fn walk_cached_bounded(
         return;
     }
 
-    let (control_type, emitted_parent) = emit_cached_node(
+    let (control_type, emitted_parent, is_enabled) = emit_cached_node(
         element,
         depth,
         parent_index,
         in_web_content,
+        ancestors_enabled,
         nodes,
         lines,
         counter,
@@ -694,6 +699,7 @@ unsafe fn walk_cached_bounded(
                 depth + 1,
                 emitted_parent,
                 in_web_content || control_type.eq_ignore_ascii_case("Document"),
+                is_enabled,
                 nodes,
                 lines,
                 counter,
@@ -794,6 +800,7 @@ pub fn walk_native_tree(hwnd: u64) -> Result<Vec<UiaNode>, String> {
             &cache_req,
             0,
             None,
+            true,
             &mut nodes,
             &mut lines,
             &mut counter,
@@ -815,6 +822,7 @@ unsafe fn walk_native_level(
     cache_req: &IUIAutomationCacheRequest,
     depth: usize,
     parent_index: Option<usize>,
+    ancestors_enabled: bool,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
@@ -826,8 +834,16 @@ unsafe fn walk_native_level(
     if !budget.admit() {
         return Err("the native UIA tree exceeded the element budget".to_owned());
     }
-    let (control_type, emitted_parent) =
-        emit_cached_node(element, depth, parent_index, false, nodes, lines, counter);
+    let (control_type, emitted_parent, is_enabled) = emit_cached_node(
+        element,
+        depth,
+        parent_index,
+        false,
+        ancestors_enabled,
+        nodes,
+        lines,
+        counter,
+    );
     if control_type.eq_ignore_ascii_case("Document") {
         return Ok(());
     }
@@ -844,6 +860,7 @@ unsafe fn walk_native_level(
             cache_req,
             depth + 1,
             emitted_parent,
+            is_enabled,
             nodes,
             lines,
             counter,
@@ -854,22 +871,28 @@ unsafe fn walk_native_level(
 }
 
 /// Project one cached element into `nodes`/`lines`. Returns its control type
-/// and the parent index its descendants should inherit.
+/// and the parent index and effective enabled state its descendants inherit.
+#[allow(clippy::too_many_arguments)]
 fn emit_cached_node(
     element: &IUIAutomationElement,
     depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
+    ancestors_enabled: bool,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
-) -> (String, Option<usize>) {
+) -> (String, Option<usize>, bool) {
     let control_type = read_cached_control_type(element);
     let name = read_cached_bstr_name(element);
     let value = read_cached_bstr_value(element);
     let automation_id = read_cached_bstr(element, UIA_AutomationIdPropertyId);
     let help_text = read_cached_bstr(element, UIA_HelpTextPropertyId);
-    let enabled = read_cached_bool(element, UIA_IsEnabledPropertyId);
+    let enabled = effective_enabled(
+        &control_type,
+        read_cached_bool(element, UIA_IsEnabledPropertyId),
+        ancestors_enabled,
+    );
     let selected = read_cached_selected(element);
     // A disabled control is indexed and published with `enabled: false`, as on
     // macOS: enablement is state the caller needs to read, not a reason to hide
@@ -947,7 +970,22 @@ fn emit_cached_node(
         lines.push((depth, format_node_line(&node)));
         nodes.push(node);
     }
-    (control_type, emitted_parent)
+    (control_type, emitted_parent, enabled != Some(false))
+}
+
+/// A control under a disabled ancestor cannot take input even when its own
+/// provider reports `IsEnabled=true`, so it is published disabled. A `Window`
+/// starts its own scope: Win32 disables the owner while a modal is open, and
+/// UIA shows the owned dialog under it.
+fn effective_enabled(
+    control_type: &str,
+    reported_enabled: Option<bool>,
+    ancestors_enabled: bool,
+) -> Option<bool> {
+    if !ancestors_enabled && control_type != "Window" {
+        return Some(false);
+    }
+    reported_enabled
 }
 
 /// Keep `IsPassword` where it carries information: always when it is true,
@@ -1261,6 +1299,16 @@ fn render_lines(lines: &[(usize, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_ancestor_disables_descendants_up_to_an_owned_window() {
+        assert_eq!(effective_enabled("Button", Some(true), false), Some(false));
+        assert_eq!(effective_enabled("Button", None, false), Some(false));
+        assert_eq!(effective_enabled("Button", None, true), None);
+        assert_eq!(effective_enabled("Button", Some(false), true), Some(false));
+        assert_eq!(effective_enabled("Button", Some(true), true), Some(true));
+        assert_eq!(effective_enabled("Window", Some(true), false), Some(true));
+    }
 
     #[test]
     fn a_disabled_control_row_says_so() {

@@ -115,18 +115,59 @@ impl RetainedElement {
         hwnd
     }
 
-    /// The element's live `IsEnabled`. `None` for an MSAA element or when UIA
-    /// cannot read it.
+    /// The element's live effective `IsEnabled`: false when the element or any
+    /// control-view ancestor up to its nearest `Window` reports disabled, as
+    /// the walk publishes it. `None` for an MSAA element or when UIA cannot
+    /// read the element itself.
     pub fn element_is_enabled(&self) -> Option<bool> {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_MULTITHREADED,
+        };
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, UIA_WindowControlTypeId,
+        };
+
         if !self.is_uia() || self.ptr == 0 {
             return None;
         }
         let element = std::mem::ManuallyDrop::new(unsafe {
             IUIAutomationElement::from_raw(self.ptr as *mut _)
         });
-        unsafe { element.CurrentIsEnabled() }
-            .ok()
-            .map(|value| value.as_bool())
+        let is_window = |element: &IUIAutomationElement| {
+            unsafe { element.CurrentControlType() }
+                .is_ok_and(|control_type| control_type == UIA_WindowControlTypeId)
+        };
+        if !unsafe { element.CurrentIsEnabled() }.ok()?.as_bool() {
+            return Some(false);
+        }
+        if is_window(&element) {
+            return Some(true);
+        }
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // Every COM interface below drops inside this closure, before
+        // CoUninitialize. An unreadable ancestor leaves the element's own state.
+        let ancestor_disabled = (|| {
+            let automation: IUIAutomation =
+                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+            let walker = unsafe { automation.ControlViewWalker() }.ok()?;
+            let mut current = unsafe { walker.GetParentElement(&*element) }.ok()?;
+            for _ in 0..64 {
+                if !unsafe { current.CurrentIsEnabled() }.ok()?.as_bool() {
+                    return Some(true);
+                }
+                if is_window(&current) {
+                    return Some(false);
+                }
+                current = unsafe { walker.GetParentElement(&current) }.ok()?;
+            }
+            Some(false)
+        })()
+        .unwrap_or(false);
+        if com.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        Some(!ancestor_disabled)
     }
 
     pub fn element_has_keyboard_focus(&self) -> Option<bool> {

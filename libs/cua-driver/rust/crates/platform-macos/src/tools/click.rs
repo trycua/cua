@@ -1682,11 +1682,16 @@ impl ClickTool {
                         let pressed =
                             AXUIElementPerformAction(element, press.as_concrete_TypeRef())
                                 == kAXErrorSuccess;
-                        let role = copy_string_attr(element, "AXRole").unwrap_or_default();
                         if pressed
-                            && press_leaves_field_unfocused(&role, || {
-                                crate::input::ax_actions::is_element_focused(pid, element as usize)
-                            })
+                            && press_leaves_field_unfocused(
+                                &copy_string_attr(element, "AXRole").unwrap_or_default(),
+                                || {
+                                    crate::input::ax_actions::is_element_focused(
+                                        pid,
+                                        element as usize,
+                                    )
+                                },
+                            )
                         {
                             let _ = crate::input::ax_actions::focus_element(element as usize);
                         }
@@ -2118,7 +2123,7 @@ fn press_needs_key_window(action: &str, front_pid: Option<i32>, pid: i32, native
 
 /// Whether an AXPress on a text input of `role` left it without the keyboard focus, as Qt line edits do.
 fn press_leaves_field_unfocused(role: &str, focused: impl FnOnce() -> bool) -> bool {
-    super::type_text::is_text_input_role(role) && !focused()
+    is_text_entry_role(role) && !focused()
 }
 
 /// Make the target window AppKit-key without raising it, activating the app
@@ -3268,6 +3273,7 @@ mod tests {
     fn a_pressed_text_input_without_the_focus_takes_it() {
         assert!(press_leaves_field_unfocused("AXTextField", || false));
         assert!(press_leaves_field_unfocused("AXTextArea", || false));
+        assert!(press_leaves_field_unfocused("AXSecureTextField", || false));
         assert!(!press_leaves_field_unfocused("AXTextField", || true));
         assert!(!press_leaves_field_unfocused("AXButton", || {
             panic!("a button press reads no focus")

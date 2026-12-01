@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.10](https://github.com/trycua/cua/compare/cua-sdk-v0.31.9...cua-sdk-v0.31.10) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-sdk:** route Spaces media WebSockets through the HTTP proxy ([#8981](https://github.com/trycua/cua/issues/8981)) ([7585f27](https://github.com/trycua/cua/commit/7585f27c84447d683fd3c491693f85fcee185820))
+
 ## [0.31.9](https://github.com/trycua/cua/compare/cua-sdk-v0.31.8...cua-sdk-v0.31.9) (2026-12-01)
 
 

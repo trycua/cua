@@ -137,9 +137,11 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
 /// the first `max_rows` matching rows are kept; the flag says whether a
 /// later one was cut.
 ///
-/// The output reads as [`filter_tree`]'s: a matching row shows the lines of
-/// it that match, and an ancestor its first line. An ancestor is the nearest
-/// shallower row, as the indent shows it.
+/// Every kept row shows its first line, which carries its index, so
+/// [`project_elements_for_query`] keeps its element; a matching row adds the
+/// continuation lines that match, as [`filter_tree`] shows them, and never a
+/// blank one. An ancestor is the nearest shallower row, as the indent shows
+/// it.
 pub fn filter_rows(rows: &[(usize, String)], query: &Query, max_rows: usize) -> (String, bool) {
     let mut chain: Vec<Option<usize>> = Vec::new();
     let mut emitted = vec![false; rows.len()];
@@ -165,11 +167,9 @@ pub fn filter_rows(rows: &[(usize, String)], query: &Query, max_rows: usize) -> 
             emitted[at] = true;
             let (depth, row) = &rows[at];
             for (number, line) in row.lines().enumerate() {
-                let shown = if at == position {
-                    query.matches(line)
-                } else {
-                    number == 0
-                };
+                // The first line carries the row's index and role; a kept
+                // row adds the continuation lines that match.
+                let shown = number == 0 || (at == position && query.matches(line));
                 if shown {
                     if number == 0 {
                         output.push_str(&"  ".repeat(*depth));
@@ -295,15 +295,23 @@ mod tests {
             (0, "- [1] Button \"OK\""),
         ]);
         let (tree, _) = filter_rows(&notes, &Query::parse("apply"), usize::MAX);
-        assert_eq!(tree, "Apply\"\n");
+        assert_eq!(tree, "- [0] Edit value=\"Notes\nApply\"\n");
         assert_eq!(matching_rows(&tree, "apply"), 1);
+
+        // A row matched only by a continuation line keeps its indexed first
+        // line, so its element survives the projection.
+        let edit = rows(&[
+            (0, "- [0] Window \"W\""),
+            (1, "- [1] Edit value=\"Notes\n    Apply\""),
+        ]);
+        let (tree, _) = filter_rows(&edit, &Query::parse("apply"), usize::MAX);
         assert_eq!(
             tree,
-            filter_tree(
-                "- [0] Edit value=\"Notes\n\nApply\"\n- [1] Button \"OK\"\n",
-                "apply"
-            )
+            "- [0] Window \"W\"\n  - [1] Edit value=\"Notes\n    Apply\"\n"
         );
+        let elements = (0..2).map(|i| json!({ "element_index": i })).collect();
+        let kept = project_elements_for_query(elements, Some("apply"), &tree);
+        assert_eq!(kept.len(), 2, "{kept:?}");
 
         // A match never spans lines.
         let split = Query::parse("Alpha\nBeta|Save");

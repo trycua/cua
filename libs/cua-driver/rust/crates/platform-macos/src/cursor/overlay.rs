@@ -464,11 +464,12 @@ type RenderMap = cursor_overlay::RenderMap<RenderState, MacScreen>;
 /// arrival waiter. Returns the commanded key for z-order pinning.
 /// The cursor whose target the overlay is pinned to: the last one a command
 /// touched, or, once that session ends, the latest surviving cursor that is
-/// visible.
+/// visible on one of `displays`.
 fn pin_owner(
     map: &RenderMap,
     owner: Option<CursorKey>,
     touched: Option<&CursorKey>,
+    displays: &[ScreenFrame],
 ) -> Option<CursorKey> {
     let owner = touched
         .filter(|k| map.cursors.contains_key(*k))
@@ -480,7 +481,7 @@ fn pin_owner(
     map.cursors
         .iter()
         .rev()
-        .find(|(_, rs)| cursor_is_externally_visible(rs))
+        .find(|(_, rs)| cursor_paints_on_a_display(rs, displays.iter().copied()))
         .map(|(k, _)| k.clone())
 }
 
@@ -1249,7 +1250,9 @@ fn render_loop(
                         }
                     }
                     let previous_owner = owner.take();
-                    owner = pin_owner(map, previous_owner.clone(), last_key.as_ref());
+                    let displays: Vec<ScreenFrame> =
+                        surfaces.iter().map(|s| s.geometry.frame).collect();
+                    owner = pin_owner(map, previous_owner.clone(), last_key.as_ref(), &displays);
                     // A handoff from an ended session counts as a touch of
                     // the survivor, so a standalone one is raised.
                     let touched = last_key
@@ -2321,21 +2324,47 @@ mod tests {
 
     #[test]
     fn an_ended_pin_owner_hands_the_pin_to_a_visible_survivor() {
+        let displays = [ScreenFrame::new(0.0, 0.0, 400.0, 300.0)];
         let mut map = empty_map();
         placed(&mut map, "sessA");
         placed(&mut map, "sessB");
         let a = "sessA".to_owned();
         let b = "sessB".to_owned();
-        assert_eq!(pin_owner(&map, None, Some(&a)), Some(a.clone()));
+        assert_eq!(pin_owner(&map, None, Some(&a), &displays), Some(a.clone()));
         // A frame no command touched keeps the owner.
-        assert_eq!(pin_owner(&map, Some(a.clone()), None), Some(a.clone()));
+        assert_eq!(
+            pin_owner(&map, Some(a.clone()), None, &displays),
+            Some(a.clone())
+        );
 
         assert_eq!(apply_msg(&mut map, OverlayMsg::Remove(a.clone())), None);
-        assert_eq!(pin_owner(&map, Some(a.clone()), None), Some(b.clone()));
-        assert_eq!(pin_owner(&map, Some(a.clone()), Some(&a)), Some(b.clone()));
+        assert_eq!(
+            pin_owner(&map, Some(a.clone()), None, &displays),
+            Some(b.clone())
+        );
+        assert_eq!(
+            pin_owner(&map, Some(a.clone()), Some(&a), &displays),
+            Some(b.clone())
+        );
 
         map.cursors.get_mut("sessB").unwrap().core.placed = false;
-        assert_eq!(pin_owner(&map, Some(a), None), None);
+        assert_eq!(pin_owner(&map, Some(a), None, &displays), None);
+    }
+
+    #[test]
+    fn an_off_display_standalone_cursor_never_takes_the_pin() {
+        let displays = [ScreenFrame::new(0.0, 0.0, 400.0, 300.0)];
+        let mut map = empty_map();
+        placed(&mut map, "sessA").core.pinned_wid = Some(5);
+        placed(&mut map, "sessB").core.pinned_wid = Some(7);
+        // Newest, standalone, and off every display.
+        placed(&mut map, "sessC").core.pos = (-2000.0, 30.0);
+        let a = "sessA".to_owned();
+        assert_eq!(apply_msg(&mut map, OverlayMsg::Remove(a.clone())), None);
+        assert_eq!(
+            pin_owner(&map, Some(a), None, &displays),
+            Some("sessB".to_owned())
+        );
     }
 
     #[test]

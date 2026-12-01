@@ -778,8 +778,10 @@ pub fn gather_background_facts(
     }
 }
 
-/// The pid's on-screen top-level windows other than the target, from
-/// WindowServer alone; `None` when the target itself is not among them.
+/// The pid's on-screen windows other than the target, on every layer, from
+/// WindowServer alone; `None` when the target itself is not among them. A
+/// floating panel or other raised surface can be the key window, and under a
+/// lock nothing tells which surfaces can take keys, so each one counts.
 fn locked_on_screen_siblings(
     window_id: u32,
     on_screen: impl IntoIterator<Item = crate::windows::WindowInfo>,
@@ -787,7 +789,7 @@ fn locked_on_screen_siblings(
     let mut target_on_screen = false;
     let mut siblings = 0;
     for window in on_screen {
-        if window.layer != 0 || window.bounds.width < 2.0 || window.bounds.height < 2.0 {
+        if window.bounds.width < 2.0 || window.bounds.height < 2.0 {
             continue;
         }
         if window.window_id == window_id {
@@ -824,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn locked_siblings_count_only_sizable_top_level_windows_beside_an_on_screen_target() {
+    fn locked_siblings_count_every_sizable_window_beside_an_on_screen_target() {
         use crate::windows::{WindowBounds, WindowInfo};
         let window = |window_id, layer, size| WindowInfo {
             window_id,
@@ -844,8 +846,11 @@ mod tests {
             on_current_space: None,
             space_ids: None,
         };
-        let sole = [window(7, 0, 400.0), window(8, 25, 400.0), window(9, 0, 1.0)];
+        let sole = [window(7, 0, 400.0), window(9, 0, 1.0)];
         assert_eq!(super::locked_on_screen_siblings(7, sole.clone()), Some(0));
+        let mut panel = sole.to_vec();
+        panel.push(window(8, 3, 400.0));
+        assert_eq!(super::locked_on_screen_siblings(7, panel), Some(1));
         let mut two = sole.to_vec();
         two.push(window(10, 0, 400.0));
         assert_eq!(super::locked_on_screen_siblings(7, two), Some(1));

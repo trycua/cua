@@ -90,8 +90,8 @@ pub struct BackgroundTargetFacts {
     pub screen_locked: bool,
     /// Gathered only while `screen_locked`, when accessibility reads as empty:
     /// WindowServer's on-screen list alone. `Some(n)` when the target is on
-    /// screen and `n` other on-screen top-level windows of the pid could hold
-    /// its keys; `None` when the target is not on screen (minimized, hidden,
+    /// screen and `n` other on-screen windows of the pid, on any layer, could
+    /// hold its keys; `None` when the target is not on screen (minimized, hidden,
     /// another Space) or nothing was gathered.
     pub locked_on_screen_siblings: Option<usize>,
 }

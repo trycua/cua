@@ -1568,6 +1568,31 @@ struct KeyboardRoute {
     under_lock: bool,
 }
 
+/// `locked_input` under a lock: pid-routed keys only, each chunk sent while
+/// the session is still locked, with no AX write or read-back. The keys reach
+/// the app's key window as it was before the lock.
+fn type_text_under_lock(pid: i32, text: &str, delay_ms: u64) -> anyhow::Result<TypeTextDelivery> {
+    let total = text.chars().count();
+    let sent = crate::input::keyboard::type_text_while(
+        pid,
+        text,
+        delay_ms,
+        crate::session::screen_locked,
+    )?;
+    if sent < total {
+        anyhow::bail!(
+            "the screen unlocked after {sent} of {total} characters; nothing more was sent. \
+             Retry without locked_input"
+        );
+    }
+    Ok(TypeTextDelivery::Typed(TypeTextOutcome {
+        detail: " via CGEvent".to_owned(),
+        path: PATH_KEY_EVENTS,
+        verified: false,
+        delivered_chars: None,
+    }))
+}
+
 /// Best-effort-background ladder for `type_text`.
 ///
 /// - `delivery_mode == Background` (default): AX insert → read-back; on a
@@ -1586,6 +1611,9 @@ fn type_text_blocking(
     is_terminal_target: bool,
     route: KeyboardRoute,
 ) -> anyhow::Result<TypeTextDelivery> {
+    if route.under_lock {
+        return type_text_under_lock(pid, text, delay_ms);
+    }
     // kitty takes background plain text as an AXValue write, which needs no
     // key window, so it goes before the key-window scope below. Only a write
     // AX refused outright continues to the key route.
@@ -1603,7 +1631,6 @@ fn type_text_blocking(
     // focused element is read or any key is posted. Unconfirmed: refuse
     // (CUA-1767: with Find & Replace open the keys went into its Find field).
     let _scope = if !route.delivery_mode.is_foreground()
-        && !route.under_lock
         && matches!(route.keyboard_policy, BackgroundKeyboardPolicy::Allowed)
     {
         match super::key_scope(pid, route.window_id) {
@@ -1648,7 +1675,7 @@ fn type_text_in_key_window(
         explicit_target,
         key_window_confirmed,
         prompt,
-        under_lock,
+        under_lock: _,
     } = route;
     // Original field value before any rung drives read-back verification only.
     // An unreadable value is not evidence that the field is empty — and for a
@@ -1915,10 +1942,7 @@ fn type_text_in_key_window(
             },
             // No focused element, but the window is the confirmed key window:
             // post the keys to it, as press_key does.
-            None => {
-                under_lock
-                    || unfocused_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid))
-            }
+            None => unfocused_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid)),
         };
         if !accepts_text {
             if let Some((element, true, _)) = ax_target {

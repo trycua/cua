@@ -525,6 +525,18 @@ impl Tool for PressKeyTool {
                             )
                         });
                     }
+                    // locked_input under a lock: the key alone, only while the
+                    // session is still locked, with nothing read back.
+                    if under_lock {
+                        if !crate::session::screen_locked() {
+                            anyhow::bail!(
+                                "the screen unlocked before the key was sent; nothing was \
+                                 sent. Retry without locked_input"
+                            );
+                        }
+                        crate::input::keyboard::press_key(pid, &key, &m)?;
+                        return Ok(false);
+                    }
                     // background (default): auth-envelope post, no raise.
                     dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
                         crate::input::ax_actions::with_confirmed_key_focus(

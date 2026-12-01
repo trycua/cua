@@ -644,13 +644,10 @@ pub fn walk_subtree_budgeted(
 
             // The window row goes above the subtree, read after it so the
             // root gets the budget first.
-            // Its title, identifier and frame are optional and are not read
-            // once the budget is spent.
+            // Its title and identifier are optional, each read only while the
+            // budget lasts; the window's frame is in the response already.
             if let Some(win_elem) = matched_win {
-                let read_header = !budget.expired();
-                let win_title = read_header
-                    .then(|| copy_string_attr(win_elem, "AXTitle"))
-                    .flatten()
+                let win_title = within(&mut budget, || copy_string_attr(win_elem, "AXTitle"))
                     .map(|t| t.trim().to_owned())
                     .filter(|t| !t.is_empty());
                 let win_node = AXNode {
@@ -661,16 +658,14 @@ pub fn walk_subtree_budgeted(
                     description: None,
                     placeholder: None,
                     subrole: None,
-                    identifier: read_header
-                        .then(|| copy_string_attr(win_elem, "AXIdentifier"))
-                        .flatten(),
+                    identifier: within(&mut budget, || copy_string_attr(win_elem, "AXIdentifier")),
                     help: None,
                     actions: vec![],
                     custom_actions: vec![],
                     element_ptr: win_elem as usize,
                     depth: 0,
                     parent_element_index: None,
-                    frame: read_header.then(|| element_screen_rect(win_elem)).flatten(),
+                    frame: None,
                     value_state: None,
                     value_description: None,
                     min_value: None,
@@ -680,9 +675,6 @@ pub fn walk_subtree_budgeted(
                     url: None,
                     in_web_content: false,
                 };
-                if !read_header {
-                    budget.stop_for_timeout();
-                }
                 lines.insert(0, (0, format_node_line(&win_node)));
                 nodes.insert(0, win_node);
             }
@@ -700,20 +692,23 @@ pub fn walk_subtree_budgeted(
                         continue;
                     }
                     set_messaging_timeout(win_child);
-                    let child_role =
-                        copy_string_attr(win_child, "AXRole").unwrap_or_else(|| "AXUnknown".into());
+                    let child_role = within(&mut budget, || copy_string_attr(win_child, "AXRole"))
+                        .unwrap_or_else(|| "AXUnknown".into());
                     let is_root = CFEqual(win_child as CFTypeRef, root_ptr as CFTypeRef) != 0;
                     if child_role == "AXStaticText" && !is_root {
-                        let st_title = copy_string_attr(win_child, "AXTitle")
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty());
-                        let st_val = copy_stringish_attr(win_child, "AXValue")
-                            .and_then(|v| v.string_value)
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty());
-                        let st_desc = copy_string_attr(win_child, "AXDescription")
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty());
+                        let st_title =
+                            within(&mut budget, || copy_string_attr(win_child, "AXTitle"))
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty());
+                        let st_val =
+                            within(&mut budget, || copy_stringish_attr(win_child, "AXValue"))
+                                .and_then(|v| v.string_value)
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty());
+                        let st_desc =
+                            within(&mut budget, || copy_string_attr(win_child, "AXDescription"))
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty());
                         if st_title.is_some() || st_val.is_some() || st_desc.is_some() {
                             let st_node = AXNode {
                                 element_index: None,
@@ -723,7 +718,9 @@ pub fn walk_subtree_budgeted(
                                 description: st_desc,
                                 placeholder: None,
                                 subrole: None,
-                                identifier: copy_string_attr(win_child, "AXIdentifier"),
+                                identifier: within(&mut budget, || {
+                                    copy_string_attr(win_child, "AXIdentifier")
+                                }),
                                 help: None,
                                 actions: vec![],
                                 custom_actions: vec![],
@@ -744,12 +741,15 @@ pub fn walk_subtree_budgeted(
                             status_nodes.push(st_node);
                         }
                     } else if is_semantic_region_role(&child_role) {
-                        if let Some(lbl) = copy_string_attr(win_child, "AXTitle")
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| {
-                                copy_string_attr(win_child, "AXDescription")
+                        if let Some(lbl) =
+                            within(&mut budget, || copy_string_attr(win_child, "AXTitle"))
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    within(&mut budget, || {
+                                        copy_string_attr(win_child, "AXDescription")
+                                    })
                                     .filter(|s| !s.trim().is_empty())
-                            })
+                                })
                         {
                             push_region(&mut regions, win_child, lbl, child_role.clone(), 1, None);
                         } else if child_role == "AXSplitGroup" || child_role == "AXGroup" {
@@ -760,18 +760,22 @@ pub fn walk_subtree_budgeted(
                                     continue;
                                 }
                                 set_messaging_timeout(split_child);
-                                let split_role = copy_string_attr(split_child, "AXRole")
-                                    .unwrap_or_else(|| "AXUnknown".into());
+                                let split_role =
+                                    within(&mut budget, || copy_string_attr(split_child, "AXRole"))
+                                        .unwrap_or_else(|| "AXUnknown".into());
                                 if is_semantic_region_role(&split_role)
                                     && regions.len() < MAX_REGIONS_PER_WALK
                                 {
-                                    if let Some(lbl) = copy_string_attr(split_child, "AXTitle")
-                                        .filter(|s| !s.trim().is_empty())
-                                        .or_else(|| {
+                                    if let Some(lbl) = within(&mut budget, || {
+                                        copy_string_attr(split_child, "AXTitle")
+                                    })
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| {
+                                        within(&mut budget, || {
                                             copy_string_attr(split_child, "AXDescription")
-                                                .filter(|s| !s.trim().is_empty())
                                         })
-                                    {
+                                        .filter(|s| !s.trim().is_empty())
+                                    }) {
                                         push_region(
                                             &mut regions,
                                             split_child,
@@ -788,14 +792,17 @@ pub fn walk_subtree_budgeted(
                     }
                     if let Some(kind) = classify_overlay_surface(
                         &child_role,
-                        copy_string_attr(win_child, "AXSubrole").as_deref(),
-                        copy_string_attr(win_child, "AXIdentifier").as_deref(),
+                        within(&mut budget, || copy_string_attr(win_child, "AXSubrole")).as_deref(),
+                        within(&mut budget, || copy_string_attr(win_child, "AXIdentifier"))
+                            .as_deref(),
                     ) {
                         surfaces.push(AXSurface {
                             kind: kind.to_owned(),
                             role: child_role,
-                            subrole: copy_string_attr(win_child, "AXSubrole"),
-                            title: copy_string_attr(win_child, "AXTitle")
+                            subrole: within(&mut budget, || {
+                                copy_string_attr(win_child, "AXSubrole")
+                            }),
+                            title: within(&mut budget, || copy_string_attr(win_child, "AXTitle"))
                                 .filter(|s| !s.trim().is_empty()),
                             element_index: None,
                             window_id: Some(window_id),
@@ -811,6 +818,10 @@ pub fn walk_subtree_budgeted(
         release_all(top_level);
         CFRelease(app_elem as CFTypeRef);
 
+        // A context read that ran past the deadline may have come back empty.
+        if budget.expired() {
+            budget.stop_for_timeout();
+        }
         let walk = budget.outcome();
         prune_echo_text_rows(&mut lines);
         let raw_markdown = render_lines(&lines);
@@ -961,16 +972,19 @@ fn walk_tree_with_web_content(
                         continue;
                     }
                     set_messaging_timeout(win_child);
-                    let child_role =
-                        copy_string_attr(win_child, "AXRole").unwrap_or_else(|| "AXUnknown".into());
+                    let child_role = within(&mut budget, || copy_string_attr(win_child, "AXRole"))
+                        .unwrap_or_else(|| "AXUnknown".into());
                     if is_semantic_region_role(&child_role) && regions.len() < MAX_REGIONS_PER_WALK
                     {
-                        if let Some(lbl) = copy_string_attr(win_child, "AXTitle")
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| {
-                                copy_string_attr(win_child, "AXDescription")
+                        if let Some(lbl) =
+                            within(&mut budget, || copy_string_attr(win_child, "AXTitle"))
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    within(&mut budget, || {
+                                        copy_string_attr(win_child, "AXDescription")
+                                    })
                                     .filter(|s| !s.trim().is_empty())
-                            })
+                                })
                         {
                             push_region(&mut regions, win_child, lbl, child_role, 1, None);
                         } else if child_role == "AXSplitGroup" || child_role == "AXGroup" {
@@ -981,18 +995,22 @@ fn walk_tree_with_web_content(
                                     continue;
                                 }
                                 set_messaging_timeout(split_child);
-                                let split_role = copy_string_attr(split_child, "AXRole")
-                                    .unwrap_or_else(|| "AXUnknown".into());
+                                let split_role =
+                                    within(&mut budget, || copy_string_attr(split_child, "AXRole"))
+                                        .unwrap_or_else(|| "AXUnknown".into());
                                 if is_semantic_region_role(&split_role)
                                     && regions.len() < MAX_REGIONS_PER_WALK
                                 {
-                                    if let Some(lbl) = copy_string_attr(split_child, "AXTitle")
-                                        .filter(|s| !s.trim().is_empty())
-                                        .or_else(|| {
+                                    if let Some(lbl) = within(&mut budget, || {
+                                        copy_string_attr(split_child, "AXTitle")
+                                    })
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| {
+                                        within(&mut budget, || {
                                             copy_string_attr(split_child, "AXDescription")
-                                                .filter(|s| !s.trim().is_empty())
                                         })
-                                    {
+                                        .filter(|s| !s.trim().is_empty())
+                                    }) {
                                         push_region(
                                             &mut regions,
                                             split_child,
@@ -1201,6 +1219,16 @@ unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
         identifier,
         ax_window_id,
     }
+}
+
+/// An optional read, skipped (and recorded as a timeout) once `budget` has
+/// run out.
+fn within<T>(budget: &mut WalkBudget, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    if budget.expired() {
+        budget.stop_for_timeout();
+        return None;
+    }
+    read()
 }
 
 /// `element`'s children, or none once `budget` has run out (recorded as a

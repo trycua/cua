@@ -2150,24 +2150,23 @@ fn kitty_delivery(view: Option<&impl AxTextView>, text: &str) -> KittyDelivery {
     if ax_value_write_refused(err) {
         return KittyDelivery::Keys;
     }
-    if err != crate::ax::bindings::kAXErrorSuccess {
-        // A read-back after an indeterminate error cannot be tied to this
-        // write: kitty gaining focus can expose a line that held the text.
-        return KittyDelivery::Ax(TypeTextOutcome {
-            detail: " via AXValue (kitty did not confirm the write)".to_string(),
-            path: PATH_AX,
-            verified: false,
-            delivered_chars: None,
-        });
-    }
+    // Only a completed write over a readable line can be confirmed: after an
+    // indeterminate error, or from a blank line, kitty gaining focus can
+    // expose a line that already held the text, so no read-back is awaited.
+    let confirmable = err == crate::ax::bindings::kAXErrorSuccess
+        && before.as_deref().is_some_and(|before| !before.is_empty());
     let deadline = std::time::Instant::now() + AX_VALUE_ECHO_TIMEOUT;
-    let landed = loop {
-        let landed = ax_value_insert_landed(before.as_deref(), view.value().as_deref(), text);
-        if landed || std::time::Instant::now() >= deadline {
-            break landed;
-        }
-        std::thread::sleep(DELIVERY_DRAIN_POLL_INTERVAL);
-    };
+    let landed = confirmable
+        && loop {
+            let after = view.value();
+            if ax_value_insert_landed(before.as_deref(), after.as_deref(), text) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(DELIVERY_DRAIN_POLL_INTERVAL);
+        };
     KittyDelivery::Ax(TypeTextOutcome {
         detail: " via AXValue (kitty commits it to the terminal as typed text)".to_string(),
         path: PATH_AX,
@@ -2459,10 +2458,12 @@ mod tests {
         before: &'static str,
         after: &'static str,
         writes: std::cell::Cell<usize>,
+        reads: std::cell::Cell<usize>,
     }
 
     impl super::AxTextView for FakeView {
         fn value(&self) -> Option<String> {
+            self.reads.set(self.reads.get() + 1);
             let written = self.writes.get() > 0;
             Some(if written { self.after } else { self.before }.to_string())
         }
@@ -2479,6 +2480,7 @@ mod tests {
             before: "",
             after: "",
             writes: Default::default(),
+            reads: Default::default(),
         }
     }
 
@@ -2508,6 +2510,7 @@ mod tests {
         };
         assert!(!outcome.verified);
         assert_eq!(outcome.delivered_chars, None);
+        assert_eq!(view.reads.get(), 1, "a blank line awaits no read-back");
         for err in [CANNOT_COMPLETE, kAXErrorFailure] {
             let view = shown(err, "❯ ");
             let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
@@ -2515,6 +2518,7 @@ mod tests {
             };
             assert!(!outcome.verified, "error {err}");
             assert_eq!(outcome.delivered_chars, None, "error {err}");
+            assert_eq!(view.reads.get(), 1, "error {err} awaits no read-back");
         }
     }
 

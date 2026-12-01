@@ -161,9 +161,6 @@ pub fn locate_selection(
         }
         // Advance one character so overlapping occurrences are counted.
         from = start + value[start..].chars().next().map_or(1, char::len_utf8);
-        if from > value.len() {
-            break;
-        }
     }
     match fitting.as_slice() {
         [] => Err(SelectTextError::NotFound { occurrences }),

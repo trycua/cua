@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.70.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.5...cua-driver-rs-v0.70.6) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** macOS skill opens a new Chrome window, not a tab ([#8994](https://github.com/trycua/cua/issues/8994)) ([d89a425](https://github.com/trycua/cua/commit/d89a4258ee3ba448be4430a4e67aa457b478aeca))
+* **cua-driver:** report foreground middle-click delivery accurately ([#6038](https://github.com/trycua/cua/issues/6038)) ([8def3ce](https://github.com/trycua/cua/commit/8def3ceddef64a936443bd6e476c31c5df92d906))
+
 ## [0.70.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.4...cua-driver-rs-v0.70.5) (2026-12-01)
 
 

@@ -701,10 +701,6 @@ mod tests {
             "platform-macos/src/browser/platform.rs",
             &[
                 (
-                    "spawn_isolated_browser",
-                    "the driver launches the isolated browser with its own credentials",
-                ),
-                (
                     "discover_spawned_endpoint",
                     "the spawned browser owns its listener; launcher handoff is Windows-only",
                 ),

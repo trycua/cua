@@ -9,6 +9,7 @@ import { OsIcon } from "@/components/os-icon";
 import { Select } from "@/components/ui/select";
 import { toast } from "@/components/ui/toast";
 import { Tooltip } from "@/components/ui/tooltip";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { useSpaceLayoutStore } from "@/stores/space-layout";
 
@@ -19,7 +20,7 @@ import { FailureDetails } from "./failure-note";
 import { AiTag, OwnerSuffix } from "./identity";
 import { ProfileTrigger } from "./profile-card";
 import { RAIL_WINDOWS, railStreams } from "./rail";
-import { holderChoice, holdersLabel, RIGHT_ROWS, type HolderChoice } from "./rights";
+import { holderChoice, holdersLabel, rightRows, type HolderChoice } from "./rights";
 import type { Roster, RosterAgent, RosterPerson } from "./roster";
 
 /** Who is here right now (P2: relay presence and session states). Without
@@ -77,6 +78,7 @@ export function MembersPanel({
   folded: boolean;
   onFold: (folded: boolean) => void;
 }) {
+  const t = useT();
   const shut = useSpaceLayoutStore((st) => st.folded);
   if (folded) {
     return (
@@ -112,14 +114,14 @@ export function MembersPanel({
     <aside data-members-panel="" className="flex w-72 shrink-0 flex-col bg-chrome">
       <div className="flex h-8 items-center justify-between pr-2 hover:bg-accent">
         <SectionHeading id="people" folded={shut.people} bodyId="section-people" inRow>
-          In this Space
+          {t("thread.members.in_this_space")}
         </SectionHeading>
         <span className="flex items-center">
           {onAddAgent ? (
-            <Tooltip content="Add an agent" side="left">
+            <Tooltip content={t("thread.members.add_agent")} side="left">
               <button
                 type="button"
-                aria-label="Add an agent"
+                aria-label={t("thread.members.add_agent")}
                 data-add-agent-open=""
                 onClick={onAddAgent}
                 className="inline-flex size-7 cursor-default items-center justify-center rounded-lg text-muted-foreground outline-none hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
@@ -139,7 +141,7 @@ export function MembersPanel({
                 member={p.id}
                 mark={<MemberAvatar kind="person" name={p.label} size={24} presence={presence?.[p.id] ?? null} />}
                 label={p.label}
-                caption={p.me ? "You" : null}
+                caption={p.me ? t("thread.members.you") : null}
               />
             </ProfileRow>
           ))}
@@ -179,7 +181,7 @@ export function MembersPanel({
       {windows.length || desktop ? (
         <section className={cn("px-3", !shut.stream && "pb-2")} data-call-stream="">
           <SectionHeading id="stream" folded={shut.stream} bodyId="section-stream" className={cn("-mx-3", !shut.stream && "mb-1")}>
-            Stream
+            {t("thread.members.stream")}
           </SectionHeading>
           {shut.stream ? null : (
             <>
@@ -191,14 +193,14 @@ export function MembersPanel({
                   const atRow = isDesktop ? !selected || selected === w.id : selected === w.id;
                   const current = atRow && !streamHidden;
                   const toggles = atRow && Boolean(onToggleStream);
-                  const name = isDesktop ? "Desktop" : (appOf(w) ?? w.label);
+                  const name = isDesktop ? t("thread.members.desktop") : (appOf(w) ?? w.label);
                   return (
                     <li key={w.id} className="group/stream relative">
                       <button
                         type="button"
                         {...(isDesktop ? { "data-stream-desktop": "" } : { "data-stream-window": w.id })}
                         aria-current={current ? "true" : undefined}
-                        title={toggles ? (streamHidden ? "Show stream" : "Hide stream") : w.help}
+                        title={toggles ? (streamHidden ? t("thread.members.show_stream") : t("thread.members.hide_stream")) : w.help}
                         onClick={() => (toggles ? onToggleStream!() : onSelect ? onSelect(w) : onStream(w))}
                         className={cn(
                           "flex h-8 w-full cursor-default items-center gap-2.5 rounded-lg pr-2 pl-2 text-left text-[13px] outline-none hover:bg-accent focus-visible:bg-accent",
@@ -219,12 +221,12 @@ export function MembersPanel({
                         </span>
                       </button>
                       {pip ? (
-                        <Tooltip content={pip.active ? pip.help : "Open in its own window"}>
+                        <Tooltip content={pip.active ? pip.help : t("thread.members.open_in_window")}>
                           <button
                             type="button"
                             data-stream-popout={w.id}
                             aria-pressed={pip.active}
-                            aria-label={pip.active ? pip.help : `Open ${name} in its own window`}
+                            aria-label={pip.active ? pip.help : t("thread.members.open_named_in_window", { name })}
                             onClick={() => onStream(w)}
                             className={cn(
                               "absolute top-1 right-1 inline-flex size-6 cursor-default items-center justify-center rounded-lg bg-accent text-muted-foreground outline-none hover:bg-background hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring/60",
@@ -246,7 +248,7 @@ export function MembersPanel({
                   onClick={onMore}
                   className="mt-0.5 ml-2 cursor-default text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:underline"
                 >
-                  Show all {windows.length}
+                  {t("thread.members.show_all", { count: windows.length })}
                 </button>
               ) : null}
             </>
@@ -255,7 +257,7 @@ export function MembersPanel({
       ) : null}
       <section className={cn("px-3", !shut.details && "pb-3")} data-call-details="">
         <SectionHeading id="details" folded={shut.details} bodyId="section-details" className={cn("-mx-3", !shut.details && "mb-1")}>
-          Details
+          {t("thread.members.details")}
         </SectionHeading>
         {shut.details ? null : (
           <div id="section-details">
@@ -274,7 +276,7 @@ export function MembersPanel({
               onClick={onMore}
               className="flex h-8 w-full cursor-default items-center justify-between rounded-lg px-2 text-[13px] text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:bg-accent"
             >
-              More
+              {t("thread.members.more")}
               <ChevronRightIcon className="size-3.5" />
             </button>
           </div>
@@ -411,12 +413,6 @@ export function RightsEditor({
   return <AgentRightsRows agent={agent} onSetRights={onSetRights} people={people} labels={labels} bare />;
 }
 
-const CHOICES: readonly { value: HolderChoice; label: string }[] = [
-  { value: "owner", label: "Owner" },
-  { value: "admins", label: "Admins" },
-  { value: "members", label: "Members" },
-];
-
 /** Who can task, stop and approve an agent: three plain rows under its name.
  * The owner and admins change them; everyone else reads them. */
 function AgentRightsRows({
@@ -435,7 +431,13 @@ function AgentRightsRows({
   labels?: Partial<Record<AgentRight, string>>;
   bare?: boolean;
 }) {
+  const t = useT();
   const [busy, setBusy] = useState(false);
+  const choices: readonly { value: HolderChoice; label: string }[] = [
+    { value: "owner", label: t("thread.rights.owner") },
+    { value: "admins", label: t("thread.rights.admins") },
+    { value: "members", label: t("thread.rights.members") },
+  ];
   const remove = () => {
     if (!onRemove) return;
     setBusy(true);
@@ -443,13 +445,13 @@ function AgentRightsRows({
       () => setBusy(false),
       (e: unknown) => {
         setBusy(false);
-        toast(`Couldn't remove ${agent.label}`, { description: e instanceof Error ? e.message : String(e), type: "error" });
+        toast(t("thread.members.remove_failed", { name: agent.label }), { description: e instanceof Error ? e.message : String(e), type: "error" });
       },
     );
   };
   return (
     <div data-agent-rights={agent.name} className={bare ? "" : "mb-1 ml-9 divide-y divide-border/60 border-y border-border/60"}>
-      {RIGHT_ROWS.map(({ right, label: short }) => {
+      {rightRows(t).map(({ right, label: short }) => {
         const label = labels?.[right] ?? short;
         const value = agent.rights[right];
         const choice = holderChoice(value);
@@ -457,9 +459,9 @@ function AgentRightsRows({
         const named = Array.isArray(value) ? (value.length === 1 ? (people.find((p) => p.id === value[0])?.label ?? null) : null) : null;
         const solo = Array.isArray(value) && value.length === 1 && named ? `person:${value[0]}` : null;
         const options: { value: string; label: string }[] = [
-          ...CHOICES,
-          ...people.map((p) => ({ value: `person:${p.id}`, label: p.me ? "Only you" : `Only ${p.label}` })),
-          ...(choice === "named" && !solo ? [{ value: "named", label: holdersLabel(value) }] : []),
+          ...choices,
+          ...people.map((p) => ({ value: `person:${p.id}`, label: p.me ? t("thread.members.only_you") : t("thread.members.only_person", { name: p.label }) })),
+          ...(choice === "named" && !solo ? [{ value: "named", label: holdersLabel(value, t) }] : []),
         ];
         const current = solo ?? choice;
         return (
@@ -467,7 +469,7 @@ function AgentRightsRows({
             <span className="text-muted-foreground">{label}</span>
             {onSetRights ? (
               <Select<string>
-                aria-label={`${label}: ${agent.label}`}
+                aria-label={t("thread.members.right_select_label", { label, agent: agent.label })}
                 value={current}
                 disabled={busy}
                 options={options}
@@ -479,7 +481,7 @@ function AgentRightsRows({
                     () => setBusy(false),
                     (e: unknown) => {
                       setBusy(false);
-                      toast(`Couldn't change who ${label.toLowerCase()} ${agent.label}`, {
+                      toast(t("thread.members.change_right_failed", { right: label.toLowerCase(), agent: agent.label }), {
                         description: e instanceof Error ? e.message : String(e),
                         type: "error",
                       });
@@ -505,7 +507,7 @@ function AgentRightsRows({
             onClick={remove}
             className="cursor-default rounded-lg px-1.5 text-[12.5px] text-destructive outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/60 disabled:opacity-50"
           >
-            Remove from Space
+            {t("thread.members.remove_from_space")}
           </button>
         </div>
       ) : null}
@@ -514,7 +516,8 @@ function AgentRightsRows({
 }
 
 function FoldButton({ folded, onFold }: { folded: boolean; onFold: (folded: boolean) => void }) {
-  const label = folded ? "Show people" : "Hide people";
+  const t = useT();
+  const label = folded ? t("thread.members.show_people") : t("thread.members.hide_people");
   return (
     <Tooltip content={label} side="left">
       <button

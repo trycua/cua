@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { PointerSettings } from "@/bridge";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -103,6 +104,7 @@ export function PointerPreview({
   fixedMs?: number;
   className?: string;
 }) {
+  const t = useT();
   const reduced = useReducedMotion();
   const ms = useLoopClock(fixedMs, reduced);
   const style = settings.style ?? "signature_arc";
@@ -116,27 +118,27 @@ export function PointerPreview({
   const ahead = along(style, Math.min(1, travel + 0.03));
   const heading = settings.rotate && !resting ? (Math.atan2(ahead.y - pos.y, ahead.x - pos.x) * 180) / Math.PI + 90 - 25 : 0;
   const shown = settings.show !== false;
-  const mark = settings.marks ? (clicking ? "Clicking" : resting ? null : "Moving") : null;
+  const mark = settings.marks ? (clicking ? t("driver.preview.clicking") : resting ? null : t("driver.preview.moving")) : null;
   const tag = settings.nameTag === "verbose" || (settings.nameTag === "minimal" && clicking);
   return (
     <figure className={cn("flex flex-col gap-2", className)} data-pointer-preview={style} data-float={String(settings.float !== false)}>
       <div className="relative overflow-hidden rounded-lg bg-muted p-4 dark:bg-white/[0.04]">
-        <svg viewBox={`0 0 ${W} ${H}`} className="block w-full" role="img" aria-label={caption ?? "The agent pointer moving to Continue and clicking it"}>
+        <svg viewBox={`0 0 ${W} ${H}`} className="block w-full" role="img" aria-label={caption ?? t("driver.preview.aria_label")}>
           <rect x="0" y="0" width={W} height={H} rx="10" className="fill-background" />
           <circle cx="16" cy="14" r="4" fill="#ff5f57" />
           <circle cx="30" cy="14" r="4" fill="#febc2e" />
           <circle cx="44" cy="14" r="4" fill="#28c840" />
           <text x="16" y="44" className="fill-foreground" fontSize="12" fontWeight="500">
-            New document
+            {t("driver.preview.document_title")}
           </text>
           <rect x="16" y="54" width={W - 32} height="24" rx="5" className="fill-muted" />
           <text x="26" y="70" className="fill-foreground" fontSize="11">
-            Quarterly report
+            {t("driver.preview.document_body")}
           </text>
           <g transform={`translate(${END.x - 40} ${END.y - 13})`}>
             <rect width="80" height="26" rx="6" fill="#2563eb" opacity={clicking ? 0.82 : 1} />
             <text x="40" y="17" textAnchor="middle" fill="white" fontSize="11" fontWeight="500">
-              Continue
+              {t("driver.preview.continue")}
             </text>
           </g>
           {shown ? (

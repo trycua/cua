@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { GroupedRow, GroupedSection, HeadingAction, SectionHeading } from "@/components/ui/grouped";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -29,13 +30,14 @@ export function Repositories({
   onSwitch(name: string, allowed: boolean): void;
   onOpen(url: string): void;
 }) {
+  const t = useT();
   return (
     <section data-ci-repositories="" className="min-w-0">
       <SectionHeading
         className="mt-0"
         action={
           <HeadingAction data-ci-picker-toggle="" onClick={() => onAction({ type: "picker", open: !open })}>
-            {open ? "Hide" : "Choose"}
+            {open ? t("ci.repositories.hide") : t("ci.repositories.choose")}
           </HeadingAction>
         }
       >

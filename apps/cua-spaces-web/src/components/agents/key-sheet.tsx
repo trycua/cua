@@ -7,9 +7,11 @@ import { agentKeyForm, type AgentKeyProvider, type AgentKeysHook } from "@/bridg
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/i18n";
 
 /** Add or replace a key. The key stays in this field until Save, then the sheet closes and it is gone. */
 export function KeySheet({ keys, provider, env }: { keys: AgentKeysHook; provider: AgentKeyProvider; env: string | null }) {
+  const t = useT();
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
@@ -92,7 +94,7 @@ export function KeySheet({ keys, provider, env }: { keys: AgentKeysHook; provide
               {v.cancelLabel}
             </Button>
             <Button type="submit" disabled={!v.canSave || busy} data-agent-key-save>
-              {busy ? "Saving…" : v.saveLabel}
+              {busy ? t("agents.key_sheet.saving") : v.saveLabel}
             </Button>
           </div>
         </form>

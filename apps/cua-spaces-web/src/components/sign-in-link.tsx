@@ -3,11 +3,13 @@
 
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/i18n";
 
 /** The page a waiting sign-in finishes on, selectable and with Copy, to open
  * on any device: a machine without a browser signs in this way, as `cua auth
  * login` prints the page and its code. */
 export function SignInLink({ url, compact = false }: { url: string; compact?: boolean }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   return (
     <div data-signin-link="" className="mt-2 flex items-center gap-2">
@@ -17,7 +19,7 @@ export function SignInLink({ url, compact = false }: { url: string; compact?: bo
       <Button
         size="sm"
         variant="outline"
-        aria-label={copied ? "Copied" : "Copy the sign-in link"}
+        aria-label={copied ? t("common.sign_in_link.copied") : t("common.sign_in_link.copy_aria")}
         onClick={() =>
           void navigator.clipboard?.writeText(url).then(
             () => setCopied(true),
@@ -25,7 +27,7 @@ export function SignInLink({ url, compact = false }: { url: string; compact?: bo
           )
         }
       >
-        {copied ? "Copied" : "Copy link"}
+        {copied ? t("common.sign_in_link.copied") : t("common.sign_in_link.copy")}
       </Button>
     </div>
   );

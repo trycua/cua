@@ -7,6 +7,7 @@ import type { ShareLink } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toastError } from "@/components/ui/toast";
+import { useT } from "@/i18n";
 
 /**
  * A public TCP share that is not live yet and waits for the person: the first
@@ -22,6 +23,7 @@ export function WaitingShare({
   onApprove: (always: boolean) => Promise<unknown>;
   onDeny: () => Promise<unknown>;
 }) {
+  const t = useT();
   const [busy, setBusy] = useState(false);
   const [always, setAlways] = useState(false);
   const consent = link.waiting === "consent";
@@ -39,7 +41,7 @@ export function WaitingShare({
       {!consent ? (
         <label className="flex items-center gap-2 text-xs text-muted-foreground">
           <Checkbox checked={always} onCheckedChange={(v) => setAlways(v === true)} disabled={busy} data-waiting-always="" />
-          Always allow this Space
+          {t("sharing.waiting.always_allow")}
         </label>
       ) : null}
       <div className="flex justify-end gap-2">
@@ -47,18 +49,18 @@ export function WaitingShare({
           size="sm"
           variant="outline"
           disabled={busy}
-          onClick={() => run(onDeny, consent ? "Could not cancel the share" : "Could not turn the share down")}
+          onClick={() => run(onDeny, consent ? t("sharing.waiting.cancel_failed") : t("sharing.waiting.deny_failed"))}
           data-waiting-deny=""
         >
-          {consent ? "Cancel" : "Turn down"}
+          {consent ? t("sharing.waiting.cancel") : t("sharing.waiting.deny")}
         </Button>
         <Button
           size="sm"
           disabled={busy}
-          onClick={() => run(() => onApprove(!consent && always), consent ? "Could not create the server" : "Could not approve the share")}
+          onClick={() => run(() => onApprove(!consent && always), consent ? t("sharing.waiting.create_server_failed") : t("sharing.waiting.approve_failed"))}
           data-waiting-approve=""
         >
-          {consent ? "Create server" : "Approve"}
+          {consent ? t("sharing.waiting.create_server") : t("sharing.waiting.approve")}
         </Button>
       </div>
     </div>

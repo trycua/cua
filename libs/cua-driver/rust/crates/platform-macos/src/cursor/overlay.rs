@@ -1084,13 +1084,17 @@ fn render_loop(
             last_display_check = now;
             if let Ok(reading) = super::display_layout::active_layout(layout.generation) {
                 if surfaces.is_empty() || reading != layout {
+                    let previous: Vec<usize> = surfaces.iter().map(|s| s.win_ptr).collect();
                     surfaces = on_appkit(move || unsafe { rebuild_surfaces(&reading, surfaces) });
                     if let Some(applied) = DISPLAY_LAYOUT.lock().unwrap().clone() {
                         layout = applied;
                     }
                     refit = true;
-                    // New surfaces start ordered out.
-                    window_visible = false;
+                    // Replacement surfaces start ordered out; a failed rebuild
+                    // keeps the old ones as they were.
+                    if surfaces.iter().map(|s| s.win_ptr).ne(previous) {
+                        window_visible = false;
+                    }
                 }
             }
         }
@@ -1175,7 +1179,7 @@ fn render_loop(
                         hover_changed,
                         next_frame_tick_needed,
                         next_hover_poll_needed,
-                        map.cursors.values().any(cursor_may_paint),
+                        map.cursors.values().any(cursor_is_externally_visible),
                     )
                 }
                 None => break,

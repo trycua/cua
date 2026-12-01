@@ -275,7 +275,13 @@ fn contains(f: ScreenFrame, (x, y): (f64, f64)) -> bool {
 
 #[cfg(test)]
 fn paint_main_screen(pm: &mut tiny_skia::Pixmap, map: &RenderMap, origin: (f64, f64), scale: f32) {
-    paint_surface(pm, map, origin, scale, main_geometry(map).frame);
+    paint_surface(
+        pm,
+        map.cursors.values(),
+        origin,
+        scale,
+        main_geometry(map).frame,
+    );
 }
 
 fn finite_position(pos: (f64, f64)) -> bool {
@@ -292,14 +298,14 @@ fn cursor_may_paint(state: &RenderState) -> bool {
 
 /// Paint cursor art into a display tile at a global top-left origin.
 /// Only the display containing the anchor paints the session badge.
-fn paint_surface(
+fn paint_surface<'a>(
     pm: &mut tiny_skia::Pixmap,
-    map: &RenderMap,
+    cursors: impl Iterator<Item = &'a RenderState>,
     origin: (f64, f64),
     backing_scale: f32,
     frame: ScreenFrame,
 ) {
-    for rs in map.cursors.values() {
+    for rs in cursors {
         if !finite_position(rs.core.pos) {
             continue;
         }
@@ -334,6 +340,13 @@ fn main_geometry(map: &RenderMap) -> SurfaceGeometry {
 }
 
 fn paint_bounds_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<[f64; 4]> {
+    cursor_paint_bounds(map.cursors.values(), geometry)
+}
+
+fn cursor_paint_bounds<'a>(
+    cursors: impl Iterator<Item = &'a RenderState>,
+    geometry: SurfaceGeometry,
+) -> Option<[f64; 4]> {
     let mut bounds: Option<[f64; 4]> = None;
     let mut add = |[x0, y0, x1, y1]: [f64; 4]| {
         if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
@@ -347,7 +360,7 @@ fn paint_bounds_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<[f64; 
     let f = geometry.frame;
     let (ox, oy, w, h) = (f.x, f.y, f.width, f.height);
     let scale = geometry.scale.max(1.0);
-    for rs in map.cursors.values() {
+    for rs in cursors {
         let core = &rs.core;
         if !finite_position(core.pos) || !core.is_revealed() || core.pinned_target_off_workspace {
             continue;
@@ -421,13 +434,27 @@ fn paint_tile(map: &RenderMap) -> Option<PaintTile> {
 }
 
 fn paint_tile_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<PaintTile> {
-    let [left, top, right, bottom] = paint_bounds_for(map, geometry)?;
+    cursor_tile(map.cursors.values(), geometry)
+}
+
+/// The composed tile of `cursors` on one display.
+fn cursor_tile<'a>(
+    cursors: impl Iterator<Item = &'a RenderState> + Clone,
+    geometry: SurfaceGeometry,
+) -> Option<PaintTile> {
+    let [left, top, right, bottom] = cursor_paint_bounds(cursors.clone(), geometry)?;
     let scale = geometry.scale.max(1.0);
     let mut pixmap = tiny_skia::Pixmap::new(
         ((right - left) * scale).ceil() as u32,
         ((bottom - top) * scale).ceil() as u32,
     )?;
-    paint_surface(&mut pixmap, map, (left, top), scale as f32, geometry.frame);
+    paint_surface(
+        &mut pixmap,
+        cursors,
+        (left, top),
+        scale as f32,
+        geometry.frame,
+    );
     Some(PaintTile {
         frame: [
             left - geometry.frame.x,
@@ -469,7 +496,7 @@ fn pin_owner(
     map: &RenderMap,
     owner: Option<CursorKey>,
     touched: Option<&CursorKey>,
-    displays: &[ScreenFrame],
+    displays: &[SurfaceGeometry],
 ) -> Option<CursorKey> {
     let owner = touched
         .filter(|k| map.cursors.contains_key(*k))
@@ -489,40 +516,16 @@ fn win_ptrs(surfaces: &[DisplaySurface]) -> Vec<usize> {
     surfaces.iter().map(|s| s.win_ptr).collect()
 }
 
-/// Whether this cursor alone puts pixels on one of these displays, so
-/// showing the overlay for it is visible. The tip is offset from the anchor,
-/// so a cursor can paint on a display its anchor is just outside of.
+/// Whether this cursor alone puts pixels on one of these displays, composed
+/// exactly as the overlay composes it, so showing the overlay for it is
+/// visible.
 fn cursor_paints_on_a_display(
     state: &RenderState,
-    mut displays: impl Iterator<Item = ScreenFrame>,
+    mut displays: impl Iterator<Item = SurfaceGeometry>,
 ) -> bool {
-    if !cursor_is_externally_visible(state) {
-        return false;
-    }
-    let (x, y) = state.core.pos;
-    displays.any(|frame| {
-        let left = (x - CURSOR_TILE_MARGIN).max(frame.x).floor();
-        let top = (y - CURSOR_TILE_MARGIN).max(frame.y).floor();
-        let right = (x + CURSOR_TILE_MARGIN).min(frame.x + frame.width).ceil();
-        let bottom = (y + CURSOR_TILE_MARGIN).min(frame.y + frame.height).ceil();
-        if right <= left || bottom <= top {
-            return false;
-        }
-        let Some(mut pm) = tiny_skia::Pixmap::new((right - left) as u32, (bottom - top) as u32)
-        else {
-            return false;
-        };
-        cursor_overlay::render_state::paint_cursor_with_badge(
-            &mut pm,
-            &state.core,
-            left,
-            top,
-            None,
-            1.0,
-            contains(frame, state.core.pos),
-        );
-        pm.pixels().iter().any(|pixel| pixel.alpha() > 0)
-    })
+    cursor_is_externally_visible(state)
+        && displays
+            .any(|geometry| tiles_have_pixels(&[cursor_tile(std::iter::once(state), geometry)]))
 }
 
 /// The first painting cursor the overlay can be shown for: one pinned to a
@@ -1277,8 +1280,8 @@ fn render_loop(
                         }
                     }
                     let previous_owner = owner.take();
-                    let displays: Vec<ScreenFrame> =
-                        surfaces.iter().map(|s| s.geometry.frame).collect();
+                    let displays: Vec<SurfaceGeometry> =
+                        surfaces.iter().map(|s| s.geometry).collect();
                     owner = pin_owner(map, previous_owner.clone(), last_key.as_ref(), &displays);
                     // A handoff from an ended session counts as a touch of
                     // the survivor, so a standalone one is raised.
@@ -1371,7 +1374,7 @@ fn render_loop(
                                 .filter(|(_, rs)| {
                                     cursor_paints_on_a_display(
                                         rs,
-                                        surfaces.iter().map(|s| s.geometry.frame),
+                                        surfaces.iter().map(|s| s.geometry),
                                     )
                                 })
                                 .map(|(k, rs)| (k.clone(), rs.core.pinned_wid))
@@ -2351,7 +2354,10 @@ mod tests {
 
     #[test]
     fn an_ended_pin_owner_hands_the_pin_to_a_visible_survivor() {
-        let displays = [ScreenFrame::new(0.0, 0.0, 400.0, 300.0)];
+        let displays = [SurfaceGeometry::new(
+            ScreenFrame::new(0.0, 0.0, 400.0, 300.0),
+            1.0,
+        )];
         let mut map = empty_map();
         placed(&mut map, "sessA");
         placed(&mut map, "sessB");
@@ -2380,7 +2386,10 @@ mod tests {
 
     #[test]
     fn an_off_display_standalone_cursor_never_takes_the_pin() {
-        let displays = [ScreenFrame::new(0.0, 0.0, 400.0, 300.0)];
+        let displays = [SurfaceGeometry::new(
+            ScreenFrame::new(0.0, 0.0, 400.0, 300.0),
+            1.0,
+        )];
         let mut map = empty_map();
         placed(&mut map, "sessA").core.pinned_wid = Some(5);
         placed(&mut map, "sessB").core.pinned_wid = Some(7);
@@ -2396,8 +2405,8 @@ mod tests {
 
     #[test]
     fn only_a_cursor_on_a_display_can_take_over_a_show() {
-        let main = ScreenFrame::new(0.0, 0.0, 400.0, 300.0);
-        let left = ScreenFrame::new(-400.0, 0.0, 400.0, 300.0);
+        let main = SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, 400.0, 300.0), 2.0);
+        let left = SurfaceGeometry::new(ScreenFrame::new(-400.0, 0.0, 400.0, 300.0), 1.0);
         let mut map = empty_map();
         placed(&mut map, "sessA");
         assert!(cursor_paints_on_a_display(
@@ -2422,7 +2431,8 @@ mod tests {
 
     #[test]
     fn a_cursor_anchored_just_off_a_display_still_counts_when_it_paints_there() {
-        let main = ScreenFrame::new(0.0, 0.0, 400.0, 300.0);
+        let frame = ScreenFrame::new(0.0, 0.0, 400.0, 300.0);
+        let main = SurfaceGeometry::new(frame, 2.0);
         let mut map = empty_map();
         placed(&mut map, "sessA");
         let mut paints_from_outside = false;
@@ -2436,7 +2446,7 @@ mod tests {
             ] {
                 map.cursors.get_mut("sessA").unwrap().core.pos = pos;
                 let state = &map.cursors["sessA"];
-                assert!(!contains(main, pos));
+                assert!(!contains(frame, pos));
                 paints_from_outside |= cursor_paints_on_a_display(state, [main].into_iter());
             }
         }
@@ -2446,6 +2456,21 @@ mod tests {
             &map.cursors["sessA"],
             [main].into_iter()
         ));
+
+        // A custom theme paints across the whole display wherever its anchor
+        // is; the probe follows the compositor's bounds for it.
+        let mut theme = (*cursor_overlay::embedded_default_theme()).clone();
+        theme.id = "com.example.custom".into();
+        map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(theme));
+        map.cursors.get_mut("sessA").unwrap().core.pos = (150.0, 150.0);
+        assert!(cursor_paints_on_a_display(
+            &map.cursors["sessA"],
+            [main].into_iter()
+        ));
+        assert_eq!(
+            cursor_paints_on_a_display(&map.cursors["sessA"], [main].into_iter()),
+            tiles_have_pixels(&[paint_tile_for(&map, main)])
+        );
     }
 
     #[test]

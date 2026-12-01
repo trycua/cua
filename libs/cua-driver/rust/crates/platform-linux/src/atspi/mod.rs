@@ -828,6 +828,16 @@ pub fn token_bounds(
     if let Some(bounds) = token.observed.bounds {
         return Ok(bounds);
     }
+    live_token_bounds(pid, xid, token)
+}
+
+/// The token's element bounds read from AT-SPI now, never the snapshot's
+/// cached frame.
+pub fn live_token_bounds(
+    pid: u32,
+    xid: Option<u64>,
+    token: &TokenElement,
+) -> Result<(i32, i32, u32, u32)> {
     token.act(
         |object| {
             native::element_bounds_ref(object, pid, xid.unwrap_or(0), token.observed.in_web_content)

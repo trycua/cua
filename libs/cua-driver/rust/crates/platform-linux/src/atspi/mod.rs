@@ -828,16 +828,6 @@ pub fn token_bounds(
     if let Some(bounds) = token.observed.bounds {
         return Ok(bounds);
     }
-    live_token_bounds(pid, xid, token)
-}
-
-/// The token's element bounds read from AT-SPI now, never the snapshot's
-/// cached frame.
-pub fn live_token_bounds(
-    pid: u32,
-    xid: Option<u64>,
-    token: &TokenElement,
-) -> Result<(i32, i32, u32, u32)> {
     token.act(
         |object| {
             native::element_bounds_ref(object, pid, xid.unwrap_or(0), token.observed.in_web_content)
@@ -847,6 +837,16 @@ pub fn live_token_bounds(
             None => native::get_element_bounds(pid, idx),
         },
     )
+}
+
+/// The observed element's bounds read from AT-SPI now: never the snapshot's
+/// cached frame, and never another element re-resolved by index.
+pub fn observed_token_bounds(
+    pid: u32,
+    xid: u64,
+    token: &TokenElement,
+) -> Result<(i32, i32, u32, u32)> {
+    native::element_bounds_ref(token.object()?, pid, xid, token.observed.in_web_content)
 }
 
 /// Scroll the token's element. A fresh walk finds it by its observed

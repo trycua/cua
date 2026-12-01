@@ -947,22 +947,26 @@ pub(crate) fn live_wayland_element_local_coords(
     token: &crate::atspi::TokenElement,
     xid: u64,
 ) -> anyhow::Result<(f64, f64)> {
-    // Sway projects AT-SPI extents through the pid's preferred window, which
-    // may be a sibling of the target: the point would then be misplaced.
-    let sway_projection = crate::wayland::inject_accessibility_offset(pid)
+    // Sway would project the extents through the pid's preferred window,
+    // which may be a sibling of the target. Read the target's origin and
+    // geometry from one IPC snapshot and project through that origin.
+    let sway = crate::wayland::inject_accessibility_offset(pid)
         .is_none()
-        .then(|| crate::wayland::sway_ipc::window_for_pid(pid).map(|window| window.id))
-        .flatten();
-    if projected_through_sibling(sway_projection, xid) {
-        anyhow::bail!(
-            "element [{}] bounds are projected through another window of pid {pid}, \
-             not window {xid}; no pointer input was sent",
-            token.index
-        );
-    }
-    let (bx, by, bw, bh) = crate::atspi::observed_token_bounds(pid, xid, token)?;
-    let (wx, wy, ww, wh) = crate::wayland::window_geometry(xid)
-        .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
+        .then(|| crate::wayland::sway_ipc::window_for_id(xid))
+        .flatten()
+        .filter(|window| window.pid == pid);
+    let (origin, (wx, wy, ww, wh)) = match sway {
+        Some(window) => (
+            Some((window.x, window.y)),
+            (window.x, window.y, window.width, window.height),
+        ),
+        None => (
+            None,
+            crate::wayland::window_geometry(xid)
+                .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?,
+        ),
+    };
+    let (bx, by, bw, bh) = crate::atspi::observed_token_bounds(pid, xid, token, origin)?;
     let lx = (f64::from(bx) + f64::from(bw) / 2.0 - f64::from(wx)).round();
     let ly = (f64::from(by) + f64::from(bh) / 2.0 - f64::from(wy)).round();
     if lx < 0.0 || ly < 0.0 || lx >= f64::from(ww) || ly >= f64::from(wh) {
@@ -974,22 +978,6 @@ pub(crate) fn live_wayland_element_local_coords(
         .into());
     }
     Ok((lx, ly))
-}
-
-fn projected_through_sibling(projected: Option<u64>, target: u64) -> bool {
-    projected.is_some_and(|window| window != target)
-}
-
-#[cfg(test)]
-mod wayland_element_projection_tests {
-    use super::projected_through_sibling;
-
-    #[test]
-    fn a_sibling_window_origin_refuses_the_target_click() {
-        assert!(projected_through_sibling(Some(7), 9));
-        assert!(!projected_through_sibling(Some(9), 9));
-        assert!(!projected_through_sibling(None, 9));
-    }
 }
 
 pub(crate) fn element_screen_center(

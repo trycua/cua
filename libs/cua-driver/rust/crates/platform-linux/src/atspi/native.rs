@@ -5123,6 +5123,32 @@ pub fn element_bounds_ref(
     }
     let offset = window_to_screen_offset(pid, xid, None);
     require_exact_origin(offset, xid, exact_wayland_origin_required(xid))?;
+    element_bounds_at_offset(object_ref, pid, xid, offset)
+}
+
+/// [`element_bounds_ref`] projected through a window origin the caller read
+/// together with that window's geometry, so the two cannot disagree.
+pub fn element_bounds_ref_at_origin(
+    object_ref: &ObjectRef,
+    pid: u32,
+    xid: u64,
+    in_web_content: bool,
+    origin: (i32, i32),
+) -> Result<(i32, i32, u32, u32)> {
+    if in_web_content {
+        return Err(anyhow!(
+            "web-content bounds need the document origin; re-walk"
+        ));
+    }
+    element_bounds_at_offset(object_ref, pid, xid, Some(origin))
+}
+
+fn element_bounds_at_offset(
+    object_ref: &ObjectRef,
+    pid: u32,
+    xid: u64,
+    offset: Option<(i32, i32)>,
+) -> Result<(i32, i32, u32, u32)> {
     let coord = if offset.is_some() {
         CoordType::Window
     } else {

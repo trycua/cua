@@ -840,13 +840,22 @@ pub fn token_bounds(
 }
 
 /// The observed element's bounds read from AT-SPI now: never the snapshot's
-/// cached frame, and never another element re-resolved by index.
+/// cached frame, and never another element re-resolved by index. `origin`
+/// pins the window origin the extents are projected through.
 pub fn observed_token_bounds(
     pid: u32,
     xid: u64,
     token: &TokenElement,
+    origin: Option<(i32, i32)>,
 ) -> Result<(i32, i32, u32, u32)> {
-    native::element_bounds_ref(token.object()?, pid, xid, token.observed.in_web_content)
+    let object = token.object()?;
+    let in_web_content = token.observed.in_web_content;
+    match origin {
+        Some(origin) => {
+            native::element_bounds_ref_at_origin(object, pid, xid, in_web_content, origin)
+        }
+        None => native::element_bounds_ref(object, pid, xid, in_web_content),
+    }
 }
 
 /// Scroll the token's element. A fresh walk finds it by its observed

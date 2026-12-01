@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -97,6 +97,24 @@ static RENDER_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
 /// largest display at the reference peak speed (900 pt/s) plus the spring
 /// settles well inside it; a stalled render loop must never wedge a tool.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Whether the overlay windows are ordered in. The render loop requests a
+/// show; the main queue confirms it once AppKit ordered the windows in, or
+/// rejects it when the pin target left the stack, and the loop then retries.
+static OVERLAY_ORDER: AtomicU8 = AtomicU8::new(ORDERED_OUT);
+const ORDERED_OUT: u8 = 0;
+const SHOW_REQUESTED: u8 = 1;
+const ORDERED_IN: u8 = 2;
+
+fn settle_show(ordered: bool) {
+    let settled = if ordered { ORDERED_IN } else { ORDERED_OUT };
+    let _ = OVERLAY_ORDER.compare_exchange(
+        SHOW_REQUESTED,
+        settled,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
 
 /// Set when another window was raised over the overlay's pin target, so the
 /// render loop re-orders the overlay above it even though the target did not
@@ -1069,10 +1087,10 @@ fn render_loop(
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels can change
     let hover_poll_ms = Duration::from_millis(80);
     let mut last_tick = Instant::now();
-    // Whether the last composed frame had pixels, and whether the windows
-    // are ordered in. They differ while a show waits for its pin target.
+    // Whether the last composed frame had pixels. The windows' order is in
+    // OVERLAY_ORDER, and differs while a show waits for its pin target.
     let mut painted = false;
-    let mut ordered_in = false;
+    OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
     let mut frame_tick_needed = false;
     let mut hover_poll_needed = false;
     // Repin bookkeeping: track last pinned wid and a frame counter for
@@ -1128,7 +1146,7 @@ fn render_loop(
                     // Replacement surfaces start ordered out; a failed rebuild
                     // keeps the old ones as they were.
                     if surfaces.iter().map(|s| s.win_ptr).ne(previous) {
-                        ordered_in = false;
+                        OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
                     }
                 }
             }
@@ -1190,13 +1208,19 @@ fn render_loop(
                             hover_changed |= rs.core.update_session_badge_hover(pointer);
                         }
                     }
-                    owner = pin_owner(map, owner.take(), last_key.as_ref());
+                    let previous_owner = owner.take();
+                    owner = pin_owner(map, previous_owner.clone(), last_key.as_ref());
+                    // A handoff from an ended session counts as a touch of
+                    // the survivor, so a standalone one is raised.
+                    let touched = last_key
+                        .clone()
+                        .or_else(|| owner.clone().filter(|k| Some(k) != previous_owner.as_ref()));
                     let pinned = owner
                         .as_ref()
                         .and_then(|k| map.cursors.get(k))
                         .map(|rs| rs.core.pinned_wid)
                         .unwrap_or(last_pinned);
-                    let raise_unpinned = last_key
+                    let raise_unpinned = touched
                         .as_ref()
                         .and_then(|k| map.cursors.get(k))
                         .is_some_and(cursor_is_externally_visible)
@@ -1250,15 +1274,19 @@ fn render_loop(
             }
         }
 
+        let ordered_in = OVERLAY_ORDER.load(Ordering::Acquire) != ORDERED_OUT;
         if ordered_in && !has_pixels {
+            OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
             for surface in &surfaces {
                 dispatch_visibility(surface.win_ptr, false);
             }
-            ordered_in = false;
         }
         // A pinned show waits until its target is in the window stack, and is
-        // retried on every wake until then.
+        // retried on every wake until AppKit confirms it.
         let show_pending = has_pixels && !ordered_in;
+        if show_pending {
+            OVERLAY_ORDER.store(SHOW_REQUESTED, Ordering::Release);
+        }
 
         // Repin: immediately on target change, then defensive every ~1 s while
         // the render loop is active. When quiescent, z-order is left unchanged
@@ -1276,14 +1304,11 @@ fn render_loop(
                 requested,
                 repin_frames,
             ) {
-                if !show_pending || pinned_wid.is_some_and(pin_target_in_stack) {
-                    for surface in &surfaces {
-                        MacZOrderEnforcer {
-                            win_ptr: surface.win_ptr,
-                        }
-                        .reassert(pinned_wid);
+                for surface in &surfaces {
+                    MacZOrderEnforcer {
+                        win_ptr: surface.win_ptr,
                     }
-                    ordered_in = true;
+                    .reassert(pinned_wid);
                 }
                 repin_frames = 0;
             } else if raise_unpinned || show_pending {
@@ -1294,7 +1319,6 @@ fn render_loop(
                 for surface in &surfaces {
                     dispatch_visibility(surface.win_ptr, true);
                 }
-                ordered_in = true;
                 repin_frames = 0;
             } else if repin_frames >= 60 {
                 repin_frames = 0;
@@ -1433,6 +1457,7 @@ fn dispatch_visibility(win_ptr: usize, visible: bool) {
         let win = win_ptr as *mut objc2::runtime::AnyObject;
         if visible {
             let _: () = objc2::msg_send![win, orderFrontRegardless];
+            settle_show(true);
         } else {
             let _: () =
                 objc2::msg_send![win, orderOut: std::ptr::null::<objc2::runtime::AnyObject>()];
@@ -1507,17 +1532,6 @@ fn target_in_stack(target_wid: u64, windows: &[crate::windows::WindowInfo]) -> b
         .any(|window| u64::from(window.window_id) == target_wid && window.is_on_screen)
 }
 
-fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
-    let mut windows = crate::windows::visible_windows();
-    windows.retain(|window| !is_overlay_window(window.window_id));
-    windows
-}
-
-/// Whether the overlay can be ordered relative to `target_wid` now.
-fn pin_target_in_stack(target_wid: u64) -> bool {
-    target_in_stack(target_wid, &stack_without_overlays())
-}
-
 fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
     use std::ffi::c_void;
 
@@ -1542,6 +1556,7 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
             .and_then(crate::windows::describe_window)
             .is_some_and(|window| window.layer == 0 && window.is_on_screen);
         if !target_live {
+            settle_show(false);
             return;
         }
         let win = win_ptr as *mut objc2::runtime::AnyObject;
@@ -1557,14 +1572,17 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
         if raise_front {
             let _: () = objc2::msg_send![win, orderFrontRegardless];
         }
+        settle_show(true);
     }
 
-    let windows = stack_without_overlays();
+    let mut windows = crate::windows::visible_windows();
+    windows.retain(|window| !is_overlay_window(window.window_id));
     // A target that closed or left the screen (a dialog the action dismissed)
     // has no place in the stack: AppKit orders a window relative to an unknown
     // window number above every window of its level, which put the agent
     // cursor over the user's front app. Keep the current order instead.
     if !target_in_stack(target_wid, &windows) {
+        settle_show(false);
         return;
     }
     let raise_front =

@@ -299,27 +299,32 @@ fn dia_remote_debugging_on(pid: i32) -> Option<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
         Err(_) => return None,
     };
-    let port = text.lines().next()?.trim().parse::<u16>().ok()?;
+    let (port, _) = cua_driver_core::browser::parse_devtools_active_port(&text)?;
+    // Not `-t`: it hides lsof's warnings, and a probe with warnings proves nothing.
     let output = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-a", "-t", "-sTCP:LISTEN"])
+        .args(["-a", "-n", "-P", "-iTCP", "-sTCP:LISTEN", "-Fn"])
         .arg(format!("-p{pid}"))
-        .arg(format!("-iTCP@127.0.0.1:{port}"))
+        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
-    listener_owned_by(
+    listener_state(
         output.status.code(),
         &String::from_utf8_lossy(&output.stdout),
         &String::from_utf8_lossy(&output.stderr),
-        pid,
+        port,
     )
 }
 
-/// Read `lsof -t` for one loopback listener: it exits 1 with no output at all
-/// when nothing listens there, and any other answer leaves the state unknown.
-fn listener_owned_by(exit_code: Option<i32>, owners: &str, errors: &str, pid: i32) -> Option<bool> {
-    match (exit_code, owners.trim(), errors.trim()) {
-        (Some(0), owners, _) => Some(owners == pid.to_string()),
-        (Some(1), "", "") => Some(false),
+/// Whether one pid's `lsof -Fn` listener listing shows a loopback listener on
+/// `port`. Only a clean answer counts: exit 0 without warnings, or exit 1 with
+/// no output at all when the pid has no listener. Anything else is unknown.
+fn listener_state(exit_code: Option<i32>, listing: &str, errors: &str, port: u16) -> Option<bool> {
+    if !errors.trim().is_empty() {
+        return None;
+    }
+    match exit_code {
+        Some(0) => Some(super::platform::parse_loopback_lsof_ports(listing).contains(&port)),
+        Some(1) if listing.trim().is_empty() => Some(false),
         _ => None,
     }
 }
@@ -339,6 +344,10 @@ fn foreground_click(
         // Checked after `point`, which may block, and right before the click.
         if crate::apps::frontmost_pid() != Some(pid) {
             anyhow::bail!(lost_foreground);
+        }
+        let under = crate::tools::desktop_pointer_guard::window_under_point(x, y);
+        if under.map(|window| window.window_id) != Some(window_id) {
+            anyhow::bail!("the click point was not over the approved browser window");
         }
         crate::input::mouse::click_at_xy_desktop_preserving_cursor(PromptInput::Refuse, x, y)?;
         std::thread::sleep(Duration::from_millis(60));
@@ -3492,16 +3501,18 @@ mod tests {
 
     #[test]
     fn dia_listener_state_is_unknown_unless_lsof_answers_cleanly() {
-        assert_eq!(listener_owned_by(Some(0), "4242\n", "", 4242), Some(true));
-        assert_eq!(listener_owned_by(Some(0), "777\n", "", 4242), Some(false));
-        assert_eq!(listener_owned_by(Some(1), "", "", 4242), Some(false));
+        let listing = "p4242\nf31\nn127.0.0.1:9333\n";
+        assert_eq!(listener_state(Some(0), listing, "", 9333), Some(true));
+        assert_eq!(listener_state(Some(0), listing, "", 9222), Some(false));
+        assert_eq!(listener_state(Some(1), "", "", 9333), Some(false));
         assert_eq!(
-            listener_owned_by(Some(1), "", "lsof: WARNING: can't stat()", 4242),
+            listener_state(Some(0), listing, "lsof: WARNING: can't stat()", 9222),
             None
         );
-        assert_eq!(listener_owned_by(Some(1), "4242", "", 4242), None);
-        assert_eq!(listener_owned_by(Some(2), "", "", 4242), None);
-        assert_eq!(listener_owned_by(None, "", "", 4242), None);
+        assert_eq!(listener_state(Some(1), "", "lsof: WARNING", 9333), None);
+        assert_eq!(listener_state(Some(1), listing, "", 9333), None);
+        assert_eq!(listener_state(Some(2), "", "", 9333), None);
+        assert_eq!(listener_state(None, "", "", 9333), None);
     }
 
     #[test]

@@ -23,7 +23,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// caller never attaches to an endpoint the file does not name exactly.
 pub fn parse_devtools_active_port(text: &str) -> Option<(u16, &str)> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let port = lines.next()?.parse::<u16>().ok()?;
+    let port = lines
+        .next()?
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port != 0)?;
     let path = lines.next()?;
     if lines.next().is_some() {
         return None;
@@ -213,6 +217,7 @@ mod tests {
             "9222\n/devtools/browser/id\nextra\n",
             "9222\n/devtools/browser/../page\n",
             "not-a-port\n/devtools/browser/id\n",
+            "0\n/devtools/browser/id\n",
             "9222\n",
         ] {
             assert_eq!(parse_devtools_active_port(refused), None, "{refused:?}");

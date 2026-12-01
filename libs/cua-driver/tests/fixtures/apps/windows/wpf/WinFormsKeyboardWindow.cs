@@ -18,6 +18,9 @@ public sealed class WinFormsKeyboardWindow : Form
     private readonly TextBox _target = new() { Name = "key-target", AccessibleName = "Key target", Top = 20, Left = 20, Width = 260 };
     private readonly TextBox _decoy = new() { Name = "key-decoy", AccessibleName = "Key decoy", Top = 60, Left = 20, Width = 260 };
     // A LinkLabel link is a real windowless UIA child, not a fabricated provider.
+    // Read-only, so UIA ValuePattern.SetValue fails and type_text falls back
+    // to posted WM_CHAR; KeyPress still records every character it receives.
+    private readonly TextBox _charTarget = new() { Name = "char-target", AccessibleName = "Char target", ReadOnly = true, Top = 140, Left = 20, Width = 260 };
     private readonly LinkLabel _link = new() { Name = "key-link-container", AccessibleName = "Link container", Text = "Key link", Top = 100, Left = 20, Width = 260 };
     private int _linkClicks;
     private int _activations;
@@ -29,6 +32,8 @@ public sealed class WinFormsKeyboardWindow : Form
     private readonly Dictionary<string, int> _targetUpByKey = new();
     private readonly Dictionary<string, int> _decoyDownByKey = new();
     private readonly Dictionary<string, string> _targetModifiersByKey = new();
+    private string _charTargetChars = "";
+    private string _decoyChars = "";
     private string _lastKey = "";
     private string _lastModifiers = "";
 
@@ -36,9 +41,9 @@ public sealed class WinFormsKeyboardWindow : Form
     {
         Text = "CuaTestHarness WinForms Keyboard";
         Width = 340;
-        Height = 180;
+        Height = 220;
         StartPosition = FormStartPosition.CenterScreen;
-        Controls.AddRange(new Control[] { _target, _decoy, _link });
+        Controls.AddRange(new Control[] { _target, _decoy, _link, _charTarget });
         _link.LinkClicked += (_, _) => { _linkClicks++; Publish(); };
         Activated += (_, _) => { _activations++; Publish(); };
         Shown += (_, _) => { _decoy.Focus(); Publish(); };
@@ -53,6 +58,8 @@ public sealed class WinFormsKeyboardWindow : Form
         };
         _target.KeyUp += (_, e) => { _targetUp++; Count(_targetUpByKey, e.KeyCode); Publish(); };
         _decoy.KeyDown += (_, e) => { _decoyDown++; Count(_decoyDownByKey, e.KeyCode); Publish(); };
+        _charTarget.KeyPress += (_, e) => { _charTargetChars += e.KeyChar; Publish(); };
+        _decoy.KeyPress += (_, e) => { _decoyChars += e.KeyChar; Publish(); };
         _target.TextChanged += (_, _) => Publish();
         _decoy.TextChanged += (_, _) => Publish();
         _target.GotFocus += (_, _) => { _focusChanges++; Publish(); };
@@ -87,6 +94,8 @@ public sealed class WinFormsKeyboardWindow : Form
             decoy_focused = _decoy.Focused,
             target_text = _target.Text,
             decoy_text = _decoy.Text,
+            char_target_chars = _charTargetChars,
+            decoy_chars = _decoyChars,
         };
         var temporaryPath = $"{_statePath}.{Environment.ProcessId}.tmp";
         File.WriteAllText(temporaryPath, JsonSerializer.Serialize(state));

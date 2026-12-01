@@ -575,9 +575,33 @@ impl Tool for TypeTextTool {
                     Some(_) => read_cached_element_value(&admitted),
                     None => read_focused_value_uia(verify_pid),
                 };
+                // An element with its own child HWND gets the text directly:
+                // with no active window in the session the frame has no
+                // focused descendant, and text posted to it is dropped (#6104).
+                let exact = verify_idx.and_then(|_| {
+                    let element = admitted.as_ref()?;
+                    exact_background_text_target(
+                        element.native_window_handle(),
+                        hwnd,
+                        |native| {
+                            super::press_key::element_in_embedded_webview(
+                                Some(native),
+                                hwnd,
+                                crate::input::is_chromium_target_window,
+                                super::press_key::native_parent,
+                            )
+                        },
+                        |native| super::press_key::native_target_in_window(native, hwnd, pid),
+                    )
+                });
+                let post = |text: &str, delay: u64| match exact {
+                    Some(target) => crate::input::keyboard::post_type_text_to_hwnd_with_delay(
+                        target, text, delay,
+                    ),
+                    None => crate::input::post_type_text_with_delay(hwnd, text, delay),
+                };
                 let before = read(verify_idx);
-                let mut post_res =
-                    crate::input::post_type_text_with_delay(hwnd, &text_for_post, delay_ms);
+                let mut post_res = post(&text_for_post, delay_ms);
                 std::thread::sleep(std::time::Duration::from_millis(40));
                 let mut after = read(verify_idx);
                 // Read the field back, wait for it to settle, and retype only
@@ -596,8 +620,7 @@ impl Tool for TypeTextTool {
                         TailPlan::Retype(tail) => {
                             // A target that took only part of the batch gets
                             // the rest one paced key at a time.
-                            post_res = crate::input::post_type_text_with_delay(
-                                hwnd,
+                            post_res = post(
                                 &tail,
                                 delay_ms.max(cua_driver_core::type_pacing::TAIL_DELAY_MS),
                             );
@@ -678,6 +701,60 @@ impl Tool for TypeTextTool {
             Ok((Err(e), _, _, _)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+/// The HWND that element-addressed background text is posted to, when the
+/// element is a native child control of the admitted window `owner`. `None`
+/// keeps the frame route: windowless elements, the frame itself, embedded
+/// WebView content (which needs its renderer's focused child), and handles
+/// outside the admitted window.
+fn exact_background_text_target(
+    native: Option<u64>,
+    owner: u64,
+    in_webview: impl Fn(u64) -> bool,
+    in_window: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    native.filter(|&target| target != owner && !in_webview(target) && in_window(target))
+}
+
+#[cfg(test)]
+mod exact_text_target_tests {
+    use super::exact_background_text_target;
+
+    const OWNER: u64 = 0x100;
+    const EDIT: u64 = 0x200;
+
+    #[test]
+    fn native_child_control_receives_its_own_text() {
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| false, |h| h == EDIT),
+            Some(EDIT)
+        );
+    }
+
+    #[test]
+    fn other_elements_keep_the_frame_route() {
+        // Windowless element.
+        assert_eq!(
+            exact_background_text_target(None, OWNER, |_| false, |_| true),
+            None
+        );
+        // The element is the frame itself.
+        assert_eq!(
+            exact_background_text_target(Some(OWNER), OWNER, |_| false, |_| true),
+            None
+        );
+        // Embedded WebView content.
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| true, |_| true),
+            None
+        );
+        // A handle outside the admitted window.
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| false, |_| false),
+            None
+        );
     }
 }
 

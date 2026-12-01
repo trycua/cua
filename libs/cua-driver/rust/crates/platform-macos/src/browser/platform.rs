@@ -573,7 +573,7 @@ fn stable_hash(value: &str) -> u64 {
     hasher.finish()
 }
 
-pub(super) fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
+fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let relative = match product {
         BrowserProduct::GoogleChrome => "Library/Application Support/Google/Chrome",
@@ -696,18 +696,28 @@ fn user_data_dir_from_arguments_with_relative_fallback(
     }
 }
 
+/// The user-data root `pid` was launched with, from its argv, or the
+/// product's default root when argv names none.
+pub(super) fn attested_user_data_dir(
+    pid: i64,
+    product: BrowserProduct,
+    allow_relative_fallback: bool,
+) -> Result<Option<PathBuf>, BrowserRefusal> {
+    let args = process_arguments(pid)?;
+    user_data_dir_from_arguments_with_relative_fallback(
+        &args,
+        default_user_data_dir(product),
+        allow_relative_fallback,
+    )
+}
+
 async fn user_data_dir_for_pid(
     pid: i64,
     product: BrowserProduct,
     allow_relative_fallback: bool,
 ) -> Result<Option<PathBuf>, BrowserRefusal> {
     tokio::task::spawn_blocking(move || {
-        let args = process_arguments(pid)?;
-        user_data_dir_from_arguments_with_relative_fallback(
-            &args,
-            default_user_data_dir(product),
-            allow_relative_fallback,
-        )
+        attested_user_data_dir(pid, product, allow_relative_fallback)
     })
     .await
     .map_err(|error| {

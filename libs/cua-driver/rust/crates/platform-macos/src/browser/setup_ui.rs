@@ -288,24 +288,45 @@ fn close_dia_tab(window: &str, tab: &str) -> bool {
 }
 
 /// Dia's checkbox exposes neither AXPress nor a checked value, so its state is
-/// read from the listener it controls: the port named by the default
-/// profile's DevToolsActivePort, listening and owned by Dia's pid.
-fn dia_remote_debugging_on(pid: i32) -> bool {
-    let Some(port) = super::platform::default_user_data_dir(BrowserProduct::Dia)
-        .and_then(|dir| std::fs::read_to_string(dir.join("DevToolsActivePort")).ok())
-        .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok())
-    else {
-        return false;
+/// read from the listener it controls: the port named by the DevToolsActivePort
+/// file in the user-data root Dia's argv attests, listening and owned by Dia's
+/// pid. `None` means the state cannot be read, which is never taken as off.
+fn dia_remote_debugging_on(pid: i32) -> Option<bool> {
+    let dir = super::platform::attested_user_data_dir(i64::from(pid), BrowserProduct::Dia, false)
+        .ok()??;
+    let text = match std::fs::read_to_string(dir.join("DevToolsActivePort")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
     };
-    std::process::Command::new("/usr/sbin/lsof")
+    let Some(port) = text
+        .lines()
+        .next()
+        .and_then(|line| line.trim().parse::<u16>().ok())
+    else {
+        return Some(false);
+    };
+    let output = std::process::Command::new("/usr/sbin/lsof")
         .args(["-nP", "-a", "-t", "-sTCP:LISTEN"])
         .arg(format!("-p{pid}"))
         .arg(format!("-iTCP@127.0.0.1:{port}"))
         .output()
-        .is_ok_and(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).trim() == pid.to_string()
-        })
+        .ok()?;
+    listener_owned_by(
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stdout),
+        pid,
+    )
+}
+
+/// Read `lsof -t` for one loopback listener: it exits 1 with no output when
+/// nothing listens there, and any other failure leaves the state unknown.
+fn listener_owned_by(exit_code: Option<i32>, owners: &str, pid: i32) -> Option<bool> {
+    match (exit_code, owners.trim()) {
+        (Some(0), owners) => Some(owners == pid.to_string()),
+        (Some(1), "") => Some(false),
+        _ => None,
+    }
 }
 
 /// Bring the approved window in front, confirm it stayed there, resolve the
@@ -1423,32 +1444,29 @@ impl SetupUiHandle {
             let tree = walk_tree(pid, Some(window_id), None);
             let checkbox = exact_setup_checkbox(&tree, self.descriptor);
             let result = match checkbox {
-                Ok(Some(_))
-                    if self.descriptor.product == BrowserProduct::Dia
-                        && !dia_remote_debugging_on(pid) =>
-                {
-                    Some(true)
-                }
                 Ok(Some(element)) if self.descriptor.product == BrowserProduct::Dia => {
-                    if pressed_rollback {
-                        None
-                    } else {
-                        pressed_rollback = true;
-                        self.foregrounded_window = true;
-                        self.injected_global_input = true;
-                        let clicked = click_dia_checkbox(
-                            pid,
-                            window_id,
-                            element,
-                            self.dia_tab.as_ref(),
-                            self.descriptor,
-                        );
-                        release_actionable_nodes(&tree.nodes);
-                        if clicked.is_err() {
-                            return false;
+                    match dia_remote_debugging_on(pid) {
+                        Some(false) => Some(true),
+                        None => Some(false),
+                        Some(true) if pressed_rollback => None,
+                        Some(true) => {
+                            pressed_rollback = true;
+                            self.foregrounded_window = true;
+                            self.injected_global_input = true;
+                            let clicked = click_dia_checkbox(
+                                pid,
+                                window_id,
+                                element,
+                                self.dia_tab.as_ref(),
+                                self.descriptor,
+                            );
+                            release_actionable_nodes(&tree.nodes);
+                            if clicked.is_err() {
+                                return false;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
                         }
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
                     }
                 }
                 Ok(Some(element)) => {
@@ -2138,7 +2156,18 @@ fn set_remote_debugging(
         let checkbox = exact_setup_checkbox(&tree, descriptor);
         match checkbox {
             Ok(Some(element)) if descriptor.product == BrowserProduct::Dia => {
-                if dia_remote_debugging_on(pid) == desired_enabled {
+                let Some(enabled) = dia_remote_debugging_on(pid) else {
+                    release_actionable_nodes(&tree.nodes);
+                    return Err(handle.abort(
+                        pid,
+                        window_id,
+                        BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserRouteUnavailable,
+                            "could not read Dia's remote-debugging state from its attested user-data directory",
+                        ),
+                    ));
+                };
+                if enabled == desired_enabled {
                     if desired_enabled && handle.enable_attempted {
                         handle.enabled_remote_debugging = true;
                     } else if !desired_enabled {
@@ -3454,6 +3483,16 @@ mod tests {
             checkbox_state(None).unwrap_err().code,
             BrowserRefusalCode::BrowserWrongTargetRefused
         );
+    }
+
+    #[test]
+    fn dia_listener_state_is_unknown_unless_lsof_answers_cleanly() {
+        assert_eq!(listener_owned_by(Some(0), "4242\n", 4242), Some(true));
+        assert_eq!(listener_owned_by(Some(0), "777\n", 4242), Some(false));
+        assert_eq!(listener_owned_by(Some(1), "", 4242), Some(false));
+        assert_eq!(listener_owned_by(Some(1), "4242", 4242), None);
+        assert_eq!(listener_owned_by(Some(2), "", 4242), None);
+        assert_eq!(listener_owned_by(None, "", 4242), None);
     }
 
     #[test]

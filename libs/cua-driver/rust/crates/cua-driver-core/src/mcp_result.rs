@@ -444,6 +444,46 @@ mod tests {
         }
     }
 
+    /// The host render cadence is advertised in both forms a platform
+    /// reports: a timed render loop, and a compositor-drawn overlay that
+    /// publishes its limitation instead of rates.
+    #[test]
+    fn agent_cursor_state_accepts_the_render_cadence() {
+        const TOOL: &str = "get_agent_cursor_state";
+        let timed = cua_driver_contract::RenderCadenceOutput {
+            target_hz: Some(62.5),
+            active: false,
+            frames: 31,
+            achieved_hz: Some(58.8),
+            max_interval_ms: Some(24.0),
+            late_frames: 1,
+            limitation: None,
+        };
+        let untimed = cua_driver_contract::RenderCadenceOutput {
+            target_hz: None,
+            active: false,
+            frames: 0,
+            achieved_hz: None,
+            max_interval_ms: None,
+            late_frames: 0,
+            limitation: Some("drawn by the compositor".into()),
+        };
+        for cadence in [timed, untimed] {
+            let mut structured = agent_cursor_state(Value::Null);
+            structured["render_cadence"] = serde_json::to_value(cadence).unwrap();
+            let success = json!({
+                "content": [{"type": "text", "text": "Agent cursor state."}],
+                "isError": false,
+                "structuredContent": structured,
+            });
+
+            let result = conforming_tool_result(TOOL, success.clone());
+
+            assert_conforms(TOOL, &result);
+            assert_eq!(result, success);
+        }
+    }
+
     /// `position` stays required: an unmoved cursor reports `null`, it does
     /// not drop the key.
     #[test]

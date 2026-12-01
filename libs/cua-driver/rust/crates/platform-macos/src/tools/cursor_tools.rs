@@ -420,7 +420,7 @@ impl Tool for GetAgentCursorStateTool {
         .flatten()
         .collect();
         ToolResult::text(format!("Agent cursor state for session '{session}'.")).with_structured(
-            serde_json::json!({
+            cursor_overlay::render_cadence::attach(serde_json::json!({
                 "session": session,
                 "enabled": enabled,
                 "position": position,
@@ -441,7 +441,7 @@ impl Tool for GetAgentCursorStateTool {
                 },
                 "motion": motion.output_json(),
                 "badge": { "show_session_label": show_session_label }
-            }),
+            })),
         )
     }
 }

@@ -406,9 +406,34 @@ pub struct GetAgentCursorStateOutput {
     /// Badge settings. Absent from daemons that predate badge settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<CursorBadgeOutput>,
+    /// The host's overlay render cadence, shared by every session. Absent
+    /// from daemons that predate it and before the overlay starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_cadence: Option<RenderCadenceOutput>,
 }
 
 impl ToolOutput for GetAgentCursorStateOutput {}
+
+/// Aggregate timing for the overlay render loop's latest active burst. It
+/// counts frames the loop submitted to the platform surface, not frames the
+/// display presented.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+pub struct RenderCadenceOutput {
+    /// The loop's nominal active frame rate. `null` when `limitation` is set.
+    pub target_hz: Option<f64>,
+    /// Whether the loop is ticking at frame cadence now (false once parked).
+    pub active: bool,
+    /// Frames submitted in the latest active burst.
+    pub frames: u64,
+    /// Mean submitted frame rate over the latest burst; `null` below two frames.
+    pub achieved_hz: Option<f64>,
+    /// Longest gap between consecutive frames in the burst, in milliseconds.
+    pub max_interval_ms: Option<f64>,
+    /// Frame gaps longer than 1.5 times the target interval.
+    pub late_frames: u64,
+    /// Why this host cannot time overlay frames, when it cannot.
+    pub limitation: Option<String>,
+}
 
 fn inactive_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({ "const": false })

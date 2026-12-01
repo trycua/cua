@@ -2710,6 +2710,95 @@ const FfiConverterTypeGetAgentCursorStateInput = (() => {
     return new FFIConverter();
 })();
 
+/**
+ * Aggregate timing for the overlay render loop's latest active burst. It
+ * counts frames the loop submitted to the platform surface, not frames the
+ * display presented.
+ */
+export type RenderCadenceOutput = {
+    /**
+     * The loop's nominal active frame rate. `null` when `limitation` is set.
+     */
+    targetHz?: number,
+    /**
+     * Whether the loop is ticking at frame cadence now (false once parked).
+     */
+    active: boolean,
+    /**
+     * Frames submitted in the latest active burst.
+     */
+    frames: bigint,
+    /**
+     * Mean submitted frame rate over the latest burst; `null` below two frames.
+     */
+    achievedHz?: number,
+    /**
+     * Longest gap between consecutive frames in the burst, in milliseconds.
+     */
+    maxIntervalMs?: number,
+    /**
+     * Frame gaps longer than 1.5 times the target interval.
+     */
+    lateFrames: bigint,
+    /**
+     * Why this host cannot time overlay frames, when it cannot.
+     */
+    limitation?: string
+}
+
+/**
+ * Generated factory for {@link RenderCadenceOutput} record objects.
+ */
+export const RenderCadenceOutput = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<RenderCadenceOutput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<RenderCadenceOutput>,
+    });
+})();
+
+const FfiConverterTypeRenderCadenceOutput = (() => {
+    type TypeName = RenderCadenceOutput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                targetHz: FfiConverterOptionalFloat64.read(from),
+                active: FfiConverterBool.read(from),
+                frames: FfiConverterUInt64.read(from),
+                achievedHz: FfiConverterOptionalFloat64.read(from),
+                maxIntervalMs: FfiConverterOptionalFloat64.read(from),
+                lateFrames: FfiConverterUInt64.read(from),
+                limitation: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterOptionalFloat64.write(value.targetHz, into);
+            FfiConverterBool.write(value.active, into);
+            FfiConverterUInt64.write(value.frames, into);
+            FfiConverterOptionalFloat64.write(value.achievedHz, into);
+            FfiConverterOptionalFloat64.write(value.maxIntervalMs, into);
+            FfiConverterUInt64.write(value.lateFrames, into);
+            FfiConverterOptionalString.write(value.limitation, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterOptionalFloat64.allocationSize(value.targetHz) +
+             FfiConverterBool.allocationSize(value.active) +
+             FfiConverterUInt64.allocationSize(value.frames) +
+             FfiConverterOptionalFloat64.allocationSize(value.achievedHz) +
+             FfiConverterOptionalFloat64.allocationSize(value.maxIntervalMs) +
+             FfiConverterUInt64.allocationSize(value.lateFrames) +
+             FfiConverterOptionalString.allocationSize(value.limitation);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 export type GetAgentCursorStateOutput = {
     session: string,
     enabled: boolean,
@@ -2720,7 +2809,12 @@ export type GetAgentCursorStateOutput = {
     /**
      * Badge settings. Absent from daemons that predate badge settings.
      */
-    badge?: CursorBadgeOutput
+    badge?: CursorBadgeOutput,
+    /**
+     * The host's overlay render cadence, shared by every session. Absent
+     * from daemons that predate it and before the overlay starts.
+     */
+    renderCadence?: RenderCadenceOutput
 }
 
 /**
@@ -2750,7 +2844,8 @@ const FfiConverterTypeGetAgentCursorStateOutput = (() => {
                 theme: FfiConverterTypeCursorThemeOutput.read(from),
                 visualState: FfiConverterTypeCursorVisualOutput.read(from),
                 motion: FfiConverterTypeCursorMotionOutput.read(from),
-                badge: FfiConverterOptionalTypeCursorBadgeOutput.read(from)
+                badge: FfiConverterOptionalTypeCursorBadgeOutput.read(from),
+                renderCadence: FfiConverterOptionalTypeRenderCadenceOutput.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -2761,6 +2856,7 @@ const FfiConverterTypeGetAgentCursorStateOutput = (() => {
             FfiConverterTypeCursorVisualOutput.write(value.visualState, into);
             FfiConverterTypeCursorMotionOutput.write(value.motion, into);
             FfiConverterOptionalTypeCursorBadgeOutput.write(value.badge, into);
+            FfiConverterOptionalTypeRenderCadenceOutput.write(value.renderCadence, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.session) +
@@ -2769,7 +2865,8 @@ const FfiConverterTypeGetAgentCursorStateOutput = (() => {
              FfiConverterTypeCursorThemeOutput.allocationSize(value.theme) +
              FfiConverterTypeCursorVisualOutput.allocationSize(value.visualState) +
              FfiConverterTypeCursorMotionOutput.allocationSize(value.motion) +
-             FfiConverterOptionalTypeCursorBadgeOutput.allocationSize(value.badge);
+             FfiConverterOptionalTypeCursorBadgeOutput.allocationSize(value.badge) +
+             FfiConverterOptionalTypeRenderCadenceOutput.allocationSize(value.renderCadence);
 
         }
     };
@@ -6943,6 +7040,9 @@ const FfiConverterOptionalTypeCursorPointOutput = new FfiConverterOptional(FfiCo
 // FfiConverter for CursorBadgeOutput | undefined
 const FfiConverterOptionalTypeCursorBadgeOutput = new FfiConverterOptional(FfiConverterTypeCursorBadgeOutput);
 
+// FfiConverter for RenderCadenceOutput | undefined
+const FfiConverterOptionalTypeRenderCadenceOutput = new FfiConverterOptional(FfiConverterTypeRenderCadenceOutput);
+
 // FfiConverter for InputDeliveryMode | undefined
 const FfiConverterOptionalTypeInputDeliveryMode = new FfiConverterOptional(FfiConverterTypeInputDeliveryMode);
 
@@ -7134,6 +7234,7 @@ export default Object.freeze({
     FfiConverterTypePlatform,
     FfiConverterTypePredicateOutcome,
     FfiConverterTypePressKeyInput,
+    FfiConverterTypeRenderCadenceOutput,
     FfiConverterTypeScrollBy,
     FfiConverterTypeScrollDirection,
     FfiConverterTypeScrollInput,

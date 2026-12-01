@@ -266,13 +266,27 @@ fn select_wayland_overlay_backend(
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_overlay_backend() -> WaylandOverlayBackend {
     *WAYLAND_OVERLAY_BACKEND.get_or_init(|| {
-        select_wayland_overlay_backend(
+        let backend = select_wayland_overlay_backend(
             crate::wayland::shell_helper::semantic_cursor_available(),
             crate::wayland::overlay::available(),
             crate::wayland::shell_helper::available(),
-        )
+        );
+        if matches!(
+            backend,
+            WaylandOverlayBackend::SemanticShellHelper | WaylandOverlayBackend::LegacyShellHelper
+        ) {
+            cursor_overlay::render_cadence::set_limitation(SHELL_HELPER_CADENCE_LIMITATION);
+        }
+        backend
     })
 }
+
+/// GNOME Shell animates the helper-drawn cursor on its own frame clock, which
+/// the Driver process cannot observe.
+#[cfg(target_os = "linux")]
+const SHELL_HELPER_CADENCE_LIMITATION: &str =
+    "the GNOME Shell helper draws the agent cursor on the compositor's frame clock, \
+     which the Driver cannot time";
 
 #[cfg(target_os = "linux")]
 struct X11OverlayThreadCleanup {
@@ -1556,6 +1570,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // bounded channel waits so X11/RandR events are serviced without repainting;
     // the final frame remains intact between maintenance wakes.
     let frame_dur = Duration::from_millis(16);
+    cursor_overlay::render_cadence::set_target(frame_dur);
     let z_order_interval = Duration::from_millis(80);
     let mut last_tick = Instant::now();
     let mut last_ztick = Instant::now();
@@ -1589,6 +1604,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let mut capture_held = false;
     let mut repaint_after_capture = false;
     let _live = X11OverlayLiveGuard::start();
+    let _cadence = cursor_overlay::render_cadence::ParkOnExit;
 
     loop {
         // Idle fast path: no Pixmap allocation, RGBA→BGRA copy, XShape update,
@@ -1873,6 +1889,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
                         paint_deferred = outcome == X11PaintOutcome::Deferred;
                         if outcome == X11PaintOutcome::Painted {
                             overlay_shaped = !tiles.is_empty();
+                            cursor_overlay::render_cadence::note_frame();
                         }
                     }
                     Err(e) => {
@@ -1899,6 +1916,11 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         // A deferred frame is still owed to the window: keep ticking so it is
         // retried instead of leaving a stale cursor until the next command.
         frame_tick_needed = next_frame_tick_needed || paint_deferred;
+        if frame_tick_needed {
+            cursor_overlay::render_cadence::note_wake();
+        } else {
+            cursor_overlay::render_cadence::note_park();
+        }
         maintenance_deadline = next_maintenance_deadline(
             last_tick,
             last_ztick,

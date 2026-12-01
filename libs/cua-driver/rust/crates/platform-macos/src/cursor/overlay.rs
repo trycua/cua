@@ -1020,6 +1020,7 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let surfaces = rebuild_surfaces(&layout, Vec::new());
     RENDER_LOOP_RUNNING.store(true, Ordering::Release);
     std::thread::spawn(move || {
+        let _cadence = cursor_overlay::render_cadence::ParkOnExit;
         render_loop(surfaces, layout, rx);
         RENDER_LOOP_RUNNING.store(false, Ordering::Release);
     });
@@ -1037,6 +1038,7 @@ fn render_loop(
     rx: std::sync::mpsc::Receiver<OverlayMsg>,
 ) {
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels can change
+    cursor_overlay::render_cadence::set_target(target_frame_ms);
     let hover_poll_ms = Duration::from_millis(80);
     let mut last_tick = Instant::now();
     let mut frame_tick_needed = false;
@@ -1229,13 +1231,24 @@ fn render_loop(
                     .map(|surface| (surface.layer_ptr, paint_tile_for(map, surface.geometry)))
                     .collect::<Vec<_>>()
             };
+            let mut submitted = false;
             for (layer, tile) in tiles {
-                dispatch_set_layer_contents(layer, tile);
+                submitted |= dispatch_set_layer_contents(layer, tile);
+            }
+            // Submitted, not presented: CALayer contents land on the main
+            // queue asynchronously.
+            if submitted {
+                cursor_overlay::render_cadence::note_frame();
             }
         }
 
         frame_tick_needed = next_frame_tick_needed;
         hover_poll_needed = next_hover_poll_needed;
+        if frame_tick_needed {
+            cursor_overlay::render_cadence::note_wake();
+        } else {
+            cursor_overlay::render_cadence::note_park();
+        }
         if frame_tick_needed {
             // Sleep remainder of frame budget.
             let elapsed = Instant::now().duration_since(last_tick);
@@ -1268,12 +1281,12 @@ fn cursor_is_externally_visible(state: &RenderState) -> bool {
 }
 
 /// Place `tile` on the tile `CALayer` via `dispatch_async(main_queue, ...)`;
-/// `None` clears it.
-fn dispatch_set_layer_contents(layer_ptr: usize, tile: Option<PaintTile>) {
+/// `None` clears it. Returns whether an update was dispatched.
+fn dispatch_set_layer_contents(layer_ptr: usize, tile: Option<PaintTile>) -> bool {
     let (cg_image_ptr, frame, scale) = match tile {
         Some(tile) => match pixmap_to_cgimage(&tile.pixmap) {
             Some(p) => (p, tile.frame, tile.scale),
-            None => return,
+            None => return false,
         },
         None => (0, [0.0; 4], 1.0),
     };
@@ -1345,6 +1358,7 @@ fn dispatch_set_layer_contents(layer_ptr: usize, tile: Option<PaintTile>) {
             set_contents_cb,
         );
     }
+    true
 }
 
 /// Raise the normal-level overlay without activating the driver application.

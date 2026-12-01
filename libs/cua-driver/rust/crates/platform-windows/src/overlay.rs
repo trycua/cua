@@ -755,6 +755,12 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         SetTimer(Some(hwnd), TIMER_ID, TIMER_MS_ACTIVE, None);
     }
     TIMER_PERIOD_MS.store(TIMER_MS_ACTIVE, std::sync::atomic::Ordering::Relaxed);
+    // `SetTimer` raises any period below USER_TIMER_MINIMUM to that floor,
+    // so the meter reports the period the timer actually runs at.
+    cursor_overlay::render_cadence::set_target(std::time::Duration::from_millis(u64::from(
+        TIMER_MS_ACTIVE.max(USER_TIMER_MINIMUM_MS),
+    )));
+    let _cadence = cursor_overlay::render_cadence::ParkOnExit;
     // Timer starts ACTIVE, so the 1 ms resolution is needed until the first
     // quiescent tick parks the loop (and lowers it again).
     set_timer_resolution_raised(true);
@@ -1146,7 +1152,8 @@ fn composite_dirty(map: &RenderMap) -> Option<DirtyRect> {
 /// `UpdateLayeredWindowIndirect`. The DWM copies the region into its own
 /// backing store, so the surface itself may be freed afterwards.
 #[cfg(target_os = "windows")]
-unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRect) {
+/// Returns whether Windows accepted the update.
+unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRect) -> bool {
     use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
     use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, BLENDFUNCTION, HDC};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1155,7 +1162,9 @@ unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRe
 
     SURFACE.with(|cell| {
         let slot = cell.borrow();
-        let Some(surf) = slot.as_ref() else { return };
+        let Some(surf) = slot.as_ref() else {
+            return false;
+        };
         let dirty = if FIRST_PRESENT.with(std::cell::Cell::get) {
             DirtyRect {
                 x0: 0,
@@ -1200,11 +1209,13 @@ unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRe
             dwFlags: ULW_ALPHA,
             prcDirty: &rc_dirty,
         };
-        if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
+        let accepted = UpdateLayeredWindowIndirect(hwnd, &info).as_bool();
+        if accepted {
             FIRST_PRESENT.with(|f| f.set(false));
         }
         ReleaseDC(None, hdc_screen);
-    });
+        accepted
+    })
 }
 
 // ── Idle render gate (issue #1808) ────────────────────────────────────────
@@ -1228,6 +1239,9 @@ const TIMER_ID: usize = 1;
 const TIMER_MS_ACTIVE: u32 = 8; // ~125 Hz render rate
 const TIMER_MS_HOVER: u32 = 80; // low-cost hardware-pointer hover sampling
 const TIMER_MS_IDLE: u32 = 250; // slow heartbeat: drain channel, stay responsive
+/// `USER_TIMER_MINIMUM`: `SetTimer` clamps shorter periods up to this.
+#[cfg(target_os = "windows")]
+const USER_TIMER_MINIMUM_MS: u32 = 10;
 /// Current armed timer cadence in ms. Compared against the desired cadence each
 /// WM_TIMER so we only call `SetTimer` when the desired cadence changes.
 static TIMER_PERIOD_MS: std::sync::atomic::AtomicU32 =
@@ -1470,7 +1484,9 @@ unsafe extern "system" fn wnd_proc(
             };
 
             if let Some(dirty) = upload {
-                unsafe { present_surface(hwnd, dirty) };
+                if unsafe { present_surface(hwnd, dirty) } {
+                    cursor_overlay::render_cadence::note_frame();
+                }
             }
 
             // Z-order maintenance, delegated to the cross-platform
@@ -1524,6 +1540,11 @@ unsafe extern "system" fn wnd_proc(
             // Hold the 1 ms global timer resolution only while at the ACTIVE
             // cadence (the helper no-ops unless the raised state changes).
             set_timer_resolution_raised(desired_ms == TIMER_MS_ACTIVE);
+            if desired_ms == TIMER_MS_ACTIVE {
+                cursor_overlay::render_cadence::note_wake();
+            } else {
+                cursor_overlay::render_cadence::note_park();
+            }
             if TIMER_PERIOD_MS.swap(desired_ms, std::sync::atomic::Ordering::Relaxed) != desired_ms
             {
                 unsafe {

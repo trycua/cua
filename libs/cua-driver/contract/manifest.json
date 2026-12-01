@@ -940,6 +940,54 @@
               }
             ]
           },
+          "render_cadence": {
+            "properties": {
+              "achieved_hz": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "active": {
+                "type": "boolean"
+              },
+              "frames": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "late_frames": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "limitation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "max_interval_ms": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "target_hz": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "active",
+              "frames",
+              "late_frames"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "session": {
             "type": "string"
           },

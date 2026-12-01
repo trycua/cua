@@ -4144,8 +4144,104 @@ class _UniffiFfiConverterOptionalTypeCursorBadgeOutput(_UniffiConverterRustBuffe
             raise InternalError("Unexpected flag byte for optional type")
 
 @dataclass
+class RenderCadenceOutput:
+    """
+    Aggregate timing for the overlay render loop's latest active burst. It
+    counts frames the loop submitted to the platform surface, not frames the
+    display presented.
+"""
+    def __init__(self, *, target_hz:typing.Optional[float], active:bool, frames:int, achieved_hz:typing.Optional[float], max_interval_ms:typing.Optional[float], late_frames:int, limitation:typing.Optional[str]):
+        self.target_hz = target_hz
+        self.active = active
+        self.frames = frames
+        self.achieved_hz = achieved_hz
+        self.max_interval_ms = max_interval_ms
+        self.late_frames = late_frames
+        self.limitation = limitation
+
+
+
+
+    def __str__(self):
+        return "RenderCadenceOutput(target_hz={}, active={}, frames={}, achieved_hz={}, max_interval_ms={}, late_frames={}, limitation={})".format(self.target_hz, self.active, self.frames, self.achieved_hz, self.max_interval_ms, self.late_frames, self.limitation)
+    def __eq__(self, other):
+        if self.target_hz != other.target_hz:
+            return False
+        if self.active != other.active:
+            return False
+        if self.frames != other.frames:
+            return False
+        if self.achieved_hz != other.achieved_hz:
+            return False
+        if self.max_interval_ms != other.max_interval_ms:
+            return False
+        if self.late_frames != other.late_frames:
+            return False
+        if self.limitation != other.limitation:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeRenderCadenceOutput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return RenderCadenceOutput(
+            target_hz=_UniffiFfiConverterOptionalFloat64.read(buf),
+            active=_UniffiFfiConverterBoolean.read(buf),
+            frames=_UniffiFfiConverterUInt64.read(buf),
+            achieved_hz=_UniffiFfiConverterOptionalFloat64.read(buf),
+            max_interval_ms=_UniffiFfiConverterOptionalFloat64.read(buf),
+            late_frames=_UniffiFfiConverterUInt64.read(buf),
+            limitation=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalFloat64.check_lower(value.target_hz)
+        _UniffiFfiConverterBoolean.check_lower(value.active)
+        _UniffiFfiConverterUInt64.check_lower(value.frames)
+        _UniffiFfiConverterOptionalFloat64.check_lower(value.achieved_hz)
+        _UniffiFfiConverterOptionalFloat64.check_lower(value.max_interval_ms)
+        _UniffiFfiConverterUInt64.check_lower(value.late_frames)
+        _UniffiFfiConverterOptionalString.check_lower(value.limitation)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterOptionalFloat64.write(value.target_hz, buf)
+        _UniffiFfiConverterBoolean.write(value.active, buf)
+        _UniffiFfiConverterUInt64.write(value.frames, buf)
+        _UniffiFfiConverterOptionalFloat64.write(value.achieved_hz, buf)
+        _UniffiFfiConverterOptionalFloat64.write(value.max_interval_ms, buf)
+        _UniffiFfiConverterUInt64.write(value.late_frames, buf)
+        _UniffiFfiConverterOptionalString.write(value.limitation, buf)
+
+class _UniffiFfiConverterOptionalTypeRenderCadenceOutput(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeRenderCadenceOutput.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeRenderCadenceOutput.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeRenderCadenceOutput.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
 class GetAgentCursorStateOutput:
-    def __init__(self, *, session:str, enabled:bool, position:typing.Optional[CursorPointOutput], theme:CursorThemeOutput, visual_state:CursorVisualOutput, motion:CursorMotionOutput, badge:typing.Optional[CursorBadgeOutput]):
+    def __init__(self, *, session:str, enabled:bool, position:typing.Optional[CursorPointOutput], theme:CursorThemeOutput, visual_state:CursorVisualOutput, motion:CursorMotionOutput, badge:typing.Optional[CursorBadgeOutput], render_cadence:typing.Optional[RenderCadenceOutput]):
         self.session = session
         self.enabled = enabled
         self.position = position
@@ -4153,12 +4249,13 @@ class GetAgentCursorStateOutput:
         self.visual_state = visual_state
         self.motion = motion
         self.badge = badge
+        self.render_cadence = render_cadence
 
 
 
 
     def __str__(self):
-        return "GetAgentCursorStateOutput(session={}, enabled={}, position={}, theme={}, visual_state={}, motion={}, badge={})".format(self.session, self.enabled, self.position, self.theme, self.visual_state, self.motion, self.badge)
+        return "GetAgentCursorStateOutput(session={}, enabled={}, position={}, theme={}, visual_state={}, motion={}, badge={}, render_cadence={})".format(self.session, self.enabled, self.position, self.theme, self.visual_state, self.motion, self.badge, self.render_cadence)
     def __eq__(self, other):
         if self.session != other.session:
             return False
@@ -4174,6 +4271,8 @@ class GetAgentCursorStateOutput:
             return False
         if self.badge != other.badge:
             return False
+        if self.render_cadence != other.render_cadence:
+            return False
         return True
 
 class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffer):
@@ -4187,6 +4286,7 @@ class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffe
             visual_state=_UniffiFfiConverterTypeCursorVisualOutput.read(buf),
             motion=_UniffiFfiConverterTypeCursorMotionOutput.read(buf),
             badge=_UniffiFfiConverterOptionalTypeCursorBadgeOutput.read(buf),
+            render_cadence=_UniffiFfiConverterOptionalTypeRenderCadenceOutput.read(buf),
         )
 
     @staticmethod
@@ -4198,6 +4298,7 @@ class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffe
         _UniffiFfiConverterTypeCursorVisualOutput.check_lower(value.visual_state)
         _UniffiFfiConverterTypeCursorMotionOutput.check_lower(value.motion)
         _UniffiFfiConverterOptionalTypeCursorBadgeOutput.check_lower(value.badge)
+        _UniffiFfiConverterOptionalTypeRenderCadenceOutput.check_lower(value.render_cadence)
 
     @staticmethod
     def write(value, buf):
@@ -4208,6 +4309,7 @@ class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffe
         _UniffiFfiConverterTypeCursorVisualOutput.write(value.visual_state, buf)
         _UniffiFfiConverterTypeCursorMotionOutput.write(value.motion, buf)
         _UniffiFfiConverterOptionalTypeCursorBadgeOutput.write(value.badge, buf)
+        _UniffiFfiConverterOptionalTypeRenderCadenceOutput.write(value.render_cadence, buf)
 
 @dataclass
 class GetCursorPositionInput:
@@ -9059,6 +9161,7 @@ __all__ = [
     "EndSessionInput",
     "EndSessionOutput",
     "GetAgentCursorStateInput",
+    "RenderCadenceOutput",
     "GetAgentCursorStateOutput",
     "GetCursorPositionInput",
     "GetDesktopStateInput",

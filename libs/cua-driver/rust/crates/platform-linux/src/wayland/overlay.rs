@@ -138,6 +138,7 @@ pub fn ensure_started() -> bool {
         thread::Builder::new()
             .name("cua-overlay-wl".into())
             .spawn(move || {
+                let _cadence = cursor_overlay::render_cadence::ParkOnExit;
                 if let Err(e) = owner_thread(rx) {
                     tracing::warn!("cua-overlay-wl thread exited with error: {e}");
                 }
@@ -923,8 +924,19 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
     let mut last_tick = Instant::now();
     let mut frame_tick_needed = false;
     let mut startup_command = Some(first_command);
+    cursor_overlay::render_cadence::set_target(FRAME_INTERVAL);
     loop {
         state.arrivals.prune_cancelled();
+        // The same inputs `next_wait` uses to choose a frame wait. Parking
+        // here, after pruning, sees an arrival cancelled since the last tick.
+        if frame_tick_needed
+            || state.arrivals.pending()
+            || any_core_needs_frame_tick(&state.render.cursors)
+        {
+            cursor_overlay::render_cadence::note_wake();
+        } else {
+            cursor_overlay::render_cadence::note_park();
+        }
         let wait = next_wait(
             &state.render.cursors,
             frame_tick_needed || state.arrivals.pending(),
@@ -1058,7 +1070,9 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
         }
         let next_frame_tick_needed = any_core_needs_frame_tick(&state.render.cursors);
         if dirty || frame_tick_needed || next_frame_tick_needed {
-            redraw(&mut state, &shm, &qh)?;
+            if redraw(&mut state, &shm, &qh)? {
+                cursor_overlay::render_cadence::note_frame();
+            }
             // Flush the committed frame and dispatch wl_buffer.release before
             // parking. The buffer map remains authoritative until release, so
             // no mmap/fd can be reclaimed while the compositor still uses it.
@@ -1095,7 +1109,7 @@ enum WlWake {
 
 fn wait_for_work(rx: &Receiver<WlOverlayCmd>, wait: WlWait) -> WlWake {
     match wait {
-        WlWait::Frame => match rx.recv_timeout(Duration::from_millis(16)) {
+        WlWait::Frame => match rx.recv_timeout(FRAME_INTERVAL) {
             Ok(cmd) => WlWake::Command(cmd),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => WlWake::Timeout,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => WlWake::Disconnected,
@@ -1109,6 +1123,9 @@ fn wait_for_work(rx: &Receiver<WlOverlayCmd>, wait: WlWait) -> WlWake {
         }
     }
 }
+
+/// Active animation tick interval (~60 Hz).
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 const TOPOLOGY_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -1180,7 +1197,7 @@ fn redraw(
     state: &mut OverlayState,
     shm: &WlShm,
     qh: &QueueHandle<OverlayState>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let layouts: Vec<OutputLayout> = state
         .outputs
         .iter()
@@ -1214,12 +1231,13 @@ fn redraw(
         }
     }
 
+    let mut committed = false;
     for target in targets {
-        redraw_output(state, shm, qh, target, &layouts)?;
+        committed |= redraw_output(state, shm, qh, target, &layouts)?;
     }
 
     state.painted_outputs = selected;
-    Ok(())
+    Ok(committed)
 }
 
 fn redraw_output(
@@ -1228,13 +1246,13 @@ fn redraw_output(
     qh: &QueueHandle<OverlayState>,
     target: FrameTarget,
     layouts: &[OutputLayout],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let Some((surface, layout)) = state
         .outputs
         .get(&target.id)
         .and_then(|output| Some((output.surface.clone()?, output.layout(target.id)?)))
     else {
-        return Ok(());
+        return Ok(false);
     };
     let w = layout.width.max(1);
     let h = layout.height.max(1);
@@ -1388,7 +1406,7 @@ fn redraw_output(
     // An early return above leaves the output pending for the next plan.
     state.initialized_outputs.insert(target.id);
     pool.destroy();
-    Ok(())
+    Ok(true)
 }
 
 fn output_label(state: &OverlayState, id: u32) -> String {

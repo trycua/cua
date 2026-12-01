@@ -113,7 +113,7 @@ fn gnome_shell_on_session_bus() -> bool {
                 .enable_all()
                 .build()
                 .ok()?;
-            runtime.block_on(async {
+            let owned = runtime.block_on(async {
                 tokio::time::timeout(GNOME_SHELL_PROBE_TIMEOUT, async {
                     let bus = zbus::Connection::session().await.ok()?;
                     let dbus = zbus::fdo::DBusProxy::new(&bus).await.ok()?;
@@ -123,7 +123,11 @@ fn gnome_shell_on_session_bus() -> bool {
                 .await
                 .ok()
                 .flatten()
-            })
+            });
+            // A connect stuck on a full bus socket sits on the blocking pool,
+            // which a plain runtime drop would wait for past the timeout.
+            runtime.shutdown_background();
+            owned
         })
         .ok()
         .and_then(|thread| thread.join().ok())

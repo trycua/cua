@@ -1552,6 +1552,18 @@ fn type_text_blocking(
     is_terminal_target: bool,
     route: KeyboardRoute,
 ) -> anyhow::Result<TypeTextDelivery> {
+    // kitty takes background plain text as an AXValue write, which needs no
+    // key window, so it goes before the key-window scope below. Only a write
+    // AX refused outright continues to the key route.
+    if is_terminal_target
+        && !route.delivery_mode.is_foreground()
+        && crate::terminal::takes_ax_value_input(&bundle_id_of(pid), text)
+    {
+        let view = unsafe { kitty_text_view(pid, element_ptr_and_idx, route.window_id) };
+        if let KittyDelivery::Ax(outcome) = kitty_delivery(view.as_ref(), text) {
+            return Ok(TypeTextDelivery::Typed(outcome));
+        }
+    }
     // A window-addressed background insert first makes that window the app's
     // key window, proven by re-reading the app's focused window, BEFORE the
     // focused element is read or any key is posted. Unconfirmed: refuse
@@ -1606,17 +1618,25 @@ fn type_text_in_key_window(
     // An unreadable value is not evidence that the field is empty — and for a
     // window-addressed request it must come from the exact target window,
     // never a same-process sibling.
-    // A background terminal insert has no semantic AX rung, except kitty's
-    // AXValue write: when the exact-target decision restricted this request to
-    // semantic-only, there is nothing else safe to run, and an over-budget
-    // synthesis cannot start. Both refusals need no read of the target, so
-    // they come before any AX call.
-    let ax_value_input = is_terminal_target
-        && !delivery_mode.is_foreground()
-        && crate::terminal::takes_ax_value_input(&bundle_id_of(pid), text);
-    if is_terminal_target && !delivery_mode.is_foreground() && !ax_value_input {
-        if let Some(refusal) = terminal_key_refusal(&keyboard_policy, text, delay_ms) {
-            return Ok(refusal);
+    // A background terminal insert has no semantic AX rung here (kitty's
+    // AXValue write already ran in `type_text_blocking`): when the
+    // exact-target decision restricted this request to semantic-only, there
+    // is nothing safe to run, and an over-budget synthesis cannot start. Both
+    // refusals need no read of the target, so they come before any AX call.
+    if is_terminal_target && !delivery_mode.is_foreground() {
+        if let BackgroundKeyboardPolicy::SemanticOnly(refusal) = &keyboard_policy {
+            return Ok(TypeTextDelivery::Refused(refusal.clone()));
+        }
+        if let Some(refusal) = synthesis_preflight(
+            TextDeliveryRoute::UnicodeSynthesis,
+            text.chars().count(),
+            delay_ms,
+        ) {
+            return Ok(TypeTextDelivery::SynthesisRefused {
+                path: PATH_KEY_EVENTS,
+                refusal,
+                ax_attempt: AxAttempt::NotAttempted,
+            });
         }
     }
     let before = read_axvalue_bound(pid, element_ptr_and_idx, window_id);
@@ -1802,17 +1822,6 @@ fn type_text_in_key_window(
             delivered_chars,
             verified,
         }));
-    }
-
-    // --- Background rung 0: kitty takes the text as an AXValue write. ---
-    if ax_value_input {
-        let view = unsafe { kitty_text_view(pid, element_ptr_and_idx, window_id) };
-        if let KittyDelivery::Ax(outcome) = kitty_delivery(view.as_ref(), text) {
-            return Ok(TypeTextDelivery::Typed(outcome));
-        }
-        if let Some(refusal) = terminal_key_refusal(&keyboard_policy, text, delay_ms) {
-            return Ok(refusal);
-        }
     }
 
     // --- Background rung 0: terminal emulator → CGEvent only (AX is dropped). ---
@@ -2089,29 +2098,6 @@ fn type_text_in_key_window(
     }))
 }
 
-/// The refusals a background key insert into a terminal needs before any key
-/// is posted: a semantic-only restriction, or a text over the synthesis
-/// budget.
-fn terminal_key_refusal(
-    keyboard_policy: &BackgroundKeyboardPolicy,
-    text: &str,
-    delay_ms: u64,
-) -> Option<TypeTextDelivery> {
-    if let BackgroundKeyboardPolicy::SemanticOnly(refusal) = keyboard_policy {
-        return Some(TypeTextDelivery::Refused(refusal.clone()));
-    }
-    synthesis_preflight(
-        TextDeliveryRoute::UnicodeSynthesis,
-        text.chars().count(),
-        delay_ms,
-    )
-    .map(|refusal| TypeTextDelivery::SynthesisRefused {
-        path: PATH_KEY_EVENTS,
-        refusal,
-        ax_attempt: AxAttempt::NotAttempted,
-    })
-}
-
 /// The text view an `AXValue` insert writes to.
 trait AxTextView {
     fn value(&self) -> Option<String>;
@@ -2163,6 +2149,16 @@ fn kitty_delivery(view: Option<&impl AxTextView>, text: &str) -> KittyDelivery {
     let err = view.set_value(text);
     if ax_value_write_refused(err) {
         return KittyDelivery::Keys;
+    }
+    if err != crate::ax::bindings::kAXErrorSuccess {
+        // A read-back after an indeterminate error cannot be tied to this
+        // write: kitty gaining focus can expose a line that held the text.
+        return KittyDelivery::Ax(TypeTextOutcome {
+            detail: " via AXValue (kitty did not confirm the write)".to_string(),
+            path: PATH_AX,
+            verified: false,
+            delivered_chars: None,
+        });
     }
     let deadline = std::time::Instant::now() + AX_VALUE_ECHO_TIMEOUT;
     let landed = loop {
@@ -2223,9 +2219,12 @@ unsafe fn kitty_text_view(
             owns: false,
         });
     }
-    let Some(window_id) = window_id else {
-        return focused_element_of_pid(pid).map(owned);
-    };
+    if window_id.is_none() {
+        if let Some(element) = focused_element_of_pid(pid) {
+            return Some(owned(element));
+        }
+    }
+    let window_id = window_id.or_else(|| app_window_id(pid))?;
     let is_text_area = |element: AXUIElementRef| {
         copy_string_attr(element, "AXRole").as_deref() == Some("AXTextArea")
     };
@@ -2255,6 +2254,24 @@ unsafe fn kitty_text_view(
         CFRelease(window as _);
     }
     found.map(owned)
+}
+
+/// `pid`'s focused window, else its main window: an app that is not active
+/// reports no focused element but still names these windows.
+unsafe fn app_window_id(pid: i32) -> Option<u32> {
+    use crate::ax::bindings::{ax_get_window_id, copy_element_attr, AXUIElementCreateApplication};
+
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        return None;
+    }
+    let window = copy_element_attr(app, "AXFocusedWindow")
+        .or_else(|| copy_element_attr(app, "AXMainWindow"));
+    CFRelease(app as _);
+    let window = window?;
+    let window_id = ax_get_window_id(window);
+    CFRelease(window as _);
+    window_id
 }
 
 /// Whether a focused element takes typed text: a text role, or any element
@@ -2429,16 +2446,18 @@ fn no_focused_text_input_refusal(
 
 #[cfg(test)]
 mod tests {
-    /// A kitty text view whose `AXValue` writes return `err` and leave the
-    /// value blank, as an unfocused kitty reads.
+    /// A kitty text view whose `AXValue` writes return `err`. It reads blank,
+    /// as an unfocused kitty does, and reads `after` once written to.
     struct FakeView {
         err: crate::ax::bindings::AXError,
+        after: &'static str,
         writes: std::cell::Cell<usize>,
     }
 
     impl super::AxTextView for FakeView {
         fn value(&self) -> Option<String> {
-            Some(String::new())
+            let written = self.writes.get() > 0;
+            Some(if written { self.after } else { "" }.to_string())
         }
 
         fn set_value(&self, _: &str) -> crate::ax::bindings::AXError {
@@ -2450,7 +2469,36 @@ mod tests {
     fn fake(err: crate::ax::bindings::AXError) -> FakeView {
         FakeView {
             err,
+            after: "",
             writes: Default::default(),
+        }
+    }
+
+    /// A write AX completed is verified once kitty shows the text. After an
+    /// indeterminate error the same read-back proves nothing: kitty gaining
+    /// focus can expose a line that already held the text.
+    #[test]
+    fn only_a_completed_kitty_write_is_verified_from_its_read_back() {
+        use super::{kitty_delivery, KittyDelivery};
+        use crate::ax::bindings::{kAXErrorFailure, kAXErrorSuccess};
+        const CANNOT_COMPLETE: crate::ax::bindings::AXError = -25204;
+        let shown = |err| FakeView {
+            after: "❯ git status",
+            ..fake(err)
+        };
+        let view = shown(kAXErrorSuccess);
+        let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
+            panic!("a completed write fell back to keys");
+        };
+        assert!(outcome.verified);
+        assert_eq!(outcome.delivered_chars, Some(10));
+        for err in [CANNOT_COMPLETE, kAXErrorFailure] {
+            let view = shown(err);
+            let KittyDelivery::Ax(outcome) = kitty_delivery(Some(&view), "git status") else {
+                panic!("error {err} fell back to keys");
+            };
+            assert!(!outcome.verified, "error {err}");
+            assert_eq!(outcome.delivered_chars, None, "error {err}");
         }
     }
 

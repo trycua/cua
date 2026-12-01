@@ -851,9 +851,7 @@ pub fn observed_token_bounds(
     let object = token.object()?;
     let in_web_content = token.observed.in_web_content;
     match origin {
-        Some(origin) => {
-            native::element_bounds_ref_at_origin(object, pid, xid, in_web_content, origin)
-        }
+        Some(origin) => native::element_bounds_ref_at_origin(object, in_web_content, origin),
         None => native::element_bounds_ref(object, pid, xid, in_web_content),
     }
 }

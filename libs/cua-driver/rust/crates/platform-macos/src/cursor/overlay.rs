@@ -489,13 +489,40 @@ fn win_ptrs(surfaces: &[DisplaySurface]) -> Vec<usize> {
     surfaces.iter().map(|s| s.win_ptr).collect()
 }
 
-/// Whether a visible cursor sits on one of these displays, so showing the
-/// overlay for it puts pixels on screen.
+/// Whether this cursor alone puts pixels on one of these displays, so
+/// showing the overlay for it is visible. The tip is offset from the anchor,
+/// so a cursor can paint on a display its anchor is just outside of.
 fn cursor_paints_on_a_display(
     state: &RenderState,
     mut displays: impl Iterator<Item = ScreenFrame>,
 ) -> bool {
-    cursor_is_externally_visible(state) && displays.any(|frame| contains(frame, state.core.pos))
+    if !cursor_is_externally_visible(state) {
+        return false;
+    }
+    let (x, y) = state.core.pos;
+    displays.any(|frame| {
+        let left = (x - CURSOR_TILE_MARGIN).max(frame.x).floor();
+        let top = (y - CURSOR_TILE_MARGIN).max(frame.y).floor();
+        let right = (x + CURSOR_TILE_MARGIN).min(frame.x + frame.width).ceil();
+        let bottom = (y + CURSOR_TILE_MARGIN).min(frame.y + frame.height).ceil();
+        if right <= left || bottom <= top {
+            return false;
+        }
+        let Some(mut pm) = tiny_skia::Pixmap::new((right - left) as u32, (bottom - top) as u32)
+        else {
+            return false;
+        };
+        cursor_overlay::render_state::paint_cursor_with_badge(
+            &mut pm,
+            &state.core,
+            left,
+            top,
+            None,
+            1.0,
+            contains(frame, state.core.pos),
+        );
+        pm.pixels().iter().any(|pixel| pixel.alpha() > 0)
+    })
 }
 
 /// The first painting cursor the overlay can be shown for: one pinned to a
@@ -2390,6 +2417,34 @@ mod tests {
         assert!(!cursor_paints_on_a_display(
             &map.cursors["sessA"],
             [main, left].into_iter()
+        ));
+    }
+
+    #[test]
+    fn a_cursor_anchored_just_off_a_display_still_counts_when_it_paints_there() {
+        let main = ScreenFrame::new(0.0, 0.0, 400.0, 300.0);
+        let mut map = empty_map();
+        placed(&mut map, "sessA");
+        let mut paints_from_outside = false;
+        for d in 1..CURSOR_TILE_MARGIN as i32 {
+            let d = f64::from(d);
+            for pos in [
+                (-d, 150.0),
+                (400.0 + d, 150.0),
+                (150.0, -d),
+                (150.0, 300.0 + d),
+            ] {
+                map.cursors.get_mut("sessA").unwrap().core.pos = pos;
+                let state = &map.cursors["sessA"];
+                assert!(!contains(main, pos));
+                paints_from_outside |= cursor_paints_on_a_display(state, [main].into_iter());
+            }
+        }
+        assert!(paints_from_outside);
+        map.cursors.get_mut("sessA").unwrap().core.pos = (-2000.0, 150.0);
+        assert!(!cursor_paints_on_a_display(
+            &map.cursors["sessA"],
+            [main].into_iter()
         ));
     }
 

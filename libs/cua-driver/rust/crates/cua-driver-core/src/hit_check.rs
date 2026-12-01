@@ -30,7 +30,8 @@ pub fn verify_hit_schema() -> Value {
             element's centre, and post one left pixel click there only when the hit element is the \
             target or inside it. Otherwise nothing is sent and the click is refused with \
             hit_mismatch, hit_check_unavailable or foreground_unavailable. Valid with the default \
-            press action, the left button, no modifier and no x/y. Default false."
+            press action, the left button, no modifier and no x/y; it is foreground delivery. \
+            Default false."
     })
 }
 
@@ -141,6 +142,17 @@ pub fn requested(args: &Value) -> Result<bool, ToolResult> {
             return Err(invalid("verify_hit is valid only with no modifier."));
         }
     }
+    if let Some(mode) = present(args, "delivery_mode") {
+        if !mode
+            .as_str()
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("foreground"))
+        {
+            return Err(invalid(
+                "verify_hit fronts the window, so it is foreground delivery: omit delivery_mode \
+                 or pass \"foreground\".",
+            ));
+        }
+    }
     if let Some(count) = present(args, "count") {
         if !count.as_u64().is_some_and(|count| count >= 1) {
             return Err(invalid("click.count must be at least 1."));
@@ -207,6 +219,19 @@ pub fn check<P: HitProbe>(
             ))
         }
     };
+    hit_at(probe, target, x, y)?;
+    Ok((x, y))
+}
+
+/// Hit-test one point: `Ok` only when the element there is the target or
+/// inside it. An adapter whose posting step moves the pointer first runs
+/// this again after the move, immediately before the button goes down.
+pub fn hit_at<P: HitProbe>(
+    probe: &mut P,
+    target: &P::Element,
+    x: f64,
+    y: f64,
+) -> Result<(), (HitRefusal, String)> {
     let hit = match probe.hit(x, y) {
         Ok(Some(hit)) => hit,
         Ok(None) => {
@@ -223,7 +248,7 @@ pub fn check<P: HitProbe>(
         }
     };
     match hits_target(probe, hit, target) {
-        Ok(true) => Ok((x, y)),
+        Ok(true) => Ok(()),
         Ok(false) => Err((
             HitRefusal::HitMismatch,
             format!("another element is at ({x:.0},{y:.0})"),
@@ -310,6 +335,19 @@ mod tests {
         };
         assert!(!hits_target(&mut probe, 100, &(deepest + 1)).unwrap());
         assert_eq!(probe.parent_reads, MAX_ANCESTORS);
+    }
+
+    #[test]
+    fn a_point_recheck_uses_the_same_walk() {
+        let mut probe = Fake {
+            hit: Some(Ok(Some(100))),
+            parents: chain(100, 2),
+            ..Fake::default()
+        };
+        assert_eq!(hit_at(&mut probe, &102, 3.0, 4.0), Ok(()));
+        let (refusal, detail) = hit_at(&mut probe, &7, 3.0, 4.0).unwrap_err();
+        assert_eq!(refusal, HitRefusal::HitMismatch);
+        assert!(detail.contains("(3,4)"), "{detail}");
     }
 
     #[test]
@@ -453,6 +491,7 @@ mod tests {
             json!({ "element_token": token, "button": "middle", "verify_hit": true }),
             json!({ "element_token": token, "modifier": ["cmd"], "verify_hit": true }),
             json!({ "element_token": token, "count": 0, "verify_hit": true }),
+            json!({ "element_token": token, "delivery_mode": "background", "verify_hit": true }),
         ] {
             let refused = requested(&args).expect_err(&args.to_string());
             assert_eq!(refused.is_error, Some(true));

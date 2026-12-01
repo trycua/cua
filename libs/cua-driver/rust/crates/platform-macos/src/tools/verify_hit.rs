@@ -199,19 +199,42 @@ fn run(
     let target = AxElement::borrowed(element.as_ptr() as AXUIElementRef);
     let mut checked: Option<Result<(f64, f64), (HitRefusal, String)>> = None;
     let fronted = crate::input::skylight::with_foreground_hid_activation(pid, window_id, || {
-        let verdict = hit_check::check(&mut probe, &target);
-        let point = verdict.as_ref().ok().copied();
-        checked = Some(verdict);
-        match point {
-            Some((x, y)) => crate::input::mouse::click_at_xy_desktop_with_modifiers(
-                prompt,
-                x,
-                y,
-                count,
-                "left",
-                &[],
-            ),
-            None => Ok(()),
+        // First check before anything moves: a refusal here leaves the
+        // pointer where it was.
+        let (x, y) = match hit_check::check(&mut probe, &target) {
+            Ok(point) => point,
+            Err(refusal) => {
+                checked = Some(Err(refusal));
+                return Ok(());
+            }
+        };
+        // The click warps the pointer and lets it settle, which can open a
+        // hover overlay at the point: check again right before the press.
+        let mut late: Option<(HitRefusal, String)> = None;
+        let posted =
+            crate::input::mouse::click_at_xy_desktop_after_check(prompt, x, y, count, &mut || {
+                match hit_check::hit_at(&mut probe, &target, x, y) {
+                    Ok(()) => Ok(()),
+                    Err(refusal) => {
+                        late = Some(refusal);
+                        Err(anyhow::anyhow!("the hit test before the press failed"))
+                    }
+                }
+            });
+        match late {
+            Some((refusal, detail)) => {
+                checked = Some(Err((
+                    refusal,
+                    format!(
+                        "{detail}; the pointer was moved to the point, but no click was posted"
+                    ),
+                )));
+                Ok(())
+            }
+            None => {
+                checked = Some(Ok((x, y)));
+                posted
+            }
         }
     });
     match (checked, fronted) {
@@ -261,6 +284,7 @@ pub(super) async fn click(
             .with_structured(serde_json::json!({
                 "path": "cgevent_hid",
                 "verify_hit": true,
+                "delivery_mode": "foreground",
                 "verified": false,
                 "effect": "unverifiable",
             }))
@@ -274,6 +298,8 @@ pub(super) async fn click(
             }))
         }
         Outcome::PostFailed(error) => crate::security_prompt::tool_result(&error)
-            .unwrap_or_else(|| ToolResult::error(format!("verify_hit click failed: {error}"))),
+            .unwrap_or_else(|| ToolResult::error(format!(
+                "verify_hit click failed after the hit test passed; input may have been sent: {error}"
+            ))),
     }
 }

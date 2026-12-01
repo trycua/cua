@@ -639,7 +639,7 @@
       "type": "integer"
      },
      "verify_hit": {
-      "description": "With element_token only: bring the element's window to the front, hit-test the element's centre, and post one left pixel click there only when the hit element is the target or inside it. Otherwise nothing is sent and the click is refused with hit_mismatch, hit_check_unavailable or foreground_unavailable. Valid with the default press action, the left button, no modifier and no x/y. Default false.",
+      "description": "With element_token only: bring the element's window to the front, hit-test the element's centre, and post one left pixel click there only when the hit element is the target or inside it. Otherwise nothing is sent and the click is refused with hit_mismatch, hit_check_unavailable or foreground_unavailable. Valid with the default press action, the left button, no modifier and no x/y; it is foreground delivery. Default false.",
       "type": "boolean"
      },
      "window_id": {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Exact-window certification for macOS `bring_to_front`.
+//! Exact-window certification for macOS `bring_to_front`, and for `click`
+//! `verify_hit` (#6031), which fronts the same exact window before its hit
+//! test.
 //!
 //! The assertions deliberately do not consume cua-driver's `list_windows` or
 //! internal verifier. System Events independently reports the frontmost process
@@ -31,6 +33,7 @@ use cua_driver_testkit::{harness_app, Driver, McpDriver};
 const MAIN_TITLE: &str = "CuaTestHarness AppKit";
 const SECONDARY_TITLE: &str = "CuaTestHarness AppKit Secondary";
 const OCCLUDER_TITLE: &str = "CuaTestHarness SwiftUI";
+const FLOATING_TITLE: &str = "CuaTestHarness AppKit Floating";
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
@@ -623,4 +626,174 @@ fn floating_panel_is_typed_nonordinary_without_focus_theft() {
         occluder.pid,
         "validation stole focus before refusing"
     );
+}
+
+/// Run one System Events script against `pid` and return its trimmed output.
+fn system_events(pid: u32, body: &str) -> String {
+    let script = format!(
+        "tell application \"System Events\" to tell (first process whose unix id is {pid})\n{body}\nend tell"
+    );
+    let output = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .expect("run System Events script");
+    assert!(
+        output.status.success(),
+        "System Events script failed: {}\n{script}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// The Increment button's screen rect `(x, y, w, h)` in top-left points, the
+/// space AX hit tests and System Events window positions share.
+fn increment_button_rect(pid: u32) -> (f64, f64, f64, f64) {
+    let raw = system_events(
+        pid,
+        &format!(
+            "repeat with e in (entire contents of window \"{MAIN_TITLE}\")\n\
+             try\n\
+             if role of e is \"AXButton\" and title of e is \"Increment\" then\n\
+             set p to position of e\n\
+             set s to size of e\n\
+             return ((item 1 of p) as text) & \",\" & ((item 2 of p) as text) & \",\" & ((item 1 of s) as text) & \",\" & ((item 2 of s) as text)\n\
+             end if\n\
+             end try\n\
+             end repeat"
+        ),
+    );
+    let parts: Vec<f64> = raw
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .collect();
+    assert_eq!(parts.len(), 4, "Increment button rect: {raw:?}");
+    (parts[0], parts[1], parts[2], parts[3])
+}
+
+fn move_window(pid: u32, title: &str, x: f64, y: f64) {
+    system_events(
+        pid,
+        &format!(
+            "set position of window \"{title}\" to {{{}, {}}}",
+            x.round() as i64,
+            y.round() as i64
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(250));
+}
+
+/// A fresh element_token for the main window's Increment button.
+fn increment_token(driver: &mut McpDriver, pid: u32, window_id: u32) -> String {
+    let state = driver.call(
+        "get_window_state",
+        serde_json::json!({"pid": pid, "window_id": window_id}),
+    );
+    assert!(!state.is_error(), "get_window_state: {}", state.raw);
+    state.structured()["elements"]
+        .as_array()
+        .expect("elements")
+        .iter()
+        .find(|element| element["role"] == "AXButton" && element["title"] == "Increment")
+        .and_then(|element| element["element_token"].as_str())
+        .unwrap_or_else(|| panic!("Increment token: {}", state.raw))
+        .to_owned()
+}
+
+/// Wait until the main window's counter label reads `counter=<expected>`.
+fn wait_for_counter(driver: &mut McpDriver, pid: u32, window_id: u32, expected: u32) {
+    let want = format!("counter={expected}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = driver.call(
+            "get_window_state",
+            serde_json::json!({"pid": pid, "window_id": window_id}),
+        );
+        if !state.is_error() && state.structured().to_string().contains(&want) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "counter never read {want}: {}",
+            state.raw
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// `click` `verify_hit` posts only where the hit test finds the element: a
+/// same-app floating panel over the button's centre (it stays above its
+/// parent once fronted) is refused with hit_mismatch and the button gets no
+/// click; with the panel moved aside the button is clicked; and another
+/// app's window over the button is not a refusal, because the window is
+/// fronted before the hit test.
+#[test]
+#[ignore]
+fn verify_hit_clicks_only_where_the_hit_test_finds_the_element() {
+    let mut driver = McpDriver::spawn_macos_daemon_proxy_named("macos-click-verify-hit")
+        .expect("start installed macOS daemon proxy");
+    let target = launch(&mut driver, Some("floating"));
+    let windows = wait_for_window_ids(&target, &["main", "floating"]);
+    let main = windows["main"];
+    activate_and_raise(target.pid, MAIN_TITLE);
+    let (bx, by, bw, bh) = increment_button_rect(target.pid);
+    let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
+
+    // Covered inside the app: the floating panel (320 x 140) over the centre.
+    move_window(target.pid, FLOATING_TITLE, cx - 160.0, cy - 70.0);
+    let token = increment_token(&mut driver, target.pid, main);
+    let refused = driver.call(
+        "click",
+        serde_json::json!({"element_token": token, "verify_hit": true}),
+    );
+    assert!(
+        refused.is_error(),
+        "covered click was not refused: {}",
+        refused.raw
+    );
+    assert_eq!(refused.structured()["status"], "refused", "{}", refused.raw);
+    assert_eq!(
+        refused.structured()["code"],
+        "hit_mismatch",
+        "{}",
+        refused.raw
+    );
+    wait_for_counter(&mut driver, target.pid, main, 0);
+
+    // Uncovered: the panel beside the button.
+    activate_and_raise(target.pid, MAIN_TITLE);
+    move_window(target.pid, FLOATING_TITLE, bx + bw + 60.0, cy - 70.0);
+    let token = increment_token(&mut driver, target.pid, main);
+    let clicked = driver.call(
+        "click",
+        serde_json::json!({"element_token": token, "verify_hit": true}),
+    );
+    assert!(
+        !clicked.is_error(),
+        "uncovered click refused: {}",
+        clicked.raw
+    );
+    assert_eq!(clicked.structured()["verify_hit"], true, "{}", clicked.raw);
+    wait_for_counter(&mut driver, target.pid, main, 1);
+
+    // Another app's window over the button: fronted first, then clicked.
+    let occluder = launch_occluder(&mut driver);
+    wait_for_ordinary_window(occluder.pid);
+    activate_and_raise(occluder.pid, OCCLUDER_TITLE);
+    move_window(occluder.pid, OCCLUDER_TITLE, cx - 100.0, cy - 60.0);
+    assert_eq!(
+        frontmost_pid(),
+        occluder.pid,
+        "precondition: occluder in front"
+    );
+    let token = increment_token(&mut driver, target.pid, main);
+    let clicked = driver.call(
+        "click",
+        serde_json::json!({"element_token": token, "verify_hit": true}),
+    );
+    assert!(
+        !clicked.is_error(),
+        "click behind another app was refused: {}",
+        clicked.raw
+    );
+    wait_for_counter(&mut driver, target.pid, main, 2);
 }

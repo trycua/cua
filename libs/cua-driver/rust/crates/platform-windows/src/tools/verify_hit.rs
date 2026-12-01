@@ -2,10 +2,11 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Windows side of `click` `verify_hit` (#6031): bring the element's window
-//! to the foreground, hit-test its centre with UIA `ElementFromPoint`, and
-//! send the foreground SendInput click there only when the hit element is
-//! the target or inside it (UIA `CompareElements` up the control view). The
-//! walk and the refusal mapping live in `cua_driver_core::hit_check`.
+//! to the foreground without injecting input, hit-test its centre with UIA
+//! `ElementFromPoint`, and send the foreground SendInput click there only
+//! when the hit element is the target or inside it (UIA `CompareElements` up
+//! the control view). The walk and the refusal mapping live in
+//! `cua_driver_core::hit_check`.
 
 use crate::uia::snapshot::RetainedElement;
 use cua_driver_core::hit_check::{self, HitProbe, HitRefusal};
@@ -19,6 +20,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 struct UiaProbe {
     uia: IUIAutomation,
@@ -133,7 +135,9 @@ fn run_in_com(hwnd: u64, element: &RetainedElement, count: usize) -> Outcome {
     let mut probe = UiaProbe { uia, walker };
 
     let window = HWND(hwnd as *mut _);
-    if !unsafe { crate::input::force_foreground_assisted(window) }.0 {
+    // AttachThreadInput activation only: the assisted variant can inject a
+    // key to earn the foreground, which would be input before the check.
+    if !unsafe { crate::input::force_foreground_attached(window) } {
         return Outcome::Refused(
             HitRefusal::ForegroundUnavailable,
             format!("Windows did not bring HWND 0x{hwnd:x} to the foreground"),
@@ -143,12 +147,18 @@ fn run_in_com(hwnd: u64, element: &RetainedElement, count: usize) -> Outcome {
         Ok((x, y)) => (x as i32, y as i32),
         Err((refusal, detail)) => return Outcome::Refused(refusal, detail),
     };
+    // The sender re-activates only when the window lost the foreground, and
+    // that activation may inject a key: refuse here instead.
+    if unsafe { GetForegroundWindow() } != window {
+        return Outcome::Refused(
+            HitRefusal::ForegroundUnavailable,
+            format!("HWND 0x{hwnd:x} lost the foreground before the click"),
+        );
+    }
+    // From here input may have been sent, so every failure is reported as
+    // one, never as "nothing was sent".
     match crate::input::send_click_synthesized_active_mods(hwnd, x, y, count, "left", &[]) {
         Ok(()) => Outcome::Clicked(x, y),
-        // The send re-checks the foreground and bails before any input.
-        Err(error) if error.to_string().starts_with("foreground_unavailable") => {
-            Outcome::Refused(HitRefusal::ForegroundUnavailable, error.to_string())
-        }
         Err(error) => Outcome::PostFailed(error),
     }
 }
@@ -161,8 +171,7 @@ pub(super) async fn click(
     element: RetainedElement,
     count: usize,
 ) -> ToolResult {
-    let prior_foreground =
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize };
+    let prior_foreground = unsafe { GetForegroundWindow().0 as usize };
     let outcome = tokio::task::spawn_blocking(move || run(hwnd, element, count)).await;
     tokio::spawn(super::impl_::restore_foreground_polling_best_effort(
         prior_foreground,
@@ -177,13 +186,14 @@ pub(super) async fn click(
         .with_structured(json!({
             "path": "pixel",
             "verify_hit": true,
+            "delivery_mode": "foreground",
             "verified": false,
             "effect": "unverifiable",
         })),
         Ok(Outcome::Refused(refusal, detail)) => hit_check::refusal(refusal, &detail),
-        Ok(Outcome::PostFailed(error)) => {
-            ToolResult::error(format!("verify_hit click failed: {error}"))
-        }
+        Ok(Outcome::PostFailed(error)) => ToolResult::error(format!(
+            "verify_hit click failed after the hit test passed; input may have been sent: {error}"
+        )),
         Err(error) => ToolResult::error(format!("Task error: {error}")),
     }
 }

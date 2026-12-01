@@ -309,6 +309,25 @@ fn uncovered_in(windows: &[WindowDescription], target: u32, own_pid: i32) -> Opt
         .then_some(bounds)
 }
 
+/// The front-most visible window of any layer containing screen point
+/// `(x, y)`, skipping the driver's own windows (the cursor overlay). A
+/// floating panel over the point is what a desktop click there would hit.
+pub(crate) fn topmost_window_at(x: f64, y: f64) -> Option<u32> {
+    topmost_in(&on_screen_descriptions(), x, y, std::process::id() as i32)
+}
+
+/// [`topmost_window_at`] over a front-to-back on-screen window list.
+fn topmost_in(windows: &[WindowDescription], x: f64, y: f64, own_pid: i32) -> Option<u32> {
+    windows
+        .iter()
+        .filter(|window| window.pid != own_pid && window.is_on_screen && window.alpha > 0.0)
+        .find(|window| {
+            let b = &window.bounds;
+            x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
+        })
+        .map(|window| window.window_id)
+}
+
 /// AppKit's theme-widget XPC service. While something holds a window-sharing
 /// capture on an app, macOS attaches a small indicator window to that app,
 /// and this service draws the indicator's only control in its own window on
@@ -1250,6 +1269,20 @@ mod tests {
             "a window behind the target does not cover it"
         );
         assert_eq!(uncovered_in(&[apart], 10, 7), None, "not on screen");
+    }
+
+    #[test]
+    fn the_topmost_window_at_a_point_counts_floating_layers() {
+        let panel = surface(20, 99, "", 3, 100., 50.);
+        let overlay = surface(30, 7, "", 25, 100., 50.);
+        let transparent = WindowDescription {
+            alpha: 0.0,
+            ..surface(22, 99, "", 0, 100., 50.)
+        };
+        let windows = [overlay, transparent, panel, chrome_main()];
+        assert_eq!(topmost_in(&windows, 150., 80., 7), Some(20));
+        assert_eq!(topmost_in(&windows, 150., 400., 7), Some(10));
+        assert_eq!(topmost_in(&windows, 5000., 5000., 7), None);
     }
 
     #[test]

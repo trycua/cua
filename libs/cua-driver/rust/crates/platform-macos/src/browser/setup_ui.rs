@@ -330,35 +330,42 @@ fn listener_state(exit_code: Option<i32>, listing: &str, errors: &str, port: u16
 }
 
 /// Bring the approved window in front, confirm it stayed there, resolve the
-/// screen point, click it, and hand the user's app back. Returns whether the
-/// foreground assist ran.
+/// screen point, click it, and hand the user's app back. `target` proves and
+/// locates the exact control; it runs again after the cursor warp settles,
+/// immediately before the mouse-down, and must give the same point. Returns
+/// whether the foreground assist ran.
 fn foreground_click(
     pid: i32,
     window_id: u32,
     lost_foreground: &'static str,
-    point: impl FnOnce() -> anyhow::Result<(f64, f64)>,
+    target: impl Fn() -> anyhow::Result<(f64, f64)>,
 ) -> anyhow::Result<bool> {
     crate::input::skylight::with_foreground_assist(pid, window_id, || {
         std::thread::sleep(Duration::from_millis(60));
-        let (x, y) = point()?;
-        // Checked after `point`, which may block, and again after the cursor
-        // warp settles, immediately before the mouse-down.
-        let approved_target = || {
+        let (x, y) = target()?;
+        // `target` may block, so the foreground and the window under the
+        // point are checked after it, each time.
+        let approved_target = |recheck: bool| {
+            if recheck {
+                let (again_x, again_y) = target()?;
+                if (again_x - x).abs() > 1.0 || (again_y - y).abs() > 1.0 {
+                    anyhow::bail!("the setup control moved before the click");
+                }
+            }
             if crate::apps::frontmost_pid() != Some(pid) {
                 anyhow::bail!(lost_foreground);
             }
-            let under = crate::tools::desktop_pointer_guard::window_under_point(x, y);
-            if under.map(|window| window.window_id) != Some(window_id) {
+            if crate::windows::topmost_window_at(x, y) != Some(window_id) {
                 anyhow::bail!("the click point was not over the approved browser window");
             }
             Ok(())
         };
-        approved_target()?;
+        approved_target(false)?;
         crate::input::mouse::click_at_xy_desktop_preserving_cursor(
             PromptInput::Refuse,
             x,
             y,
-            &approved_target,
+            &|| approved_target(true),
         )?;
         std::thread::sleep(Duration::from_millis(60));
         Ok(())

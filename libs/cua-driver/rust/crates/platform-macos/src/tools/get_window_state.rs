@@ -999,11 +999,20 @@ impl Tool for GetWindowStateTool {
             structured["on_current_space"] = serde_json::json!(false);
         }
         let chromium = chromium_browser_window(pid);
-        if let Some(note) = off_space_staleness_note(
-            on_current_space,
-            chromium,
-            on_current_space == Some(false) && !chromium && own_renderer_app(pid),
-        ) {
+        // The framework scan reads the app bundle from disk, which can sit on a
+        // slow volume: run it off the async worker, and drop the note when it
+        // does not finish within the request's `timeout_ms`.
+        let own_renderer = on_current_space == Some(false)
+            && !chromium
+            && matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms),
+                    tokio::task::spawn_blocking(move || own_renderer_app(pid)),
+                )
+                .await,
+                Ok(Ok(true))
+            );
+        if let Some(note) = off_space_staleness_note(on_current_space, chromium, own_renderer) {
             structured["off_space_staleness"] = serde_json::json!(note);
             content.push(Content::text(note));
         }

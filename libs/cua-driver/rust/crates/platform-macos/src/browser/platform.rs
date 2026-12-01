@@ -14,8 +14,7 @@ use cua_driver_core::browser::platform::{
     select_isolated_browser_executable, BrowserConsentOutcome, BrowserConsentRequest,
     BrowserForegroundWatch, BrowserPlatform, BrowserVisualAction, BrowserVisualActionKind,
     ExistingProfileSetupOutcome, ExistingProfileSetupRequest, IsolatedBrowserProcess,
-    PrepareAction, PrepareOutcome,
-    PrepareRequest,
+    PrepareAction, PrepareOutcome, PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -1006,8 +1005,6 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                         guard_stop.store(true, std::sync::atomic::Ordering::SeqCst);
                     });
                     drop(post_lease);
-                    let _ =
-                        restore_front_app_if_browser_front(i64::from(prior), i64::from(child_pid));
                 });
             }
         }
@@ -2537,15 +2534,17 @@ mod tests {
     }
 
     #[test]
-    fn spawn_isolated_browser_launches_child_and_stops_guard_on_exit() {
-        let platform = MacOsBrowserPlatform::default();
-        let cmd = std::process::Command::new("/usr/bin/true");
-        let mut proc = platform
-            .spawn_isolated_browser(cmd, std::path::Path::new("/tmp"))
-            .expect("spawn /usr/bin/true");
-        assert!(proc.id() > 0);
-        let status = proc.wait().expect("wait on /usr/bin/true");
-        assert!(status.success());
+    fn guarded_isolated_child_stops_the_launch_guard_once_the_child_exits() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut child = GuardedIsolatedBrowserChild {
+            child: std::process::Command::new("/usr/bin/true")
+                .spawn()
+                .expect("spawn /usr/bin/true"),
+            stop: Arc::clone(&stop),
+        };
+        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(child.wait().expect("wait on /usr/bin/true").success());
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

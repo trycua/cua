@@ -17,12 +17,12 @@
       "variant": "container",
       "summary": "Linux desktop with cua-spacesd and Chromium. Starts in seconds.",
       "spacesd": true,
-      "digest": "sha256:d0f845852b717aca5f3692fbe244e724500847f22400f2f672c505623ed542bf",
+      "digest": "sha256:b5f4912eb32839b2bd86bb37dc8c601e06b6dac0e11888ce7882dae0cec18eed",
       "sizes": {
-        "digest": "sha256:d0f845852b717aca5f3692fbe244e724500847f22400f2f672c505623ed542bf",
+        "digest": "sha256:b5f4912eb32839b2bd86bb37dc8c601e06b6dac0e11888ce7882dae0cec18eed",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:6feb7823caf090e7578cafb7c751cdb422a9682e58d32826e681b63acfa5678c", "download": 1268348098, "unpacked": 3202288640, "disk": 3202288640 },
-          { "arch": "arm64", "manifest": "sha256:d5fff2a84add98807a45c28c8d38ae2528991990515cbcc2a99e16a04a0a5103", "download": 1198685387, "unpacked": 3078240768, "disk": 3078240768 }
+          { "arch": "amd64", "manifest": "sha256:9aeed48311de873c0eec0f9e3cc7d38f54578b0f3a9b2666cef227b83382ab5b", "download": 1400706377, "unpacked": 3432756224, "disk": 3432756224 },
+          { "arch": "arm64", "manifest": "sha256:73eeb84f6938d5aa105c860c741cc93c2edc3711ea2a28850f4ca3356cfef84b", "download": 1326181369, "unpacked": 3289853440, "disk": 3289853440 }
         ]
       },
       "browsers": ["chromium", "firefox"],
@@ -43,12 +43,12 @@
       "variant": "vm",
       "summary": "The same Linux desktop as a full VM. Lowest input latency.",
       "spacesd": true,
-      "digest": "sha256:6b0c8c9a9e7f8cf8b04692371932f1cd06fa7b4aff2f5a5c54d3b7b9d00d60ff",
+      "digest": "sha256:62ff2017915420bbc5776ad00032ba93ed663dc14f20d4c8c4c5abacde3057e7",
       "sizes": {
-        "digest": "sha256:6b0c8c9a9e7f8cf8b04692371932f1cd06fa7b4aff2f5a5c54d3b7b9d00d60ff",
+        "digest": "sha256:62ff2017915420bbc5776ad00032ba93ed663dc14f20d4c8c4c5abacde3057e7",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:8d6e7b0ac1406be587d0c1b46c57df7c0faebd6c400e849f932bb0a154def09d", "download": 1300230910, "unpacked": 1314258944, "disk": 21474836480 },
-          { "arch": "arm64", "manifest": "sha256:3d7cc57b551546a25ff203a0adaf43fb7c9c89a054f6c4f7d47162615880c7ab", "download": 1245437124, "unpacked": 1260388352, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:97f4c06246d4f620c8ef88111f1610249775e6cc79dd1e140a7146eee96a46e1", "download": 1389449232, "unpacked": 1403912192, "disk": 21474836480 },
+          { "arch": "arm64", "manifest": "sha256:c2e17300caf0ea579590c69fa824f1cd9f1ff88eadb60ac57e4b523bb2c54a59", "download": 1328853327, "unpacked": 1343684608, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium", "firefox"],
@@ -67,14 +67,14 @@
       "distro": { "id": "ubuntu", "name": "Ubuntu 24.04" },
       "tier": "slim",
       "variant": "container",
-      "summary": "The minimal Linux desktop: cua-spacesd and Chromium, no dev tooling. What CI and benchmarks run.",
+      "summary": "The minimal Linux desktop: cua-spacesd, the cua CLI and Chromium, no dev tooling. What CI and benchmarks run, and the home of an agent that makes child Spaces.",
       "spacesd": true,
-      "digest": "sha256:5f45887ef1db1c5dd35dabf5482bfad58986f0fa37115c7ad52d14f7d1452291",
+      "digest": "sha256:24cd5e582ad99f976abc3d54904409fec7a58042f264b257918cfd9db1218194",
       "sizes": {
-        "digest": "sha256:5f45887ef1db1c5dd35dabf5482bfad58986f0fa37115c7ad52d14f7d1452291",
+        "digest": "sha256:24cd5e582ad99f976abc3d54904409fec7a58042f264b257918cfd9db1218194",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:8e4ae644f8bdee13c190b9f8edc04c64bae92feba3ce179f546ec51acceaeb31", "download": 489929961, "unpacked": 1218041856, "disk": 1218041856 },
-          { "arch": "arm64", "manifest": "sha256:1da87b5224c876785148a7dcf6005630ca0450c70cafdf83559e48835f91cc11", "download": 489385666, "unpacked": 1261775872, "disk": 1261775872 }
+          { "arch": "amd64", "manifest": "sha256:c7c8f08d020f981b8e0c9718a3a8d16dcae3b490762d5f64fc9cf4d2c27ffe08", "download": 603535448, "unpacked": 1443102208, "disk": 1443102208 },
+          { "arch": "arm64", "manifest": "sha256:5996e9ac047373f68ff6625462ef37889c7780c45301c3ed75a3d0adb133aa6b", "download": 597242922, "unpacked": 1467336192, "disk": 1467336192 }
         ]
       },
       "browsers": ["chromium"],
@@ -93,14 +93,14 @@
       "distro": { "id": "ubuntu", "name": "Ubuntu 24.04" },
       "tier": "slim",
       "variant": "vm",
-      "summary": "The minimal Linux desktop as a full VM.",
+      "summary": "The minimal Linux desktop, with the cua CLI, as a full VM.",
       "spacesd": true,
-      "digest": "sha256:ea74e249f33667c601d9de0cb34ad385750314185e2e84a33ce8efdeaf2c608d",
+      "digest": "sha256:61a6e4289f567d763ac8330406a2cf68c9d032e3001634cc5944bcaefaeb2856",
       "sizes": {
-        "digest": "sha256:ea74e249f33667c601d9de0cb34ad385750314185e2e84a33ce8efdeaf2c608d",
+        "digest": "sha256:61a6e4289f567d763ac8330406a2cf68c9d032e3001634cc5944bcaefaeb2856",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:299c692ab5e4a6697e5633ffd63057857e78298d79c083da5eef93e2cfdf6bb5", "download": 554298569, "unpacked": 561709056, "disk": 21474836480 },
-          { "arch": "arm64", "manifest": "sha256:6ed8033b28d7f7acea2f7bcf222f4290423cc7e46e7c3efd0218ac6f77e7f1a7", "download": 564703492, "unpacked": 572522496, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:e94648f021c594df54908422199cfa00acd58ebdc4b9f41cc1ae0bfe1f339083", "download": 642372583, "unpacked": 650182656, "disk": 21474836480 },
+          { "arch": "arm64", "manifest": "sha256:123c5d1a436d86c57e6abf38cfcb49c67d6d02b6107096d8ef38c1a76a7633b0", "download": 646529215, "unpacked": 654639104, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium"],
@@ -112,6 +112,40 @@
       "guide": "/cua-sdk/guides/local-runtimes"
     },
     {
+      "ref": "ghcr.io/trycua/linux:24.04-docker-disk",
+      "group": "canonical",
+      "os": "linux",
+      "name": "Ubuntu 24.04 Docker VM",
+      "distro": { "id": "ubuntu", "name": "Ubuntu 24.04" },
+      "tier": "docker",
+      "variant": "vm",
+      "summary": "The slim Linux desktop plus the Docker engine, as a VM: dockerd and containerd start at boot, overlay and br_netfilter are loaded, iptables works. For Docker Compose stacks; bake one with `cua sb bake` and fork it.",
+      "spacesd": true,
+      "browsers": ["chromium"],
+      "arch": ["amd64", "arm64"],
+      "local": "qemu",
+      "cloud": "kubevirt",
+      "published": false,
+      "sdk": "Image.linux(tier=\"docker\")",
+      "guide": "/cua-sdk/guides/docker-vm"
+    },
+    {
+      "ref": "ghcr.io/trycua/linux:24.04-docker",
+      "group": "canonical",
+      "os": "linux",
+      "name": "Ubuntu 24.04 Docker (rootfs)",
+      "distro": { "id": "ubuntu", "name": "Ubuntu 24.04" },
+      "tier": "docker",
+      "variant": "container",
+      "summary": "The docker tier's container rootfs, which the VM disk is built from. A container cannot run dockerd: use 24.04-docker-disk.",
+      "spacesd": true,
+      "browsers": ["chromium"],
+      "arch": ["amd64", "arm64"],
+      "local": "container",
+      "cloud": "gvisor",
+      "published": false
+    },
+    {
       "ref": "ghcr.io/trycua/windows:2022",
       "group": "canonical",
       "os": "windows",
@@ -121,11 +155,11 @@
       "variant": "vm",
       "summary": "Windows VM with cua-spacesd and cua-driver.",
       "spacesd": true,
-      "digest": "sha256:c0428af3841060367e5c30ec1970c1402fd15bc1797b66daf4f657c8407a1b94",
+      "digest": "sha256:9bfe5f33f164786da25bf0afef7f23b876b53f849646dc7339739cff534a3507",
       "sizes": {
-        "digest": "sha256:c0428af3841060367e5c30ec1970c1402fd15bc1797b66daf4f657c8407a1b94",
+        "digest": "sha256:9bfe5f33f164786da25bf0afef7f23b876b53f849646dc7339739cff534a3507",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:d3e2efb224aa90aeebfd7ade33c3febc6e6a81a56e782613f432fa4721e6fc39", "download": 6898178694, "unpacked": 6965755904, "disk": 68719476736 }
+          { "arch": "amd64", "manifest": "sha256:e2e677b508e593a8da07f742f075c3207f481a88e86ff7882f7b798db304f3f3", "download": 7077826989, "unpacked": 7145259008, "disk": 68719476736 }
         ]
       },
       "browsers": ["edge"],
@@ -146,11 +180,11 @@
       "variant": "vm",
       "summary": "The containerDisk the Windows VM boots. Resolved from windows:2022; not offered on its own.",
       "spacesd": true,
-      "digest": "sha256:677842cda9495cb677a6e6d424727eaea9908902e0e9310095ff21b8a8555fdf",
+      "digest": "sha256:0348baca4e959de049ef0a1ef738f2aa0dd124f21cab99ce9e73c29dea8792dc",
       "sizes": {
-        "digest": "sha256:677842cda9495cb677a6e6d424727eaea9908902e0e9310095ff21b8a8555fdf",
+        "digest": "sha256:0348baca4e959de049ef0a1ef738f2aa0dd124f21cab99ce9e73c29dea8792dc",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:d3e2efb224aa90aeebfd7ade33c3febc6e6a81a56e782613f432fa4721e6fc39", "download": 6898178694, "unpacked": 6965755904, "disk": 68719476736 }
+          { "arch": "amd64", "manifest": "sha256:e2e677b508e593a8da07f742f075c3207f481a88e86ff7882f7b798db304f3f3", "download": 7077826989, "unpacked": 7145259008, "disk": 68719476736 }
         ]
       },
       "browsers": ["edge"],
@@ -158,6 +192,78 @@
       "local": "qemu",
       "cloud": "kubevirt",
       "published": false
+    },
+    {
+      "ref": "ghcr.io/trycua/windows:11",
+      "group": "distro",
+      "os": "windows",
+      "name": "Windows 11",
+      "distro": { "id": "windows", "name": "Windows 11" },
+      "variant": "vm",
+      "summary": "Windows 11 built on this computer the first time you use it: the ISO is downloaded from Microsoft (or yours, --iso), installed unattended, then cua-spacesd. Later Spaces clone the result in seconds. On an Apple silicon Mac it is ARM64 Windows at full speed and runs x64 apps; it installs unactivated. On an x64 computer it is the 90-day evaluation.",
+      "spacesd": true,
+      "browsers": ["edge"],
+      "arch": ["amd64", "arm64"],
+      "local": "qemu",
+      "cloud": null,
+      "published": false,
+      "local_build": "windows-iso",
+      "sdk": "Image.windows(\"11\")",
+      "guide": "/cua-sdk/guides/local-runtimes"
+    },
+    {
+      "ref": "ghcr.io/trycua/windows:2025",
+      "group": "distro",
+      "os": "windows",
+      "name": "Windows Server 2025 Evaluation",
+      "distro": { "id": "windows", "name": "Windows Server 2025 Evaluation" },
+      "variant": "vm",
+      "summary": "Windows Server 2025 built on this computer the first time you use it, from Microsoft's evaluation ISO or your own (--iso). 180-day evaluation.",
+      "spacesd": true,
+      "browsers": ["edge"],
+      "arch": ["amd64"],
+      "local": "qemu",
+      "cloud": null,
+      "published": false,
+      "local_build": "windows-iso",
+      "sdk": "Image.windows(\"2025\")",
+      "guide": "/cua-sdk/guides/local-runtimes"
+    },
+    {
+      "ref": "ghcr.io/trycua/windows:2019",
+      "group": "distro",
+      "os": "windows",
+      "name": "Windows Server 2019 Evaluation",
+      "distro": { "id": "windows", "name": "Windows Server 2019 Evaluation" },
+      "variant": "vm",
+      "summary": "Windows Server 2019 built on this computer the first time you use it, from Microsoft's evaluation ISO or your own (--iso). 180-day evaluation.",
+      "spacesd": true,
+      "browsers": ["edge"],
+      "arch": ["amd64"],
+      "local": "qemu",
+      "cloud": null,
+      "published": false,
+      "local_build": "windows-iso",
+      "sdk": "Image.windows(\"2019\")",
+      "guide": "/cua-sdk/guides/local-runtimes"
+    },
+    {
+      "ref": "ghcr.io/trycua/windows:10",
+      "group": "distro",
+      "os": "windows",
+      "name": "Windows 10 Enterprise Evaluation",
+      "distro": { "id": "windows", "name": "Windows 10 Enterprise Evaluation" },
+      "variant": "vm",
+      "summary": "Windows 10 built on this computer the first time you use it, from Microsoft's evaluation ISO or your own (--iso). 90-day evaluation.",
+      "spacesd": true,
+      "browsers": ["edge"],
+      "arch": ["amd64"],
+      "local": "qemu",
+      "cloud": null,
+      "published": false,
+      "local_build": "windows-iso",
+      "sdk": "Image.windows(\"10\")",
+      "guide": "/cua-sdk/guides/local-runtimes"
     },
     {
       "ref": "ghcr.io/trycua/macos:26",
@@ -213,17 +319,18 @@
       "ref": "ghcr.io/trycua/macos:26-xcode",
       "group": "canonical",
       "os": "macos",
-      "name": "macOS Tahoe 26 with Xcode",
+      "name": "macOS Tahoe 26 with developer tools",
       "distro": { "id": "macos", "name": "macOS Tahoe 26" },
       "tier": "xcode",
       "variant": "vm",
-      "summary": "The default macOS image plus one pinned Xcode, its iOS simulator runtime and the Metal toolchain. Local only.",
+      "summary": "The macOS Space with developer tools: the default macOS image plus Xcode, its iOS Simulator runtime, Rust iOS targets, CocoaPods, XcodeGen and sccache. Xcode and the Simulator runtimes are Apple software under Apple's license, for use on Apple-branded hardware. Local only.",
       "spacesd": true,
       "browsers": ["safari", "chrome"],
       "arch": ["arm64"],
       "local": "lume",
       "cloud": null,
       "published": false,
+      "derived_from": "ghcr.io/trycua/macos:26",
       "sdk": "Image.macos(tier=\"xcode\")",
       "guide": "/lume/quickstart"
     },
@@ -261,11 +368,11 @@
       "variant": "vm",
       "summary": "Omarchy edge (Arch, Hyprland) VM with Omarchy's cua-driver and Hyprland input plugin, plus cua-spacesd.",
       "spacesd": true,
-      "digest": "sha256:728de6628c9dd92abdf21304f4d50ddf25ffc903b2d6b7b299f2437024d53811",
+      "digest": "sha256:e4cbace3181064ac86c6f2391bb5a1af8cdfe3aab44ed10bac60a1e0dac3e6fb",
       "sizes": {
-        "digest": "sha256:728de6628c9dd92abdf21304f4d50ddf25ffc903b2d6b7b299f2437024d53811",
+        "digest": "sha256:e4cbace3181064ac86c6f2391bb5a1af8cdfe3aab44ed10bac60a1e0dac3e6fb",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:eae2efc35adf5e9921f98d40d71bfe508783c2d8ee2ca3b57c450aa218457390", "download": 1789012697, "unpacked": 1807089664, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:93b4e91ffd2949fa387096afab3490ca5eb2e994931767adf5b39e978de9b00e", "download": 1887181250, "unpacked": 1905459200, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium"],
@@ -284,11 +391,11 @@
       "variant": "vm",
       "summary": "The containerDisk the Omarchy VM boots. Resolved from omarchy:edge; not offered on its own.",
       "spacesd": true,
-      "digest": "sha256:506a91044c8754157425d6a820bf7583f150d66a2b0aa1382702baac290cb6da",
+      "digest": "sha256:cd3c0c9650945037632ec65c5be34c7ed41243b63a3b4e9bba49754910ab619f",
       "sizes": {
-        "digest": "sha256:506a91044c8754157425d6a820bf7583f150d66a2b0aa1382702baac290cb6da",
+        "digest": "sha256:cd3c0c9650945037632ec65c5be34c7ed41243b63a3b4e9bba49754910ab619f",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:eae2efc35adf5e9921f98d40d71bfe508783c2d8ee2ca3b57c450aa218457390", "download": 1789012697, "unpacked": 1807089664, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:93b4e91ffd2949fa387096afab3490ca5eb2e994931767adf5b39e978de9b00e", "download": 1887181250, "unpacked": 1905459200, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium"],

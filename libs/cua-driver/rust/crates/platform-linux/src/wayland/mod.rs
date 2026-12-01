@@ -2229,29 +2229,49 @@ pub fn click(window_id: u64, at: AimedPoint, count: u32, button: u8) -> anyhow::
 /// readiness wait, re-enter the exact foreground guard *after* readiness so
 /// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
 /// the actual libei dispatch.
-#[cfg(feature = "portal-input")]
 pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
-    let (x, y) = at.point;
+    click_focused_aimed(|| Ok(at), count, button)
+}
+
+/// [`click_focused`] with the point resolved by `aim` immediately before each
+/// dispatch, including after the libei portal readiness wait inside the
+/// renewed foreground guard, so a check `aim` makes on the target's geometry
+/// covers the point actually sent.
+#[cfg(feature = "portal-input")]
+pub fn click_focused_aimed(
+    aim: impl Fn() -> anyhow::Result<AimedPoint>,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<()> {
+    let at = aim()?;
     with_libei_fallback(
         || click_vptr(None, at, count, button, None),
         || {
             libei_wait_pointer_ready()?;
+            let click = || {
+                let (x, y) = aim()?.point;
+                libei_click(x, y, count, button)
+            };
             if let Some((pid, window_id)) = current_foreground_target() {
                 return crate::interaction::with_target_foreground(
                     pid,
                     window_id,
                     crate::interaction::RestoreMode::RestorePrevious,
-                    || libei_click(x, y, count, button),
+                    click,
                 );
             }
-            libei_click(x, y, count, button)
+            click()
         },
     )
 }
 
 #[cfg(not(feature = "portal-input"))]
-pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
-    click_vptr(None, at, count, button, None)
+pub fn click_focused_aimed(
+    aim: impl Fn() -> anyhow::Result<AimedPoint>,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<()> {
+    click_vptr(None, aim()?, count, button, None)
 }
 
 /// The niri pointer space now, read on an attested connection, or `None`

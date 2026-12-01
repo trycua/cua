@@ -1562,16 +1562,19 @@ impl Tool for ClickTool {
                             || {
                                 // The point was checked against `frame`: a
                                 // window moved or resized since may put
-                                // another surface under it.
-                                let (_, now) = wayland_target_frame(pid, xid2)?;
-                                if now != frame {
-                                    anyhow::bail!(
-                                        "window {xid2} moved or resized before the element \
-                                         click; no pointer input was sent"
-                                    );
-                                }
-                                let at = (frame.0 + lx as i32, frame.1 + ly as i32).into();
-                                crate::wayland::click_focused(at, count as u32, button)
+                                // another surface under it. Rechecked right
+                                // before every dispatch.
+                                let aim = || -> anyhow::Result<AimedPoint> {
+                                    let (_, now) = wayland_target_frame(pid, xid2)?;
+                                    if now != frame {
+                                        anyhow::bail!(
+                                            "window {xid2} moved or resized before the \
+                                             element click; no pointer input was sent"
+                                        );
+                                    }
+                                    Ok((frame.0 + lx as i32, frame.1 + ly as i32).into())
+                                };
+                                crate::wayland::click_focused_aimed(aim, count as u32, button)
                             },
                         )?;
                         return Ok(PointerRoute::Wayland);

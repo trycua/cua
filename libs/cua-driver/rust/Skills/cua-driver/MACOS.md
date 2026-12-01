@@ -65,8 +65,8 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   activation intent and raises its window to be key. Even when
   delivered to a backgrounded pid via `hotkey`, the downstream app
   pulls focus. For an exactly bound Chromium page, use
-  `browser_navigate`; otherwise open a window of your own with
-  `launch_app` and `creates_new_application_instance: true`,
+  `browser_navigate`; otherwise, in Chrome, open a window of your own
+  with `launch_app` and `creates_new_application_instance: true`,
   `additional_arguments: ["--new-window", url]` (plus
   `--profile-directory=<profile>` for a specific profile), then diff
   `list_windows` before and after to find its window ID. Use the pid and
@@ -80,7 +80,8 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   the window re-renders the new tab's content, and the user sees their
   tabs flipping. The typed browser route can inspect and mutate a returned
   `tab_id` without driving this native shortcut. For unsupported browsers,
-  prefer a window of your own (opened as above) over visible tab switching.
+  prefer a window of your own over visible tab switching; the
+  `--new-window` route above is for Chrome only.
 
 Reading frontmost state is fine (`osascript -e 'tell application
 "System Events" to get name of first application process whose

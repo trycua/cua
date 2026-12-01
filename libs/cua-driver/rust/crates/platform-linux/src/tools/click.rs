@@ -1506,6 +1506,12 @@ impl Tool for ClickTool {
                 }
             }
 
+            // A native Wayland toplevel has no X11 window for the routes
+            // below, and its pointer route needs the window in front.
+            if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, true) {
+                return refusal;
+            }
+
             // The AX route was unavailable. Fall back to a real MPX pointer
             // click at the element (no focus steal), then to a target-addressed
             // X11 event for toolkits that accept it.
@@ -1525,6 +1531,24 @@ impl Tool for ClickTool {
                         );
                     }
                     let (xid2, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
+                    if crate::wayland::is_wayland() {
+                        if crate::wayland::is_inject_mode() {
+                            crate::wayland::inject_click(pid, xid2, lx, ly, count as u32, button)?;
+                            return Ok(PointerRoute::Wayland);
+                        }
+                        let aimed = crate::wayland::window_local_to_output(
+                            xid2,
+                            lx.round() as i32,
+                            ly.round() as i32,
+                        )?;
+                        crate::interaction::with_target_foreground(
+                            pid,
+                            xid2,
+                            crate::interaction::session_policy().click,
+                            || crate::wayland::click_focused(aimed, count as u32, button),
+                        )?;
+                        return Ok(PointerRoute::Wayland);
+                    }
                     // An explicit X11 foreground request needs the real XTest path
                     // even for a plain click. Some native widgets (notably GTK
                     // selectable rows) expose bounds but no AT-SPI Action and

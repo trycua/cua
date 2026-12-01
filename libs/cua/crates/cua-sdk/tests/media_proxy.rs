@@ -32,7 +32,7 @@ const TOKEN: &str = "media-proxy-token";
 fn media_websockets_use_environment_proxy() {
     let Ok(mode) = std::env::var(MODE) else {
         let mut failures = Vec::new();
-        for mode in ["bridge", "embedded", "refused", "bypass"] {
+        for mode in ["bridge", "embedded", "refused", "stalled", "bypass"] {
             let mut child = Command::new(std::env::current_exe().unwrap());
             child.args([
                 "--exact",
@@ -123,9 +123,19 @@ async fn read_line(socket: &mut TcpStream, end: &[u8]) -> Vec<u8> {
     head
 }
 
-/// An unauthenticated HTTP CONNECT proxy. With `refuse_media`, it closes a
-/// tunnel whose first request is the media WebSocket upgrade.
-fn start_proxy(listener: std::net::TcpListener, refuse_media: bool) -> Arc<Seen> {
+/// What the proxy does with a tunnel whose first request is the media
+/// WebSocket upgrade.
+#[derive(Clone, Copy, PartialEq)]
+enum OnMedia {
+    Forward,
+    /// Close the tunnel.
+    Close,
+    /// Keep the tunnel open and never answer.
+    Stall,
+}
+
+/// An unauthenticated HTTP CONNECT proxy.
+fn start_proxy(listener: std::net::TcpListener, on_media: OnMedia) -> Arc<Seen> {
     let seen = Arc::new(Seen::default());
     let listener = TcpListener::from_std(listener).unwrap();
     let log = seen.clone();
@@ -151,8 +161,14 @@ fn start_proxy(listener: std::net::TcpListener, refuse_media: bool) -> Arc<Seen>
                 let line = String::from_utf8_lossy(&first).trim_end().to_string();
                 let media = is_media(&line);
                 log.requests.lock().unwrap().push(line);
-                if refuse_media && media {
-                    return;
+                match on_media {
+                    OnMedia::Close if media => return,
+                    OnMedia::Stall if media => {
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                        drop(client);
+                        return;
+                    }
+                    _ => {}
                 }
                 origin.write_all(&first).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut origin).await;
@@ -222,7 +238,14 @@ fn direct(url: &str) -> SandboxCreateOptions {
 }
 
 async fn run_case(mode: &str, proxy: std::net::TcpListener) {
-    let seen = start_proxy(proxy, mode == "refused");
+    let seen = start_proxy(
+        proxy,
+        match mode {
+            "refused" => OnMedia::Close,
+            "stalled" => OnMedia::Stall,
+            _ => OnMedia::Forward,
+        },
+    );
     let env = fixtures::start_env(Some(TOKEN), None).await;
     let dirs = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(RuntimeConfig {
@@ -286,6 +309,7 @@ async fn run_case(mode: &str, proxy: std::net::TcpListener) {
         "{}",
         bridge.ws_url
     );
+    let started = std::time::Instant::now();
     let attached = MediaSession::attach_url(bridge.ws_url, vec![], sink.clone(), None).await;
     match mode {
         "bridge" => {
@@ -307,6 +331,22 @@ async fn run_case(mode: &str, proxy: std::net::TcpListener) {
                 matches!(&attached, Err(CuaError::Transport(_))),
                 "{:?}",
                 attached.as_ref().err()
+            );
+            assert_eq!(seen.media_tunnels(), 1);
+            assert_eq!(env.media.lock().unwrap().attaches, 0);
+        }
+        "stalled" => {
+            // A tunnel that accepts CONNECT and then never answers ends at
+            // the Space client's connect timeout, not never.
+            assert!(
+                matches!(&attached, Err(CuaError::Transport(_))),
+                "{:?}",
+                attached.as_ref().err()
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{:?}",
+                started.elapsed()
             );
             assert_eq!(seen.media_tunnels(), 1);
             assert_eq!(env.media.lock().unwrap().attaches, 0);

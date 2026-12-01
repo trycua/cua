@@ -217,9 +217,10 @@ pub type RoutedWebSocket = WebSocketStream<MaybeTlsStream<RoutedStream>>;
 /// Opens a `ws://` or `wss://` WebSocket the way RPC connects: through the
 /// `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` CONNECT proxy unless `NO_PROXY`
 /// excludes the host, with origin TLS verification, request headers and
-/// subprotocols unchanged. `connect_timeout` bounds TCP and CONNECT setup
-/// (callers pass [`crate::SpacesdClient::connect_timeout`]). A
-/// selected proxy that fails is an error, never a direct connection.
+/// subprotocols unchanged. `connect_timeout` bounds the whole setup: TCP,
+/// CONNECT, TLS and the WebSocket upgrade (callers pass
+/// [`crate::SpacesdClient::connect_timeout`]). A selected proxy that fails
+/// or stalls is an error, never a direct connection.
 pub async fn connect_websocket(
     request: tungstenite::handshake::client::Request,
     config: Option<WebSocketConfig>,
@@ -242,17 +243,29 @@ pub async fn connect_websocket(
         .build()
         .map_err(|_| tungstenite::Error::Url(UrlError::NoHostName))?;
     crate::transport::ensure_crypto_provider();
-    let io = ProxyConnector::new(connect_timeout, None)
-        .call(origin)
+    // One deadline for the whole setup: a proxy that answers CONNECT and then
+    // stalls the tunnel must not hold the caller forever.
+    let connect = async {
+        let io = ProxyConnector::new(connect_timeout, None)
+            .call(origin)
+            .await
+            .map_err(tungstenite::Error::Io)?;
+        tokio_tungstenite::client_async_tls_with_config(
+            request,
+            RoutedStream(TokioIo::new(io)),
+            config,
+            None,
+        )
         .await
-        .map_err(tungstenite::Error::Io)?;
-    tokio_tungstenite::client_async_tls_with_config(
-        request,
-        RoutedStream(TokioIo::new(io)),
-        config,
-        None,
-    )
-    .await
+    };
+    tokio::time::timeout(connect_timeout, connect)
+        .await
+        .map_err(|_| {
+            tungstenite::Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WebSocket setup timed out",
+            ))
+        })?
 }
 
 impl tokio::io::AsyncRead for RoutedStream {

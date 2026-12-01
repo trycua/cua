@@ -286,14 +286,11 @@ impl SpacesdClient {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_TUNNEL_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_TUNNEL_MESSAGE_BYTES));
-        // Same proxy routing as RPC; the outer deadline also covers TLS and the
-        // WebSocket handshake.
-        let connect = crate::connect_websocket(request, Some(config), options.connect_timeout);
-        match tokio::time::timeout(options.connect_timeout.max(Duration::from_secs(5)), connect)
-            .await
-        {
-            Ok(Ok((ws, _))) => Ok(ws),
-            Ok(Err(tungstenite::Error::Http(resp))) => {
+        // Same proxy routing as RPC; the deadline covers the whole setup.
+        let deadline = options.connect_timeout.max(Duration::from_secs(5));
+        match crate::connect_websocket(request, Some(config), deadline).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(tungstenite::Error::Http(resp)) => {
                 let status = resp.status();
                 let body = resp
                     .body()
@@ -316,8 +313,10 @@ impl SpacesdClient {
                     _ => Error::Transport(details.message),
                 })
             }
-            Ok(Err(e)) => Err(Error::Transport(format!("WebSocket {url}: {e}"))),
-            Err(_) => Err(Error::Transport(format!("WebSocket {url}: timed out"))),
+            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Err(Error::Transport(format!("WebSocket {url}: timed out")))
+            }
+            Err(e) => Err(Error::Transport(format!("WebSocket {url}: {e}"))),
         }
     }
 }

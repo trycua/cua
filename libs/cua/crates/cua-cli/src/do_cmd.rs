@@ -796,6 +796,21 @@ impl Run<'_> {
         )))
     }
 
+    /// A target that did not connect: says it is the selected `cua do`
+    /// target and how to pick another. An unselected direct sandbox
+    /// already says so; a sign-in error is not about the target.
+    fn unreachable(&self, e: CuaError) -> Exit {
+        if self.state.provider.is_none()
+            || matches!(
+                e,
+                CuaError::Unauthenticated(_) | CuaError::InvalidArgument(_)
+            )
+        {
+            return e.into();
+        }
+        Exit(1, format!("{e}\n   {}", unreachable_hint(&self.state.name)))
+    }
+
     async fn zoom_ref(&self, c: &Computer) -> Option<cua_spacesd_client::pb::WindowRef> {
         let name = self.state.zoom_window.as_ref()?;
         if let Some(id) = &self.state.zoom_window_id
@@ -871,7 +886,7 @@ impl Run<'_> {
     }
 
     async fn act(&mut self, action: DoAction, out: &mut dyn Write) -> Result<Option<String>, Exit> {
-        let c = self.computer().await?;
+        let c = self.computer().await.map_err(|e| self.unreachable(e))?;
         if action.needs_desktop() {
             // Input sent before the desktop session is up reports success
             // while reaching nothing: wait for it (one `Health` call when
@@ -1190,6 +1205,19 @@ impl Run<'_> {
             }
         }))
     }
+}
+
+/// How to leave a selected target that does not answer.
+fn unreachable_hint(name: &str) -> String {
+    let list = if crate::sandbox::relay_space_id(name).is_some() {
+        "List relay computers: cua spaces ls"
+    } else {
+        "List targets: cua do ls"
+    };
+    format!(
+        "{name} is the selected `cua do` target and may be offline. \
+         Switch to another: cua do switch <target>\n   {list}"
+    )
 }
 
 fn direct_name(url: &str) -> String {

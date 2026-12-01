@@ -18,7 +18,8 @@ use crate::{
 };
 
 /// A stand-in platform tool that records every call it receives and fails
-/// when asked to (`{"fail": true}`).
+/// when asked to (`{"fail": true}`, or `fail_message` with optional
+/// `fail_structured` content).
 struct Probe {
     def: ToolDef,
     calls: Arc<Mutex<Vec<Value>>>,
@@ -38,10 +39,22 @@ impl Tool for Probe {
             .unwrap()
             .push((self.def.name.clone(), crate::step_pacing::current()));
         if let Some(message) = args["fail_message"].as_str() {
-            return ToolResult::error(message.to_owned());
+            let result = ToolResult::error(message.to_owned());
+            return match args.get("fail_structured") {
+                Some(structured) => result.with_structured(structured.clone()),
+                None => result,
+            };
         }
         if args["fail"] == true {
             ToolResult::error(format!("{} refused: probe asked to fail", self.def.name))
+        } else if self.def.name == "move_cursor" {
+            // Its producers attach their own record; nothing guesses one.
+            ToolResult::text("move_cursor done").with_action_record(
+                crate::action_record::ActionExecutionRecord::cursor_move(
+                    crate::action_record::ActionTransport::AgentCursorOverlay,
+                    &args,
+                ),
+            )
         } else {
             ToolResult::text(format!("{} done", self.def.name))
         }
@@ -78,6 +91,7 @@ impl Harness {
                             "text": {"type": "string"},
                             "fail": {"type": "boolean"},
                             "fail_message": {"type": "string"},
+                            "fail_structured": {"type": "object"},
                             "element_token": {"type": "string"},
                             "value": {"type": "string"},
                             "key": {"type": "string"},
@@ -228,6 +242,27 @@ async fn a_one_step_batch_keeps_the_full_waits() {
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
     let pacings = harness.pacings.lock().unwrap().clone();
     assert_eq!(pacings, vec![("click".to_owned(), Single)]);
+}
+
+/// #5617: a step names a window id above 2^53 - 1 by the decimal string the
+/// MCP boundary emitted for it; the step and the end observation of that
+/// window both run against the exact `u64`.
+#[tokio::test]
+async fn a_decimal_string_window_id_in_a_step_addresses_the_exact_window() {
+    const ID: u64 = 8_150_598_731_930_175_945;
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "steps": [{"tool": "click", "args": {"pid": 46, "window_id": ID.to_string()}}],
+            "observe": {},
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.last("click")["window_id"].as_u64(), Some(ID));
+    assert_eq!(
+        harness.last("get_window_state")["window_id"].as_u64(),
+        Some(ID)
+    );
 }
 
 #[tokio::test]

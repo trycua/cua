@@ -42,10 +42,9 @@ use crate::browser_standard_user::{
     browser_launch_context, require_profile_writable, spawn_with_token, with_impersonation,
     BrowserLaunchContext,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, E_ACCESSDENIED, FILETIME, HWND, LPARAM, NO_ERROR,
-    RECT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, E_ACCESSDENIED, FILETIME, HWND, LPARAM, NO_ERROR, RECT,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
@@ -160,6 +159,12 @@ fn isolated_browser_candidates_from_roots(
             program_files_x86.to_owned(),
             "CN=Microsoft Corporation",
             "O=Microsoft Corporation",
+        ),
+        (
+            program_files.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            program_files.to_owned(),
+            "CN=Brave Software, Inc.",
+            "O=Brave Software, Inc.",
         ),
     ]
 }
@@ -647,6 +652,7 @@ fn trusted_windows_installation(
 fn isolated_browser_product_name(executable: &std::path::Path) -> &'static str {
     match browser_product(&executable.to_string_lossy()) {
         BrowserProduct::MicrosoftEdge => "Edge",
+        BrowserProduct::Brave => "Brave",
         _ => "Chrome",
     }
 }
@@ -1092,7 +1098,7 @@ fn physical_displays() -> Vec<PhysicalDisplay> {
     let mut displays: Vec<PhysicalDisplay> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(collect),
             LPARAM(&mut displays as *mut Vec<PhysicalDisplay> as isize),
@@ -1441,7 +1447,7 @@ fn windows_loopback_listeners(allowed_pids: &[u32]) -> Result<Vec<(u16, u32)>, B
     windows_loopback_listeners_with(allowed_pids, query_tcp_owner_table)
 }
 
-fn system_directory_path() -> Result<PathBuf, BrowserRefusal> {
+pub(crate) fn system_directory_path() -> Result<PathBuf, BrowserRefusal> {
     let mut buffer = [0u16; 32768];
     let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
     if length == 0 || length >= buffer.len() {
@@ -1982,6 +1988,10 @@ impl BrowserPlatform for WindowsBrowserPlatform {
             )
             .with_detail(serde_json::json!({ "candidates": diagnostics }))),
         }
+    }
+
+    fn managed_extension_policy(&self, executable: &str) -> Option<String> {
+        crate::browser_managed_policy::managed_extension_policy(executable)
     }
 
     fn spawn_isolated_browser(
@@ -2594,6 +2604,24 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         })
     }
 
+    async fn dismiss_abandoned_existing_profile_consent(
+        &self,
+        pid: i64,
+        window_id: u64,
+    ) -> Result<bool, BrowserRefusal> {
+        let Ok(pid) = u32::try_from(pid) else {
+            return Ok(false);
+        };
+        tokio::task::spawn_blocking(move || crate::browser_consent_ui::dismiss(pid, window_id))
+            .await
+            .unwrap_or_else(|join_error| {
+                Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    format!("could not close the abandoned browser consent prompt: {join_error}"),
+                ))
+            })
+    }
+
     async fn handle_existing_profile_consent(
         &self,
         request: BrowserConsentRequest,
@@ -2782,7 +2810,7 @@ mod tests {
             std::path::Path::new(r"D:\Apps"),
             std::path::Path::new(r"E:\Apps32"),
         );
-        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates.len(), 5);
         assert_eq!(
             candidates[0].0,
             PathBuf::from(r"D:\Apps\Google\Chrome\Application\chrome.exe")
@@ -2795,6 +2823,15 @@ mod tests {
             candidates[2].0,
             PathBuf::from(r"D:\Apps\Microsoft\Edge\Application\msedge.exe")
         );
+        assert_eq!(
+            candidates[4].0,
+            PathBuf::from(r"D:\Apps\BraveSoftware\Brave-Browser\Application\brave.exe")
+        );
+        assert_eq!(
+            (candidates[4].2, candidates[4].3),
+            ("CN=Brave Software, Inc.", "O=Brave Software, Inc.")
+        );
+        assert_eq!(isolated_browser_product_name(&candidates[4].0), "Brave");
     }
 
     #[test]
@@ -2829,6 +2866,12 @@ mod tests {
                 "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
                 "CN=Microsoft Corporation",
                 "O=Microsoft Corporation",
+            ),
+            (
+                // the comma in the name is quoted in Windows' rendering
+                r#"CN="Brave Software, Inc.", O="Brave Software, Inc.", L=San Francisco, S=California, C=US"#,
+                "CN=Brave Software, Inc.",
+                "O=Brave Software, Inc.",
             ),
         ] {
             let details = format!("Valid\r\n{subject}\r\n");

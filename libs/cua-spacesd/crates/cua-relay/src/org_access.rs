@@ -1858,14 +1858,22 @@ mod tests {
     }
 
     /// The first connect is refused (nothing listens), the API comes up
-    /// before the retry: the call succeeds and the retry is counted.
+    /// only once that failure has been counted as a retry: the call
+    /// succeeds and the retry is counted. The API is started by the retry
+    /// itself, not by a timer, so the test does not depend on how long the
+    /// OS takes to refuse a connection (Windows retries the SYN for about
+    /// 2 s before reporting "refused"; Linux and macOS refuse at once).
     #[tokio::test]
     async fn connect_error_then_success_is_retried() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         drop(l);
+        let o = Arc::new(org_for(&format!("http://{addr}"), 30, 60_000));
+        let watcher = o.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            while retries(&watcher) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             let l = tokio::net::TcpListener::bind(addr).await.unwrap();
             let app = axum::Router::new().route(
                 "/internal/v1/access",
@@ -1877,7 +1885,6 @@ mod tests {
             );
             axum::serve(l, app).await.unwrap();
         });
-        let o = org_for(&format!("http://{addr}"), 30, 60_000);
         let a = o.access("ada", "o1", "m1", None).await.unwrap();
         assert!(a.member);
         assert!(retries(&o) >= 1 && retries(&o) <= API_CONNECT_RETRIES as u64);

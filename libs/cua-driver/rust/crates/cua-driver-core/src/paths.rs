@@ -31,6 +31,11 @@ pub struct AppPaths {
     pub user_home: Option<PathBuf>,
     /// The product home, `<user_home>/.<namespace>`.
     pub home: Option<PathBuf>,
+    /// The package home the installers lay `packages/` and
+    /// `release-channel` into: `CUA_DRIVER_RS_HOME` when it is not empty,
+    /// else `.<namespace>` under `USERPROFILE` on Windows and `HOME`
+    /// elsewhere.
+    pub package_home: Option<PathBuf>,
     /// Per-user cache directory that holds the socket and pid file.
     pub cache_dir: PathBuf,
     /// Per-user state directory.
@@ -80,6 +85,7 @@ impl AppPaths {
             .unwrap_or_else(|| state_dir.clone())
             .join("computer-history");
         let skills_dir = skills_home(namespace, env).map(|home| home.join("skills"));
+        let package_home = package_home(namespace, env);
         Self {
             config_file: home.as_ref().map(|home| home.join("config.json")),
             telemetry_dir: env(TELEMETRY_HOME_OVERRIDE)
@@ -89,6 +95,7 @@ impl AppPaths {
             cache_dir: PathBuf::from(cache_dir),
             user_home,
             home,
+            package_home,
             state_dir,
             socket,
             pid_file,
@@ -198,6 +205,18 @@ fn skills_home(namespace: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Optio
         var_string(env, "USERPROFILE")
     } else {
         var_string(env, "HOME")
+    }?;
+    Some(PathBuf::from(user_home).join(format!(".{namespace}")))
+}
+
+fn package_home(namespace: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(home) = env(DRIVER_HOME_OVERRIDE).filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    let user_home = if cfg!(windows) {
+        env("USERPROFILE")
+    } else {
+        env("HOME")
     }?;
     Some(PathBuf::from(user_home).join(format!(".{namespace}")))
 }

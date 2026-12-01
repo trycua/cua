@@ -324,6 +324,7 @@ impl SelfActivationGuard {
                     &flag,
                     &seen,
                     crate::focus_arbiter::UndoWatch::arm(),
+                    true,
                 );
             }
         });
@@ -399,6 +400,7 @@ fn watch_self_activation(
     stop: &std::sync::atomic::AtomicBool,
     came_forward: &std::sync::atomic::AtomicBool,
     mut undo: crate::focus_arbiter::UndoWatch,
+    rearm: bool,
 ) {
     use crate::focus_arbiter::{Decision, UndoWatch};
     use std::sync::atomic::Ordering;
@@ -412,16 +414,21 @@ fn watch_self_activation(
         || user_key_window.is_some_and(|wid| crate::input::skylight::return_key_to(front, wid));
     let mut last_rekey = Instant::now();
     let mut last_order_check = Instant::now();
-    // The watch outlives single driver activations and user switches: once
-    // the driver or the user has put Chrome in front, it leaves Chrome alone
-    // until Chrome is no longer in front, then holds off briefly and re-arms.
+    // With `rearm`, the watch outlives single driver activations and user
+    // switches: once the driver or the user has put Chrome in front, it
+    // leaves Chrome alone until Chrome is no longer in front, then holds off
+    // briefly and re-arms. Without it, the first of those ends the watch.
+    let armed = |undo: &UndoWatch| !undo.has_left() && undo.epoch().is_current();
     let mut quiet_until = Instant::now();
     while !stop.load(Ordering::SeqCst) {
-        if (undo.has_left() || !undo.epoch().is_current())
-            && crate::input::skylight::front_process_pid() != Some(pid)
-        {
-            undo = UndoWatch::arm();
-            quiet_until = Instant::now() + Duration::from_millis(400);
+        if !armed(&undo) {
+            if !rearm {
+                return;
+            }
+            if crate::input::skylight::front_process_pid() != Some(pid) {
+                undo = UndoWatch::arm();
+                quiet_until = Instant::now() + Duration::from_millis(400);
+            }
         }
         let calm = !crate::input::skylight::foreground_turn_active()
             && !super::setup_ui::BACKGROUND_KEY_TURN.load(Ordering::SeqCst)
@@ -438,10 +445,14 @@ fn watch_self_activation(
                 }
                 last_rekey = Instant::now();
             } else if front_now == Some(front) {
-                if !above_before && last_order_check.elapsed() >= Duration::from_millis(20) && {
-                    last_order_check = Instant::now();
-                    crate::key_focus_guard::target_window_above_front(pid, front)
-                } {
+                if !above_before
+                    && last_order_check.elapsed() >= Duration::from_millis(20)
+                    && {
+                        last_order_check = Instant::now();
+                        crate::key_focus_guard::target_window_above_front(pid, front)
+                    }
+                    && armed(&undo)
+                {
                     // Chrome orders its window front a few ms after it
                     // activates itself.
                     came_forward.store(true, Ordering::SeqCst);
@@ -451,6 +462,7 @@ fn watch_self_activation(
                     }
                 } else if crate::input::skylight::key_focus_pid() != Some(front)
                     && last_rekey.elapsed() >= Duration::from_millis(30)
+                    && armed(&undo)
                 {
                     // In front again, but key status stayed with Chrome.
                     rekey();
@@ -1007,6 +1019,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                                 &guard_stop,
                                 &came_forward,
                                 watch,
+                                false,
                             )
                         });
                         while !guard_stop.load(std::sync::atomic::Ordering::SeqCst)

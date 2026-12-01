@@ -1455,6 +1455,16 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
     unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
         let (win_ptr, target_wid, raise_front): (usize, u64, bool) =
             *Box::from_raw(ctx as *mut (usize, u64, bool));
+        // The target can close between the render thread's snapshot and this
+        // callback; ordering against its stale number would still lift the
+        // overlay above the user's front app.
+        let target_live = u32::try_from(target_wid)
+            .ok()
+            .and_then(crate::windows::describe_window)
+            .is_some_and(|window| window.layer == 0 && window.is_on_screen);
+        if !target_live {
+            return;
+        }
         let win = win_ptr as *mut objc2::runtime::AnyObject;
         // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
         let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];

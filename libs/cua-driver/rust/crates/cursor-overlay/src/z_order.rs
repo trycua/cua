@@ -31,9 +31,10 @@
 //!   `None` behaviour would lift the cursor above the user's foreground
 //!   windows. Do not error; the next tick may have a new target.
 //!   Platform limitation: only macOS does this today. Windows and X11 still
-//!   fall back to the `None` behaviour, so on those platforms a closed target
-//!   raises the overlay to the top of the normal band until an action names
-//!   a new target.
+//!   fall back to the `None` behaviour for a destroyed target, so on those
+//!   platforms a closed target raises the overlay to the top of the normal
+//!   band on each reassertion until an action names a new target. They treat
+//!   a hidden but still existing target as live and keep pinning above it.
 //!
 //! - Implementations must be cheap and idempotent. `reassert` is called
 //!   on every render tick; doing redundant work is acceptable, but

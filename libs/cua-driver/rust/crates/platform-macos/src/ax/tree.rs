@@ -1687,7 +1687,12 @@ unsafe fn walk_element(
         }
     }
     if matches!(role.as_str(), "AXSheet" | "AXPopover") {
-        let subrole = copy_string_attr(element, "AXSubrole");
+        // Read from this node's batched reply; only a node read attribute by
+        // attribute makes a separate request, and only within the budget.
+        let subrole = match node.subrole.clone() {
+            Some(subrole) => Some(subrole),
+            None => within(budget, || attrs.string(NodeAttr::Subrole)),
+        };
         if let Some(kind) =
             classify_overlay_surface(&role, subrole.as_deref(), identifier.as_deref())
         {

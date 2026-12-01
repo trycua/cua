@@ -156,8 +156,13 @@ impl WalkBudget {
 
     /// Record that the walk ran out of time outside [`WalkBudget::admit`]
     /// (a bulk fetch that returned after the deadline).
+    ///
+    /// Like [`WalkBudget::admit`], running out of time replaces an earlier
+    /// node-budget stop, so the reason names the limit to raise.
     pub fn stop_for_timeout(&mut self) {
-        self.stop.get_or_insert(WalkStop::Timeout);
+        if matches!(self.stop, None | Some(WalkStop::NodeBudget)) {
+            self.stop = Some(WalkStop::Timeout);
+        }
     }
 
     /// Record that the application never became reachable within the budget,
@@ -296,6 +301,16 @@ mod tests {
         budget.start_clock();
         assert!(budget.expired());
         assert!(!budget.admit());
+        assert_eq!(budget.outcome().reason(), Some("timeout"));
+    }
+
+    #[test]
+    fn a_timeout_after_a_node_budget_stop_is_reported_as_timeout() {
+        let mut budget = WalkBudget::new(60_000, 1);
+        assert!(budget.admit());
+        assert!(!budget.admit());
+        assert_eq!(budget.outcome().reason(), Some("node_budget"));
+        budget.stop_for_timeout();
         assert_eq!(budget.outcome().reason(), Some("timeout"));
     }
 

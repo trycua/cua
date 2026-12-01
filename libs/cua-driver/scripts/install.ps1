@@ -678,9 +678,11 @@ function Get-JunctionTarget([string]$linkPath) {
     }
 }
 
-# Ensure a junction at $linkPath points at $targetPath. Refuses to clobber
-# an existing non-junction directory at $linkPath — the user may have
-# legitimate files there and we don't want to surprise them.
+# Ensure a junction at $linkPath points at $targetPath. An empty directory
+# there (for example one made by hand before setting
+# CUA_DRIVER_RS_INSTALL_DIR) is replaced. Refuses to clobber anything else
+# at $linkPath — the user may have legitimate files there and we don't want
+# to surprise them.
 #
 # Retarget is in-place and atomic: DeviceIoControl(FSCTL_SET_REPARSE_POINT)
 # on an existing reparse point overwrites the reparse-data buffer in a
@@ -689,7 +691,21 @@ function Get-JunctionTarget([string]$linkPath) {
 # reparse points (CreateSymbolicLink + MoveFileEx-replace-existing only
 # works for files, not directories). For the initial-create case the path
 # is the same: Directory.CreateDirectory followed by SET_REPARSE_POINT.
+function Test-IsEmptyDirectory([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { return $false }
+    try {
+        $entries = [System.IO.Directory]::EnumerateFileSystemEntries($path).GetEnumerator()
+        try { return -not $entries.MoveNext() } finally { $entries.Dispose() }
+    } catch {
+        return $false
+    }
+}
+
 function Ensure-Junction([string]$linkPath, [string]$targetPath) {
+    # PowerShell's location and .NET's working directory can differ, so make
+    # both absolute before the Test-Path checks and the .NET calls below.
+    $linkPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($linkPath)
+    $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($targetPath)
     if (Test-Path -LiteralPath $linkPath) {
         if (Test-IsJunction $linkPath) {
             $existingTarget = Get-JunctionTarget $linkPath
@@ -701,8 +717,15 @@ function Ensure-Junction([string]$linkPath, [string]$targetPath) {
             # Remove-Item first — that would open a window where PATH
             # consumers see the junction as missing.
         }
+        elseif (Test-IsEmptyDirectory $linkPath) {
+            # Only an empty directory: Delete($path, $false) refuses one
+            # that gained an entry since the check.
+            [System.IO.Directory]::Delete($linkPath, $false)
+            Write-Step "replaced empty directory $linkPath with a junction"
+        }
         else {
-            Write-ErrorStep "found existing non-junction directory at $linkPath; refusing to replace"
+            $kind = if (Test-Path -LiteralPath $linkPath -PathType Container) { "a directory that is not empty" } else { "a file" }
+            Write-ErrorStep "cannot create the junction ${linkPath}: $kind is already there; refusing to replace it"
             Write-ErrorStep "  Move or remove $linkPath manually, then re-run the installer."
             Write-ErrorStep "  (The installer needs to put a directory junction there so future"
             Write-ErrorStep "   upgrades retarget the junction instead of overwriting your files.)"

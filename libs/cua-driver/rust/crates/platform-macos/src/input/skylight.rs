@@ -181,6 +181,19 @@ fn app_window_order(pid: pid_t) -> Vec<u32> {
     windows.into_iter().map(|w| w.window_id).collect()
 }
 
+impl WindowKeyScope {
+    /// End the scope and leave `target` key, as a click on it would: no
+    /// records are posted to hand key back.
+    pub fn keep(mut self) {
+        self.primed = KeyPrime::AlreadyKey;
+    }
+
+    /// Whether entering the scope posted key-window records to the app.
+    pub fn posted_records(&self) -> bool {
+        self.primed != KeyPrime::AlreadyKey
+    }
+}
+
 impl Drop for WindowKeyScope {
     fn drop(&mut self) {
         if self.primed == KeyPrime::AlreadyKey {
@@ -1117,6 +1130,22 @@ pub fn activate_without_raise_with(
         note_post_status(unsafe { post_fn(target_psn.as_ptr() as *const c_void, buf.as_ptr()) });
 
     defocus_ok && focus_ok
+}
+
+/// Undo [`post_window_key_records`] for an app that was never frontmost: post
+/// only the defocus record (0x0d, 0x8a=2) for `wid` to `pid`, so the app
+/// stops believing it is active. The user's front app receives nothing.
+pub fn post_app_defocus_record(pid: pid_t, wid: u32) -> bool {
+    let Some(post) = post_event_record_to_fn() else {
+        return false;
+    };
+    let mut psn = [0u8; 8];
+    if !get_process_psn_for_window(wid, pid, &mut psn) {
+        return false;
+    }
+    let mut record = focus_record(wid);
+    record[0x8A] = 0x02;
+    note_post_status(unsafe { post(psn.as_ptr() as *const c_void, record.as_ptr()) })
 }
 
 /// Reverse [`activate_without_raise`] once a background click is delivered:

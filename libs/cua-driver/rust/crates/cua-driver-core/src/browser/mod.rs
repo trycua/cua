@@ -38,6 +38,7 @@
 //! is re-proven before any mutation; frames whose identity or
 //! capability cannot be proven are omitted or refused, never guessed.
 
+pub(crate) mod action_outcome;
 mod adapter_support;
 pub mod binding;
 pub mod cdp_ws;

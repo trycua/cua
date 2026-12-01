@@ -176,7 +176,7 @@ $ThemeBinaryName = "cua-cursor-theme.exe"
 # where the baked line hasn't been updated yet.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-$Script:CuaDriverRsBakedVersion = "0.62.1" # published-installer-version
+$Script:CuaDriverRsBakedVersion = "0.70.2" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a release published without valid
@@ -1293,7 +1293,12 @@ function Test-TransientDownloadFailure($statusCode) {
     # A missing status means the request failed below HTTP (DNS, connect,
     # timeout, TLS, etc.). Retry those plus standard transient HTTP statuses.
     if ($null -eq $statusCode) { return $true }
-    return ($statusCode -eq 408 -or $statusCode -eq 429 -or $statusCode -ge 500)
+    # Definite client errors (400, 401, 403, 410, ...) are final. Everything
+    # else is retried: 408, 425, 429, 5xx and non-standard codes (618 seen).
+    if ($statusCode -ge 400 -and $statusCode -lt 500) {
+        return ($statusCode -eq 408 -or $statusCode -eq 425 -or $statusCode -eq 429)
+    }
+    return $true
 }
 
 function Get-ReleaseZip([string]$version, [string]$archLabel, [string]$destDir) {

@@ -1082,6 +1082,13 @@ async fn do_drives_a_relay_space() {
         "{o:?}"
     );
     assert!(!o.stderr.contains("Unselected"), "{o:?}");
+    // It names the dead target as the selected one and how to leave it.
+    assert!(
+        o.stderr.contains(&format!(
+            "{id} is the selected `cua do` target and may be offline. Switch to another: cua do switch <target>\n   List relay computers: cua spaces ls"
+        )),
+        "{o:?}"
+    );
     assert!(o.stdout.contains("💻 relay:"), "{o:?}");
     assert_eq!(
         std::fs::read(h.cua_home().join("do_target.json")).unwrap(),

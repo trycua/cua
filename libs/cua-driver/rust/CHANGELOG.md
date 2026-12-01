@@ -1,5 +1,191 @@
 # Changelog
 
+## [0.70.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.2...cua-driver-rs-v0.70.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **ci:** retry installer release downloads on non-standard HTTP statuses ([#8973](https://github.com/trycua/cua/issues/8973)) ([32a0202](https://github.com/trycua/cua/commit/32a0202ddf16de95ef80f04733b1c0f66282d25d))
+* **cua-driver:** handle layered overlay windows in Windows capture, UIA and desktop drag ([#8963](https://github.com/trycua/cua/issues/8963)) ([1864fd7](https://github.com/trycua/cua/commit/1864fd7e00e4b131cf70a908f293146aadc1546f))
+* **cua-driver:** keep the agent cursor below the user's front window when its target closes ([#8956](https://github.com/trycua/cua/issues/8956)) ([3198115](https://github.com/trycua/cua/commit/31981152443de69c9f67f534b5b5db9b98b3f136))
+* **cua-driver:** run background macOS menu commands that need the key window ([#8957](https://github.com/trycua/cua/issues/8957)) ([0663cc0](https://github.com/trycua/cua/commit/0663cc06330092e49fc02d12b736959320035e23))
+* **cua-driver:** run screencapture by absolute path and let hosts turn it off ([#8972](https://github.com/trycua/cua/issues/8972)) ([073c106](https://github.com/trycua/cua/commit/073c10649fbac2b64d23fbe2a636b9c9a25c120b))
+* **cua-driver:** start the macOS LaunchAgent instead of a second daemon ([#8968](https://github.com/trycua/cua/issues/8968)) ([e350869](https://github.com/trycua/cua/commit/e3508699555f06900ab155432a978ef8a4c32b55))
+
+## [0.70.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.1...cua-driver-rs-v0.70.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep window ids above 2^53 exact over MCP ([#8942](https://github.com/trycua/cua/issues/8942)) ([5b66639](https://github.com/trycua/cua/commit/5b66639230c5d7680707ec24b8515ed272aeb12d))
+
+## [0.70.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.0...cua-driver-rs-v0.70.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cua-driver:** refuse X11 foreground keys while another client holds a keyboard grab ([#8946](https://github.com/trycua/cua/issues/8946)) ([43e2eff](https://github.com/trycua/cua/commit/43e2effd3cb20b5d4075a9a67613592f172ba346))
+
+## [0.70.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.69.2...cua-driver-rs-v0.70.0) (2026-11-30)
+
+
+### Features
+
+* **cua-driver:** add `mcp --text-only` so text-only models never receive images ([#8933](https://github.com/trycua/cua/issues/8933)) ([6dd4278](https://github.com/trycua/cua/commit/6dd427892a9e716efb8efb7fe270ab9fed92f700))
+* **cua-driver:** attach to a logged-in Brave profile and launch Brave isolated ([#8932](https://github.com/trycua/cua/issues/8932)) ([d3bd087](https://github.com/trycua/cua/commit/d3bd0879ea95d82b9fdbf4477d99400fde480b7d))
+
+
+### Bug Fixes
+
+* **cua-driver:** add files.deny prefixes and a declarable clipboard resource to capability manifests ([#8918](https://github.com/trycua/cua/issues/8918)) ([6af174f](https://github.com/trycua/cua/commit/6af174fc6a03b0da6d88a2e8a3bb3c2bea2336d2))
+* **cua-driver:** bind Brave installed web apps to their AT-SPI root on Hyprland ([#8920](https://github.com/trycua/cua/issues/8920)) ([5c82e75](https://github.com/trycua/cua/commit/5c82e756d1f2cc1e1cd17e3510a3281e48ef02d3)), closes [#4239](https://github.com/trycua/cua/issues/4239)
+* **cua-driver:** forget session tombstones once their owner transport is gone ([#8940](https://github.com/trycua/cua/issues/8940)) ([85e63a1](https://github.com/trycua/cua/commit/85e63a19e98109ab7b14c6eb371db0398de7bffe))
+* **cua-driver:** refuse background delivery for desktop-target scroll ([#8928](https://github.com/trycua/cua/issues/8928)) ([9f9ba53](https://github.com/trycua/cua/commit/9f9ba533ecfdbefe22cfaae6fdf7011c6aa3c4e5))
+* **cua-driver:** wait for the E2E sentinel accessibility tree before recording ([#8935](https://github.com/trycua/cua/issues/8935)) ([e007667](https://github.com/trycua/cua/commit/e0076672947d24761fe713f3d2ff491dc408ef37))
+
+## [0.69.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.69.1...cua-driver-rs-v0.69.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cua-driver:** launch Windows autostart daemon under headless conhost ([#8913](https://github.com/trycua/cua/issues/8913)) ([c919f5f](https://github.com/trycua/cua/commit/c919f5f4a20274e55e6d0b8762d371dee80c198e))
+
+## [0.69.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.69.0...cua-driver-rs-v0.69.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cua-driver:** build browser action records in their producers ([#8903](https://github.com/trycua/cua/issues/8903)) ([a60d473](https://github.com/trycua/cua/commit/a60d4734e661745e35f9bb2f2d87c13a35a76efb))
+* **cua-driver:** send XAML hotkeys through SendInput in foreground mode ([#8909](https://github.com/trycua/cua/issues/8909)) ([3a8f860](https://github.com/trycua/cua/commit/3a8f860bff72f77b00de873cc1667034b23a3532))
+* **cua-driver:** stop reporting an off-Space macOS cursor as visible ([#8266](https://github.com/trycua/cua/issues/8266)) ([0991bac](https://github.com/trycua/cua/commit/0991bacf89061386710680bf7fad84f07a72603d))
+* **cua-driver:** tag the macOS window-sharing indicator in list_windows ([#8910](https://github.com/trycua/cua/issues/8910)) ([a44a4c0](https://github.com/trycua/cua/commit/a44a4c0d5cca6369fa7f01f93b0c6d3c8e642f7e))
+* **cua-driver:** tell Windows window reads which frame x/y click in ([#8902](https://github.com/trycua/cua/issues/8902)) ([013917a](https://github.com/trycua/cua/commit/013917ac4e954c414a60acaf6ed48c39d5cd1f04))
+
+## [0.69.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.68.1...cua-driver-rs-v0.69.0) (2026-11-29)
+
+
+### Features
+
+* **cua-driver:** route Linux desktop pointer input through LinuxRoutes ([#8473](https://github.com/trycua/cua/issues/8473)) ([2221501](https://github.com/trycua/cua/commit/2221501f3c315253f9cab0114aad49f0dce98bad))
+* **cua-driver:** route Linux overlay and cursor readout through LinuxRoutes ([#8476](https://github.com/trycua/cua/issues/8476)) ([1e798ab](https://github.com/trycua/cua/commit/1e798abd6b4ba7ba8f56916f6e73e1190d63f513))
+
+
+### Bug Fixes
+
+* **cua-driver:** drain Windows daemon connections and release proxy sessions on shutdown ([#8426](https://github.com/trycua/cua/issues/8426)) ([7f4ed6c](https://github.com/trycua/cua/commit/7f4ed6c6e1ae8b2cce2a3d6bfdac9c1191cad6ab))
+* **cua-driver:** drop dead type_text_chars structs and platform stubs ([#8443](https://github.com/trycua/cua/issues/8443)) ([29759af](https://github.com/trycua/cua/commit/29759af59d93d10bddbebb3cab875edfb9abbce9))
+* **cua-driver:** keep browser attachment state on the grant ([#8298](https://github.com/trycua/cua/issues/8298)) ([d4e3264](https://github.com/trycua/cua/commit/d4e32645aee9d84d5cf3f62c4916909a68cd7651))
+* **cua-driver:** post background element keys to the exact control HWND ([#7951](https://github.com/trycua/cua/issues/7951)) ([393f51a](https://github.com/trycua/cua/commit/393f51a48630ea8db8007af71ba5f7e8e230dbb7))
+
+## [0.68.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.68.0...cua-driver-rs-v0.68.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **cua-driver:** focus a macOS text role on click instead of pressing it ([#8723](https://github.com/trycua/cua/issues/8723)) ([55e1a4b](https://github.com/trycua/cua/commit/55e1a4bd9892d2867fb59639579eafe5d599fbcf))
+
+## [0.68.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.67.0...cua-driver-rs-v0.68.0) (2026-11-28)
+
+
+### Features
+
+* **cua-driver:** route Linux keyboard through LinuxRoutes ([#8474](https://github.com/trycua/cua/issues/8474)) ([0232eb6](https://github.com/trycua/cua/commit/0232eb61d54741790db57ab6f338c5ba5e160ad1))
+
+
+### Bug Fixes
+
+* **cua-driver:** run every OS through one main with platform hooks ([#8457](https://github.com/trycua/cua/issues/8457)) ([196de75](https://github.com/trycua/cua/commit/196de759126f16fe6ecfd5e2222574f94993eda2))
+
+## [0.67.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.66.0...cua-driver-rs-v0.67.0) (2026-11-28)
+
+
+### Features
+
+* **cua-driver:** route Linux capture through LinuxRoutes ([#8470](https://github.com/trycua/cua/issues/8470)) ([a662b36](https://github.com/trycua/cua/commit/a662b36fc611cbe3629d559e0ae7fad2ec9efe93))
+
+## [0.66.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.65.0...cua-driver-rs-v0.66.0) (2026-11-28)
+
+
+### Features
+
+* **cua-driver:** resolve app paths in one place ([#8453](https://github.com/trycua/cua/issues/8453)) ([b1cb4d9](https://github.com/trycua/cua/commit/b1cb4d9ba54b8a358e38d4659f3e29da7b95c181))
+* **cua-driver:** spawn owned child processes through ManagedChild ([#8456](https://github.com/trycua/cua/issues/8456)) ([416a7c7](https://github.com/trycua/cua/commit/416a7c72d0e7031e06465067581409dc8ef7a7e5))
+
+## [0.65.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.4...cua-driver-rs-v0.65.0) (2026-11-28)
+
+
+### Features
+
+* **cua-driver:** share one local IPC client ([#8448](https://github.com/trycua/cua/issues/8448)) ([03176f4](https://github.com/trycua/cua/commit/03176f41cb60c0bec4a6f4f4cc499b7f88e1937c))
+
+
+### Bug Fixes
+
+* **cua-driver:** accept prompt on Windows, classify refusals, log MCP launch reason ([#8819](https://github.com/trycua/cua/issues/8819)) ([fb24365](https://github.com/trycua/cua/commit/fb24365905cdee0b705241f6846212625e0d7dca))
+
+## [0.64.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.3...cua-driver-rs-v0.64.4) (2026-11-28)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep answering the browser's remote-debugging prompt while the connection is pending ([#8817](https://github.com/trycua/cua/issues/8817)) ([89b6b39](https://github.com/trycua/cua/commit/89b6b3980db457786abd0fe36d76de11ae43bdc5))
+
+## [0.64.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.2...cua-driver-rs-v0.64.3) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep consent grants inside the session episode that approved them ([#8287](https://github.com/trycua/cua/issues/8287)) ([a34ea05](https://github.com/trycua/cua/commit/a34ea05032cf49c9e27c6cf5d7e2710cbaa4d2d4))
+
+## [0.64.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.1...cua-driver-rs-v0.64.2) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-driver:** give authorization one AuthorizationPhase clock ([#8304](https://github.com/trycua/cua/issues/8304)) ([49633b0](https://github.com/trycua/cua/commit/49633b0fc8f1581d0ba7384e321d6370c96fd3a0))
+
+## [0.64.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.64.0...cua-driver-rs-v0.64.1) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-driver:** carry call identity as a typed DispatchIdentity ([#8348](https://github.com/trycua/cua/issues/8348)) ([975fe73](https://github.com/trycua/cua/commit/975fe736349c6d8da2618b8219631aefa1882925))
+
+## [0.64.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.63.3...cua-driver-rs-v0.64.0) (2026-11-27)
+
+
+### Features
+
+* **cua-driver:** persist get_window_state max_elements and max_depth defaults ([#8563](https://github.com/trycua/cua/issues/8563)) ([b7ff2e9](https://github.com/trycua/cua/commit/b7ff2e9cb80718ce1f215b4d2b0ab6258dec2388))
+
+## [0.63.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.63.2...cua-driver-rs-v0.63.3) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-driver:** pin input lane order and keep browser tools off the desktop lane ([#8450](https://github.com/trycua/cua/issues/8450)) ([85737f1](https://github.com/trycua/cua/commit/85737f1646e464e7e28b42ee6c205d6626ce9f26))
+
+## [0.63.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.63.1...cua-driver-rs-v0.63.2) (2026-11-26)
+
+
+### Bug Fixes
+
+* **cua-driver:** give browser_prepare E2E calls room for the driver's setup bounds ([#8750](https://github.com/trycua/cua/issues/8750)) ([79014f1](https://github.com/trycua/cua/commit/79014f184602b30235c2752e6a4d99a00bad047a)), closes [#8748](https://github.com/trycua/cua/issues/8748)
+
+## [0.63.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.63.0...cua-driver-rs-v0.63.1) (2026-11-26)
+
+
+### Bug Fixes
+
+* **hyprland-plugin:** reviewed Omarchy edge profile for Hyprland 0.57.2-7 ([#8738](https://github.com/trycua/cua/issues/8738)) ([f14b456](https://github.com/trycua/cua/commit/f14b456de30abbf8b17ffd1c7bea6f95a286222b))
+
+## [0.63.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.62.1...cua-driver-rs-v0.63.0) (2026-11-26)
+
+
+### Features
+
+* **cua-driver:** hide a cursor's session label with set_agent_cursor_badge ([#8680](https://github.com/trycua/cua/issues/8680)) ([e71e5c3](https://github.com/trycua/cua/commit/e71e5c39847bc23a2c92fddb3f4bb8ae997007d0))
+
 ## [0.62.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.62.0...cua-driver-rs-v0.62.1) (2026-11-24)
 
 

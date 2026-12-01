@@ -489,6 +489,9 @@ pub fn init(cfg: CursorConfig) {
                 CursorEvent::SelectMotion { session, motion } => {
                     (session, OverlayCommand::ApplyMotion(motion))
                 }
+                CursorEvent::SetSessionLabelVisible { session, visible } => {
+                    (session, OverlayCommand::SetSessionLabelVisible(visible))
+                }
             };
             send_command(session, cmd);
         },
@@ -573,6 +576,13 @@ pub fn current_motion(key: &str) -> MotionConfig {
     map.cursor_or_default(key)
         .map(|rs| rs.core.motion.clone())
         .unwrap_or_default()
+}
+
+/// Whether the cursor `key` (or the `"default"` cursor) may show its
+/// session label text.
+pub fn current_show_session_label(key: &str) -> bool {
+    let guard = RENDER.lock().unwrap();
+    guard.as_ref().is_none_or(|map| map.show_session_label(key))
 }
 
 /// Return the render-owned theme and semantic playback state for one cursor.
@@ -1252,6 +1262,7 @@ fn cursor_is_externally_visible(state: &RenderState) -> bool {
     state.core.cfg.enabled
         && state.core.visible
         && state.core.placed
+        && !state.core.pinned_target_off_workspace
         && finite_position(state.core.pos)
         && state.core.idle_alpha >= 0.004
 }
@@ -1420,6 +1431,14 @@ fn target_is_frontmost_visible_window(
         .is_some_and(|window| u64::from(window.window_id) == target_wid)
 }
 
+/// Whether `target_wid` is an on-screen window the overlay can be ordered
+/// relative to.
+fn target_in_stack(target_wid: u64, windows: &[crate::windows::WindowInfo]) -> bool {
+    windows
+        .iter()
+        .any(|window| u64::from(window.window_id) == target_wid && window.is_on_screen)
+}
+
 fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
     use std::ffi::c_void;
 
@@ -1436,6 +1455,16 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
     unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
         let (win_ptr, target_wid, raise_front): (usize, u64, bool) =
             *Box::from_raw(ctx as *mut (usize, u64, bool));
+        // The target can close between the render thread's snapshot and this
+        // callback; ordering against its stale number would still lift the
+        // overlay above the user's front app.
+        let target_live = u32::try_from(target_wid)
+            .ok()
+            .and_then(crate::windows::describe_window)
+            .is_some_and(|window| window.layer == 0 && window.is_on_screen);
+        if !target_live {
+            return;
+        }
         let win = win_ptr as *mut objc2::runtime::AnyObject;
         // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
         let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
@@ -1453,6 +1482,13 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
 
     let mut windows = crate::windows::visible_windows();
     windows.retain(|window| !is_overlay_window(window.window_id));
+    // A target that closed or left the screen (a dialog the action dismissed)
+    // has no place in the stack: AppKit orders a window relative to an unknown
+    // window number above every window of its level, which put the agent
+    // cursor over the user's front app. Keep the current order instead.
+    if !target_in_stack(target_wid, &windows) {
+        return;
+    }
     let raise_front =
         target_is_frontmost_visible_window(target_wid, crate::apps::frontmost_pid(), &windows);
     let payload = Box::new((win_ptr, target_wid, raise_front));
@@ -2000,6 +2036,17 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_or_hidden_target_is_not_pinned_against() {
+        let mut windows = vec![window(10, 100, 20), window(11, 200, 30)];
+        assert!(target_in_stack(10, &windows));
+        // The dialog the action closed is gone from the list.
+        assert!(!target_in_stack(726, &windows));
+        // A window that is still listed but off screen.
+        windows[0].is_on_screen = false;
+        assert!(!target_in_stack(10, &windows));
+    }
+
+    #[test]
     fn only_enabled_on_screen_cursor_is_externally_visible() {
         let mut map = empty_map();
         assert!(!cursor_is_externally_visible(&map.cursors["default"]));
@@ -2012,6 +2059,13 @@ mod tests {
         map.cursors.get_mut("sessA").unwrap().core.placed = true;
 
         map.cursors.get_mut("sessA").unwrap().core.cfg.enabled = false;
+        assert!(!cursor_is_externally_visible(&map.cursors["sessA"]));
+        map.cursors.get_mut("sessA").unwrap().core.cfg.enabled = true;
+        assert!(cursor_is_externally_visible(&map.cursors["sessA"]));
+
+        // Pinned to a window on another Space, the cursor paints nothing.
+        let core = &mut map.cursors.get_mut("sessA").unwrap().core;
+        core.pinned_target_off_workspace = true;
         assert!(!cursor_is_externally_visible(&map.cursors["sessA"]));
     }
 

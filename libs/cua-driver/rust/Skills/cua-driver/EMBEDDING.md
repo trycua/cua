@@ -338,6 +338,24 @@ change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
   load. Read the field back after typing before relying on a low value for a
   new target. The 2 ms floor exists because `0` posts events with no gap at all.
 
+## The `screencapture` fallback (macOS)
+
+When ScreenCaptureKit cannot capture a window, the driver can fall back to
+`/usr/sbin/screencapture`, always by that absolute path. The tool is a separate
+process: macOS checks its privacy access against the host app, so it can raise
+prompts such as Microphone under the host's name, and it writes the capture to
+a temporary file. `CUA_DRIVER_DISABLE_SCREENCAPTURE` decides whether the driver
+starts it. `EmbeddedCuaDriverHost` admits it:
+
+| Value       | Effect                                                                 |
+| ----------- | ---------------------------------------------------------------------- |
+| `1`         | Never start `screencapture`.                                           |
+| `0`         | Allow it.                                                              |
+| unset/other | Off for an embedded driver and the SDK's private worker; on otherwise. |
+
+With the tool off, window captures use only ScreenCaptureKit and the SkyLight
+route, and display captures only ScreenCaptureKit.
+
 Measured on macOS 27 with TextEdit in the background, typing a 185-character
 ASCII sentence through the PID-routed key path took about 3650 ms at the default
 and about 980 ms at `2`. All ten read-backs (five per value) matched exactly.

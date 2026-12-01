@@ -224,19 +224,17 @@ impl Tool for DebugWindowInfoTool {
                 })
                 .collect();
 
-            let exe_packaged_path = exe_path.as_deref()
+            let exe_packaged_path = exe_path
+                .as_deref()
                 .map(crate::input::is_packaged_exe_path)
                 .unwrap_or(false);
             let exe_descendant_evidence = ctx.hwnds.iter()
                 .any(|&h| crate::input::has_xaml_descendant_window(h as u64));
             // An unambiguous UWP basename decides alone; an ambiguous one
             // (`notepad.exe`) needs corroboration — see `AMBIGUOUS_XAML_HOST_EXES`.
-            let exe_xaml_match = exe_basename.as_deref()
-                .map(|e| {
-                    crate::input::exe_basename_is_xaml_host(e)
-                        || (crate::input::exe_basename_is_ambiguous_xaml_host(e)
-                            && (exe_packaged_path || exe_descendant_evidence))
-                })
+            let exe_xaml_match = exe_path
+                .as_deref()
+                .map(|p| crate::input::exe_path_routes_as_xaml(p, || exe_descendant_evidence))
                 .unwrap_or(false);
 
             let daemon_pid = unsafe { GetCurrentProcessId() };
@@ -257,8 +255,9 @@ impl Tool for DebugWindowInfoTool {
                 },
                 "windows": windows_json,
                 "focused_element": focused_info,
-                "xaml_routing_recommended": ctx.hwnds.iter()
-                    .any(|&h| crate::input::is_xaml_host_hwnd(h as u64)),
+                // The exe verdict also covers a process with no visible window.
+                "xaml_routing_recommended": exe_xaml_match
+                    || ctx.hwnds.iter().any(|&h| crate::input::is_xaml_host_hwnd(h as u64)),
             })
         }).await;
 

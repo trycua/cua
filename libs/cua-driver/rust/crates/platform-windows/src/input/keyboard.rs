@@ -75,7 +75,7 @@ const XAML_HOST_EXES: &[&str] = &[
 
 /// Exe basenames that exist BOTH as a classic Win32 app and as a XAML host
 /// depending on the OS version / packaging, so the basename alone must never
-/// decide the routing. Corroborated by `xaml_host_evidence`.
+/// decide the routing. Corroborated by `exe_path_routes_as_xaml`.
 const AMBIGUOUS_XAML_HOST_EXES: &[&str] = &[
     "notepad.exe", // Win 10 classic Win32 Notepad vs Win 11 WinUI3 Notepad (MSIX)
 ];
@@ -124,7 +124,7 @@ fn owning_exe_path(hwnd: HWND) -> Option<String> {
 
 /// Lowercased basename of an image path (`C:\Windows\System32\Notepad.EXE` ->
 /// `notepad.exe`).
-pub fn exe_basename_of(path: &str) -> String {
+fn exe_basename_of(path: &str) -> String {
     path.rsplit(['\\', '/'])
         .next()
         .unwrap_or(path)
@@ -145,23 +145,19 @@ pub fn is_packaged_exe_path(path: &str) -> bool {
 
 /// `true` when `cls` is one of the XAML host window classes.
 pub fn is_xaml_host_class(cls: &str) -> bool {
-    XAML_HOST_CLASSES.iter().any(|known| cls == *known)
+    XAML_HOST_CLASSES.contains(&cls)
 }
 
 /// `true` when this exe basename identifies a XAML host on its own. Comparison
 /// is case-insensitive so callers can pass a raw image name.
-pub fn exe_basename_is_xaml_host(basename: &str) -> bool {
-    let candidate = basename.to_ascii_lowercase();
-    XAML_HOST_EXES.iter().any(|known| candidate == *known)
+fn exe_basename_is_xaml_host(basename: &str) -> bool {
+    XAML_HOST_EXES.contains(&basename.to_ascii_lowercase().as_str())
 }
 
 /// `true` when this exe basename is XAML-hosted only on some installs and
-/// therefore needs corroboration (`xaml_host_evidence`).
-pub fn exe_basename_is_ambiguous_xaml_host(basename: &str) -> bool {
-    let candidate = basename.to_ascii_lowercase();
-    AMBIGUOUS_XAML_HOST_EXES
-        .iter()
-        .any(|known| candidate == *known)
+/// therefore needs corroboration (`exe_path_routes_as_xaml`).
+fn exe_basename_is_ambiguous_xaml_host(basename: &str) -> bool {
+    AMBIGUOUS_XAML_HOST_EXES.contains(&basename.to_ascii_lowercase().as_str())
 }
 
 /// `true` when a descendant window of `hwnd` carries a XAML host class. WinUI3
@@ -196,13 +192,15 @@ pub fn has_xaml_descendant_window(hwnd: u64) -> bool {
     found
 }
 
-/// Corroborating evidence for an ambiguous basename: a packaged (MSIX) image
-/// path, or an XAML host window class somewhere below the top-level window.
-pub fn xaml_host_evidence(hwnd: u64, exe_path: Option<&str>) -> bool {
-    if exe_path.map(is_packaged_exe_path).unwrap_or(false) {
-        return true;
-    }
-    has_xaml_descendant_window(hwnd)
+/// `true` when a process with image `path` should take the XAML route. An
+/// unambiguous basename decides alone; an ambiguous one also needs a packaged
+/// (MSIX) image path or a XAML host class below the window, which
+/// `has_xaml_descendant` reports and is only asked for when needed.
+pub fn exe_path_routes_as_xaml(path: &str, has_xaml_descendant: impl FnOnce() -> bool) -> bool {
+    let exe = exe_basename_of(path);
+    exe_basename_is_xaml_host(&exe)
+        || (exe_basename_is_ambiguous_xaml_host(&exe)
+            && (is_packaged_exe_path(path) || has_xaml_descendant()))
 }
 
 /// Names a window as `<title> (<process>)` so a refusal says which foreign
@@ -238,12 +236,9 @@ pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
     {
         return true;
     }
-    let Some(path) = owning_exe_path(h) else {
-        return false;
-    };
-    let exe = exe_basename_of(&path);
-    exe_basename_is_xaml_host(&exe)
-        || (exe_basename_is_ambiguous_xaml_host(&exe) && xaml_host_evidence(hwnd, Some(&path)))
+    owning_exe_path(h)
+        .map(|path| exe_path_routes_as_xaml(&path, || has_xaml_descendant_window(hwnd)))
+        .unwrap_or(false)
 }
 
 const KEY_DELAY_MS: u64 = 4;
@@ -1807,6 +1802,23 @@ mod xaml_host_detection_tests {
         ] {
             assert!(!is_xaml_host_class(cls), "{cls}");
         }
+    }
+
+    #[test]
+    fn notepad_routes_as_xaml_only_with_corroboration() {
+        let classic = r"C:\Windows\System32\notepad.exe";
+        let packaged = r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe";
+        assert!(!exe_path_routes_as_xaml(classic, || false));
+        assert!(exe_path_routes_as_xaml(classic, || true));
+        assert!(exe_path_routes_as_xaml(packaged, || false));
+        assert!(exe_path_routes_as_xaml(
+            r"C:\Windows\SystemApps\SystemSettings.exe",
+            || false
+        ));
+        assert!(!exe_path_routes_as_xaml(
+            r"C:\Windows\System32\mspaint.exe",
+            || true
+        ));
     }
 
     #[test]

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.42](https://github.com/trycua/cua/compare/cua-spaces-v0.41.41...cua-spaces-v0.41.42) (2026-12-01)
+
+
+### Bug Fixes
+
+* **deps:** bump cross-spawn to 7.1.2 (CVE-2026-137199) ([#8997](https://github.com/trycua/cua/issues/8997)) ([f3d8a3f](https://github.com/trycua/cua/commit/f3d8a3fbb89d0475ae24bdfa70ce6a9bb70155bb))
+
 ## [0.41.41](https://github.com/trycua/cua/compare/cua-spaces-v0.41.40...cua-spaces-v0.41.41) (2026-12-01)
 
 

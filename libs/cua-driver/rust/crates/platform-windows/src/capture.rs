@@ -563,7 +563,7 @@ fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeo
             GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED,
         };
         let target = HWND(hwnd as *mut _);
-        (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 as u32) != 0
+        (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0) != 0
     };
 
     let primary_error = if layered {

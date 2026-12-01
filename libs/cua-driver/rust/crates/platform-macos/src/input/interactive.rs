@@ -505,7 +505,8 @@ impl NativeInputState {
             PointerPhase::Move => (
                 None,
                 self.held
-                    .last()
+                    .iter()
+                    .find(|held| held.button == effective_button)
                     .map_or(self.click_group_id, |held| held.click_group),
             ),
         };
@@ -892,6 +893,11 @@ mod tests {
         let (right, right_group) = sample(PointerPhase::Down, PointerButton::Right);
         assert_eq!(right, Some(1));
         assert_ne!(right_group, left_group);
+        assert_eq!(
+            sample(PointerPhase::Move, PointerButton::Left),
+            (None, left_group),
+            "a drag of the first button stays in its group"
+        );
         assert_eq!(
             sample(PointerPhase::Up, PointerButton::Left),
             (Some(2), left_group)

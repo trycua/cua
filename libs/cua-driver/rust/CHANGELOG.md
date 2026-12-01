@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.70.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.4...cua-driver-rs-v0.70.5) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** corroborate ambiguous XAML-host exe basenames with window evidence ([#8986](https://github.com/trycua/cua/issues/8986)) ([7110ba3](https://github.com/trycua/cua/commit/7110ba36fba46a8dc3a2986ce550af8843d060bc))
+
 ## [0.70.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.3...cua-driver-rs-v0.70.4) (2026-12-01)
 
 

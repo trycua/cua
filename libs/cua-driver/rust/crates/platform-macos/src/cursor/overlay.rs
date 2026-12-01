@@ -1233,11 +1233,13 @@ fn render_loop(
 
         // Repin: immediately on target change, then defensive every ~1 s while
         // the render loop is active. When quiescent, z-order is left unchanged
-        // until the next command wakes the loop.
+        // until the next command wakes the loop. The pin is tracked on hidden
+        // frames too: a cursor can take its target before it moves onto a
+        // display, and ordering the windows in follows it.
+        let pin_changed = pinned_wid != last_pinned;
+        last_pinned = pinned_wid;
         if has_pixels && (frame_tick_needed || had_msg || refit) {
             repin_frames += 1;
-            let pin_changed = pinned_wid != last_pinned;
-            last_pinned = pinned_wid;
             let requested = REPIN_REQUESTED.swap(false, Ordering::AcqRel);
             if should_repin(
                 pinned_wid,

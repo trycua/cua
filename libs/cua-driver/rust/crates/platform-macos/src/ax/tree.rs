@@ -747,7 +747,7 @@ pub fn walk_subtree_budgeted(
         prune_echo_text_rows(&mut lines);
         let raw_markdown = render_lines(&lines);
         let mut tree_markdown = if let Some(q) = query {
-            filter_tree(&raw_markdown, q)
+            cua_driver_core::element_query::filter_tree(&raw_markdown, q)
         } else {
             raw_markdown
         };
@@ -1283,6 +1283,8 @@ unsafe fn walk_element(
                 in_web_content,
                 nodes,
                 lines,
+                regions,
+                surfaces,
                 counter,
                 budget,
                 depth_truncated,

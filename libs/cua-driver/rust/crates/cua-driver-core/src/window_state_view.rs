@@ -171,8 +171,14 @@ pub fn root_element_token(args: &Value) -> Result<Option<String>, ToolResult> {
         == Some(false)
     {
         return Err(ToolResult::error(
-            "root_element_token requires include_accessibility_tree:true",
-        ));
+            "get_window_state: root_element_token cannot be combined with \
+             include_accessibility_tree:false.",
+        )
+        .with_structured(json!({
+            "code": "invalid_arguments",
+            "tool": "get_window_state",
+            "field": "root_element_token",
+        })));
     }
     if crate::element_token::parse_root_token(&token).is_none() {
         return Err(crate::element_token::refusal(

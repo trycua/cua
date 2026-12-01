@@ -359,24 +359,14 @@ impl Tool for GetWindowStateTool {
                  screenshot_out_file to force a capture.",
             );
         }
-        if !want_tree && root_element_token.is_some() {
-            return ToolResult::error(
-                "get_window_state: root_element_token cannot be combined with \
-                 include_accessibility_tree:false.",
-            )
-            .with_structured(serde_json::json!({
-                "code": "invalid_arguments",
-                "tool": "get_window_state",
-                "field": "root_element_token",
-            }));
-        }
         let resolved_root = match root_element_token.as_deref() {
             Some(token) => {
-                match self
-                    .state
-                    .snapshots
-                    .resolve_root_token(pid, u64::from(window_id), token)
-                {
+                match self.state.snapshots.resolve_root_token(
+                    pid,
+                    u64::from(window_id),
+                    token,
+                    session_id.as_deref(),
+                ) {
                     Ok((_slot, element)) => Some((token.to_owned(), element)),
                     Err(refusal) => return refusal,
                 }
@@ -491,13 +481,14 @@ impl Tool for GetWindowStateTool {
                 Ok(Ok(Ok((tree, payload)))) => (Some(tree), Some(payload)),
                 Ok(Ok(Err(crate::ax::tree::SubtreeWalkError::StaleRootElement))) => {
                     let bad_tok = root_element_token.as_deref().unwrap_or_default();
-                    return ToolResult::error(format!(
+                    let message = format!(
                         "root_element_token {bad_tok} refers to a detached or destroyed AX \
                          element in window_id {window_id}. Re-read the window without \
                          root_element_token to refresh regions and element tokens."
-                    ))
-                    .with_structured(serde_json::json!({
-                        "code": "stale_element_token",
+                    );
+                    return ToolResult::error(message.clone()).with_structured(serde_json::json!({
+                        "status": "refused",
+                        "refusal": { "code": "stale_element_token", "message": message },
                         "pid": pid,
                         "window_id": window_id,
                         "root_element_token": bad_tok,

@@ -132,10 +132,14 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
 /// A walk's rows, each `(depth, row)` as the walker emitted it, filtered to
 /// those matching `query` ([`Query::matches_row`]) plus their ancestors, and
 /// rendered with two spaces of indent per depth. Working on the walker's own
-/// rows rather than rendered text keeps a multi-line row whole, so a row
-/// counts once against `max_rows` exactly as the walk charged it. Only the
-/// first `max_rows` matching rows are kept; the flag says whether a later
-/// one was cut.
+/// rows rather than rendered text tells a row from a continuation line, so a
+/// row counts once against `max_rows` exactly as the walk charged it. Only
+/// the first `max_rows` matching rows are kept; the flag says whether a
+/// later one was cut.
+///
+/// The output reads as [`filter_tree`]'s: a matching row shows the lines of
+/// it that match, and an ancestor its first line. An ancestor is the nearest
+/// shallower row, as the indent shows it.
 pub fn filter_rows(rows: &[(usize, String)], query: &Query, max_rows: usize) -> (String, bool) {
     let mut chain: Vec<Option<usize>> = Vec::new();
     let mut emitted = vec![false; rows.len()];
@@ -155,12 +159,24 @@ pub fn filter_rows(rows: &[(usize, String)], query: &Query, max_rows: usize) -> 
         }
         matched += 1;
         for &at in chain.iter().flatten() {
-            if !emitted[at] {
-                emitted[at] = true;
-                let (depth, row) = &rows[at];
-                output.push_str(&"  ".repeat(*depth));
-                output.push_str(row);
-                output.push('\n');
+            if emitted[at] {
+                continue;
+            }
+            emitted[at] = true;
+            let (depth, row) = &rows[at];
+            for (number, line) in row.lines().enumerate() {
+                let shown = if at == position {
+                    query.matches(line)
+                } else {
+                    number == 0
+                };
+                if shown {
+                    if number == 0 {
+                        output.push_str(&"  ".repeat(*depth));
+                    }
+                    output.push_str(line);
+                    output.push('\n');
+                }
             }
         }
     }
@@ -263,9 +279,31 @@ mod tests {
             tree,
             "- [0] Window \"Doc\"\n  - [1] Edit value=\"Save\nSave as\n- Save copy\"\n  - [2] Button \"Save\"\n"
         );
+        assert_eq!(
+            matching_rows(&tree, "save"),
+            3,
+            "filter_tree's reading of it"
+        );
         let (tree, cut) = filter_rows(&walked, &save, 1);
         assert!(cut);
         assert!(!tree.contains("[2]"), "{tree}");
+
+        // A row shows the lines that match, as filter_tree does, so a blank
+        // line inside its value never ends the tree early.
+        let notes = rows(&[
+            (0, "- [0] Edit value=\"Notes\n\nApply\""),
+            (0, "- [1] Button \"OK\""),
+        ]);
+        let (tree, _) = filter_rows(&notes, &Query::parse("apply"), usize::MAX);
+        assert_eq!(tree, "Apply\"\n");
+        assert_eq!(matching_rows(&tree, "apply"), 1);
+        assert_eq!(
+            tree,
+            filter_tree(
+                "- [0] Edit value=\"Notes\n\nApply\"\n- [1] Button \"OK\"\n",
+                "apply"
+            )
+        );
 
         // A match never spans lines.
         let split = Query::parse("Alpha\nBeta|Save");

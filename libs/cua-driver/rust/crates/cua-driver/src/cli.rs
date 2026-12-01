@@ -1639,6 +1639,10 @@ pub enum LaunchDaemonReason {
     ExecutableUnavailable,
     /// Starting the daemon process failed.
     SpawnFailed,
+    /// The macOS LaunchAgent is installed but not loaded.
+    LaunchAgentNotLoaded,
+    /// A launch grant was requested, but the LaunchAgent starts the daemon.
+    LaunchAgentIgnoresGrants,
 }
 
 impl LaunchDaemonReason {
@@ -1651,6 +1655,8 @@ impl LaunchDaemonReason {
             Self::SocketNotAnswering => "socket_not_answering",
             Self::ExecutableUnavailable => "executable_unavailable",
             Self::SpawnFailed => "spawn_failed",
+            Self::LaunchAgentNotLoaded => "launch_agent_not_loaded",
+            Self::LaunchAgentIgnoresGrants => "launch_agent_ignores_grants",
         }
     }
 }
@@ -1727,13 +1733,14 @@ fn launch_daemon_with_state_and_wait(
     // bundle would start a second daemon in the default mode.
     if allow_managed_restart
         && socket_path == crate::serve::default_socket_path()
-        && restart_managed_daemon_if_present()?
+        && restart_managed_daemon_if_present(&state.grants)?
     {
         if wait_for_daemon_listening(socket_path, timeout_secs) {
             return Ok(());
         }
         return Err(LaunchDaemonError {
             kind: LaunchDaemonErrorKind::Timeout,
+            reason: timeout_reason(socket_path),
             message: format!(
                 "started the {} LaunchAgent, but the daemon did not appear on {socket_path} \
              within {timeout_secs}s",
@@ -1923,7 +1930,7 @@ fn launch_agent_label() -> &'static str {
 /// An agent that is installed but not loaded is refused rather than loaded, so
 /// `launchctl unload` keeps the daemon off.
 #[cfg(target_os = "macos")]
-fn restart_managed_daemon_if_present() -> Result<bool, LaunchDaemonError> {
+fn restart_managed_daemon_if_present(grants: &[String]) -> Result<bool, LaunchDaemonError> {
     use std::process::{Command as Cmd, Stdio};
     let launchctl = |args: &[&str]| {
         Cmd::new("/bin/launchctl")
@@ -1937,6 +1944,19 @@ fn restart_managed_daemon_if_present() -> Result<bool, LaunchDaemonError> {
     let uid = rustix::process::getuid().as_raw();
     let service = format!("gui/{uid}/{label}");
     if launchctl(&["print", &service]) {
+        // The agent's daemon takes its own `serve` arguments, so a grant
+        // passed here would be silently dropped.
+        if !grants.is_empty() {
+            return Err(LaunchDaemonError {
+                kind: LaunchDaemonErrorKind::Failed,
+                reason: LaunchDaemonReason::LaunchAgentIgnoresGrants,
+                message: format!(
+                    "the {label} LaunchAgent starts the daemon with its own `serve` arguments, \
+                     so `--grant {}` cannot apply; add it to the agent's ProgramArguments instead",
+                    grants.join(" --grant ")
+                ),
+            });
+        }
         // Without `-k`, a daemon that is still starting is left alone.
         return Ok(launchctl(&["kickstart", &service]));
     }
@@ -1948,6 +1968,7 @@ fn restart_managed_daemon_if_present() -> Result<bool, LaunchDaemonError> {
     match plist {
         Some(plist) if plist.is_file() => Err(LaunchDaemonError {
             kind: LaunchDaemonErrorKind::Failed,
+            reason: LaunchDaemonReason::LaunchAgentNotLoaded,
             message: format!(
                 "the {label} LaunchAgent is installed but not loaded; run `launchctl load {}` \
                  to start the daemon",
@@ -6121,6 +6142,14 @@ mod tests {
         assert_eq!(
             LaunchDaemonReason::AppBundleMissing.telemetry_value(),
             "app_bundle_missing"
+        );
+        assert_eq!(
+            LaunchDaemonReason::LaunchAgentNotLoaded.telemetry_value(),
+            "launch_agent_not_loaded"
+        );
+        assert_eq!(
+            LaunchDaemonReason::LaunchAgentIgnoresGrants.telemetry_value(),
+            "launch_agent_ignores_grants"
         );
     }
 

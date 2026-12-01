@@ -342,10 +342,9 @@ Python exposes the same objects:
   checks macOS attributes to your host app, so it can raise prompts such as
   Microphone. An embedded driver keeps it off by default; set
   `CUA_DRIVER_DISABLE_SCREENCAPTURE=0` in the launch environment to allow it,
-  or `1` to keep a standalone driver from starting it. With it off, a window
-  capture returns an error only when both ScreenCaptureKit and the SkyLight
-  route fail, and display captures go through ScreenCaptureKit.
-  `EmbeddedCuaDriverHost` admits it.
+  or `1` to keep a standalone driver from starting it. With it off, window
+  captures use only ScreenCaptureKit and the SkyLight route, and display
+  captures only ScreenCaptureKit. `EmbeddedCuaDriverHost` admits it.
 
 Without the SDK, the equivalent low-level launch is:
 

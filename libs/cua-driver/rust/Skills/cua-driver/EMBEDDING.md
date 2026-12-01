@@ -353,9 +353,8 @@ starts it. `EmbeddedCuaDriverHost` admits it:
 | `0`         | Allow it.                                                              |
 | unset/other | Off for an embedded driver and the SDK's private worker; on otherwise. |
 
-With the tool off, a window capture still tries ScreenCaptureKit and the
-SkyLight route, and returns their error only when both fail. Every display
-capture goes through ScreenCaptureKit.
+With the tool off, window captures use only ScreenCaptureKit and the SkyLight
+route, and display captures only ScreenCaptureKit.
 
 Measured on macOS 27 with TextEdit in the background, typing a 185-character
 ASCII sentence through the PID-routed key path took about 3650 ms at the default

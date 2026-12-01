@@ -328,7 +328,7 @@ fn paint_surface<'a>(
 /// nothing paints.
 #[cfg(test)]
 fn paint_bounds(map: &RenderMap) -> Option<[f64; 4]> {
-    paint_bounds_for(map, main_geometry(map))
+    cursor_paint_bounds(map.cursors.values(), main_geometry(map))
 }
 
 #[cfg(test)]
@@ -337,10 +337,6 @@ fn main_geometry(map: &RenderMap) -> SurfaceGeometry {
         ScreenFrame::new(0.0, 0.0, map.platform.win_w, map.platform.win_h),
         map.platform.backing_scale,
     )
-}
-
-fn paint_bounds_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<[f64; 4]> {
-    cursor_paint_bounds(map.cursors.values(), geometry)
 }
 
 fn cursor_paint_bounds<'a>(

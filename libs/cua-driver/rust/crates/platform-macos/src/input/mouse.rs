@@ -157,7 +157,15 @@ pub fn click_at_xy_desktop(
     count: usize,
     button: &str,
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, count, button, &[], false, &|| Ok(()))
+    click_at_xy_desktop_inner(
+        prompt,
+        CGPoint::new(x, y),
+        count,
+        button,
+        &[],
+        false,
+        &|| Ok(()),
+    )
 }
 
 /// Global HID click with physical modifier transitions. The caller must guard
@@ -170,7 +178,15 @@ pub fn click_at_xy_desktop_with_modifiers(
     button: &str,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, false, &|| Ok(()))
+    click_at_xy_desktop_inner(
+        prompt,
+        CGPoint::new(x, y),
+        count,
+        button,
+        modifiers,
+        false,
+        &|| Ok(()),
+    )
 }
 
 /// Global HID modifier click that restores the user's hardware cursor after
@@ -183,20 +199,27 @@ pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
     button: &str,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, true, &|| Ok(()))
+    click_at_xy_desktop_inner(
+        prompt,
+        CGPoint::new(x, y),
+        count,
+        button,
+        modifiers,
+        true,
+        &|| Ok(()),
+    )
 }
 
 fn click_at_xy_desktop_inner(
     prompt: PromptInput,
-    x: f64,
-    y: f64,
+    point: CGPoint,
     count: usize,
     button: &str,
     modifiers: &[&str],
     preserve_cursor: bool,
     before_down: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    crate::security_prompt::refuse_point(prompt, x, y)?;
+    crate::security_prompt::refuse_point(prompt, point.x, point.y)?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let prior = if preserve_cursor {
@@ -208,7 +231,6 @@ fn click_at_xy_desktop_inner(
     } else {
         None
     };
-    let point = CGPoint::new(x, y);
     let (down_ty, up_ty, btn) = match button {
         "right" => (
             CGEventType::RightMouseDown,
@@ -380,7 +402,15 @@ pub fn click_at_xy_desktop_preserving_cursor(
     y: f64,
     before_down: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, 1, "left", &[], true, before_down)
+    click_at_xy_desktop_inner(
+        prompt,
+        CGPoint::new(x, y),
+        1,
+        "left",
+        &[],
+        true,
+        before_down,
+    )
 }
 
 extern "C" {

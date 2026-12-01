@@ -50,6 +50,12 @@ launchctl load ~/Library/LaunchAgents/com.trycua.cua-driver.plist
 The LaunchAgent daemon is attributed to `com.trycua.driver`, so its grants
 persist across reboots.
 
+When the daemon is down, `cua-driver mcp` and `cua-driver permissions grant`
+start this LaunchAgent rather than a second daemon, so the daemon keeps the
+agent's `serve` arguments. While the plist is installed but unloaded, they stop
+and print the `launchctl load` command instead, so an agent you unloaded stays
+off.
+
   </Tab>
   <Tab value="Windows">
 

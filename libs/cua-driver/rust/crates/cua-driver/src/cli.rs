@@ -31,6 +31,8 @@ pub enum Command {
         /// Repeatable trusted launch grants for residual standard-mode
         /// boundaries, for example `--grant existing-profile`.
         grants: Vec<String>,
+        /// Never return image content to this MCP client (`--text-only`).
+        text_only: bool,
     },
     ListTools,
     Describe(String),
@@ -740,6 +742,9 @@ pub fn parse_command() -> Command {
             "  --host-bundle-id <id>   Advisory host bundle id label for check_permissions output."
         );
         println!("  --socket <path>         Select an explicit daemon socket/pipe endpoint.");
+        println!("  --text-only             Never send image content to this MCP client: request");
+        println!("                          tools without screenshots and replace any remaining");
+        println!("                          image block with a text note. For text-only models.");
         println!();
         println!("agent cursor overlay (serve only — needs the daemon UI runloop):");
         println!("  The overlay is ON by default: every MCP session automatically gets its own");
@@ -897,12 +902,14 @@ pub fn parse_command() -> Command {
                 socket: socket.clone(),
                 direct: args.iter().any(|a| a == "--direct"),
                 grants: grants.clone(),
+                text_only: args.iter().any(|a| a == "--text-only"),
             }
         }
         Some("mcp") => Command::Mcp {
             socket: socket.clone(),
             direct: args.iter().any(|a| a == "--direct"),
             grants: grants.clone(),
+            text_only: args.iter().any(|a| a == "--text-only"),
         },
         Some("list-tools") => Command::ListTools,
         Some("connect") => Command::Connect {
@@ -1612,9 +1619,62 @@ pub enum LaunchDaemonErrorKind {
     Timeout,
 }
 
+/// Closed, content-free reason a daemon launch failed or timed out. It is
+/// the only extra detail MCP start-up telemetry carries; no paths, errors or
+/// other text ever cross into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Some reasons are platform-specific.
+pub enum LaunchDaemonReason {
+    /// `/usr/bin/open` could not be started.
+    ExecFailed,
+    /// The app bundle is not at the expected path.
+    AppBundleMissing,
+    /// `open` ran but exited with an error (LaunchServices refused).
+    OpenExitedNonzero,
+    /// The daemon never created its socket in time.
+    SocketNeverAppeared,
+    /// The socket exists but nothing answered in time.
+    SocketNotAnswering,
+    /// The driver's own executable path could not be found.
+    ExecutableUnavailable,
+    /// Starting the daemon process failed.
+    SpawnFailed,
+    /// The macOS LaunchAgent is installed but not loaded.
+    LaunchAgentNotLoaded,
+    /// A launch grant was requested, but the LaunchAgent starts the daemon.
+    LaunchAgentIgnoresGrants,
+}
+
+impl LaunchDaemonReason {
+    pub const fn telemetry_value(self) -> &'static str {
+        match self {
+            Self::ExecFailed => "exec_failed",
+            Self::AppBundleMissing => "app_bundle_missing",
+            Self::OpenExitedNonzero => "open_exited_nonzero",
+            Self::SocketNeverAppeared => "socket_never_appeared",
+            Self::SocketNotAnswering => "socket_not_answering",
+            Self::ExecutableUnavailable => "executable_unavailable",
+            Self::SpawnFailed => "spawn_failed",
+            Self::LaunchAgentNotLoaded => "launch_agent_not_loaded",
+            Self::LaunchAgentIgnoresGrants => "launch_agent_ignores_grants",
+        }
+    }
+}
+
+/// Why a timed-out launch produced no daemon: no socket at all, or a socket
+/// nobody answers on.
+fn timeout_reason(socket_path: &str) -> LaunchDaemonReason {
+    if std::path::Path::new(socket_path).exists() {
+        LaunchDaemonReason::SocketNotAnswering
+    } else {
+        LaunchDaemonReason::SocketNeverAppeared
+    }
+}
+
 #[derive(Debug)]
 pub struct LaunchDaemonError {
     pub kind: LaunchDaemonErrorKind,
+    pub reason: LaunchDaemonReason,
     message: String,
 }
 
@@ -1665,9 +1725,29 @@ fn launch_daemon_with_state_and_wait(
     timeout_secs: u64,
     state: &crate::history_runtime::DaemonLaunchState,
     experimental_history: bool,
-    _allow_managed_restart: bool,
+    allow_managed_restart: bool,
 ) -> Result<(), LaunchDaemonError> {
     use std::process::{Command as Cmd, Stdio};
+
+    // Starting the installed LaunchAgent keeps its `serve` flags; opening the
+    // bundle would start a second daemon in the default mode.
+    if allow_managed_restart
+        && socket_path == crate::serve::default_socket_path()
+        && restart_managed_daemon_if_present(&state.grants)?
+    {
+        if wait_for_daemon_listening(socket_path, timeout_secs) {
+            return Ok(());
+        }
+        return Err(LaunchDaemonError {
+            kind: LaunchDaemonErrorKind::Timeout,
+            reason: timeout_reason(socket_path),
+            message: format!(
+                "started the {} LaunchAgent, but the daemon did not appear on {socket_path} \
+             within {timeout_secs}s",
+                launch_agent_label()
+            ),
+        });
+    }
 
     // Forward `--socket <path>` to the relaunched daemon when the caller
     // passed a non-default socket via `cua-driver mcp --socket /path`.
@@ -1702,12 +1782,18 @@ fn launch_daemon_with_state_and_wait(
 
     let status = status.map_err(|error| LaunchDaemonError {
         kind: LaunchDaemonErrorKind::Failed,
+        reason: LaunchDaemonReason::ExecFailed,
         message: format!("failed to exec `/usr/bin/open`: {error}"),
     })?;
 
     if !status.success() {
         return Err(LaunchDaemonError {
             kind: LaunchDaemonErrorKind::Failed,
+            reason: if std::path::Path::new(&app_path).exists() {
+                LaunchDaemonReason::OpenExitedNonzero
+            } else {
+                LaunchDaemonReason::AppBundleMissing
+            },
             message: format!(
                 "launching `{app_path}` exited {:?}{}. Check that {app_name} is installed \
              at that path, then run `{cli_name} permissions grant`.",
@@ -1728,6 +1814,7 @@ fn launch_daemon_with_state_and_wait(
 
     Err(LaunchDaemonError {
         kind: LaunchDaemonErrorKind::Timeout,
+        reason: timeout_reason(socket_path),
         message: format!(
             "daemon did not appear on {socket_path} within {timeout_secs}s. If this \
          is the first launch, grant Accessibility + Screen Recording to \
@@ -1746,6 +1833,7 @@ fn launch_daemon_with_state_and_wait(
 ) -> Result<(), LaunchDaemonError> {
     let executable = std::env::current_exe().map_err(|error| LaunchDaemonError {
         kind: LaunchDaemonErrorKind::Failed,
+        reason: LaunchDaemonReason::ExecutableUnavailable,
         message: format!("current Cua Driver executable is unavailable: {error}"),
     })?;
     let managed = allow_managed_restart
@@ -1753,25 +1841,14 @@ fn launch_daemon_with_state_and_wait(
         && restart_managed_daemon_if_present(&executable);
     if !managed {
         let arguments = daemon_process_arguments(socket_path, state, experimental_history);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            use std::process::{Command as Cmd, Stdio};
-
-            let mut command = Cmd::new(&executable);
-            command
-                .args(&arguments)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            command.process_group(0);
-            command.spawn().map_err(|error| LaunchDaemonError {
+        cua_driver_core::process::ManagedChild::builder()
+            .detached()
+            .spawn(&executable, &arguments)
+            .map_err(|error| LaunchDaemonError {
                 kind: LaunchDaemonErrorKind::Failed,
+                reason: LaunchDaemonReason::SpawnFailed,
                 message: format!("failed to launch {} serve: {error}", executable.display()),
             })?;
-        }
-        #[cfg(target_os = "windows")]
-        spawn_detached_windows_daemon(&executable, &arguments)?;
     }
 
     if wait_for_daemon_listening(socket_path, timeout_secs) {
@@ -1779,106 +1856,9 @@ fn launch_daemon_with_state_and_wait(
     }
     Err(LaunchDaemonError {
         kind: LaunchDaemonErrorKind::Timeout,
+        reason: timeout_reason(socket_path),
         message: format!("daemon did not appear on {socket_path} within {timeout_secs}s"),
     })
-}
-
-#[cfg(target_os = "windows")]
-fn spawn_detached_windows_daemon(
-    executable: &std::path::Path,
-    arguments: &[String],
-) -> Result<(), LaunchDaemonError> {
-    use std::os::windows::ffi::OsStrExt as _;
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        CreateProcessW, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, PROCESS_INFORMATION,
-        STARTUPINFOW,
-    };
-
-    let executable_wide = executable
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let mut command_line = windows_command_line(executable, arguments);
-    let startup = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut process = PROCESS_INFORMATION::default();
-    // Rust's Command::output gives this short-lived CLI inheritable capture
-    // handles. A normal Command::spawn can leak those unrelated handles into
-    // the long-lived daemon, so the caller never observes EOF. CreateProcess
-    // with handle inheritance disabled is the Windows process boundary here.
-    unsafe {
-        CreateProcessW(
-            PCWSTR(executable_wide.as_ptr()),
-            Some(PWSTR(command_line.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
-            None,
-            PCWSTR::null(),
-            &startup,
-            &mut process,
-        )
-    }
-    .map_err(|error| LaunchDaemonError {
-        kind: LaunchDaemonErrorKind::Failed,
-        message: format!("failed to launch {} serve: {error}", executable.display()),
-    })?;
-    let _ = unsafe { CloseHandle(process.hThread) };
-    let _ = unsafe { CloseHandle(process.hProcess) };
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn windows_command_line(executable: &std::path::Path, arguments: &[String]) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt as _;
-
-    let mut command_line = Vec::new();
-    for argument in
-        std::iter::once(executable.as_os_str()).chain(arguments.iter().map(std::ffi::OsStr::new))
-    {
-        if !command_line.is_empty() {
-            command_line.push(' ' as u16);
-        }
-        append_windows_argument(&mut command_line, argument.encode_wide());
-    }
-    command_line.push(0);
-    command_line
-}
-
-#[cfg(target_os = "windows")]
-fn append_windows_argument(command_line: &mut Vec<u16>, argument: impl IntoIterator<Item = u16>) {
-    let argument = argument.into_iter().collect::<Vec<_>>();
-    let quote = argument.is_empty()
-        || argument
-            .iter()
-            .any(|value| matches!(*value, 0x20 | 0x09 | 0x22));
-    if !quote {
-        command_line.extend(argument);
-        return;
-    }
-    command_line.push('"' as u16);
-    let mut backslashes = 0;
-    for value in argument {
-        if value == '\\' as u16 {
-            backslashes += 1;
-        } else if value == '"' as u16 {
-            command_line.extend(std::iter::repeat_n('\\' as u16, backslashes * 2 + 1));
-            command_line.push(value);
-            backslashes = 0;
-        } else {
-            command_line.extend(std::iter::repeat_n('\\' as u16, backslashes));
-            command_line.push(value);
-            backslashes = 0;
-        }
-    }
-    command_line.extend(std::iter::repeat_n('\\' as u16, backslashes * 2));
-    command_line.push('"' as u16);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1935,6 +1915,79 @@ fn restart_managed_daemon_if_present(_executable: &std::path::Path) -> bool {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+}
+
+/// Labels from the operate guide and `install-local.sh --autostart`.
+#[cfg(target_os = "macos")]
+fn launch_agent_label() -> &'static str {
+    if crate::bundle::is_local_installation() {
+        "com.trycua.cua-driver-local"
+    } else {
+        "com.trycua.cua-driver"
+    }
+}
+
+/// `Ok(false)` only when no agent is installed. An agent that is installed but
+/// not loaded is refused rather than loaded, so `launchctl unload` keeps the
+/// daemon off.
+#[cfg(target_os = "macos")]
+fn restart_managed_daemon_if_present(grants: &[String]) -> Result<bool, LaunchDaemonError> {
+    use std::process::{Command as Cmd, Stdio};
+    let launchctl = |args: &[&str]| {
+        Cmd::new("/bin/launchctl")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let label = launch_agent_label();
+    let uid = rustix::process::getuid().as_raw();
+    let service = format!("gui/{uid}/{label}");
+    if launchctl(&["print", &service]) {
+        // The agent's daemon takes its own `serve` arguments, so a grant
+        // passed here would be silently dropped.
+        if !grants.is_empty() {
+            return Err(LaunchDaemonError {
+                kind: LaunchDaemonErrorKind::Failed,
+                reason: LaunchDaemonReason::LaunchAgentIgnoresGrants,
+                message: format!(
+                    "the {label} LaunchAgent starts the daemon with its own `serve` arguments, \
+                     so `--grant {}` cannot apply; add it to the agent's ProgramArguments instead",
+                    grants.join(" --grant ")
+                ),
+            });
+        }
+        // Without `-k`, a daemon that is still starting is left alone.
+        if launchctl(&["kickstart", &service]) {
+            return Ok(true);
+        }
+        // Opening the app instead would start a second daemon beside the agent.
+        return Err(LaunchDaemonError {
+            kind: LaunchDaemonErrorKind::Failed,
+            reason: LaunchDaemonReason::SpawnFailed,
+            message: format!(
+                "`launchctl kickstart {service}` failed; run `launchctl print {service}` \
+                 to see why the {label} LaunchAgent cannot start"
+            ),
+        });
+    }
+    let plist = std::env::var_os("HOME").map(|home| {
+        std::path::PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{label}.plist"))
+    });
+    match plist {
+        Some(plist) if plist.is_file() => Err(LaunchDaemonError {
+            kind: LaunchDaemonErrorKind::Failed,
+            reason: LaunchDaemonReason::LaunchAgentNotLoaded,
+            message: format!(
+                "the {label} LaunchAgent is installed but not loaded; run \
+                 `launchctl load \"$HOME/Library/LaunchAgents/{label}.plist\"` to start the daemon"
+            ),
+        }),
+        _ => Ok(false),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2020,10 +2073,11 @@ impl McpDaemonStartup {
 pub fn run_mcp_via_daemon_proxy<F>(
     socket: Option<String>,
     grants: &[String],
+    text_only: bool,
     on_startup: F,
 ) -> anyhow::Result<()>
 where
-    F: FnOnce(McpDaemonStartup, bool),
+    F: FnOnce(McpDaemonStartup, bool, &'static str),
 {
     let mut on_startup = Some(on_startup);
     // The UIAccess helper is a daemon-internal privilege boundary. Public MCP
@@ -2034,7 +2088,7 @@ where
     let already_running = crate::serve::is_daemon_listening(&socket_path);
     if already_running && !grants.is_empty() {
         if let Some(on_startup) = on_startup.take() {
-            on_startup(McpDaemonStartup::AlreadyRunning, false);
+            on_startup(McpDaemonStartup::AlreadyRunning, false, "none");
         }
         anyhow::bail!(
             "--grant configures a newly launched runtime and cannot modify the daemon already listening on {socket_path}; restart it with the same --grant option"
@@ -2046,7 +2100,7 @@ where
         // standalone CuaDriver.app daemon.
         if cua_driver_core::embedded_mode() {
             if let Some(on_startup) = on_startup.take() {
-                on_startup(McpDaemonStartup::Unreachable, false);
+                on_startup(McpDaemonStartup::Unreachable, false, "none");
             }
             anyhow::bail!(
                 "no Cua Driver daemon listening on {socket_path}. Start one with \
@@ -2069,7 +2123,7 @@ where
         let experimental_history = {
             if !crate::history_runtime::preview_admitted_preference() {
                 if let Some(on_startup) = on_startup.take() {
-                    on_startup(McpDaemonStartup::UnsupportedRelaunch, false);
+                    on_startup(McpDaemonStartup::UnsupportedRelaunch, false, "none");
                 }
                 anyhow::bail!(
                     "no Cua Driver daemon listening on {socket_path}. Start one in \
@@ -2090,6 +2144,7 @@ where
                         McpDaemonStartup::LaunchFailed
                     },
                     false,
+                    error.reason.telemetry_value(),
                 );
             }
             return Err(error.into());
@@ -2098,10 +2153,10 @@ where
     }
 
     if let Some(on_startup) = on_startup.take() {
-        on_startup(daemon, true);
+        on_startup(daemon, true, "none");
     }
 
-    run_mcp_runtime(crate::proxy::run_proxy(socket_path))
+    run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only))
 }
 
 pub(crate) fn run_mcp_runtime<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -2199,6 +2254,7 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--socket", "type": "string", "description": "Select an explicit daemon socket or named-pipe endpoint." },
                   { "name": "--direct", "type": "flag", "description": "Own the runtime in the MCP process; on macOS this explicitly accepts host TCC attribution. Mutually exclusive with --socket." },
                   { "name": "--embedded", "type": "flag", "description": "Declare embedding-host mode. Without --direct, requires the host's private service through --socket instead of auto-launching the standalone app." },
+                  { "name": "--text-only", "type": "flag", "description": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note." },
                   { "name": "--host-bundle-id", "type": "string", "description": "Advisory host bundle id label echoed in check_permissions output." },
                   { "name": "--grant", "type": "repeatable-string", "description": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Supported value: existing-profile." }
               ] },
@@ -4854,7 +4910,8 @@ fn cli_docs_literal() -> serde_json::Value {
                 ],
                 "flags": [
                     {"name":"direct","short_name":null,"help":"Own the runtime in this MCP process; mutually exclusive with --socket.","default_value":false},
-                    {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false}
+                    {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false},
+                    {"name":"text-only","short_name":null,"help":"Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },
@@ -5082,7 +5139,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": [
                     {"name":"show","abstract":"Print the full config.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
                     {"name":"get","abstract":"Print one config key.","discussion":"","arguments":[{"name":"key","help":"Config key to read.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"set","abstract":"Set one config key.","discussion":"Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor_motion call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
+                    {"name":"set","abstract":"Set one config key.","discussion":"Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor_motion call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
                     {"name":"reset","abstract":"Reset config to defaults.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
                 ]
             },
@@ -5357,6 +5414,7 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver config set cursor.motion.timing fitts", "Scale cursor move time with distance and target size"),
         ("cua-driver config set cursor.motion.timing native", "Drop the 600 ms floor of the default steady timing"),
         ("cua-driver config set cursor.motion.effects.trail true", "Turn the cursor trail on by default"),
+        ("cua-driver config set get_window_state.max_elements 2000", "Walk up to 2000 nodes when a read omits max_elements"),
     ]),
     ("config reset", &[("cua-driver config reset", "Restore the defaults")]),
     ("telemetry", &[("cua-driver telemetry status", "Show the effective telemetry setting")]),
@@ -5773,7 +5831,7 @@ fn diagnose_config_paths_section() -> String {
     let paths: &[(&str, String)] = &[
         (
             "user data dir",
-            format!("{home}/{}", crate::bundle::user_home_subdirectory()),
+            format!("{home}/.{}", crate::bundle::state_namespace()),
         ),
         (
             "config cache",
@@ -5781,10 +5839,7 @@ fn diagnose_config_paths_section() -> String {
         ),
         (
             "telemetry id",
-            format!(
-                "{home}/{}/.telemetry_id",
-                crate::bundle::user_home_subdirectory()
-            ),
+            format!("{home}/.{}/.telemetry_id", crate::bundle::state_namespace()),
         ),
         (
             "updater plist",
@@ -5894,7 +5949,7 @@ pub fn run_config_cmd(
                 Some(k) => k,
                 None => {
                     eprintln!("Usage: cua-driver config get <key>");
-                    eprintln!("Keys: capture_mode, max_image_dimension, version, platform, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                    eprintln!("Keys: capture_mode, max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
                     process::exit(64);
                 }
             };
@@ -5923,7 +5978,7 @@ pub fn run_config_cmd(
                 );
             } else {
                 eprintln!("Unknown config key: {key}");
-                eprintln!("Available keys: capture_mode, max_image_dimension, version, platform, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                eprintln!("Available keys: capture_mode, max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
                 process::exit(64);
             }
         }
@@ -5972,8 +6027,8 @@ pub fn run_config_cmd(
                 "max_image_dimension": 0
             });
             call("set_config", defaults);
-            // Also clear the saved cursor motion defaults, badge mode and
-            // opt-in cursor extras.
+            // Also clear the saved cursor motion defaults, badge mode,
+            // opt-in cursor extras and get_window_state walk defaults.
             exit_on_tool_error(&call(
                 "set_config",
                 serde_json::json!({
@@ -5982,6 +6037,8 @@ pub fn run_config_cmd(
                     "cursor.float": "default",
                     "cursor.halo": "default",
                     "cursor.rotate": "default",
+                    "get_window_state.max_elements": "default",
+                    "get_window_state.max_depth": "default",
                 }),
             ));
             println!("Config reset to defaults.");
@@ -6082,6 +6139,31 @@ fn first_sentence(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn launch_reasons_are_closed_labels() {
+        assert_eq!(
+            timeout_reason("/nonexistent/cua-driver-test.sock").telemetry_value(),
+            "socket_never_appeared"
+        );
+        let present = std::env::temp_dir();
+        assert_eq!(
+            timeout_reason(present.to_str().unwrap()).telemetry_value(),
+            "socket_not_answering"
+        );
+        assert_eq!(
+            LaunchDaemonReason::AppBundleMissing.telemetry_value(),
+            "app_bundle_missing"
+        );
+        assert_eq!(
+            LaunchDaemonReason::LaunchAgentNotLoaded.telemetry_value(),
+            "launch_agent_not_loaded"
+        );
+        assert_eq!(
+            LaunchDaemonReason::LaunchAgentIgnoresGrants.telemetry_value(),
+            "launch_agent_ignores_grants"
+        );
+    }
+
     #[test]
     fn wait_for_daemon_listening_zero_timeout_returns_false() {
         let directory = tempfile::tempdir().unwrap();

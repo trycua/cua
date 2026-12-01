@@ -29,11 +29,11 @@ use std::sync::{Mutex, OnceLock};
 
 #[cfg(target_os = "windows")]
 use cua_driver_core::daemon::named_pipe_exists;
-use cua_driver_core::daemon::{daemon_lock_path, probe_presence, DaemonPresence, ToolGate};
 pub use cua_driver_core::daemon::{
-    is_daemon_listening, send_request, socket_path_for_namespace, DaemonRequest, DaemonResponse,
-    ToolObservationOrigin,
+    is_daemon_listening, send_request, DaemonRequest, DaemonResponse, ToolObservationOrigin,
 };
+use cua_driver_core::daemon::{probe_presence, DaemonPresence, ToolGate};
+use cua_driver_core::paths::AppPaths;
 
 static ACTIVE_PROXY_SESSIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -85,7 +85,7 @@ async fn resume_trusted_connection(
     bind_trusted_connection(sdk, record.options, record.transport_session)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 fn reap_finished_connections(connection_tasks: &mut tokio::task::JoinSet<()>) {
     while let Some(result) = connection_tasks.try_join_next() {
         if let Err(error) = result {
@@ -157,7 +157,7 @@ fn active_proxy_sessions() -> &'static Mutex<HashSet<String>> {
     ACTIVE_PROXY_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 fn release_active_proxy_sessions() {
     if let Some(sessions) = ACTIVE_PROXY_SESSIONS.get() {
         let mut sessions = sessions.lock().unwrap();
@@ -344,7 +344,7 @@ fn history_relaunch_state_response(
 
 /// Returns the platform default socket/pipe path.
 pub fn default_socket_path() -> String {
-    socket_path_for_namespace(crate::bundle::state_namespace())
+    crate::bundle::app_paths().socket
 }
 
 /// Where `serve` records its PID.
@@ -372,26 +372,7 @@ impl PidFile {
 
 /// Returns the platform default PID file path.
 fn default_pid_file_path() -> String {
-    let namespace = crate::bundle::state_namespace();
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        format!("{home}/Library/Caches/{namespace}/{namespace}.pid")
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        format!("{home}/.cache/{namespace}/{namespace}.pid")
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:/Temp".into());
-        format!("{local}/{namespace}/{namespace}.pid")
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        "/tmp/cua-driver.pid".to_owned()
-    }
+    crate::bundle::app_paths().pid_file
 }
 
 // ── Protocol types ────────────────────────────────────────────────────────────
@@ -685,7 +666,7 @@ fn claim_standalone_socket(
     socket_path: &str,
     wait: std::time::Duration,
 ) -> anyhow::Result<std::fs::File> {
-    claim_daemon_lock(&daemon_lock_path(socket_path), socket_path, wait)
+    claim_daemon_lock(&AppPaths::pipe_lock_for(socket_path), socket_path, wait)
 }
 
 /// Remove the socket a dead daemon left at `socket_path`. Only the lock holder
@@ -738,7 +719,7 @@ fn claim_socket(socket_path: &str) -> anyhow::Result<Option<std::fs::File>> {
             return Ok(None);
         }
         claim_daemon_lock(
-            &daemon_lock_path(socket_path),
+            &AppPaths::pipe_lock_for(socket_path),
             socket_path,
             DAEMON_LOCK_WAIT,
         )
@@ -1903,17 +1884,12 @@ async fn serve_claimed_socket(
     let pid_file_path = pid_file.and_then(|pid_file| {
         pid_file.path(|| socket_path.eq_ignore_ascii_case(&default_socket_path()))
     });
-    if let Some(pid_path) = &pid_file_path {
-        if let Some(dir) = std::path::Path::new(pid_path).parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(pid_path, std::process::id().to_string());
-    }
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
             wait_for_parent_stdin_eof().await;
@@ -1964,9 +1940,12 @@ async fn serve_claimed_socket(
             }
         }
 
-        // All daemons use the current-user descriptor. Embedded daemons also
-        // reserve the pipe name with their first instance.
-        let first_pipe_instance = embedded && first_pipe;
+        // All daemons use the current-user descriptor and reserve the pipe
+        // name with their first instance. A standalone launch checks for a
+        // daemon before it builds its runtime, and a lockless embedded daemon
+        // can take the name in between; only the first-instance flag catches
+        // that.
+        let first_pipe_instance = first_pipe;
         let created = if sec_attrs_ptr.is_null() {
             ServerOptions::new()
                 .first_pipe_instance(first_pipe_instance)
@@ -1980,6 +1959,11 @@ async fn serve_claimed_socket(
         };
         let server = match created {
             Ok(server) => server,
+            Err(error) if first_pipe && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                anyhow::bail!(
+                    "named pipe {socket_path} is already held by another process; run `cua-driver stop` first ({error})"
+                );
+            }
             Err(error) if first_pipe => {
                 anyhow::bail!("create named pipe {socket_path}: {error}");
             }
@@ -1993,9 +1977,16 @@ async fn serve_claimed_socket(
         };
         if first_pipe {
             first_pipe = false;
-            // Announce only after the name is bound, so the banner never
-            // claims a pipe that failed to open.
+            // Announce and record the PID only after the name is bound, so a
+            // launch that lost the pipe never claims it or overwrites the PID
+            // file of the daemon that holds it.
             eprintln!("Cua Driver daemon listening on {socket_path}");
+            if let Some(pid_path) = pid_file_path.as_deref() {
+                if let Some(dir) = std::path::Path::new(pid_path).parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(pid_path, std::process::id().to_string());
+            }
         }
 
         tokio::select! {
@@ -2008,6 +1999,7 @@ async fn serve_claimed_socket(
                     continue;
                 }
                 consecutive_failures = 0;
+                reap_finished_connections(&mut connection_tasks);
                 let expected_sid = unsafe { current_user_sid_string() };
                 let client_process_id =
                     unsafe { named_pipe_client_process_id(server.as_raw_handle().cast()) };
@@ -2039,7 +2031,7 @@ async fn serve_claimed_socket(
                 let shutdown_tx2 = shutdown_tx.clone();
                 let trusted_resume_registry = trusted_resume_registry.clone();
 
-                tokio::spawn(async move {
+                connection_tasks.spawn(async move {
                     let (reader, mut writer) = tokio::io::split(server);
                     let mut lines = BufReader::new(reader).lines();
 
@@ -2383,6 +2375,11 @@ async fn serve_claimed_socket(
         }
     }
 
+    // Accepted connections may still own SDK/session state after the listener
+    // stops. Abort and join them before tearing down the SDK runtime.
+    connection_tasks.shutdown().await;
+    release_active_proxy_sessions();
+
     if let Some(pid_path) = &pid_file_path {
         remove_owned_pid_file(pid_path);
     }
@@ -2438,8 +2435,8 @@ mod named_pipe_authentication_tests {
 #[cfg(all(test, target_os = "windows"))]
 mod pipe_release_tests {
     use super::{
-        claim_daemon_lock, daemon_lock_path, is_released, probe_presence, serving_daemon,
-        stop_daemon, DaemonPresence, StopOutcome,
+        claim_daemon_lock, is_released, probe_presence, serve_claimed_socket, serving_daemon,
+        stop_daemon, AppPaths, DaemonPresence, PidFile, StopOutcome,
     };
     use std::time::Duration;
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -2448,12 +2445,23 @@ mod pipe_release_tests {
         tokio::task::spawn_blocking(f).await.unwrap()
     }
 
+    /// Removes a test pipe's lock file from `%LOCALAPPDATA%` once the test
+    /// ends. Declared before the lock, so it drops after the lock closes.
+    struct RemoveLockFile(std::path::PathBuf);
+
+    impl Drop for RemoveLockFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_daemon_whose_pipe_never_answers_has_not_released() {
         let pipe = format!(
             r"\\.\pipe\cua-driver-release-{}",
             uuid::Uuid::new_v4().simple()
         );
+        let _lock_file = RemoveLockFile(AppPaths::pipe_lock_for(&pipe));
         // One instance that never answers. The first probe connects to it and
         // holds it waiting for a reply, so every later check finds it busy.
         let instance = ServerOptions::new()
@@ -2479,12 +2487,13 @@ mod pipe_release_tests {
             StopOutcome::StillStarting
         );
 
-        let lock = claim_daemon_lock(&daemon_lock_path(&pipe), &pipe, Duration::ZERO).unwrap();
+        let lock =
+            claim_daemon_lock(&AppPaths::pipe_lock_for(&pipe), &pipe, Duration::ZERO).unwrap();
         let probe = pipe.clone();
         assert_eq!(
             blocking(move || probe_presence(&probe)).await,
             DaemonPresence::Starting {
-                lock_held: daemon_lock_path(&pipe)
+                lock_held: AppPaths::pipe_lock_for(&pipe)
             }
         );
         let probe = pipe.clone();
@@ -2509,6 +2518,126 @@ mod pipe_release_tests {
         let probe = pipe.clone();
         assert_eq!(blocking(move || serving_daemon(&probe)).await, None);
         drop(lock);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_never_serves_beside_a_pipe_taken_after_its_check() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let pipe = format!(
+            r"\\.\pipe\cua-driver-late-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let _lock_file = RemoveLockFile(AppPaths::pipe_lock_for(&pipe));
+        // The launch found nothing and claimed its lock; a lockless embedded
+        // daemon then takes the name before the launch binds.
+        let lock =
+            claim_daemon_lock(&AppPaths::pipe_lock_for(&pipe), &pipe, Duration::ZERO).unwrap();
+        let _embedded = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe)
+            .unwrap();
+        // The PID file names the daemon that holds the pipe.
+        let pid_dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_dir.path().join("daemon.pid");
+        std::fs::write(&pid_file, "4242").unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            serve_claimed_socket(
+                sdk,
+                &pipe,
+                Some(&PidFile::At(pid_file.to_str().unwrap().to_owned())),
+                Some(lock),
+            ),
+        )
+        .await
+        .expect("the launch gives up at once")
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("is already held by another process"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), "4242");
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod pipe_shutdown_tests {
+    use super::{active_proxy_sessions, serve_claimed_socket, PidFile};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+
+    async fn connect(pipe: &str) -> BufReader<NamedPipeClient> {
+        for _ in 0..250 {
+            if let Ok(client) = ClientOptions::new().open(pipe) {
+                return BufReader::new(client);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("daemon never opened {pipe}");
+    }
+
+    async fn request(client: &mut BufReader<NamedPipeClient>, line: serde_json::Value) {
+        let mut line = line.to_string();
+        line.push('\n');
+        client.get_mut().write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        client.read_line(&mut reply).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_drains_open_connections_and_releases_proxy_sessions() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let pipe = format!(
+            r"\\.\pipe\cua-driver-drain-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("driver.pid");
+        let session = format!("drain-{}", uuid::Uuid::new_v4().simple());
+
+        // The Windows serve future is not `Send`, so drive it beside the
+        // clients on this task instead of spawning it.
+        let pid_file_arg = PidFile::At(pid_file.to_str().unwrap().to_owned());
+        let serve = serve_claimed_socket(sdk, &pipe, Some(&pid_file_arg), None);
+        let clients = async {
+            let mut control = connect(&pipe).await;
+            request(
+                &mut control,
+                serde_json::json!({"method": "session_begin", "session_id": session}),
+            )
+            .await;
+            assert!(active_proxy_sessions().lock().unwrap().contains(&session));
+            assert_eq!(
+                std::fs::read_to_string(&pid_file).unwrap(),
+                std::process::id().to_string()
+            );
+
+            let mut stopper = connect(&pipe).await;
+            request(&mut stopper, serde_json::json!({"method": "shutdown"})).await;
+            control
+        };
+        let (served, mut control) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(serve, clients)
+        })
+        .await
+        .expect("the daemon exits after shutdown");
+        served.unwrap();
+
+        // The control connection was still open; shutdown must have closed it.
+        let mut rest = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), control.read_line(&mut rest))
+            .await
+            .expect("shutdown closes connections it accepted");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?} {rest:?}");
+        assert!(!active_proxy_sessions().lock().unwrap().contains(&session));
+        assert!(!pid_file.exists());
     }
 }
 
@@ -2541,7 +2670,7 @@ fn adopt_inherited_socket_lock(socket_path: &str) -> Option<std::fs::File> {
     if fd < 0 {
         return None;
     }
-    let expected = std::fs::metadata(daemon_lock_path(socket_path)).ok()?;
+    let expected = std::fs::metadata(AppPaths::pipe_lock_for(socket_path)).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
         return None;
@@ -2710,14 +2839,21 @@ fn stop_daemon(
 
 /// Whether a probe that found no daemon answering still sees its endpoint
 /// held: on Windows any instance of its pipe, free or busy; on Unix a socket
-/// that still accepts connections. An embedded daemon takes no lock, so this
-/// is the only sign of one that answers late.
+/// that still accepts connections, reached directly or through a symlink. An
+/// embedded daemon takes no lock, so this is the only sign of one that
+/// answers late.
 fn endpoint_still_held(socket_path: &str, presence: &DaemonPresence) -> bool {
     let _ = socket_path;
     match presence {
         DaemonPresence::Serving { .. } => false,
         #[cfg(unix)]
         DaemonPresence::Stale { .. } => socket_accepts(socket_path),
+        #[cfg(unix)]
+        DaemonPresence::Absent => {
+            std::fs::metadata(socket_path).is_ok_and(|metadata| {
+                std::os::unix::fs::FileTypeExt::is_socket(&metadata.file_type())
+            }) && socket_accepts(socket_path)
+        }
         #[cfg(target_os = "windows")]
         _ => named_pipe_exists(socket_path),
         #[cfg(not(target_os = "windows"))]
@@ -2734,12 +2870,13 @@ const SOCKET_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 
 /// Whether something still listens on the Unix socket at `socket_path`. Only
 /// refusal on every try, or a missing path, counts as no listener: macOS also
-/// refuses while a live listener's accept queue is full, and any other error
-/// is no proof the listener is gone.
+/// refuses while a live listener's accept queue is full, and any other error,
+/// such as a full queue on Linux, is no proof the listener is gone. No try
+/// waits on the listener.
 #[cfg(unix)]
 fn socket_accepts(socket_path: &str) -> bool {
     for attempt in 0..SOCKET_PROBE_ATTEMPTS {
-        match std::os::unix::net::UnixStream::connect(socket_path) {
+        match cua_driver_core::ipc::try_connect_unix(socket_path) {
             Ok(_) => return true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
@@ -2786,9 +2923,9 @@ fn is_released(socket_path: &str) -> bool {
         #[cfg(unix)]
         DaemonPresence::Starting { .. } => std::fs::symlink_metadata(socket_path).is_err(),
         #[cfg(unix)]
-        DaemonPresence::Stale { .. } => !socket_accepts(socket_path),
-        #[cfg(unix)]
-        DaemonPresence::Absent => true,
+        presence @ (DaemonPresence::Stale { .. } | DaemonPresence::Absent) => {
+            !endpoint_still_held(socket_path, &presence)
+        }
         #[cfg(target_os = "windows")]
         DaemonPresence::Absent | DaemonPresence::Stale { .. } | DaemonPresence::Starting { .. } => {
             !named_pipe_exists(socket_path)
@@ -3191,9 +3328,9 @@ mod socket_tests {
 #[cfg(all(test, unix))]
 mod presence_tests {
     use super::{
-        claim_daemon_lock, claim_socket, daemon_lock_path, is_released, probe_presence,
-        remove_stale_socket, run_serve, send_request, serve_claimed_socket, serving_daemon,
-        stop_daemon, DaemonPresence, DaemonRequest, StopOutcome, ToolGate,
+        claim_daemon_lock, claim_socket, is_released, probe_presence, remove_stale_socket,
+        run_serve, send_request, serve_claimed_socket, serving_daemon, stop_daemon, AppPaths,
+        DaemonPresence, DaemonRequest, StopOutcome, ToolGate,
     };
     use std::time::Duration;
 
@@ -3244,11 +3381,11 @@ mod presence_tests {
         );
         assert!(is_released(path));
         // The probe released the lock it tried, so a launch can take it.
-        let lock = claim_daemon_lock(&daemon_lock_path(path), path, Duration::ZERO).unwrap();
+        let lock = claim_daemon_lock(&AppPaths::pipe_lock_for(path), path, Duration::ZERO).unwrap();
         assert_eq!(
             probe_presence(path),
             DaemonPresence::Starting {
-                lock_held: daemon_lock_path(path)
+                lock_held: AppPaths::pipe_lock_for(path)
             }
         );
         assert!(!is_released(path));
@@ -3280,6 +3417,113 @@ mod presence_tests {
         assert_eq!(serving_daemon(path), None);
     }
 
+    #[test]
+    fn a_symlink_to_a_socket_that_never_answers_is_held() {
+        let directory = cua_driver_testkit::socket_tempdir().unwrap();
+        let target = directory.path().join("target.sock");
+        let socket = directory.path().join("driver.sock");
+        let path = socket.to_str().unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &socket).unwrap();
+        assert_eq!(probe_presence(path), DaemonPresence::Absent);
+        assert!(!is_released(path));
+        assert_eq!(serving_daemon(path), Some(None));
+
+        drop(listener);
+        assert!(is_released(path));
+        assert_eq!(serving_daemon(path), None);
+    }
+
+    #[test]
+    fn a_fifo_at_the_lock_path_never_blocks_a_probe() {
+        let directory = cua_driver_testkit::socket_tempdir().unwrap();
+        let socket = directory.path().join("driver.sock");
+        let path = socket.to_str().unwrap().to_owned();
+        let fifo = std::ffi::CString::new(
+            AppPaths::pipe_lock_for(&path)
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (presence_tx, presence_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = presence_tx.send(probe_presence(&path));
+        });
+        assert_eq!(
+            presence_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            DaemonPresence::Absent
+        );
+    }
+
+    /// A Unix listener with a backlog of zero, so one pending connection
+    /// fills its accept queue.
+    #[cfg(target_os = "linux")]
+    fn listen_with_no_backlog(socket: &std::path::Path) -> std::os::fd::OwnedFd {
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = socket.as_os_str().as_bytes();
+        unsafe {
+            let raw = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            assert!(raw >= 0, "socket: {}", std::io::Error::last_os_error());
+            let listener = std::os::fd::OwnedFd::from_raw_fd(raw);
+            let mut address: libc::sockaddr_un = std::mem::zeroed();
+            address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (slot, byte) in address.sun_path.iter_mut().zip(path) {
+                *slot = libc::c_char::from_ne_bytes([*byte]);
+            }
+            let length = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            assert_eq!(
+                libc::bind(raw, (&address as *const libc::sockaddr_un).cast(), length),
+                0,
+                "bind: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(libc::listen(raw, 0), 0);
+            listener
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listener_with_a_full_accept_queue_is_held_and_never_blocks_a_probe() {
+        let directory = cua_driver_testkit::socket_tempdir().unwrap();
+        let socket = directory.path().join("driver.sock");
+        let path = socket.to_str().unwrap();
+        let listener = listen_with_no_backlog(&socket);
+        let mut pending = Vec::new();
+        let full = loop {
+            match cua_driver_core::ipc::try_connect_unix(path) {
+                Ok(stream) => pending.push(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break true,
+                Err(error) => panic!("connect: {error}"),
+            }
+            if pending.len() > 16 {
+                break false;
+            }
+        };
+        assert!(full, "the accept queue never filled");
+
+        let started = std::time::Instant::now();
+        assert!(matches!(probe_presence(path), DaemonPresence::Stale { .. }));
+        assert!(!is_released(path));
+        assert_eq!(serving_daemon(path), Some(None));
+        remove_stale_socket(path);
+        assert!(
+            socket.exists(),
+            "a socket that still listens is never cleared"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "probing a full accept queue took {:?}",
+            started.elapsed()
+        );
+
+        drop(pending);
+        drop(listener);
+        assert!(is_released(path));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_relaunch_adopts_only_the_lock_its_launcher_holds() {
@@ -3288,7 +3532,7 @@ mod presence_tests {
         let directory = cua_driver_testkit::socket_tempdir().unwrap();
         let socket = directory.path().join("driver.sock");
         let path = socket.to_str().unwrap();
-        let held = claim_daemon_lock(&daemon_lock_path(path), path, Duration::ZERO).unwrap();
+        let held = claim_daemon_lock(&AppPaths::pipe_lock_for(path), path, Duration::ZERO).unwrap();
         let mut env = crate::env_vars::Overrides::new();
 
         // The same open file, as a relaunch inherits it.
@@ -3297,7 +3541,7 @@ mod presence_tests {
         assert!(adopt_inherited_socket_lock(path).is_some());
 
         // Another open of the lock file, whose lock someone else holds.
-        let foreign = std::fs::File::open(daemon_lock_path(path)).unwrap();
+        let foreign = std::fs::File::open(AppPaths::pipe_lock_for(path)).unwrap();
         let foreign_fd = unsafe { libc::dup(foreign.as_raw_fd()) };
         env.set(INHERITED_SOCKET_LOCK_FD_ENV, foreign_fd.to_string());
         assert!(adopt_inherited_socket_lock(path).is_none());
@@ -3340,7 +3584,7 @@ mod presence_tests {
             .unwrap()
             .unwrap();
         assert_eq!(presence(&socket).await, DaemonPresence::Absent);
-        let _ = std::fs::remove_file(daemon_lock_path(&socket));
+        let _ = std::fs::remove_file(AppPaths::pipe_lock_for(&socket));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3394,7 +3638,7 @@ mod presence_tests {
             .unwrap()
             .unwrap();
         server.await.unwrap().unwrap();
-        let _ = std::fs::remove_file(daemon_lock_path(&socket));
+        let _ = std::fs::remove_file(AppPaths::pipe_lock_for(&socket));
     }
 }
 
@@ -4476,7 +4720,7 @@ mod trusted_resume_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, target_os = "windows")))]
 mod connection_reaping_tests {
     use super::reap_finished_connections;
 
@@ -4543,6 +4787,8 @@ mod session_boundary_tests {
 
     #[test]
     fn browser_download_approval_requires_a_live_proxy_session() {
+        // Daemon shutdown tests clear the shared proxy-session set.
+        let _guard = crate::test_runtime_lock().blocking_lock();
         let session = "approval-boundary-test";
         let mut raw_download = json!({"destination_root": "/private/path"});
         inject_browser_approvals("browser_download", &mut raw_download, Some(session));

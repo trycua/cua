@@ -436,6 +436,7 @@ impl Tool for HotkeyTool {
                         wid,
                         item.path,
                         super::invoke_menu::MenuRequest::KeyEquivalent(key_display.clone()),
+                        false,
                     )
                     .await;
                     // Only unavailable background menus may fall back to keys;
@@ -706,13 +707,13 @@ impl Tool for HotkeyTool {
     }
 }
 
+/// Keys may follow only a plain `background_unavailable`: not while a menu
+/// the menu route opened may still be open and would take them.
 fn menu_allows_key_fallback(result: &ToolResult) -> bool {
+    let data = result.structured_content.as_ref();
     result.is_error == Some(true)
-        && result
-            .structured_content
-            .as_ref()
-            .and_then(|v| v["code"].as_str())
-            == Some("background_unavailable")
+        && data.and_then(|v| v["code"].as_str()) == Some("background_unavailable")
+        && data.and_then(|v| v["menu_may_be_open"].as_bool()) != Some(true)
 }
 
 fn delivered_structured(foreground: bool, chromium_embedder: bool) -> Value {
@@ -764,6 +765,12 @@ mod tests {
         }
         assert!(!menu_allows_key_fallback(&ToolResult::error("unknown")));
         assert!(!menu_allows_key_fallback(&ToolResult::text("done")));
+        // A menu the route opened may still be open: keys would land in it.
+        let open = ToolResult::error("refused").with_structured(serde_json::json!({
+            "code": "background_unavailable",
+            "menu_may_be_open": true
+        }));
+        assert!(!menu_allows_key_fallback(&open));
     }
 
     #[test]

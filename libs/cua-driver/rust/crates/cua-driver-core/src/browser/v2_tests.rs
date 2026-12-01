@@ -18,7 +18,6 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::{json, Value};
 
-use crate::action_record::ActionExecutionRecord;
 use crate::protocol::{Content, ToolResult};
 use crate::tool::Tool;
 
@@ -1102,6 +1101,12 @@ struct FixtureFocus {
     /// can guard a background attach.
     browser_off_space: bool,
     guards: StdMutex<Vec<(i64, u64)>>,
+    /// Re-proofs of the approved endpoint that still find it. After them it
+    /// is gone, owned by `reproof_owner` when set, or refused by the platform
+    /// as owner-mismatched when `reproof_refuses`. `None` always finds it.
+    reproofs_left: StdMutex<Option<usize>>,
+    reproof_owner: Option<i64>,
+    reproof_refuses: bool,
     /// A live background guard puts the user's app straight back when the
     /// browser brings itself forward, and records that it did.
     guard_live: Arc<AtomicBool>,
@@ -1292,13 +1297,29 @@ impl BrowserPlatform for FixturePlatform {
         if expected_ws_url != self.ws_url {
             return Ok(None);
         }
+        let mut owner_pid = pid;
+        if let Some(left) = self.focus.reproofs_left.lock().unwrap().as_mut() {
+            if *left > 0 {
+                *left -= 1;
+            } else if self.focus.reproof_refuses {
+                return Err(BrowserRefusal::new(
+                    super::refusal::BrowserRefusalCode::BrowserEndpointOwnerMismatch,
+                    "the fixture DevTools endpoint changed",
+                ));
+            } else {
+                match self.focus.reproof_owner {
+                    Some(owner) => owner_pid = owner,
+                    None => return Ok(None),
+                }
+            }
+        }
         Ok(Some(OwnedEndpoint {
             ws_url: self.ws_url.clone(),
             http_port: None,
             transport: EndpointTransport::LegacyJsonVersion,
             ownership: EndpointOwnershipProof {
                 method: EndpointOwnershipMethod::ListeningSocketPid,
-                owner_pid: pid,
+                owner_pid,
                 listener_pid: None,
                 detail: Some("fixture exact approved endpoint".to_owned()),
             },
@@ -1910,10 +1931,7 @@ async fn cancelled_prepare_probe_releases_only_its_socket_hold() {
                 .call(None, "Target.getTargets", json!({}))
                 .await
                 .unwrap();
-            f.engine
-                .pool
-                .release_existing(&url, u64::MAX, super::cdp_ws::SharedSocketRelease::Close)
-                .await;
+            f.engine.pool.release_existing(&url, u64::MAX).await;
         }
         crate::session::fire_session_end("prepare-cancelled-probe");
     }
@@ -3900,7 +3918,7 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
         "delivery_mode": "foreground", "session": SESSION
     });
     let foreground = BrowserClickTool::new(f.engine.clone())
-        .invoke(foreground_args.clone())
+        .invoke(foreground_args)
         .await;
     let s = structured(&foreground);
     assert_eq!(s["status"], "ok", "{s}");
@@ -3908,11 +3926,7 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
     assert_eq!(s["delivery_mode"], "foreground");
     let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
     assert_eq!(mouse.len(), 2, "press and release: {mouse:?}");
-    let public = ActionExecutionRecord::from_legacy("browser_click", &foreground_args, s)
-        .expect("browser click action record")
-        .public_result()
-        .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
+    let public = public_action_result(&foreground);
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
 
     let pointer_args = json!({
@@ -3920,16 +3934,12 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
         "delivery_mode": "foreground", "session": SESSION
     });
     let pointer = BrowserPointerTool::new(f.engine.clone())
-        .invoke(pointer_args.clone())
+        .invoke(pointer_args)
         .await;
     let p = structured(&pointer);
     assert_eq!(p["status"], "ok", "{p}");
     assert_eq!(p["delivery_mode"], "foreground", "{p}");
-    let public = ActionExecutionRecord::from_legacy("browser_pointer", &pointer_args, p)
-        .expect("browser pointer action record")
-        .public_result()
-        .expect("public browser pointer result");
-    let public = serde_json::to_value(public).expect("serialize public result");
+    let public = public_action_result(&pointer);
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
 }
 
@@ -4820,6 +4830,9 @@ async fn partial_keystrokes_report_exact_delivered_prefix() {
     assert_eq!(refusal["detail"]["requested_chars"], 4);
     assert_eq!(refusal["detail"]["delivered_chars"], 2);
     assert_eq!(refusal["detail"]["retryable"], false);
+    let public = public_action_result(&result);
+    assert_eq!(public["effect"], "partial", "{public}");
+    assert_eq!(public["delivery"]["delivered_count"], 2, "{public}");
 }
 
 #[tokio::test]
@@ -5162,6 +5175,10 @@ async fn dom_event_click_returns_when_its_handler_opens_a_dialog() {
     assert_eq!(s["route"], "dom_event", "{s}");
     assert_eq!(s["dialog"]["present"], true, "{s}");
     assert_eq!(s["dialog"]["kind"], "confirm", "{s}");
+    let public = public_action_result(&clicked);
+    assert_eq!(public["effect"], "unverifiable", "{public}");
+    assert_eq!(public["route"], "dom", "{public}");
+    assert_eq!(public["escalation"]["target"], "page", "{public}");
     let dialog_id = s["dialog"]["dialog_id"]
         .as_str()
         .expect("dialog id")
@@ -5261,6 +5278,13 @@ async fn dom_event_click_refuses_while_a_dialog_is_already_open() {
     let s = structured(&second);
     assert_eq!(s["refusal"]["code"], "browser_action_unavailable", "{s}");
     assert_eq!(s["refusal"]["detail"]["dialog"]["present"], true, "{s}");
+    let public = public_action_result(&second);
+    assert_eq!(public["effect"], "refused", "{public}");
+    assert_eq!(
+        public["error"]["code"], "browser_action_unavailable",
+        "{public}"
+    );
+    assert!(public.get("delivery").is_none(), "{public}");
     let clicks = recorded_calls(&f, "Runtime.callFunctionOn")
         .into_iter()
         .filter(|(_, p)| {
@@ -5362,6 +5386,11 @@ async fn trusted_click_returns_when_a_dialog_opens_on(opener: &'static str) {
     assert_eq!(s["route"], "trusted", "{s}");
     assert_eq!(s["dialog"]["present"], true, "{s}");
     assert_eq!(s["dialog"]["kind"], "confirm", "{s}");
+    let public = public_action_result(&clicked);
+    assert_eq!(public["effect"], "unverifiable", "{public}");
+    assert_eq!(public["route"], "trusted_input", "{public}");
+    assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
+    assert_eq!(public["escalation"]["target"], "page", "{public}");
     let dialog_id = s["dialog"]["dialog_id"]
         .as_str()
         .expect("dialog id")
@@ -5465,13 +5494,14 @@ async fn a_detached_dialog_that_closed_unseen_stops_blocking_clicks() {
     assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
 }
 
-fn public_click_result(result: &ToolResult) -> Value {
+/// The public `ActionResult` a browser action's own record projects.
+fn public_action_result(result: &ToolResult) -> Value {
     let public = result
         .action_record
         .as_ref()
-        .expect("typed browser click action record")
+        .expect("typed browser action record")
         .public_result()
-        .expect("public browser click result");
+        .expect("public browser action result");
     serde_json::to_value(public).expect("serialize public result")
 }
 
@@ -5493,7 +5523,7 @@ async fn trusted_ref_click_confirms_a_target_state_change() {
         content,
         Content::Text { text, .. } if text.contains("confirmed a target-state change")
     )));
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "confirmed", "{public}");
     assert_eq!(public["route"], "trusted_input", "{public}");
     assert_eq!(public["delivery"]["mode"], "background", "{public}");
@@ -5522,7 +5552,7 @@ async fn trusted_ref_click_that_changes_nothing_is_unverifiable_with_readback() 
         Content::Text { text, .. }
             if text.contains("target state remained unchanged; application effect is unverifiable")
     )));
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert_eq!(public["route"], "trusted_input", "{public}");
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
@@ -5550,7 +5580,7 @@ async fn trusted_ref_click_without_readback_is_unverifiable_without_evidence() {
         }))
         .await;
 
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert!(public["evidence"].is_null(), "{public}");
     assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
@@ -5568,18 +5598,10 @@ async fn trusted_coordinate_click_has_no_target_to_read_back() {
         .await;
 
     assert_eq!(structured(&result)["status"], "ok");
-    assert!(result.action_record.is_none());
     assert!(recorded_calls(&f, "DOM.resolveNode").is_empty());
-    let public = ActionExecutionRecord::from_legacy(
-        "browser_click",
-        &json!({ "x": 10, "y": 20 }),
-        structured(&result),
-    )
-    .expect("browser click action record")
-    .public_result()
-    .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
+    assert!(public["evidence"].is_null(), "{public}");
 }
 
 #[tokio::test]
@@ -5603,7 +5625,7 @@ async fn trusted_ref_click_whose_node_does_not_resolve_is_unverifiable_without_e
         content,
         Content::Text { text, .. } if text.contains("semantic target readback was unavailable")
     )));
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert!(public["evidence"].is_null(), "{public}");
     assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), 2);
@@ -5789,6 +5811,270 @@ async fn a_failed_enter_after_insert_text_is_reported_not_counted() {
     // The failed keyDown may still have reached the page.
     assert_eq!(refusal["detail"]["enter_uncertain"], true, "{refusal}");
     assert_eq!(recorded_calls(&f, "Input.insertText").len(), 1);
+}
+
+fn needs_setup_focus(reproofs_left: usize, reproof_owner: Option<i64>) -> Arc<FixtureFocus> {
+    Arc::new(FixtureFocus {
+        reproofs_left: StdMutex::new(Some(reproofs_left)),
+        reproof_owner,
+        ..Default::default()
+    })
+}
+
+async fn attach_existing_profile(f: &Fixture, session: &str, transport: &str) -> Value {
+    let prepared = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": session,
+            "_transport_session_id": transport,
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+    structured(&prepared).clone()
+}
+
+async fn existing_profile_state(f: &Fixture, session: &str, transport: &str) -> Value {
+    let state = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": session,
+            "_transport_session_id": transport
+        }))
+        .await;
+    structured(&state).clone()
+}
+
+fn assert_needs_setup(state: &Value, code: &str, session: &str) {
+    assert_eq!(state["status"], "refused", "{state}");
+    let refusal = &state["refusal"];
+    assert_eq!(refusal["code"], code, "{refusal}");
+    assert_eq!(refusal["detail"]["attachment"], "needs_setup", "{refusal}");
+    assert_eq!(
+        refusal["detail"]["next_call"],
+        json!({
+            "tool": "browser_prepare",
+            "arguments": {
+                "pid": 1,
+                "window_id": 7,
+                "session": session,
+                "strategy": { "kind": "existing_profile" },
+            },
+        }),
+        "{refusal}"
+    );
+}
+
+#[tokio::test]
+async fn get_browser_state_reports_a_lost_endpoint_as_needs_setup_until_prepare() {
+    for (owner, code, transport) in [
+        (None, "browser_requires_setup", "needs-setup-gone"),
+        (
+            Some(99),
+            "browser_endpoint_owner_mismatch",
+            "needs-setup-owner",
+        ),
+    ] {
+        let focus = needs_setup_focus(usize::MAX, owner);
+        let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+        let prepared = attach_existing_profile(&f, transport, transport).await;
+        assert_eq!(prepared["status"], "ok", "{prepared}");
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_eq!(state["status"], "ok", "{state}");
+
+        // The endpoint is gone, or another process owns it.
+        *focus.reproofs_left.lock().unwrap() = Some(0);
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_needs_setup(&state, code, transport);
+        let grant = f
+            .engine
+            .existing_profile_grant(transport, Some(transport), 1)
+            .await
+            .unwrap()
+            .expect("the approval is kept");
+        assert!(matches!(
+            grant.attachment,
+            super::grant::Attachment::NeedsSetup { .. }
+        ));
+        assert_eq!(
+            f.engine
+                .pool
+                .shared_socket_holders(&f._server.ws_url())
+                .await,
+            None,
+            "a grant that needs setup holds no socket"
+        );
+
+        // Even once the endpoint is back, only browser_prepare attaches again.
+        *focus.reproofs_left.lock().unwrap() = None;
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_needs_setup(&state, code, transport);
+
+        let prepared = attach_existing_profile(&f, transport, transport).await;
+        assert_eq!(prepared["status"], "ok", "{prepared}");
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_eq!(state["status"], "ok", "{state}");
+        crate::session::fire_session_end(transport);
+    }
+}
+
+#[tokio::test]
+async fn a_reconnect_that_cannot_prove_the_endpoint_needs_setup() {
+    const TRANSPORT: &str = "needs-setup-reconnect";
+    // The bind proves the endpoint once; the reconnect's proof finds it gone.
+    let focus = needs_setup_focus(usize::MAX, None);
+    let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+    let prepared = attach_existing_profile(&f, TRANSPORT, TRANSPORT).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let grant = f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    // The socket is lost, so the next call has to reconnect.
+    f.engine
+        .pool
+        .release_existing(&grant.endpoint_ws_url, grant.generation)
+        .await;
+    *focus.reproofs_left.lock().unwrap() = Some(1);
+
+    let state = existing_profile_state(&f, TRANSPORT, TRANSPORT).await;
+    assert_needs_setup(&state, "browser_requires_setup", TRANSPORT);
+    let grant = f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .expect("the approval is kept");
+    assert!(matches!(
+        grant.attachment,
+        super::grant::Attachment::NeedsSetup { .. }
+    ));
+    assert_eq!(
+        grant.reconnect_attempts_remaining,
+        super::grant::MAX_RECONNECT_ATTEMPTS
+    );
+    crate::session::fire_session_end(TRANSPORT);
+}
+
+#[tokio::test]
+async fn an_ended_session_parks_its_socket_until_every_session_is_revoked() {
+    const TRANSPORT: &str = "parked-revoke-all";
+    let (f, _) = protected_existing_profile_fixture().await;
+    let prepared = attach_existing_profile(&f, TRANSPORT, TRANSPORT).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let url = f._server.ws_url();
+
+    crate::session::fire_session_end(TRANSPORT);
+    assert_eq!(
+        f.engine.pool.shared_socket_holders(&url).await,
+        Some(1),
+        "the parked grant keeps the consented socket open"
+    );
+    assert!(f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .is_none());
+
+    f.engine.close_parked_sockets().await;
+    assert_eq!(f.engine.pool.shared_socket_holders(&url).await, None);
+}
+
+#[tokio::test]
+async fn revoking_a_grant_also_closes_the_socket_an_ended_session_parked() {
+    let (f, _) = protected_existing_profile_fixture().await;
+    let parked =
+        attach_existing_profile(&f, "parked-then-revoked-a", "parked-then-revoked-a").await;
+    assert_eq!(parked["status"], "ok", "{parked}");
+    crate::session::fire_session_end("parked-then-revoked-a");
+    let joined =
+        attach_existing_profile(&f, "parked-then-revoked-b", "parked-then-revoked-b").await;
+    assert_eq!(joined["status"], "ok", "{joined}");
+    assert_eq!(joined["side_effects"]["displayed_consent_prompt"], false);
+    let url = f._server.ws_url();
+    assert_eq!(f.engine.pool.shared_socket_holders(&url).await, Some(2));
+
+    // A security end of the only attached grant closes the socket, as it
+    // did when a parked socket had no holder at all.
+    f.engine
+        .revoke_existing_profile_grant("parked-then-revoked-b", Some("parked-then-revoked-b"), 1)
+        .await;
+    assert_eq!(f.engine.pool.shared_socket_holders(&url).await, None);
+    crate::session::fire_session_end("parked-then-revoked-b");
+}
+
+#[tokio::test]
+async fn a_reconnect_whose_platform_proof_refuses_the_owner_needs_setup() {
+    const TRANSPORT: &str = "needs-setup-reconnect-refused";
+    let focus = Arc::new(FixtureFocus {
+        reproof_refuses: true,
+        ..Default::default()
+    });
+    let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+    let prepared = attach_existing_profile(&f, TRANSPORT, TRANSPORT).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let grant = f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    f.engine
+        .pool
+        .release_existing(&grant.endpoint_ws_url, grant.generation)
+        .await;
+    // The bind's proof passes; the reconnect's proof is refused.
+    *focus.reproofs_left.lock().unwrap() = Some(1);
+
+    let state = existing_profile_state(&f, TRANSPORT, TRANSPORT).await;
+    assert_needs_setup(&state, "browser_endpoint_owner_mismatch", TRANSPORT);
+    crate::session::fire_session_end(TRANSPORT);
+}
+
+#[tokio::test]
+async fn a_session_end_ends_every_parked_hold_on_a_socket_that_is_already_gone() {
+    let (f, _) = protected_existing_profile_fixture().await;
+    let generation = |session: &'static str| {
+        let engine = f.engine.clone();
+        async move {
+            engine
+                .existing_profile_grant(session, Some(session), 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .generation
+        }
+    };
+    let a = attach_existing_profile(&f, "park-dead-socket-a", "park-dead-socket-a").await;
+    assert_eq!(a["status"], "ok", "{a}");
+    let a_generation = generation("park-dead-socket-a").await;
+    let b = attach_existing_profile(&f, "park-dead-socket-b", "park-dead-socket-b").await;
+    assert_eq!(b["status"], "ok", "{b}");
+    let b_generation = generation("park-dead-socket-b").await;
+    crate::session::fire_session_end("park-dead-socket-a");
+    assert!(f
+        .engine
+        .existing_profile_grants
+        .all_parked()
+        .iter()
+        .any(|parked| parked.generation == a_generation));
+
+    // The socket goes away while B still uses it; then B's session ends.
+    let url = f._server.ws_url();
+    f.engine.pool.release_existing(&url, a_generation).await;
+    f.engine.pool.release_existing(&url, b_generation).await;
+    crate::session::fire_session_end("park-dead-socket-b");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !f.engine.existing_profile_grants.all_parked().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("no grant stays parked on a socket that is gone");
 }
 
 #[tokio::test]

@@ -809,12 +809,7 @@ fn flatpak_app_pid(proxy_pid: u32) -> Option<u32> {
     if process_name(proxy_pid).as_deref() != Some("xdg-dbus-proxy") {
         return None;
     }
-    let info = std::fs::read_to_string(format!("/proc/{proxy_pid}/root/.flatpak-info")).ok()?;
-    let instance = info
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("instance-id="))?
-        .trim()
-        .to_owned();
+    let instance = flatpak_instance_of(proxy_pid)?;
     let uid = std::fs::read_to_string(format!("/proc/{proxy_pid}/status"))
         .ok()?
         .lines()
@@ -823,22 +818,81 @@ fn flatpak_app_pid(proxy_pid: u32) -> Option<u32> {
         .next()?
         .to_owned();
     let bwrapinfo =
-        std::fs::read_to_string(format!("/run/user/{uid}/.flatpak/{instance}/bwrapinfo.json")).ok()?;
-    let rest = &bwrapinfo[bwrapinfo.find("\"child-pid\"")? + "\"child-pid\"".len()..];
-    let digits: String = rest
-        .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    let inner: u32 = digits.parse().ok()?;
+        std::fs::read_to_string(format!("/run/user/{uid}/.flatpak/{instance}/bwrapinfo.json"))
+            .ok()?;
+    let inner = bwrapinfo_child_pid(&bwrapinfo)?;
     // The app is the inner bwrap's first child; fall back to the inner bwrap itself.
-    let children = std::fs::read_to_string(format!("/proc/{inner}/task/{inner}/children")).unwrap_or_default();
-    Some(
-        children
-            .split_whitespace()
-            .find_map(|c| c.parse().ok())
-            .unwrap_or(inner),
-    )
+    let children = std::fs::read_to_string(format!("/proc/{inner}/task/{inner}/children"))
+        .unwrap_or_default();
+    let app = children
+        .split_whitespace()
+        .find_map(|c| c.parse().ok())
+        .unwrap_or(inner);
+    // Only a process inside the same sandbox instance may stand in for the proxy.
+    (flatpak_instance_of(app)? == instance).then_some(app)
+}
+
+fn flatpak_instance_of(pid: u32) -> Option<String> {
+    let info = std::fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+    flatpak_instance_id(&info).map(str::to_owned)
+}
+
+/// The `instance-id` of a `.flatpak-info` keyfile's `[Instance]` group. It
+/// names a directory under `/run/user/<uid>/.flatpak`, so a value that is not
+/// a single path component is rejected.
+fn flatpak_instance_id(info: &str) -> Option<&str> {
+    let mut in_instance = false;
+    for line in info.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_instance = line == "[Instance]";
+        } else if in_instance {
+            if let Some(id) = line.strip_prefix("instance-id=").map(str::trim) {
+                return (!id.is_empty() && !id.contains('/') && id != "." && id != "..")
+                    .then_some(id);
+            }
+        }
+    }
+    None
+}
+
+fn bwrapinfo_child_pid(json: &str) -> Option<u32> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    u32::try_from(value.get("child-pid")?.as_u64()?)
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
+#[cfg(test)]
+mod flatpak_pid_tests {
+    use super::{bwrapinfo_child_pid, flatpak_instance_id};
+
+    #[test]
+    fn instance_id_comes_from_the_instance_group_only() {
+        let info = "[Application]\nname=org.telegram.desktop\ninstance-id=wrong\n\n\
+                    [Instance]\ninstance-id=2143386551\nbranch=stable\n";
+        assert_eq!(flatpak_instance_id(info), Some("2143386551"));
+        assert_eq!(flatpak_instance_id("[Application]\ninstance-id=1\n"), None);
+    }
+
+    #[test]
+    fn an_instance_id_that_escapes_its_directory_is_rejected() {
+        for id in ["../../etc", "a/b", "..", ".", ""] {
+            assert_eq!(
+                flatpak_instance_id(&format!("[Instance]\ninstance-id={id}\n")),
+                None,
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_pid_is_read_from_bwrapinfo() {
+        let info = "{\n    \"child-pid\": 41234,\n    \"cgroup-namespace\": 4026531835\n}";
+        assert_eq!(bwrapinfo_child_pid(info), Some(41234));
+        assert_eq!(bwrapinfo_child_pid("{\"cgroup-namespace\": 1}"), None);
+        assert_eq!(bwrapinfo_child_pid("{\"child-pid\": 0}"), None);
+        assert_eq!(bwrapinfo_child_pid("not json"), None);
+    }
 }
 
 /// Keep the first matching application as a compatibility fallback, but allow

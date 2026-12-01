@@ -204,6 +204,11 @@ pub fn render(
             file.path().as_os_str().to_owned(),
             "-map".into(),
             "[out]".into(),
+            // Constant 30 fps is set on the output, not by an `fps` filter
+            // after concat: ffmpeg before 4.3 ends that filter at the
+            // unscaled end and repeats the last frame up to the source length.
+            "-r".into(),
+            "30".into(),
         ]);
         Some(file)
     };
@@ -253,8 +258,8 @@ pub fn render(
 ///
 /// The stream is set to a constant 30 fps with a microsecond time base
 /// before the split. Without that, frames out of zoompan keep durations
-/// that `setpts` does not rescale, and the final `fps` pads the output to
-/// the unscaled end, so a zoomed render came out longer than its source.
+/// that `setpts` does not rescale, and frame-rate conversion pads the
+/// output to the unscaled end. The caller sets the output rate with `-r`.
 fn build_fast_forward_graph(
     zoom_chain: &str,
     segments: &[Segment],
@@ -306,7 +311,7 @@ fn build_fast_forward_graph(
         graph.push_str(&format!("[v{i}]"));
     }
     graph.push_str(&format!(
-        "concat=n={n}:v=1:a=0,fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+        "concat=n={n}:v=1:a=0,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
     ));
     graph
 }
@@ -479,7 +484,7 @@ mod tests {
              [s2]trim=start=6.7:end=20,setpts=(PTS-STARTPTS)*0.045112781954887216,\
              drawtext=text='+13 s':fontsize=51:fontcolor=white:box=1:boxcolor=black@0.6:\
              boxborderw=17:x=(w-tw)/2:y=h-th-102[v2];\
-             [v0][v1][v2]concat=n=3:v=1:a=0,fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+             [v0][v1][v2]concat=n=3:v=1:a=0,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
         );
     }
 
@@ -518,7 +523,7 @@ mod tests {
             "[0:v]fps=30,settb=AVTB,split=2[s0][s1];\
              [s0]trim=start=0:end=4.7,setpts=(PTS-STARTPTS)*0.1276595744680851[v0];\
              [s1]trim=start=4.7,setpts=PTS-STARTPTS[v1];\
-             [v0][v1]concat=n=2:v=1:a=0,fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+             [v0][v1]concat=n=2:v=1:a=0,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
         );
     }
 }

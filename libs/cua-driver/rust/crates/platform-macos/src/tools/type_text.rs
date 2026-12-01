@@ -1834,11 +1834,6 @@ fn type_text_in_key_window(
             true,
             None,
         )?;
-        let delivered_chars = honest_terminal_count(
-            delivered_chars,
-            before.as_deref(),
-            read_axvalue_bound(pid, element_ptr_and_idx, window_id).as_deref(),
-        );
         return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
             detail: format!(" via CGEvent (terminal emulator, {delay_ms}ms delay)"),
             path: PATH_KEY_EVENTS,
@@ -2115,19 +2110,6 @@ fn terminal_key_refusal(
         refusal,
         ax_attempt: AxAttempt::NotAttempted,
     })
-}
-
-/// A terminal key insert's delivered count, or `None` when the read-back
-/// was blank both before and after and so cannot tell zero from all.
-fn honest_terminal_count(
-    delivered_chars: Option<usize>,
-    before: Option<&str>,
-    after: Option<&str>,
-) -> Option<usize> {
-    match delivered_chars {
-        Some(0) if crate::terminal::read_back_is_blank(before, after) => None,
-        other => other,
-    }
 }
 
 /// The text view an `AXValue` insert writes to.
@@ -2447,22 +2429,6 @@ fn no_focused_text_input_refusal(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_blank_terminal_read_back_is_not_a_zero_delivery() {
-        use super::honest_terminal_count;
-        assert_eq!(honest_terminal_count(Some(0), Some(""), Some("")), None);
-        assert_eq!(honest_terminal_count(Some(0), None, Some("")), None);
-        assert_eq!(
-            honest_terminal_count(Some(0), Some("$ "), Some("$ ")),
-            Some(0)
-        );
-        assert_eq!(
-            honest_terminal_count(Some(3), Some(""), Some("abc")),
-            Some(3)
-        );
-        assert_eq!(honest_terminal_count(None, Some(""), Some("")), None);
-    }
-
     /// A kitty text view whose `AXValue` writes return `err` and leave the
     /// value blank, as an unfocused kitty reads.
     struct FakeView {

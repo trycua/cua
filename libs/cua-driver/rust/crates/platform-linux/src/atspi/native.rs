@@ -817,13 +817,14 @@ fn flatpak_app_pid(proxy_pid: u32) -> Option<u32> {
         .split_whitespace()
         .next()?
         .to_owned();
-    let bwrapinfo =
-        std::fs::read_to_string(format!("/run/user/{uid}/.flatpak/{instance}/bwrapinfo.json"))
-            .ok()?;
+    let bwrapinfo = std::fs::read_to_string(format!(
+        "/run/user/{uid}/.flatpak/{instance}/bwrapinfo.json"
+    ))
+    .ok()?;
     let inner = bwrapinfo_child_pid(&bwrapinfo)?;
     // The app is the inner bwrap's first child; fall back to the inner bwrap itself.
-    let children = std::fs::read_to_string(format!("/proc/{inner}/task/{inner}/children"))
-        .unwrap_or_default();
+    let children =
+        std::fs::read_to_string(format!("/proc/{inner}/task/{inner}/children")).unwrap_or_default();
     let app = children
         .split_whitespace()
         .find_map(|c| c.parse().ok())

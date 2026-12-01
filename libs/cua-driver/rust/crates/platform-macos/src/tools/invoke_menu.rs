@@ -645,8 +645,8 @@ async fn run_admitted<T: Send + 'static>(
 #[derive(Debug, Clone, Copy)]
 struct PressedItem {
     is_save: bool,
-    /// The press ran from an opened menu that could not be confirmed closed.
-    menu_left_open: bool,
+    /// The item was pressed from its opened menu, not resolved without one.
+    opened_menus: bool,
 }
 
 /// Whether a menu item's key equivalent is plain Command-S, the Save
@@ -777,12 +777,14 @@ fn add_key_window(result: &mut ToolResult, key: Option<u32>) {
 /// make-key pair, no fronting), open the menu levels above the item so AppKit
 /// re-validates it, and press it. Either half alone leaves the item disabled.
 /// The opened menu is drawn on screen until the press closes it, so a menu
-/// only opens for an item that would otherwise be refused.
+/// only opens for an item that would otherwise be refused. `menu_left_open`
+/// is set when a menu this call opened could not be confirmed closed.
 unsafe fn invoke_path_in_background(
     pid: i32,
     window_id: u32,
     path: &[String],
     admission: &PressAdmission,
+    menu_left_open: &mut bool,
 ) -> Result<PressedItem, BackgroundPressError> {
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
@@ -875,7 +877,7 @@ unsafe fn invoke_path_in_background(
             return match press_in_opened_menus(pid, window_id, path, admission)? {
                 true => Ok(PressedItem {
                     is_save,
-                    menu_left_open: false,
+                    opened_menus: true,
                 }),
                 false => Err(disabled_in_background(path, is_save)),
             };
@@ -888,14 +890,13 @@ unsafe fn invoke_path_in_background(
         }
         Ok(PressedItem {
             is_save,
-            menu_left_open: false,
+            opened_menus: false,
         })
     })();
     CFRelease(target as CFTypeRef);
-    let mut result = result;
     if let Some(before) = menus_before {
         // The press closes the menu; a disabled item or a failure leaves it
-        // open on the user's screen. Say so when it could not be closed.
+        // open on the user's screen.
         let app = AXUIElementCreateApplication(pid);
         let closed = if app.is_null() {
             None
@@ -905,16 +906,7 @@ unsafe fn invoke_path_in_background(
             CFRelease(app as CFTypeRef);
             closed
         };
-        if closed != Some(true) {
-            match &mut result {
-                Ok(pressed) => pressed.menu_left_open = true,
-                Err(BackgroundPressError::Other(message))
-                | Err(BackgroundPressError::Disabled { message, .. }) => {
-                    *message = failure_after_press(message.clone(), &path[0], closed);
-                }
-                Err(_) => {}
-            }
-        }
+        *menu_left_open = closed != Some(true);
     }
     if records_tried {
         // The app still believes it is active; tell it otherwise so it does
@@ -1128,12 +1120,18 @@ pub(super) async fn run_in_background(
     let press_path = path.clone();
     let outcome = run_admitted(mutation.clone(), move |admission| {
         let _key_focus = crate::key_focus_guard::protect(pid);
+        let mut menu_left_open = false;
         let scope = if make_key {
-            make_menu_window_key(pid, window_id, admission)?
+            match make_menu_window_key(pid, window_id, admission) {
+                Ok(scope) => scope,
+                Err(error) => return (Err(error), false),
+            }
         } else {
             None
         };
-        let result = unsafe { invoke_path_in_background(pid, window_id, &press_path, admission) };
+        let result = unsafe {
+            invoke_path_in_background(pid, window_id, &press_path, admission, &mut menu_left_open)
+        };
         if let Some(scope) = scope {
             let posted = scope.posted_records();
             if result.is_ok() {
@@ -1148,24 +1146,15 @@ pub(super) async fn run_in_background(
                 defocus_if_still_background(pid, window_id);
             }
         }
-        result
+        (result, menu_left_open)
     })
     .await;
-    let mut preface = request.preface(&path);
-    if matches!(
-        outcome,
-        Ok(Ok(PressedItem {
-            menu_left_open: true,
-            ..
-        }))
-    ) {
-        preface.push_str(&format!(
-            "The {} menu this call opened may still be open: press escape on the window before \
-             other input. ",
-            path[0]
-        ));
-    }
-    match outcome {
+    let (outcome, menu_left_open) = match outcome {
+        Ok((result, menu_left_open)) => (Ok(result), menu_left_open),
+        Err(error) => (Err(error), false),
+    };
+    let preface = request.preface(&path);
+    let mut result = match outcome {
         Ok(Ok(PressedItem { is_save: true, .. })) if document.is_some() => {
             let file = document.clone().expect("checked");
             let written = tokio::task::spawn_blocking(move || {
@@ -1202,7 +1191,7 @@ pub(super) async fn run_in_background(
                 )
             }
         }
-        Ok(Ok(_)) => background_success(
+        Ok(Ok(PressedItem { opened_menus, .. })) => background_success(
             format!(
                 "{preface}Invoked {} through accessibility with the app in the background (not \
                  activated); verify the command's semantic effect from fresh state.",
@@ -1210,7 +1199,13 @@ pub(super) async fn run_in_background(
             ),
             ActionEffect::Unverifiable,
             ActionTransport::MacosAxAction,
-            "Every menu hop resolved uniquely without opening it and AX accepted the final action",
+            if opened_menus {
+                "The menu levels above the item were opened so AppKit re-validated it, and AX \
+                 accepted the final action"
+            } else {
+                "Every menu hop resolved uniquely without opening it and AX accepted the final \
+                 action"
+            },
         ),
         Ok(Err(BackgroundPressError::Disabled {
             is_save: true,
@@ -1293,6 +1288,28 @@ pub(super) async fn run_in_background(
         }
         Ok(Err(BackgroundPressError::Other(error))) => refusal(error),
         Err(error) => refusal(format!("invoke_menu: blocking task failed: {error}")),
+    };
+    if menu_left_open {
+        warn_menu_may_be_open(&mut result, &path[0]);
+    }
+    result
+}
+
+/// Mark `result` of a call whose opened menu could not be confirmed closed,
+/// whatever it reports otherwise: the menu may still take the next input.
+fn warn_menu_may_be_open(result: &mut ToolResult, top: &str) {
+    result.content.insert(
+        0,
+        cua_driver_core::protocol::Content::text(format!(
+            "The {top} menu this call opened may still be open: press escape on the window \
+             before other input."
+        )),
+    );
+    let data = result
+        .structured_content
+        .get_or_insert_with(|| serde_json::json!({}));
+    if data.is_object() {
+        data["menu_may_be_open"] = serde_json::json!(true);
     }
 }
 
@@ -1510,6 +1527,26 @@ mod tests {
             .filter_map(|value| value["text"].as_str().map(str::to_owned))
             .collect();
         assert!(text.contains("retry in the background with window_id 8"));
+    }
+
+    #[test]
+    fn a_menu_left_open_is_flagged_on_every_result() {
+        for mut result in [
+            background_unavailable("invoke_menu: path segment 2 is disabled".into()),
+            refusal("invoke_menu: failed".into()),
+            ToolResult::text("Saved"),
+        ] {
+            warn_menu_may_be_open(&mut result, "Window");
+            assert_eq!(
+                result.structured_content.as_ref().unwrap()["menu_may_be_open"],
+                true
+            );
+            let first = serde_json::to_value(&result.content[0]).unwrap();
+            assert!(first["text"]
+                .as_str()
+                .unwrap()
+                .contains("The Window menu this call opened may still be open"));
+        }
     }
 
     #[test]

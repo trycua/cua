@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.70.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.1...cua-driver-rs-v0.70.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep window ids above 2^53 exact over MCP ([#8942](https://github.com/trycua/cua/issues/8942)) ([5b66639](https://github.com/trycua/cua/commit/5b66639230c5d7680707ec24b8515ed272aeb12d))
+
 ## [0.70.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.70.0...cua-driver-rs-v0.70.1) (2026-11-30)
 
 

@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -98,19 +98,25 @@ static RENDER_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
 /// settles well inside it; a stalled render loop must never wedge a tool.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Whether the overlay windows are ordered in. The render loop requests a
-/// show; the main queue confirms it once AppKit ordered the windows in, or
-/// rejects it when the pin target left the stack, and the loop then retries.
-static OVERLAY_ORDER: AtomicU8 = AtomicU8::new(ORDERED_OUT);
-const ORDERED_OUT: u8 = 0;
-const SHOW_REQUESTED: u8 = 1;
-const ORDERED_IN: u8 = 2;
+/// Whether the overlay windows are ordered in, as `request << 2 | state`.
+/// The render loop requests a show under a new request id; the main queue
+/// settles that request once, confirming it when AppKit ordered the windows
+/// in or rejecting it when the pin target left the stack, and the loop then
+/// retries. A callback from an older request cannot settle a newer one.
+static OVERLAY_ORDER: AtomicU64 = AtomicU64::new(ORDERED_OUT);
+const ORDERED_OUT: u64 = 0;
+const SHOW_REQUESTED: u64 = 1;
+const ORDERED_IN: u64 = 2;
 
-fn settle_show(ordered: bool) {
+fn order_state() -> u64 {
+    OVERLAY_ORDER.load(Ordering::Acquire) & 3
+}
+
+fn settle_show(request: u64, ordered: bool) {
     let settled = if ordered { ORDERED_IN } else { ORDERED_OUT };
     let _ = OVERLAY_ORDER.compare_exchange(
-        SHOW_REQUESTED,
-        settled,
+        (request << 2) | SHOW_REQUESTED,
+        (request << 2) | settled,
         Ordering::AcqRel,
         Ordering::Acquire,
     );
@@ -1091,6 +1097,7 @@ fn render_loop(
     // OVERLAY_ORDER, and differs while a show waits for its pin target.
     let mut painted = false;
     OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
+    let mut show_request: u64 = 0;
     let mut frame_tick_needed = false;
     let mut hover_poll_needed = false;
     // Repin bookkeeping: track last pinned wid and a frame counter for
@@ -1214,6 +1221,7 @@ fn render_loop(
                     // the survivor, so a standalone one is raised.
                     let touched = last_key
                         .clone()
+                        .filter(|k| map.cursors.contains_key(k))
                         .or_else(|| owner.clone().filter(|k| Some(k) != previous_owner.as_ref()));
                     let pinned = owner
                         .as_ref()
@@ -1274,18 +1282,19 @@ fn render_loop(
             }
         }
 
-        let ordered_in = OVERLAY_ORDER.load(Ordering::Acquire) != ORDERED_OUT;
+        let ordered_in = order_state() != ORDERED_OUT;
         if ordered_in && !has_pixels {
             OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
             for surface in &surfaces {
-                dispatch_visibility(surface.win_ptr, false);
+                dispatch_visibility(surface.win_ptr, false, show_request);
             }
         }
         // A pinned show waits until its target is in the window stack, and is
         // retried on every wake until AppKit confirms it.
         let show_pending = has_pixels && !ordered_in;
         if show_pending {
-            OVERLAY_ORDER.store(SHOW_REQUESTED, Ordering::Release);
+            show_request += 1;
+            OVERLAY_ORDER.store((show_request << 2) | SHOW_REQUESTED, Ordering::Release);
         }
 
         // Repin: immediately on target change, then defensive every ~1 s while
@@ -1307,6 +1316,7 @@ fn render_loop(
                 for surface in &surfaces {
                     MacZOrderEnforcer {
                         win_ptr: surface.win_ptr,
+                        request: show_request,
                     }
                     .reassert(pinned_wid);
                 }
@@ -1317,7 +1327,7 @@ fn render_loop(
                 // activating the driver so a later foreground application
                 // cannot cover a standalone session cursor.
                 for surface in &surfaces {
-                    dispatch_visibility(surface.win_ptr, true);
+                    dispatch_visibility(surface.win_ptr, true, show_request);
                 }
                 repin_frames = 0;
             } else if repin_frames >= 60 {
@@ -1439,7 +1449,7 @@ fn dispatch_set_layer_contents(layer_ptr: usize, tile: Option<PaintTile>) {
 }
 
 /// Change overlay visibility without activating the driver application.
-fn dispatch_visibility(win_ptr: usize, visible: bool) {
+fn dispatch_visibility(win_ptr: usize, visible: bool, request: u64) {
     use std::ffi::c_void;
 
     #[link(name = "System", kind = "framework")]
@@ -1453,18 +1463,18 @@ fn dispatch_visibility(win_ptr: usize, visible: bool) {
     }
 
     unsafe extern "C" fn visibility_cb(ctx: *mut c_void) {
-        let (win_ptr, visible) = *Box::from_raw(ctx as *mut (usize, bool));
+        let (win_ptr, visible, request) = *Box::from_raw(ctx as *mut (usize, bool, u64));
         let win = win_ptr as *mut objc2::runtime::AnyObject;
         if visible {
             let _: () = objc2::msg_send![win, orderFrontRegardless];
-            settle_show(true);
+            settle_show(request, true);
         } else {
             let _: () =
                 objc2::msg_send![win, orderOut: std::ptr::null::<objc2::runtime::AnyObject>()];
         }
     }
 
-    let payload = Box::new((win_ptr, visible));
+    let payload = Box::new((win_ptr, visible, request));
     unsafe {
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(
@@ -1532,7 +1542,7 @@ fn target_in_stack(target_wid: u64, windows: &[crate::windows::WindowInfo]) -> b
         .any(|window| u64::from(window.window_id) == target_wid && window.is_on_screen)
 }
 
-fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
+fn dispatch_pin_above(win_ptr: usize, target_wid: u64, request: u64) {
     use std::ffi::c_void;
 
     #[link(name = "System", kind = "framework")]
@@ -1546,8 +1556,8 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
     }
 
     unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
-        let (win_ptr, target_wid, raise_front): (usize, u64, bool) =
-            *Box::from_raw(ctx as *mut (usize, u64, bool));
+        let (win_ptr, target_wid, raise_front, request): (usize, u64, bool, u64) =
+            *Box::from_raw(ctx as *mut (usize, u64, bool, u64));
         // The target can close between the render thread's snapshot and this
         // callback; ordering against its stale number would still lift the
         // overlay above the user's front app.
@@ -1556,7 +1566,7 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
             .and_then(crate::windows::describe_window)
             .is_some_and(|window| window.layer == 0 && window.is_on_screen);
         if !target_live {
-            settle_show(false);
+            settle_show(request, false);
             return;
         }
         let win = win_ptr as *mut objc2::runtime::AnyObject;
@@ -1572,7 +1582,7 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
         if raise_front {
             let _: () = objc2::msg_send![win, orderFrontRegardless];
         }
-        settle_show(true);
+        settle_show(request, true);
     }
 
     let mut windows = crate::windows::visible_windows();
@@ -1582,12 +1592,12 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
     // window number above every window of its level, which put the agent
     // cursor over the user's front app. Keep the current order instead.
     if !target_in_stack(target_wid, &windows) {
-        settle_show(false);
+        settle_show(request, false);
         return;
     }
     let raise_front =
         target_is_frontmost_visible_window(target_wid, crate::apps::frontmost_pid(), &windows);
-    let payload = Box::new((win_ptr, target_wid, raise_front));
+    let payload = Box::new((win_ptr, target_wid, raise_front, request));
     unsafe {
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(
@@ -1611,12 +1621,14 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
 /// responsible only for target-relative ordering.
 struct MacZOrderEnforcer {
     win_ptr: usize,
+    /// The show request a confirmation or rejection settles.
+    request: u64,
 }
 
 impl ZOrderEnforcer for MacZOrderEnforcer {
     fn reassert(&self, target: Option<u64>) {
         if let Some(wid) = target {
-            dispatch_pin_above(self.win_ptr, wid);
+            dispatch_pin_above(self.win_ptr, wid, self.request);
         }
         // target = None → no-op; see struct doc comment.
     }

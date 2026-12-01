@@ -418,10 +418,9 @@ fn watch_self_activation(
     // switches: once the driver or the user has put Chrome in front, it
     // leaves Chrome alone until Chrome is no longer in front, then holds off
     // briefly and re-arms. Without it, the first of those ends the watch.
-    let armed = |undo: &UndoWatch| !undo.has_left() && undo.epoch().is_current();
     let mut quiet_until = Instant::now();
     while !stop.load(Ordering::SeqCst) {
-        if !armed(&undo) {
+        if !undo.is_armed() {
             if !rearm {
                 return;
             }
@@ -451,18 +450,18 @@ fn watch_self_activation(
                         last_order_check = Instant::now();
                         crate::key_focus_guard::target_window_above_front(pid, front)
                     }
-                    && armed(&undo)
+                    && undo.is_armed()
                 {
                     // Chrome orders its window front a few ms after it
                     // activates itself.
                     came_forward.store(true, Ordering::SeqCst);
                     rekey();
                     if crate::key_focus_guard::target_window_above_front(pid, front) {
-                        crate::key_focus_guard::restore_order_now(pid, front);
+                        crate::key_focus_guard::restore_order_now(pid, front, &undo);
                     }
                 } else if crate::input::skylight::key_focus_pid() != Some(front)
                     && last_rekey.elapsed() >= Duration::from_millis(30)
-                    && armed(&undo)
+                    && undo.is_armed()
                 {
                     // In front again, but key status stayed with Chrome.
                     rekey();

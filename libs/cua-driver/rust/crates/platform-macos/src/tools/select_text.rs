@@ -195,13 +195,22 @@ unsafe fn select_blocking(element: AXUIElementRef, request: &Request) -> Result<
     };
     let err = set_range_attr(element, SELECTED_RANGE, wanted);
     let read_back = copy_range_attr(element, SELECTED_RANGE);
-    if err != kAXErrorSuccess || read_back != Some(wanted) {
-        return Err(sel::refusal(
-            sel::CODE_SELECTION_NOT_APPLIED,
+    // The range is numeric: if the text changed meanwhile, it selects
+    // something else.
+    let value_unchanged = copy_string_attr(element, "AXValue").as_deref() == Some(value.as_str());
+    if err != kAXErrorSuccess || read_back != Some(wanted) || !value_unchanged {
+        let reason = if value_unchanged {
             format!(
                 "AXSelectedTextRange write returned {err}; the read-back {} does not match the requested range",
                 cf_range_json(read_back)
-            ),
+            )
+        } else {
+            "the element's text changed during the call, so the range no longer covers the match"
+                .to_owned()
+        };
+        return Err(sel::refusal(
+            sel::CODE_SELECTION_NOT_APPLIED,
+            reason,
             json!({
                 "path": "ax",
                 "role": role_json,
@@ -209,6 +218,7 @@ unsafe fn select_blocking(element: AXUIElementRef, request: &Request) -> Result<
                 "requested_range": range_json(located.range),
                 "read_back_range": cf_range_json(read_back),
                 "previous_range": cf_range_json(previous),
+                "value_changed": !value_unchanged,
             }),
         ));
     }

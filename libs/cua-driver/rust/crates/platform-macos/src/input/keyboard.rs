@@ -75,8 +75,8 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> 
     press_key_while(pid, key, modifiers, || true).map(|_| ())
 }
 
-/// [`press_key`], with `may_send` checked once the key code is resolved,
-/// immediately before key-down. `Ok(false)` when it refused and nothing was
+/// [`press_key`], with `may_send` checked once the key code is resolved and
+/// both events are built, immediately before key-down. `Ok(false)` when it refused and nothing was
 /// sent; once key-down is out, key-up always follows.
 pub fn press_key_while(
     pid: i32,
@@ -98,12 +98,16 @@ pub fn press_key_while(
     };
 
     let [down, up] = pid_key_press(key_code, flags);
+    let (down, up) = (
+        key_event(down.0, down.1, down.2)?,
+        key_event(up.0, up.1, up.2)?,
+    );
     if !may_send() {
         return Ok(false);
     }
-    post_key(pid, down.0, down.1, down.2)?;
+    post_keyboard_event(pid, &down);
     key_gap_sleep();
-    post_key(pid, up.0, up.1, up.2)?;
+    post_keyboard_event(pid, &up);
     Ok(true)
 }
 
@@ -242,7 +246,8 @@ pub fn type_text_with_delay(pid: i32, text: &str, inter_char_delay_ms: u64) -> a
 }
 
 /// [`type_text_with_delay`] that asks `may_send` before every key press (each
-/// batched chunk, or each paced character) and stops at the first `false`.
+/// batched chunk, or each paced character), once its events are built, and
+/// stops at the first `false`.
 /// Returns how many characters were sent.
 pub fn type_text_while(
     pid: i32,
@@ -255,9 +260,6 @@ pub fn type_text_while(
     let mut sent = 0;
     if inter_char_delay_ms == 0 {
         for chunk in plan_chunks(text) {
-            if !may_send() {
-                return Ok(sent);
-            }
             let (down, up, chars) = match chunk {
                 TypingChunk::Text(run) => {
                     let (down, up) = key_events(&source, 0, Some(run))?;
@@ -268,6 +270,9 @@ pub fn type_text_while(
                     (down, up, 1)
                 }
             };
+            if !may_send() {
+                return Ok(sent);
+            }
             post_keyboard_event(pid, &down);
             key_gap_sleep();
             post_keyboard_event(pid, &up);
@@ -278,10 +283,10 @@ pub fn type_text_while(
     }
 
     for ch in text.chars() {
+        let (down, up) = char_key_events(&source, ch)?;
         if !may_send() {
             return Ok(sent);
         }
-        let (down, up) = char_key_events(&source, ch)?;
         post_keyboard_event(pid, &down);
         key_gap_sleep();
         post_keyboard_event(pid, &up);
@@ -825,6 +830,11 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
 }
 
 fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
+    post_keyboard_event(pid, &key_event(key_code, key_down, flags)?);
+    Ok(())
+}
+
+fn key_event(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<CGEvent> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let event = CGEvent::new_keyboard_event(source, key_code, key_down)
@@ -833,8 +843,7 @@ fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> any
     // the event flags, including the empty case, so an unrelated Shift/Caps
     // state cannot leak into a targeted key press.
     event.set_flags(flags);
-    post_keyboard_event(pid, &event);
-    Ok(())
+    Ok(event)
 }
 
 fn post_key_no_auth(

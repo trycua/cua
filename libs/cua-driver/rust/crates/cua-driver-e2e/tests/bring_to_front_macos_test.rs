@@ -645,36 +645,6 @@ fn system_events(pid: u32, body: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// The Increment button's screen rect `(x, y, w, h)` in top-left points, the
-/// space AX hit tests and System Events window positions share.
-fn increment_button_rect(pid: u32) -> (f64, f64, f64, f64) {
-    let raw = system_events(
-        pid,
-        &format!(
-            "repeat with e in (entire contents of window \"{MAIN_TITLE}\")\n\
-             try\n\
-             set found to false\n\
-             try\n\
-             if (value of attribute \"AXIdentifier\" of e) is \"btn-increment\" then set found to true\n\
-             end try\n\
-             if not found and role of e is \"AXButton\" and name of e is \"Increment\" then set found to true\n\
-             if found then\n\
-             set p to position of e\n\
-             set s to size of e\n\
-             return ((item 1 of p) as text) & \",\" & ((item 2 of p) as text) & \",\" & ((item 1 of s) as text) & \",\" & ((item 2 of s) as text)\n\
-             end if\n\
-             end try\n\
-             end repeat"
-        ),
-    );
-    let parts: Vec<f64> = raw
-        .split(',')
-        .filter_map(|part| part.trim().parse().ok())
-        .collect();
-    assert_eq!(parts.len(), 4, "Increment button rect: {raw:?}");
-    (parts[0], parts[1], parts[2], parts[3])
-}
-
 fn move_window(pid: u32, title: &str, x: f64, y: f64) {
     system_events(
         pid,
@@ -687,21 +657,41 @@ fn move_window(pid: u32, title: &str, x: f64, y: f64) {
     std::thread::sleep(Duration::from_millis(250));
 }
 
-/// A fresh element_token for the main window's Increment button.
-fn increment_token(driver: &mut McpDriver, pid: u32, window_id: u32) -> String {
+/// A fresh element_token for the main window's Increment button and its
+/// screen rect `(x, y, w, h)`: macOS element frames are top-left screen
+/// points, the space AX hit tests and System Events window positions share.
+fn increment_button(
+    driver: &mut McpDriver,
+    pid: u32,
+    window_id: u32,
+) -> (String, (f64, f64, f64, f64)) {
     let state = driver.call(
         "get_window_state",
         serde_json::json!({"pid": pid, "window_id": window_id}),
     );
     assert!(!state.is_error(), "get_window_state: {}", state.raw);
-    state.structured()["elements"]
+    let button = state.structured()["elements"]
         .as_array()
         .expect("elements")
         .iter()
-        .find(|element| element["role"] == "AXButton" && element["title"] == "Increment")
-        .and_then(|element| element["element_token"].as_str())
-        .unwrap_or_else(|| panic!("Increment token: {}", state.raw))
-        .to_owned()
+        .find(|element| {
+            element["role"] == "AXButton"
+                && (element["title"] == "Increment" || element["label"] == "Increment")
+        })
+        .unwrap_or_else(|| panic!("Increment button: {}", state.raw))
+        .clone();
+    let token = button["element_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("Increment token: {button}"))
+        .to_owned();
+    let frame = &button["frame"];
+    let rect = (
+        frame["x"].as_f64().expect("frame x"),
+        frame["y"].as_f64().expect("frame y"),
+        frame["w"].as_f64().expect("frame w"),
+        frame["h"].as_f64().expect("frame h"),
+    );
+    (token, rect)
 }
 
 /// Wait until the main window's counter label reads `counter=<expected>`.
@@ -740,12 +730,12 @@ fn verify_hit_clicks_only_where_the_hit_test_finds_the_element() {
     let windows = wait_for_window_ids(&target, &["main", "floating"]);
     let main = windows["main"];
     activate_and_raise(target.pid, MAIN_TITLE);
-    let (bx, by, bw, bh) = increment_button_rect(target.pid);
+    let (_, (bx, by, bw, bh)) = increment_button(&mut driver, target.pid, main);
     let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
 
     // Covered inside the app: the floating panel (320 x 140) over the centre.
     move_window(target.pid, FLOATING_TITLE, cx - 160.0, cy - 70.0);
-    let token = increment_token(&mut driver, target.pid, main);
+    let (token, _) = increment_button(&mut driver, target.pid, main);
     let refused = driver.call(
         "click",
         serde_json::json!({"element_token": token, "verify_hit": true}),
@@ -767,7 +757,7 @@ fn verify_hit_clicks_only_where_the_hit_test_finds_the_element() {
     // Uncovered: the panel beside the button.
     activate_and_raise(target.pid, MAIN_TITLE);
     move_window(target.pid, FLOATING_TITLE, bx + bw + 60.0, cy - 70.0);
-    let token = increment_token(&mut driver, target.pid, main);
+    let (token, _) = increment_button(&mut driver, target.pid, main);
     let clicked = driver.call(
         "click",
         serde_json::json!({"element_token": token, "verify_hit": true}),
@@ -790,7 +780,7 @@ fn verify_hit_clicks_only_where_the_hit_test_finds_the_element() {
         occluder.pid,
         "precondition: occluder in front"
     );
-    let token = increment_token(&mut driver, target.pid, main);
+    let (token, _) = increment_button(&mut driver, target.pid, main);
     let clicked = driver.call(
         "click",
         serde_json::json!({"element_token": token, "verify_hit": true}),

@@ -21,8 +21,9 @@
 //! Without them the tests are skipped. The only effects are inside the guest:
 //! a Dock click, a pointer move, ⌘W on the Finder window the click opened,
 //! and a TextEdit document under `/tmp` that is double-clicked, copied from
-//! (the clipboard is overwritten) and closed. Use a fresh Space with no
-//! Finder window open, and run them one at a time (`-- --test-threads=1`).
+//! and closed. The double-click test overwrites the guest's clipboard, so it
+//! also needs `CUA_TEST_ALLOW_CLIPBOARD=1`. Use a fresh Space with no Finder
+//! window open, and run them one at a time (`-- --test-threads=1`).
 
 use cua_media_protocol::{
     InputKeyState, InputModifier, InputPointerButton, InputPointerPhase, InteractiveInputEvent,
@@ -257,7 +258,12 @@ async fn e2e_macos_desktop_stream_click_on_the_dock_opens_finder() {
 /// spot selects nothing, so the clipboard after ⌘C tells the two apart.
 #[tokio::test]
 async fn e2e_macos_desktop_stream_double_click_selects_a_word() {
-    let (_reg, _spaces, space) = connect(require_target!()).await;
+    let target = require_target!();
+    if std::env::var_os("CUA_TEST_ALLOW_CLIPBOARD").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        eprintln!("skipped: overwrites the Space's clipboard; set CUA_TEST_ALLOW_CLIPBOARD=1");
+        return;
+    }
+    let (_reg, _spaces, space) = connect(target).await;
 
     // A plain-text document of one repeated word: a double-click anywhere in
     // the text selects it. The clipboard starts as a sentinel so a stale copy

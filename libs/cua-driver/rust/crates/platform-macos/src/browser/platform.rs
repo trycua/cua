@@ -318,7 +318,13 @@ impl SelfActivationGuard {
         let user_front = crate::apps::frontmost_pid().filter(|front| *front != pid);
         let watch = std::thread::spawn(move || {
             if let Some(front) = user_front {
-                watch_self_activation(pid, front, &flag, &seen);
+                watch_self_activation(
+                    pid,
+                    front,
+                    &flag,
+                    &seen,
+                    crate::focus_arbiter::UndoWatch::arm(),
+                );
             }
         });
         Self {
@@ -392,6 +398,7 @@ fn watch_self_activation(
     front: i32,
     stop: &std::sync::atomic::AtomicBool,
     came_forward: &std::sync::atomic::AtomicBool,
+    mut undo: crate::focus_arbiter::UndoWatch,
 ) {
     use crate::focus_arbiter::{Decision, UndoWatch};
     use std::sync::atomic::Ordering;
@@ -408,7 +415,6 @@ fn watch_self_activation(
     // The watch outlives single driver activations and user switches: once
     // the driver or the user has put Chrome in front, it leaves Chrome alone
     // until Chrome is no longer in front, then holds off briefly and re-arms.
-    let mut undo = UndoWatch::arm();
     let mut quiet_until = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         if (undo.has_left() || !undo.epoch().is_current())
@@ -968,6 +974,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         // window keeps key focus and z-order. Only the child is suppressed:
         // it cannot activate before spawn returns its pid.
         let prior_front = crate::apps::frontmost_pid();
+        // Armed before spawn, so a driver activation during spawn is not
+        // undone.
+        let watch = crate::focus_arbiter::UndoWatch::arm();
         let child = command.spawn().map_err(|error| {
             BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRouteUnavailable,
@@ -976,11 +985,14 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         })?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let (Some(prior), Ok(child_pid)) = (prior_front, i32::try_from(child.id())) {
-            if prior != child_pid {
-                let lease = crate::focus_steal::FocusStealPreventer::begin_suppression(
+            let front_moved = crate::input::skylight::front_process_pid()
+                .is_some_and(|front| front != prior && front != child_pid);
+            if prior != child_pid && watch.epoch().is_current() && !front_moved {
+                let lease = crate::focus_steal::FocusStealPreventer::begin_suppression_for(
                     Some(child_pid),
                     prior,
                     "BrowserPrepare.isolated",
+                    watch.clone(),
                 );
                 let guard_stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
@@ -988,7 +1000,13 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                     let came_forward = std::sync::atomic::AtomicBool::new(false);
                     std::thread::scope(|s| {
                         s.spawn(|| {
-                            watch_self_activation(child_pid, prior, &guard_stop, &came_forward)
+                            watch_self_activation(
+                                child_pid,
+                                prior,
+                                &guard_stop,
+                                &came_forward,
+                                watch,
+                            )
                         });
                         while !guard_stop.load(std::sync::atomic::Ordering::SeqCst)
                             && std::time::Instant::now() < deadline

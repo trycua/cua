@@ -582,7 +582,7 @@ fn make_menu_window_key(
         Err(reason) => {
             // The activation record may have gone out before the window was
             // refused as key.
-            crate::input::skylight::post_app_defocus_record(pid, window_id);
+            defocus_if_still_background(pid, window_id);
             Err(BackgroundPressError::KeyNotConfirmed {
                 reason,
                 key: crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.own),
@@ -815,6 +815,19 @@ unsafe fn invoke_path_in_background(
         // context check above prevents this from switching to a sibling after
         // resolving that sibling's menu; the check below revalidates dispatch.
         if copy_bool_attr(target, "AXEnabled") == Some(false) && !admission.is_cancelled() {
+            // Path lookup is several AX round trips: confirm the window is
+            // still the menu context before the records, so they never make
+            // a window key that the check below would then accept.
+            let app = AXUIElementCreateApplication(pid);
+            if app.is_null() {
+                return Err(BackgroundPressError::Other(
+                    "invoke_menu: target application is unavailable".into(),
+                ));
+            }
+            set_messaging_timeout(app);
+            let bound = require_live_menu_window(app, window_id);
+            CFRelease(app as CFTypeRef);
+            bound?;
             records_tried = true;
             if crate::input::skylight::post_window_key_records(pid, None, window_id) {
                 primed = true;
@@ -882,7 +895,7 @@ unsafe fn invoke_path_in_background(
         // The app still believes it is active; tell it otherwise so it does
         // not draw or route input as the front app behind the user's window.
         std::thread::sleep(ENABLE_POLL);
-        crate::input::skylight::post_app_defocus_record(pid, window_id);
+        defocus_if_still_background(pid, window_id);
     }
     result
 }
@@ -902,6 +915,32 @@ unsafe fn wait_until_enabled(item: AXUIElementRef) {
     while waited < ENABLE_WAIT && copy_bool_attr(item, "AXEnabled") == Some(false) {
         std::thread::sleep(ENABLE_POLL);
         waited += ENABLE_POLL;
+    }
+}
+
+/// Whether `item` opens a menu: a menu bar item, or a menu item that holds a
+/// submenu.
+unsafe fn opens_menu(item: AXUIElementRef) -> bool {
+    match copy_string_attr(item, "AXRole").as_deref() {
+        Some("AXMenuBarItem") => true,
+        Some("AXMenuItem") => {
+            let mut submenu = false;
+            for child in copy_children(item) {
+                submenu |= copy_string_attr(child, "AXRole").as_deref() == Some("AXMenu");
+                CFRelease(child as CFTypeRef);
+            }
+            submenu
+        }
+        _ => false,
+    }
+}
+
+/// Tell the app it is no longer active after this call posted key-window
+/// records to it, unless it has come to the front meanwhile: the record would
+/// then defocus the user's own front app.
+fn defocus_if_still_background(pid: i32, window_id: u32) {
+    if live_frontmost_app().or_else(crate::apps::frontmost_pid) != Some(pid) {
+        crate::input::skylight::post_app_defocus_record(pid, window_id);
     }
 }
 
@@ -939,10 +978,19 @@ unsafe fn press_in_opened_menus(
         for depth in 0..path.len().saturating_sub(1) {
             let level = resolve(&path[..=depth])?;
             let actions = copy_action_names(level);
-            let opened = admission.admit(|| {
-                choose_action(&actions, false)
-                    .is_some_and(|action| perform_action(level, action) == kAXErrorSuccess)
-            });
+            // Opening a menu can replace its children: only open an item
+            // that still opens a menu, so a same-titled command that took
+            // its place is never pressed, and only for the requested window.
+            let opened = if opens_menu(level) {
+                require_live_menu_window(app, window_id).and_then(|()| {
+                    admission.admit(|| {
+                        choose_action(&actions, false)
+                            .is_some_and(|action| perform_action(level, action) == kAXErrorSuccess)
+                    })
+                })
+            } else {
+                Ok(false)
+            };
             CFRelease(level as CFTypeRef);
             if !opened? {
                 return Err(BackgroundPressError::Other(format!(
@@ -1072,7 +1120,7 @@ pub(super) async fn run_in_background(
                 // The key records include the activation record; tell the app
                 // it is not active, as the enablement path does.
                 std::thread::sleep(ENABLE_POLL);
-                crate::input::skylight::post_app_defocus_record(pid, window_id);
+                defocus_if_still_background(pid, window_id);
             }
         }
         result

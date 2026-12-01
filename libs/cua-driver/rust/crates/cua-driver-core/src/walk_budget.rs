@@ -177,15 +177,12 @@ impl WalkBudget {
     }
 
     /// Report one row the walk emitted, as the tree renders it. Under
-    /// [`WalkBudget::count_matches`] a row that matches the query spends one
-    /// of `max_elements`; otherwise this does nothing.
+    /// [`WalkBudget::count_matches`] each of its lines that matches the query
+    /// spends one of `max_elements` ([`Query::matching_lines`]), the lines
+    /// [`WalkBudget::filter_query_tree`] caps; otherwise this does nothing.
     pub fn observe_row(&mut self, row: &str) {
-        if self
-            .query
-            .as_ref()
-            .is_some_and(|query| query.matches_row(row))
-        {
-            self.matched += 1;
+        if let Some(query) = &self.query {
+            self.matched += query.matching_lines(row);
         }
     }
 

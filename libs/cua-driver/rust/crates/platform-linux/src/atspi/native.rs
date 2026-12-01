@@ -2331,10 +2331,10 @@ async fn collect_visited_bounded_opts<'a>(
             } else {
                 None
             };
-            if scoped_frame.is_none_or(|frame| frame == frame_ordinal)
-                && row.is_some_and(|row| query.matches_row(&row))
-            {
-                budget -= 1;
+            if scoped_frame.is_none_or(|frame| frame == frame_ordinal) {
+                // Each matching line spends one, as the capped filter counts.
+                let lines = row.map_or(0, |row| query.matching_lines(&row));
+                budget = budget.saturating_sub(lines);
             }
         }
         if indexable {

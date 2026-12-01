@@ -963,17 +963,11 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         // Standalone Chromium on macOS calls NSApp.activate during
         // applicationDidFinishLaunching even when spawned directly via
         // std::process::Command with --no-startup-window / background posture.
-        // Pair FocusStealPreventer suppression with a bounded SkyLight
+        // Suppress the child's activations and run a bounded SkyLight
         // self-activation watcher across cold launch so the user's frontmost
-        // window keeps key focus and z-order.
+        // window keeps key focus and z-order. Only the child is suppressed:
+        // it cannot activate before spawn returns its pid.
         let prior_front = crate::apps::frontmost_pid();
-        let pre_lease = prior_front.map(|prior| {
-            crate::focus_steal::FocusStealPreventer::begin_suppression(
-                None,
-                prior,
-                "BrowserPrepare.isolated.pre",
-            )
-        });
         let child = command.spawn().map_err(|error| {
             BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRouteUnavailable,
@@ -983,12 +977,11 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let (Some(prior), Ok(child_pid)) = (prior_front, i32::try_from(child.id())) {
             if prior != child_pid {
-                let post_lease = crate::focus_steal::FocusStealPreventer::begin_suppression(
+                let lease = crate::focus_steal::FocusStealPreventer::begin_suppression(
                     Some(child_pid),
                     prior,
-                    "BrowserPrepare.isolated.post",
+                    "BrowserPrepare.isolated",
                 );
-                drop(pre_lease);
                 let guard_stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
                     let deadline = std::time::Instant::now() + ISOLATED_LAUNCH_GUARD_WINDOW;
@@ -1011,7 +1004,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                         }
                         guard_stop.store(true, std::sync::atomic::Ordering::SeqCst);
                     });
-                    drop(post_lease);
+                    drop(lease);
                 });
             }
         }

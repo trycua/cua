@@ -532,10 +532,11 @@ impl Tool for PressKeyTool {
                     // locked_input under a lock: the key alone, only while the
                     // gate still holds, with nothing read back.
                     if let Some(wid) = window_id.filter(|_| under_lock) {
-                        if !super::locked_keys_may_send(pid, wid) {
+                        if !crate::input::keyboard::press_key_while(pid, &key, &m, || {
+                            super::locked_keys_may_send(pid, wid)
+                        })? {
                             anyhow::bail!("{}", super::LOCKED_KEYS_STOPPED);
                         }
-                        crate::input::keyboard::press_key(pid, &key, &m)?;
                         return Ok(false);
                     }
                     // background (default): auth-envelope post, no raise.

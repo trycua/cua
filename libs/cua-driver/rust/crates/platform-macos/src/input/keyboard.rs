@@ -72,6 +72,18 @@ pub fn key_forwarder_for_pid(pid: i32) -> Option<KeyForwarder> {
 
 /// Press and release a single key, delivered to `pid` without stealing focus.
 pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
+    press_key_while(pid, key, modifiers, || true).map(|_| ())
+}
+
+/// [`press_key`], with `may_send` checked once the key code is resolved,
+/// immediately before key-down. `Ok(false)` when it refused and nothing was
+/// sent; once key-down is out, key-up always follows.
+pub fn press_key_while(
+    pid: i32,
+    key: &str,
+    modifiers: &[&str],
+    may_send: impl FnOnce() -> bool,
+) -> anyhow::Result<bool> {
     // Handle "+" / "plus" → Shift+= (US keyboard layout).
     let (key_code, flags) = if key == "+" || key.to_lowercase() == "plus" {
         (
@@ -86,10 +98,13 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> 
     };
 
     let [down, up] = pid_key_press(key_code, flags);
+    if !may_send() {
+        return Ok(false);
+    }
     post_key(pid, down.0, down.1, down.2)?;
     key_gap_sleep();
     post_key(pid, up.0, up.1, up.2)?;
-    Ok(())
+    Ok(true)
 }
 
 /// The virtual key a control character in typed text stands for.

@@ -268,7 +268,8 @@ const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(
 /// `pid` only; the user's front app receives nothing and keeps key focus.
 ///
 /// Sequence, measured on LibreOffice (VCL) where each step alone is ignored:
-/// 1. defocus record (0x0d, 0x8a=2) for the app's current key window;
+/// 1. defocus record (0x0d, 0x8a=2) for the app's current key window, unless
+///    that is already `target`;
 /// 2. focus record (0x0d, 0x8a=1) for `target`;
 /// 3. the make-key record pair (0x01/0x02) for `target`, as
 ///    [`make_exact_window_key`] sends after fronting, here without fronting.

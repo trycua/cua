@@ -434,6 +434,28 @@ type RenderMap = cursor_overlay::RenderMap<RenderState, MacScreen>;
 
 /// Drain one message into the shared map, releasing a removed session's
 /// arrival waiter. Returns the commanded key for z-order pinning.
+/// The cursor whose target the overlay is pinned to: the last one a command
+/// touched, or, once that session ends, the latest surviving cursor that is
+/// visible.
+fn pin_owner(
+    map: &RenderMap,
+    owner: Option<CursorKey>,
+    touched: Option<&CursorKey>,
+) -> Option<CursorKey> {
+    let owner = touched
+        .filter(|k| map.cursors.contains_key(*k))
+        .cloned()
+        .or(owner);
+    if owner.as_ref().is_some_and(|k| map.cursors.contains_key(k)) {
+        return owner;
+    }
+    map.cursors
+        .iter()
+        .rev()
+        .find(|(_, rs)| cursor_is_externally_visible(rs))
+        .map(|(k, _)| k.clone())
+}
+
 fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
     let outcome = map.apply_msg(msg);
     if let MsgOutcome::Removed { key, .. } = &outcome {
@@ -1056,6 +1078,7 @@ fn render_loop(
     // Repin bookkeeping: track last pinned wid and a frame counter for
     // the periodic defensive-repin (every ~60 active frames ≈ 1 s).
     let mut last_pinned: Option<u64> = None;
+    let mut owner: Option<CursorKey> = None;
     let mut repin_frames: u32 = 0;
     let mut last_display_check = Instant::now();
 
@@ -1167,7 +1190,8 @@ fn render_loop(
                             hover_changed |= rs.core.update_session_badge_hover(pointer);
                         }
                     }
-                    let pinned = last_key
+                    owner = pin_owner(map, owner.take(), last_key.as_ref());
+                    let pinned = owner
                         .as_ref()
                         .and_then(|k| map.cursors.get(k))
                         .map(|rs| rs.core.pinned_wid)
@@ -2186,6 +2210,25 @@ mod tests {
         assert!(shows(&map, &[main]));
         map.cursors.get_mut("sessA").unwrap().core.idle_alpha = 0.002;
         assert!(!shows(&map, &[main, left]));
+    }
+
+    #[test]
+    fn an_ended_pin_owner_hands_the_pin_to_a_visible_survivor() {
+        let mut map = empty_map();
+        placed(&mut map, "sessA");
+        placed(&mut map, "sessB");
+        let a = "sessA".to_owned();
+        let b = "sessB".to_owned();
+        assert_eq!(pin_owner(&map, None, Some(&a)), Some(a.clone()));
+        // A frame no command touched keeps the owner.
+        assert_eq!(pin_owner(&map, Some(a.clone()), None), Some(a.clone()));
+
+        assert_eq!(apply_msg(&mut map, OverlayMsg::Remove(a.clone())), None);
+        assert_eq!(pin_owner(&map, Some(a.clone()), None), Some(b.clone()));
+        assert_eq!(pin_owner(&map, Some(a.clone()), Some(&a)), Some(b.clone()));
+
+        map.cursors.get_mut("sessB").unwrap().core.placed = false;
+        assert_eq!(pin_owner(&map, Some(a), None), None);
     }
 
     /// Painting at the tile's origin rounds sub-pixel coordinates apart from

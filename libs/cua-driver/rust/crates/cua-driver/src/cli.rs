@@ -3460,6 +3460,13 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
             match crate::serve::send_request(&socket_path, &req) {
                 Ok(resp) if resp.ok => {
                     println!("Recording started → {output_dir}");
+                    if let Some(warning) = resp
+                        .result
+                        .as_ref()
+                        .and_then(|result| video_start_warning(result, record_video))
+                    {
+                        eprintln!("{warning}");
+                    }
                     if !record_video {
                         println!(
                             "Video is off; pass --video to also write recording.mp4 for `cua-driver recording render`."
@@ -3616,6 +3623,46 @@ fn start_recording_request_args(output_dir: &str, record_video: bool) -> serde_j
         "output_dir": output_dir,
         "record_video": record_video,
     })
+}
+
+/// The warning to print when `--video` was asked for but the daemon's
+/// `start_recording` result says video capture is not running (for example,
+/// ffmpeg is missing). Per-turn recording still runs in that case.
+fn video_start_warning(result: &serde_json::Value, record_video: bool) -> Option<String> {
+    if !record_video {
+        return None;
+    }
+    let state = result
+        .get("structuredContent")
+        .or_else(|| result.get("structured_content"))?;
+    if state.get("video_active").and_then(|v| v.as_bool()) != Some(false) {
+        return None;
+    }
+    // The daemon's text carries the reason and an install hint after the
+    // "Recording started" line.
+    let text: String = result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let detail = text
+        .split_once('\n')
+        .map(|(_, rest)| rest.trim())
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let error = state
+                .get("last_error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            format!("Video capture failed (per-turn recording still running): {error}")
+        });
+    Some(format!(
+        "{detail}\nrecording.mp4 will not be written, so `cua-driver recording render` cannot use this recording."
+    ))
 }
 
 /// The words after `recording render`, flags included. The global parser
@@ -6967,6 +7014,30 @@ mod tests {
             start_recording_request_args("/tmp/demo", false)["record_video"],
             false
         );
+    }
+
+    #[test]
+    fn recording_start_reports_video_that_did_not_start() {
+        let failed = serde_json::json!({
+            "content": [{"type": "text", "text": "✅ Recording started -> /tmp/demo\n\n⚠️ Video capture failed (per-turn JSON+screenshot still running):\nffmpeg not found"}],
+            "structuredContent": {"enabled": true, "video_active": false, "last_error": "ffmpeg not found"}
+        });
+        let warning = video_start_warning(&failed, true).expect("warning");
+        assert!(warning.contains("Video capture failed"), "{warning}");
+        assert!(warning.contains("ffmpeg not found"), "{warning}");
+        assert!(!warning.contains("Recording started"), "{warning}");
+
+        let no_text = serde_json::json!({
+            "structuredContent": {"video_active": false, "last_error": "x11grab refused"}
+        });
+        assert!(video_start_warning(&no_text, true)
+            .expect("warning")
+            .contains("x11grab refused"));
+
+        let active = serde_json::json!({"structuredContent": {"video_active": true}});
+        assert_eq!(video_start_warning(&active, true), None);
+        // Without --video, video being off is expected.
+        assert_eq!(video_start_warning(&failed, false), None);
     }
 
     #[test]

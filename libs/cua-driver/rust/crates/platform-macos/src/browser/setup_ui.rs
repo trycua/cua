@@ -445,6 +445,12 @@ fn structural_new_tab_button(
         .filter(|node| is_tab(node))
         .filter_map(|node| node.frame)
         .collect::<Vec<_>>();
+    if tab_frames
+        .iter()
+        .any(|frame| frame.iter().any(|value| !value.is_finite()))
+    {
+        return Ok(None);
+    }
     let Some(top) = tab_frames
         .iter()
         .map(|frame| frame[1])
@@ -456,7 +462,9 @@ fn structural_new_tab_button(
         .iter()
         .filter(|frame| same_span(frame[1], top))
         .collect::<Vec<_>>();
-    let strip = *row[0];
+    let Some(&&strip) = row.first() else {
+        return Ok(None);
+    };
     if row.iter().any(|frame| !same_span(frame[3], strip[3])) {
         return Ok(None);
     }
@@ -630,12 +638,17 @@ fn select_new_tab_close_button(
     }
 }
 
+/// `Ok(None)` while the post-press walk is truncated: a partial tree can hide
+/// a second button in the new tab, so its count proves nothing.
 fn new_tab_close_button(
     before: &[AXNode],
-    after: &[AXNode],
+    after: &TreeWalkResult,
     descriptor: &BrowserSetupDescriptor,
 ) -> Result<Option<usize>, BrowserRefusal> {
-    let element = select_new_tab_close_button(before, after, is_same_element, descriptor)?;
+    if after.truncated {
+        return Ok(None);
+    }
+    let element = select_new_tab_close_button(before, &after.nodes, is_same_element, descriptor)?;
     if let Some(element) = element {
         unsafe { CFRetain(element as CFTypeRef) };
     }
@@ -1579,7 +1592,7 @@ fn set_remote_debugging(
             let deadline = Instant::now() + SETUP_UI_UPDATE_TIMEOUT;
             let (created, close_button) = loop {
                 let created = walk_tree(pid, Some(window_id), None);
-                match new_tab_close_button(&initial.nodes, &created.nodes, descriptor) {
+                match new_tab_close_button(&initial.nodes, &created, descriptor) {
                     Ok(Some(element)) => break (created, element),
                     Ok(None) if Instant::now() < deadline => {
                         release_actionable_nodes(&created.nodes);
@@ -1588,12 +1601,20 @@ fn set_remote_debugging(
                     Ok(None) => {
                         release_actionable_nodes(&initial.nodes);
                         release_actionable_nodes(&created.nodes);
-                        return Err(BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserWrongTargetRefused,
+                        let reason = if created.truncated {
+                            format!(
+                                "{}'s accessibility walk stayed truncated after New Tab",
+                                descriptor.product_name
+                            )
+                        } else {
                             format!(
                                 "{} did not expose exactly one newly created tab",
                                 descriptor.product_name
-                            ),
+                            )
+                        };
+                        return Err(BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserWrongTargetRefused,
+                            reason,
                         )
                         .with_detail(serde_json::json!({
                             "setup_side_effects": {
@@ -2461,6 +2482,32 @@ mod tests {
         grouped.frame = Some([340.0, 33.0, 28.0, 41.0]);
         nodes.extend([group, grouped]);
         assert_eq!(structural_new_tab_button(&nodes, same).unwrap(), Some(106));
+    }
+
+    #[test]
+    fn structural_new_tab_button_ignores_a_tab_strip_with_non_finite_geometry() {
+        let same = |left: usize, right: usize| left == right;
+        let mut nodes = localized_tab_strip();
+        nodes[2].frame = Some([114.0, f64::NAN, 163.0, 41.0]);
+        nodes[4].frame = Some([259.0, f64::NAN, 163.0, 41.0]);
+        assert_eq!(structural_new_tab_button(&nodes, same).unwrap(), None);
+        nodes[4].frame = Some([259.0, 33.0, 163.0, 41.0]);
+        nodes[2].frame = Some([114.0, 33.0, f64::INFINITY, 41.0]);
+        assert_eq!(structural_new_tab_button(&nodes, same).unwrap(), None);
+    }
+
+    #[test]
+    fn new_tab_cleanup_waits_for_a_complete_walk() {
+        let before = vec![tree_node("AXRadioButton", Some("首页"), 10, 2)];
+        let mut after = before.clone();
+        after.push(tree_node("AXRadioButton", Some("新标签页"), 20, 2));
+        after.push(tree_node("AXButton", Some("静音"), 21, 3));
+        let mut partial = tree(after);
+        partial.truncated = true;
+        assert_eq!(
+            new_tab_close_button(&before, &partial, chrome()).unwrap(),
+            None
+        );
     }
 
     #[test]

@@ -261,8 +261,9 @@ pub(crate) async fn refuse_if_window_unanswered(hwnd: u64, tool: &str) -> Option
             .unwrap_or(true);
     (!answered).then(|| {
         app_unresponsive_refusal(format!(
-            "Window {hwnd} did not answer within 2 s (its app is not responding), so the {tool} \
-             was refused and no input was sent. Retry once the app responds."
+            "Window {hwnd} did not answer within {} s (its app is not responding), so the {tool} \
+             was refused and no input was sent. Retry once the app responds.",
+            crate::input::keyboard::POST_TARGET_ANSWER_MS / 1000
         ))
     })
 }
@@ -2001,5 +2002,59 @@ mod unanswered_window_tests {
         assert_eq!(received_while_hung, 0, "a refused call posted input");
         assert_ne!(answered.is_error, Some(true), "{answered:?}");
         assert_eq!(received_after_wake, 1, "the awake target got one key");
+    }
+
+    #[tokio::test]
+    async fn a_destroyed_window_target_is_not_refused_as_unresponsive() {
+        let hwnd = unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create popup");
+            DestroyWindow(hwnd).expect("destroy popup");
+            hwnd.0 as usize as u64
+        };
+        let state = ToolState::new(None);
+        let pid = std::process::id();
+
+        for (result, _) in [
+            timed(
+                &PressKeyTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
+            )
+            .await,
+            timed(
+                &HotkeyTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "keys": ["f5"] }),
+            )
+            .await,
+            timed(
+                &TypeTextTool { state },
+                json!({ "pid": pid, "window_id": hwnd, "text": "hi" }),
+            )
+            .await,
+        ] {
+            let code = result
+                .structured_content
+                .as_ref()
+                .and_then(|structured| structured.get("code"));
+            assert_ne!(code, Some(&json!("app_unresponsive")), "{result:?}");
+        }
     }
 }

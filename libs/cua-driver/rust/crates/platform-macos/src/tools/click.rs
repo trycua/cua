@@ -2563,35 +2563,39 @@ fn perform_ax_click(
         }
 
         // An overlay can cover the centre without changing the element's AX
-        // identity; then the AX press below runs instead.
-        if let Some(target) =
-            web_pixel.filter(|target| unsafe { pixel_reaches(pid, target, element) })
-        {
+        // identity, before the click or once the cursor primer hovers it. The
+        // point is checked again right before mouse-down; on a miss no button
+        // event reaches it and the AX press below runs instead.
+        if let Some(target) = web_pixel {
+            let reaches = || unsafe { pixel_reaches(pid, &target, element) };
             let pressed_at = std::time::Instant::now();
-            crate::input::mouse::click_at_xy_with_window_local(
-                pid,
-                target.screen_x,
-                target.screen_y,
-                target.window_x,
-                target.window_y,
-                window_id,
-                1,
-                &[],
-                crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
-            )?;
-            return Ok(AxClickOutcome {
-                summary: format!(
-                    "✅ Posted a click at the center of [{idx}] {role} \"{title}\": this web \
-                     content does not advertise AXPress, so the press would be a no-op \
-                     (not driver-verified)."
-                ),
-                needs_webkit_delay: false,
-                unadvertised: false,
-                selection_verified: false,
-                selection_via_pixel: true,
-                page: None,
-                pressed_at,
-            });
+            if reaches()
+                && crate::input::mouse::click_at_xy_with_window_local_if(
+                    pid,
+                    target.screen_x,
+                    target.screen_y,
+                    target.window_x,
+                    target.window_y,
+                    window_id,
+                    crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+                    &reaches,
+                )?
+            {
+                return Ok(AxClickOutcome {
+                    summary: format!(
+                        "✅ Posted a click at the center of [{idx}] {role} \"{title}\": this web \
+                         content does not advertise AXPress, so the press would be a no-op \
+                         (not driver-verified). Check a fresh screenshot; if the page did not \
+                         react, click by pixel (x,y) off that screenshot."
+                    ),
+                    needs_webkit_delay: false,
+                    unadvertised: false,
+                    selection_verified: false,
+                    selection_via_pixel: true,
+                    page: None,
+                    pressed_at,
+                });
+            }
         }
     }
 

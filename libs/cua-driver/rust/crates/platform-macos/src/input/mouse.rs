@@ -429,6 +429,39 @@ pub fn click_at_xy_with_window_local(
     }
 }
 
+/// A single left click routed like [`click_at_xy_with_window_local`] that asks
+/// `still_target` once more after the cursor primers settle, right before the
+/// target mouse-down. Returns `Ok(false)`, with no button event at the target
+/// point, when it answers no, so a hover change during priming cannot turn the
+/// click onto whatever replaced the target.
+#[allow(clippy::too_many_arguments)]
+pub fn click_at_xy_with_window_local_if(
+    pid: i32,
+    x: f64,
+    y: f64,
+    wx: f64,
+    wy: f64,
+    wid: u32,
+    delivery: WindowClickDelivery,
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
+    match delivery {
+        WindowClickDelivery::Background => {
+            click_at_xy_chromium_if(pid, x, y, wx, wy, wid, 1, &[], still_target)
+        }
+        WindowClickDelivery::Foreground => click_at_xy_inner_if(
+            pid,
+            (x, y),
+            Some((wx, wy)),
+            Some(wid),
+            1,
+            &[],
+            MousePostMode::PublicOnly,
+            still_target,
+        ),
+    }
+}
+
 /// `screen` is the click point in screen coordinates.
 fn click_at_xy_inner(
     pid: i32,
@@ -439,6 +472,30 @@ fn click_at_xy_inner(
     modifiers: &[&str],
     post_mode: MousePostMode,
 ) -> anyhow::Result<()> {
+    click_at_xy_inner_if(
+        pid,
+        screen,
+        window_local,
+        wid,
+        count,
+        modifiers,
+        post_mode,
+        &|| true,
+    )
+    .map(drop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn click_at_xy_inner_if(
+    pid: i32,
+    screen: (f64, f64),
+    window_local: Option<(f64, f64)>,
+    wid: Option<u32>,
+    count: usize,
+    modifiers: &[&str],
+    post_mode: MousePostMode,
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
     let (x, y) = screen;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -471,6 +528,9 @@ fn click_at_xy_inner(
             post_mode,
         );
         std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+        if !still_target() {
+            return Ok(false);
+        }
 
         for pair_index in 0..count {
             let click_state = (pair_index + 1) as i64;
@@ -525,7 +585,7 @@ fn click_at_xy_inner(
                 std::thread::sleep(cua_driver_core::input_pacing::multi_click_gap());
             }
         }
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -620,6 +680,14 @@ const CHROMIUM_MOVE_SETTLE_MS: u64 = 15;
 /// was never bisected on Chrome, Electron and GPUI.
 const CHROMIUM_PRIMER_GAP_MS: u64 = 100;
 
+impl ChromiumClickRouteStep {
+    /// The first button event at the target point; everything before it is the
+    /// cursor primer and the off-screen activation primer.
+    fn is_first_target_down(&self) -> bool {
+        self.kind == ChromiumClickEventKind::Down && self.phase == 3 && self.click_state == 1
+    }
+}
+
 fn chromium_click_route_plan(
     screen_x: f64,
     screen_y: f64,
@@ -710,6 +778,32 @@ pub fn click_at_xy_chromium(
     count: usize,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
+    click_at_xy_chromium_if(
+        pid,
+        screen_x,
+        screen_y,
+        win_local_x,
+        win_local_y,
+        wid,
+        count,
+        modifiers,
+        &|| true,
+    )
+    .map(drop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn click_at_xy_chromium_if(
+    pid: i32,
+    screen_x: f64,
+    screen_y: f64,
+    win_local_x: f64,
+    win_local_y: f64,
+    wid: u32,
+    count: usize,
+    modifiers: &[&str],
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
@@ -760,6 +854,9 @@ pub fn click_at_xy_chromium(
     };
 
     for step in route_plan {
+        if step.is_first_target_down() && !still_target() {
+            return Ok(false);
+        }
         let (event_type, error_label) = match step.kind {
             ChromiumClickEventKind::Move => (CGEventType::MouseMoved, "mouseMoved"),
             ChromiumClickEventKind::Down if step.phase == 1 => {
@@ -785,7 +882,7 @@ pub fn click_at_xy_chromium(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Window drag with an observer called for every native pointer position.
@@ -2107,6 +2204,25 @@ mod tests {
                 Posted::new("OtherMouseUp", PostRoute::SkyLight, 2),
             ]
         );
+    }
+
+    /// The recheck in `click_at_xy_chromium_if` runs once, after both primers
+    /// and before any button event at the target point.
+    #[test]
+    fn background_route_rechecks_the_target_once_before_its_first_down() {
+        for count in [1, 2] {
+            let plan = chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, count);
+            let first: Vec<usize> = plan
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.is_first_target_down())
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(first, vec![3], "count {count}");
+            assert!(plan[..3].iter().all(|step| {
+                step.kind == ChromiumClickEventKind::Move || step.event_location == (-1.0, -1.0)
+            }));
+        }
     }
 
     #[test]

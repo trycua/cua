@@ -112,7 +112,8 @@ impl BrowserDownloadTool {
                             "type": "integer",
                             "description": "How long to wait for the approved download to finish, in milliseconds. Defaults to 30000; raise it for downloads that legitimately take longer than 30 seconds.",
                             "minimum": 1,
-                            "maximum": MAX_DOWNLOAD_TIMEOUT_MS
+                            "maximum": MAX_DOWNLOAD_TIMEOUT_MS,
+                            "default": DEFAULT_DOWNLOAD_TIMEOUT_MS
                         }
                     },
                     "required": ["session", "target_id", "tab_id", "ref", "destination_root"],

@@ -34,9 +34,10 @@ the input line by its accessible name (`Input line` by default), and repeats a
 plain insert and then a replace of the whole line. It exits `1` when soffice
 dies, printing the crash report from `~/Library/Logs/DiagnosticReports`, and
 `0` only when soffice survives every iteration with each focus, insert,
-selection and replace applied. Exit `2` means the abort was not exercised: no
+whole-line selection and replace applied and read back. Exit `2` means the abort was not exercised: no
 permission, no LibreOffice, no input line found, or an AX step was rejected or
-did not apply (an insert that does not show, an empty selection).
+did not apply (an insert that does not show, a selection that does not cover
+the whole line, a replace that does not leave exactly the new text).
 
 ## Upstream report
 

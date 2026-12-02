@@ -15,8 +15,8 @@
 // AX API: a plain insert, then a replace of the selected text. It never posts
 // a key or mouse event. It exits 1 when soffice died, printing the newest
 // soffice crash report; 0 when soffice survived every iteration with every
-// focus, insert, selection and replace applied; and 2 when a step was rejected
-// or did not apply, so the abort was not exercised.
+// focus, insert, whole-line selection and replace applied and read back; and
+// 2 when a step was rejected or did not apply, so the abort was not exercised.
 
 import ApplicationServices
 import Foundation
@@ -181,13 +181,18 @@ for i in 1...iterations {
         field, kAXSelectedTextRangeAttribute as CFString, rangeValue)
     check(select, "selecting the line in iteration \(i)", started: started)
     let selected = string(field, kAXSelectedTextAttribute)
-    if selected.isEmpty {
-        setupFailed("the selection in iteration \(i) is empty, so no replace would run")
+    if selected.isEmpty || selected != value {
+        setupFailed("the selection in iteration \(i) does not cover the whole line")
     }
+    let replacement = "replaced\(i)"
     let replace = AXUIElementSetAttributeValue(
-        field, kAXSelectedTextAttribute as CFString, "replaced\(i)" as CFString)
+        field, kAXSelectedTextAttribute as CFString, replacement as CFString)
     check(replace, "the replace of iteration \(i)", started: started)
-    say("[\(i)] replaced \((selected as NSString).length) selected chars")
+    let after = string(field, kAXValueAttribute)
+    if after != replacement {
+        setupFailed("the replace of iteration \(i) left \"\(after)\", not \"\(replacement)\"")
+    }
+    say("[\(i)] replaced the whole line (\((selected as NSString).length) chars)")
 }
 
 say("soffice survived \(iterations) iterations of insert and replace; the abort did not reproduce.")

@@ -37,7 +37,7 @@ use crate::ax::bindings::{
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
-use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+use core_foundation::base::{CFEqual, CFRelease, CFTypeRef, TCFType};
 use cua_driver_core::security_prompt::PromptInput;
 
 use super::pixel_route::PixelClickRoute;
@@ -2263,19 +2263,32 @@ fn needs_web_focus_settle(
         && ancestor_roles().iter().any(|role| role == "AXWebArea")
 }
 
-/// Whether the element at `target`'s screen point is `element` or inside it,
-/// so a pixel click there lands on `element` rather than on whatever covers it.
+/// The element at `target`'s screen point, owned, when it is `element` or
+/// inside it, so a pixel click there lands on `element` rather than on
+/// whatever covers it.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef`.
-unsafe fn pixel_reaches(pid: i32, target: &SelectionPixelTarget, element: AXUIElementRef) -> bool {
-    let Some(hit) = element_at_screen_position(pid, target.screen_x, target.screen_y) else {
-        return false;
-    };
-    let reaches = crate::fast_path_guard::is_self_or_ancestor(hit, element);
+unsafe fn aimed_hit(
+    pid: i32,
+    target: &SelectionPixelTarget,
+    element: AXUIElementRef,
+) -> Option<AXUIElementRef> {
+    let hit = element_at_screen_position(pid, target.screen_x, target.screen_y)?;
+    if crate::fast_path_guard::is_self_or_ancestor(hit, element) {
+        return Some(hit);
+    }
     CFRelease(hit as CFTypeRef);
-    reaches
+    None
+}
+
+/// Whether the element under the click point at mouse-down is the one that was
+/// there when the click was aimed. Checking only that it sits inside the
+/// target would let a child the hover reveals, such as a card's Delete button,
+/// take a click meant for the card.
+fn hit_unchanged<T>(aimed: &T, now: Option<T>, same: impl Fn(&T, &T) -> bool) -> bool {
+    now.is_some_and(|now| same(aimed, &now))
 }
 
 /// Roles of `element`'s ancestors, nearest first, up to the window. Bounded so
@@ -2564,23 +2577,35 @@ fn perform_ax_click(
 
         // An overlay can cover the centre without changing the element's AX
         // identity, before the click or once the cursor primer hovers it. The
-        // point is checked again right before mouse-down; on a miss no button
-        // event reaches it and the AX press below runs instead.
-        if let Some(target) = web_pixel {
-            let reaches = || unsafe { pixel_reaches(pid, &target, element) };
+        // element under the point is pinned here and must still be there right
+        // before mouse-down; on a miss no button event reaches it and the AX
+        // press below runs instead.
+        if let Some((target, aimed)) = web_pixel
+            .and_then(|target| unsafe { aimed_hit(pid, &target, element) }.map(|hit| (target, hit)))
+        {
+            let still_aimed = || unsafe {
+                let now = element_at_screen_position(pid, target.screen_x, target.screen_y);
+                let same = hit_unchanged(&aimed, now, |a, b| {
+                    CFEqual(*a as CFTypeRef, *b as CFTypeRef) != 0
+                });
+                if let Some(now) = now {
+                    CFRelease(now as CFTypeRef);
+                }
+                same
+            };
             let pressed_at = std::time::Instant::now();
-            if reaches()
-                && crate::input::mouse::click_at_xy_with_window_local_if(
-                    pid,
-                    target.screen_x,
-                    target.screen_y,
-                    target.window_x,
-                    target.window_y,
-                    window_id,
-                    crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
-                    &reaches,
-                )?
-            {
+            let clicked = crate::input::mouse::click_at_xy_with_window_local_if(
+                pid,
+                target.screen_x,
+                target.screen_y,
+                target.window_x,
+                target.window_y,
+                window_id,
+                crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+                &still_aimed,
+            );
+            unsafe { CFRelease(aimed as CFTypeRef) };
+            if clicked? {
                 return Ok(AxClickOutcome {
                     summary: format!(
                         "✅ Posted a click at the center of [{idx}] {role} \"{title}\": this web \
@@ -2786,7 +2811,18 @@ fn perform_ax_click(
 
 #[cfg(test)]
 mod hollow_press_tests {
-    use super::press_is_hollow;
+    use super::{hit_unchanged, press_is_hollow};
+
+    /// A card whose hover reveals a Delete button over the aimed point: the
+    /// button is inside the card, but it is not what the click was aimed at.
+    #[test]
+    fn a_child_the_hover_reveals_does_not_take_the_click() {
+        let (label, delete_button) = ("card label", "delete button");
+        let same = |a: &&str, b: &&str| a == b;
+        assert!(hit_unchanged(&label, Some(label), same));
+        assert!(!hit_unchanged(&label, Some(delete_button), same));
+        assert!(!hit_unchanged(&label, None, same));
+    }
 
     #[test]
     fn only_an_unadvertised_press_on_a_hollow_surface_is_replaced() {

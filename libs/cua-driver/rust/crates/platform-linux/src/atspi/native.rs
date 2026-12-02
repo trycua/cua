@@ -7618,7 +7618,7 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
-            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
                 _ => return Ok(None),
@@ -7640,12 +7640,8 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                         .await
                         .and_then(|r| r.ok())
                         .unwrap_or(0);
-                    let role = call(acc.get_role_name())
-                        .await
-                        .and_then(|r| r.ok())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    let (start, end) = text_read_range(count, is_terminal_role(&role));
+                    let terminal = is_terminal_role(&role.to_ascii_lowercase());
+                    let (start, end) = text_read_range(count, terminal);
                     if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
                         return Ok(Some(t));
                     }

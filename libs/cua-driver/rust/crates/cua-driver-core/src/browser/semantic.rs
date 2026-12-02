@@ -1244,6 +1244,7 @@ mod tests {
         let dom = DomMeta {
             tag: "input".into(),
             attrs: HashMap::from([("type".into(), "file".into())]),
+            title_source: None,
             order: 0,
             css_hidden: false,
             transparent: false,

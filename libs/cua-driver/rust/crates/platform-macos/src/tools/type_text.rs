@@ -921,8 +921,8 @@ const DEFAULT_DELAY_MS: u64 = 0;
 /// Pace used to retype the undelivered tail when a batched send did not land.
 const RETYPE_TAIL_DELAY_MS: u64 = 30;
 
-/// A readable field that has not changed at all after this long is not going
-/// to (an app ignoring synthesized keys, or web content echoing a stale
+/// A readable field that has not grown and has not moved for this long is not
+/// going to (an app ignoring synthesized keys, or web content echoing a stale
 /// AXValue). Stop polling instead of burning the whole drain timeout.
 const UNCHANGED_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(500);
 

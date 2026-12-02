@@ -1046,17 +1046,18 @@ fn frame_geometry_distance(
 /// Server-side decorations offset a frame's reported origin from the native
 /// window's outer geometry, so an exact match is not required. The correlation
 /// must still be unambiguous: the best candidate has to be within this budget
-/// AND either beat the runner-up by [`FRAME_MATCH_MARGIN_PX`] or be the only
-/// exact match among frames of the window's size.
+/// AND either beat every other frame by [`FRAME_MATCH_MARGIN_PX`] or be the
+/// only exact match while every close frame has the window's size.
 const FRAME_MATCH_TOLERANCE_PX: u64 = 160;
 
-/// How decisively the best frame must beat the second-best, unless it alone
-/// matches the window exactly and the second-best is the window's size too,
-/// only moved, as a cascaded sibling is. A runner-up of another size may be
-/// the window's own frame reporting decorated bounds, while a sibling's frame
-/// happens to equal the window's client rectangle. Two windows of genuinely similar geometry are
-/// not disambiguated by this heuristic, and a caller that needs proof of
-/// window identity must get a refusal instead of a coin flip.
+/// How decisively the best frame must beat every other frame, unless it alone
+/// matches the window exactly and every frame within this margin is the
+/// window's size too, only moved, as a cascaded sibling is. A close frame of
+/// another size may be the window's own frame reporting decorated bounds,
+/// while a sibling's frame happens to equal the window's client rectangle.
+/// Two windows of genuinely similar geometry are not disambiguated by this
+/// heuristic, and a caller that needs proof of window identity must get a
+/// refusal instead of a coin flip.
 const FRAME_MATCH_MARGIN_PX: u64 = 24;
 
 /// Pick the unique application top-level that corresponds to native window
@@ -1087,11 +1088,18 @@ fn correlate_frame_to_window(
     if best_distance > FRAME_MATCH_TOLERANCE_PX {
         return None;
     }
-    if let Some(&(runner_up, _, (width, height))) = scored.get(1) {
-        let same_size = i64::from(width) == i64::from(window.width)
-            && i64::from(height) == i64::from(window.height);
-        let exact = best_distance == 0 && runner_up > 0 && same_size;
-        if !exact && runner_up.saturating_sub(best_distance) < FRAME_MATCH_MARGIN_PX {
+    let mut contenders = scored[1..]
+        .iter()
+        .filter(|(distance, ..)| distance.saturating_sub(best_distance) < FRAME_MATCH_MARGIN_PX)
+        .peekable();
+    if contenders.peek().is_some() {
+        let exact = best_distance == 0
+            && contenders.all(|&(distance, _, (width, height))| {
+                distance > 0
+                    && i64::from(width) == i64::from(window.width)
+                    && i64::from(height) == i64::from(window.height)
+            });
+        if !exact {
             return None;
         }
     }
@@ -8941,6 +8949,20 @@ mod frame_correlation_tests {
     #[test]
     fn refuses_an_exact_match_when_the_runner_up_may_be_the_decorated_window() {
         let candidates = [(0usize, (100, 100, 602, 402)), (1, (101, 101, 600, 400))];
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(101, 101, 600, 400)),
+            None
+        );
+    }
+
+    /// A same-size sibling closer than the decorated frame must not hide it.
+    #[test]
+    fn refuses_an_exact_match_when_any_close_frame_may_be_the_decorated_window() {
+        let candidates = [
+            (0usize, (100, 100, 602, 402)),
+            (1, (101, 101, 600, 400)),
+            (2, (103, 103, 600, 400)),
+        ];
         assert_eq!(
             correlate_frame_to_window(&candidates, &window(101, 101, 600, 400)),
             None

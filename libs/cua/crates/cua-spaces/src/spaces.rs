@@ -949,7 +949,27 @@ impl Spaces {
                     _ => crate::cloud::DELETE_ELSEWHERE.into(),
                 };
             }
-            if !out.iter().any(|i| i.id == info.id) {
+            if let Some(have) = out.iter_mut().find(|i| i.id == info.id) {
+                // Registered by hand (`cua spaces add relay:<id>`) and also on
+                // the relay: the stored record keeps its name and endpoint,
+                // the live directory adds what only it knows.
+                if have.sharing.is_none() {
+                    have.sharing = info.sharing;
+                }
+                if have.cloud.is_empty() {
+                    have.cloud = info.cloud;
+                    have.cloud_place = info.cloud_place;
+                    have.cloud_delete = info.cloud_delete;
+                }
+                if have.host.is_empty() {
+                    have.host = info.host;
+                    have.host_name = info.host_name;
+                }
+                if have.power.is_empty() {
+                    have.power = info.power;
+                    have.power_state = info.power_state;
+                }
+            } else {
                 out.push(info);
             }
         }

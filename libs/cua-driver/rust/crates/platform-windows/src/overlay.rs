@@ -1584,13 +1584,61 @@ unsafe fn topmost_of(ids: &[u64]) -> Option<u64> {
     ids.first().copied()
 }
 
+/// The window the overlay pins just above for `target`: the highest visible
+/// popup window of `target`'s process stacked above `target`, or `target`
+/// itself when there is none.
+///
+/// A context menu, dropdown or tooltip is its own top-level window, stacked
+/// above the window that opened it and usually in the topmost band. A WPF
+/// `ContextMenu` popup is not even owned by its window (its owner is null), so
+/// this matches on the process. Pinning above `target` alone left the agent
+/// cursor drawn UNDER the menu its own right-click had just opened.
+///
+/// Only captionless `WS_POPUP` windows count, so a separate captioned window
+/// of the same app (a second document, a floating tool window) does not pull
+/// the overlay above the user's foreground windows.
+#[cfg(target_os = "windows")]
+unsafe fn app_pin_window(
+    target: windows::Win32::Foundation::HWND,
+    overlay: windows::Win32::Foundation::HWND,
+) -> windows::Win32::Foundation::HWND {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    let mut target_pid = 0u32;
+    GetWindowThreadProcessId(target, Some(&mut target_pid));
+    if target_pid == 0 {
+        return target;
+    }
+
+    // Top -> bottom: the first match is the highest one above `target`.
+    let mut h = GetTopWindow(None).unwrap_or(HWND(std::ptr::null_mut()));
+    while !h.0.is_null() && h != target {
+        if h != overlay && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            let is_popup = style & WS_POPUP.0 != 0 && style & WS_CAPTION.0 != WS_CAPTION.0;
+            let mut rect = RECT::default();
+            let has_area = GetWindowRect(h, &mut rect).is_ok()
+                && rect.right > rect.left
+                && rect.bottom > rect.top;
+            if pid == target_pid && is_popup && has_area {
+                return h;
+            }
+        }
+        h = GetWindow(h, GW_HWNDNEXT).unwrap_or(HWND(std::ptr::null_mut()));
+    }
+    target
+}
+
 impl WinZOrderEnforcer {
     /// True when the overlay already satisfies the target-bound contract:
-    /// directly above `target` and outside the topmost band. Untargeted
-    /// overlays have no observable slot to verify, so they are reported
-    /// settled and rely on the periodic reassert while rendering. A target
-    /// that lives in the topmost band cannot be matched from the ordinary
-    /// band, so it is also reported settled rather than re-asserted forever.
+    /// directly above the pin window (see [`app_pin_window`]) and in the same
+    /// band as it - the ordinary band, unless the pin window is topmost (an
+    /// open context menu). Untargeted overlays have no observable slot to
+    /// verify, so they are reported settled and rely on the periodic reassert
+    /// while rendering.
     fn is_settled(&self, target: Option<u64>) -> bool {
         #[cfg(target_os = "windows")]
         unsafe {
@@ -1602,14 +1650,13 @@ impl WinZOrderEnforcer {
                 return true;
             }
             let overlay = HWND(self.hwnd_isize as *mut _);
-            let ex_style = |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-            if ex_style(target) & WS_EX_TOPMOST.0 != 0 {
-                return true;
-            }
-            if ex_style(overlay) & WS_EX_TOPMOST.0 != 0 {
+            let pin = app_pin_window(target, overlay);
+            let is_topmost =
+                |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            if is_topmost(overlay) != is_topmost(pin) {
                 return false;
             }
-            GetWindow(target, GW_HWNDPREV).ok() == Some(overlay)
+            GetWindow(pin, GW_HWNDPREV).ok() == Some(overlay)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1664,19 +1711,37 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
             //
             match pinned_target {
                 Some(target) => {
-                    // Preserve the target-bound contract: normalize out of the
-                    // topmost band, then insert exactly one slot above target.
+                    // Preserve the target-bound contract: move into the pin
+                    // window's band, then insert exactly one slot above it.
+                    // The pin window is the target, or a popup (context menu)
+                    // the target's app opened above it - usually topmost, in
+                    // which case the overlay joins the topmost band only for as
+                    // long as that popup is open; the next reassert after it
+                    // closes drops the overlay back out.
+                    let pin = app_pin_window(target, hwnd);
+                    let pin_topmost =
+                        GetWindowLongPtrW(pin, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
                     let _ = SetWindowPos(
                         hwnd,
-                        Some(HWND_NOTOPMOST),
+                        Some(if pin_topmost {
+                            HWND_TOPMOST
+                        } else {
+                            HWND_NOTOPMOST
+                        }),
                         0,
                         0,
                         0,
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                     );
-                    let prev = GetWindow(target, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut()));
-                    let insert_after = if !prev.0.is_null() { prev } else { HWND_TOP };
+                    let prev = GetWindow(pin, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut()));
+                    let insert_after = if !prev.0.is_null() {
+                        prev
+                    } else if pin_topmost {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_TOP
+                    };
                     let _ = SetWindowPos(
                         hwnd,
                         Some(insert_after),

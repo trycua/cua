@@ -267,20 +267,24 @@ impl BoundedFileReader {
                     }
                     Err(_) => BoundedRead::Failed,
                 };
-                // Publish before freeing the slot, so anyone who sees the
-                // slot empty also sees this read's result.
-                if let Ok(mut done) = worker.result.lock() {
-                    *done = Some(result);
-                }
-                worker.done.notify_all();
-                if let Ok(mut slot) = self.pending.lock() {
-                    if slot
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &worker))
-                    {
-                        *slot = None;
+                // Publish and free the slot together, under the slot lock: a
+                // caller sees either this read in flight or no read at all,
+                // never a finished one it would reuse as a stale answer.
+                {
+                    let slot = self.pending.lock();
+                    if let Ok(mut done) = worker.result.lock() {
+                        *done = Some(result);
+                    }
+                    if let Ok(mut slot) = slot {
+                        if slot
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &worker))
+                        {
+                            *slot = None;
+                        }
                     }
                 }
+                worker.done.notify_all();
             })
             .ok()?;
         *slot = Some(Arc::clone(&pending));
@@ -538,8 +542,8 @@ mod tests {
         let second = READER.pending.lock().unwrap().clone().unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
-        // Once the file opens, the worker publishes its result and then frees
-        // the slot.
+        // Once the file opens, the worker publishes its result and frees the
+        // slot together.
         std::fs::write(&fifo, b"late").expect("unblock the reader");
         let deadline = Instant::now() + Duration::from_secs(5);
         while READER.pending.lock().unwrap().is_some() {

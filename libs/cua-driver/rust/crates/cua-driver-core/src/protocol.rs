@@ -525,9 +525,8 @@ mod agent_instruction_tests {
         assert!(instructions.contains("Verify at checkpoints, not after every action"));
         // An action a dialog interrupted (a consent overlay that blocks a
         // submit) may not have run; dismissing the dialog does not finish it.
-        assert!(instructions.contains(
-            "After a dialog interrupts an action, check it happened; redo if not."
-        ));
+        assert!(instructions
+            .contains("After a dialog interrupts an action, check it happened; redo if not."));
         assert!(
             instructions.find("Read narrowly") < instructions.find("Act by `element_token`"),
             "the targeted read must precede acting"

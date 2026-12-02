@@ -312,6 +312,9 @@ pub fn description_hint(tool: &str) -> Option<&'static str> {
         "check_permissions" => "How to get them granted: `get_guide({topic:\"permissions\"})`.",
         "run_steps" | "run_script" => "Batching rules: `get_guide({topic:\"batching\"})`.",
         "invoke_menu" => "Menu paths and refusals: `get_guide({topic:\"menus\"})`.",
+        "click" | "type_text" | "press_key" => {
+            "Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`)."
+        }
         _ => return None,
     })
 }
@@ -494,6 +497,24 @@ mod tests {
     }
 
     #[test]
+    fn windows_permissions_say_how_to_start_a_program_that_needs_admin_rights() {
+        // #6386: `launch_app` never elevates, so the guide must give the route.
+        let permissions = guide_for("permissions", Platform::Windows).unwrap().text;
+        assert!(permissions.contains("### Programs that need administrator rights"));
+        assert!(permissions.contains("`launch_app` never requests administrator rights"));
+        assert!(permissions.contains("Start-Process \"C:\\path\\to\\program.exe\" -Verb RunAs"));
+        assert!(permissions.contains("Ask the user first"));
+        assert!(permissions.contains("`integrity_level: \"High\"`"));
+        assert!(permissions.contains("`background_uipi_blocked`"));
+        let mapping = section(
+            embedded_file("WINDOWS.md").unwrap(),
+            "Intent → tool mapping",
+        )
+        .unwrap();
+        assert!(mapping.contains("Start an app that needs admin rights"));
+    }
+
+    #[test]
     fn a_topic_reads_only_the_hosts_platform_guide() {
         let macos = guide_for("permissions", Platform::Macos).unwrap();
         assert!(macos.sources.iter().all(|(file, _)| *file == "MACOS.md"));
@@ -590,6 +611,9 @@ mod tests {
             "run_steps",
             "run_script",
             "invoke_menu",
+            "click",
+            "type_text",
+            "press_key",
         ] {
             let hint = description_hint(tool).unwrap_or_else(|| panic!("{tool} has no hint"));
             let topic = hint
@@ -599,6 +623,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("{hint}"));
             assert!(topic_names().contains(&topic), "{tool}: {hint}");
         }
-        assert_eq!(description_hint("click"), None);
+        assert_eq!(description_hint("zoom"), None);
     }
 }

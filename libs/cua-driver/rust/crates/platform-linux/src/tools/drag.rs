@@ -11,6 +11,8 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::routes::LinuxPointer as _;
+
 use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
     desktop_to_window_local, drag_steps, foreground_budget, foreground_hyprland_refusal,
@@ -20,7 +22,7 @@ use super::impl_::{
     overlay_snap_to_for, parse_mouse_button, press_x11_drag_start, resolve_cursor_key,
     screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
     synthetic_pointer_is_dropped, unavailable_chromium_background,
-    unavailable_gtk_pointer_background, unavailable_wayland_focused_input_background,
+    unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, CoordinateContext, PointerRoute,
     ToolState,
 };
@@ -181,7 +183,7 @@ impl Tool for DragTool {
         // Native Hyprland window drags remain fail-closed on their own lane.
         args.opt_str("scope").as_deref() != Some("desktop")
             && !crate::input::delivery::DeliveryMode::from_args(args).is_foreground()
-            && crate::wayland::wayland_input_enabled()
+            && crate::wayland::is_wayland()
             && crate::wayland::hyprland::is_session()
     }
 
@@ -233,7 +235,7 @@ impl Tool for DragTool {
             let duration_ms = input.duration_ms.unwrap_or(500).min(10_000);
             let steps = input.steps.unwrap_or(20).clamp(1, 200) as usize;
             let modifiers = input.modifier.unwrap_or_default();
-            let wayland = crate::wayland::wayland_input_enabled();
+            let wayland = crate::wayland::is_wayland();
             if wayland && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
             }
@@ -253,31 +255,18 @@ impl Tool for DragTool {
                 "desktop drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
                 move || {
-                    if wayland {
-                        crate::wayland::drag_desktop(
-                            &space,
-                            from_x.round() as i32,
-                            from_y.round() as i32,
-                            to_x.round() as i32,
-                            to_y.round() as i32,
-                            steps as u32,
-                            duration_ms,
-                            button,
-                        )
-                    } else {
-                        let modifier_refs: Vec<&str> =
-                            modifiers.iter().map(String::as_str).collect();
-                        crate::input::send_drag_xtest_desktop_with_modifiers(
-                            from_x.round() as i32,
-                            from_y.round() as i32,
-                            to_x.round() as i32,
-                            to_y.round() as i32,
-                            button,
-                            duration_ms,
+                    let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                    crate::routes::routes().drag_desktop(
+                        &space,
+                        crate::routes::DesktopDrag {
+                            from: (from_x.round() as i32, from_y.round() as i32),
+                            to: (to_x.round() as i32, to_y.round() as i32),
                             steps,
-                            &modifier_refs,
-                        )
-                    }
+                            duration_ms,
+                            button,
+                            modifiers: &modifier_refs,
+                        },
+                    )
                 },
             );
             let visual_drag = track_overlay_drag_for(
@@ -315,7 +304,7 @@ impl Tool for DragTool {
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         let isolated_background = isolated_hyprland_background(delivery);
         let native_refusal = if !isolated_background {
-            if crate::wayland::wayland_input_enabled() && !modifiers.is_empty() {
+            if crate::wayland::is_wayland() && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
             }
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
@@ -324,7 +313,7 @@ impl Tool for DragTool {
             if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
                 return refusal;
             }
-            if let Some(refusal) = unavailable_gtk_pointer_background(pid, delivery) {
+            if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
                 return refusal;
             }
             unavailable_wayland_focused_input_background(delivery, true)
@@ -559,7 +548,7 @@ impl Tool for DragTool {
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::PinAbove(xid),
         );
-        let wayland_points = match crate::wayland::wayland_input_enabled()
+        let wayland_points = match crate::wayland::is_wayland()
             .then(|| {
                 crate::wayland::window_local_to_output(
                     xid,
@@ -605,7 +594,7 @@ impl Tool for DragTool {
         // Native Wayland: emit press + interpolated motion + release as one
         // virtual-pointer (wlroots) or libei (GNOME/KDE) sequence, output-relative
         // coords. Returns early so we don't fall into the X11 XSendEvent loop below.
-        if crate::wayland::wayland_input_enabled() {
+        if crate::wayland::is_wayland() {
             let steps_u32 = steps as u32;
             let inject = crate::wayland::is_inject_mode();
             let (from_aimed, to_aimed) = wayland_points.unwrap_or_else(|| {
@@ -631,7 +620,7 @@ impl Tool for DragTool {
                     crate::interaction::with_target_foreground(
                         pid,
                         xid,
-                        crate::interaction::pointer_gesture_restore(),
+                        crate::interaction::session_policy().gesture,
                         || {
                             crate::wayland::drag(
                                 xid,
@@ -694,7 +683,7 @@ impl Tool for DragTool {
                     crate::interaction::with_x11_foreground(
                         xid,
                         crate::input::ForegroundOptions::pointer(),
-                        crate::interaction::RestoreMode::LeaveFocused,
+                        crate::interaction::session_policy().gesture,
                         || {
                             crate::input::send_drag_xtest_desktop_with_modifiers(
                                 screen_from_x.round() as i32,

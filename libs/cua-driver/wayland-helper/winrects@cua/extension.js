@@ -4,6 +4,7 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
+import Meta from 'gi://Meta';
 import Cairo from 'cairo';
 import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -19,6 +20,7 @@ const IFACE = `<node><interface name="org.cua.WinRects">
 <method name="CaptureWindow"><arg type="u" direction="in" name="id"/><arg type="u" direction="in" name="pid"/><arg type="s" direction="out" name="png_base64"/></method>
 <method name="CaptureWindowPreview"><arg type="u" direction="in" name="id"/><arg type="u" direction="in" name="pid"/><arg type="u" direction="in" name="max_dimension"/><arg type="s" direction="out" name="png_base64"/><arg type="u" direction="out" name="width"/><arg type="u" direction="out" name="height"/></method>
 <method name="Activate"><arg type="u" direction="in" name="id"/><arg type="b" direction="out" name="activated"/></method>
+<method name="Move"><arg type="u" direction="in" name="id"/><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/><arg type="b" direction="out" name="moved"/></method>
 <method name="MoveCursor"><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/></method>
 <method name="ClickPulse"><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/></method>
 <method name="SetCursorColor"><arg type="s" direction="in" name="fill_color"/></method>
@@ -515,270 +517,6 @@ function drawCursorBody(cr, progress, action, fillColor) {
   cr.restore();
 }
 
-function drawActionCue(cr, action, progress, fillColor) {
-  const wave = triangleWave(progress);
-  const strokeCue = (width, alpha = 1) => strokePath(cr, width, alpha, fillColor);
-  const lineCue = (points, width = 4, alpha = 1) => linePath(cr, points, width, alpha, fillColor);
-  cr.save();
-  switch (action) {
-    case 'observe': {
-      const opacity = Math.min(1, progress * 7);
-      cr.translate(8, -10);
-      cr.moveTo(38, 28);
-      cr.curveTo(27, 29, 20, 38, 20, 49);
-      strokeCue(4, opacity);
-      cr.moveTo(42, 19);
-      cr.curveTo(23, 19, 11, 33, 11, 51);
-      strokeCue(4, opacity);
-      break;
-    }
-    case 'click': {
-      const cueProgress = Math.max(0, Math.min(1, progress / 0.65));
-      const opacity = Math.max(
-        0,
-        Math.min(1, Math.min(1 - Math.pow(cueProgress, 1.35), cueProgress * 5))
-      );
-      const cueScale = 1.1 + easeInOut(cueProgress) * 0.4;
-      cr.translate(35, 28);
-      cr.scale(cueScale, cueScale);
-      cr.translate(-25, -25);
-      lineCue(
-        [
-          [35, 20],
-          [34, 11],
-        ],
-        4,
-        opacity
-      );
-      lineCue(
-        [
-          [27, 25],
-          [19, 19],
-        ],
-        4,
-        opacity
-      );
-      lineCue(
-        [
-          [25, 34],
-          [15, 34],
-        ],
-        4,
-        opacity
-      );
-      break;
-    }
-    case 'drag': {
-      const offset = easeInOut(wave) * 7;
-      cr.translate(offset, offset * 0.43);
-      lineCue(
-        [
-          [28, 38],
-          [16, 35],
-        ],
-        4,
-        0.2 + wave * 0.8
-      );
-      lineCue(
-        [
-          [26, 48],
-          [12, 45],
-        ],
-        4,
-        0.2 + wave * 0.8
-      );
-      break;
-    }
-    case 'scroll': {
-      cr.translate(-5, 4 - wave * 8);
-      lineCue(
-        [
-          [23, 31],
-          [31, 22],
-          [39, 31],
-        ],
-        4,
-        0.42 + wave * 0.58
-      );
-      lineCue(
-        [
-          [23, 49],
-          [31, 58],
-          [39, 49],
-        ],
-        4,
-        0.42 + wave * 0.58
-      );
-      break;
-    }
-    case 'text': {
-      const opacity = progress < 0.34 || progress > 0.64 ? 1 : 0.18;
-      cr.translate(-4, 0);
-      lineCue(
-        [
-          [31, 22],
-          [31, 58],
-        ],
-        4,
-        opacity
-      );
-      lineCue(
-        [
-          [24, 22],
-          [38, 22],
-        ],
-        4,
-        opacity
-      );
-      lineCue(
-        [
-          [24, 58],
-          [38, 58],
-        ],
-        4,
-        opacity
-      );
-      break;
-    }
-    case 'key': {
-      const bounce = Math.sin(progress * Math.PI * 2) * (1 - progress) * 3;
-      cr.translate(-9, bounce);
-      roundedRect(cr, 14, 25, 28, 28, 6);
-      strokeCue(3.5);
-      lineCue(
-        [
-          [23, 32],
-          [23, 46],
-          [23, 39],
-          [33, 32],
-          [24, 39],
-          [34, 46],
-        ],
-        3.5
-      );
-      break;
-    }
-    case 'navigate': {
-      cr.translate(-10 + easeInOut(progress) * 9, 0);
-      lineCue(
-        [
-          [15, 29],
-          [25, 40],
-          [15, 51],
-        ],
-        4,
-        0.2 + wave * 0.8
-      );
-      lineCue(
-        [
-          [29, 29],
-          [39, 40],
-          [29, 51],
-        ],
-        4,
-        0.2 + wave * 0.8
-      );
-      break;
-    }
-    case 'app': {
-      const s = 0.2 + easeInOut(Math.min(1, progress * 2)) * 0.8;
-      cr.translate(21, 39);
-      cr.scale(s, s);
-      cr.translate(-26, -39);
-      for (const [x, y] of [
-        [13, 26],
-        [29, 26],
-        [13, 42],
-        [29, 42],
-      ]) {
-        roundedRect(cr, x, y, 10, 10, 2);
-        strokeCue(3.5);
-      }
-      break;
-    }
-    case 'transfer':
-      cr.translate(-9, 6 - wave * 12);
-      lineCue(
-        [
-          [22, 50],
-          [22, 20],
-          [14, 28],
-          [22, 20],
-          [30, 28],
-        ],
-        4,
-        0.38 + wave * 0.62
-      );
-      lineCue(
-        [
-          [37, 28],
-          [37, 58],
-          [29, 50],
-          [37, 58],
-          [45, 50],
-        ],
-        4,
-        0.38 + wave * 0.62
-      );
-      break;
-    case 'record':
-      cr.translate(-12, 0);
-      cr.arc(29, 39, 17, 0, Math.PI * 2);
-      strokeCue(4);
-      cr.arc(29, 39, 3.6 + wave * 2.1, 0, Math.PI * 2);
-      fillPath(cr, (3.6 + wave * 2.1) * 1.25, 0.42 + wave * 0.58, fillColor);
-      break;
-    case 'system': {
-      cr.translate(15, 39);
-      cr.rotate(((easeInOut(progress) * 68 - 18) * Math.PI) / 180);
-      cr.translate(-29, -39);
-      for (const radius of [12, 4]) {
-        cr.arc(29, 39, radius, 0, Math.PI * 2);
-        strokeCue(3.5);
-      }
-      for (const points of [
-        [
-          [29, 20],
-          [29, 25],
-        ],
-        [
-          [29, 53],
-          [29, 58],
-        ],
-        [
-          [10, 39],
-          [15, 39],
-        ],
-        [
-          [43, 39],
-          [48, 39],
-        ],
-        [
-          [16, 26],
-          [20, 30],
-        ],
-        [
-          [38, 48],
-          [42, 52],
-        ],
-        [
-          [16, 52],
-          [20, 48],
-        ],
-        [
-          [38, 30],
-          [42, 26],
-        ],
-      ])
-        lineCue(points, 3.5);
-      break;
-    }
-    default:
-      break;
-  }
-  cr.restore();
-}
-
 function drawBadgeChip(cr, glyph, filled, fillColor) {
   roundedRect(cr, 0.5, 0.5, 17, 17, 5);
   if (filled) {
@@ -948,10 +686,7 @@ export default class WinRectsExtension extends Extension {
       cr.translate(TIP_X, TIP_Y);
       cr.rotate(pose.rotation);
       cr.translate(-TIP_X, -TIP_Y);
-      // A click the helper plays by itself (ClickPulse) only squishes the
-      // arrow; its marks are cua-driver's call (`cursor.marks`).
-      if (this._action !== 'click' || this._cueRequested)
-        drawActionCue(cr, this._action, progress, this._fillColor);
+      // The cursor draws no action marks: every action is the plain arrow.
       drawCursorBody(cr, progress, this._action, this._fillColor);
       cr.restore();
       cr.$dispose();
@@ -1091,7 +826,7 @@ export default class WinRectsExtension extends Extension {
     }
   }
   GetVersion() {
-    return 12;
+    return 13;
   }
   GetRects() {
     const actors = global.get_window_actors();
@@ -1240,11 +975,36 @@ export default class WinRectsExtension extends Extension {
       invocation.return_dbus_error('org.cua.WinRects.CaptureFailed', String(error));
     }
   }
+  // One lookup for every window-addressed call: the id is the Shell stable
+  // sequence, which survives restacking and title changes, and it is the same
+  // id GetRects() and Activate() already use.
+  _windowForId(id) {
+    return (
+      global
+        .get_window_actors()
+        .map((actor) => actor.meta_window)
+        .find((window) => window?.get_stable_sequence() === id) ?? null
+    );
+  }
+
+  // Mutter ignores a geometry request for a maximized window, so the maximized
+  // state is dropped first: "put that window in the corner" has to mean exactly
+  // that. Fullscreen is refused instead: silently shrinking a fullscreen app is
+  // not what the caller asked for, and the caller can see the refusal.
+  _prepareForGeometry(window) {
+    if (window.is_fullscreen() || !window.allows_move()) return false;
+    // Mutter 49 replaced get_maximized()/unmaximize(flags) with
+    // is_maximized()/unmaximize(); GNOME 45-48 only have the older pair.
+    if (typeof window.is_maximized === 'function') {
+      if (window.is_maximized()) window.unmaximize();
+    } else if (window.get_maximized()) {
+      window.unmaximize(Meta.MaximizeFlags.BOTH);
+    }
+    return true;
+  }
+
   ActivateAsync([id], invocation) {
-    const target = global
-      .get_window_actors()
-      .map((actor) => actor.meta_window)
-      .find((window) => window?.get_stable_sequence() === id);
+    const target = this._windowForId(id);
     if (!target) {
       invocation.return_value(new GLib.Variant('(b)', [false]));
       return;
@@ -1254,6 +1014,12 @@ export default class WinRectsExtension extends Extension {
       invocation.return_value(new GLib.Variant('(b)', [global.display.focus_window === target]));
       return GLib.SOURCE_REMOVE;
     });
+  }
+  Move(id, x, y) {
+    const window = this._windowForId(id);
+    if (!window || !this._prepareForGeometry(window)) return false;
+    window.move_frame(true, x, y);
+    return true;
   }
   MoveCursor(x, y) {
     if (!this._cursor) return;

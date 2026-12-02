@@ -64,10 +64,19 @@ pub enum HostMode {
 const REGISTRATIONS_FILE: &str = "registrations.json";
 
 /// A relay registration of this computer under one account.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct StoredRegistration {
     machine_id: String,
     machine_token: String,
+}
+
+impl std::fmt::Debug for StoredRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredRegistration")
+            .field("machine_id", &self.machine_id)
+            .field("machine_token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Account id -> the registration of this computer under it, for accounts
@@ -271,12 +280,21 @@ pub struct SetupOptions {
 }
 
 /// A relay in static-token mode ([`SetupOptions::static_relay`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StaticRelay {
     /// Relay base URL.
     pub url: String,
     /// One of its machine-registration tokens.
     pub token: String,
+}
+
+impl std::fmt::Debug for StaticRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticRelay")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl SetupOptions {
@@ -785,8 +803,11 @@ fn arch() -> &'static str {
     }
 }
 
-/// The meta a host registers with.
-fn host_meta(provide_spaces: bool) -> std::collections::BTreeMap<String, String> {
+/// The meta a host registers with, and keeps current on its relay row
+/// (the daemon re-sends it whenever the setting changes and on every start,
+/// so a row registered by an earlier version or before a setting changed
+/// never goes stale: the phone and your other computers read it).
+pub fn host_meta(provide_spaces: bool) -> std::collections::BTreeMap<String, String> {
     let mut meta = std::collections::BTreeMap::from([(
         META_PROVIDES_SPACES.to_string(),
         if provide_spaces { "on" } else { "off" }.to_string(),
@@ -825,6 +846,11 @@ pub struct HostStatus {
     pub sharing: bool,
     /// The service.
     pub service: ServiceState,
+    /// How the runner keeps the service alive is not right yet, and the
+    /// one command that fixes it (systemd: linger is off, so the service
+    /// stops with the last login session). `None` when fine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_warning: Option<String>,
     /// Connected to the relay (relay mode, when the relay answered).
     pub online: Option<bool>,
     /// Who is connected (relay mode).
@@ -1126,6 +1152,9 @@ pub(crate) fn hostname() -> String {
 /// relay machine / device name: `CUA_HOST_NAME` if set, then on macOS the
 /// Sharing "Computer Name" ("cua's Mac Studio"), else the host name with a
 /// trailing `.local` / `.localdomain` dropped ("Mac.localdomain" -> "Mac").
+/// A name that is really a network address (a hosted Mac's Computer Name is
+/// often its full host name, "j17-2.example-host.com") keeps only its first
+/// part ("j17-2"): see [`person_name`].
 pub(crate) fn friendly_name() -> String {
     if let Ok(v) = std::env::var("CUA_HOST_NAME")
         && !v.trim().is_empty()
@@ -1141,9 +1170,28 @@ pub(crate) fn friendly_name() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
     {
+        return person_name(&name);
+    }
+    person_name(&hostname())
+}
+
+/// A computer name as a person reads it: a name with spaces or no dots
+/// ("Ada's MacBook Pro", "studio") is kept as it is; a network host name
+/// ("j17-2.example-host.com", "Mac.localdomain") becomes its first part
+/// ("j17-2", "Mac"). An IP address is kept whole. The person can still
+/// rename the computer afterwards.
+pub(crate) fn person_name(raw: &str) -> String {
+    let name = strip_local_suffix(raw);
+    if name.chars().any(char::is_whitespace)
+        || !name.contains('.')
+        || name.parse::<std::net::IpAddr>().is_ok()
+    {
         return name;
     }
-    strip_local_suffix(&hostname())
+    match name.split('.').next() {
+        Some(first) if !first.is_empty() => first.to_string(),
+        _ => name,
+    }
 }
 
 /// Drops an mDNS / resolver suffix from a host name; keeps the name when
@@ -1546,11 +1594,76 @@ impl Host {
             .map_err(|e| (stage, e))
     }
 
+    /// [`Self::setup_steps`], undone when it fails on a machine that was
+    /// not set up before: a setup that registered with the relay (and then
+    /// wrote the machine token, the policy, the config or the service) and
+    /// failed would otherwise leave a computer the relay lists, offline,
+    /// while `host status` says it is not set up. The registration is
+    /// deleted (or queued, when the relay cannot be told now, for
+    /// [`Self::status`] and the next setup to retry) and the files it wrote
+    /// go; the machine id stays, so the next setup registers the same
+    /// computer again. A machine that was set up before keeps what it has:
+    /// its configuration still describes it.
     async fn setup_inner(
         &self,
         opts: SetupOptions,
         tokens: &dyn AccountTokens,
         stage: &mut SetupStage,
+    ) -> Result<HostStatus> {
+        let fresh = matches!(self.config(), Ok(None));
+        let device_session = opts.device_session.clone();
+        let mut progress = SetupProgress::default();
+        let result = self.setup_steps(opts, tokens, stage, &mut progress).await;
+        // Only a setup that registered: one that stopped before leaves the
+        // relay as it was, and files it did not write stay.
+        if result.is_err() && fresh && progress.registered.is_some() {
+            self.roll_back_setup(
+                progress,
+                &RemovalAccount {
+                    tokens,
+                    device_session,
+                },
+            )
+            .await;
+        }
+        result
+    }
+
+    /// Undoes what a failed first setup did ([`Self::setup_inner`]).
+    async fn roll_back_setup(&self, progress: SetupProgress, account: &RemovalAccount<'_>) {
+        if let Some(runner) = progress.service
+            && let Err(e) = self.manager(runner).uninstall()
+        {
+            tracing::warn!("could not remove the host service of the failed setup: {e}");
+        }
+        if let Some(mut reg) = progress.registered
+            && let Err(e) = reg.try_delete(Some(account)).await
+        {
+            tracing::warn!(
+                machine = %reg.machine_id,
+                "could not take the failed setup off the relay; retried later: {e}"
+            );
+            reg.last_error = Some(e.to_string());
+            if let Err(e) = self.add_pending_removals(&[reg]) {
+                tracing::warn!("could not save the pending relay removal: {e}");
+            }
+        }
+        for path in [
+            self.paths.config(),
+            self.paths.policy(),
+            self.paths.machine_token(),
+            self.paths.relay_jwks(),
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    async fn setup_steps(
+        &self,
+        opts: SetupOptions,
+        tokens: &dyn AccountTokens,
+        stage: &mut SetupStage,
+        progress: &mut SetupProgress,
     ) -> Result<HostStatus> {
         let runner = match (&self.manager, opts.runner) {
             (_, RunnerKind::Auto) if self.helper.is_some() => RunnerKind::AppHelper,
@@ -1628,9 +1741,22 @@ impl Host {
             cua_home: setup_env("CUA_HOME"),
             ..Default::default()
         };
-        if opts.download_first && helper_launcher.is_none() {
+        // A driver already on this machine (`--driver-bin`, CUA_SPACESD_BIN,
+        // one beside the CLI) has its shared libraries checked before the
+        // relay is asked: a binary that cannot start would register a
+        // computer that never comes online. A downloaded one is checked
+        // once it is installed (and a first setup it fails is rolled back).
+        if helper_launcher.is_none()
+            && let Ok(driver::DriverSource::Local(local)) =
+                driver::locate(opts.driver_bin.as_deref())
+        {
+            check_libraries(&local)?;
+        }
+        let download_first = opts.download_first && helper_launcher.is_none();
+        if download_first {
             *stage = SetupStage::Download;
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
+            check_libraries(&config.driver_bin)?;
         }
         match &opts.mode {
             HostMode::Relay { url } => {
@@ -1659,6 +1785,11 @@ impl Host {
                         },
                     )
                     .await?;
+                progress.registered = Some(PendingRemoval::new(
+                    relay.base(),
+                    &reg.machine.id,
+                    reg.machine_token.clone(),
+                ));
                 write_secret(&self.paths.machine_token(), &reg.machine_token)?;
                 if reg.jwks.is_null() {
                     let _ = std::fs::remove_file(self.paths.relay_jwks());
@@ -1749,15 +1880,10 @@ impl Host {
                 }
             }
         }
-        if !opts.download_first && helper_launcher.is_none() {
+        if !download_first && helper_launcher.is_none() {
             *stage = SetupStage::Download;
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
-        }
-        // Before a service is installed to restart it forever: a binary
-        // whose shared libraries are missing never starts.
-        let missing = missing_libraries(&config.driver_bin);
-        if !missing.is_empty() {
-            return Err(Error::Service(missing_libraries_message(&missing)));
+            check_libraries(&config.driver_bin)?;
         }
         *stage = SetupStage::Service;
         if runner == RunnerKind::AppHelper {
@@ -1774,6 +1900,7 @@ impl Host {
             .await?;
         write_json(&self.paths.config(), &config)?;
         manager.install(&self.service_spec(&config))?;
+        progress.service = Some(runner);
         manager.start()?;
         if let Err(e) = confirm_running(manager.as_ref(), &self.paths.log()).await {
             let _ = manager.stop();
@@ -2250,6 +2377,7 @@ impl Host {
                 .map(crate::provided::ProvidedSpace::public)
                 .collect(),
             service: manager.state(),
+            service_warning: manager.warning(),
             allow: policy.as_ref().map(|p| p.allow.clone()).unwrap_or_default(),
             permissions: self.missing_permissions(&config),
             ..Default::default()
@@ -3543,16 +3671,65 @@ pub fn owned_by(policy: &HostPolicy, account: &str) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case(account))
 }
 
-/// Shared libraries `bin` needs and the system lacks (Linux, via `ldd`);
-/// empty where that cannot be checked.
-fn missing_libraries(bin: &Path) -> Vec<String> {
+/// What a setup that fails has done so far ([`Host::setup_inner`] undoes
+/// it on a machine that was not set up before).
+#[derive(Default)]
+struct SetupProgress {
+    /// The relay registration, with its machine token.
+    registered: Option<PendingRemoval>,
+    /// The runner a service was installed with.
+    service: Option<RunnerKind>,
+}
+
+/// Before a service is installed to restart it forever (and, on Linux,
+/// before the relay is asked): a binary whose shared libraries are missing
+/// never starts, and one whose libraries could not be checked is not
+/// taken to be fine.
+fn check_libraries(bin: &Path) -> Result<()> {
     if !cfg!(target_os = "linux") {
-        return vec![];
+        return Ok(());
     }
-    match std::process::Command::new("ldd").arg(bin).output() {
-        Ok(o) => parse_missing_libraries(&String::from_utf8_lossy(&o.stdout)),
-        Err(_) => vec![],
+    let missing = ldd_missing_libraries(bin, std::process::Command::new("ldd").arg(bin).output())?;
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Service(missing_libraries_message(&missing)))
     }
+}
+
+/// Shared libraries `bin` needs and the system lacks, from what `ldd bin`
+/// did (`output`). An `ldd` that could not run, or failed for any reason
+/// but `bin` being a static (or script) executable, is an error, never "no
+/// missing libraries".
+fn ldd_missing_libraries(
+    bin: &Path,
+    output: std::io::Result<std::process::Output>,
+) -> Result<Vec<String>> {
+    let o = output.map_err(|e| {
+        Error::Service(format!(
+            "could not check the shared libraries cua-spacesd needs: `ldd` did not run ({e}). \
+             Install it (on Debian or Ubuntu: sudo apt install libc-bin) and run `{} host setup` again.",
+            crate::cli()
+        ))
+    })?;
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let missing = parse_missing_libraries(&stdout);
+    if !missing.is_empty()
+        || o.status.success()
+        || stdout.contains("not a dynamic executable")
+        || stderr.contains("not a dynamic executable")
+    {
+        return Ok(missing);
+    }
+    let why = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .map_or_else(|| o.status.to_string(), str::to_string);
+    Err(Error::Service(format!(
+        "could not check the shared libraries cua-spacesd needs: `ldd {}` failed: {why}",
+        bin.display()
+    )))
 }
 
 /// The `name => not found` lines of `ldd` output.
@@ -3686,6 +3863,55 @@ mod tests {
         assert!(super::parse_missing_libraries("\tlibc.so.6 => /lib/libc.so.6\n").is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_ldd_that_cannot_check_is_an_error_not_no_missing_libraries() {
+        use std::os::unix::process::ExitStatusExt;
+        let bin = std::path::Path::new("/opt/cua-spacesd");
+        let out = |code: i32, stdout: &str, stderr: &str| {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        };
+        // No ldd at all.
+        let e = super::ldd_missing_libraries(
+            bin,
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no ldd")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, crate::Error::Service(m) if m.contains("`ldd` did not run")),
+            "{e}"
+        );
+        // ldd ran and failed.
+        let e = super::ldd_missing_libraries(
+            bin,
+            out(1, "", "ldd: /opt/cua-spacesd: Permission denied"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, crate::Error::Service(m) if m.contains("Permission denied")),
+            "{e}"
+        );
+        // A static binary has nothing to miss; missing ones are named.
+        assert!(
+            super::ldd_missing_libraries(bin, out(1, "", "\tnot a dynamic executable\n"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            super::ldd_missing_libraries(bin, out(0, "\tlibXi.so.6 => not found\n", "")).unwrap(),
+            vec!["libXi.so.6"]
+        );
+        assert!(
+            super::ldd_missing_libraries(bin, out(0, "\tlibc.so.6 => /lib/libc.so.6\n", ""))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn a_host_registers_its_os_and_arch() {
         // A pool host's cloud, as its cloud-init names it; anything else is
@@ -3707,6 +3933,24 @@ mod tests {
         assert_eq!(meta[super::META_ARCH], "arm64");
         #[cfg(target_arch = "x86_64")]
         assert_eq!(meta[super::META_ARCH], "amd64");
+    }
+
+    #[test]
+    fn person_name_keeps_real_names_and_shortens_host_names() {
+        use super::person_name;
+        // Device test, 10 Nov: a hosted Mac's Computer Name is its full host name.
+        assert_eq!(person_name("j17-2.macminivault.com"), "j17-2");
+        assert_eq!(
+            person_name("Dillons-MacBook-Pro-2.local"),
+            "Dillons-MacBook-Pro-2"
+        );
+        assert_eq!(person_name("Mac.localdomain"), "Mac");
+        assert_eq!(person_name("Ada's MacBook Pro"), "Ada's MacBook Pro");
+        assert_eq!(person_name("Ada's Mac v2.1"), "Ada's Mac v2.1");
+        assert_eq!(person_name("studio"), "studio");
+        assert_eq!(person_name("10.0.0.5"), "10.0.0.5");
+        assert_eq!(person_name("  build.example.com  "), "build");
+        assert_eq!(person_name(".hidden"), ".hidden");
     }
 
     #[test]

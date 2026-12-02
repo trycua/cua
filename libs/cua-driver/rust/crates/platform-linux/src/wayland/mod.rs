@@ -1425,7 +1425,8 @@ fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
     // for tiled windows, and never changes focus.
     let size = niri::toplevel_capture_size(xid, pid)
         .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
-    match ext_screencopy::screenshot_toplevel(&xid.to_string()) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    match ext_screencopy::screenshot_niri_toplevel(&xid.to_string(), deadline) {
         Ok(png) => {
             tracing::debug!(
                 "niri: captured window {xid} through ext-image-copy-capture toplevel source"

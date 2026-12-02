@@ -444,6 +444,7 @@ mod tests {
             identifier: None,
             help: None,
             actions: actions.iter().map(|value| (*value).to_owned()).collect(),
+            custom_actions: vec![],
             element_ptr: 7,
             depth,
             parent_element_index: None,
@@ -454,6 +455,7 @@ mod tests {
             max_value: None,
             enabled: None,
             selected: None,
+            url: None,
             in_web_content: false,
         }
     }
@@ -553,7 +555,7 @@ mod tests {
                 height: 800.0,
             },
             layer: 0,
-            z_index,
+            z_index: Some(z_index),
             is_on_screen: true,
             current_space_id: None,
             on_current_space: Some(true),

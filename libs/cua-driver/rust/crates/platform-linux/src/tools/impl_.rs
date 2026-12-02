@@ -24,8 +24,8 @@ use super::{
     check_permissions::CheckPermissionsTool,
     click::ClickTool,
     cursor_tools::{
-        GetAgentCursorStateV2Tool, SetAgentCursorEnabledV2Tool, SetAgentCursorMotionV2Tool,
-        SetAgentCursorThemeTool,
+        GetAgentCursorStateV2Tool, SetAgentCursorBadgeTool, SetAgentCursorEnabledV2Tool,
+        SetAgentCursorMotionV2Tool, SetAgentCursorThemeTool,
     },
     double_click::DoubleClickTool,
     drag::DragTool,
@@ -53,7 +53,6 @@ use super::{
     set_value::SetValueTool,
     set_window_frame::SetWindowFrameTool,
     type_text::TypeTextTool,
-    type_text_chars::TypeTextCharsTool,
     zoom::ZoomTool,
 };
 
@@ -373,6 +372,7 @@ pub fn load_driver_config() -> DriverConfig {
             cfg.max_image_dimension = v32;
         }
     }
+    cua_driver_core::walk_defaults::load_active(super::get_window_state::WALK_LIMITS);
     cfg
 }
 
@@ -1397,26 +1397,6 @@ fn niri_typing_outlasts_the_keyboard_deadline() {
     }
 }
 
-/// [`foreground_budget`] for `chars` characters with `delay_ms` between them.
-/// The delay comes from the caller unbounded.
-pub(crate) fn paced_typing_budget(chars: usize, delay_ms: u64) -> std::time::Duration {
-    foreground_budget(chars)
-        + std::time::Duration::from_millis(delay_ms.saturating_mul(chars as u64))
-}
-
-#[cfg(test)]
-#[test]
-fn any_typing_delay_gives_a_budget() {
-    assert_eq!(
-        paced_typing_budget(2, 30),
-        foreground_budget(2) + std::time::Duration::from_millis(60)
-    );
-    // Sizing the call must not panic, however long the caller's delay.
-    let longest = paced_typing_budget(3, u64::MAX);
-    assert!(longest >= std::time::Duration::from_millis(u64::MAX));
-    crate::input::action::Action::new(longest);
-}
-
 /// The result for AT-SPI input that was sent and whose effect is unknown: an
 /// error with `effect: unverifiable` and `delivery.mode: unknown`. It has no
 /// `background_unavailable` code and no foreground escalation, so neither the
@@ -1618,6 +1598,13 @@ pub(crate) fn foreground_structured(
 pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::ForegroundReport) {
     v["foreground"] = report.to_json();
     v["focus_after"] = json!(report.focus_after.as_str());
+    if report.keyboard_grabbed {
+        v["warning"] = json!(
+            "an active keyboard grab that could not be attributed to the target was \
+             observed before the keys were sent; they may have gone to the grab's owner \
+             instead. Verify with a screenshot."
+        );
+    }
     let confirming_change = report
         .window_change
         .as_ref()
@@ -1631,7 +1618,9 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
                 "detail": format!("focus_after={}; {change}", report.focus_after.as_str()),
             })
         }
-        None if report.focus_after == crate::input::FocusAfter::Elsewhere => {
+        None if report.focus_after == crate::input::FocusAfter::Elsewhere
+            && !report.keyboard_grabbed =>
+        {
             v["effect"] = json!("suspected_noop");
             v["warning"] = json!(
                 "input focus left the target process before the post-check; the input \
@@ -1642,9 +1631,18 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
         None => json!({
             "kind": "native_api_result",
             "detail": format!(
-                "real input delivered to the activated window (focus_after={}); {}",
+                "{} (focus_after={}); {}",
+                if report.keyboard_grabbed {
+                    "real input sent after a keyboard grab of unknown owner was observed, \
+                     so its delivery to the activated window is unproven"
+                } else {
+                    "real input delivered to the activated window"
+                },
                 report.focus_after.as_str(),
                 match &report.window_change {
+                    Some(change) if report.window_change_owned => {
+                        format!("{change}, not attributed to this input")
+                    }
                     Some(change) => format!("{change}, not attributed to the target process"),
                     None => "no window change observed".to_owned(),
                 }
@@ -1734,6 +1732,7 @@ mod pointer_argument_tests {
             window_change: Some("appeared: window 9 \"Brightness-Contrast\"".into()),
             window_change_owned: true,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured("x11_xtest_fg", report, serde_json::Map::new());
         assert_eq!(v["effect"], "confirmed");
@@ -1747,6 +1746,7 @@ mod pointer_argument_tests {
             window_change: None,
             window_change_owned: false,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured("x11_xtest_fg", quiet, serde_json::Map::new());
         assert_eq!(v["effect"], "unverifiable");
@@ -1759,6 +1759,7 @@ mod pointer_argument_tests {
             window_change: Some("closed: window 3 \"Format Cells\"".into()),
             window_change_owned: true,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured("x11_xtest_fg", closed, serde_json::Map::new());
         assert_eq!(v["effect"], "confirmed");
@@ -1774,6 +1775,7 @@ mod pointer_argument_tests {
             window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
             window_change_owned: false,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured(
             "x11_xtest_fg",
@@ -1802,9 +1804,46 @@ mod pointer_argument_tests {
             window_change: None,
             window_change_owned: false,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured("x11_xtest_fg", lost, serde_json::Map::new());
         assert_eq!(v["effect"], "suspected_noop");
+        // Keys sent after a grab of unknown owner was observed are unproven: no
+        // delivery claim, and no window change confirms them, not even one
+        // of the target's own, which may change on its own.
+        let grabbed = |window_change_owned| crate::input::ForegroundReport {
+            already_active: true,
+            retried_activation: false,
+            confirm_ms: 0,
+            focus_after: crate::input::FocusAfter::Target,
+            window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
+            window_change_owned,
+            menu_open: None,
+            keyboard_grabbed: true,
+        };
+        let v = foreground_structured("x11_xtest_fg", grabbed(false), serde_json::Map::new());
+        assert_eq!(v["effect"], "unverifiable");
+        assert_eq!(v["verified"], false);
+        assert_eq!(v["foreground"]["keyboard_grab"], "unattributed");
+        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
+        let detail = v["evidence"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("unproven"), "{detail}");
+        assert!(!detail.contains("delivered to"), "{detail}");
+        let v = foreground_structured("x11_xtest_fg", grabbed(true), serde_json::Map::new());
+        assert_eq!(v["effect"], "unverifiable");
+        assert_eq!(v["verified"], false);
+        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
+        // Focus that left the target does not hide the grab either: the
+        // keys still stay unproven, with the grab named, not a no-op.
+        let elsewhere = crate::input::ForegroundReport {
+            focus_after: crate::input::FocusAfter::Elsewhere,
+            ..grabbed(false)
+        };
+        let v = foreground_structured("x11_xtest_fg", elsewhere, serde_json::Map::new());
+        assert_eq!(v["effect"], "unverifiable");
+        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
+        let detail = v["evidence"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("unproven"), "{detail}");
     }
 }
 
@@ -4446,6 +4485,14 @@ pub(crate) async fn desktop_input_space() -> anyhow::Result<crate::wayland::Desk
     .map_err(|error| anyhow::anyhow!("task error: {error}"))?
 }
 
+/// Whether a desktop click glides the agent cursor to its point and waits for
+/// the layer-shell frame before the input is sent. A session that draws no
+/// cursor (a human viewer's input, see `cua_driver_core::agent_cursor`) has no
+/// glide to wait for: it must neither enable, move nor reveal an agent cursor.
+pub(crate) fn desktop_click_awaits_cursor_arrival(layer_shell: bool, draws_cursor: bool) -> bool {
+    layer_shell && draws_cursor
+}
+
 pub(crate) async fn prepare_desktop_click_cursor(
     layer_shell: bool,
     wayland_arrival: impl std::future::Future<Output = anyhow::Result<()>>,
@@ -4461,8 +4508,30 @@ pub(crate) async fn prepare_desktop_click_cursor(
 
 #[cfg(test)]
 mod desktop_click_arrival_tests {
-    use super::prepare_desktop_click_cursor;
+    use super::{desktop_click_awaits_cursor_arrival, prepare_desktop_click_cursor};
     use std::cell::Cell;
+
+    #[test]
+    fn a_session_that_draws_no_cursor_never_awaits_arrival() {
+        assert!(desktop_click_awaits_cursor_arrival(true, true));
+        assert!(!desktop_click_awaits_cursor_arrival(true, false));
+        assert!(!desktop_click_awaits_cursor_arrival(false, true));
+        assert!(!desktop_click_awaits_cursor_arrival(false, false));
+    }
+
+    #[test]
+    fn a_human_origin_session_draws_no_cursor() {
+        use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
+        let key = "desktop-click-human-origin-1";
+        assert!(crate::overlay::draws_cursor(key));
+        set_input_origin(key, InputOrigin::Human);
+        assert!(!crate::overlay::draws_cursor(key));
+        assert!(!desktop_click_awaits_cursor_arrival(
+            true,
+            crate::overlay::draws_cursor(key)
+        ));
+        set_input_origin(key, InputOrigin::Agent);
+    }
 
     #[tokio::test]
     async fn click_tool_delivers_when_wayland_overlay_probe_cannot_connect() {
@@ -5401,6 +5470,7 @@ pub fn build_registry_with_provider(
     r.register(Box::new(SetAgentCursorThemeTool {
         state: state.clone(),
     }));
+    r.register(Box::new(SetAgentCursorBadgeTool));
     r.register(Box::new(CheckPermissionsTool));
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Linux skips
@@ -5420,9 +5490,6 @@ pub fn build_registry_with_provider(
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));
-    // `type_text_chars` is a deprecated invoke-time alias for `type_text`.
-    // Keep it out of tools/list, matching the macOS and Windows registries.
-    let _: &TypeTextCharsTool = &TypeTextCharsTool;
     // Cross-platform `page` tool definition lives in mcp-server; Linux plugs
     // in its AT-SPI + CDP backend here.
     r.register(Box::new(cua_driver_core::page::PageTool::new(Arc::new(

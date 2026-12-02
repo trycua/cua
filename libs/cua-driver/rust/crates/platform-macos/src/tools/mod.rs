@@ -3,6 +3,7 @@
 
 //! MCP tool implementations for macOS.
 
+mod agent_display;
 mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
@@ -37,13 +38,12 @@ mod get_config;
 mod get_cursor_position;
 mod get_desktop_state;
 pub(crate) mod get_screen_size;
-mod health_report;
+pub(crate) mod health_report;
 mod move_cursor;
 mod page;
 mod pixel_route;
 pub(crate) mod px_frame;
 mod set_config;
-mod type_text_chars;
 mod zoom;
 
 use cua_driver_core::{
@@ -145,7 +145,7 @@ mod pid_window_target_tests {
                 height: 480.0,
             },
             layer: 0,
-            z_index: 1,
+            z_index: Some(1),
             is_on_screen: true,
             current_space_id: None,
             on_current_space: None,
@@ -267,6 +267,9 @@ pub use check_permissions::{
     PERMISSIONS_HOST_REQUEST_ARG,
 };
 
+#[cfg(test)]
+pub(crate) use check_permissions::consent_evidence_store_for_identity;
+pub(crate) use check_permissions::driver_daemon_direct_capture_evidence_store;
 pub use cua_driver_core::snapshot_store::ZoomContext;
 pub(crate) use health_report::current_bundle_identifier as main_bundle_identifier;
 pub(crate) use health_report::sw_vers_product_version as macos_product_version;
@@ -338,6 +341,23 @@ pub(crate) fn element_disabled_error(
     ))
 }
 
+/// The `target_focus_unconfirmed` refusal for a dispatch error that is a
+/// [`crate::input::ax_actions::KeyFocusUnconfirmed`], or `None` for any other
+/// error.
+pub(crate) fn key_focus_unconfirmed_error(
+    error: &anyhow::Error,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    error.downcast_ref::<crate::input::ax_actions::KeyFocusUnconfirmed>()?;
+    Some(
+        cua_driver_core::protocol::ToolResult::error(error.to_string()).with_structured(
+            serde_json::json!({
+                "code": "target_focus_unconfirmed", "effect": "refused", "dispatched": false,
+                "message": error.to_string(),
+            }),
+        ),
+    )
+}
+
 fn disabled_refusal(
     pid: i32,
     window_id: u32,
@@ -361,6 +381,31 @@ fn disabled_refusal(
             serde_json::json!({ "recommended": "foreground", "reason": reason });
     }
     cua_driver_core::protocol::ToolResult::error(text).with_structured(structured)
+}
+
+/// Chromium and Electron renderers often discard a background PID-routed key
+/// event without any sign. No oracle tells that drop apart from a key that
+/// landed, so an unverifiable background key result for such an app names the
+/// foreground rung instead of leaving the caller to find the miss on screen.
+pub(super) const CHROMIUM_BACKGROUND_KEY_NOTE: &str =
+    "Chromium and Electron apps often drop background key events, so this one may not \
+     have arrived. If the window shows no change, retry with delivery_mode:\"foreground\" \
+     and window_id.";
+
+/// The `escalation` for an unverifiable key result: present only for a
+/// background post to a Chromium or Electron app, in the same shape as the
+/// Screen Sharing refusals.
+pub(super) fn chromium_background_key_escalation(
+    foreground: bool,
+    chromium_embedder: bool,
+) -> Option<serde_json::Value> {
+    (!foreground && chromium_embedder).then(|| {
+        serde_json::json!({
+            "recommended": "foreground",
+            "reason": CHROMIUM_BACKGROUND_KEY_NOTE,
+            "requires": ["window_id"]
+        })
+    })
 }
 
 /// Re-read `AXEnabled` on a token target and refuse a disabled one before any
@@ -472,18 +517,24 @@ impl BackgroundMutationLease {
         element_ptr: Option<usize>,
         action: cua_driver_core::background_input::BackgroundAction,
     ) -> Result<(), cua_driver_core::protocol::ToolResult> {
-        decide_background_window_action(self.pid, window_id, element_ptr, action).await
+        decide_background_window_action(self.pid, window_id, element_ptr, action, false)
+            .await
+            .map(|_| ())
     }
 }
 
+/// Decides one background action; `Ok(true)` when it runs under a lock because
+/// the caller passed `locked_input`.
 async fn decide_background_window_action(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
+    locked_input: bool,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::background_input::{
-        BackgroundInputDecision, ElementAncestry, ExactWindowTarget,
+        decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
+        ExactWindowTarget,
     };
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
@@ -510,13 +561,15 @@ async fn decide_background_window_action(
             )));
         }
     };
-    match decide_with_open_menu(
-        ExactWindowTarget { pid, window_id },
-        &facts,
-        action,
-        menu_open,
-    ) {
-        BackgroundInputDecision::Execute { .. } => Ok(()),
+    let target = ExactWindowTarget { pid, window_id };
+    let under_lock = locked_input && facts.screen_locked;
+    let decision = if under_lock {
+        decide_background_input_under_lock(target, &facts, action)
+    } else {
+        decide_with_open_menu(target, &facts, action, menu_open)
+    };
+    match decision {
+        BackgroundInputDecision::Execute { .. } => Ok(under_lock),
         BackgroundInputDecision::Refuse(refusal) => {
             Err(background_refusal_result(pid, window_id, &refusal))
         }
@@ -706,6 +759,68 @@ pub(crate) async fn gate_background_window_action(
     Ok(lease)
 }
 
+/// [`gate_background_window_action`] for pid-routed keys. With `locked_input`
+/// a locked session lets them through; the returned flag says it was locked,
+/// so the caller skips the key-window records the lock leaves unconfirmable.
+pub(crate) async fn gate_background_keys(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+) -> Result<(BackgroundMutationLease, bool), cua_driver_core::protocol::ToolResult> {
+    let lease = acquire_background_mutation(pid).await;
+    let under_lock =
+        decide_background_window_action(pid, window_id, element_ptr, action, locked_input).await?;
+    Ok((lease, under_lock))
+}
+
+/// Schema of the `locked_input` argument of the keyboard tools.
+pub(crate) fn locked_input_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "boolean",
+        "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses."
+    })
+}
+
+/// Under `locked_input`: the session is still locked and `window_id` is still
+/// its pid's sole on-screen window, as the gate found it. Checked before every
+/// key goes out, since a window can open or the Mac unlock mid-call.
+pub(crate) fn locked_keys_may_send(pid: i32, window_id: u32) -> bool {
+    crate::session::screen_locked()
+        && crate::ax::exact_target::locked_on_screen_siblings(
+            window_id,
+            crate::windows::pid_on_screen_windows_any_layer(pid),
+        ) == Some(0)
+}
+
+/// Stops `locked_input` keys that [`locked_keys_may_send`] no longer allows.
+pub(crate) const LOCKED_KEYS_STOPPED: &str = "the screen unlocked, or another window of the app \
+     came on screen, so no more keys were sent. Check a window screenshot, then retry \
+     (without locked_input once unlocked)";
+
+/// Refuses an `x`,`y` target under `locked_input`: the focus click is pointer
+/// input, which the lock leaves blind.
+pub(crate) fn locked_pixel_refusal(
+    pid: i32,
+    window_id: u32,
+) -> cua_driver_core::protocol::ToolResult {
+    background_refusal_result(
+        pid,
+        window_id,
+        &cua_driver_core::background_input::BackgroundRefusal {
+            code: cua_driver_core::background_input::refusal_codes::SCREEN_LOCKED,
+            reason: "locked_input cannot focus by x,y: the focus click is pointer input, \
+                     which the lock leaves blind. Address the window alone"
+                .to_owned(),
+            advice: None,
+        },
+    )
+}
+
+/// Marks a keyboard result sent under a lock: unverified, nothing could be read.
+pub(crate) const UNDER_LOCK_NOTE: &str = " Sent while the screen is locked: the keys went to the app's key window as it was before the lock, and nothing could confirm them; check a window screenshot.";
+
 pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationLease {
     BackgroundMutationLease {
         pid,
@@ -874,11 +989,12 @@ async fn pixel_focus_landed(pid: i32, window_id: Option<u32>, x: f64, y: f64) ->
     focused_element_holds_point(pid, window_id, x, y, false).await
 }
 
-/// Whether the application's focused element covers the window-local pixel
-/// `(x, y)` of `window_id`. With `require_window`, the focused element must
-/// also belong to that exact window, so focus held by a same-process sibling
-/// window that overlaps the point never counts as the requested target.
-/// Unprovable answers are `false`.
+/// Whether the application's focused element holds keyboard focus at the
+/// window-local pixel `(x, y)` of `window_id` (see [`focus_holds_pixel`]).
+/// With `require_window`, the focused and hit-tested elements must also belong
+/// to that exact window, so focus held by a same-process sibling window that
+/// overlaps the point never counts as the requested target. Unprovable answers
+/// are `false`.
 async fn focused_element_holds_point(
     pid: i32,
     window_id: Option<u32>,
@@ -886,6 +1002,7 @@ async fn focused_element_holds_point(
     y: f64,
     require_window: bool,
 ) -> bool {
+    use core_foundation::base::{CFRelease, CFTypeRef};
     let Some(wid) = window_id else {
         return false;
     };
@@ -895,22 +1012,70 @@ async fn focused_element_holds_point(
         };
         let (screen_x, screen_y, _, _) = frame.to_screen(x, y);
         unsafe {
+            let in_window = |element| {
+                !require_window
+                    || crate::ax::exact_target::element_window_id(element)
+                        .is_some_and(|window| window.is(wid))
+            };
             let Some(focused) = crate::ax::bindings::focused_element_of_pid(pid) else {
                 return false;
             };
-            let rect = crate::ax::bindings::element_screen_rect(focused);
-            let in_window = !require_window
-                || crate::ax::exact_target::element_window_id(focused)
-                    .is_some_and(|window| window.is(wid));
-            core_foundation::base::CFRelease(focused as core_foundation::base::CFTypeRef);
-            let Some(rect) = rect else {
+            if !in_window(focused) {
+                CFRelease(focused as CFTypeRef);
                 return false;
+            }
+            let hit = crate::ax::bindings::element_at_screen_position(pid, screen_x, screen_y);
+            let hit_in_window = hit.is_some_and(in_window);
+            let evidence = PixelFocusEvidence {
+                focused_covers_point: crate::ax::bindings::element_screen_rect(focused)
+                    .is_some_and(|rect| point_within_rect(rect, screen_x, screen_y)),
+                focused_within_hit: hit_in_window
+                    && hit.is_some_and(|hit| {
+                        crate::fast_path_guard::is_self_or_ancestor(focused, hit)
+                    }),
+                focused_is_text_input: crate::ax::bindings::copy_string_attr(focused, "AXRole")
+                    .is_some_and(|role| type_text::is_text_input_role(&role)),
+                hit_reports_focus: hit_in_window
+                    && hit.is_some_and(|hit| {
+                        crate::ax::bindings::copy_bool_attr(hit, "AXFocused") == Some(true)
+                    }),
             };
-            in_window && point_within_rect(rect, screen_x, screen_y)
+            if let Some(hit) = hit {
+                CFRelease(hit as CFTypeRef);
+            }
+            CFRelease(focused as CFTypeRef);
+            focus_holds_pixel(evidence)
         }
     })
     .await
     .unwrap_or(false)
+}
+
+/// What the accessibility tree says about keyboard focus at a pixel.
+#[derive(Clone, Copy, Debug)]
+struct PixelFocusEvidence {
+    /// The application's focused element's rect contains the point.
+    focused_covers_point: bool,
+    /// The focused element is the element hit-tested at the point, or inside
+    /// it (Chromium's omnibox hit-tests to an enclosing `AXGroup`).
+    focused_within_hit: bool,
+    /// The focused element has a text input role.
+    focused_is_text_input: bool,
+    /// The element hit-tested at the point reports `AXFocused` itself.
+    hit_reports_focus: bool,
+}
+
+/// Keyboard focus holds a pixel when the field there has it. A focused element
+/// whose rect merely encloses the point is not enough: Firefox reports its page
+/// document as focused while an input inside it is not, and keys sent then
+/// reach the document instead of the input (#5384). So the focused element must
+/// also be the hit-tested element (or inside it), or itself be a text input
+/// (whose hit-test can return one of its own text runs). The hit-tested
+/// element reporting `AXFocused` is enough on its own.
+fn focus_holds_pixel(evidence: PixelFocusEvidence) -> bool {
+    evidence.hit_reports_focus
+        || (evidence.focused_covers_point
+            && (evidence.focused_within_hit || evidence.focused_is_text_input))
 }
 
 /// Whether `[x, y, width, height]` (screen coordinates, top-left origin)
@@ -972,6 +1137,7 @@ pub fn load_driver_config() -> DriverConfig {
             cfg.max_image_dimension = v32;
         }
     }
+    cua_driver_core::walk_defaults::load_active(get_window_state::WALK_LIMITS);
     cfg
 }
 
@@ -1081,6 +1247,8 @@ pub struct ToolState {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub(crate) capture_bindings: Arc<capture_binding::MacCaptureBindings>,
+    /// The runtime registry's fast-path guard store.
+    pub(crate) guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
     /// Global, disk-persisted config — the base layer and the only one the
     /// anonymous session / CLI writes.
     pub config: Arc<std::sync::RwLock<DriverConfig>>,
@@ -1115,16 +1283,18 @@ impl ToolState {
         host_owns_permission_ux: bool,
         host_bundle_id: Option<String>,
     ) -> Self {
-        Self::new_with_capture_service(
+        Self::new_with_runtime_services(
             Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
+            Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
             cursor_overlay_available,
             host_owns_permission_ux,
             host_bundle_id,
         )
     }
 
-    fn new_with_capture_service(
+    fn new_with_runtime_services(
         capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
+        guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
         cursor_overlay_available: bool,
         host_owns_permission_ux: bool,
         host_bundle_id: Option<String>,
@@ -1133,6 +1303,7 @@ impl ToolState {
             snapshots: Arc::new(Snapshots::new()),
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_bindings: Arc::new(capture_binding::MacCaptureBindings::new(capture_service)),
+            guard_store,
             // Load persisted config from ~/.cua-driver/config.json so that
             // `cua-driver config set` changes carry over into MCP sessions.
             config: Arc::new(std::sync::RwLock::new(load_driver_config())),
@@ -1230,8 +1401,9 @@ pub fn register_all(
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) {
-    let state = Arc::new(ToolState::new_with_capture_service(
+    let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
+        registry.guard_store(),
         cursor_overlay_available,
         host_owns_permission_ux,
         host_bundle_id,
@@ -1344,6 +1516,7 @@ pub fn register_all(
     ));
     registry.register(Box::new(launch_app::LaunchAppTool));
     registry.register(Box::new(kill_app::KillAppTool));
+    registry.register(Box::new(agent_display::AgentDisplayTool));
     let pid_window_candidates: WindowTargetCandidates = Arc::new(pid_window_target_candidates);
     registry.register(pid_window_guarded(
         bring_to_front::BringToFrontTool,
@@ -1411,6 +1584,9 @@ pub fn register_all(
     registry.register(Box::new(cursor_tools::SetAgentCursorThemeTool::new(
         state.clone(),
     )));
+    registry.register(Box::new(cursor_tools::SetAgentCursorBadgeTool::new(
+        state.clone(),
+    )));
     registry.register(Box::new(cursor_tools::GetAgentCursorStateTool::new(
         state.clone(),
     )));
@@ -1434,15 +1610,6 @@ pub fn register_all(
     registry.register(Box::new(zoom::ZoomTool {
         state: state.clone(),
     }));
-    // `type_text_chars` is intentionally NOT registered — Swift treats it as
-    // a deprecated alias for `type_text` resolved at invoke time in
-    // mcp-server's `ToolRegistry::invoke`. Keeping it out of the registry
-    // means it doesn't show up in `tools/list` either, matching Swift's
-    // ToolRegistry.swift (`type_text_chars` not in `handlers`) and the
-    // platform-windows::build_registry which uses the same convention.
-    // Touch the struct so it stays in this crate for the alias resolver.
-    let _: &type_text_chars::TypeTextCharsTool =
-        &type_text_chars::TypeTextCharsTool::new(state.clone());
     // Cross-platform `page` tool definition lives in mcp-server; macOS plugs in
     // its Apple-Events / CDP / AX-tree backend here.
     registry.register(Box::new(cua_driver_core::page::PageTool::new(Arc::new(
@@ -1489,6 +1656,7 @@ mod open_menu_refusal_tests {
             competing_keyboard_destinations: 0,
             element,
             screen_locked,
+            locked_on_screen_siblings: None,
         }
     }
 
@@ -1519,6 +1687,7 @@ mod open_menu_refusal_tests {
         for element in [
             ElementAncestry::NotAddressed,
             ElementAncestry::ProvenDescendant,
+            ElementAncestry::ProvenSemanticOnly,
             ElementAncestry::OutsideTargetWindow,
             ElementAncestry::Unproven,
         ] {
@@ -1653,11 +1822,6 @@ mod security_prompt_target_tests {
                 serde_json::json!({"pid": pid, "window_id": 1, "text": "x"}),
             ),
             (
-                "type_text_chars",
-                Box::new(type_text_chars::TypeTextCharsTool::new(state.clone())),
-                serde_json::json!({"pid": pid, "text": "x"}),
-            ),
-            (
                 "press_key",
                 Box::new(press_key::PressKeyTool::new(state.clone())),
                 serde_json::json!({"pid": pid, "window_id": 1, "key": "return"}),
@@ -1760,7 +1924,60 @@ mod cursor_overlay_facility_tests {
 // binary has no CoreGraphics linkage.
 #[cfg(test)]
 mod pixel_focus_readback_tests {
-    use super::point_within_rect;
+    use super::{focus_holds_pixel, point_within_rect, PixelFocusEvidence};
+
+    #[test]
+    fn a_focused_container_around_the_point_does_not_hold_it() {
+        // Firefox (#5384): the page document has focus and its rect encloses
+        // the input at the point, but the input itself is not focused. Typing
+        // there would reach the document, not the field.
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_covers_point: true,
+            focused_within_hit: false,
+            focused_is_text_input: false,
+            hit_reports_focus: false,
+        }));
+    }
+
+    #[test]
+    fn the_field_at_the_point_holds_it() {
+        let field = PixelFocusEvidence {
+            focused_covers_point: true,
+            focused_within_hit: true,
+            focused_is_text_input: true,
+            hit_reports_focus: false,
+        };
+        assert!(focus_holds_pixel(field));
+        // Chromium's omnibox: the hit-test returns an enclosing group.
+        assert!(focus_holds_pixel(PixelFocusEvidence {
+            focused_is_text_input: false,
+            ..field
+        }));
+        // A text field whose hit-test returns one of its own text runs.
+        assert!(focus_holds_pixel(PixelFocusEvidence {
+            focused_within_hit: false,
+            ..field
+        }));
+        // Background web content (Tauri): AXFocusedUIElement does not name
+        // the DOM control, but the control reports AXFocused.
+        assert!(focus_holds_pixel(PixelFocusEvidence {
+            focused_covers_point: false,
+            focused_within_hit: false,
+            focused_is_text_input: false,
+            hit_reports_focus: true,
+        }));
+    }
+
+    #[test]
+    fn focus_elsewhere_does_not_hold_the_point() {
+        // WhatsApp: focus stayed on the transcript above the clicked composer.
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_covers_point: false,
+            focused_within_hit: false,
+            focused_is_text_input: true,
+            hit_reports_focus: false,
+        }));
+    }
 
     #[test]
     fn confirms_a_point_inside_the_focused_element() {

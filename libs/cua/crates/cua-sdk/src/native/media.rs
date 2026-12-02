@@ -11,8 +11,9 @@
 use crate::MediaOpenOptions;
 use crate::{CuaError, Result};
 use cua_spacesd_client::pb;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt, stream::BoxStream};
 use serde_json::Value;
+use std::pin::Pin;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -335,7 +336,8 @@ pub(crate) async fn open(
     shown.ticket = String::new();
     shown.ws_path = String::new();
     let json = serde_json::to_string(&shown)?;
-    let conn = connect(&url, &headers, frames, audio).await?;
+    let dial = Dial::Endpoint(client.connect_timeout());
+    let conn = connect(&url, &headers, dial, frames, audio).await?;
     Ok(Arc::new(conn.into_session(
         resp.media_session_id,
         json,
@@ -372,10 +374,31 @@ impl Conn {
     }
 }
 
-/// Attaches to a media WebSocket URL directly (tests, bridges).
+/// How [`connect`] reaches a media socket.
+pub(crate) enum Dial {
+    /// A URL the caller chose, such as the daemon's loopback bridge.
+    Direct,
+    /// A spacesd endpoint's socket: routed like its RPC (`HTTP(S)_PROXY`,
+    /// `NO_PROXY`), bounded by the client's connect timeout.
+    Endpoint(std::time::Duration),
+}
+
+type MediaTx = Pin<Box<dyn Sink<tungstenite::Message, Error = tungstenite::Error> + Send>>;
+type MediaRx = BoxStream<'static, std::result::Result<tungstenite::Message, tungstenite::Error>>;
+
+fn halves<S>(ws: tokio_tungstenite::WebSocketStream<S>) -> (MediaTx, MediaRx)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, rx) = ws.split();
+    (Box::pin(tx), rx.boxed())
+}
+
+/// Attaches to a media WebSocket URL (tests, bridges, endpoint sessions).
 pub(crate) async fn connect(
     url: &str,
     headers: &[(String, String)],
+    dial: Dial,
     frames: Arc<dyn FrameSink>,
     audio: Option<Arc<dyn AudioSink>>,
 ) -> Result<Conn> {
@@ -390,20 +413,25 @@ pub(crate) async fn connect(
             request.headers_mut().insert(k, v);
         }
     }
-    let (ws, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|e| match e {
-            tungstenite::Error::Http(r) if r.status().as_u16() == 401 => {
-                CuaError::Unauthenticated("media ticket rejected".into())
-            }
-            tungstenite::Error::Http(r) => CuaError::Transport(format!(
-                "media socket: HTTP {}: {}",
-                r.status(),
-                String::from_utf8_lossy(r.body().as_deref().unwrap_or_default())
-            )),
-            other => CuaError::Transport(format!("media socket: {other}")),
-        })?;
-    let (mut tx, mut rx) = ws.split();
+    let opened = match dial {
+        Dial::Direct => tokio_tungstenite::connect_async(request)
+            .await
+            .map(|(ws, _)| halves(ws)),
+        Dial::Endpoint(timeout) => cua_spacesd_client::connect_websocket(request, None, timeout)
+            .await
+            .map(|(ws, _)| halves(ws)),
+    };
+    let (mut tx, mut rx) = opened.map_err(|e| match e {
+        tungstenite::Error::Http(r) if r.status().as_u16() == 401 => {
+            CuaError::Unauthenticated("media ticket rejected".into())
+        }
+        tungstenite::Error::Http(r) => CuaError::Transport(format!(
+            "media socket: HTTP {}: {}",
+            r.status(),
+            String::from_utf8_lossy(r.body().as_deref().unwrap_or_default())
+        )),
+        other => CuaError::Transport(format!("media socket: {other}")),
+    })?;
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<tungstenite::Message>();
     let closed = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(Counters::default());
@@ -638,7 +666,7 @@ impl MediaSession {
         codec: String,
     ) -> Result<Arc<MediaSession>> {
         super::run(async move {
-            let conn = connect(&url, &headers, frames, audio).await?;
+            let conn = connect(&url, &headers, Dial::Direct, frames, audio).await?;
             Ok(Arc::new(conn.into_session(
                 session_id,
                 String::new(),

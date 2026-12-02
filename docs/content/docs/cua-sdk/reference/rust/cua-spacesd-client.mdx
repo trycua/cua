@@ -1048,6 +1048,14 @@ impl RetryPolicy {
 }
 ```
 
+### `RoutedStream`
+
+The transport under a `RoutedWebSocket`: a direct TCP ...
+
+```rust
+pub struct RoutedStream(_);
+```
+
 ### `RunAsMode`
 
 How the guest agent switches to another user, from the ...
@@ -1120,6 +1128,7 @@ impl SpacesdClient {
   async fn connect(options: ConnectOptions) -> Result<Self>;
   fn token(&self) -> Option<&str>;
   fn endpoint(&self) -> &Endpoint;
+  fn connect_timeout(&self) -> Duration;
   fn transport(&self) -> Transport;
   fn retry_policy(&self) -> RetryPolicy;
   fn channel(&self) -> GrpcChannel;
@@ -1196,7 +1205,7 @@ impl SpacesdClient {
   async fn record_screen(&self, opts: RecordOptions) -> Result<ScreenRecording>;
   async fn supports_tunnel_forward(&self) -> Result<bool>;
   async fn forward_tcp(&self, options: ForwardOptions) -> Result<TcpForward>;
-  async fn open_websocket(&self, ws_path: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>>;
+  async fn open_websocket(&self, ws_path: &str) -> Result<RoutedWebSocket>;
 }
 ```
 
@@ -1302,6 +1311,8 @@ pub enum UploadSource {
 ## Functions
 
 ```rust
+/// Opens a `ws://` or `wss://` WebSocket ...
+pub async fn connect_websocket(request: Request, config: Option<WebSocketConfig>, connect_timeout: Duration) -> Result<(RoutedWebSocket, Response), Error>
 /// The `ffmpeg` to use.
 pub fn find_ffmpeg() -> Option<PathBuf>
 /// Sets the principal every client in this ...
@@ -1438,6 +1449,8 @@ pub type ExtraHeaders = Vec<(String, String)>;
 pub type GrpcChannel = BoxCloneSyncService<Request<Body>, Response<Body>, ChannelError>;
 /// Result alias.
 pub type Result<T, E = Error> = Result<T, E>;
+/// A WebSocket opened by ...
+pub type RoutedWebSocket = WebSocketStream<MaybeTlsStream<RoutedStream>>;
 
 // mod diagnose
 /// A server-streamed `Diagnose` run.

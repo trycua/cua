@@ -30,6 +30,65 @@ use super::BrowserEngine;
 const PROFILE_MARKER: &str = ".cua-driver-owned-profile.json";
 const PROFILE_SCHEMA: &str = "cua-driver-browser-profile-v1";
 
+/// Own only the preparing grant's socket hold until the probe succeeds.
+/// Cancellation may happen while awaiting CDP or the optional consent handler.
+struct PendingSocketProbe {
+    pool: super::cdp_ws::CdpPool,
+    ws_url: String,
+    generation: Option<u64>,
+}
+
+impl PendingSocketProbe {
+    async fn release(&mut self) {
+        if let Some(generation) = self.generation {
+            self.pool.release_existing(&self.ws_url, generation).await;
+            self.generation = None;
+        }
+    }
+}
+
+impl Drop for PendingSocketProbe {
+    fn drop(&mut self) {
+        let Some(generation) = self.generation.take() else {
+            return;
+        };
+        let pool = self.pool.shared_handle();
+        let ws_url = self.ws_url.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                pool.release_existing(&ws_url, generation).await;
+            });
+        }
+    }
+}
+
+async fn claim_responsive_existing_profile_socket(
+    pool: &super::cdp_ws::CdpPool,
+    ws_url: &str,
+    generation: u64,
+) -> anyhow::Result<Arc<super::cdp_ws::CdpConnection>> {
+    let connection = pool.claim_existing(ws_url, generation).await?;
+    let mut pending = PendingSocketProbe {
+        pool: pool.shared_handle(),
+        ws_url: ws_url.to_owned(),
+        generation: Some(generation),
+    };
+    if let Err(error) = connection
+        .call(None, "Target.getTargets", serde_json::json!({}))
+        .await
+    {
+        // A completed WebSocket handshake alone does not prove the browser
+        // can answer CDP. Release this grant's hold so a later claim can
+        // redial when it was the last holder; preserve any peer's socket.
+        pending.release().await;
+        return Err(anyhow::anyhow!(
+            "the approved browser socket did not answer its liveness probe: {error}"
+        ));
+    }
+    pending.generation = None;
+    Ok(connection)
+}
+
 fn validate_profile(profile: &PrepareProfile) -> Result<(), BrowserRefusal> {
     match profile.mode {
         PrepareProfileMode::IsolatedNew => {
@@ -91,6 +150,23 @@ fn unanswered_consent_refusal(waited: Duration, cause: Option<BrowserRefusal>) -
     }))
 }
 
+/// Refusal for a pending connection the browser closed without approving it.
+fn declined_consent_refusal(
+    error: &anyhow::Error,
+    cause: Option<BrowserRefusal>,
+) -> BrowserRefusal {
+    BrowserRefusal::new(
+        BrowserRefusalCode::BrowserConsentRevoked,
+        "the browser closed the pending DevTools connection without approving it, so the \
+         remote-debugging prompt was cancelled or dismissed",
+    )
+    .with_detail(serde_json::json!({
+        "reason": "browser_consent_declined",
+        "connection_error": error.to_string(),
+        "driver_cause": cause,
+    }))
+}
+
 /// Keep the one pending connection open while a person answers the prompt.
 /// The browser completes the connection only after Allow, so the claim result
 /// is the ground truth: success means the person approved this exact
@@ -112,16 +188,7 @@ where
     }
     match tokio::time::timeout(person_wait, claim.as_mut()).await {
         Ok(Ok(value)) => Ok((Ok(value), true)),
-        Ok(Err(error)) => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserConsentRevoked,
-            "the browser closed the pending DevTools connection without approving it, so the \
-             remote-debugging prompt was cancelled or dismissed",
-        )
-        .with_detail(serde_json::json!({
-            "reason": "browser_consent_declined",
-            "connection_error": error.to_string(),
-            "driver_cause": cause,
-        }))),
+        Ok(Err(error)) => Err(declined_consent_refusal(&error, cause)),
         Err(_) => Err(unanswered_consent_refusal(person_wait, cause)),
     }
 }
@@ -212,13 +279,30 @@ where
     Ok((result, true))
 }
 
+/// Pause between observation attempts that fail at once (an unreadable or
+/// ambiguous prompt), so the loop never spins.
+const CONSENT_REOBSERVE_PACE: Duration = Duration::from_millis(250);
+
+/// Hold the browser's pending connection and answer its prompt.
+///
+/// The browser completes the connection only after its "Allow remote
+/// debugging?" prompt is answered, and the prompt can render well after the
+/// connection is raised: on a loaded machine, or before the browser has built
+/// the accessibility tree the driver reads it from. One observation lasts
+/// `AUTOMATIC_CONSENT_BOUND`. When it ends without finding the exact prompt,
+/// the driver observes again for as long as a person could still answer
+/// (`person_wait`), instead of leaving a prompt that appears late unanswered
+/// until that bound runs out. Each observation presses only the exact Allow
+/// action for the approved pid and window, like the first. Observation that
+/// has already acted, or that proves the platform cannot read the prompt,
+/// ends the attempt at once. `person_wait` of zero keeps a single observation.
 async fn claim_with_delayed_consent<T, Claim, Consent, MakeConsent>(
     claim: Claim,
-    consent: MakeConsent,
+    mut consent: MakeConsent,
     person_wait: Duration,
 ) -> Result<(anyhow::Result<T>, bool), BrowserRefusal>
 where
-    MakeConsent: FnOnce(BrowserConsentAction) -> Consent,
+    MakeConsent: FnMut(BrowserConsentAction) -> Consent,
     Claim: Future<Output = anyhow::Result<T>>,
     Consent: Future<Output = Result<BrowserConsentOutcome, BrowserRefusal>>,
 {
@@ -227,13 +311,63 @@ where
         result = &mut claim => Some(result),
         _ = tokio::time::sleep(Duration::from_millis(500)) => None,
     };
-    match initial {
-        Some(result) => Ok((result, false)),
-        None => {
-            let action = BrowserConsentAction::default();
-            claim_with_optional_consent(&mut claim, &action, consent(action.clone()), person_wait)
-                .await
+    if let Some(result) = initial {
+        return Ok((result, false));
+    }
+    let deadline = tokio::time::Instant::now() + person_wait;
+    let mut last_cause: Option<BrowserRefusal> = None;
+    let mut observed_without_prompt = false;
+    loop {
+        let action = BrowserConsentAction::default();
+        let attempt_began = tokio::time::Instant::now();
+        let error = match claim_with_optional_consent(
+            &mut claim,
+            &action,
+            consent(action.clone()),
+            Duration::ZERO,
+        )
+        .await
+        {
+            Ok((result, accepted)) => {
+                return if observed_without_prompt && !accepted {
+                    settled_by_person(result, last_cause)
+                } else {
+                    Ok((result, accepted))
+                };
+            }
+            Err(error) => error,
+        };
+        if person_wait.is_zero()
+            || action.started()
+            || error.code == BrowserRefusalCode::BrowserRouteUnavailable
+        {
+            return Err(error);
         }
+        if error.code != BrowserRefusalCode::BrowserConsentRequired {
+            last_cause = Some(error);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(unanswered_consent_refusal(person_wait, last_cause));
+        }
+        observed_without_prompt = true;
+        if attempt_began.elapsed() < CONSENT_REOBSERVE_PACE {
+            tokio::select! {
+                result = claim.as_mut() => return settled_by_person(result, last_cause),
+                _ = tokio::time::sleep(CONSENT_REOBSERVE_PACE) => {}
+            }
+        }
+    }
+}
+
+/// The connection settled while the driver was not acting on a prompt: the
+/// person answered it (success) or declined it (the browser closed it).
+fn settled_by_person<T>(
+    result: anyhow::Result<T>,
+    cause: Option<BrowserRefusal>,
+) -> Result<(anyhow::Result<T>, bool), BrowserRefusal> {
+    match result {
+        Ok(value) => Ok((Ok(value), true)),
+        Err(error) => Err(declined_consent_refusal(&error, cause)),
     }
 }
 
@@ -252,6 +386,35 @@ where
             Ok((result, Some(initial_error), displayed_consent_prompt))
         }
         Err(error) => Ok((Err(error), None, false)),
+    }
+}
+
+/// Record the foreground effects of an existing-profile attachment on its
+/// outcome, or on its refusal's detail: whether the browser came to the front
+/// during the call, and whether the user's previous app was brought back
+/// (`None` when no restore was attempted).
+fn note_attach_foreground(
+    result: &mut Result<PrepareOutcome, BrowserRefusal>,
+    came_forward: bool,
+    restored: Option<bool>,
+) {
+    match result {
+        Ok(outcome) => {
+            outcome.side_effects.foregrounded_window |= came_forward;
+            if let Some(restored) = restored {
+                outcome.side_effects.restored_frontmost_app = restored;
+            }
+        }
+        Err(error) => {
+            if let Some(serde_json::Value::Object(detail)) = error.detail.as_mut() {
+                if came_forward {
+                    detail.insert("foregrounded_window".to_owned(), true.into());
+                }
+                if let Some(restored) = restored {
+                    detail.insert("restored_frontmost_app".to_owned(), restored.into());
+                }
+            }
+        }
     }
 }
 
@@ -620,6 +783,7 @@ fn driver_owned_browser_command(
     executable: &str,
     root: &Path,
     profile: &PreparedProfile,
+    managed_extensions: bool,
 ) -> Result<Command, BrowserRefusal> {
     let under_root = profile.path.parent() == Some(root);
     if !under_root || !profile_matches_marker(&profile.path, &profile.marker) {
@@ -629,7 +793,11 @@ fn driver_owned_browser_command(
              attach to the user's own browser with strategy=existing_profile instead",
         ));
     }
-    Ok(isolated_browser_command(executable, &profile.path))
+    Ok(isolated_browser_command(
+        executable,
+        &profile.path,
+        managed_extensions,
+    ))
 }
 
 /// Consecutive failed isolated launches allowed before the driver backs off.
@@ -752,7 +920,20 @@ fn security_prompt_refusal(already_open: bool) -> BrowserRefusal {
         .with_detail(serde_json::json!({ "reason": reason }))
 }
 
-fn isolated_browser_command(executable: &str, profile: &Path) -> Command {
+/// Switches that keep a driver-owned profile free of extensions and of the
+/// background fetches that install and update them. They also stop Chromium
+/// from installing extensions the administrator forces through managed
+/// policy, and remove one a named profile already has, so a launch whose
+/// browser has such a policy leaves them out (trycua/cua#5501).
+const EXTENSION_AND_BACKGROUND_SWITCHES: [&str; 3] = [
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-extensions",
+];
+
+/// `managed_extensions` is true when the administrator forces extensions on
+/// this browser ([`super::platform::BrowserPlatform::managed_extension_policy`]).
+fn isolated_browser_command(executable: &str, profile: &Path, managed_extensions: bool) -> Command {
     let mut command = Command::new(executable);
     #[cfg(unix)]
     {
@@ -764,10 +945,10 @@ fn isolated_browser_command(executable: &str, profile: &Path) -> Command {
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
-        .arg("--disable-background-networking")
-        .arg("--disable-component-update")
-        .arg("--disable-default-apps")
-        .arg("--disable-extensions");
+        .arg("--disable-default-apps");
+    if !managed_extensions {
+        command.args(EXTENSION_AND_BACKGROUND_SWITCHES);
+    }
     #[cfg(target_os = "windows")]
     command
         .arg("--window-position=40,40")
@@ -1223,15 +1404,26 @@ impl BrowserEngine {
         if self.platform.security_prompt_open() {
             return Err(security_prompt_refusal(true));
         }
+        let managed_extension_policy = self.platform.managed_extension_policy(&executable);
+        if let Some(source) = &managed_extension_policy {
+            tracing::info!(
+                %source,
+                "managed policy forces browser extensions; the isolated launch keeps extensions on"
+            );
+        }
         let prepared_profile = prepare_profile(profile_request)?;
-        let command =
-            match driver_owned_browser_command(&executable, &profile_root()?, &prepared_profile) {
-                Ok(command) => command,
-                Err(error) => {
-                    cleanup_created_profile(&prepared_profile);
-                    return Err(error);
-                }
-            };
+        let command = match driver_owned_browser_command(
+            &executable,
+            &profile_root()?,
+            &prepared_profile,
+            managed_extension_policy.is_some(),
+        ) {
+            Ok(command) => command,
+            Err(error) => {
+                cleanup_created_profile(&prepared_profile);
+                return Err(error);
+            }
+        };
         let mut child = match self
             .platform
             .spawn_isolated_browser(command, &prepared_profile.path)
@@ -1396,22 +1588,27 @@ impl BrowserEngine {
                 .filter(|front| *front != pid),
             _ => None,
         };
+        // The browser may bring itself forward on its own (Chrome does to show
+        // its consent prompt), outside any setup step that reports it. That
+        // includes a browser that was in front when the call started, if the
+        // user switches away before it comes forward again.
+        let foreground_watch =
+            browser_pid.and_then(|pid| self.platform.watch_browser_foreground(pid));
         let mut result = self.attach_existing_profile_checked(request, guarded).await;
-        drop(background_guard);
-        if let (Some(previous), Some(pid)) = (previous_front, browser_pid) {
-            let restored = self.platform.restore_frontmost_app(previous, pid);
-            match &mut result {
-                Ok(outcome) => outcome.side_effects.restored_frontmost_app = restored,
-                Err(error) => {
-                    if let Some(serde_json::Value::Object(detail)) = error.detail.as_mut() {
-                        detail.insert(
-                            "restored_frontmost_app".to_owned(),
-                            serde_json::Value::Bool(restored),
-                        );
-                    }
-                }
-            }
+        // The guard knows of every activation it reverted; the watch also sees
+        // ones that ended without it.
+        let mut came_forward = false;
+        for watch in [background_guard, foreground_watch].into_iter().flatten() {
+            came_forward |= watch.finish();
         }
+        let restored = match (previous_front, browser_pid) {
+            (Some(previous), Some(pid)) => {
+                came_forward |= self.platform.frontmost_app_pid() == Some(pid);
+                Some(self.platform.restore_frontmost_app(previous, pid))
+            }
+            _ => None,
+        };
+        note_attach_foreground(&mut result, came_forward, restored);
         result
     }
 
@@ -1720,14 +1917,14 @@ impl BrowserEngine {
             cleanup_remote_debugging,
             protected_consent,
         );
+        // Minting parked an attached previous grant on its socket, so the new
+        // generation joins it below without another browser prompt.
+        if previous_grant.as_ref().is_some_and(|previous| {
+            matches!(previous.attachment, super::grant::Attachment::Attached)
+        }) {
+            self.schedule_parked_reaper();
+        }
         if let Some(previous) = previous_grant {
-            self.pool
-                .release_existing(
-                    &previous.endpoint_ws_url,
-                    previous.generation,
-                    super::cdp_ws::SharedSocketRelease::Park,
-                )
-                .await;
             if let Some(protected) = previous.protected_consent.as_ref() {
                 self.approval_broker.revoke(protected).await;
             }
@@ -1740,7 +1937,11 @@ impl BrowserEngine {
             PERSON_CONSENT_BOUND
         };
         let (claimed, displayed_consent_prompt) = match claim_with_delayed_consent(
-            self.pool.claim_existing(&endpoint.ws_url, grant.generation),
+            claim_responsive_existing_profile_socket(
+                &self.pool,
+                &endpoint.ws_url,
+                grant.generation,
+            ),
             |action| {
                 self.platform
                     .handle_existing_profile_consent(BrowserConsentRequest {
@@ -1780,7 +1981,11 @@ impl BrowserEngine {
         // each genuinely new browser-level socket, the one fresh dial handles
         // one exact browser-owned prompt against the same PID and window.
         let retry = claim_with_delayed_consent(
-            self.pool.claim_existing(&endpoint.ws_url, grant.generation),
+            claim_responsive_existing_profile_socket(
+                &self.pool,
+                &endpoint.ws_url,
+                grant.generation,
+            ),
             |action| {
                 self.platform
                     .handle_existing_profile_consent(BrowserConsentRequest {
@@ -1936,6 +2141,15 @@ mod tests {
         }
     }
 
+    /// Adapt a one-shot consent closure: with a zero person wait the driver
+    /// makes exactly one observation.
+    fn once<C>(
+        consent: impl FnOnce(BrowserConsentAction) -> C,
+    ) -> impl FnMut(BrowserConsentAction) -> C {
+        let mut consent = Some(consent);
+        move |action| (consent.take().expect("exactly one observation"))(action)
+    }
+
     struct DropSignal(Arc<std::sync::atomic::AtomicBool>);
 
     impl Drop for DropSignal {
@@ -2043,6 +2257,148 @@ mod tests {
             error.detail.as_ref().unwrap()["reason"],
             "browser_consent_declined"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_that_renders_after_the_first_observation_is_still_answered() {
+        let attempts = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let counted = attempts.clone();
+        let (approved, waiting) = tokio::sync::oneshot::channel::<()>();
+        let approved = Arc::new(Mutex::new(Some(approved)));
+        let started = tokio::time::Instant::now();
+        let (result, accepted) = claim_with_delayed_consent(
+            async move {
+                waiting.await.expect("the driver answers the late prompt");
+                Ok::<_, anyhow::Error>(3_u8)
+            },
+            move |action| {
+                let attempt = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let approved = approved.clone();
+                async move {
+                    if attempt < 3 {
+                        // The prompt is not in the tree yet; this observation
+                        // spends its whole bound looking for it.
+                        tokio::time::sleep(AUTOMATIC_CONSENT_BOUND * 2).await;
+                        return Err(BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserWrongTargetRefused,
+                            "no exact consent prompt appeared",
+                        ));
+                    }
+                    action.perform(|| approved.lock().unwrap().take().unwrap().send(()).unwrap());
+                    Ok(BrowserConsentOutcome::Accepted)
+                }
+            },
+            PERSON_CONSENT_BOUND,
+        )
+        .await
+        .expect("a late prompt must still be answered by the driver");
+        assert_eq!(result.unwrap(), 3);
+        assert!(accepted);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(started.elapsed() < PERSON_CONSENT_BOUND);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_that_never_renders_ends_at_the_person_bound_with_the_cause() {
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = attempts.clone();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = DropSignal(dropped.clone());
+        let started = tokio::time::Instant::now();
+        let error = claim_with_delayed_consent(
+            async move {
+                let _guard = guard;
+                std::future::pending::<anyhow::Result<u8>>().await
+            },
+            move |_| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Fails at once, so the loop must pace itself.
+                async {
+                    Err::<BrowserConsentOutcome, _>(BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                        "no exact consent prompt appeared",
+                    ))
+                }
+            },
+            PERSON_CONSENT_BOUND,
+        )
+        .await
+        .expect_err("nobody answered");
+        assert_eq!(error.code, BrowserRefusalCode::BrowserConsentRequired);
+        let detail = error.detail.as_ref().unwrap();
+        assert_eq!(detail["reason"], "browser_consent_unanswered");
+        assert_eq!(
+            detail["driver_cause"]["message"],
+            "no exact consent prompt appeared"
+        );
+        assert!(started.elapsed() >= PERSON_CONSENT_BOUND);
+        assert!(started.elapsed() < PERSON_CONSENT_BOUND + Duration::from_secs(2));
+        let attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (2..=1000).contains(&attempts),
+            "paced re-observation, not one attempt and not a hot loop: {attempts}"
+        );
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_prompt_surface_and_a_failed_press_are_not_retried() {
+        for started_press in [false, true] {
+            let attempts = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let counted = attempts.clone();
+            let error = claim_with_delayed_consent(
+                std::future::pending::<anyhow::Result<u8>>(),
+                move |action| {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        if started_press {
+                            action.perform(|| ());
+                            Err(BrowserRefusal::new(
+                                BrowserRefusalCode::BrowserWrongTargetRefused,
+                                "the exact Allow action failed",
+                            ))
+                        } else {
+                            Err(BrowserRefusal::new(
+                                BrowserRefusalCode::BrowserRouteUnavailable,
+                                "this platform cannot read the prompt",
+                            ))
+                        }
+                    }
+                },
+                PERSON_CONSENT_BOUND,
+            )
+            .await
+            .expect_err("must fail at once");
+            assert_eq!(
+                error.code,
+                if started_press {
+                    BrowserRefusalCode::BrowserWrongTargetRefused
+                } else {
+                    BrowserRefusalCode::BrowserRouteUnavailable
+                }
+            );
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_person_decline_after_the_driver_stopped_finding_a_prompt_is_a_decline() {
+        let error = claim_with_delayed_consent(
+            async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Err::<u8, _>(anyhow::anyhow!("handshake rejected"))
+            },
+            |_| async {
+                Err::<BrowserConsentOutcome, _>(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    "no exact consent prompt appeared",
+                ))
+            },
+            PERSON_CONSENT_BOUND,
+        )
+        .await
+        .expect_err("a declined prompt must not attach");
+        assert_eq!(error.code, BrowserRefusalCode::BrowserConsentRevoked);
     }
 
     #[tokio::test]
@@ -2176,7 +2532,7 @@ mod tests {
                 let _guard = claim_guard;
                 std::future::pending::<anyhow::Result<u8>>().await
             },
-            |action| async move {
+            once(|action| async move {
                 action
                     .perform(|| {
                         tokio::task::spawn_blocking(move || {
@@ -2188,7 +2544,7 @@ mod tests {
                     .await
                     .unwrap();
                 Ok(BrowserConsentOutcome::Accepted)
-            },
+            }),
             Duration::ZERO,
         )
         .await;
@@ -2306,12 +2662,12 @@ mod tests {
                 first_waiting.await.expect("first consent should complete");
                 Err::<u8, _>(anyhow::anyhow!("first handshake rejected"))
             },
-            |action| async move {
+            once(|action| async move {
                 assert!(!action.started());
                 first_attempts.lock().unwrap().push(1_u8);
                 action.perform(|| first_approved.send(()).unwrap());
                 Ok(BrowserConsentOutcome::Accepted)
-            },
+            }),
             Duration::ZERO,
         )
         .await
@@ -2326,12 +2682,12 @@ mod tests {
                     .expect("second consent should complete");
                 Ok::<_, anyhow::Error>(11_u8)
             },
-            |action| async move {
+            once(|action| async move {
                 assert!(!action.started());
                 second_attempts.lock().unwrap().push(2_u8);
                 action.perform(|| second_approved.send(()).unwrap());
                 Ok(BrowserConsentOutcome::Accepted)
-            },
+            }),
             Duration::ZERO,
         );
         let (result, initial_error, fresh_displayed) =
@@ -2354,10 +2710,10 @@ mod tests {
         let consent_marker = consent_polled.clone();
         let retry = claim_with_delayed_consent(
             async { Ok::<_, anyhow::Error>(17_u8) },
-            |_| async move {
+            once(|_| async move {
                 consent_marker.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(BrowserConsentOutcome::Accepted)
-            },
+            }),
             Duration::ZERO,
         );
         let (result, initial_error, fresh_displayed) = retry_claim_after_accepted_consent(
@@ -2383,13 +2739,13 @@ mod tests {
                 let _drop_signal = drop_signal;
                 std::future::pending::<anyhow::Result<u8>>().await
             },
-            |action| async move {
+            once(|action| async move {
                 action.perform(|| ());
                 Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserConsentRevoked,
                     "second consent was revoked",
                 ))
-            },
+            }),
             Duration::ZERO,
         );
         let error = retry_claim_after_accepted_consent(
@@ -2552,7 +2908,7 @@ mod tests {
     #[test]
     fn isolated_launch_uses_a_deterministic_clean_profile() {
         let profile = Path::new("profile-under-test");
-        let command = isolated_browser_command("chromium-under-test", profile);
+        let command = isolated_browser_command("chromium-under-test", profile, false);
         let args = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -2617,8 +2973,9 @@ mod tests {
             marker: marker.clone(),
         };
 
-        let command = driver_owned_browser_command("chromium-under-test", &root, &profile(&owned))
-            .expect("a marked profile under the root launches");
+        let command =
+            driver_owned_browser_command("chromium-under-test", &root, &profile(&owned), false)
+                .expect("a marked profile under the root launches");
         let args = command_args(&command);
         assert!(args.contains(&format!("--user-data-dir={}", owned.display())));
         assert_eq!(
@@ -2636,9 +2993,13 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         write_profile_marker(&outside, &marker).unwrap();
         for refused in [&unmarked, &outside, &root.join("missing")] {
-            let error =
-                driver_owned_browser_command("chromium-under-test", &root, &profile(refused))
-                    .expect_err("not a driver-owned profile");
+            let error = driver_owned_browser_command(
+                "chromium-under-test",
+                &root,
+                &profile(refused),
+                false,
+            )
+            .expect_err("not a driver-owned profile");
             assert_eq!(error.code, BrowserRefusalCode::BrowserRouteUnavailable);
             assert!(
                 error.message.contains("existing_profile"),

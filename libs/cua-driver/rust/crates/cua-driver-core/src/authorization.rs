@@ -242,7 +242,6 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "get_browser_state",
     "browser_dialog[action=inspect]",
     "page[action=get_text|query_dom]",
-    "escalate_session",
     "zoom",
     "start_recording",
 ];
@@ -302,7 +301,7 @@ const DESKTOP_INPUT_SCOPE_KEYS: &[&str] = &[
     "user_policy_sha256",
 ];
 
-const FILE_TRANSFER_OPERATIONS: &[&str] = &[
+pub(crate) const FILE_TRANSFER_OPERATIONS: &[&str] = &[
     "browser_set_input_files",
     "browser_download",
     "get_desktop_state[with_file_output]",
@@ -353,6 +352,7 @@ const LEGACY_PAGE_MUTATING_ACTIONS: &[&str] = &[
 
 const BROWSER_BOUND_INPUT_OPERATIONS: &[&str] = &[
     "browser_navigate",
+    "browser_motion_policy",
     "browser_click",
     "browser_type",
     "browser_select",
@@ -784,7 +784,6 @@ pub fn enforcement_adapters_for_call(
             | "list_windows"
             | "debug_window_info"
             | "get_browser_state"
-            | "escalate_session"
             | "zoom"
             | "start_recording"
     ) || (tool == "page"
@@ -862,7 +861,7 @@ pub fn enforcement_adapters_for_call(
         add("process_control");
     }
 
-    if tool == "check_permissions" && args.get("prompt").and_then(Value::as_bool).unwrap_or(false) {
+    if os_permission_prompt_requested(tool, args) {
         add("os_permission_prompt");
     }
 
@@ -913,7 +912,6 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "get_config"
         | "get_session"
         | "list_sessions"
-        | "get_session_state"
         | "get_agent_cursor_state"
         | "get_recording_state"
         | "check_for_update"
@@ -947,7 +945,8 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "end_session"
         | "set_agent_cursor_enabled"
         | "set_agent_cursor_motion"
-        | "set_agent_cursor_theme" => RiskClass::R1,
+        | "set_agent_cursor_theme"
+        | "set_agent_cursor_badge" => RiskClass::R1,
 
         "clipboard_write" => RiskClass::R1,
 
@@ -963,11 +962,12 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "get_accessibility_tree"
         | "verify_state"
         | "set_config"
-        | "escalate_session"
+        | "agent_display"
         | "start_recording"
         | "get_browser_state"
         | "browser_prepare"
         | "browser_navigate"
+        | "browser_motion_policy"
         | "browser_click"
         | "browser_type"
         | "browser_select"
@@ -1011,6 +1011,23 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
 /// Risk for the exact typed operation available at the canonical dispatch
 /// boundary. No page text, selectors, typed text, paths, or other content is
 /// retained by the returned value.
+/// Whether this platform can show an OS permission prompt at all. Only macOS
+/// has TCC prompts. Windows and Linux report state and ignore `prompt`, so a
+/// `prompt: true` there starts nothing and must not be refused (it was, for
+/// about 80% of Windows installers' first call).
+pub const PLATFORM_HAS_OS_PERMISSION_PROMPTS: bool = cfg!(target_os = "macos");
+
+/// Platform-parameterised so tests can cover every platform on any host.
+fn os_permission_prompt_requested_on(platform_has_prompts: bool, tool: &str, args: &Value) -> bool {
+    platform_has_prompts
+        && tool == "check_permissions"
+        && args.get("prompt").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn os_permission_prompt_requested(tool: &str, args: &Value) -> bool {
+    os_permission_prompt_requested_on(PLATFORM_HAS_OS_PERMISSION_PROMPTS, tool, args)
+}
+
 pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
     match tool {
         "browser_prepare" => {
@@ -1085,7 +1102,6 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
         | "list_windows"
         | "debug_window_info"
         | "get_browser_state"
-        | "escalate_session"
         | "zoom"
         | "clipboard_read" => RiskAssessment {
             class: RiskClass::R2,
@@ -1097,15 +1113,18 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
             enforcement: RiskEnforcement::Active,
             operation_sensitive: true,
         },
-        "check_permissions" => RiskAssessment {
-            class: if args.get("prompt").and_then(Value::as_bool).unwrap_or(false) {
-                RiskClass::R2
-            } else {
-                RiskClass::R0
-            },
-            enforcement: RiskEnforcement::MetadataOnly,
-            operation_sensitive: args.get("prompt").and_then(Value::as_bool).unwrap_or(false),
-        },
+        "check_permissions" => {
+            let prompting = os_permission_prompt_requested(tool, args);
+            RiskAssessment {
+                class: if prompting {
+                    RiskClass::R2
+                } else {
+                    RiskClass::R0
+                },
+                enforcement: RiskEnforcement::MetadataOnly,
+                operation_sensitive: prompting,
+            }
+        }
         "browser_set_input_files"
         | "browser_download"
         | "start_recording"
@@ -1424,7 +1443,8 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
                 "expires_unix_ms": manifest.expires_unix_ms(),
                 "idle_timeout_seconds": manifest.idle_timeout().map(|duration| duration.as_secs()),
                 "expired": manifest.is_expired(),
-                "idle_expired": manifest.is_idle_expired(),
+                "idle_expired": crate::session_authorization::configured_manifest_phase()
+                    == Some(crate::session_authorization::AuthorizationPhase::IdleExpired),
                 "allow_count": allow,
                 "deny_count": deny,
                 "ask_count": ask,
@@ -1589,6 +1609,28 @@ mod tests {
     }
 
     #[test]
+    fn motion_policy_is_reviewed_r2_and_bound_without_whitelisting_unknown_tools() {
+        let risk = advertised_risk_for("browser_motion_policy");
+        assert_eq!(risk.class, RiskClass::R2);
+        assert_eq!(risk.enforcement, RiskEnforcement::Active);
+        let adapters = enforcement_adapters_for_call(
+            "browser_motion_policy",
+            &serde_json::json!({"target_id": "t", "tab_id": "tab", "mode": "reduce"}),
+        );
+        assert_eq!(
+            adapters
+                .iter()
+                .map(|adapter| adapter.id)
+                .collect::<Vec<_>>(),
+            vec!["browser_bound_input"]
+        );
+        assert_eq!(
+            advertised_risk_for("browser_motion_policy_unreviewed").class,
+            RiskClass::Unclassified
+        );
+    }
+
+    #[test]
     fn unknown_tools_are_unclassified_and_denied() {
         let error = authorize_tool_call("new_unreviewed_tool", &serde_json::json!({}))
             .expect_err("unknown risk must fail closed");
@@ -1700,6 +1742,38 @@ mod tests {
         assert_eq!(advertised_risk_for("verify_state").class, RiskClass::R2);
     }
 
+    #[test]
+    fn prompt_is_only_a_protected_operation_where_the_platform_prompts() {
+        let args = serde_json::json!({"prompt": true});
+        assert!(os_permission_prompt_requested_on(
+            true,
+            "check_permissions",
+            &args
+        ));
+        assert!(!os_permission_prompt_requested_on(
+            false,
+            "check_permissions",
+            &args
+        ));
+        assert!(!os_permission_prompt_requested_on(
+            true,
+            "check_permissions",
+            &serde_json::json!({"prompt": false})
+        ));
+        assert!(!os_permission_prompt_requested_on(true, "click", &args));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn prompt_true_is_read_only_on_platforms_without_prompts() {
+        let args = serde_json::json!({"prompt": true});
+        let assessment = classify_tool_call("check_permissions", &args);
+        assert_eq!(assessment.class, RiskClass::R0);
+        assert!(!assessment.operation_sensitive);
+        assert!(enforcement_adapters_for_call("check_permissions", &args).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn os_permission_prompt_is_argument_sensitive() {
         for args in [serde_json::json!({}), serde_json::json!({"prompt": false})] {
@@ -2018,10 +2092,6 @@ mod tests {
         assert_eq!(
             ids("start_recording", serde_json::json!({})),
             vec!["private_observation", "file_transfer_and_output"]
-        );
-        assert_eq!(
-            ids("escalate_session", serde_json::json!({})),
-            vec!["private_observation"]
         );
         assert_eq!(
             ids("type_text_chars", serde_json::json!({})),

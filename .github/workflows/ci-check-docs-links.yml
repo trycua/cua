@@ -12,6 +12,10 @@ on:
       - "docs/scripts/check-hygiene.ts"
       - "docs/scripts/product-structure.test.ts"
       - "docs/scripts/page-budget.test.ts"
+      # agents-docs.test.ts checks the docs against these sources.
+      - "docs/scripts/agents-docs.test.ts"
+      - "libs/cua/crates/cua-agents/src/harness.rs"
+      - "libs/cua/crates/cua-spaces/src/agents/mod.rs"
       - "docs/scripts/rss-budget.py"
       - "docs/scripts/gen-doc-modules.mjs"
       - "docs/source.config.ts"
@@ -22,6 +26,8 @@ on:
       - "docs/code-block-baseline.json"
       - "tests/e2e/cua-sdk/docs/**"
       - "scripts/docs-generators/cli-specs/**"
+      # Python driver examples are checked against the generated constructors.
+      - "libs/cua-driver/python/src/cua_driver/_native_contract.py"
       # Tutorial excerpts must match their #region in these sources.
       - "examples/openkoalabot-example-ts/**"
       - "examples/openkoalabot-example-tauri/**"

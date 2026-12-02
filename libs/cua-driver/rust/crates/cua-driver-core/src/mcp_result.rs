@@ -99,6 +99,16 @@ pub fn conforming_proxy_tool_result(
 }
 
 fn conforming_tool_result_inner(tool: &str, result: Value, has_schema: bool) -> Value {
+    let mut result = held_to_advertised_schema(tool, result, has_schema);
+    // Validation above reads the typed `u64` ids; only the wire copy carries
+    // the decimal string a JSON double cannot round (#5617).
+    if let Some(structured) = result.get_mut("structuredContent") {
+        cua_driver_contract::window_id::stringify_unsafe_window_ids(structured);
+    }
+    result
+}
+
+fn held_to_advertised_schema(tool: &str, result: Value, has_schema: bool) -> Value {
     let Value::Object(mut result) = result else {
         return internal_error_result(format!(
             "internal result mismatch for {tool}: tool result is not an object"
@@ -333,13 +343,16 @@ mod tests {
     #[test]
     fn a_success_missing_required_nullable_fields_becomes_a_conforming_error() {
         let structured = json!({
-            "session": "schema-test",
-            "capture_scope": "window",
-            "effective_scope": "window",
-            "desktop_capture_authorized": false,
-            "desktop_unlocked": false,
+            "implicit": false,
+            "state": "active",
+            "client_kind": "mcp",
+            "transport": "mcp_stdio",
+            "cursor_visible": false,
+            "recording_active": false,
+            "idle_seconds": 0,
+            "expires_in_seconds": 300,
         });
-        let tool = "get_session_state";
+        let tool = "get_session";
         assert!(validate_success_output(tool, structured.clone()).is_ok());
         let result = conforming_tool_result(
             tool,
@@ -358,8 +371,8 @@ mod tests {
         );
         assert_eq!(result["structuredContent"]["execution_state"], "unknown");
         assert_eq!(
-            result["structuredContent"]["invalid_output"]["session"],
-            "schema-test"
+            result["structuredContent"]["invalid_output"]["state"],
+            "active"
         );
         assert!(result["content"][0]["text"]
             .as_str()
@@ -449,6 +462,34 @@ mod tests {
             result["structuredContent"]["code"],
             TOOL_OUTPUT_INVALID_CODE
         );
+    }
+
+    /// #5617: a window id above 2^53 - 1 leaves the boundary as its exact
+    /// decimal string, which the advertised schema accepts; a smaller id keeps
+    /// its integer wire form.
+    #[test]
+    fn a_window_id_a_double_would_round_leaves_as_its_decimal_string() {
+        const UNSAFE_ID: u64 = 8_150_598_731_930_175_945;
+        let window = |window_id: u64| {
+            json!({
+                "window_id": window_id, "pid": 2, "app_name": "Example", "title": "Doc",
+                "bounds": {"x": 0, "y": 0, "width": 10, "height": 10},
+                "is_on_screen": true, "z_index": null,
+            })
+        };
+        let success = json!({
+            "content": [{"type": "text", "text": "2 windows"}],
+            "isError": false,
+            "structuredContent": {"windows": [window(UNSAFE_ID), window(9)]},
+        });
+
+        let result = conforming_tool_result("list_windows", success);
+
+        assert_conforms("list_windows", &result);
+        assert_eq!(result["isError"], false, "{result}");
+        let windows = &result["structuredContent"]["windows"];
+        assert_eq!(windows[0]["window_id"], "8150598731930175945");
+        assert_eq!(windows[1]["window_id"], 9);
     }
 
     /// A tool with no advertised schema has no contract to violate, so its

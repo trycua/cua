@@ -15,12 +15,17 @@
 //! Encoder is `libx264 -preset ultrafast -pix_fmt yuv420p` everywhere.
 //! Lifecycle: spawn → caller stays alive → send `q\n` on stdin for a
 //! clean shutdown that finalizes the moov atom (force-kill on stall).
+//!
+//! The encoder is spawned with `kill_with_owner`, because the `ffmpeg` on
+//! PATH is often a package-manager shim (Chocolatey) whose real encoder is a
+//! child process. Killing only the shim leaves that encoder running.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::process::ManagedChild;
 use crate::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
 
 pub struct FfmpegVideoBackendFactory;
@@ -31,8 +36,15 @@ impl VideoBackendFactory for FfmpegVideoBackendFactory {
     }
 }
 
+/// How long a clean shutdown may take after `q`. ffmpeg reads stdin between
+/// frames, so a stalled desktop grab (gdigrab can block for seconds while the
+/// desktop changes) delays the read; a three-second deadline killed encoders
+/// that went on to finalize (#3713). Stays well under callers' tool-call
+/// timeouts.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct FfmpegVideoBackend {
-    child: Child,
+    child: ManagedChild,
     output_path: PathBuf,
     started_at: Instant,
     /// Drains ffmpeg's stderr so its pipe doesn't fill up and block the
@@ -88,11 +100,13 @@ impl FfmpegVideoBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
+        let mut child = ManagedChild::builder()
+            .kill_with_owner()
+            .reap_on_drop()
+            .spawn(&mut cmd)
             .map_err(|e| anyhow::anyhow!("Failed to spawn ffmpeg ({}): {e}", ffmpeg.display()))?;
 
-        let stderr_thread = child.stderr.take().map(|mut stderr| {
+        let stderr_thread = child.take_stderr().map(|mut stderr| {
             std::thread::spawn(move || -> Vec<u8> {
                 use std::io::Read;
                 let mut buf = Vec::with_capacity(4096);
@@ -141,13 +155,12 @@ impl FfmpegVideoBackend {
 impl VideoBackend for FfmpegVideoBackend {
     fn stop(mut self: Box<Self>) -> anyhow::Result<VideoMetadata> {
         let elapsed = self.started_at.elapsed();
-        if let Some(mut stdin) = self.child.stdin.take() {
+        if let Some(mut stdin) = self.child.take_stdin() {
             let _ = stdin.write_all(b"q\n");
             let _ = stdin.flush();
         }
 
-        let shutdown_timeout = Duration::from_millis(3000);
-        let deadline = Instant::now() + shutdown_timeout;
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         let result = loop {
             match self.child.try_wait()? {
                 Some(status) if status.success() => break Ok(()),
@@ -162,7 +175,7 @@ impl VideoBackend for FfmpegVideoBackend {
                     let _ = self.child.wait();
                     break Err(anyhow::anyhow!(
                         "ffmpeg shutdown timed out after {} ms",
-                        shutdown_timeout.as_millis()
+                        SHUTDOWN_TIMEOUT.as_millis()
                     ));
                 }
                 None => std::thread::sleep(Duration::from_millis(80)),

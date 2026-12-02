@@ -1523,6 +1523,121 @@ fn harness_winforms_background_windowless_key_refuses_without_focus() {
     });
 }
 
+/// Waits until the WinForms fixture reports `key` as `expected`.
+fn wait_for_fixture_text(
+    state_path: &std::path::Path,
+    key: &str,
+    expected: &str,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let state = keyboard_fixture_state(state_path);
+        if state[key] == expected {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{key} never read {expected:?}: {state}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// #7496: a UIA value write on a multiline WinForms edit lands, but the
+/// driver sent the app no change notification, so the result must not claim
+/// one: unverifiable, `change_notified:false`, `written` from the read-back.
+#[test]
+#[ignore]
+fn harness_winforms_set_value_reports_no_change_notification() {
+    let case = native_background_case(
+        "winforms",
+        "set_value",
+        Targeting::Ax,
+        DriverRoute::UiaValue,
+    );
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let token = element_token_by_id(&snap, "value-target");
+        let (response, passed) = observe_background(driver, pid, wid, |driver| {
+            let before = keyboard_fixture_state(state_path);
+            let response = driver.call(
+                "set_value",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": token,
+                    "value": "via-uia-setvalue"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "set_value failed: {}",
+                response.text()
+            );
+            let after = wait_for_fixture_text(state_path, "value_text", "via-uia-setvalue");
+            // The provider decides whether TextChanged fires (.NET Framework
+            // raised none in #7496); the driver's claim must hold either way.
+            println!(
+                "set_value TextChanged before={} after={}",
+                before["value_text_changed"], after["value_text_changed"]
+            );
+            assert_eq!(after["focus_changes"], before["focus_changes"]);
+            assert_eq!(after["activations"], before["activations"]);
+            response
+        });
+        let structured = response.structured();
+        assert_eq!(structured["verified"], false, "{structured}");
+        assert_eq!(structured["effect"], "unverifiable", "{structured}");
+        assert_eq!(structured["change_notified"], false, "{structured}");
+        assert_eq!(structured["written"], true, "{structured}");
+        assert_eq!(
+            structured["value_readback"], "via-uia-setvalue",
+            "{structured}"
+        );
+        assert!(response.text().contains("type_text"), "{}", response.text());
+        delivered_with_fixture_state(passed)
+    });
+}
+
+/// set_value on a password field writes it but never echoes the value, as
+/// get_window_state does not.
+#[test]
+#[ignore]
+fn harness_winforms_set_value_never_echoes_a_password() {
+    let mut case = native_background_case(
+        "winforms",
+        "set_value",
+        Targeting::Ax,
+        DriverRoute::UiaValue,
+    );
+    case.cell_id = "windows-winforms-password-set-value-ax-background".into();
+    const SECRET: &str = "cua-e2e-secret-7496";
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let token = element_token_by_id(&snap, "secret-target");
+        let (response, passed) = observe_background(driver, pid, wid, |driver| {
+            let response = driver.call(
+                "set_value",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": token, "value": SECRET
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "set_value failed: {}",
+                response.text()
+            );
+            wait_for_fixture_text(state_path, "secret_text", SECRET);
+            response
+        });
+        let structured = response.structured();
+        assert!(!response.text().contains(SECRET), "{}", response.text());
+        assert!(!structured.to_string().contains(SECRET), "{structured}");
+        assert_eq!(structured["value_redacted"], true, "{structured}");
+        assert_eq!(structured["value_readback"], serde_json::Value::Null);
+        assert_eq!(structured["change_notified"], false, "{structured}");
+        delivered_with_fixture_state(passed)
+    });
+}
+
 #[test]
 #[ignore]
 fn harness_winforms_foreground_element_key_reaches_exact_control() {

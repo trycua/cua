@@ -39,7 +39,7 @@ pub use mpx_keyboard::{
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -201,6 +201,9 @@ struct MasterPointerIds {
 }
 
 static MPX_POINTERS: OnceLock<Mutex<HashMap<String, MasterPointerIds>>> = OnceLock::new();
+/// Each session's master pointer name, so a removal can check that the
+/// session's device id still names its own pair.
+static MPX_POINTER_NAMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static UINPUT_POINTERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<VirtualDevice>>>>> =
     OnceLock::new();
 static XLIB_THREADS_READY: OnceLock<Result<(), String>> = OnceLock::new();
@@ -222,6 +225,10 @@ const MPX_IDLE_REAPER_PERIOD: Duration = Duration::from_secs(60);
 const MPX_POPUP_QUIET: Duration = Duration::from_millis(250);
 const REMOVE_MASTERS_ENV: &str = "CUA_DRIVER_RS_REMOVE_MPX_MASTERS";
 static MASTER_MODE: OnceLock<MasterMode> = OnceLock::new();
+thread_local! {
+    /// The display whose connection holds the server grab on this thread.
+    static GRABBED_DISPLAY: Cell<*mut x11::xlib::Display> = const { Cell::new(ptr::null_mut()) };
+}
 static MPX_NAME_COUNTER: AtomicU64 = AtomicU64::new(1);
 // evdev 0.12.2 asserts `name.len() + 1 < UINPUT_MAX_NAME_SIZE` while building
 // a device. Linux defines UINPUT_MAX_NAME_SIZE as 80, leaving 78 usable bytes.
@@ -240,6 +247,10 @@ struct UinputUnavailable {
 
 fn mpx_pointers() -> &'static Mutex<HashMap<String, MasterPointerIds>> {
     MPX_POINTERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mpx_pointer_names() -> &'static Mutex<HashMap<String, String>> {
+    MPX_POINTER_NAMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn mpx_last_use() -> &'static Mutex<HashMap<String, std::time::Instant>> {
@@ -700,7 +711,7 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
         add_master_pair(display, &base)?
     };
     if let Err(error) = attach_slave_to_master(display, slave_pointer_id, pair.pointer_id) {
-        mode.retire(display, pair.pointer_id);
+        mode.retire(display, pair.pointer_id, &pair.pointer_name);
         return Err(error);
     }
     set_flat_pointer_accel(display, slave_pointer_id);
@@ -720,6 +731,10 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
         .lock()
         .unwrap()
         .insert(cursor_id.to_owned(), ids);
+    mpx_pointer_names()
+        .lock()
+        .unwrap()
+        .insert(cursor_id.to_owned(), pair.pointer_name);
     uinput_pointers()
         .lock()
         .unwrap()
@@ -814,6 +829,11 @@ fn spawn_popup_waiter(cursor_id: String, remove_by: Instant) -> Result<()> {
 fn release_master_pair(cursor_id: &str) {
     uinput_pointers().lock().unwrap().remove(cursor_id);
     mpx_keyboard::unplug_keyboard(cursor_id);
+    let pointer_name = mpx_pointer_names()
+        .lock()
+        .unwrap()
+        .remove(cursor_id)
+        .unwrap_or_default();
     let Some(ids) = mpx_pointers().lock().unwrap().remove(cursor_id) else {
         return;
     };
@@ -821,7 +841,7 @@ fn release_master_pair(cursor_id: &str) {
     let Ok(display) = open_display() else {
         return;
     };
-    MasterMode::current().retire(display, ids.pointer_id);
+    MasterMode::current().retire(display, ids.pointer_id, &pointer_name);
     tracing::debug!(
         cursor_id,
         pointer_id = ids.pointer_id,
@@ -867,10 +887,11 @@ fn pair_claimable(holder: &PairHolder, gone: impl Fn(&mpx_owner::Owner) -> bool)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ClaimedPair {
     pointer_id: i32,
     keyboard_id: i32,
+    pointer_name: String,
     added: bool,
 }
 
@@ -983,13 +1004,20 @@ fn own_holder_mark(owner: Option<&mpx_owner::Owner>) -> Vec<u8> {
 /// Run `f` under `XGrabServer`, so no other client (another driver process
 /// included) changes the hierarchy or a holder mark between our read and
 /// write. A panic under the grab would freeze the whole desktop until this
-/// process dies, so it is caught and the grab always released.
+/// process dies, so it is caught and the grab always released. A nested call
+/// on the display that already holds the grab runs `f` under that grab, since
+/// an inner `XUngrabServer` would release the outer one.
 fn with_server_grabbed<T>(
     display: *mut x11::xlib::Display,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    if GRABBED_DISPLAY.get() == display {
+        return f();
+    }
     unsafe { x11::xlib::XGrabServer(display) };
+    let outer = GRABBED_DISPLAY.replace(display);
     let result = catch_unwind(AssertUnwindSafe(f));
+    GRABBED_DISPLAY.set(outer);
     unsafe {
         x11::xlib::XUngrabServer(display);
         x11::xlib::XSync(display, 0);
@@ -1031,6 +1059,7 @@ fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Cla
                 return Ok(ClaimedPair {
                     pointer_id,
                     keyboard_id,
+                    pointer_name: name,
                     added: false,
                 });
             }
@@ -1069,6 +1098,7 @@ fn add_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Claim
     Ok(ClaimedPair {
         pointer_id,
         keyboard_id,
+        pointer_name,
         added: true,
     })
 }
@@ -1138,7 +1168,7 @@ pub(crate) fn release_orphaned_master_pairs() {
                     .is_some_and(|creator| creator.stale_in(&owner))
             };
             if mode.reaps(&holder, |holder| holder.stale_in(&owner), creator_gone) {
-                mode.retire(display, pointer_id);
+                mode.retire(display, pointer_id, &name);
                 match mode {
                     MasterMode::Pool => tracing::info!(
                         device_id = pointer_id,
@@ -1200,9 +1230,9 @@ impl MasterMode {
         }
     }
 
-    fn retire(self, display: *mut x11::xlib::Display, pointer_id: i32) {
+    fn retire(self, display: *mut x11::xlib::Display, pointer_id: i32, pointer_name: &str) {
         if self.removes_on_release() {
-            if let Err(error) = remove_master_pointer(display, pointer_id) {
+            if let Err(error) = remove_master_pointer(display, pointer_id, pointer_name) {
                 tracing::warn!(pointer_id, %error, "MPX master pair not removed");
             }
         } else {
@@ -1211,40 +1241,63 @@ impl MasterMode {
     }
 }
 
-fn remove_master_pointer(display: *mut x11::xlib::Display, pointer_id: i32) -> Result<()> {
-    let devices = xi2_query_devices(display)?;
-
-    let mut virtual_core_pointer = None;
-    let mut virtual_core_keyboard = None;
-    for (device_id, use_, device_name) in devices {
-        if device_name == "Virtual core pointer" && use_ == x11::xinput2::XIMasterPointer {
-            virtual_core_pointer = Some(device_id);
-        } else if device_name == "Virtual core keyboard" && use_ == x11::xinput2::XIMasterKeyboard {
-            virtual_core_keyboard = Some(device_id);
+/// Remove master pair `pointer_id` if it is still the master pointer named
+/// `pointer_name`, so an id the server has since reused for another master is
+/// left alone. A protocol error (the pair already gone) must not reach Xlib's
+/// default handler, which exits the process, so the removal is confirmed by
+/// reading the hierarchy back instead.
+fn remove_master_pointer(
+    display: *mut x11::xlib::Display,
+    pointer_id: i32,
+    pointer_name: &str,
+) -> Result<()> {
+    with_server_grabbed(display, || {
+        let present = || -> Result<bool> {
+            Ok(xi2_master_pointers(display)?
+                .iter()
+                .any(|(id, _, name)| *id == pointer_id && name == pointer_name))
+        };
+        if !present()? {
+            bail!("master pointer {pointer_id} is no longer {pointer_name:?}");
         }
-    }
+        let mut return_pointer = None;
+        let mut return_keyboard = None;
+        for (device_id, use_, device_name) in xi2_query_devices(display)? {
+            if device_name == "Virtual core pointer" && use_ == x11::xinput2::XIMasterPointer {
+                return_pointer = Some(device_id);
+            } else if device_name == "Virtual core keyboard"
+                && use_ == x11::xinput2::XIMasterKeyboard
+            {
+                return_keyboard = Some(device_id);
+            }
+        }
+        let (Some(return_pointer), Some(return_keyboard)) = (return_pointer, return_keyboard)
+        else {
+            bail!("cannot remove MPX master without its virtual core return devices");
+        };
 
-    let (Some(return_pointer), Some(return_keyboard)) =
-        (virtual_core_pointer, virtual_core_keyboard)
-    else {
-        bail!("cannot remove MPX master without its virtual core return devices");
-    };
-
-    let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
-    unsafe {
-        let remove = change.remove();
-        (*remove)._type = x11::xinput2::XIRemoveMaster;
-        (*remove).deviceid = pointer_id;
-        (*remove).return_mode = x11::xinput2::XIAttachToMaster;
-        (*remove).return_pointer = return_pointer;
-        (*remove).return_keyboard = return_keyboard;
-        let rc = x11::xinput2::XIChangeHierarchy(display, &mut change, 1);
-        x11::xlib::XSync(display, 0);
+        let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
+        let rc = unsafe {
+            let remove = change.remove();
+            (*remove)._type = x11::xinput2::XIRemoveMaster;
+            (*remove).deviceid = pointer_id;
+            (*remove).return_mode = x11::xinput2::XIAttachToMaster;
+            (*remove).return_pointer = return_pointer;
+            (*remove).return_keyboard = return_keyboard;
+            let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+            let rc = x11::xinput2::XIChangeHierarchy(display, &mut change, 1);
+            x11::xlib::XSync(display, 0);
+            x11::xlib::XSetErrorHandler(previous_handler);
+            rc
+        };
         if rc != 0 {
             bail!("XIChangeHierarchy(XIRemoveMaster) failed with status {rc}");
         }
-    }
-    Ok(())
+        if present()? {
+            bail!("XIRemoveMaster left master pointer {pointer_id} in place");
+        }
+        Ok(())
+    })
 }
 
 fn create_uinput_pointer(name: &str) -> Result<VirtualDevice> {

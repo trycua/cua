@@ -41,9 +41,14 @@ impl Tool for SetValueTool {
                   an editable combo gets the text typed into its edit field. A drop-down list \
                   without that option is refused with the list of options. Other combo boxes get \
                   a UIA value write, which the app may not treat as a selection.\n\n\
-                For free-form text entry that the target accepts via keystrokes only, prefer \
-                `type_text` — UIA ValuePattern writes are ignored by some web inputs (same \
-                caveat as Swift's `AXValue`-vs-WebKit).".into(),
+                A ValuePattern write changes the text without the driver sending the app a \
+                change notification, and a Win32 or WinForms edit raises none for it (no \
+                EN_CHANGE or TextChanged), so validation, dirty flags and auto-save may not run. The result says so: `verified:false`, \
+                `change_notified:false`, and `written` from a read-back. When the app has to \
+                react to the value, focus the field and use `type_text` (delivery_mode \
+                \"foreground\" if background keystrokes do not reach it). Some web inputs \
+                ignore ValuePattern writes entirely (same caveat as Swift's \
+                `AXValue`-vs-WebKit).".into(),
             input_schema: json!({
                 "type":"object","required":["value"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -164,11 +169,15 @@ impl Tool for SetValueTool {
                                 vp.SetValue(&BSTR::from(value.as_str()))
                             });
                         if set.is_ok() {
-                            return Ok(if is_combo {
-                                SetValueRoute::ComboValuePattern
-                            } else {
-                                SetValueRoute::Pattern("ValuePattern")
-                            });
+                            if is_combo {
+                                return Ok(SetValueRoute::ComboValuePattern);
+                            }
+                            // Read back by element handle: shows whether the
+                            // text was written, never whether the app saw it.
+                            let readback = unsafe { vp.CurrentValue() }
+                                .ok()
+                                .map(|value| value.to_string());
+                            return Ok(SetValueRoute::ValuePattern { readback });
                         }
                     }
                 }
@@ -203,6 +212,14 @@ impl Tool for SetValueTool {
         })
         .await;
         match result {
+            Ok(Ok(SetValueRoute::ValuePattern { readback })) => {
+                let (text, structured) = crate::value_write_result::value_pattern_set_result(
+                    idx,
+                    &value,
+                    readback.as_deref(),
+                );
+                ToolResult::text(text).with_structured(structured)
+            }
             Ok(Ok(SetValueRoute::Pattern(pattern_name))) => {
                 ToolResult::text(format!("✅ Set AXValue on [{idx}] (UIA {pattern_name})."))
             }
@@ -224,7 +241,10 @@ impl Tool for SetValueTool {
 
 /// How `set_value` wrote the value.
 enum SetValueRoute {
-    /// A UIA pattern on a non-combo element (`ValuePattern`, `RangeValuePattern`).
+    /// UIA `ValuePattern` on a non-combo element, with the value read back
+    /// after the write. The app gets no change notification.
+    ValuePattern { readback: Option<String> },
+    /// Another UIA pattern on a non-combo element (`RangeValuePattern`).
     Pattern(&'static str),
     /// UIA `ValuePattern` on a combo box that has no native Win32 window.
     ComboValuePattern,

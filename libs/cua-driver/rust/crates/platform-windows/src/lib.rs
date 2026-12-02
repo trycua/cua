@@ -81,6 +81,10 @@ mod process_selection;
 #[cfg(any(target_os = "windows", test))]
 mod typing_turn;
 
+// What set_value claims after a UIA ValuePattern write; pure, tested on any host.
+#[cfg(any(target_os = "windows", test))]
+mod value_write_result;
+
 #[cfg(target_os = "windows")]
 pub mod win32;
 

@@ -68,6 +68,11 @@ pub enum BrowserRefusalCode {
     /// The live top-level document left the origin set approved in the
     /// capability manifest. Further browser input is paused.
     BrowserOriginOutsideScope,
+    /// The trusted host has been idle past the watch-mode bound while the
+    /// live origin is in the sensitive class. Mutating browser tools are
+    /// paused until the host reports a person is back; observation still
+    /// works. Not retryable by the caller.
+    BrowserWatchModePresenceRequired,
     /// The request cannot be completed without bringing the browser in
     /// front of the user's work, and the caller did not pass
     /// `delivery_mode:"foreground"`. Uses the driver-wide wire code shared by
@@ -95,6 +100,7 @@ impl BrowserRefusalCode {
             Self::BrowserInputIncomplete => "browser_input_incomplete",
             Self::BrowserActionUnavailable => "browser_action_unavailable",
             Self::BrowserOriginOutsideScope => "browser_origin_outside_scope",
+            Self::BrowserWatchModePresenceRequired => "browser_watch_mode_presence_required",
             Self::BackgroundUnavailable => "background_unavailable",
         }
     }
@@ -120,6 +126,9 @@ impl BrowserRefusalCode {
             // A delivered prefix is reported as `effect: partial` with its
             // delivered count; verification decides whether to stop.
             Self::BrowserInputIncomplete | Self::BackgroundUnavailable => None,
+            // Only the person coming back resumes it; there is nothing to
+            // call.
+            Self::BrowserWatchModePresenceRequired => None,
         }
     }
 }
@@ -339,6 +348,10 @@ mod tests {
             (
                 BrowserRefusalCode::BrowserOriginOutsideScope,
                 "browser_origin_outside_scope",
+            ),
+            (
+                BrowserRefusalCode::BrowserWatchModePresenceRequired,
+                "browser_watch_mode_presence_required",
             ),
             (
                 BrowserRefusalCode::BackgroundUnavailable,

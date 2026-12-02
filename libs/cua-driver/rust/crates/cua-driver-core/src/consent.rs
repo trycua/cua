@@ -69,6 +69,15 @@ pub trait ProtectedConsentProvider: Send + Sync + 'static {
     fn provider_id(&self) -> &'static str;
 
     async fn request_consent(&self, request: &ConsentRequest) -> Result<ProviderDecision, String>;
+
+    /// Time since the trusted host last saw a person at this computer, or
+    /// `None` when the host has no presence source. The driver never watches
+    /// keyboard or mouse input itself; only the host reports presence, and
+    /// nothing on the agent-facing tool surface can set it. `None` turns
+    /// browser watch mode off (see [`crate::browser::sensitive_origin`]).
+    fn host_idle(&self) -> Option<Duration> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +136,13 @@ impl ApprovalBroker {
             next_generation: Arc::new(AtomicU64::new(1)),
             provider,
         }
+    }
+
+    /// The trusted host's idle time, or `None` without a presence source.
+    pub fn host_idle(&self) -> Option<Duration> {
+        self.provider
+            .as_ref()
+            .and_then(|provider| provider.host_idle())
     }
 
     pub fn provider_id(&self) -> Option<&'static str> {

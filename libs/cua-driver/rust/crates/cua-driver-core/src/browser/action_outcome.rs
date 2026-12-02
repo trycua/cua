@@ -77,8 +77,17 @@ impl BrowserAction {
 
     /// Only the first `delivered` characters of a typing request landed.
     pub(crate) fn partial(self, delivered: u32) -> ActionExecutionRecord {
+        self.partial_via(delivered, ActualDelivery::Background)
+    }
+
+    /// Only the first `delivered` steps landed, through `delivery`.
+    pub(crate) fn partial_via(
+        self,
+        delivered: u32,
+        delivery: ActualDelivery,
+    ) -> ActionExecutionRecord {
         self.record(ActionEffect::Partial)
-            .actual_delivery(ActualDelivery::Background)
+            .actual_delivery(delivery)
             .delivered_count(delivered)
             .build()
             .expect("a partial browser action record satisfies the stable contract")

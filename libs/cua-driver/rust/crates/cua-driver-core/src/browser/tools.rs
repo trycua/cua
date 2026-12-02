@@ -25,7 +25,9 @@ use crate::tool_args::ArgsExt;
 use super::action_outcome::BrowserAction;
 use super::cdp_ws::CdpConnection;
 use super::download::BrowserDownloadTool;
-use super::engine::{BrowserEngine, BrowserTabScreenshot, DIALOG_SUBSCRIPTION_TIMEOUT};
+use super::engine::{
+    BrowserEngine, BrowserTabScreenshot, ValidatedTab, DIALOG_SUBSCRIPTION_TIMEOUT,
+};
 use super::input::{confirm_ref_point, ref_point, refuse_in_focus_emulation, trusted_ref_point};
 use super::motion_policy::BrowserMotionPolicy;
 use super::platform::{
@@ -1307,6 +1309,13 @@ impl Tool for BrowserNavigateTool {
             Ok(v) => v,
             Err(refusal) => return refusal.to_tool_result(),
         };
+        if let Err(refusal) = self
+            .engine
+            .enforce_watch_mode(&validated, Some(url.as_str()))
+            .await
+        {
+            return refusal.to_tool_result();
+        }
 
         match validated
             .conn
@@ -1483,6 +1492,7 @@ impl BrowserClickTool {
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
             .await?;
+        self.engine.enforce_watch_mode(&validated, None).await?;
         if route == "trusted" && !foreground && validated.record.cdp_window_id.is_some() {
             if let Some(limitation) = self
                 .engine
@@ -1769,6 +1779,12 @@ impl BrowserClickTool {
             if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
                 return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
             }
+        }
+        // The page can navigate itself during setup, and a coordinate click
+        // has no ref whose document identity would catch that. Prove the
+        // origin again right before the first mouse event.
+        if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+            return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
         }
 
         let mut delivery_error = None;
@@ -2119,18 +2135,50 @@ enum EnterDelivery {
 }
 
 /// Press Enter as a complete keyDown/char/keyUp sequence.
+///
+/// Watch mode is proven again before the keyDown and before the
+/// text-bearing char, since the page can navigate between them.
+/// `Ok(Some(refusal))` means watch mode paused it; when that happens after
+/// the keyDown, the keyUp is still sent so the key is released.
 async fn press_enter(
+    engine: &BrowserEngine,
+    validated: &ValidatedTab,
     conn: &CdpConnection,
     cdp: &str,
     delivery: &mut EnterDelivery,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<BrowserRefusal>> {
+    if let Err(refusal) = engine.enforce_watch_mode(validated, None).await {
+        return Ok(Some(refusal));
+    }
     *delivery = EnterDelivery::Uncertain;
-    for phase in ["keyDown", "char", "keyUp"] {
+    conn.call(
+        Some(cdp),
+        "Input.dispatchKeyEvent",
+        enter_key_event("keyDown"),
+    )
+    .await?;
+    if let Err(mut refusal) = engine.enforce_watch_mode(validated, None).await {
+        // The keyDown already reached the page, so the pause stands even when
+        // the release is rejected; report whether the key was released.
+        let released = conn
+            .call(
+                Some(cdp),
+                "Input.dispatchKeyEvent",
+                enter_key_event("keyUp"),
+            )
+            .await
+            .is_ok();
+        let mut detail = refusal.detail.take().unwrap_or_else(|| json!({}));
+        detail["enter_key_released"] = json!(released);
+        refusal.detail = Some(detail);
+        return Ok(Some(refusal));
+    }
+    for phase in ["char", "keyUp"] {
         conn.call(Some(cdp), "Input.dispatchKeyEvent", enter_key_event(phase))
             .await?;
     }
     *delivery = EnterDelivery::Pressed;
-    Ok(())
+    Ok(None)
 }
 
 /// Put the element's entire content into the selection.
@@ -2366,6 +2414,7 @@ impl BrowserTypeTool {
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
             .await?;
+        self.engine.enforce_watch_mode(&validated, None).await?;
 
         let ext_ref = match args.require_str("ref") {
             Ok(value) => value,
@@ -2506,6 +2555,14 @@ impl BrowserTypeTool {
         let requested_chars = text.chars().count();
         let mut replaced_chars = 0usize;
         let mut enter = EnterDelivery::NotSent;
+        // Watch mode is proven again before every input step below (each
+        // insert, keystroke and Enter), since the page can navigate itself
+        // between them. A pause after some input landed is a partial result.
+        let mut paused = None;
+        // Whether a replace with empty text already deleted the old content.
+        let mut cleared = false;
+        // Whether a keyDown reached the page for a key whose text was withheld.
+        let mut withheld_key_down = false;
         let (typed, delivered_chars) = if mode == "insert_text" {
             // Replacement and the trailing Enter are key-path input, which an
             // inactive tab drops without focus emulation.
@@ -2537,6 +2594,12 @@ impl BrowserTypeTool {
                         ));
                     }
                 }
+            }
+            if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+                if emulate_focus {
+                    return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
+                }
+                return Err(refusal);
             }
             // An empty insertText is a no-op, so "clear the field" needs an
             // explicit deletion of the selection we just made. Delete keeps the
@@ -2581,9 +2644,14 @@ impl BrowserTypeTool {
                     .await
             };
             let inserted = call.is_ok();
+            if inserted && replace && text.is_empty() && replaced_chars > 0 {
+                cleared = true;
+            }
             if inserted && submit_enter {
-                if let Err(error) = press_enter(conn, cdp, &mut enter).await {
-                    call = Err(error);
+                match press_enter(&self.engine, &validated, conn, cdp, &mut enter).await {
+                    Ok(None) => {}
+                    Ok(Some(refusal)) => paused = Some(refusal),
+                    Err(error) => call = Err(error),
                 }
             }
             if emulate_focus {
@@ -2724,7 +2792,13 @@ impl BrowserTypeTool {
             // itself; the loop below would leave the old content selected but
             // present, and "cleared" would be a false report.
             if replace && text.is_empty() && replaced_chars > 0 {
+                if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+                    paused = Some(refusal);
+                }
                 for phase in ["keyDown", "keyUp"] {
+                    if paused.is_some() {
+                        break;
+                    }
                     if let Err(error) = conn
                         .call(
                             Some(cdp),
@@ -2743,8 +2817,13 @@ impl BrowserTypeTool {
                         break;
                     }
                 }
+                cleared = paused.is_none() && result.is_ok();
             }
             for ch in text.chars() {
+                if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+                    paused = Some(refusal);
+                    break;
+                }
                 let (down_params, char_params, up_params) = if ch == '\n' {
                     (
                         enter_key_event("keyDown"),
@@ -2767,15 +2846,36 @@ impl BrowserTypeTool {
                 let down = conn
                     .call(Some(cdp), "Input.dispatchKeyEvent", down_params)
                     .await;
+                // The text-bearing char is its own event: prove the origin
+                // again before it, and still release the key on a pause.
+                let mut char_paused = None;
                 let character = if down.is_ok() {
-                    conn.call(Some(cdp), "Input.dispatchKeyEvent", char_params)
-                        .await
+                    match self.engine.enforce_watch_mode(&validated, None).await {
+                        Ok(()) => {
+                            conn.call(Some(cdp), "Input.dispatchKeyEvent", char_params)
+                                .await
+                        }
+                        Err(refusal) => {
+                            char_paused = Some(refusal);
+                            Ok(json!({}))
+                        }
+                    }
                 } else {
                     Ok(json!({}))
                 };
                 let up = conn
                     .call(Some(cdp), "Input.dispatchKeyEvent", up_params)
                     .await;
+                // A pause after the keyDown stands even when its release is
+                // rejected: the keyDown already reached the page.
+                if let Some(mut refusal) = char_paused {
+                    let mut detail = refusal.detail.take().unwrap_or_else(|| json!({}));
+                    detail["key_released"] = json!(up.is_ok());
+                    refusal.detail = Some(detail);
+                    withheld_key_down = true;
+                    paused = Some(refusal);
+                    break;
+                }
                 if let Err(e) = down.and(character).and(up) {
                     result = Err(e);
                     break;
@@ -2783,9 +2883,11 @@ impl BrowserTypeTool {
                 delivered += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
-            if result.is_ok() && submit_enter {
-                if let Err(error) = press_enter(conn, cdp, &mut enter).await {
-                    result = Err(error);
+            if result.is_ok() && paused.is_none() && submit_enter {
+                match press_enter(&self.engine, &validated, conn, cdp, &mut enter).await {
+                    Ok(None) => {}
+                    Ok(Some(refusal)) => paused = Some(refusal),
+                    Err(error) => result = Err(error),
                 }
             }
             if let Err(error) = conn
@@ -2803,6 +2905,31 @@ impl BrowserTypeTool {
 
         let enter_pressed = enter == EnterDelivery::Pressed;
         let delivered_count = u32::try_from(delivered_chars).unwrap_or(u32::MAX);
+        if let Some(mut refusal) = paused {
+            let mut detail = refusal.detail.take().unwrap_or_else(|| json!({}));
+            detail["requested_chars"] = json!(requested_chars);
+            detail["delivered_chars"] = json!(delivered_chars);
+            detail["enter_pressed"] = json!(enter_pressed);
+            detail["enter_uncertain"] = json!(enter == EnterDelivery::Uncertain);
+            detail["field_cleared"] = json!(cleared);
+            detail["key_down_delivered"] = json!(withheld_key_down);
+            detail["replaced_chars"] = json!(replaced_chars);
+            detail["focus_emulation_restored"] = json!(typed.is_ok());
+            refusal.detail = Some(detail);
+            // Nothing reached the page only when no character landed, no
+            // content was cleared, and no key event of any kind went out.
+            if delivered_count == 0
+                && !cleared
+                && !withheld_key_down
+                && enter == EnterDelivery::NotSent
+            {
+                return Err(refusal);
+            }
+            // A proven prefix landed before the pause: partly done.
+            return Ok(refusal
+                .to_tool_result()
+                .with_action_record(action.partial(delivered_count)));
+        }
         match typed {
             Ok(()) => Ok(ToolResult::text(format!(
                 "typed {requested_chars} char(s) into {tab_id}{}{}",
@@ -3013,6 +3140,9 @@ impl Tool for BrowserSelectTool {
             Ok(validated) => validated,
             Err(refusal) => return refusal.to_tool_result(),
         };
+        if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+            return refusal.to_tool_result();
+        }
         let entry = match self
             .engine
             .store
@@ -3465,6 +3595,9 @@ impl Tool for BrowserSetInputFilesTool {
             Ok(validated) => validated,
             Err(refusal) => return refusal.to_tool_result(),
         };
+        if let Err(refusal) = self.engine.enforce_watch_mode(&validated, None).await {
+            return refusal.to_tool_result();
+        }
         let entry = match self
             .engine
             .store

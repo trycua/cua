@@ -58,6 +58,7 @@ mod prepare;
 mod reconnect;
 pub mod refusal;
 mod semantic;
+pub mod sensitive_origin;
 mod setup_descriptor;
 pub mod store;
 pub mod tools;

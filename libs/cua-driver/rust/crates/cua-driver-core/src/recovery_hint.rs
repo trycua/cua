@@ -862,6 +862,15 @@ static RULES: &[Rule] = &[
             )
         },
     },
+    Rule {
+        codes: &["browser_watch_mode_presence_required"],
+        build: |_| {
+            RecoveryHint::new(
+                "Browser input is paused on this sensitive site because nobody is at the computer. Do \
+                 not retry or work around it. Reading the page still works; wait for the user to return.",
+            )
+        },
+    },
 ];
 
 /// Every refusal code that has a hint.

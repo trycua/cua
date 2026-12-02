@@ -109,6 +109,24 @@ pub(super) struct FixtureState {
     /// Entering focus emulation runs a page focus handler that draws this
     /// node over every point.
     focus_emulation_covers: Option<i64>,
+    /// The page navigates to this URL when focus emulation turns on.
+    focus_emulation_navigates_to: Option<String>,
+    /// The page navigates to this URL once this many key pairs completed.
+    key_pairs_navigate: Option<(usize, String)>,
+    /// The page navigates to this URL on the first mouse release.
+    mouse_release_navigates_to: Option<String>,
+    /// The page navigates to this URL on this (1-based) keyDown.
+    key_down_navigates: Option<(usize, String)>,
+    key_downs: usize,
+    /// `replace` selects this many existing characters.
+    select_all_chars: Option<i64>,
+    /// The page navigates to this URL after this many mouse events.
+    mouse_events_navigate: Option<(usize, String)>,
+    mouse_events: usize,
+    /// Every `keyUp` is rejected.
+    reject_key_up: bool,
+    /// Every `mouseReleased` is rejected.
+    reject_mouse_release: bool,
     /// Leaving focus emulation fails.
     focus_emulation_restore_fails: bool,
     /// The covering node is a descendant of the hit-tested ref.
@@ -208,6 +226,16 @@ impl Default for FixtureState {
             layout_scroll_y: 0.0,
             covering_node: None,
             focus_emulation_covers: None,
+            focus_emulation_navigates_to: None,
+            key_pairs_navigate: None,
+            mouse_release_navigates_to: None,
+            key_down_navigates: None,
+            key_downs: 0,
+            select_all_chars: None,
+            mouse_events_navigate: None,
+            mouse_events: 0,
+            reject_key_up: false,
+            reject_mouse_release: false,
             focus_emulation_restore_fails: false,
             covering_node_is_descendant: false,
             scroll_into_view_shifts: None,
@@ -882,6 +910,9 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     MockReply::err(-32000, "No node with given id")
                 }
             }
+            "Input.dispatchKeyEvent" if st.reject_key_up && call.params["type"] == "keyUp" => {
+                MockReply::err(-32000, "fixture key release rejected")
+            }
             "Input.dispatchKeyEvent"
                 if st.fail_enter_char
                     && call.params["type"] == "char"
@@ -895,8 +926,25 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 {
                     MockReply::err(-32000, "fixture key delivery failure")
                 } else {
+                    if event_type == "keyDown" {
+                        st.key_downs += 1;
+                        if st
+                            .key_down_navigates
+                            .as_ref()
+                            .is_some_and(|(nth, _)| *nth == st.key_downs)
+                        {
+                            st.main_url = st.key_down_navigates.take().unwrap().1;
+                        }
+                    }
                     if event_type == "keyUp" {
                         st.completed_key_pairs += 1;
+                        if st
+                            .key_pairs_navigate
+                            .as_ref()
+                            .is_some_and(|(pairs, _)| *pairs == st.completed_key_pairs)
+                        {
+                            st.main_url = st.key_pairs_navigate.take().unwrap().1;
+                        }
                     }
                     MockReply::ok(json!({}))
                 }
@@ -923,6 +971,29 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     .collect();
                 MockReply::hang().with_events(events)
             }
+            "Input.dispatchMouseEvent"
+                if call.params["type"] == "mouseReleased"
+                    && st.mouse_release_navigates_to.is_some() =>
+            {
+                st.main_url = st.mouse_release_navigates_to.take().unwrap();
+                MockReply::ok(json!({}))
+            }
+            "Input.dispatchMouseEvent"
+                if st.reject_mouse_release && call.params["type"] == "mouseReleased" =>
+            {
+                MockReply::err(-32000, "fixture mouse release rejected")
+            }
+            "Input.dispatchMouseEvent" if st.mouse_events_navigate.is_some() => {
+                st.mouse_events += 1;
+                if st
+                    .mouse_events_navigate
+                    .as_ref()
+                    .is_some_and(|(after, _)| *after == st.mouse_events)
+                {
+                    st.main_url = st.mouse_events_navigate.take().unwrap().1;
+                }
+                MockReply::ok(json!({}))
+            }
             "Input.dispatchMouseEvent" => {
                 if st.trusted_click_changes_readback && call.params["type"] == "mouseReleased" {
                     st.dom_click_generation += 1;
@@ -933,6 +1004,12 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 if call.params["enabled"] == false && st.focus_emulation_restore_fails =>
             {
                 MockReply::err(-32000, "fixture focus restore failure")
+            }
+            "Emulation.setFocusEmulationEnabled"
+                if call.params["enabled"] == true && st.focus_emulation_navigates_to.is_some() =>
+            {
+                st.main_url = st.focus_emulation_navigates_to.take().unwrap();
+                MockReply::ok(json!({}))
             }
             "Emulation.setFocusEmulationEnabled"
                 if call.params["enabled"] == true && st.focus_emulation_covers.is_some() =>
@@ -1008,6 +1085,14 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 } else {
                     MockReply::ok(json!({ "result": { "value": !st.multiline_field } }))
                 }
+            }
+            "Runtime.callFunctionOn"
+                if st.select_all_chars.is_some()
+                    && call.params["functionDeclaration"]
+                        .as_str()
+                        .is_some_and(|declaration| declaration.contains("setSelectionRange")) =>
+            {
+                MockReply::ok(json!({ "result": { "value": st.select_all_chars } }))
             }
             "Runtime.callFunctionOn" => {
                 st.dom_click_focused = true;
@@ -6145,4 +6230,573 @@ async fn a_failed_single_line_probe_refuses_before_typing() {
     );
     assert!(recorded_calls(&f, "Input.insertText").is_empty());
     assert!(recorded_calls(&f, "Input.dispatchKeyEvent").is_empty());
+}
+
+/// A trusted host that reports a fixed idle time.
+struct FixturePresenceProvider {
+    idle: Option<std::time::Duration>,
+}
+
+#[async_trait]
+impl crate::consent::ProtectedConsentProvider for FixturePresenceProvider {
+    fn provider_id(&self) -> &'static str {
+        "test.browser-presence-provider"
+    }
+
+    async fn request_consent(
+        &self,
+        request: &crate::consent::ConsentRequest,
+    ) -> Result<crate::consent::ProviderDecision, String> {
+        Ok(crate::consent::ProviderDecision {
+            action: crate::consent::ConsentAction::Accept,
+            request_digest: request.request_digest.clone(),
+        })
+    }
+
+    fn host_idle(&self) -> Option<std::time::Duration> {
+        self.idle
+    }
+}
+
+async fn watch_mode_fixture(idle: Option<std::time::Duration>) -> Fixture {
+    let state = Arc::new(StdMutex::new(FixtureState::default()));
+    let server = MockCdpServer::start(fixture_handler(state.clone())).await;
+    let setup_invoked = Arc::new(AtomicBool::new(false));
+    let engine = BrowserEngine::new_with_runtime_services(
+        Arc::new(FixturePlatform {
+            endpoint_state: Some(state.clone()),
+            ws_url: server.ws_url(),
+            trusted_input_limited: false,
+            managed_endpoint_visible: true,
+            process_role: BrowserProcessRole::EmbeddedApplication,
+            managed_discovery_invoked: Arc::new(AtomicBool::new(false)),
+            existing_endpoint_visible: Arc::new(AtomicBool::new(true)),
+            setup_invoked: setup_invoked.clone(),
+            setup_aborted: Arc::new(AtomicBool::new(false)),
+            stall_consent: false,
+            focus: Default::default(),
+        }),
+        Arc::new(crate::consent::ApprovalBroker::new(Some(Arc::new(
+            FixturePresenceProvider { idle },
+        )))),
+        Arc::new(crate::consent::ProtectedResourceOwnershipStore::default()),
+    );
+    Fixture {
+        state,
+        _server: server,
+        engine,
+        setup_invoked,
+    }
+}
+
+const IDLE_HOST: Option<std::time::Duration> = Some(std::time::Duration::from_secs(10 * 60));
+
+fn assert_watch_mode_paused(result: &ToolResult) {
+    assert_ne!(
+        result.is_error,
+        Some(true),
+        "a pause is a refusal, not an error"
+    );
+    let s = structured(result);
+    assert_eq!(s["status"], "refused", "{s}");
+    assert_eq!(s["refusal"]["code"], "browser_watch_mode_presence_required");
+    let detail = &s["refusal"]["detail"];
+    assert_eq!(detail["watch_mode"], "paused");
+    assert_eq!(detail["watch_origin"], "https://mail.google.com");
+    assert_eq!(detail["host_idle_seconds"], 600);
+    assert_eq!(detail["resume"], "host_presence");
+    assert_eq!(detail["retryable"], false);
+}
+
+#[tokio::test]
+async fn watch_mode_rechecks_the_live_origin_after_waiting_for_the_tab() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    // Another call holds the tab while this one starts on an ordinary page.
+    let held = f
+        .engine
+        .lock_mutation(SESSION, &target, &tab)
+        .await
+        .unwrap();
+    let call = tokio::spawn({
+        let engine = f.engine.clone();
+        let (target, tab) = (target.clone(), tab.clone());
+        async move {
+            BrowserNavigateTool::new(engine)
+                .invoke(json!({
+                    "target_id": target,
+                    "tab_id": tab,
+                    "url": "https://fixture.test/elsewhere",
+                    "session": SESSION,
+                }))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!call.is_finished(), "the call must be waiting for the tab");
+    // The tab reaches mail while the call waits.
+    f.state.lock().unwrap().main_url = "https://mail.google.com/mail/u/0/#inbox".into();
+    drop(held);
+
+    let navigated = call.await.unwrap();
+    assert_watch_mode_paused(&navigated);
+    assert!(recorded_calls(&f, "Page.navigate").is_empty());
+
+    // Observation is not paused, so the person can see the tab.
+    let observed = snapshot(&f, &target, &tab).await;
+    assert_eq!(observed["status"], "ok", "{observed}");
+}
+
+#[tokio::test]
+async fn watch_mode_pauses_click_and_type_on_a_sensitive_origin() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let button = ref_of(&snap, "main", "main-btn");
+    let input = ref_of(&snap, "main", "Shadow Input");
+    f.state.lock().unwrap().main_url = "https://mail.google.com/mail/u/0/#inbox".into();
+
+    let clicked = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": button,
+            "input_route": "dom_event",
+            "session": SESSION,
+        }))
+        .await;
+    assert_watch_mode_paused(&clicked);
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "must not arrive",
+            "session": SESSION,
+        }))
+        .await;
+    assert_watch_mode_paused(&typed);
+    assert!(recorded_calls(&f, "Input.insertText").is_empty());
+    assert!(recorded_calls(&f, "Input.dispatchKeyEvent").is_empty());
+}
+
+#[tokio::test]
+async fn watch_mode_rechecks_a_coordinate_pointer_right_before_dispatch() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    // The page redirects to mail during pointer setup, after the first check.
+    f.state.lock().unwrap().focus_emulation_navigates_to =
+        Some("https://mail.google.com/mail/u/0/".into());
+
+    let pointer = BrowserPointerTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "hover", "x": 10, "y": 10,
+            "delivery_mode": "foreground", "session": SESSION
+        }))
+        .await;
+    assert_watch_mode_paused(&pointer);
+    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
+    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
+    assert_eq!(focus_emulation.len(), 2, "{focus_emulation:?}");
+    assert_eq!(
+        focus_emulation[1].1["enabled"], false,
+        "focus emulation restored"
+    );
+}
+
+#[tokio::test]
+async fn watch_mode_rechecks_a_coordinate_click_right_before_dispatch() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    // The page redirects to mail during click setup, after the first check.
+    f.state.lock().unwrap().focus_emulation_navigates_to =
+        Some("https://mail.google.com/mail/u/0/".into());
+
+    let clicked = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "x": 10, "y": 10,
+            "delivery_mode": "foreground", "session": SESSION
+        }))
+        .await;
+    assert_watch_mode_paused(&clicked);
+    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
+    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
+    assert_eq!(focus_emulation.len(), 2, "{focus_emulation:?}");
+    assert_eq!(
+        focus_emulation[1].1["enabled"], false,
+        "focus emulation restored"
+    );
+}
+
+#[tokio::test]
+async fn watch_mode_stops_keystrokes_when_the_page_navigates_mid_typing() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+    f.state.lock().unwrap().key_pairs_navigate =
+        Some((2, "https://mail.google.com/mail/u/0/".into()));
+
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "four",
+            "mode": "keystrokes",
+            "session": SESSION,
+        }))
+        .await;
+    let s = structured(&typed);
+    assert_ne!(typed.is_error, Some(true), "{s}");
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    let detail = &s["refusal"]["detail"];
+    assert_eq!(detail["requested_chars"], 4);
+    assert_eq!(detail["delivered_chars"], 2);
+    assert_eq!(detail["enter_pressed"], false);
+    assert_eq!(detail["focus_emulation_restored"], true);
+    let public = public_action_result(&typed);
+    assert_eq!(public["effect"], "partial", "{public}");
+    assert_eq!(public["delivery"]["delivered_count"], 2, "{public}");
+    // Two characters, three events each; nothing after the navigation.
+    assert_eq!(recorded_calls(&f, "Input.dispatchKeyEvent").len(), 6);
+    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
+    assert_eq!(focus_emulation.last().unwrap().1["enabled"], false);
+}
+
+#[tokio::test]
+async fn watch_mode_withholds_a_keystroke_char_when_the_page_navigates_on_key_down() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+    // The third keyDown navigates, before its text-bearing char.
+    f.state.lock().unwrap().key_down_navigates =
+        Some((3, "https://mail.google.com/mail/u/0/".into()));
+
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "four",
+            "mode": "keystrokes",
+            "session": SESSION,
+        }))
+        .await;
+    let s = structured(&typed);
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    assert_eq!(s["refusal"]["detail"]["delivered_chars"], 2);
+    let events = recorded_calls(&f, "Input.dispatchKeyEvent");
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|(_, params)| params["type"].as_str().unwrap())
+        .collect();
+    // f, o in full; then u's keyDown and the keyUp that releases it, no char.
+    assert_eq!(
+        kinds,
+        ["keyDown", "char", "keyUp", "keyDown", "char", "keyUp", "keyDown", "keyUp"],
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn watch_mode_reports_a_cleared_field_when_it_withholds_the_enter() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+    {
+        let mut state = f.state.lock().unwrap();
+        state.select_all_chars = Some(5);
+        // Deleting the old content navigates the page before the Enter.
+        state.key_pairs_navigate = Some((1, "https://mail.google.com/mail/u/0/".into()));
+    }
+
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "\n",
+            "replace": true,
+            "session": SESSION,
+        }))
+        .await;
+    let s = structured(&typed);
+    assert_ne!(typed.is_error, Some(true), "{s}");
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    let detail = &s["refusal"]["detail"];
+    assert_eq!(detail["field_cleared"], true, "{s}");
+    assert_eq!(detail["replaced_chars"], 5, "{s}");
+    assert_eq!(detail["enter_pressed"], false, "{s}");
+    let public = public_action_result(&typed);
+    assert_eq!(public["effect"], "partial", "{public}");
+    // Only the Delete pair went out; no Enter.
+    let keys = recorded_calls(&f, "Input.dispatchKeyEvent");
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys.iter().all(|(_, params)| params["key"] == "Delete"));
+}
+
+#[tokio::test]
+async fn watch_mode_reports_a_key_down_that_reached_the_page_before_a_pause() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+    // The very first keyDown navigates.
+    f.state.lock().unwrap().key_down_navigates =
+        Some((1, "https://mail.google.com/mail/u/0/".into()));
+
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "four",
+            "mode": "keystrokes",
+            "session": SESSION,
+        }))
+        .await;
+    let s = structured(&typed);
+    assert_ne!(typed.is_error, Some(true), "{s}");
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    assert_eq!(s["refusal"]["detail"]["delivered_chars"], 0, "{s}");
+    assert_eq!(s["refusal"]["detail"]["key_down_delivered"], true, "{s}");
+    let public = public_action_result(&typed);
+    assert_eq!(public["effect"], "partial", "{public}");
+    assert_eq!(public["delivery"]["delivered_count"], 0, "{public}");
+    let kinds: Vec<String> = recorded_calls(&f, "Input.dispatchKeyEvent")
+        .iter()
+        .map(|(_, params)| params["type"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["keyDown", "keyUp"]);
+}
+
+#[tokio::test]
+async fn watch_mode_stops_a_drag_and_releases_the_button() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    // Hover, press and the first move land; then the page is on mail.
+    f.state.lock().unwrap().mouse_events_navigate =
+        Some((3, "https://mail.google.com/mail/u/0/".into()));
+
+    let pointer = BrowserPointerTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "drag",
+            "x": 10, "y": 10, "to_x": 90, "to_y": 90,
+            "delivery_mode": "foreground", "session": SESSION
+        }))
+        .await;
+    let s = structured(&pointer);
+    assert_ne!(pointer.is_error, Some(true), "{s}");
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    let detail = &s["refusal"]["detail"];
+    assert_eq!(detail["drag_completed"], false, "{s}");
+    assert_eq!(detail["pressed"], true, "{s}");
+    assert_eq!(detail["moves_delivered"], 1, "{s}");
+    assert_eq!(detail["button_released"], true, "{s}");
+    let public = public_action_result(&pointer);
+    assert_eq!(public["effect"], "partial", "{public}");
+    assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
+    let kinds: Vec<String> = recorded_calls(&f, "Input.dispatchMouseEvent")
+        .iter()
+        .map(|(_, params)| params["type"].as_str().unwrap().to_owned())
+        .collect();
+    // No further moves; the held button is released where the pointer is.
+    assert_eq!(
+        kinds,
+        ["mouseMoved", "mousePressed", "mouseMoved", "mouseReleased"]
+    );
+}
+
+#[tokio::test]
+async fn watch_mode_keeps_the_pause_when_a_key_release_is_rejected() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+    {
+        let mut state = f.state.lock().unwrap();
+        state.key_down_navigates = Some((1, "https://mail.google.com/mail/u/0/".into()));
+        state.reject_key_up = true;
+    }
+
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "four",
+            "mode": "keystrokes",
+            "session": SESSION,
+        }))
+        .await;
+    let s = structured(&typed);
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    assert_eq!(s["refusal"]["detail"]["key_down_delivered"], true, "{s}");
+    assert_eq!(s["refusal"]["detail"]["key_released"], false, "{s}");
+    assert_eq!(public_action_result(&typed)["effect"], "partial");
+}
+
+#[tokio::test]
+async fn watch_mode_keeps_the_pause_when_an_enter_release_is_rejected() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+    {
+        let mut state = f.state.lock().unwrap();
+        // insertText sends no key events, so the Enter's keyDown is the first.
+        state.key_down_navigates = Some((1, "https://mail.google.com/mail/u/0/".into()));
+        state.reject_key_up = true;
+    }
+
+    let typed = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "ref": input,
+            "text": "ab\n",
+            "session": SESSION,
+        }))
+        .await;
+    let s = structured(&typed);
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    let detail = &s["refusal"]["detail"];
+    assert_eq!(detail["enter_uncertain"], true, "{s}");
+    assert_eq!(detail["enter_key_released"], false, "{s}");
+    assert_eq!(detail["delivered_chars"], 2, "{s}");
+    assert_eq!(public_action_result(&typed)["effect"], "partial");
+}
+
+#[tokio::test]
+async fn watch_mode_keeps_the_pause_when_a_drag_release_is_rejected() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    {
+        let mut state = f.state.lock().unwrap();
+        state.mouse_events_navigate = Some((3, "https://mail.google.com/mail/u/0/".into()));
+        state.reject_mouse_release = true;
+    }
+
+    let pointer = BrowserPointerTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "drag",
+            "x": 10, "y": 10, "to_x": 90, "to_y": 90,
+            "delivery_mode": "foreground", "session": SESSION
+        }))
+        .await;
+    let s = structured(&pointer);
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    assert_eq!(s["refusal"]["detail"]["pressed"], true, "{s}");
+    assert_eq!(s["refusal"]["detail"]["button_released"], false, "{s}");
+    assert_eq!(public_action_result(&pointer)["effect"], "partial");
+}
+
+#[tokio::test]
+async fn watch_mode_stops_a_double_click_when_the_first_click_navigates() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    f.state.lock().unwrap().mouse_release_navigates_to =
+        Some("https://mail.google.com/mail/u/0/".into());
+
+    let pointer = BrowserPointerTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "double_click", "x": 10, "y": 10,
+            "delivery_mode": "foreground", "session": SESSION
+        }))
+        .await;
+    let s = structured(&pointer);
+    assert_ne!(pointer.is_error, Some(true), "{s}");
+    assert_eq!(
+        s["refusal"]["code"], "browser_watch_mode_presence_required",
+        "{s}"
+    );
+    assert_eq!(s["refusal"]["detail"]["delivered_clicks"], 1);
+    assert_eq!(s["refusal"]["detail"]["focus_emulation_restored"], true);
+    let public = public_action_result(&pointer);
+    assert_eq!(public["effect"], "partial", "{public}");
+    assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
+    // Only the first press and release were sent.
+    assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), 2);
+    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
+    assert_eq!(focus_emulation.last().unwrap().1["enabled"], false);
+}
+
+#[tokio::test]
+async fn watch_mode_pauses_navigation_onto_a_sensitive_origin() {
+    let f = watch_mode_fixture(IDLE_HOST).await;
+    let (target, tab) = bind(&f).await;
+    let navigated = BrowserNavigateTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "url": "https://mail.google.com/mail/u/0/",
+            "session": SESSION,
+        }))
+        .await;
+    assert_watch_mode_paused(&navigated);
+    assert!(recorded_calls(&f, "Page.navigate").is_empty());
+}
+
+#[tokio::test]
+async fn watch_mode_lets_input_run_when_present_off_or_not_sensitive() {
+    for (label, idle, live_url) in [
+        (
+            "host present",
+            Some(std::time::Duration::from_secs(5)),
+            "https://mail.google.com/mail/u/0/",
+        ),
+        (
+            "no presence source",
+            None,
+            "https://mail.google.com/mail/u/0/",
+        ),
+        ("ordinary origin", IDLE_HOST, "https://fixture.test/"),
+        ("lookalike origin", IDLE_HOST, "https://not-gmail.com/"),
+    ] {
+        let f = watch_mode_fixture(idle).await;
+        let (target, tab) = bind(&f).await;
+        f.state.lock().unwrap().main_url = live_url.into();
+        let navigated = BrowserNavigateTool::new(f.engine.clone())
+            .invoke(json!({
+                "target_id": target,
+                "tab_id": tab,
+                "url": "https://fixture.test/next",
+                "session": SESSION,
+            }))
+            .await;
+        assert_eq!(
+            structured(&navigated)["status"],
+            "ok",
+            "{label}: {}",
+            structured(&navigated)
+        );
+        assert_eq!(recorded_calls(&f, "Page.navigate").len(), 1, "{label}");
+    }
 }

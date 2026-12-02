@@ -433,18 +433,25 @@ cua-driver recording
 Start trajectory recording to a directory.
 
 ```text output
-cua-driver recording start <output-dir>
+cua-driver recording start [OPTIONS] <output-dir>
 ```
 
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `<output-dir>` | path | required | Directory to write turn folders into. |
 
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-recording-start--video"></span>`--video` | boolean | `false` | Also record the screen to recording.mp4, which `recording render` reads. |
+
 **Examples**
 
 ```bash test="cli-shape" id="ref-cua-driver-recording-start"
 # Record turns into a directory
 cua-driver recording start ~/cua-trajectories/demo1
+
+# Also record recording.mp4 for `recording render`
+cua-driver recording start ~/cua-trajectories/demo1 --video
 ```
 
 ### `cua-driver recording stop`

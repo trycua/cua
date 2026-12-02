@@ -973,11 +973,7 @@ pub fn parse_command() -> Command {
         }
         Some("recording") => {
             let subcommand = pos.next().unwrap_or("status").to_string();
-            let rest: Vec<String> = if subcommand == "render" {
-                recording_render_args(&args)
-            } else {
-                pos.map(str::to_owned).collect()
-            };
+            let rest = recording_subcommand_args(&subcommand, &args, pos);
             Command::Recording {
                 subcommand,
                 args: rest,
@@ -3425,7 +3421,11 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
 
     match subcommand {
         "start" => {
-            let output_dir = match args.first() {
+            let StartRecordingArgs {
+                output_dir,
+                record_video,
+            } = parse_recording_start_args(args);
+            let output_dir = match output_dir {
                 Some(d) => {
                     // Expand ~ manually.
                     if d.starts_with('~') {
@@ -3436,7 +3436,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                     }
                 }
                 None => {
-                    eprintln!("Usage: cua-driver recording start <output-dir>");
+                    eprintln!("Usage: cua-driver recording start <output-dir> [--video]");
                     process::exit(64);
                 }
             };
@@ -3450,9 +3450,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
             let req = crate::serve::DaemonRequest {
                 method: "call".into(),
                 name: Some("start_recording".into()),
-                args: Some(serde_json::json!({
-                    "output_dir": output_dir
-                })),
+                args: Some(start_recording_request_args(&output_dir, record_video)),
                 // CLI `recording start` is anonymous — the recording is owned by
                 // nobody, so only an unconditional stop (CLI / manual) reaps it.
                 session_id: None,
@@ -3462,6 +3460,11 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
             match crate::serve::send_request(&socket_path, &req) {
                 Ok(resp) if resp.ok => {
                     println!("Recording started → {output_dir}");
+                    if !record_video {
+                        println!(
+                            "Video is off; pass --video to also write recording.mp4 for `cua-driver recording render`."
+                        );
+                    }
                     // Query state to show next_turn.
                     let state_req = crate::serve::DaemonRequest {
                         method: "call".into(),
@@ -3568,10 +3571,51 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
         }
 
         other => {
-            eprintln!("Unknown recording subcommand '{other}'. Valid: start <dir>, stop, status, render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]");
+            eprintln!("Unknown recording subcommand '{other}'. Valid: start <dir> [--video], stop, status, render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]");
             process::exit(64);
         }
     }
+}
+
+/// The words `run_recording_cmd` gets after the `recording` subcommand.
+/// `pos` holds the positionals after it; the global parser keeps only
+/// positionals, so the flags a subcommand reads are carried through here.
+fn recording_subcommand_args<'a>(
+    subcommand: &str,
+    args: &[String],
+    pos: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    if subcommand == "render" {
+        return recording_render_args(args);
+    }
+    let mut rest: Vec<String> = pos.map(str::to_owned).collect();
+    if subcommand == "start" && args.iter().any(|arg| arg == "--video") {
+        rest.push("--video".to_owned());
+    }
+    rest
+}
+
+/// Parsed `recording start` words.
+#[derive(Debug, PartialEq)]
+struct StartRecordingArgs<'a> {
+    output_dir: Option<&'a String>,
+    record_video: bool,
+}
+
+fn parse_recording_start_args(args: &[String]) -> StartRecordingArgs<'_> {
+    StartRecordingArgs {
+        output_dir: args.iter().find(|arg| !arg.starts_with('-')),
+        record_video: args.iter().any(|arg| arg == "--video"),
+    }
+}
+
+/// `start_recording` arguments for `cua-driver recording start`.
+/// `recording render` reads the `recording.mp4` that `record_video` writes.
+fn start_recording_request_args(output_dir: &str, record_video: bool) -> serde_json::Value {
+    serde_json::json!({
+        "output_dir": output_dir,
+        "record_video": record_video,
+    })
 }
 
 /// The words after `recording render`, flags included. The global parser
@@ -5176,7 +5220,7 @@ fn cli_docs_literal() -> serde_json::Value {
                         "discussion":"",
                         "arguments":[{"name":"output-dir","help":"Directory to write turn folders into.","type":"Path","is_optional":false}],
                         "options":[],
-                        "flags":[],
+                        "flags":[{"name":"video","short_name":null,"help":"Also record the screen to recording.mp4, which `recording render` reads.","default_value":false}],
                         "subcommands":[]
                     },
                     {
@@ -5486,7 +5530,10 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver mcp-config --client codex --no-skills", "Print setup for Codex only"),
     ]),
     ("recording", &[("cua-driver recording", "Print the current recording state")]),
-    ("recording start", &[("cua-driver recording start ~/cua-trajectories/demo1", "Record turns into a directory")]),
+    ("recording start", &[
+        ("cua-driver recording start ~/cua-trajectories/demo1", "Record turns into a directory"),
+        ("cua-driver recording start ~/cua-trajectories/demo1 --video", "Also record recording.mp4 for `recording render`"),
+    ]),
     ("recording stop", &[("cua-driver recording stop", "Stop recording")]),
     ("recording status", &[("cua-driver recording status", "Print the recording state")]),
     ("recording render", &[("cua-driver recording render ~/cua-trajectories/demo1 demo1.mp4", "Render a recorded trajectory to MP4")]),
@@ -6884,6 +6931,42 @@ mod tests {
         for argv in accepted {
             assert_eq!(options_error(argv), None, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn recording_start_video_flag_reaches_start_recording() {
+        let start_args = |values: &[&str]| {
+            let argv = args(values);
+            let positionals = positional_args(&argv);
+            assert_eq!(positionals[..2], ["recording", "start"]);
+            recording_subcommand_args("start", &argv, positionals[2..].iter().copied())
+        };
+        assert_eq!(
+            options_error(&["recording", "start", "/tmp/demo", "--video"]),
+            None
+        );
+        let rest = start_args(&[
+            "recording",
+            "start",
+            "--video",
+            "/tmp/demo",
+            "--socket",
+            "/s",
+        ]);
+        let parsed = parse_recording_start_args(&rest);
+        assert_eq!(parsed.output_dir.map(String::as_str), Some("/tmp/demo"));
+        assert!(parsed.record_video);
+        assert_eq!(
+            start_recording_request_args("/tmp/demo", parsed.record_video),
+            serde_json::json!({"output_dir": "/tmp/demo", "record_video": true})
+        );
+
+        let rest = start_args(&["recording", "start", "/tmp/demo"]);
+        assert!(!parse_recording_start_args(&rest).record_video);
+        assert_eq!(
+            start_recording_request_args("/tmp/demo", false)["record_video"],
+            false
+        );
     }
 
     #[test]

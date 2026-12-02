@@ -4194,7 +4194,9 @@ fn restore_modifiers(conn: &RustConnection, latched: u8, locked: u8) -> Result<(
         bail!("the X server no longer offers XKB");
     }
     latch_lock_modifiers(conn, locked, locked, latched, latched)?;
-    conn.flush()?;
+    // Wait for the server to take it: a call that fails mid-text drops this
+    // short-lived connection right after.
+    conn.get_input_focus()?.reply()?;
     Ok(())
 }
 
@@ -4219,7 +4221,11 @@ impl Drop for ModifiersOff<'_> {
 /// Ask for XKB on `conn`; the server refuses other XKB requests until then.
 fn use_xkb(conn: &RustConnection) -> Result<bool> {
     use x11rb::protocol::xkb::ConnectionExt as _;
-    Ok(conn.xkb_use_extension(1, 0)?.reply()?.supported)
+    match conn.xkb_use_extension(1, 0) {
+        Ok(cookie) => Ok(cookie.reply()?.supported),
+        Err(x11rb::errors::ConnectionError::UnsupportedExtension) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The modifier bits whose keys carry `Num_Lock`.

@@ -2263,6 +2263,21 @@ fn needs_web_focus_settle(
         && ancestor_roles().iter().any(|role| role == "AXWebArea")
 }
 
+/// Whether the element at `target`'s screen point is `element` or inside it,
+/// so a pixel click there lands on `element` rather than on whatever covers it.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef`.
+unsafe fn pixel_reaches(pid: i32, target: &SelectionPixelTarget, element: AXUIElementRef) -> bool {
+    let Some(hit) = element_at_screen_position(pid, target.screen_x, target.screen_y) else {
+        return false;
+    };
+    let reaches = crate::fast_path_guard::is_self_or_ancestor(hit, element);
+    CFRelease(hit as CFTypeRef);
+    reaches
+}
+
 /// Roles of `element`'s ancestors, nearest first, up to the window. Bounded so
 /// a cyclic or very deep tree cannot stall the click.
 ///
@@ -2547,11 +2562,11 @@ fn perform_ax_click(
             );
         }
 
-        if let Some(target) = web_pixel {
-            // Read the page first, so a background click it ignored is still reported.
-            let page = (watch_page && !foreground)
-                .then(|| unsafe { crate::ax::web_effect::PageProbe::before_press(pid, element) })
-                .flatten();
+        // An overlay can cover the centre without changing the element's AX
+        // identity; then the AX press below runs instead.
+        if let Some(target) =
+            web_pixel.filter(|target| unsafe { pixel_reaches(pid, target, element) })
+        {
             let pressed_at = std::time::Instant::now();
             crate::input::mouse::click_at_xy_with_window_local(
                 pid,
@@ -2574,7 +2589,7 @@ fn perform_ax_click(
                 unadvertised: false,
                 selection_verified: false,
                 selection_via_pixel: true,
-                page,
+                page: None,
                 pressed_at,
             });
         }

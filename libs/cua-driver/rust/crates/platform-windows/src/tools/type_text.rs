@@ -812,8 +812,9 @@ enum TailPlan {
     Retype(String),
 }
 
+/// Map CRLF and a bare CR to LF, as keyboard dispatch sends each as one Enter.
 fn normalize_newlines(s: &str) -> String {
-    s.chars().filter(|c| *c != '\r').collect()
+    s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Decide whether a typing diff can be repaired by retyping a tail. A field
@@ -1012,6 +1013,16 @@ mod post_message_readback_tests {
 
     #[test]
     fn text_typed_over_a_selection_is_observed_and_an_unchanged_value_is_not() {
+        assert!(!post_message_readback_observed(
+            Some(""),
+            Some("ab"),
+            "a\rb"
+        ));
+        assert!(post_message_readback_observed(
+            Some(""),
+            Some("a\r\nb"),
+            "a\rb"
+        ));
         assert!(post_message_readback_observed(
             Some(""),
             Some("a\r\nb"),

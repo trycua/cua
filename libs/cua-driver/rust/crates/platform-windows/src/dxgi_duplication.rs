@@ -184,11 +184,18 @@ unsafe fn acquire_frame(
 ) -> Result<(AcquiredFrame<'_>, ID3D11Texture2D, D3D11_TEXTURE2D_DESC)> {
     let deadline = Instant::now() + Duration::from_millis(ACQUIRE_TOTAL_TIMEOUT_MS);
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "DXGI duplication: no presented desktop frame within {ACQUIRE_TOTAL_TIMEOUT_MS} ms"
+            );
+        }
+        let step = (remaining.as_millis() as u32).clamp(1, ACQUIRE_STEP_TIMEOUT_MS);
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        match duplication.AcquireNextFrame(ACQUIRE_STEP_TIMEOUT_MS, &mut frame_info, &mut resource)
-        {
+        match duplication.AcquireNextFrame(step, &mut frame_info, &mut resource) {
             Ok(()) => {
+                let frame = AcquiredFrame { duplication };
                 // A freshly created duplication delivers an initial
                 // placeholder frame: no present time, no accumulated updates,
                 // and an unpainted (all-zero) desktop image. Skip it and wait
@@ -196,13 +203,7 @@ unsafe fn acquire_frame(
                 // screenshot; a desktop that never presents falls through to
                 // the existing capture ladder.
                 if frame_info.LastPresentTime == 0 {
-                    drop(AcquiredFrame { duplication });
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "DXGI duplication: no presented desktop frame within \
-                             {ACQUIRE_TOTAL_TIMEOUT_MS} ms"
-                        );
-                    }
+                    drop(frame);
                     continue;
                 }
                 let resource = resource
@@ -215,16 +216,9 @@ unsafe fn acquire_frame(
                 if desc.Width == 0 || desc.Height == 0 {
                     bail!("DXGI duplication: acquired an empty desktop texture");
                 }
-                return Ok((AcquiredFrame { duplication }, texture, desc));
+                return Ok((frame, texture, desc));
             }
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                if Instant::now() >= deadline {
-                    bail!(
-                        "DXGI duplication: AcquireNextFrame timed out after \
-                         {ACQUIRE_TOTAL_TIMEOUT_MS} ms"
-                    );
-                }
-            }
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
             Err(error) => {
                 bail!("DXGI duplication: AcquireNextFrame failed: {error}");
             }
@@ -286,15 +280,20 @@ fn rect_has_area(rect: RECT) -> bool {
 }
 
 /// Index of the one monitor `window` fully covers, or `None` when it covers
-/// none or several (a window spanning monitors is not one monitor's image).
+/// none, covers several, or also reaches onto another monitor: the frame
+/// would then miss part of the window.
 fn single_covered_monitor(window: RECT, monitors: &[RECT]) -> Option<usize> {
-    let mut covered = monitors
+    let mut touched = monitors
         .iter()
         .enumerate()
-        .filter(|(_, monitor)| rect_covers(window, **monitor))
-        .map(|(index, _)| index);
-    let index = covered.next()?;
-    covered.next().is_none().then_some(index)
+        .filter(|(_, monitor)| rects_intersect(window, **monitor));
+    let (index, monitor) = touched.next()?;
+    (touched.next().is_none() && rect_covers(window, *monitor)).then_some(index)
+}
+
+/// True when `a` and `b` share a region of positive area.
+fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
 }
 
 /// True when `outer` fully contains `inner` (and `inner` has area).
@@ -361,6 +360,20 @@ mod tests {
         assert_eq!(
             single_covered_monitor(rect(0, 0, 1280, 720), &monitors),
             None
+        );
+    }
+
+    #[test]
+    fn window_reaching_onto_a_second_monitor_is_rejected() {
+        let monitors = [rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)];
+        assert_eq!(
+            single_covered_monitor(rect(0, 0, 2000, 1080), &monitors),
+            None
+        );
+        // Touching the neighbour's edge is not overlap.
+        assert_eq!(
+            single_covered_monitor(rect(0, 0, 1920, 1080), &monitors),
+            Some(0)
         );
     }
 

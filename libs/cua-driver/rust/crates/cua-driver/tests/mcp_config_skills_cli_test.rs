@@ -143,10 +143,33 @@ fn the_opencode_snippet_uses_the_v2_server_shape() {
     let output = sandbox.run(&["--client", "opencode", "--no-skills"]);
     assert!(output.status.success(), "{output:?}");
     let text = stdout(&output);
-    assert!(text.contains("\"servers\""), "{text}");
-    assert!(text.contains("\"codemode\": false"), "{text}");
-    assert!(text.contains("\"disabled\": false"), "{text}");
-    assert!(!text.contains("\"enabled\""), "{text}");
+    let json: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let config: serde_json::Value = serde_json::from_str(&json).expect("snippet is JSON");
+    let server = &config["mcp"]["servers"]["cua-driver"];
+    let command = server["command"][0]
+        .as_str()
+        .expect("command starts with the binary");
+    let driver = fs::canonicalize(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
+    assert_eq!(fs::canonicalize(command).unwrap(), driver);
+    assert_eq!(
+        server,
+        &serde_json::json!({
+            "type": "local",
+            "command": [command, "mcp"],
+            "codemode": false,
+            "disabled": false,
+        }),
+        "{text}"
+    );
+    assert_eq!(
+        config["mcp"].as_object().map(|mcp| mcp.len()),
+        Some(1),
+        "{text}"
+    );
 }
 
 #[test]

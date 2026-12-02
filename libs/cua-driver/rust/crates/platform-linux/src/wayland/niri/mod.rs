@@ -143,6 +143,12 @@ fn screen_frame_in(scene: &Scene) -> Result<super::hyprland::DesktopFrame> {
         })
         .collect();
     let (x, y, width, height) = bounding_box(&rects).context("niri has no enabled output")?;
+    // The desktop capture allocates the whole bounding box, gaps included.
+    if !valid_dimensions(width, height) {
+        bail!(
+            "niri's outputs span {width}x{height} logical pixels, too large for one desktop frame"
+        );
+    }
     Ok(super::hyprland::DesktopFrame {
         x,
         y,
@@ -352,6 +358,23 @@ mod tests {
             (0, 0, 3200, 1080, 2.0)
         );
         assert_eq!(frame.outputs.len(), 2);
+    }
+
+    #[test]
+    fn screen_frame_refuses_a_bounding_box_too_large_to_compose() {
+        let sparse = scene(
+            vec![],
+            vec![],
+            vec![
+                output("DP-1", 0, 0, (1920, 1080), 1.0, "Normal"),
+                output("DP-2", 60000, 60000, (1920, 1080), 1.0, "Normal"),
+            ],
+            false,
+        );
+        assert!(screen_frame_in(&sparse)
+            .unwrap_err()
+            .to_string()
+            .contains("too large for one desktop frame"));
     }
 
     #[test]

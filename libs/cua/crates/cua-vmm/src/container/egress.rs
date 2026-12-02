@@ -377,16 +377,37 @@ pub(crate) fn mac_for(name: &str) -> String {
     egress::engine_mac(&format!("{}:{name}", super::home_tag()))
 }
 
-/// The engine-host script that reports the bridge's MAC address (`gw=`),
-/// the host end of container process `$2`'s `eth0` (`veth=`, when `$2` is
-/// not 0), and whether nft is there (`nft=missing`).
-const PROBE: &str = r#"br="$1"; pid="$2"
-ip -o link show dev "$br" 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-fA-F:]*\).*/gw=\1/p'
-if [ "$pid" != 0 ]; then
+/// The part of [`PROBE`] that reports the host end of container process
+/// `$pid`'s `eth0` (`veth=`, when `$pid` is not 0).
+macro_rules! port_probe {
+    () => {
+        r#"if [ "$pid" != 0 ]; then
   idx=$(nsenter -t "$pid" -n ip -o link show dev eth0 2>/dev/null | sed -n 's/^[0-9]*: eth0@if\([0-9]*\):.*/\1/p')
   [ -n "$idx" ] && ip -o link | sed -n "s/^$idx: \([^:@]*\)[@:].*/veth=\1/p"
 fi
-command -v nft >/dev/null 2>&1 || echo nft=missing
+"#
+    };
+}
+
+/// The part of [`PROBE`] that reports the engine host's resolvers (`dns=`).
+macro_rules! dns_probe {
+    () => {
+        r#"for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
+  [ -r "$f" ] && sed -n 's/^nameserver[[:space:]]*\([0-9a-fA-F:.]*\).*/dns=\1/p' "$f"
+done
+"#
+    };
+}
+
+/// The engine-host script that reports the bridge's MAC address (`gw=`),
+/// the host end of container process `$2`'s `eth0` (`veth=`, when `$2` is
+/// not 0), and whether nft is there (`nft=missing`).
+const PROBE: &str = concat!(
+    r#"br="$1"; pid="$2"
+ip -o link show dev "$br" 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-fA-F:]*\).*/gw=\1/p'
+"#,
+    port_probe!(),
+    r#"command -v nft >/dev/null 2>&1 || echo nft=missing
 if nft add table bridge cua_probe_br 2>/dev/null; then nft delete table bridge cua_probe_br 2>/dev/null; echo bridgefam=ok; else echo bridgefam=missing; fi
 if nft -f - 2>/dev/null <<'EOT'
 add table inet cua_probe_fib
@@ -395,14 +416,54 @@ add rule inet cua_probe_fib c fib daddr type local counter
 EOT
 then echo fib=ok; else echo fib=missing; fi
 nft delete table inet cua_probe_fib 2>/dev/null
-for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
-  [ -r "$f" ] && sed -n 's/^nameserver[[:space:]]*\([0-9a-fA-F:.]*\).*/dns=\1/p' "$f"
-done
-ip -o addr show 2>/dev/null | awk '{print "addr=" $4}'
+"#,
+    dns_probe!(),
+    r#"ip -o addr show 2>/dev/null | awk '{print "addr=" $4}'
 for h in host.docker.internal gateway.docker.internal host.lima.internal; do
   getent hosts "$h" 2>/dev/null | awk '{print "alias=" $1}'
 done
-"#;
+"#
+);
+
+/// [`PROBE`]'s `veth=` alone, for container process `$1`: what a start's
+/// second police pass needs once the container runs ([`HostFacts`]).
+const PORT_PROBE: &str = concat!(
+    r#"pid="$1"
+"#,
+    port_probe!()
+);
+
+/// [`PROBE`]'s `dns=` alone: the engine host's resolvers.
+const DNS_PROBE: &str = dns_probe!();
+
+/// What a police pass read of the engine host with [`PROBE`] (no container
+/// process: no `veth=`), so the pass that follows it in the same start
+/// reads only the container's bridge port ([`PORT_PROBE`]).
+#[derive(Clone, Debug)]
+pub(crate) struct HostFacts {
+    bridge: String,
+    probe: String,
+}
+
+impl HostFacts {
+    /// `probe` (a [`PROBE`] output for `bridge`) without its `veth=` line.
+    fn of(bridge: &str, probe: &str) -> Self {
+        let probe = probe
+            .lines()
+            .filter(|l| !l.starts_with("veth="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        HostFacts {
+            bridge: bridge.to_string(),
+            probe,
+        }
+    }
+
+    /// The [`PROBE`] output for the same bridge with `port` ([`PORT_PROBE`]'s output) in it.
+    fn with_port(&self, port: &str) -> String {
+        format!("{}{port}", self.probe)
+    }
+}
 
 /// Where on the engine host each container's `resolv.conf` is kept.
 const RESOLV_DIR: &str = "/var/lib/cua/resolv";
@@ -482,10 +543,10 @@ impl ContainerRuntime {
         Ok(Some((resolv_bind(name), servers)))
     }
 
-    /// What the engine host says about its resolvers (the part of
-    /// [`PROBE`] that matters here).
+    /// What the engine host says about its resolvers ([`DNS_PROBE`]: only
+    /// `dns=` lines of [`PROBE`] reach a context's resolvers).
     async fn dns_context(&self) -> Result<NetworkContext> {
-        let out = self.engine_sh(PROBE, &["docker0", "0"]).await?;
+        let out = self.engine_sh(DNS_PROBE, &[]).await?;
         Ok(context_from(&out.stdout, &[], &[], &[], &[]))
     }
 
@@ -756,7 +817,8 @@ impl ContainerRuntime {
         &self,
         i: &bollard::models::ContainerInspectResponse,
         running: bool,
-    ) -> Result<(EngineTarget, NetworkContext)> {
+        known: Option<&HostFacts>,
+    ) -> Result<(EngineTarget, NetworkContext, HostFacts)> {
         let name = i
             .name
             .as_deref()
@@ -808,7 +870,24 @@ impl ContainerRuntime {
         } else {
             0
         };
-        let out = self.engine_sh(PROBE, &[&bridge, &pid.to_string()]).await?;
+        let out = match known.filter(|k| k.bridge == bridge) {
+            // The same start's earlier pass read the host: only the port is new.
+            Some(k) => {
+                let mut port = if pid != 0 {
+                    self.engine_sh(PORT_PROBE, &[&pid.to_string()]).await?
+                } else {
+                    super::snapshot::HelperOut {
+                        code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    }
+                };
+                port.stdout = k.with_port(&port.stdout);
+                port
+            }
+            None => self.engine_sh(PROBE, &[&bridge, &pid.to_string()]).await?,
+        };
+        let facts = HostFacts::of(&bridge, &out.stdout);
         let field = |k: &str| {
             out.stdout
                 .lines()
@@ -886,6 +965,7 @@ impl ContainerRuntime {
                 host_addrs,
             },
             ctx,
+            facts,
         ))
     }
 
@@ -914,6 +994,19 @@ impl ContainerRuntime {
     /// Writes `policy` for container `name` on the engine host (keyed by
     /// its MAC; bound to its bridge port as well when it runs) and keeps it.
     pub(crate) async fn police(&self, name: &str, policy: &EgressPolicy) -> Result<()> {
+        self.police_with(name, policy, None).await.map(|_| ())
+    }
+
+    /// [`Self::police`]; with `known` (what the pass just before it in the
+    /// same start read), the engine host is not probed again and a mounted
+    /// resolv.conf, written by that pass, is not rewritten. It returns what
+    /// it read of the host, for such a following pass.
+    async fn police_with(
+        &self,
+        name: &str,
+        policy: &EgressPolicy,
+        known: Option<&HostFacts>,
+    ) -> Result<Option<HostFacts>> {
         let legacy = egress::check(crate::BackendKind::Container, policy)?;
         let i = self
             .inspect(name)
@@ -936,14 +1029,19 @@ impl ContainerRuntime {
                     table: None,
                     ..previous_kept.unwrap_or_default()
                 },
-            );
+            )
+            .map(|_| None);
         }
         let running = matches!(
             Self::status_from(&i),
             crate::Status::Running | crate::Status::Paused
         );
-        let (target, ctx) = self.engine_target(&i, running).await?;
-        if secure() {
+        let (target, ctx, facts) = self.engine_target(&i, running, known).await?;
+        // The earlier pass wrote a mounted file; a container with none gets
+        // its resolv.conf written through an exec, which needs it running.
+        let written = known.is_some()
+            && has_resolv_bind(i.host_config.as_ref().and_then(|h| h.binds.as_ref()));
+        if secure() && !written {
             let servers = guest_servers(network.as_ref(), &ctx);
             self.set_guest_dns(name, &i, &servers).await?;
         }
@@ -988,7 +1086,8 @@ impl ContainerRuntime {
                     .chain(egress::tree_drop_labels(&rules))
                     .collect(),
             },
-        )
+        )?;
+        Ok(Some(facts))
     }
 
     /// What container `name` tried to reach and its rules refused: the
@@ -1117,15 +1216,18 @@ impl ContainerRuntime {
             .map(|k| k.policy)
             .filter(|p| secure() || policy_blocks(p))
             .or_else(|| secure().then(EgressPolicy::default));
-        if let Some(p) = &policy {
-            self.police(name, p).await?;
-        }
+        let known = match &policy {
+            Some(p) => self.police_with(name, p, None).await?,
+            None => None,
+        };
         self.docker
             .start_container(name, None)
             .await
             .map_err(engine_err)?;
+        // Bound to its port now that it runs, from what the pass above read
+        // of the engine host a moment ago.
         if let Some(p) = &policy
-            && let Err(e) = self.police(name, p).await
+            && let Err(e) = self.police_with(name, p, known.as_ref()).await
         {
             let _ = self
                 .docker
@@ -1150,15 +1252,17 @@ impl ContainerRuntime {
     /// so the container's resolv.conf is rewritten to name them. Best effort:
     /// a container that keeps the embedded resolver is as it was before.
     async fn fix_gvisor_dns(&self, name: &str) {
-        let runtime = self
+        let Some(hc) = self
             .docker
             .inspect_container(name, None)
             .await
             .ok()
             .and_then(|i| i.host_config)
-            .and_then(|h| h.runtime)
-            .unwrap_or_default();
-        if runtime != "runsc" {
+        else {
+            return;
+        };
+        // Cua's own resolv.conf is mounted: it never names the embedded resolver.
+        if hc.runtime.as_deref() != Some("runsc") || has_resolv_bind(hc.binds.as_ref()) {
             return;
         }
         let Ok(current) = self.exec_capture(name, &["cat", "/etc/resolv.conf"]).await else {
@@ -1167,15 +1271,7 @@ impl ContainerRuntime {
         if !uses_embedded_resolver(&current) {
             return;
         }
-        let Ok(probe) = self
-            .engine_sh(
-                r#"for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
-  [ -r "$f" ] && sed -n 's/^nameserver[[:space:]]*\([0-9a-fA-F:.]*\).*/dns=\1/p' "$f"
-done"#,
-                &[],
-            )
-            .await
-        else {
+        let Ok(probe) = self.engine_sh(DNS_PROBE, &[]).await else {
             return;
         };
         let resolvers: Vec<IpAddr> = probe
@@ -1394,6 +1490,47 @@ mod tests {
         assert!(r.allows_port(ip("10.0.0.2"), crate::egress::Proto::Udp, 53));
         assert!(!r.allows_port(ip("10.0.0.2"), crate::egress::Proto::Tcp, 22));
         assert!(r.rules.iter().any(|r| r.host_local && !r.accept));
+    }
+
+    #[test]
+    fn a_starts_second_pass_reads_only_the_port_and_keeps_the_host_facts() {
+        // PORT_PROBE and DNS_PROBE are PROBE's own lines, not copies.
+        assert!(PROBE.contains(port_probe!()));
+        assert!(PROBE.contains(DNS_PROBE));
+        assert!(PORT_PROBE.starts_with(r#"pid="$1""#));
+        assert!(!PORT_PROBE.contains("getent") && !PORT_PROBE.contains("nft"));
+        // The first pass (no process yet) and the second (with its port)
+        // read the same host as one full PROBE of the running container.
+        let first = "gw=02:42:ac:11:00:01\nbridgefam=ok\nfib=ok\ndns=10.1.0.2\naddr=10.1.0.4/24\n";
+        let facts = HostFacts::of("br-1", first);
+        let full = format!("{first}veth=veth9\n");
+        let merged = facts.with_port("veth=veth9\n");
+        let sorted = |s: &str| {
+            let mut v: Vec<&str> = s.lines().collect();
+            v.sort();
+            v.join("\n")
+        };
+        assert_eq!(sorted(&merged), sorted(&full));
+        assert_eq!(
+            context_from(&merged, &[], &[], &[], &[]),
+            context_from(&full, &[], &[], &[], &[])
+        );
+        // A stale port never survives into the next pass's facts.
+        assert!(!HostFacts::of("br-1", &full).probe.contains("veth="));
+    }
+
+    #[test]
+    fn the_dns_probe_gives_the_resolvers_the_full_probe_gives() {
+        let full = "gw=02:42:ac:11:00:01\nnft=missing\ndns=10.1.0.2\ndns=127.0.0.53\naddr=10.1.0.4/24\nalias=192.168.65.254\n";
+        let dns: String = full
+            .lines()
+            .filter(|l| l.starts_with("dns="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            context_from(&dns, &[], &[], &[], &[]).resolvers,
+            context_from(full, &[], &[], &[], &[]).resolvers
+        );
     }
 
     #[test]

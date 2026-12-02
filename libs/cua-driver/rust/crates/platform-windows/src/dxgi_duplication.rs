@@ -206,6 +206,9 @@ unsafe fn acquire_frame(
                     drop(frame);
                     continue;
                 }
+                if frame_info.ProtectedContentMaskedOut.as_bool() {
+                    bail!("DXGI duplication: protected content is masked out of the frame");
+                }
                 let resource = resource
                     .context("DXGI duplication: AcquireNextFrame returned no desktop resource")?;
                 let texture: ID3D11Texture2D = resource

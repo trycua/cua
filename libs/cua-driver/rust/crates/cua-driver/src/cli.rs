@@ -2463,6 +2463,26 @@ pub fn build_manifest() -> serde_json::Value {
     })
 }
 
+/// The Hermes `~/.hermes/config.yaml` snippet: the `cua-driver` entry only,
+/// indented to sit under the existing top-level `mcp_servers` mapping.
+///
+/// Hermes configs normally already have `mcp_servers`, and its loader rejects
+/// a second top-level key of the same name, so the snippet never repeats the
+/// key itself; the comment says to add it when the file has none. The command
+/// is single-quoted so a Windows path's backslashes stay literal in YAML.
+fn hermes_mcp_config_snippet(binary: &str) -> String {
+    let command = binary.replace('\'', "''");
+    format!(
+        "# Hermes: add this entry under the existing top-level mcp_servers key in\n\
+         # ~/.hermes/config.yaml, keeping its indentation. If the file has no\n\
+         # mcp_servers key yet, add a line `mcp_servers:` above it first. Then\n\
+         # run /reload-mcp inside Hermes.\n\
+         \x20 cua-driver:\n\
+         \x20   command: '{command}'\n\
+         \x20   args: [mcp]\n"
+    )
+}
+
 /// Print client-specific connection guidance (MCP config where supported).
 ///
 /// `--client <name>` selects one of: claude, codex, cursor, hermes,
@@ -2569,12 +2589,7 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             );
         }
         Some("hermes") => {
-            println!("# paste under mcp_servers in ~/.hermes/config.yaml,");
-            println!("# then run /reload-mcp inside Hermes:");
-            println!("mcp_servers:");
-            println!("  cua-driver:");
-            println!("    command: \"{binary}\"");
-            println!("    args: [\"mcp\"]");
+            print!("{}", hermes_mcp_config_snippet(&binary));
         }
         Some("antigravity") | Some("gemini") => {
             // Google Antigravity CLI (the `agy` binary, successor to Gemini
@@ -6224,6 +6239,37 @@ fn first_sentence(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// #7285: pasting the Hermes snippet under an existing `mcp_servers`
+    /// mapping must leave one valid mapping holding both servers, not a
+    /// duplicate top-level key that Hermes' YAML loader rejects.
+    #[test]
+    fn hermes_snippet_merges_into_existing_mcp_servers() {
+        let binary = r"C:\Users\o'neil\cua-driver.exe";
+        let snippet = super::hermes_mcp_config_snippet(binary);
+        let existing = "model: x\nmcp_servers:\n  telegram:\n    command: telegram-mcp\n    args: []\n";
+        let fresh = "model: x\nmcp_servers:\n";
+
+        for base in [existing, fresh] {
+            let merged = format!("{base}{snippet}");
+            let config: serde_yaml::Value = serde_yaml::from_str(&merged)
+                .unwrap_or_else(|error| panic!("{error}\n{merged}"));
+            let entry = &config["mcp_servers"]["cua-driver"];
+            assert_eq!(entry["command"].as_str(), Some(binary), "{merged}");
+            assert_eq!(entry["args"][0].as_str(), Some("mcp"), "{merged}");
+            assert_eq!(config["model"].as_str(), Some("x"), "{merged}");
+        }
+        let merged: serde_yaml::Value =
+            serde_yaml::from_str(&format!("{existing}{snippet}")).unwrap();
+        assert_eq!(
+            merged["mcp_servers"]["telegram"]["command"].as_str(),
+            Some("telegram-mcp")
+        );
+        assert!(
+            !snippet.lines().any(|line| line.starts_with("mcp_servers")),
+            "snippet must not repeat the top-level key:\n{snippet}"
+        );
+    }
+
     #[test]
     fn launch_reasons_are_closed_labels() {
         assert_eq!(

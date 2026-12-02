@@ -1850,9 +1850,15 @@ pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
     let mut failures = Vec::new();
     let mut lifecycle = loop {
         for (id, hook) in work {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (hook.callback)(session_id)
-            }));
+            // Hooks are synchronous and may take seconds (a browser hook walks
+            // the browser's UI to turn remote debugging back off). Callers run
+            // on async workers, so keep the runtime's sockets and timers going
+            // meanwhile.
+            let result = crate::blocking::run_blocking_section(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (hook.callback)(session_id)
+                }))
+            });
             match result {
                 Ok(Ok(())) => successes.push(id),
                 Ok(Err(error)) => failures.push(SessionCleanupFailure {
@@ -2274,6 +2280,50 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
+
+    /// A slow session-end hook (the browser hook turning remote debugging back
+    /// off) must not stall the daemon's runtime: on a multi-thread runtime
+    /// whose only worker runs `end_session`, a timer task spawned meanwhile
+    /// still finishes promptly. Before hooks ran in a blocking section, the
+    /// timer waited for the hook, and a standalone daemon stopped accepting
+    /// connections for as long as the browser cleanup took.
+    #[test]
+    fn slow_session_end_hook_keeps_the_runtime_running() {
+        const SESSION: &str = "test-slow-end-hook-keeps-runtime-running";
+        const HOOK_DURATION: std::time::Duration = std::time::Duration::from_millis(1500);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let _hook = register_scoped_fallible_session_end_hook("test_slow_hook", move |id| {
+            if id == SESSION {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(HOOK_DURATION);
+            }
+            Ok(())
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let latency = runtime.block_on(async {
+            let ending = tokio::spawn(async { fire_session_end(SESSION) });
+            entered_rx.await.unwrap();
+            let started = std::time::Instant::now();
+            tokio::spawn(tokio::time::sleep(std::time::Duration::from_millis(10)))
+                .await
+                .unwrap();
+            let latency = started.elapsed();
+            assert!(ending.await.unwrap(), "first end runs the hooks");
+            latency
+        });
+        assert!(
+            latency < std::time::Duration::from_millis(1000),
+            "a timer waited {latency:?} behind a session-end hook"
+        );
+    }
 
     #[derive(Default)]
     struct ProbeObserver {

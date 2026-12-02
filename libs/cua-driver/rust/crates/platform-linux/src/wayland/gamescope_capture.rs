@@ -95,7 +95,10 @@ pub(crate) fn capture_display(socket: &Path, deadline: Duration) -> Result<Vec<u
             }
         }
     };
-    let stream = std::os::unix::net::UnixStream::connect(socket)
+    if Instant::now() >= deadline {
+        bail!("an earlier gamescope capture is still running");
+    }
+    let stream = connect_by(socket, deadline)
         .with_context(|| format!("gamescope socket {} unreachable", socket.display()))?;
     let connection =
         Connection::from_socket(stream).context("gamescope Wayland connection failed")?;
@@ -235,6 +238,63 @@ impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, Synced> for Sta
     }
 }
 
+/// Connect to `socket` without blocking past `deadline`: a blocking
+/// connect waits as long as the listener's backlog stays full.
+fn connect_by(socket: &Path, deadline: Instant) -> Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = socket.as_os_str().as_bytes();
+    // SAFETY: an all-zero sockaddr_un is a valid value.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        bail!("socket path is too long or holds a NUL");
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in address.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: plain socket(2); the result is checked before it is owned.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("socket");
+    }
+    // SAFETY: `fd` is a new socket this function owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    loop {
+        // SAFETY: `address` is a filled sockaddr_un of the size passed.
+        let connected = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                std::ptr::addr_of!(address).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if connected == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            // A full backlog: Linux answers a non-blocking AF_UNIX connect
+            // with EAGAIN and nothing to poll for, so try again shortly.
+            Some(libc::EAGAIN) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Some(libc::EAGAIN) => bail!("gamescope accepted no connection in time"),
+            _ => return Err(error).context("connect"),
+        }
+    }
+    let stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 /// Dispatch gamescope's events until `done` holds or `deadline` passes.
 fn dispatch_until(
     queue: &mut EventQueue<State>,
@@ -318,6 +378,7 @@ impl Drop for ScratchDir {
 mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::{UnixListener, UnixStream};
 
     #[test]
@@ -531,17 +592,68 @@ mod tests {
     #[test]
     fn a_capture_waiting_on_an_earlier_one_keeps_its_deadline() {
         let _serial = serial();
-        let _earlier = ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, socket) = fake_socket(Some(3), Answer::Write);
+        let (held, release) = (
+            std::sync::mpsc::channel::<()>(),
+            std::sync::mpsc::channel::<()>(),
+        );
+        let (held_tx, held_rx) = held;
+        let (release_tx, release_rx) = release;
+        let earlier = std::thread::spawn(move || {
+            let _earlier = ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        held_rx.recv().unwrap();
         let started = Instant::now();
-        let error = capture_display(&socket, Duration::from_millis(200)).unwrap_err();
+        let outcome = capture_display(&socket, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        release_tx.send(()).unwrap();
+        earlier.join().unwrap();
         assert_eq!(
-            error.to_string(),
+            outcome.unwrap_err().to_string(),
             "an earlier gamescope capture is still running"
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_full_backlog_fails_by_the_deadline() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("gamescope-0");
+        let listener = UnixListener::bind(&socket).unwrap();
+        // SAFETY: listen(2) on the bound listener's own descriptor.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        // Fill the backlog with connections nobody accepts.
+        let mut pending = Vec::new();
+        loop {
+            match connect_by(&socket, Instant::now()) {
+                Ok(stream) => pending.push(stream),
+                Err(error) => {
+                    assert_eq!(
+                        error.to_string(),
+                        "gamescope accepted no connection in time"
+                    );
+                    break;
+                }
+            }
+            assert!(pending.len() < 1024, "the backlog never filled");
+        }
+        assert!(socket.as_os_str().as_bytes().len() < 108);
+        let started = Instant::now();
+        let error = connect_by(&socket, started + Duration::from_millis(200)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            error.to_string(),
+            "gamescope accepted no connection in time"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(1),
+            "{elapsed:?}"
+        );
     }
 
     #[test]

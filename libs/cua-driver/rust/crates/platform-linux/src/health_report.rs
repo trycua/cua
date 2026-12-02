@@ -183,17 +183,12 @@ async fn check_screen_capture_capability() -> CheckEntry {
         // Tier order follows `routes::display_routes`: gamescope's own
         // capture comes first, then the KWin adapter, when the operator
         // switched it on, before the native tiers.
-        if let Some(entry) = gamescope_wayland_entry(
-            gamescope_session()
-                && crate::desktop::desktop().compositor()
-                    != Some(crate::desktop::Compositor::Injected),
-        ) {
-            return entry;
-        }
+        let gamescope = gamescope_session();
+        let desktop = crate::desktop::desktop();
         let kwin = tokio::task::spawn_blocking(kwin_switch)
             .await
             .unwrap_or(KwinSwitch::Off);
-        if let Some(entry) = kwin_capture_first(&kwin) {
+        if let Some(entry) = wayland_first_tier(gamescope, desktop, &kwin) {
             return entry;
         }
         let snap = tokio::task::spawn_blocking(probe_wayland_managers)
@@ -287,6 +282,20 @@ fn gamescope_session() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn gamescope_session() -> bool {
     false
+}
+
+/// The native Wayland verdict from the routes tried before the compositor
+/// probes, in `routes::display_routes` order: gamescope's own capture, then
+/// the KWin adapter. `None` leaves the verdict to the probes.
+fn wayland_first_tier(
+    gamescope: bool,
+    desktop: crate::desktop::Desktop,
+    kwin: &KwinSwitch,
+) -> Option<CheckEntry> {
+    // The nested cua-compositor may inherit gamescope's variable; its
+    // display routes skip gamescope.
+    let injected = desktop.compositor() == Some(crate::desktop::Compositor::Injected);
+    gamescope_wayland_entry(gamescope && !injected).or_else(|| kwin_capture_first(kwin))
 }
 
 /// The native Wayland verdict under gamescope, whose socket offers no
@@ -883,6 +892,25 @@ mod tests {
             entry.message
         );
         assert!(gamescope_wayland_entry(false).is_none());
+    }
+
+    #[test]
+    fn under_gamescope_native_wayland_reports_gamescope_before_kwin() {
+        use crate::desktop::{Compositor, Desktop};
+        let kwin = KwinSwitch::On(KwinEntry::Current);
+        let other = Desktop::Wayland(Compositor::Other);
+        let first = wayland_first_tier(true, other, &kwin).unwrap();
+        assert!(
+            first.message.contains("gamescope_control"),
+            "{}",
+            first.message
+        );
+
+        let injected = Desktop::Wayland(Compositor::Injected);
+        let nested = wayland_first_tier(true, injected, &kwin).unwrap();
+        assert_eq!(nested.message, kwin_capture_first(&kwin).unwrap().message);
+        assert!(wayland_first_tier(true, injected, &KwinSwitch::Off).is_none());
+        assert!(wayland_first_tier(false, other, &KwinSwitch::Off).is_none());
     }
 
     #[test]

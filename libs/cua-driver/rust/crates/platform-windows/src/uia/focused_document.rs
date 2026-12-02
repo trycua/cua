@@ -16,9 +16,12 @@ use std::sync::{
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
-    IUIAutomationElement, IUIAutomationTextPattern, SupportedTextSelection_Single,
+    IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, SupportedTextSelection_Single,
     TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
-    UIA_DocumentControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_BackgroundColorAttributeId, UIA_DocumentControlTypeId, UIA_FontNameAttributeId,
+    UIA_FontSizeAttributeId, UIA_FontWeightAttributeId, UIA_ForegroundColorAttributeId,
+    UIA_IsHiddenAttributeId, UIA_IsItalicAttributeId, UIA_StrikethroughStyleAttributeId,
+    UIA_TextPatternId, UIA_UnderlineStyleAttributeId, UIA_ValuePatternId, UIA_TEXTATTRIBUTE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, IsWindow, GA_ROOT,
@@ -83,9 +86,7 @@ fn try_type_focused_document_append_unbounded(
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationValuePattern,
-    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomationValuePattern};
 
     let thread_id = unsafe { GetCurrentThreadId() };
     let coinit = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -176,6 +177,11 @@ fn try_type_focused_document_append_unbounded(
             let selected = unsafe { selection.GetText(-1) }.ok()?.to_string();
             Some((prefix, selected))
         };
+        // SetValue rewrites the whole document as plain text, so a document
+        // that already holds mixed formatting or embedded objects would lose them.
+        if !initial_value.is_empty() && !document_is_uniform_plain_text(&uia, &text_pattern) {
+            return not_applicable("document_has_rich_content");
+        }
         let probed_selection = read_selection();
         let mapped = probed_selection
             .as_ref()
@@ -398,6 +404,41 @@ fn exact_foreground_target(target: HWND, expected_pid: Option<u32>) -> bool {
         && unsafe { GetForegroundWindow() } == target
         && crate::win32::windows::window_owner_pid(target.0 as usize as u64)
             .is_some_and(|pid| expected_pid.is_none_or(|expected| expected == pid))
+}
+
+const FORMATTING_ATTRIBUTES: [UIA_TEXTATTRIBUTE_ID; 9] = [
+    UIA_FontNameAttributeId,
+    UIA_FontSizeAttributeId,
+    UIA_FontWeightAttributeId,
+    UIA_IsItalicAttributeId,
+    UIA_UnderlineStyleAttributeId,
+    UIA_StrikethroughStyleAttributeId,
+    UIA_ForegroundColorAttributeId,
+    UIA_BackgroundColorAttributeId,
+    UIA_IsHiddenAttributeId,
+];
+
+fn document_is_uniform_plain_text(
+    uia: &IUIAutomation,
+    text_pattern: &IUIAutomationTextPattern,
+) -> bool {
+    let Ok(document) = (unsafe { text_pattern.DocumentRange() }) else {
+        return false;
+    };
+    let no_embedded_objects = unsafe { document.GetChildren() }
+        .and_then(|children| unsafe { children.Length() })
+        .is_ok_and(|count| count == 0);
+    if !no_embedded_objects {
+        return false;
+    }
+    let Ok(mixed) = (unsafe { uia.ReservedMixedAttributeValue() }) else {
+        return false;
+    };
+    FORMATTING_ATTRIBUTES.iter().all(|&attribute| {
+        unsafe { document.GetAttributeValue(attribute) }.is_ok_and(|value| {
+            windows::core::IUnknown::try_from(&value).map_or(true, |unknown| unknown != mixed)
+        })
+    })
 }
 
 fn focused_document_eligible(

@@ -43,8 +43,9 @@ impl Tool for TypeTextTool {
                 **Routing on Windows.** `element_token` selects a specific UIA element \
                 and writes its ValuePattern value. For no-element foreground typing, a \
                 separate capability-gated path can use the exact focused UIA Document \
-                when it is writable, has one selection, and is at most 1M characters; the \
-                text replaces that selection. \
+                when it is writable, has one selection, is at most 1M characters, and, \
+                unless empty, has no mixed formatting or embedded objects; the text \
+                replaces that selection. \
                 Eligibility depends on control capabilities and live focus, not app names. \
                 Chromium/Electron windows keep their existing boundary because a UIA \
                 value echo does not prove that the renderer accepted the text. The \

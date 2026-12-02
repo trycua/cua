@@ -23,6 +23,7 @@
 #include <kwin/workspace.h>
 
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusContext>
 #include <QDBusMessage>
 #include <QDBusServiceWatcher>
@@ -325,15 +326,17 @@ public slots:
             reply["error"] = QStringLiteral("the input gate is armed only over D-Bus");
             return toJson(reply);
         }
+        m_owner = watchCaller();
+        if (!m_owner) {
+            reply["error"] = QStringLiteral("the caller left the bus");
+            return toJson(reply);
+        }
         auto arm = std::make_unique<Arm>();
         arm->id = m_nextArm++;
         arm->target = target->internalId();
         arm->client = client;
         const quint64 id = arm->id;
         gate.arm = std::move(arm);
-        m_owner = std::make_unique<QDBusServiceWatcher>(message().service(),
-                                                        connection(),
-                                                        QDBusServiceWatcher::WatchForUnregistration);
         connect(m_owner.get(), &QDBusServiceWatcher::serviceUnregistered, this, [this, id] {
             if (gate.arm && gate.arm->id == id) {
                 gate.arm.reset();
@@ -368,9 +371,9 @@ public slots:
             reply["error"] = QStringLiteral("an input gate is armed");
         } else if (m_closer) {
             reply["error"] = QStringLiteral("another caller is unloading the helper");
+        } else if (!(m_closer = watchCaller())) {
+            reply["error"] = QStringLiteral("the caller left the bus");
         } else {
-            m_closer = std::make_unique<QDBusServiceWatcher>(
-                message().service(), connection(), QDBusServiceWatcher::WatchForUnregistration);
             connect(m_closer.get(), &QDBusServiceWatcher::serviceUnregistered, this, [this] {
                 if (m_closer) {
                     m_closer.release()->deleteLater();
@@ -396,6 +399,20 @@ private:
             dropOwner();
         }
         return toJson(reply);
+    }
+
+    // Watch for the caller's connection to close. The watch starts before the
+    // check, so a caller that leaves at any point is seen; `nullptr` when it
+    // has already left.
+    std::unique_ptr<QDBusServiceWatcher> watchCaller()
+    {
+        const auto caller = message().service();
+        auto watcher = std::make_unique<QDBusServiceWatcher>(
+            caller, connection(), QDBusServiceWatcher::WatchForUnregistration);
+        if (!connection().interface()->isServiceRegistered(caller)) {
+            return nullptr;
+        }
+        return watcher;
     }
 
     // The watcher may be the sender of the signal being handled.

@@ -84,8 +84,13 @@ if [ -x "$driver" ]; then
   export LIBEI_SOCKET="$XDG_RUNTIME_DIR/eis-0"
   for _ in $(seq 25); do [ -S "$LIBEI_SOCKET" ] && break; sleep 0.2; done
   python3 "$tests/driver_test.py" "$driver" "$events" 2>"$work/driver.err" || { status=1; tail -20 "$work/driver.err" >&2; }
-  # Off must leave KWin with nothing to start.
-  "$driver" kwin-capture off >/dev/null
+  # Off must unload a loaded helper and leave KWin with nothing to start.
+  helper_up "KWin did not load the helper again" \
+    "$qdbus" org.kde.KWin /Effects org.kde.kwin.Effects.loadEffect cua_kwin_target_helper
+  "$driver" kwin-capture off >/dev/null || { echo "kwin-capture off failed" >&2; status=1; }
+  if "$qdbus" org.cua.KWinTarget /org/cua/KWinTarget GetVersion >/dev/null 2>&1; then
+    echo "kwin-capture off left the helper loaded" >&2; status=1
+  fi
   if grep -q cua_kwin_target_helperEnabled "$HOME/.config/kwinrc"; then
     echo "kwin-capture off left the helper set to start with KWin" >&2; status=1
   fi

@@ -201,18 +201,25 @@ fn unload_closed(owner: String) -> anyhow::Result<()> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(tokio::time::timeout(CALL_TIMEOUT * 2, async move {
-                let connection = zbus::Connection::session().await?;
-                let helper = zbus::Proxy::new(&connection, owner.as_str(), PATH, IFACE).await?;
-                let raw: String = helper.call("CloseInput", &()).await?;
-                parse_close(&raw)?;
-                clear_autostart();
-                let effects =
-                    zbus::Proxy::new(&connection, KWIN_DEST, EFFECTS_PATH, EFFECTS_IFACE).await?;
-                effects.call::<_, _, ()>("unloadEffect", &(EFFECT,)).await?;
-                anyhow::Ok(())
-            }))
-            .map_err(|_| anyhow::anyhow!("KWin did not answer while unloading the helper"))?
+            .block_on(async move {
+                let unload = async {
+                    let connection = zbus::Connection::session().await?;
+                    let helper = zbus::Proxy::new(&connection, owner.as_str(), PATH, IFACE).await?;
+                    let raw: String = helper.call("CloseInput", &()).await?;
+                    parse_close(&raw)?;
+                    clear_autostart();
+                    let effects =
+                        zbus::Proxy::new(&connection, KWIN_DEST, EFFECTS_PATH, EFFECTS_IFACE)
+                            .await?;
+                    effects.call::<_, _, ()>("unloadEffect", &(EFFECT,)).await?;
+                    anyhow::Ok(())
+                };
+                tokio::time::timeout(CALL_TIMEOUT * 2, unload)
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("KWin did not answer while unloading the helper")
+                    })?
+            })
     })
     .join()
     .map_err(|_| anyhow::anyhow!("KWin helper unload thread panicked"))?

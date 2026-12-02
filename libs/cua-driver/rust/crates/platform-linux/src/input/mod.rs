@@ -4193,11 +4193,7 @@ fn restore_modifiers(conn: &RustConnection, latched: u8, locked: u8) -> Result<(
     if !use_xkb(conn)? {
         bail!("the X server no longer offers XKB");
     }
-    latch_lock_modifiers(conn, locked, locked, latched, latched)?;
-    // Wait for the server to take it: a call that fails mid-text drops this
-    // short-lived connection right after.
-    conn.get_input_focus()?.reply()?;
-    Ok(())
+    latch_lock_modifiers(conn, locked, locked, latched, latched)
 }
 
 impl Drop for ModifiersOff<'_> {
@@ -4261,7 +4257,7 @@ fn latch_lock_modifiers(
     locks: u8,
     affect_latches: u8,
     latches: u8,
-) -> Result<(), x11rb::errors::ConnectionError> {
+) -> Result<()> {
     use x11rb::connection::RequestConnection as _;
     use x11rb::protocol::xkb;
     let opcode = conn
@@ -4283,7 +4279,9 @@ fn latch_lock_modifiers(
     // modLatches: deviceSpec at 4..6, then affectModLocks, modLocks,
     // lockGroup, groupLock, affectModLatches, and modLatches at 11.
     bytes[11] = latches;
-    conn.send_request_without_reply(&[std::io::IoSlice::new(&bytes)], fds)?;
+    // Checked, so a server that refuses the change stops typing before any key.
+    conn.send_request_without_reply(&[std::io::IoSlice::new(&bytes)], fds)?
+        .check()?;
     Ok(())
 }
 

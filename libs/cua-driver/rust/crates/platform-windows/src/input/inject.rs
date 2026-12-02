@@ -147,6 +147,10 @@ pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
 }
 
 fn answers(window: HWND) -> bool {
+    answers_within(window, FOREGROUND_ANSWER_MS)
+}
+
+pub(crate) fn answers_within(window: HWND, timeout_ms: u32) -> bool {
     let sent = unsafe {
         SendMessageTimeoutW(
             window,
@@ -154,7 +158,7 @@ fn answers(window: HWND) -> bool {
             WPARAM(0),
             LPARAM(0),
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            FOREGROUND_ANSWER_MS,
+            timeout_ms,
             None,
         )
     };

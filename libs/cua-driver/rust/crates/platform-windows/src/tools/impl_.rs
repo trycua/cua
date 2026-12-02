@@ -254,6 +254,19 @@ pub(crate) async fn refuse_if_unanswered(
     is_enabled_refusal(read_is_enabled(pid, admitted).await?, false, pid, tool)
 }
 
+pub(crate) async fn refuse_if_window_unanswered(hwnd: u64, tool: &str) -> Option<ToolResult> {
+    let answered =
+        tokio::task::spawn_blocking(move || crate::input::keyboard::post_target_answers(hwnd))
+            .await
+            .unwrap_or(true);
+    (!answered).then(|| {
+        app_unresponsive_refusal(format!(
+            "Window {hwnd} did not answer within 2 s (its app is not responding), so the {tool} \
+             was refused and no input was sent. Retry once the app responds."
+        ))
+    })
+}
+
 async fn read_is_enabled(
     pid: u32,
     admitted: &Option<crate::uia::snapshot::RetainedElement>,
@@ -1743,5 +1756,132 @@ mod pid_window_target_tests {
             PidWindowTargetResolution::Ambiguous(windows)
                 if windows.iter().map(|window| window.window_id).collect::<Vec<_>>() == [7, 8]
         ));
+    }
+}
+
+#[cfg(test)]
+mod unanswered_window_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    use cua_driver_core::{protocol::ToolResult, tool::Tool};
+    use serde_json::{json, Value};
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
+        WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN, WS_POPUP,
+    };
+
+    use super::{HotkeyTool, PressKeyTool, ToolState, TypeTextTool};
+
+    const HANG: Duration = Duration::from_secs(10);
+
+    async fn timed(tool: &dyn Tool, args: Value) -> (ToolResult, Duration) {
+        let started = Instant::now();
+        let result = tool.invoke(args).await;
+        (result, started.elapsed())
+    }
+
+    fn wait_until(deadline: Duration, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() && started.elapsed() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_window_target_refuses_every_posted_key_route_and_receives_nothing() {
+        let keys = Arc::new(AtomicUsize::new(0));
+        let awake = Arc::new(AtomicBool::new(false));
+        let (hwnd_tx, hwnd_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let target = std::thread::spawn({
+            let (keys, awake) = (keys.clone(), awake.clone());
+            move || unsafe {
+                let instance = GetModuleHandleW(None).expect("module handle");
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    10,
+                    10,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .expect("create popup");
+                hwnd_tx.send(hwnd.0 as usize as u64).expect("send hwnd");
+                std::thread::sleep(HANG);
+                while stop_rx.try_recv().is_err() {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR) {
+                            keys.fetch_add(1, Ordering::SeqCst);
+                        }
+                        DispatchMessageW(&msg);
+                    }
+                    awake.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        let hwnd = hwnd_rx.recv().expect("target hwnd");
+        let state = ToolState::new(None);
+        let pid = std::process::id();
+
+        let hung = [
+            timed(
+                &PressKeyTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
+            )
+            .await,
+            timed(
+                &HotkeyTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "keys": ["ctrl", "s"] }),
+            )
+            .await,
+            timed(
+                &TypeTextTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "text": "hi" }),
+            )
+            .await,
+        ];
+        wait_until(HANG * 2, || awake.load(Ordering::SeqCst));
+        let received_while_hung = keys.load(Ordering::SeqCst);
+        let (answered, _) = timed(
+            &PressKeyTool { state },
+            json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
+        )
+        .await;
+        wait_until(Duration::from_secs(2), || keys.load(Ordering::SeqCst) > 0);
+        let received_after_wake = keys.load(Ordering::SeqCst);
+        let _ = stop_tx.send(());
+        target.join().expect("target thread");
+
+        for (result, elapsed) in &hung {
+            let structured = result.structured_content.as_ref().expect("refusal");
+            assert_eq!(structured["code"], "app_unresponsive", "{result:?}");
+            assert_eq!(structured["effect"], "refused", "{result:?}");
+            assert!(
+                elapsed < &Duration::from_secs(3),
+                "refused after {elapsed:?}"
+            );
+        }
+        assert_eq!(received_while_hung, 0, "a refused call posted input");
+        assert_ne!(answered.is_error, Some(true), "{answered:?}");
+        assert_eq!(received_after_wake, 1, "the awake target got one key");
     }
 }

@@ -243,6 +243,8 @@ pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
 
 const KEY_DELAY_MS: u64 = 4;
 
+const POST_TARGET_ANSWER_MS: u32 = 2000;
+
 /// If any UI thread under the target has a focused child window that's a
 /// descendant of `parent`, return that child. Otherwise `None`. Used to retarget
 /// `PostMessage(WM_CHAR/WM_KEYDOWN)` from the top-level frame to the actual
@@ -534,6 +536,14 @@ fn wait_for_target_pump(h: HWND) {
             )
         };
     }
+}
+
+pub fn post_target_answers(hwnd: u64) -> bool {
+    if crate::input::post_message_blocked_by_uipi(hwnd).is_some() {
+        return true;
+    }
+    let h = HWND(hwnd as *mut _);
+    crate::input::inject::answers_within(focused_descendant(h).unwrap_or(h), POST_TARGET_ANSWER_MS)
 }
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.

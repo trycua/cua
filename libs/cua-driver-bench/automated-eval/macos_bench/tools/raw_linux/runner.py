@@ -68,6 +68,12 @@ def _guarded_getattr(obj: Any, name: str, *default: Any) -> Any:
 
 RUNTIME_IMPORTS = {"gi.repository.Atspi"}
 
+# libatspi's D-Bus calls wait up to its timeouts (an app it has just seen gets the longer startup one). Every runner
+# is a fresh process, so every app on the bus counts as just seen, and one app that stopped answering stalled each
+# script's first walk for the full wait. Bound both so an unresponsive app costs under a second per call.
+ATSPI_TIMEOUT_MS = 800
+ATSPI_STARTUP_TIMEOUT_MS = 800
+
 
 def _guarded_import(
     name: str, globals_: Any = None, locals_: Any = None, fromlist: Any = (), level: int = 0
@@ -105,6 +111,7 @@ def run(source: str, image_dir: Path) -> dict[str, Any]:
 
     import raw  # the runtime opens X and AT-SPI only for a script that passed the lint
 
+    raw.Atspi.set_timeout(ATSPI_TIMEOUT_MS, ATSPI_STARTUP_TIMEOUT_MS)
     raw.STATE.image_dir = image_dir
     handle = raw.make()
     sys.modules["raw_runtime"] = handle

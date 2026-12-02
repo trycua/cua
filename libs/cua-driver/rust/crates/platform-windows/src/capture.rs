@@ -817,17 +817,21 @@ unsafe fn covers_its_monitor(hwnd: HWND, window_rect: windows::Win32::Foundation
         && crate::dxgi_duplication::rect_covers(window_rect, info.rcMonitor)
 }
 
-/// False for a layered window or one with a window region: the display shows
-/// whatever lies beneath its transparent or cut-away parts.
+/// False for a layered or DirectComposition (no redirection bitmap) window, or
+/// one with a window region: the display shows whatever lies beneath its
+/// transparent or cut-away parts.
 unsafe fn window_is_opaque(window: HWND) -> bool {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR};
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    };
 
     // RGN_ERROR is the only result for a window with no region set; an
     // empty region (NULLREGION) shows nothing of the window at all.
     let mut region = RECT::default();
-    GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0
+    let transparent_capable = WS_EX_LAYERED.0 | WS_EX_NOREDIRECTIONBITMAP.0;
+    GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & transparent_capable == 0
         && GetWindowRgnBox(window, &mut region) == RGN_ERROR
 }
 

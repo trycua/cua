@@ -40,6 +40,37 @@ fn uses_trusted_checkbox_fallback(product: BrowserProduct) -> bool {
 /// a new tab, past the previous 2 s limit.
 const SETUP_UI_UPDATE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// The whole of one `set_remote_debugging` run: opening the setup page, waiting
+/// for its checkbox and for each other step share this one budget, so the
+/// steps' own limits cannot add up (8 + 8 + 12 s). It stays well under the
+/// daemon's 30 s runtime shutdown timeout even with the rollback wait that an
+/// aborted setup then spends ([`SETUP_UI_UPDATE_TIMEOUT`]).
+const SETUP_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// One deadline shared by every wait in a setup run.
+#[derive(Clone, Copy)]
+struct SetupDeadline {
+    overall: Instant,
+}
+
+impl SetupDeadline {
+    fn start() -> Self {
+        Self {
+            overall: Instant::now() + SETUP_TOTAL_TIMEOUT,
+        }
+    }
+
+    /// The deadline for one step that may wait up to `cap`, never past the
+    /// shared deadline.
+    fn step(&self, cap: Duration) -> Instant {
+        step_deadline(self.overall, Instant::now(), cap)
+    }
+}
+
+fn step_deadline(overall: Instant, now: Instant, cap: Duration) -> Instant {
+    (now + cap).min(overall)
+}
+
 fn field_equals(node: &AXNode, expected: &str) -> bool {
     [
         node.title.as_deref(),
@@ -1541,6 +1572,7 @@ fn set_remote_debugging(
     descriptor: &'static BrowserSetupDescriptor,
     desired_enabled: bool,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
+    let budget = SetupDeadline::start();
     let initial = initial_setup_tree(pid, window_id, descriptor);
     let initial_checkbox = exact_setup_checkbox(&initial, descriptor);
     let mut handle = match initial_checkbox {
@@ -1589,7 +1621,7 @@ fn set_remote_debugging(
                     ),
                 ));
             }
-            let deadline = Instant::now() + SETUP_UI_UPDATE_TIMEOUT;
+            let deadline = budget.step(SETUP_UI_UPDATE_TIMEOUT);
             let (created, close_button) = loop {
                 let created = walk_tree(pid, Some(window_id), None);
                 match new_tab_close_button(&initial.nodes, &created, descriptor) {
@@ -1770,7 +1802,7 @@ fn set_remote_debugging(
             if confirmed || typed_in_background {
                 unsafe { CFRelease(omnibox as CFTypeRef) };
             } else {
-                let deadline = Instant::now() + SETUP_UI_UPDATE_TIMEOUT;
+                let deadline = budget.step(SETUP_UI_UPDATE_TIMEOUT);
                 let suggestion = loop {
                     let popup = walk_tree(pid, Some(window_id), None);
                     match exact_omnibox_suggestion(&popup.nodes, descriptor) {
@@ -1933,7 +1965,7 @@ fn set_remote_debugging(
         release_actionable_nodes(&initial.nodes);
     }
 
-    let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
+    let deadline = budget.step(EXISTING_PROFILE_SETUP_READY_TIMEOUT);
     loop {
         let mut tree = walk_tree(pid, Some(window_id), None);
         if super::platform::guarded_attach_active()
@@ -2192,6 +2224,41 @@ mod tests {
             SETUP_UI_UPDATE_TIMEOUT
                 <= cua_driver_core::browser::EXISTING_PROFILE_SETUP_READY_TIMEOUT
         );
+    }
+
+    #[test]
+    fn setup_steps_share_one_deadline_instead_of_adding_up() {
+        let now = Instant::now();
+        let overall = now + SETUP_TOTAL_TIMEOUT;
+        // Each step runs its full allowance while the budget lasts.
+        assert_eq!(
+            step_deadline(overall, now, SETUP_UI_UPDATE_TIMEOUT),
+            now + SETUP_UI_UPDATE_TIMEOUT
+        );
+        // Chaining the worst-case steps, each starting when the last one
+        // timed out, never passes the shared deadline.
+        let mut clock = now;
+        for cap in [
+            SETUP_UI_UPDATE_TIMEOUT,
+            SETUP_UI_UPDATE_TIMEOUT,
+            cua_driver_core::browser::EXISTING_PROFILE_SETUP_READY_TIMEOUT,
+        ] {
+            clock = step_deadline(overall, clock, cap);
+        }
+        assert_eq!(clock, overall);
+        // A step that starts after the budget is spent gets no time.
+        let late = overall + Duration::from_secs(1);
+        assert_eq!(
+            step_deadline(overall, late, SETUP_UI_UPDATE_TIMEOUT),
+            overall
+        );
+    }
+
+    #[test]
+    fn setup_budget_and_rollback_fit_inside_the_daemon_shutdown_timeout() {
+        // `rt.shutdown_timeout` in the daemon's serve loop is 30 s.
+        assert!(SETUP_TOTAL_TIMEOUT + SETUP_UI_UPDATE_TIMEOUT < Duration::from_secs(30));
+        assert!(SETUP_TOTAL_TIMEOUT >= SETUP_UI_UPDATE_TIMEOUT);
     }
 
     #[test]

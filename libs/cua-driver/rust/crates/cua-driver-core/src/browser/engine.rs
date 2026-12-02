@@ -950,11 +950,22 @@ impl BrowserEngine {
     async fn release_ended_grant(&self, grant: ExistingProfileGrant) {
         if let Some(request) = grant.setup_cleanup() {
             // The cleanup drives the browser's own UI synchronously for
-            // seconds; keep the runtime's other sockets and timers going.
-            let cleaned = crate::blocking::run_blocking_section(|| {
-                self.platform.cleanup_existing_profile_setup(request)
+            // seconds, so it runs on the blocking pool: that keeps the
+            // runtime's sockets and timers going on every runtime flavour,
+            // including current-thread ones. The debt is recorded inside the
+            // closure, so a caller cancelled while waiting still leaves a
+            // failed cleanup owed to the session end.
+            let platform = Arc::clone(&self.platform);
+            let grants = Arc::clone(&self.existing_profile_grants);
+            let owed = grant.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                let cleaned = platform.cleanup_existing_profile_setup(request);
+                if cleaned.is_err() {
+                    grants.owe_cleanup(owed);
+                }
             });
-            if cleaned.is_err() {
+            if task.await.is_err() {
+                // The cleanup panicked before it could report; it is still owed.
                 self.existing_profile_grants.owe_cleanup(grant.clone());
             }
         }
@@ -3339,6 +3350,149 @@ async fn live_title(conn: &Arc<CdpConnection>, cdp_target_id: &str, fallback: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A platform whose remote-debugging cleanup blocks the calling thread
+    /// for `delay` and then fails, as a stuck browser UI would.
+    struct SlowCleanupPlatform {
+        delay: std::time::Duration,
+        started: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl BrowserPlatform for SlowCleanupPlatform {
+        fn cleanup_existing_profile_setup(
+            &self,
+            _request: super::super::platform::ExistingProfileSetupRequest,
+        ) -> Result<bool, BrowserRefusal> {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            Err(BrowserRefusal::new(
+                BrowserRefusalCode::BrowserRequiresSetup,
+                "cleanup failed",
+            ))
+        }
+
+        async fn classify_browser(&self, _: i64) -> Result<BrowserClassification, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn native_window(&self, _: i64, _: u64) -> Result<NativeWindowInfo, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn is_only_exact_native_window(
+            &self,
+            _: i64,
+            _: u64,
+        ) -> Result<Option<bool>, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn discover_owned_endpoint(
+            &self,
+            _: i64,
+        ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn process_fingerprint(
+            &self,
+            _: i64,
+        ) -> Result<crate::browser::types::ProcessFingerprint, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn prepare_endpoint(
+            &self,
+            _: crate::browser::platform::PrepareRequest,
+        ) -> Result<crate::browser::platform::PrepareOutcome, BrowserRefusal> {
+            unreachable!()
+        }
+    }
+
+    fn engine_with_owed_cleanup(
+        delay: std::time::Duration,
+    ) -> (Arc<BrowserEngine>, Arc<SlowCleanupPlatform>) {
+        let platform = Arc::new(SlowCleanupPlatform {
+            delay,
+            started: Default::default(),
+        });
+        let engine = BrowserEngine::new(platform.clone());
+        let grant = engine.existing_profile_grants.mint(
+            "s",
+            None,
+            42,
+            9,
+            crate::browser::types::ProcessFingerprint {
+                pid: 42,
+                start_time: Some(7),
+                executable: Some("chrome".to_owned()),
+            },
+            "chromium".to_owned(),
+            crate::browser::types::BrowserProduct::GoogleChrome,
+            "ws://127.0.0.1:1/devtools/browser/x".to_owned(),
+            true,
+            None,
+        );
+        assert!(grant.setup_cleanup().is_some());
+        (engine, platform)
+    }
+
+    /// How long a 10 ms timer task takes to fire while a grant's cleanup
+    /// blocks its thread for 1.5 s.
+    async fn timer_latency_during_cleanup() -> std::time::Duration {
+        let (engine, platform) = engine_with_owed_cleanup(std::time::Duration::from_millis(1500));
+        let revoke = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.revoke_existing_profile_grant("s", None, 42).await }
+        });
+        while !platform.started.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let started = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let latency = started.elapsed();
+        revoke.await.unwrap();
+        // A failed cleanup stays owed to the session end.
+        assert_eq!(
+            engine
+                .existing_profile_grants
+                .end_session("s")
+                .owed_cleanups
+                .len(),
+            1
+        );
+        latency
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn ended_grant_cleanup_keeps_a_multi_thread_runtime_running() {
+        assert!(timer_latency_during_cleanup().await < std::time::Duration::from_millis(1000));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ended_grant_cleanup_keeps_a_current_thread_runtime_running() {
+        assert!(timer_latency_during_cleanup().await < std::time::Duration::from_millis(1000));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_release_still_owes_a_failed_cleanup() {
+        let (engine, platform) = engine_with_owed_cleanup(std::time::Duration::from_millis(300));
+        let revoke = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.revoke_existing_profile_grant("s", None, 42).await }
+        });
+        while !platform.started.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        revoke.abort();
+        let _ = revoke.await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert_eq!(
+            engine
+                .existing_profile_grants
+                .end_session("s")
+                .owed_cleanups
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn reply_depth_refusals_take_the_bounded_dom_fallback() {

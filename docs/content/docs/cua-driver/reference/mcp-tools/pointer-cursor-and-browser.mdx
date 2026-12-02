@@ -23,7 +23,8 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`set_agent_cursor_enabled`](#set_agent_cursor_enabled) | Show or hide the agent cursor owned by a session. | macOS, Linux, Windows |
 | [`set_agent_cursor_motion`](#set_agent_cursor_motion) | Configure the movement style, timing, effects and visibility timing for a session cursor. | macOS, Linux, Windows |
 | [`set_agent_cursor_theme`](#set_agent_cursor_theme) | Select an already-installed cursor theme for a session. | macOS, Linux, Windows |
-| [`get_agent_cursor_state`](#get_agent_cursor_state) | Return the session cursor's theme, semantic playback, position, visibility, and motion. | macOS, Linux, Windows |
+| [`set_agent_cursor_badge`](#set_agent_cursor_badge) | Show or hide the session label text beneath a session's cursor. | macOS, Linux, Windows |
+| [`get_agent_cursor_state`](#get_agent_cursor_state) | Return the session cursor's theme, semantic playback, position, visibility, motion, and badge settings. | macOS, Linux, Windows |
 | [`page`](#page) | Read-only legacy browser compatibility tool: read a page's text or query its DOM. | macOS, Linux, Windows |
 | [`get_browser_state`](#get_browser_state) | Read-only browser inspection. | macOS, Linux, Windows |
 | [`browser_prepare`](#browser_prepare) | Attach the browser tools to a browser. | macOS, Linux, Windows |
@@ -172,7 +173,7 @@ Electron/Chromium windows drop background wheel events: there a background scrol
 | <span id="scroll--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Default "background": no fronting or focus steal. "foreground": briefly front the window, act, restore the prior app; last resort when background did not land. |
 | <span id="scroll--macos--pid"></span>`pid` | `integer` |  | Target process ID. Required unless scope is "desktop" or element_token is supplied. |
 | <span id="scroll--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result. |
-| <span id="scroll--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "desktop" with x,y and no pid/window_id uses get_desktop_state coordinates. |
+| <span id="scroll--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "desktop" with x,y and no pid/window_id uses get_desktop_state coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode "background" (omit delivery_mode or pass "foreground"). |
 | <span id="scroll--macos--window_id"></span>`window_id` | `integer` |  | Window ID. Required with x/y; optional with element_token. |
 | <span id="scroll--macos--x"></span>`x` | `number` |  | Window-local screenshot X (get_window_state PNG). With y, wheel-scrolls at that point; needs window_id. |
 | <span id="scroll--macos--y"></span>`y` | `number` |  | Window-local screenshot Y. |
@@ -191,7 +192,7 @@ Scroll the target pid's focused region via XSendEvent Button4/5. direction requi
 | <span id="scroll--linux--cursor_id"></span>`cursor_id` | `string` |  | Optional multi-cursor instance id. Default: 'default'. |
 | <span id="scroll--linux--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus: Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window; a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface. |
 | <span id="scroll--linux--pid"></span>`pid` | `integer` |  | Target process ID. Required unless scope is "desktop" or element_token is supplied (the token carries the pid). |
-| <span id="scroll--linux--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | Use "desktop" with x,y and no pid/window_id for get_desktop_state screen coordinates. Default "window". |
+| <span id="scroll--linux--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | Use "desktop" with x,y and no pid/window_id for get_desktop_state screen coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode "background" (omit delivery_mode or pass "foreground"). Default "window". |
 | <span id="scroll--linux--window_id"></span>`window_id` | `integer` |  | Window id from list_windows. Required with x/y; optional with element_token (the token carries it). |
 | <span id="scroll--linux--x"></span>`x` | `number` |  | Window-local screenshot-pixel X of the scroll target. Pass with y and without element_token. |
 | <span id="scroll--linux--y"></span>`y` | `number` |  | Window-local screenshot-pixel Y of the scroll target. Pass with x and without element_token. |
@@ -214,7 +215,7 @@ Note: `element_token` is accepted for cross-platform parity but currently no-op 
 | <span id="scroll--windows--amount"></span>`amount` | `integer` |  | Number of scroll ticks. Default 3. Range: 1 to 50. |
 | <span id="scroll--windows--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Input delivery mode. 'background' (default) never swaps foreground: it routes through UIA Invoke / PostMessage and the window is never raised. For targets whose input stack silently drops posted events (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators) the tool returns a structured background_unavailable error rather than fronting. 'foreground' is the explicit escalation: a brief SetForegroundWindow swap + SendInput, restoring the prior foreground afterward. IMPORTANT: 'background' is not a hint to weigh; it is the mandatory first attempt. Do NOT pass 'foreground' preemptively because a target 'looks like' GTK/Chromium/Electron; the DRIVER decides when background is impossible and tells you so via a background_unavailable error (or a verified no-op). Only THEN re-issue the same action with 'foreground'. The lists above are the driver's detectors, not a checklist for you to front on a guess: fronting up-front needlessly steals the user's focus and is a bug, not a shortcut. Matches the macOS delivery_mode surface. |
 | <span id="scroll--windows--pid"></span>`pid` | `integer` |  | Target process ID for window scope. Optional with element_token (the token carries the pid). Omit with scope=desktop for screen-absolute coordinates from get_desktop_state. |
-| <span id="scroll--windows--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | Use "desktop" with x,y and no pid/window_id for screen-absolute coordinates from get_desktop_state. Default "window". |
+| <span id="scroll--windows--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | Use "desktop" with x,y and no pid/window_id for screen-absolute coordinates from get_desktop_state; it always uses the real pointer, so it refuses an explicit delivery_mode "background" (omit delivery_mode or pass "foreground"). Default "window". |
 | <span id="scroll--windows--window_id"></span>`window_id` | `integer` |  | HWND of the target window. Omit when element_token is supplied; otherwise auto-resolves the pid's first visible window. |
 | <span id="scroll--windows--x"></span>`x` | `number` |  | With pid/window_id: window-local screenshot X used to target a nested scroll surface in foreground mode. Without pid/window_id: screen-absolute X for desktop scope. Must be paired with y. |
 | <span id="scroll--windows--y"></span>`y` | `number` |  | With pid/window_id: window-local screenshot Y used to target a nested scroll surface in foreground mode. Without pid/window_id: screen-absolute Y for desktop scope. Must be paired with x. |
@@ -460,9 +461,26 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 {"session":"<session>","theme_id":"<theme_id>"}
 ```
 
+### `set_agent_cursor_badge`
+
+Show or hide the session label text beneath a session's cursor.
+
+Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="set_agent_cursor_badge--session"></span>`session` | `string` | required | Public label of the session that owns the cursor. |
+| <span id="set_agent_cursor_badge--show_session_label"></span>`show_session_label` | `boolean` | required | `false` hides the session label text beneath the cursor, including its initial and hover reveals; `true` shows it again with a fresh reveal. The cursor and its delivery and target chips still show. The session's name is unchanged. |
+
+**Example arguments**
+
+```json
+{"session":"<session>","show_session_label":false}
+```
+
 ### `get_agent_cursor_state`
 
-Return the session cursor's theme, semantic playback, position, visibility, and motion.
+Return the session cursor's theme, semantic playback, position, visibility, motion, and badge settings.
 
 Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
@@ -486,7 +504,7 @@ Read-only legacy browser compatibility tool: read a page's text or query its DOM
 
 Actions:
 - get_text: Extract visible text from the page. On macOS, structuredContent.source identifies javascript, cdp, or ax_fallback; a successful AX fallback preserves the triggering error and truncation state in structuredContent.
-- query_dom: Find elements matching a CSS selector, with the same macOS fallback metadata contract as get_text.
+- query_dom: Find elements matching a CSS selector, with the same macOS fallback metadata contract as get_text. The macOS AX fallback applies only `*` (or a blank selector) and bare tag selectors and refuses any other selector instead of returning every element.
 
 Effect: mutating. Platforms: macOS, Linux, Windows.
 

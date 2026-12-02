@@ -44,7 +44,6 @@ mod page;
 mod pixel_route;
 pub(crate) mod px_frame;
 mod set_config;
-mod type_text_chars;
 mod zoom;
 
 use cua_driver_core::{
@@ -518,18 +517,24 @@ impl BackgroundMutationLease {
         element_ptr: Option<usize>,
         action: cua_driver_core::background_input::BackgroundAction,
     ) -> Result<(), cua_driver_core::protocol::ToolResult> {
-        decide_background_window_action(self.pid, window_id, element_ptr, action).await
+        decide_background_window_action(self.pid, window_id, element_ptr, action, false)
+            .await
+            .map(|_| ())
     }
 }
 
+/// Decides one background action; `Ok(true)` when it runs under a lock because
+/// the caller passed `locked_input`.
 async fn decide_background_window_action(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
+    locked_input: bool,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::background_input::{
-        BackgroundInputDecision, ElementAncestry, ExactWindowTarget,
+        decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
+        ExactWindowTarget,
     };
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
@@ -556,13 +561,15 @@ async fn decide_background_window_action(
             )));
         }
     };
-    match decide_with_open_menu(
-        ExactWindowTarget { pid, window_id },
-        &facts,
-        action,
-        menu_open,
-    ) {
-        BackgroundInputDecision::Execute { .. } => Ok(()),
+    let target = ExactWindowTarget { pid, window_id };
+    let under_lock = locked_input && facts.screen_locked;
+    let decision = if under_lock {
+        decide_background_input_under_lock(target, &facts, action)
+    } else {
+        decide_with_open_menu(target, &facts, action, menu_open)
+    };
+    match decision {
+        BackgroundInputDecision::Execute { .. } => Ok(under_lock),
         BackgroundInputDecision::Refuse(refusal) => {
             Err(background_refusal_result(pid, window_id, &refusal))
         }
@@ -751,6 +758,68 @@ pub(crate) async fn gate_background_window_action(
     lease.gate_again(window_id, element_ptr, action).await?;
     Ok(lease)
 }
+
+/// [`gate_background_window_action`] for pid-routed keys. With `locked_input`
+/// a locked session lets them through; the returned flag says it was locked,
+/// so the caller skips the key-window records the lock leaves unconfirmable.
+pub(crate) async fn gate_background_keys(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+) -> Result<(BackgroundMutationLease, bool), cua_driver_core::protocol::ToolResult> {
+    let lease = acquire_background_mutation(pid).await;
+    let under_lock =
+        decide_background_window_action(pid, window_id, element_ptr, action, locked_input).await?;
+    Ok((lease, under_lock))
+}
+
+/// Schema of the `locked_input` argument of the keyboard tools.
+pub(crate) fn locked_input_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "boolean",
+        "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses."
+    })
+}
+
+/// Under `locked_input`: the session is still locked and `window_id` is still
+/// its pid's sole on-screen window, as the gate found it. Checked before every
+/// key goes out, since a window can open or the Mac unlock mid-call.
+pub(crate) fn locked_keys_may_send(pid: i32, window_id: u32) -> bool {
+    crate::session::screen_locked()
+        && crate::ax::exact_target::locked_on_screen_siblings(
+            window_id,
+            crate::windows::pid_on_screen_windows_any_layer(pid),
+        ) == Some(0)
+}
+
+/// Stops `locked_input` keys that [`locked_keys_may_send`] no longer allows.
+pub(crate) const LOCKED_KEYS_STOPPED: &str = "the screen unlocked, or another window of the app \
+     came on screen, so no more keys were sent. Check a window screenshot, then retry \
+     (without locked_input once unlocked)";
+
+/// Refuses an `x`,`y` target under `locked_input`: the focus click is pointer
+/// input, which the lock leaves blind.
+pub(crate) fn locked_pixel_refusal(
+    pid: i32,
+    window_id: u32,
+) -> cua_driver_core::protocol::ToolResult {
+    background_refusal_result(
+        pid,
+        window_id,
+        &cua_driver_core::background_input::BackgroundRefusal {
+            code: cua_driver_core::background_input::refusal_codes::SCREEN_LOCKED,
+            reason: "locked_input cannot focus by x,y: the focus click is pointer input, \
+                     which the lock leaves blind. Address the window alone"
+                .to_owned(),
+            advice: None,
+        },
+    )
+}
+
+/// Marks a keyboard result sent under a lock: unverified, nothing could be read.
+pub(crate) const UNDER_LOCK_NOTE: &str = " Sent while the screen is locked: the keys went to the app's key window as it was before the lock, and nothing could confirm them; check a window screenshot.";
 
 pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationLease {
     BackgroundMutationLease {
@@ -1068,6 +1137,7 @@ pub fn load_driver_config() -> DriverConfig {
             cfg.max_image_dimension = v32;
         }
     }
+    cua_driver_core::walk_defaults::load_active(get_window_state::WALK_LIMITS);
     cfg
 }
 
@@ -1514,6 +1584,9 @@ pub fn register_all(
     registry.register(Box::new(cursor_tools::SetAgentCursorThemeTool::new(
         state.clone(),
     )));
+    registry.register(Box::new(cursor_tools::SetAgentCursorBadgeTool::new(
+        state.clone(),
+    )));
     registry.register(Box::new(cursor_tools::GetAgentCursorStateTool::new(
         state.clone(),
     )));
@@ -1537,15 +1610,6 @@ pub fn register_all(
     registry.register(Box::new(zoom::ZoomTool {
         state: state.clone(),
     }));
-    // `type_text_chars` is intentionally NOT registered — Swift treats it as
-    // a deprecated alias for `type_text` resolved at invoke time in
-    // mcp-server's `ToolRegistry::invoke`. Keeping it out of the registry
-    // means it doesn't show up in `tools/list` either, matching Swift's
-    // ToolRegistry.swift (`type_text_chars` not in `handlers`) and the
-    // platform-windows::build_registry which uses the same convention.
-    // Touch the struct so it stays in this crate for the alias resolver.
-    let _: &type_text_chars::TypeTextCharsTool =
-        &type_text_chars::TypeTextCharsTool::new(state.clone());
     // Cross-platform `page` tool definition lives in mcp-server; macOS plugs in
     // its Apple-Events / CDP / AX-tree backend here.
     registry.register(Box::new(cua_driver_core::page::PageTool::new(Arc::new(
@@ -1592,6 +1656,7 @@ mod open_menu_refusal_tests {
             competing_keyboard_destinations: 0,
             element,
             screen_locked,
+            locked_on_screen_siblings: None,
         }
     }
 
@@ -1755,11 +1820,6 @@ mod security_prompt_target_tests {
                 "type_text",
                 Box::new(type_text::TypeTextTool::new(state.clone())),
                 serde_json::json!({"pid": pid, "window_id": 1, "text": "x"}),
-            ),
-            (
-                "type_text_chars",
-                Box::new(type_text_chars::TypeTextCharsTool::new(state.clone())),
-                serde_json::json!({"pid": pid, "text": "x"}),
             ),
             (
                 "press_key",

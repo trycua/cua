@@ -72,6 +72,7 @@ impl Tool for TypeTextTool {
                     "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id to type into the current foreground application."},
                     "pid":{"type":"integer","description":"Target process ID."},
                     "text":{"type":"string","description":"Text to insert at the focused element's cursor."},
+                    "literal":{"type":"boolean","description":"Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped."},
                     "window_id":{"type":"integer","description":"HWND of the target window. Omit when element_token is supplied (the token carries it)."},
                     "element_token":{"type":"string","pattern":"^s[0-9a-f]{8}:[0-9]+$","description":"Opaque element handle from get_window_state. When supplied, type_text writes through UIA ValuePattern and reads that exact element back by handle. The shared ActionResult is confirmed only when the complete expected value is synchronously visible. If SetValue succeeds but read-back is stale or unavailable, the result is unverifiable with no escalation; take a fresh snapshot before retrying because deferred providers may publish only after this call returns."},
                     "x":{"type":"number","description":"Window-local screenshot-pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the UIA/WM_CHAR path can't reach. Read straight off the get_window_state PNG, same convention as click."},
@@ -96,9 +97,8 @@ impl Tool for TypeTextTool {
                 Ok(input) => input,
                 Err(result) => return result,
             };
-            let text =
-                cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&input.text)
-                    .into_owned();
+            let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
+                .into_owned();
             let hwnd = match crate::input::mouse::foreground_window() {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
@@ -139,8 +139,8 @@ impl Tool for TypeTextTool {
         // invocation tags into the text param (see text_sanitize docs).
         // Returns Cow::Borrowed on the no-match fast path so the common
         // case is allocation-free.
-        let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
-            .into_owned();
+        let text =
+            cua_driver_core::text_sanitize::strip_unless_literal(&text_raw, &args).into_owned();
         let raw_pid = match args.require_i64("pid") {
             Ok(v) => v,
             Err(e) => return e,
@@ -269,11 +269,19 @@ impl Tool for TypeTextTool {
             crate::terminal::TypeTextPolicy::Supported => {}
         }
 
+        // A renderer ValuePattern write changes the value without supplying the
+        // InputEvent payload that event-driven editors consume. Refuse before
+        // SetValue; explicit set_value and foreground input remain separate.
+        //
         // Refuse known background drops before the final WM_CHAR path. WPF is
         // conditional: indexed text still has a working UIA ValuePattern route,
         // while unindexed text would be posted to the top-level and disappear.
         if delivery.is_background()
-            && (crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
+            && ((admitted
+                .as_ref()
+                .is_some_and(|element| element.in_web_content)
+                && crate::input::has_chromium_descendant(hwnd))
+                || crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
                 || (elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd)))
         {
             return crate::input::delivery::background_unavailable_error(
@@ -711,6 +719,9 @@ fn focused_document_tool_result(
 
     match outcome {
         FocusedDocumentTypeOutcome::NotApplicable => None,
+        FocusedDocumentTypeOutcome::Unanswered => Some(ToolResult::error(
+            "The target did not answer UI Automation in time; nothing was written and no keys were sent. Retry when the app responds.",
+        )),
         FocusedDocumentTypeOutcome::Confirmed => Some(
             ToolResult::text(format!(
                 "Wrote and verified {text_len} character(s) in the focused Document; caret is at the document end."
@@ -771,6 +782,10 @@ mod focused_document_result_tests {
         let confirmed = normalize(confirmed);
         assert_eq!(confirmed.route, ActionRoute::Accessibility);
         assert_eq!(confirmed.effect, ActionEffect::Confirmed);
+
+        let unanswered = focused_document_tool_result(FocusedDocumentTypeOutcome::Unanswered, 12)
+            .expect("unanswered focused-document output");
+        assert_eq!(unanswered.is_error, Some(true));
 
         let unknown = focused_document_tool_result(
             FocusedDocumentTypeOutcome::Unknown("value read-back failed"),

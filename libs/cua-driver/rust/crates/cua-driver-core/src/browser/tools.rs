@@ -16,13 +16,13 @@ use serde_json::{json, Value};
 
 use crate::action_record::{
     effect_from_value_readback, ActionEffect, ActionEscalation, ActionEvidence,
-    ActionExecutionRecord, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind,
-    RequestedDelivery,
+    ActionExecutionRecord, ActualDelivery, EscalationKind, EvidenceKind,
 };
 use crate::protocol::{Content, ToolResult};
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef, ToolRegistry};
 use crate::tool_args::ArgsExt;
 
+use super::action_outcome::BrowserAction;
 use super::cdp_ws::CdpConnection;
 use super::download::BrowserDownloadTool;
 use super::engine::{BrowserEngine, BrowserTabScreenshot, DIALOG_SUBSCRIPTION_TIMEOUT};
@@ -173,15 +173,10 @@ async fn observe_dom_click(
 
 fn click_readback_action_record(
     observation: &DomClickObservation,
-    transport: ActionTransport,
+    action: BrowserAction,
     delivery: ActualDelivery,
 ) -> ActionExecutionRecord {
-    let mut builder = ActionExecutionRecord::builder(
-        observation.effect,
-        transport,
-        RequestedDelivery::NotApplicable,
-    )
-    .actual_delivery(delivery);
+    let mut builder = action.record(observation.effect).actual_delivery(delivery);
     if observation.readback_available {
         builder = builder.evidence(ActionEvidence {
             kind: EvidenceKind::BrowserReadback,
@@ -1435,65 +1430,66 @@ impl Tool for BrowserClickTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let action = BrowserAction::pointer(&args);
+        action.finish(self.run(args, action).await)
+    }
+}
+
+impl BrowserClickTool {
+    async fn run(&self, args: Value, action: BrowserAction) -> Result<ToolResult, BrowserRefusal> {
         let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id"))
         {
             (Ok(t), Ok(tab)) => (t, tab),
-            (Err(e), _) | (_, Err(e)) => return e,
+            (Err(e), _) | (_, Err(e)) => return Ok(e),
         };
         let session = match require_explicit_session(&args) {
             Ok(s) => s,
-            Err(e) => return e,
+            Err(e) => return Ok(e),
         };
         let route = args
             .opt_str("input_route")
             .unwrap_or_else(|| "trusted".into());
         if route != "trusted" && route != "dom_event" {
-            return ToolResult::error(format!(
+            return Ok(ToolResult::error(format!(
                 "input_route must be \"trusted\" or \"dom_event\", got {route:?}"
-            ));
+            )));
         }
         let ext_ref = args.opt_str("ref");
         let coords = match (args.opt_f64("x"), args.opt_f64("y")) {
             (Some(x), Some(y)) => Some((x, y)),
             (None, None) => None,
-            _ => return ToolResult::error("pass both x and y, or neither"),
+            _ => return Ok(ToolResult::error("pass both x and y, or neither")),
         };
         if ext_ref.is_none() && coords.is_none() {
-            return ToolResult::error("browser_click needs a ref or x/y coordinates");
+            return Ok(ToolResult::error(
+                "browser_click needs a ref or x/y coordinates",
+            ));
         }
         if route == "dom_event" && ext_ref.is_none() {
-            return ToolResult::error("input_route=dom_event requires a ref");
+            return Ok(ToolResult::error("input_route=dom_event requires a ref"));
         }
         let foreground = match parse_delivery_mode(&args) {
             Ok(f) => f,
-            Err(e) => return ToolResult::error(e),
+            Err(e) => return Ok(ToolResult::error(e)),
         };
 
         // Resolve the ref BEFORE revalidation? No — revalidate first so a
         // stale binding refuses before we touch the page at all.
-        let _mutation = match self
+        let _mutation = self
             .engine
             .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
+            .await?;
+        let validated = self
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(v) => v,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
+            .await?;
         if route == "trusted" && !foreground && validated.record.cdp_window_id.is_some() {
             if let Some(limitation) = self
                 .engine
                 .platform
                 .standalone_trusted_input_background_limitation()
             {
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserInputTrustUnavailable,
                     format!(
                         "{limitation}; use input_route=\"dom_event\" with a ref for a synthetic full-background click, or delivery_mode=\"foreground\" to accept that the browser window may activate"
@@ -1506,8 +1502,7 @@ impl Tool for BrowserClickTool {
                     "alternative_requires_ref": true,
                     "alternative_delivery_mode": "foreground",
                     "trusted_delivery_attempted": false,
-                }))
-                .to_tool_result();
+                })));
             }
         }
 
@@ -1522,37 +1517,31 @@ impl Tool for BrowserClickTool {
             } else {
                 "resolve it with browser_dialog before clicking"
             };
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserActionUnavailable,
                 format!(
                     "a {} dialog is already open on the exact tab; {remedy}",
                     open.kind
                 ),
             )
-            .with_detail(json!({ "dialog": dialog_block(&open) }))
-            .to_tool_result();
+            .with_detail(json!({ "dialog": dialog_block(&open) })));
         }
 
         // Ref path: re-prove the ref's frame/document identity and get
         // the session (tab or contained OOPIF child) its node lives in.
         let (backend_node_id, frame_kind, cdp_session) = match &ext_ref {
             Some(r) => {
-                let entry = match self
+                let entry = self
                     .engine
                     .store
-                    .resolve_ref(&session, &target_id, &tab_id, r)
-                {
-                    Ok(entry) => entry,
-                    Err(refusal) => return refusal.to_tool_result(),
-                };
+                    .resolve_ref(&session, &target_id, &tab_id, r)?;
                 if entry.semantic && !entry.actions.contains(&BrowserActionKind::Click) {
-                    return BrowserRefusal::new(
+                    return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserActionUnavailable,
                         format!("semantic ref {r} does not declare the click action"),
-                    )
-                    .to_tool_result();
+                    ));
                 }
-                let frame_session = match self
+                let frame_session = self
                     .engine
                     .frame_session_for_mutation(
                         &session,
@@ -1561,11 +1550,7 @@ impl Tool for BrowserClickTool {
                         &validated,
                         &entry.frame,
                     )
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(refusal) => return refusal.to_tool_result(),
-                };
+                    .await?;
                 (
                     Some(entry.backend_node_id),
                     Some(entry.frame.kind.as_str()),
@@ -1592,11 +1577,10 @@ impl Tool for BrowserClickTool {
             {
                 Ok(v) => v,
                 Err(_) => {
-                    return BrowserRefusal::new(
+                    return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserRefStale,
                         "the ref's node no longer resolves in the live page",
-                    )
-                    .to_tool_result()
+                    ))
                 }
             };
             let object_id = match resolved
@@ -1606,11 +1590,10 @@ impl Tool for BrowserClickTool {
             {
                 Some(o) => o.to_owned(),
                 None => {
-                    return BrowserRefusal::new(
+                    return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserRefStale,
                         "the ref's node has no live object in the page",
-                    )
-                    .to_tool_result()
+                    ))
                 }
             };
             // Cursor feedback is best-effort and visual-only. A missing box
@@ -1687,10 +1670,10 @@ impl Tool for BrowserClickTool {
                     };
                     let action_record = click_readback_action_record(
                         &observation,
-                        ActionTransport::BrowserCdpRuntimeFunction,
+                        action,
                         ActualDelivery::Background,
                     );
-                    ToolResult::text(text).with_action_record(action_record)
+                    Ok(ToolResult::text(text).with_action_record(action_record))
                 }
                 (Ok(_), Some(open)) => {
                     let text = format!(
@@ -1702,32 +1685,27 @@ impl Tool for BrowserClickTool {
                         dialog_capability_id(open.generation)
                     );
                     // The dialog blocks the renderer, so no readback can run.
-                    ToolResult::text(text).with_structured(json!({
-                        "status": "ok",
-                        "effect": "unverifiable",
-                        "route": "dom_event",
-                        "target_id": target_id,
-                        "tab_id": tab_id,
-                        "ref": ext_ref,
-                        "frame": frame_kind,
-                        "dialog": dialog_block(&open),
-                        "escalation": {
-                            "recommended": "page",
-                            "reason": "the click opened a page-owned JavaScript dialog; resolve it with browser_dialog, then refresh page state",
-                        },
-                    }))
+                    Ok(ToolResult::text(text)
+                        .with_structured(json!({
+                            "status": "ok",
+                            "effect": "unverifiable",
+                            "route": "dom_event",
+                            "target_id": target_id,
+                            "tab_id": tab_id,
+                            "ref": ext_ref,
+                            "frame": frame_kind,
+                            "dialog": dialog_block(&open),
+                        }))
+                        .with_action_record(action.opened_dialog(ActualDelivery::Background)))
                 }
-                (Err(e), _) => ToolResult::error(format!("DOM click failed: {e}")),
+                (Err(e), _) => Ok(ToolResult::error(format!("DOM click failed: {e}"))),
             };
         }
 
         // Trusted route: resolve a click point, then Input.dispatchMouseEvent.
         // A ref's point must hit-test to the ref, or the event lands elsewhere.
         let (x, y) = match (backend_node_id, coords) {
-            (Some(backend), _) => match trusted_ref_point(conn, cdp, backend).await {
-                Ok(point) => point,
-                Err(refusal) => return refusal.to_tool_result(),
-            },
+            (Some(backend), _) => trusted_ref_point(conn, cdp, backend).await?,
             (None, Some(pt)) => pt,
             (None, None) => unreachable!("validated above"),
         };
@@ -1779,20 +1757,17 @@ impl Tool for BrowserClickTool {
             )
             .await
         {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!(
                     "the target tab could not enter CDP focus emulation for trusted input: {error}"
                 ),
-            )
-            .to_tool_result();
+            ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         if let Some(backend) = backend_node_id {
             if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
-                return refuse_in_focus_emulation(conn, cdp, refusal)
-                    .await
-                    .to_tool_result();
+                return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
             }
         }
 
@@ -1843,25 +1818,28 @@ impl Tool for BrowserClickTool {
         if let Some(error) = delivery_error {
             // Trusted input is the contract; we never silently fall back to
             // synthetic events. Focus emulation has already been unwound.
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!(
                     "trusted Input route failed ({error}) — re-run with \
                      input_route=\"dom_event\" to explicitly request a synthetic click"
                 ),
-            )
-            .to_tool_result();
+            ));
         }
         if let Some(error) = cleanup_error {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!(
                     "trusted click was acknowledged but CDP focus emulation could not be restored ({error}); delivery is unknown and must not be retried automatically"
                 ),
             )
-            .with_detail(json!({ "delivery": "unknown", "retryable": false }))
-            .to_tool_result();
+            .with_detail(json!({ "delivery": "unknown", "retryable": false })));
         }
+        let delivery = if foreground {
+            ActualDelivery::Foreground
+        } else {
+            ActualDelivery::Background
+        };
         let mut structured = json!({
             "status": "ok",
             "route": "trusted",
@@ -1876,7 +1854,13 @@ impl Tool for BrowserClickTool {
         let Some(open) = opened else {
             let text = format!("clicked ({x:.0}, {y:.0}) in {tab_id}");
             if !ref_targeted {
-                return ToolResult::text(text).with_structured(structured);
+                let action_record = action
+                    .unverifiable(delivery)
+                    .build()
+                    .expect("a coordinate click record satisfies the stable contract");
+                return Ok(ToolResult::text(text)
+                    .with_structured(structured)
+                    .with_action_record(action_record));
             }
             let observation = match readback_object.as_deref() {
                 Some(object_id) => observe_dom_click(conn, cdp, object_id, before).await,
@@ -1900,26 +1884,13 @@ impl Tool for BrowserClickTool {
                      was unavailable. Refresh page state and verify the expected postcondition"
                 ),
             };
-            let delivery = if foreground {
-                ActualDelivery::Foreground
-            } else {
-                ActualDelivery::Background
-            };
-            let action_record = click_readback_action_record(
-                &observation,
-                ActionTransport::BrowserCdpInputMouse,
-                delivery,
-            );
-            return ToolResult::text(text)
+            let action_record = click_readback_action_record(&observation, action, delivery);
+            return Ok(ToolResult::text(text)
                 .with_structured(structured)
-                .with_action_record(action_record);
+                .with_action_record(action_record));
         };
         structured["dialog"] = dialog_block(&open);
-        structured["escalation"] = json!({
-            "recommended": "page",
-            "reason": "the click opened a page-owned JavaScript dialog; resolve it with browser_dialog, then refresh page state",
-        });
-        ToolResult::text(format!(
+        Ok(ToolResult::text(format!(
             "clicked ({x:.0}, {y:.0}) in {tab_id}; its handler opened a {} dialog that is \
              blocking the page. Inspect and resolve it with browser_dialog (dialog_id {}) \
              before any other action on this tab",
@@ -1927,6 +1898,7 @@ impl Tool for BrowserClickTool {
             dialog_capability_id(open.generation)
         ))
         .with_structured(structured)
+        .with_action_record(action.opened_dialog(delivery)))
     }
 }
 
@@ -2359,72 +2331,62 @@ impl Tool for BrowserTypeTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let action = BrowserAction::keys(&args);
+        action.finish(self.run(args, action).await)
+    }
+}
+
+impl BrowserTypeTool {
+    async fn run(&self, args: Value, action: BrowserAction) -> Result<ToolResult, BrowserRefusal> {
         let (target_id, tab_id, text) = match (
             args.require_str("target_id"),
             args.require_str("tab_id"),
             args.require_str("text"),
         ) {
             (Ok(t), Ok(tab), Ok(x)) => (t, tab, x),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Ok(e),
         };
         let session = match require_explicit_session(&args) {
             Ok(s) => s,
-            Err(e) => return e,
+            Err(e) => return Ok(e),
         };
         let mode = args.opt_str("mode").unwrap_or_else(|| "insert_text".into());
         if mode != "insert_text" && mode != "keystrokes" {
-            return ToolResult::error(format!(
+            return Ok(ToolResult::error(format!(
                 "mode must be \"insert_text\" or \"keystrokes\", got {mode:?}"
-            ));
+            )));
         }
         let replace = args.opt_bool("replace").unwrap_or(false);
 
-        let _mutation = match self
+        let _mutation = self
             .engine
             .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
+            .await?;
+        let validated = self
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(v) => v,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
+            .await?;
 
         let ext_ref = match args.require_str("ref") {
             Ok(value) => value,
-            Err(error) => return error,
+            Err(error) => return Ok(error),
         };
-        let entry = match self
+        let entry = self
             .engine
             .store
-            .resolve_ref(&session, &target_id, &tab_id, &ext_ref)
-        {
-            Ok(e) => e,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
+            .resolve_ref(&session, &target_id, &tab_id, &ext_ref)?;
         if entry.semantic && !entry.actions.contains(&BrowserActionKind::Type) {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserActionUnavailable,
                 format!("semantic ref {ext_ref} does not declare the type action"),
-            )
-            .to_tool_result();
+            ));
         }
         // Re-prove the ref's frame identity; typing routes to the frame's
         // own session (tab, or the contained OOPIF child session).
-        let cdp_session = match self
+        let cdp_session = self
             .engine
             .frame_session_for_mutation(&session, &target_id, &tab_id, &validated, &entry.frame)
-            .await
-        {
-            Ok(s) => s,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
+            .await?;
         let conn = &validated.conn;
         let cdp = cdp_session.as_str();
 
@@ -2436,11 +2398,10 @@ impl Tool for BrowserTypeTool {
             )
             .await
         {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRefStale,
                 "the ref's node can no longer be focused — re-snapshot the tab",
-            )
-            .to_tool_result();
+            ));
         }
         // Frame- and shadow-aware editability check: evaluated on the
         // ref's own node so it works identically for the main document,
@@ -2463,11 +2424,10 @@ impl Tool for BrowserTypeTool {
             }) {
             Some(o) => o,
             None => {
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserRefStale,
                     "the ref's node no longer resolves in the live page",
-                )
-                .to_tool_result()
+                ))
             }
         };
         let editable = conn
@@ -2485,11 +2445,10 @@ impl Tool for BrowserTypeTool {
             editable,
             Ok(ref value) if value["result"]["value"].as_bool() == Some(true)
         ) {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 "the requested ref is not a focused editable element",
-            )
-            .to_tool_result();
+            ));
         }
 
         // A trailing newline on a single-line field is the usual way to type
@@ -2518,12 +2477,11 @@ impl Tool for BrowserTypeTool {
                     Some(true) => (rest.to_string(), true),
                     Some(false) => (text, false),
                     None => {
-                        return BrowserRefusal::new(
+                        return Err(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserInputTrustUnavailable,
                             "could not tell whether the ref is a single-line field, so the \
                              trailing newline was not sent; nothing was typed",
-                        )
-                        .to_tool_result()
+                        ))
                     }
                 }
             }
@@ -2556,11 +2514,10 @@ impl Tool for BrowserTypeTool {
                 if let Err(detail) =
                     enter_focus_emulation(conn, cdp, entry.backend_node_id, &object_id).await
                 {
-                    return BrowserRefusal::new(
+                    return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserInputTrustUnavailable,
                         format!("the inactive tab could not prepare trusted key input: {detail}"),
-                    )
-                    .to_tool_result();
+                    ));
                 }
             }
             if replace {
@@ -2574,11 +2531,10 @@ impl Tool for BrowserTypeTool {
                                 json!({ "enabled": false }),
                             )
                             .await;
-                        return BrowserRefusal::new(
+                        return Err(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserActionUnavailable,
                             format!("replace=true could not select the ref's content: {detail}"),
-                        )
-                        .to_tool_result();
+                        ));
                     }
                 }
             }
@@ -2655,13 +2611,12 @@ impl Tool for BrowserTypeTool {
                 )
                 .await
             {
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserInputTrustUnavailable,
                     format!(
                         "the inactive tab could not enter CDP focus emulation for trusted keystrokes: {error}"
                     ),
-                )
-                .to_tool_result();
+                ));
             }
             let mut focus_ready = false;
             let mut focus_error = None;
@@ -2705,7 +2660,7 @@ impl Tool for BrowserTypeTool {
                         json!({ "enabled": false }),
                     )
                     .await;
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserInputTrustUnavailable,
                     format!(
                         "the exact editable ref did not become focus-ready under CDP emulation{}",
@@ -2714,8 +2669,7 @@ impl Tool for BrowserTypeTool {
                             .map(|error| format!(": {error}"))
                             .unwrap_or_default()
                     ),
-                )
-                .to_tool_result();
+                ));
             }
             // Chromium acknowledges focus emulation before every renderer's
             // trusted-input path is ready. Edge on Linux can otherwise drop
@@ -2736,11 +2690,10 @@ impl Tool for BrowserTypeTool {
                         json!({ "enabled": false }),
                     )
                     .await;
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserRefStale,
                     format!("the exact editable ref became stale before trusted typing: {error}"),
-                )
-                .to_tool_result();
+                ));
             }
             // Select AFTER the last DOM.focus above: re-focusing a node drops
             // the selection again, so selecting any earlier would silently
@@ -2758,11 +2711,10 @@ impl Tool for BrowserTypeTool {
                                 json!({ "enabled": false }),
                             )
                             .await;
-                        return BrowserRefusal::new(
+                        return Err(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserActionUnavailable,
                             format!("replace=true could not select the ref's content: {detail}"),
-                        )
-                        .to_tool_result();
+                        ));
                     }
                 }
             }
@@ -2850,15 +2802,20 @@ impl Tool for BrowserTypeTool {
         };
 
         let enter_pressed = enter == EnterDelivery::Pressed;
+        let delivered_count = u32::try_from(delivered_chars).unwrap_or(u32::MAX);
         match typed {
-            Ok(()) => ToolResult::text(format!(
+            Ok(()) => Ok(ToolResult::text(format!(
                 "typed {requested_chars} char(s) into {tab_id}{}{}",
                 if replace {
                     format!(", replacing {replaced_chars} char(s)")
                 } else {
                     String::new()
                 },
-                if enter_pressed { " and pressed Enter" } else { "" }
+                if enter_pressed {
+                    " and pressed Enter"
+                } else {
+                    ""
+                }
             ))
             .with_structured(json!({
                 "status": "ok",
@@ -2878,8 +2835,16 @@ impl Tool for BrowserTypeTool {
                 // A trailing newline on a single-line field is pressed as a
                 // real Enter rather than typed; say so instead of counting it.
                 "enter_pressed": enter_pressed,
-            })),
-            Err(e) => BrowserRefusal::new(
+            }))
+            .with_action_record(
+                action
+                    .unverifiable(ActualDelivery::Background)
+                    .delivered_count(delivered_count)
+                    .build()
+                    .expect("a typing record satisfies the stable contract"),
+            )),
+            Err(e) => {
+                let refusal = BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputIncomplete,
                 if enter == EnterDelivery::Uncertain {
                     format!(
@@ -2905,8 +2870,15 @@ impl Tool for BrowserTypeTool {
                 "enter_pressed": enter_pressed,
                 "enter_uncertain": enter == EnterDelivery::Uncertain,
                 "retryable": false,
-            }))
-            .to_tool_result(),
+            }));
+                if delivered_count == 0 {
+                    return Err(refusal);
+                }
+                // A proven prefix landed: the call is partly done, not refused.
+                Ok(refusal
+                    .to_tool_result()
+                    .with_action_record(action.partial(delivered_count)))
+            }
         }
     }
 }
@@ -3820,6 +3792,39 @@ mod tests {
 
     fn engine() -> Arc<BrowserEngine> {
         BrowserEngine::new(Arc::new(MockPlatform::default()))
+    }
+
+    /// Browser tools never take the desktop lane, so no call can hold it
+    /// while it waits for a browser mutation gate. The exemption is the
+    /// contract's, not an adapter attestation, so it holds for every
+    /// argument shape.
+    #[test]
+    fn no_registered_browser_tool_takes_the_desktop_lane() {
+        let mut registry = ToolRegistry::new();
+        register_browser_tools(&engine(), &mut registry);
+        let names: Vec<String> = registry.tool_names().map(str::to_owned).collect();
+        for action in cua_driver_contract::ACTION_RESULT_TOOLS
+            .iter()
+            .filter(|name| name.starts_with("browser_"))
+        {
+            assert!(names.iter().any(|name| name == action), "{action}");
+        }
+        for name in &names {
+            let tool = registry.registered_tool(name).unwrap();
+            for args in [
+                json!({}),
+                json!({"pid": 10, "window_id": 20}),
+                json!({"pid": 10, "window_id": 20, "scope": "desktop"}),
+                json!({"pid": 10, "delivery_mode": "foreground"}),
+            ] {
+                let independent = tool.has_independent_input_lane(&args);
+                assert!(!independent, "{name} {args}");
+                assert!(
+                    !crate::tool::requires_desktop_coordination(name, &args, independent),
+                    "{name} {args}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

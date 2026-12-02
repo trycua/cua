@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::recording_fast_forward::TurnSpan;
 use crate::recording_zoom::{ActionSpan, ClickEvent, CursorSample, WindowBounds};
 
 // ── public types ─────────────────────────────────────────────────────────────
@@ -44,6 +45,10 @@ pub struct LoadedTrajectory {
     /// variable-speed playback. Empty when the trajectory has no
     /// addressable timing data.
     pub action_spans: Vec<ActionSpan>,
+    /// Every recorded turn's start and end, sorted by start. Drives
+    /// `recording render --fast-forward`. Empty when no turn recorded its
+    /// timing.
+    pub turn_spans: Vec<TurnSpan>,
 }
 
 #[derive(Debug, Error)]
@@ -71,12 +76,14 @@ pub fn load(dir: &Path) -> Result<LoadedTrajectory, LoadError> {
     let cursor_samples = load_cursor_samples(&cursor_path);
     let clicks = load_clicks(dir);
     let action_spans = load_action_spans(dir);
+    let turn_spans = load_turn_spans(dir);
 
     Ok(LoadedTrajectory {
         metadata,
         clicks,
         cursor_samples,
         action_spans,
+        turn_spans,
     })
 }
 
@@ -372,6 +379,36 @@ fn parse_action_span(action_path: &Path) -> Option<ActionSpan> {
     })
 }
 
+// ── turn-*/action.json → turn spans ──────────────────────────────────────────
+
+fn load_turn_spans(dir: &Path) -> Vec<TurnSpan> {
+    let mut spans: Vec<TurnSpan> = turn_dirs(dir)
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(path.join("action.json")).ok()?;
+            let v: Value = serde_json::from_str(&text).ok()?;
+            let end_ms = double_value(v.get("t_ms_from_session_start"))?;
+            let start_ms = double_value(v.get("t_start_ms_from_session_start")).unwrap_or(end_ms);
+            Some(TurnSpan { start_ms, end_ms })
+        })
+        .collect();
+    spans.sort_by(|a, b| {
+        a.start_ms
+            .partial_cmp(&b.start_ms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    spans
+}
+
+fn turn_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("turn-"))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+}
+
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 fn double_value(v: Option<&Value>) -> Option<f64> {
@@ -389,4 +426,53 @@ fn double_value(v: Option<&Value>) -> Option<f64> {
         return s.parse().ok();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn every_timed_turn_becomes_a_turn_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join("session.json"),
+            r#"{"video":{"width":640,"height":480}}"#,
+        );
+        write(&root.join("recording.mp4"), "");
+        write(
+            &root.join("turn-00002/action.json"),
+            r#"{"tool":"press_key","t_ms_from_session_start":9000}"#,
+        );
+        write(
+            &root.join("turn-00001/action.json"),
+            r#"{"tool":"scroll","t_start_ms_from_session_start":4000,"t_ms_from_session_start":4300}"#,
+        );
+        // No timing, and no action.json at all: neither yields a span.
+        write(&root.join("turn-00003/action.json"), r#"{"tool":"click"}"#);
+        std::fs::create_dir_all(root.join("turn-00004")).unwrap();
+
+        let traj = load(root).unwrap();
+        assert_eq!(
+            traj.turn_spans,
+            vec![
+                TurnSpan {
+                    start_ms: 4000.0,
+                    end_ms: 4300.0
+                },
+                TurnSpan {
+                    start_ms: 9000.0,
+                    end_ms: 9000.0
+                },
+            ]
+        );
+        // Click/type spans stay limited to their own tool classes.
+        assert!(traj.action_spans.is_empty());
+    }
 }

@@ -6246,13 +6246,14 @@ mod tests {
     fn hermes_snippet_merges_into_existing_mcp_servers() {
         let binary = r"C:\Users\o'neil\cua-driver.exe";
         let snippet = super::hermes_mcp_config_snippet(binary);
-        let existing = "model: x\nmcp_servers:\n  telegram:\n    command: telegram-mcp\n    args: []\n";
+        let existing =
+            "model: x\nmcp_servers:\n  telegram:\n    command: telegram-mcp\n    args: []\n";
         let fresh = "model: x\nmcp_servers:\n";
 
         for base in [existing, fresh] {
             let merged = format!("{base}{snippet}");
-            let config: serde_yaml::Value = serde_yaml::from_str(&merged)
-                .unwrap_or_else(|error| panic!("{error}\n{merged}"));
+            let config: serde_yaml::Value =
+                serde_yaml::from_str(&merged).unwrap_or_else(|error| panic!("{error}\n{merged}"));
             let entry = &config["mcp_servers"]["cua-driver"];
             assert_eq!(entry["command"].as_str(), Some(binary), "{merged}");
             assert_eq!(entry["args"][0].as_str(), Some("mcp"), "{merged}");

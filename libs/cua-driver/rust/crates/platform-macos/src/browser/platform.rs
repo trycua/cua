@@ -12,8 +12,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cua_driver_core::browser::platform::{
     select_isolated_browser_executable, BrowserConsentOutcome, BrowserConsentRequest,
-    BrowserPlatform, BrowserVisualAction, BrowserVisualActionKind, ExistingProfileSetupOutcome,
-    ExistingProfileSetupRequest, PrepareAction, PrepareOutcome, PrepareRequest,
+    BrowserForegroundWatch, BrowserPlatform, BrowserVisualAction, BrowserVisualActionKind,
+    ExistingProfileSetupOutcome, ExistingProfileSetupRequest, IsolatedBrowserProcess,
+    PrepareAction, PrepareOutcome, PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -302,31 +303,105 @@ fn guarded_attach_allowed(window_on_current_space: Option<bool>) -> bool {
 /// background-key turns run, so it never undoes the driver's input.
 struct SelfActivationGuard {
     stop: Arc<std::sync::atomic::AtomicBool>,
+    watch: Option<std::thread::JoinHandle<()>>,
+    /// Set when the watch saw the browser come forward on its own and put
+    /// the user's window back.
+    came_forward: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SelfActivationGuard {
     fn start(pid: i32) -> Self {
         GUARDED_ATTACHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop.clone();
+        let came_forward = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (flag, seen) = (stop.clone(), came_forward.clone());
         let user_front = crate::apps::frontmost_pid().filter(|front| *front != pid);
-        std::thread::spawn(move || {
+        let watch = std::thread::spawn(move || {
             if let Some(front) = user_front {
-                watch_self_activation(pid, front, &flag);
+                watch_self_activation(
+                    pid,
+                    front,
+                    &flag,
+                    &seen,
+                    crate::focus_arbiter::UndoWatch::arm(),
+                    true,
+                );
             }
         });
-        Self { stop }
+        Self {
+            stop,
+            watch: Some(watch),
+            came_forward,
+        }
+    }
+}
+
+impl BrowserForegroundWatch for SelfActivationGuard {
+    fn finish(self: Box<Self>) -> bool {
+        let came_forward = self.came_forward.clone();
+        // Drop joins the watch, so a revert it was making is counted.
+        drop(self);
+        came_forward.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
 impl Drop for SelfActivationGuard {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(watch) = self.watch.take() {
+            let _ = watch.join();
+        }
         GUARDED_ATTACHES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-fn watch_self_activation(pid: i32, front: i32, stop: &std::sync::atomic::AtomicBool) {
+const ISOLATED_LAUNCH_GUARD_WINDOW: Duration = Duration::from_millis(2800);
+const ISOLATED_LAUNCH_GUARD_SLICE: Duration = Duration::from_millis(10);
+
+struct GuardedIsolatedBrowserChild {
+    child: std::process::Child,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl IsolatedBrowserProcess for GuardedIsolatedBrowserChild {
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(status)
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.child.kill()
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait();
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        status
+    }
+}
+
+impl Drop for GuardedIsolatedBrowserChild {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn watch_self_activation(
+    pid: i32,
+    front: i32,
+    stop: &std::sync::atomic::AtomicBool,
+    came_forward: &std::sync::atomic::AtomicBool,
+    mut undo: crate::focus_arbiter::UndoWatch,
+    rearm: bool,
+) {
     use crate::focus_arbiter::{Decision, UndoWatch};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
@@ -339,17 +414,20 @@ fn watch_self_activation(pid: i32, front: i32, stop: &std::sync::atomic::AtomicB
         || user_key_window.is_some_and(|wid| crate::input::skylight::return_key_to(front, wid));
     let mut last_rekey = Instant::now();
     let mut last_order_check = Instant::now();
-    // The watch outlives single driver activations and user switches: once
-    // the driver or the user has put Chrome in front, it leaves Chrome alone
-    // until Chrome is no longer in front, then holds off briefly and re-arms.
-    let mut undo = UndoWatch::arm();
+    // With `rearm`, the watch outlives single driver activations and user
+    // switches: once the driver or the user has put Chrome in front, it
+    // leaves Chrome alone until Chrome is no longer in front, then holds off
+    // briefly and re-arms. Without it, the first of those ends the watch.
     let mut quiet_until = Instant::now();
     while !stop.load(Ordering::SeqCst) {
-        if (undo.has_left() || !undo.epoch().is_current())
-            && crate::input::skylight::front_process_pid() != Some(pid)
-        {
-            undo = UndoWatch::arm();
-            quiet_until = Instant::now() + Duration::from_millis(400);
+        if !undo.is_armed() {
+            if !rearm {
+                return;
+            }
+            if crate::input::skylight::front_process_pid() != Some(pid) {
+                undo = UndoWatch::arm();
+                quiet_until = Instant::now() + Duration::from_millis(400);
+            }
         }
         let calm = !crate::input::skylight::foreground_turn_active()
             && !super::setup_ui::BACKGROUND_KEY_TURN.load(Ordering::SeqCst)
@@ -358,23 +436,32 @@ fn watch_self_activation(pid: i32, front: i32, stop: &std::sync::atomic::AtomicB
             let front_now = crate::input::skylight::front_process_pid();
             if front_now == Some(pid) {
                 // Not when the user switched to Chrome themselves.
-                if undo.decide() == Decision::Undo && !rekey() {
-                    crate::key_focus_guard::revert_now(pid, front, &undo);
+                if undo.decide() == Decision::Undo {
+                    came_forward.store(true, Ordering::SeqCst);
+                    if !rekey() {
+                        crate::key_focus_guard::revert_now(pid, front, &undo);
+                    }
                 }
                 last_rekey = Instant::now();
             } else if front_now == Some(front) {
-                if !above_before && last_order_check.elapsed() >= Duration::from_millis(20) && {
-                    last_order_check = Instant::now();
-                    crate::key_focus_guard::target_window_above_front(pid, front)
-                } {
+                if !above_before
+                    && last_order_check.elapsed() >= Duration::from_millis(20)
+                    && {
+                        last_order_check = Instant::now();
+                        crate::key_focus_guard::target_window_above_front(pid, front)
+                    }
+                    && undo.is_armed()
+                {
                     // Chrome orders its window front a few ms after it
                     // activates itself.
+                    came_forward.store(true, Ordering::SeqCst);
                     rekey();
                     if crate::key_focus_guard::target_window_above_front(pid, front) {
-                        crate::key_focus_guard::restore_order_now(pid, front);
+                        crate::key_focus_guard::restore_order_now(pid, front, &undo);
                     }
                 } else if crate::input::skylight::key_focus_pid() != Some(front)
                     && last_rekey.elapsed() >= Duration::from_millis(30)
+                    && undo.is_armed()
                 {
                     // In front again, but key status stayed with Chrome.
                     rekey();
@@ -383,6 +470,12 @@ fn watch_self_activation(pid: i32, front: i32, stop: &std::sync::atomic::AtomicB
             }
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+impl BrowserForegroundWatch for crate::focus_steal::ActivationRecord {
+    fn finish(self: Box<Self>) -> bool {
+        self.seen()
     }
 }
 
@@ -452,6 +545,11 @@ fn isolated_browser_candidates() -> Vec<(PathBuf, &'static str, &'static str)> {
             PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
             "com.microsoft.edgemac",
             "UBF8T346G9",
+        ),
+        (
+            PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            "com.brave.Browser",
+            "KL8N8XSYF4",
         ),
     ]
 }
@@ -772,7 +870,7 @@ async fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
 /// macOS 27 and later answer EPERM when an app without Full Disk Access or a
 /// per-app grant reads a protected browser profile folder, root and
 /// LaunchAgents included.
-const PROFILE_PROTECTION_HINT: &str = "on macOS 27 and later, reading this browser's profile folder needs Full Disk Access or a per-app grant; grant Full Disk Access to CuaDriver.app and restart the daemon, or attach from `cua-driver mcp --direct` in an app that has it";
+const PROFILE_PROTECTION_HINT: &str = "on macOS 27 and later, reading this browser's profile folder needs Full Disk Access or a per-app grant; in System Settings → Privacy & Security → Full Disk Access, click + and choose /Applications/CuaDriver.app, turn its switch on, and restart the daemon, or attach from `cua-driver mcp --direct` in an app that has it";
 
 fn devtools_active_port_read_refusal(error: &std::io::Error) -> BrowserRefusal {
     let message = format!("could not read the browser's DevToolsActivePort file: {error}");
@@ -866,8 +964,89 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         ))
     }
 
+    fn managed_extension_policy(&self, executable: &str) -> Option<String> {
+        super::managed_policy::managed_extension_policy(executable)
+    }
+
     fn security_prompt_open(&self) -> bool {
         crate::security_prompt::security_prompt_on_screen()
+    }
+
+    fn spawn_isolated_browser(
+        &self,
+        mut command: std::process::Command,
+        _profile: &std::path::Path,
+    ) -> Result<Box<dyn IsolatedBrowserProcess>, BrowserRefusal> {
+        // Standalone Chromium on macOS calls NSApp.activate during
+        // applicationDidFinishLaunching even when spawned directly via
+        // std::process::Command with --no-startup-window / background posture.
+        // Suppress the child's activations and run a bounded SkyLight
+        // self-activation watcher across cold launch so the user's frontmost
+        // window keeps key focus and z-order. Only the child is suppressed:
+        // it cannot activate before spawn returns its pid.
+        let prior_front = crate::apps::frontmost_pid();
+        // Armed before spawn, so a driver activation during spawn is not
+        // undone.
+        let watch = crate::focus_arbiter::UndoWatch::arm();
+        let child = command.spawn().map_err(|error| {
+            BrowserRefusal::new(
+                BrowserRefusalCode::BrowserRouteUnavailable,
+                format!("could not launch an isolated browser process: {error}"),
+            )
+        })?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let (Some(prior), Ok(child_pid)) = (prior_front, i32::try_from(child.id())) {
+            let front_moved = crate::input::skylight::front_process_pid()
+                .is_some_and(|front| front != prior && front != child_pid);
+            if prior != child_pid && watch.epoch().is_current() && !front_moved {
+                let lease = crate::focus_steal::FocusStealPreventer::begin_suppression_for(
+                    Some(child_pid),
+                    prior,
+                    "BrowserPrepare.isolated",
+                    watch.clone(),
+                );
+                let guard_stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + ISOLATED_LAUNCH_GUARD_WINDOW;
+                    let came_forward = std::sync::atomic::AtomicBool::new(false);
+                    let launch_watch = watch.clone();
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            watch_self_activation(
+                                child_pid,
+                                prior,
+                                &guard_stop,
+                                &came_forward,
+                                watch,
+                                false,
+                            )
+                        });
+                        while !guard_stop.load(std::sync::atomic::Ordering::SeqCst)
+                            && std::time::Instant::now() < deadline
+                        {
+                            // One-shot: once the driver activates an app or the
+                            // watch leaves a change alone, or the user puts a
+                            // third app in front, the prior app is no longer
+                            // the one to restore.
+                            if !launch_watch.is_armed()
+                                || crate::input::skylight::front_process_pid()
+                                    .is_some_and(|front| front != prior && front != child_pid)
+                            {
+                                break;
+                            }
+                            std::thread::sleep(ISOLATED_LAUNCH_GUARD_SLICE);
+                        }
+                        // Disarm the shared watch first: a restore the
+                        // watcher has already started rechecks it before
+                        // each step.
+                        launch_watch.leave();
+                        guard_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                        drop(lease);
+                    });
+                });
+            }
+        }
+        Ok(Box::new(GuardedIsolatedBrowserChild { child, stop }))
     }
 
     fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
@@ -899,11 +1078,19 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         &self,
         browser_pid: i64,
         window_id: u64,
-    ) -> Option<Box<dyn std::any::Any + Send>> {
+    ) -> Option<Box<dyn BrowserForegroundWatch>> {
         let pid = i32::try_from(browser_pid).ok()?;
         let window_id = u32::try_from(window_id).ok()?;
         guarded_attach_allowed(crate::windows::window_on_current_space_by_id(window_id))
-            .then(|| Box::new(SelfActivationGuard::start(pid)) as Box<dyn std::any::Any + Send>)
+            .then(|| Box::new(SelfActivationGuard::start(pid)) as Box<dyn BrowserForegroundWatch>)
+    }
+
+    fn watch_browser_foreground(
+        &self,
+        browser_pid: i64,
+    ) -> Option<Box<dyn BrowserForegroundWatch>> {
+        let pid = i32::try_from(browser_pid).ok()?;
+        Some(Box::new(crate::focus_steal::ActivationRecord::start(pid)))
     }
 
     fn frontmost_app_pid(&self) -> Option<i64> {
@@ -985,16 +1172,21 @@ impl BrowserPlatform for MacOsBrowserPlatform {
     }
 
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
-        let (app, fallback_name, fallback_bundle_id) = tokio::task::spawn_blocking(move || {
-            let app = crate::apps::list_running_apps()
-                .into_iter()
-                .find(|app| i64::from(app.pid) == pid);
-            let fallback_name = crate::apps::get_app_name_for_pid(pid as i32);
-            let fallback_bundle_id = crate::apps::bundle_id_for_pid(pid as i32);
-            (app, fallback_name, fallback_bundle_id)
-        })
-        .await
-        .unwrap_or((None, None, None));
+        let (app, fallback_name, fallback_bundle_id, electron_app) =
+            tokio::task::spawn_blocking(move || {
+                let app = crate::apps::list_running_apps()
+                    .into_iter()
+                    .find(|app| i64::from(app.pid) == pid);
+                let fallback_name = crate::apps::get_app_name_for_pid(pid as i32);
+                let fallback_bundle_id = crate::apps::bundle_id_for_pid(pid as i32);
+                // Electron apps ship under their own name and bundle id
+                // (Obsidian is md.obsidian), so the bundled Electron Framework
+                // is what identifies them.
+                let electron_app = super::ElectronJs::is_electron(pid as i32);
+                (app, fallback_name, fallback_bundle_id, electron_app)
+            })
+            .await
+            .unwrap_or((None, None, None, false));
         let name = app
             .as_ref()
             .map(|app| app.name.as_str())
@@ -1005,10 +1197,14 @@ impl BrowserPlatform for MacOsBrowserPlatform {
             .and_then(|app| app.bundle_id.as_deref())
             .or(fallback_bundle_id.as_deref())
             .unwrap_or("");
-        let chromium = is_chromium(name, bundle_id);
+        let chromium = electron_app || is_chromium(name, bundle_id);
         let webkit = bundle_id == "com.apple.Safari" || name.eq_ignore_ascii_case("Safari");
         let gecko = is_firefox(&format!("{name} {bundle_id}"));
-        let product_kind = browser_product(name, bundle_id);
+        let product_kind = if electron_app {
+            BrowserProduct::Electron
+        } else {
+            browser_product(name, bundle_id)
+        };
         let helper = name.to_ascii_lowercase().contains("helper")
             || bundle_id.to_ascii_lowercase().contains(".helper")
             || process_arguments(pid).ok().is_some_and(|args| {
@@ -1451,6 +1647,24 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         })
     }
 
+    async fn dismiss_abandoned_existing_profile_consent(
+        &self,
+        pid: i64,
+        window_id: u64,
+    ) -> Result<bool, BrowserRefusal> {
+        let (Ok(pid), Ok(window_id)) = (i32::try_from(pid), u32::try_from(window_id)) else {
+            return Ok(false);
+        };
+        tokio::task::spawn_blocking(move || super::consent_ui::dismiss(pid, window_id))
+            .await
+            .unwrap_or_else(|join_error| {
+                Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    format!("could not close the abandoned browser consent prompt: {join_error}"),
+                ))
+            })
+    }
+
     async fn handle_existing_profile_consent(
         &self,
         request: BrowserConsentRequest,
@@ -1728,7 +1942,7 @@ mod tests {
     #[test]
     fn isolated_browser_candidates_are_vendor_attested_system_installs() {
         let candidates = isolated_browser_candidates();
-        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates.len(), 3);
         assert_eq!(candidates[0].1, "com.google.Chrome");
         assert_eq!(candidates[0].2, "EQHXZ8M8AV");
         assert!(candidates[0]
@@ -1739,6 +1953,11 @@ mod tests {
         assert!(candidates[1]
             .0
             .ends_with("Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+        assert_eq!(candidates[2].1, "com.brave.Browser");
+        assert_eq!(candidates[2].2, "KL8N8XSYF4");
+        assert!(candidates[2]
+            .0
+            .ends_with("Brave Browser.app/Contents/MacOS/Brave Browser"));
         assert!(candidates
             .iter()
             .all(|(candidate, _, _)| candidate.is_absolute()));
@@ -1792,7 +2011,7 @@ mod tests {
                 height: 780.0,
             },
             layer: 0,
-            z_index: 0,
+            z_index: Some(0),
             is_on_screen: true,
             current_space_id: None,
             on_current_space: Some(true),
@@ -1898,6 +2117,10 @@ mod tests {
         assert_eq!(detail["resource"], "browser_profile");
         assert_eq!(detail["os_error"], libc::EPERM);
         assert_eq!(detail["hint"], PROFILE_PROTECTION_HINT);
+        assert!(
+            PROFILE_PROTECTION_HINT.contains("click + and choose /Applications/CuaDriver.app"),
+            "{PROFILE_PROTECTION_HINT}"
+        );
 
         let mode_bits =
             devtools_active_port_read_refusal(&std::io::Error::from_raw_os_error(libc::EACCES));
@@ -2346,5 +2569,19 @@ mod tests {
             42,
         );
         assert_eq!(ids, vec![7, 8]);
+    }
+
+    #[test]
+    fn guarded_isolated_child_stops_the_launch_guard_once_the_child_exits() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut child = GuardedIsolatedBrowserChild {
+            child: std::process::Command::new("/usr/bin/true")
+                .spawn()
+                .expect("spawn /usr/bin/true"),
+            stop: Arc::clone(&stop),
+        };
+        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(child.wait().expect("wait on /usr/bin/true").success());
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

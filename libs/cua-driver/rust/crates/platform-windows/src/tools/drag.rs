@@ -107,7 +107,16 @@ impl Tool for DragTool {
             let steps = input.steps.unwrap_or(20) as usize;
             let button = input.button.unwrap_or(ClickButton::Left).as_str();
             let modifiers = input.modifier.unwrap_or_default();
-            let hwnd = match crate::input::mouse::foreground_window() {
+            // Issue #5783: resolve the window that actually owns the drag
+            // start point instead of the foreground window. A desktop-scope
+            // drag is coordinate-routed, so the pointer press lands on
+            // whatever sits under (from_x, from_y). For a `WS_EX_NOACTIVATE`
+            // overlay (Wails floating ball) the foreground window is never
+            // the ball at all, so a foreground-based target would always be
+            // a different window and the drag could never move it. Mirror
+            // the desktop click path, which resolves the root window under
+            // the point via WindowFromPoint.
+            let hwnd = match crate::input::mouse::window_root_at_point(from_x, from_y) {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
@@ -249,7 +258,7 @@ impl Tool for DragTool {
         // the structured error so the caller retries with delivery_mode:foreground
         // (a WinUI3 Slider can also be set with the set_value tool, which uses
         // UIA RangeValuePattern and holds the contract).
-        if delivery == DeliveryMode::Background {
+        if delivery.is_background() {
             if let Some(r) = winui3_background_gesture(&None, pid, hwnd, None, 1, &button).await {
                 return r;
             }
@@ -261,7 +270,7 @@ impl Tool for DragTool {
         // synthetic-pen drag injection instead of refusing. No foreground swap,
         // no cursor move; the target is held non-activatable + cloaked for the
         // stroke (mirrors the click pen path).
-        if delivery == DeliveryMode::Background
+        if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseMove)
         {
             let target = hwnd;
@@ -300,10 +309,10 @@ impl Tool for DragTool {
                          from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
                          (delivery_mode:background, PostMessage would have been dropped)."
                 )),
-                Ok(Err(e)) => crate::input::delivery::background_unavailable_error_with_cause(
+                Ok(Err(e)) => crate::input::delivery::background_injection_error(
                     hwnd,
                     EventKind::MouseMove,
-                    e.to_string(),
+                    &e,
                 ),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };

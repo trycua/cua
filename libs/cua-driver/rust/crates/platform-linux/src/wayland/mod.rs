@@ -1423,12 +1423,14 @@ fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
     // merged for the release after 26.04). The toplevel identifier is the
     // IPC window id, so this is exact: it needs no window position, works
     // for tiled windows, and never changes focus.
+    let size = niri::toplevel_capture_size(xid, pid)
+        .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
     match ext_screencopy::screenshot_toplevel(&xid.to_string()) {
         Ok(png) => {
             tracing::debug!(
                 "niri: captured window {xid} through ext-image-copy-capture toplevel source"
             );
-            return fit_niri_window_png(xid, png);
+            return fit_niri_window_png(png, size);
         }
         Err(error) => {
             tracing::debug!("niri toplevel capture unavailable; using geometry: {error:#}");
@@ -1462,8 +1464,8 @@ fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
 /// niri's toplevel capture is the client content box; window bounds include
 /// the server-side border. Scale the capture to the reported window size so
 /// window-relative coordinates and the screenshot share one frame.
-fn fit_niri_window_png(xid: u64, png: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-    let Some(size) = niri::window_for_id(xid).ok().and_then(|window| window.size) else {
+fn fit_niri_window_png(png: Vec<u8>, size: Option<(u32, u32)>) -> anyhow::Result<Vec<u8>> {
+    let Some(size) = size else {
         return Ok(png);
     };
     let image = image::load_from_memory(&png)?;

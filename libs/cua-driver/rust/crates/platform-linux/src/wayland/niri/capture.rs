@@ -34,17 +34,34 @@ pub struct DisplayCapture {
     pub size: (u32, u32),
 }
 
-pub(super) fn capture_plan_in(
-    scene: &Scene,
-    id: u64,
-    pid: Option<u32>,
-) -> Result<CapturePlan, &'static str> {
+/// Window `id`, refused when `pid` names a process other than its owner.
+fn owned_window(scene: &Scene, id: u64, pid: Option<u32>) -> Result<Window, &'static str> {
     let window = scene
         .window(id)
         .map_err(|_| "niri reports no such window; refresh list_windows")?;
     if pid.is_some_and(|pid| window.pid != Some(pid)) {
         return Err("niri reports the window belongs to a different process");
     }
+    Ok(window)
+}
+
+/// The logical size of window `id` before its toplevel is copied, refused
+/// as [`capture_plan_in`] refuses a window `pid` does not own.
+pub fn toplevel_capture_size(id: u64, pid: Option<u32>) -> Result<Option<(u32, u32)>, String> {
+    let scene = ipc()
+        .scene_until(interaction::operation_deadline(QUERY_TIMEOUT))
+        .map_err(|error| format!("{error:#}"))?;
+    owned_window(&scene, id, pid)
+        .map(|window| window.size)
+        .map_err(str::to_owned)
+}
+
+pub(super) fn capture_plan_in(
+    scene: &Scene,
+    id: u64,
+    pid: Option<u32>,
+) -> Result<CapturePlan, &'static str> {
+    let window = owned_window(scene, id, pid)?;
     let placed = window
         .placement
         .as_ref()
@@ -186,6 +203,21 @@ mod tests {
                 transform: 0,
                 image: (1920, 1080),
             })
+        );
+    }
+
+    #[test]
+    fn owned_window_refuses_another_process_and_an_unknown_id() {
+        let scene = one_output(vec![tiled(5, 1, (402.0, 448.0))]);
+        assert_eq!(owned_window(&scene, 5, Some(105)).unwrap().id, 5);
+        assert_eq!(owned_window(&scene, 5, None).unwrap().id, 5);
+        assert_eq!(
+            owned_window(&scene, 5, Some(999)).unwrap_err(),
+            "niri reports the window belongs to a different process"
+        );
+        assert_eq!(
+            owned_window(&scene, 6, None).unwrap_err(),
+            "niri reports no such window; refresh list_windows"
         );
     }
 

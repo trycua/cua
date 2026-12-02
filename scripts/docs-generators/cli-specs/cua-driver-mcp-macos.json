@@ -18,7 +18,7 @@
    "read_only": true
   },
   {
-   "description": "List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): layer-0 only without `pid`, every layer with `pid`. Use it to find a `pid` and `window_id` for get_window_state; filter with `app` or `pid`, because an unfiltered call lists every window on the host. AppKit-internal helper windows and the driver's own overlay are omitted.\n\nPer record: window_id, pid, app_name, title, bounds, layer, z_index, is_on_screen, space_ids, current_space_id, on_current_space. For the frontmost window take the maximum integer z_index; null means stacking is unavailable, so do not infer it from array order.",
+   "description": "List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. Use it to find a `pid` and `window_id` for get_window_state; filter with `app` or `pid`, because an unfiltered call lists every window on the host. AppKit-internal helper windows and the driver's own overlay are omitted. The window-sharing indicator macOS attaches to an app while something captures it is listed with kind \"window_sharing_indicator\"; it is not one of the app's windows, so skip it when picking one.\n\nPer record: window_id, pid, app_name, title, bounds, layer, z_index, is_on_screen, space_ids, current_space_id, on_current_space, and kind on a window-sharing indicator. For the frontmost window take the maximum integer z_index; null means stacking is unavailable, so do not infer it from array order.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -88,7 +88,7 @@
       "type": "integer"
      },
      "max_elements": {
-      "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250, or the saved get_window_state.max_elements (2 000 with query or full_output:true); the response states when the tree was cut.",
+      "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250, or the saved get_window_state.max_elements (2 000 with full_output:true); the response states when the tree was cut. With query it caps the rows that match instead (default 2 000): rows that do not match cost nothing, and timeout_ms bounds the search.",
       "minimum": 1,
       "type": "integer"
      },
@@ -949,7 +949,7 @@
    "read_only": false
   },
   {
-   "description": "Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.\n\nWeb content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab use the `page` tool. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\nWhen key events are needed, an `element_token` target whose keyboard focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key sent. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron) or unsafe (LibreOffice), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.\n\nWeb content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab use the `page` tool. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\nWhen key events are needed, an `element_token` target whose keyboard focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key sent. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -973,6 +973,14 @@
       "description": "Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is \"s0000002a:11\".",
       "pattern": "^s[0-9a-f]{8}:[0-9]+$",
       "type": "string"
+     },
+     "literal": {
+      "description": "Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped.",
+      "type": "boolean"
+     },
+     "locked_input": {
+      "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses.",
+      "type": "boolean"
      },
      "pid": {
       "description": "Target process ID.",
@@ -1080,6 +1088,10 @@
      "key": {
       "description": "Key name.",
       "type": "string"
+     },
+     "locked_input": {
+      "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses.",
+      "type": "boolean"
      },
      "modifiers": {
       "description": "cmd, shift, option/alt, ctrl, fn.",
@@ -1382,7 +1394,7 @@
      },
      "scope": {
       "default": "window",
-      "description": "\"desktop\" with x,y and no pid/window_id uses get_desktop_state coordinates.",
+      "description": "\"desktop\" with x,y and no pid/window_id uses get_desktop_state coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\").",
       "enum": [
        "window",
        "desktop"
@@ -2246,8 +2258,18 @@
      },
      "include_screenshot": {
       "default": false,
-      "description": "Capture the exact tab viewport as PNG through CDP without selecting the tab or foregrounding its native window. The request refuses if capture cannot be completed.",
+      "description": "Capture the exact tab viewport through CDP without selecting the tab or foregrounding its native window. Snapshot mode only. The request refuses if capture cannot be completed.",
       "type": "boolean"
+     },
+     "include_snapshot": {
+      "default": true,
+      "description": "Snapshot mode only. false returns just the requested screenshot: no DOM walk, no refs, and the tab's current snapshot and refs stay valid. Requires include_screenshot:true; refuses with snapshot_format, scope_ref, query, or continuation.",
+      "type": "boolean"
+     },
+     "max_image_dimension": {
+      "description": "Long-edge cap for the requested screenshot, in pixels. Omitted or 0 returns the native viewport resolution. pixel_to_css_scale_x/y describe the delivered image. Requires include_screenshot:true.",
+      "minimum": 0,
+      "type": "integer"
      },
      "pid": {
       "description": "Native browser process id (bind mode).",
@@ -2260,6 +2282,51 @@
      "scope_ref": {
       "description": "Current semantic/content ref whose subtree should be observed.",
       "type": "string"
+     },
+     "screenshot_clip": {
+      "additionalProperties": false,
+      "description": "Capture only this region of the viewport, in viewport CSS pixels from its top-left corner (the space of pixel_to_css_scale_x/y and browser_pointer). A region running past the right or bottom edge is cut to the viewport and reported with clip_clamped:true. A region with no visible part refuses. Requires include_screenshot:true.",
+      "properties": {
+       "height": {
+        "description": "Height in CSS px, greater than 0.",
+        "type": "number"
+       },
+       "width": {
+        "description": "Width in CSS px, greater than 0.",
+        "type": "number"
+       },
+       "x": {
+        "description": "Left edge, CSS px from the viewport's left.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "y": {
+        "description": "Top edge, CSS px from the viewport's top.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "x",
+       "y",
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
+     "screenshot_format": {
+      "description": "Encoding of the requested screenshot: \"png\" (default) or \"jpeg\". Requires include_screenshot:true.",
+      "enum": [
+       "png",
+       "jpeg"
+      ],
+      "type": "string"
+     },
+     "screenshot_quality": {
+      "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85.",
+      "maximum": 95,
+      "minimum": 1,
+      "type": "integer"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
@@ -2717,6 +2784,13 @@
      "target_id": {
       "description": "Opaque exact browser target id from get_browser_state.",
       "type": "string"
+     },
+     "timeout_ms": {
+      "default": 30000,
+      "description": "How long to wait for the approved download to finish, in milliseconds. Defaults to 30000; raise it for downloads that legitimately take longer than 30 seconds.",
+      "maximum": 600000,
+      "minimum": 1,
+      "type": "integer"
      }
     },
     "required": [

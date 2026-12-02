@@ -100,6 +100,7 @@ fn app_paths_resolve_the_pre_migration_locations() {
         let expected = AppPaths {
             user_home: Some(home.to_owned()),
             home: Some(product_home.clone()),
+            package_home: Some(skills_home.join(format!(".{namespace}"))),
             cache_dir: cache.into(),
             state_dir: state_dir.clone(),
             config_file: Some(product_home.join("config.json")),
@@ -117,6 +118,7 @@ fn app_paths_resolve_the_pre_migration_locations() {
         );
 
         let overridden = AppPaths {
+            package_home: Some(home.join(".cua-driver")),
             skills_dir: Some(home.join(".cua-driver").join("skills")),
             history_root: home.join(".cua-driver").join("computer-history"),
             ..expected.clone()
@@ -127,7 +129,8 @@ fn app_paths_resolve_the_pre_migration_locations() {
             "{namespace} under CUA_DRIVER_RS_HOME"
         );
 
-        // Skills take an empty override as given; history ignores it.
+        // Skills take an empty override as given; history and the package
+        // home ignore it, as the installers do.
         let mut empty_override = defaults.clone();
         empty_override.insert("CUA_DRIVER_RS_HOME", std::path::PathBuf::new());
         assert_eq!(
@@ -193,6 +196,7 @@ fn app_paths_fall_back_like_the_pre_migration_code_without_a_home() {
         let expected = AppPaths {
             user_home: None,
             home: None,
+            package_home: None,
             cache_dir: cache.into(),
             state_dir: state_dir.clone(),
             config_file: None,

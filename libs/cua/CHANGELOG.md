@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.31.12](https://github.com/trycua/cua/compare/cua-sdk-v0.31.11...cua-sdk-v0.31.12) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** patch node-tar and ws CVEs ([#9094](https://github.com/trycua/cua/issues/9094)) ([6dbad6a](https://github.com/trycua/cua/commit/6dbad6affa498d9408eceb1a33bb56f99742a7b2))
+
+## [0.31.11](https://github.com/trycua/cua/compare/cua-sdk-v0.31.10...cua-sdk-v0.31.11) (2026-12-01)
+
+
+### Bug Fixes
+
+* **deps:** bump cross-spawn to 7.1.2 (CVE-2026-137199) ([#8997](https://github.com/trycua/cua/issues/8997)) ([f3d8a3f](https://github.com/trycua/cua/commit/f3d8a3fbb89d0475ae24bdfa70ce6a9bb70155bb))
+
+## [0.31.10](https://github.com/trycua/cua/compare/cua-sdk-v0.31.9...cua-sdk-v0.31.10) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-sdk:** route Spaces media WebSockets through the HTTP proxy ([#8981](https://github.com/trycua/cua/issues/8981)) ([7585f27](https://github.com/trycua/cua/commit/7585f27c84447d683fd3c491693f85fcee185820))
+
+## [0.31.9](https://github.com/trycua/cua/compare/cua-sdk-v0.31.8...cua-sdk-v0.31.9) (2026-12-01)
+
+
+### Bug Fixes
+
+* **spaces:** release keys the viewer holds on a Space when it loses focus ([#8954](https://github.com/trycua/cua/issues/8954)) ([5fe8e7e](https://github.com/trycua/cua/commit/5fe8e7e631021a3c17dbe225c0ee0ce028256173))
+
+## [0.31.8](https://github.com/trycua/cua/compare/cua-sdk-v0.31.7...cua-sdk-v0.31.8) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep window ids above 2^53 exact over MCP ([#8942](https://github.com/trycua/cua/issues/8942)) ([5b66639](https://github.com/trycua/cua/commit/5b66639230c5d7680707ec24b8515ed272aeb12d))
+
 ## [0.31.7](https://github.com/trycua/cua/compare/cua-sdk-v0.31.6...cua-sdk-v0.31.7) (2026-11-29)
 
 

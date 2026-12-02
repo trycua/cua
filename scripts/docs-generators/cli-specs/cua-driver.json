@@ -27,6 +27,12 @@
      "help": "Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.",
      "name": "embedded",
      "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.",
+     "name": "text-only",
+     "short_name": null
     }
    ],
    "name": "mcp",
@@ -1015,9 +1021,20 @@
       {
        "command": "cua-driver recording start ~/cua-trajectories/demo1",
        "description": "Record turns into a directory"
+      },
+      {
+       "command": "cua-driver recording start ~/cua-trajectories/demo1 --video",
+       "description": "Also record recording.mp4 for `recording render`"
       }
      ],
-     "flags": [],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Also record the screen to recording.mp4, which `recording render` reads.",
+       "name": "video",
+       "short_name": null
+      }
+     ],
      "name": "start",
      "options": [],
      "subcommands": []
@@ -1080,6 +1097,12 @@
        "default_value": false,
        "help": "Disable cursor/action zoom effects in the rendered video.",
        "name": "no-zoom",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Play each recorded action and the 1.5 s after it at real speed, and squeeze each idle stretch between actions into 0.6 s labelled with its real length.",
+       "name": "fast-forward",
        "short_name": null
       }
      ],
@@ -1507,7 +1530,7 @@
   {
    "abstract": "Check that Cua Driver works on this computer.",
    "arguments": [],
-   "discussion": "Checks permissions, a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
+   "discussion": "Checks the macOS permissions (Linux and Windows have none to check), a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
    "examples": [
     {
      "command": "cua-driver test",
@@ -1637,13 +1660,13 @@
    "options": [],
    "subcommands": [
     {
-     "abstract": "Show the setting and the desktop entry. The default subcommand.",
+     "abstract": "Show the setting, the desktop entry and the Cua KWin helper. The default subcommand.",
      "arguments": [],
      "discussion": "",
      "examples": [
       {
        "command": "cua-driver kwin-capture status",
-       "description": "Show the setting and the desktop entry"
+       "description": "Show the setting, the desktop entry and the Cua KWin helper"
       }
      ],
      "flags": [],
@@ -1654,7 +1677,7 @@
     {
      "abstract": "Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks.",
      "arguments": [],
-     "discussion": "A screenshot Deny saved in the desktop portal keeps it off unless --override-portal-deny is given.",
+     "discussion": "A screenshot Deny saved in the desktop portal keeps it off unless --override-portal-deny is given. Also loads the Cua KWin helper, when it is installed, and has KWin start it with every session.",
      "examples": [
       {
        "command": "cua-driver kwin-capture on",
@@ -1674,7 +1697,7 @@
      "subcommands": []
     },
     {
-     "abstract": "Turn it off and remove the desktop entry.",
+     "abstract": "Turn it off, remove the desktop entry and unload the Cua KWin helper.",
      "arguments": [],
      "discussion": "",
      "examples": [

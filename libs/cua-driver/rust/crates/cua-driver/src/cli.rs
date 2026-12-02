@@ -31,6 +31,8 @@ pub enum Command {
         /// Repeatable trusted launch grants for residual standard-mode
         /// boundaries, for example `--grant existing-profile`.
         grants: Vec<String>,
+        /// Never return image content to this MCP client (`--text-only`).
+        text_only: bool,
     },
     ListTools,
     Describe(String),
@@ -661,7 +663,10 @@ pub fn parse_command() -> Command {
         println!("  cua-driver kwin-capture on      Turn it on; no restart. On KWin 6.7 and older this also writes");
         println!("                                  the desktop entry KWin checks. A screenshot Deny saved in the desktop");
         println!("                                  portal keeps it off; add --override-portal-deny to ignore that.");
-        println!("  cua-driver kwin-capture off     Turn it off from the next call and remove the desktop entry.");
+        println!("                                  It also loads the Cua KWin helper, when that is installed, and");
+        println!("                                  has KWin start it with every session.");
+        println!("  cua-driver kwin-capture off     Turn it off from the next call, remove the desktop entry, and");
+        println!("                                  unload the helper.");
         println!();
         println!("skills options (agent skill-pack management, opt-in):");
         println!("  cua-driver skills install       Fetch the versioned skill pack from GitHub Releases and symlink it");
@@ -740,6 +745,9 @@ pub fn parse_command() -> Command {
             "  --host-bundle-id <id>   Advisory host bundle id label for check_permissions output."
         );
         println!("  --socket <path>         Select an explicit daemon socket/pipe endpoint.");
+        println!("  --text-only             Never send image content to this MCP client: request");
+        println!("                          tools without screenshots and replace any remaining");
+        println!("                          image block with a text note. For text-only models.");
         println!();
         println!("agent cursor overlay (serve only — needs the daemon UI runloop):");
         println!("  The overlay is ON by default: every MCP session automatically gets its own");
@@ -897,12 +905,14 @@ pub fn parse_command() -> Command {
                 socket: socket.clone(),
                 direct: args.iter().any(|a| a == "--direct"),
                 grants: grants.clone(),
+                text_only: args.iter().any(|a| a == "--text-only"),
             }
         }
         Some("mcp") => Command::Mcp {
             socket: socket.clone(),
             direct: args.iter().any(|a| a == "--direct"),
             grants: grants.clone(),
+            text_only: args.iter().any(|a| a == "--text-only"),
         },
         Some("list-tools") => Command::ListTools,
         Some("connect") => Command::Connect {
@@ -963,7 +973,7 @@ pub fn parse_command() -> Command {
         }
         Some("recording") => {
             let subcommand = pos.next().unwrap_or("status").to_string();
-            let rest: Vec<String> = pos.map(str::to_owned).collect();
+            let rest = recording_subcommand_args(&subcommand, &args, pos);
             Command::Recording {
                 subcommand,
                 args: rest,
@@ -1632,6 +1642,10 @@ pub enum LaunchDaemonReason {
     ExecutableUnavailable,
     /// Starting the daemon process failed.
     SpawnFailed,
+    /// The macOS LaunchAgent is installed but not loaded.
+    LaunchAgentNotLoaded,
+    /// A launch grant was requested, but the LaunchAgent starts the daemon.
+    LaunchAgentIgnoresGrants,
 }
 
 impl LaunchDaemonReason {
@@ -1644,6 +1658,8 @@ impl LaunchDaemonReason {
             Self::SocketNotAnswering => "socket_not_answering",
             Self::ExecutableUnavailable => "executable_unavailable",
             Self::SpawnFailed => "spawn_failed",
+            Self::LaunchAgentNotLoaded => "launch_agent_not_loaded",
+            Self::LaunchAgentIgnoresGrants => "launch_agent_ignores_grants",
         }
     }
 }
@@ -1712,9 +1728,29 @@ fn launch_daemon_with_state_and_wait(
     timeout_secs: u64,
     state: &crate::history_runtime::DaemonLaunchState,
     experimental_history: bool,
-    _allow_managed_restart: bool,
+    allow_managed_restart: bool,
 ) -> Result<(), LaunchDaemonError> {
     use std::process::{Command as Cmd, Stdio};
+
+    // Starting the installed LaunchAgent keeps its `serve` flags; opening the
+    // bundle would start a second daemon in the default mode.
+    if allow_managed_restart
+        && socket_path == crate::serve::default_socket_path()
+        && restart_managed_daemon_if_present(&state.grants)?
+    {
+        if wait_for_daemon_listening(socket_path, timeout_secs) {
+            return Ok(());
+        }
+        return Err(LaunchDaemonError {
+            kind: LaunchDaemonErrorKind::Timeout,
+            reason: timeout_reason(socket_path),
+            message: format!(
+                "started the {} LaunchAgent, but the daemon did not appear on {socket_path} \
+             within {timeout_secs}s",
+                launch_agent_label()
+            ),
+        });
+    }
 
     // Forward `--socket <path>` to the relaunched daemon when the caller
     // passed a non-default socket via `cua-driver mcp --socket /path`.
@@ -1884,6 +1920,79 @@ fn restart_managed_daemon_if_present(_executable: &std::path::Path) -> bool {
             .is_ok_and(|status| status.success())
 }
 
+/// Labels from the operate guide and `install-local.sh --autostart`.
+#[cfg(target_os = "macos")]
+fn launch_agent_label() -> &'static str {
+    if crate::bundle::is_local_installation() {
+        "com.trycua.cua-driver-local"
+    } else {
+        "com.trycua.cua-driver"
+    }
+}
+
+/// `Ok(false)` only when no agent is installed. An agent that is installed but
+/// not loaded is refused rather than loaded, so `launchctl unload` keeps the
+/// daemon off.
+#[cfg(target_os = "macos")]
+fn restart_managed_daemon_if_present(grants: &[String]) -> Result<bool, LaunchDaemonError> {
+    use std::process::{Command as Cmd, Stdio};
+    let launchctl = |args: &[&str]| {
+        Cmd::new("/bin/launchctl")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let label = launch_agent_label();
+    let uid = rustix::process::getuid().as_raw();
+    let service = format!("gui/{uid}/{label}");
+    if launchctl(&["print", &service]) {
+        // The agent's daemon takes its own `serve` arguments, so a grant
+        // passed here would be silently dropped.
+        if !grants.is_empty() {
+            return Err(LaunchDaemonError {
+                kind: LaunchDaemonErrorKind::Failed,
+                reason: LaunchDaemonReason::LaunchAgentIgnoresGrants,
+                message: format!(
+                    "the {label} LaunchAgent starts the daemon with its own `serve` arguments, \
+                     so `--grant {}` cannot apply; add it to the agent's ProgramArguments instead",
+                    grants.join(" --grant ")
+                ),
+            });
+        }
+        // Without `-k`, a daemon that is still starting is left alone.
+        if launchctl(&["kickstart", &service]) {
+            return Ok(true);
+        }
+        // Opening the app instead would start a second daemon beside the agent.
+        return Err(LaunchDaemonError {
+            kind: LaunchDaemonErrorKind::Failed,
+            reason: LaunchDaemonReason::SpawnFailed,
+            message: format!(
+                "`launchctl kickstart {service}` failed; run `launchctl print {service}` \
+                 to see why the {label} LaunchAgent cannot start"
+            ),
+        });
+    }
+    let plist = std::env::var_os("HOME").map(|home| {
+        std::path::PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{label}.plist"))
+    });
+    match plist {
+        Some(plist) if plist.is_file() => Err(LaunchDaemonError {
+            kind: LaunchDaemonErrorKind::Failed,
+            reason: LaunchDaemonReason::LaunchAgentNotLoaded,
+            message: format!(
+                "the {label} LaunchAgent is installed but not loaded; run \
+                 `launchctl load \"$HOME/Library/LaunchAgents/{label}.plist\"` to start the daemon"
+            ),
+        }),
+        _ => Ok(false),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn daemon_launch_arguments(
     app: &str,
@@ -1967,6 +2076,7 @@ impl McpDaemonStartup {
 pub fn run_mcp_via_daemon_proxy<F>(
     socket: Option<String>,
     grants: &[String],
+    text_only: bool,
     on_startup: F,
 ) -> anyhow::Result<()>
 where
@@ -2049,7 +2159,7 @@ where
         on_startup(daemon, true, "none");
     }
 
-    run_mcp_runtime(crate::proxy::run_proxy(socket_path))
+    run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only))
 }
 
 pub(crate) fn run_mcp_runtime<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -2147,6 +2257,7 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--socket", "type": "string", "description": "Select an explicit daemon socket or named-pipe endpoint." },
                   { "name": "--direct", "type": "flag", "description": "Own the runtime in the MCP process; on macOS this explicitly accepts host TCC attribution. Mutually exclusive with --socket." },
                   { "name": "--embedded", "type": "flag", "description": "Declare embedding-host mode. Without --direct, requires the host's private service through --socket instead of auto-launching the standalone app." },
+                  { "name": "--text-only", "type": "flag", "description": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note." },
                   { "name": "--host-bundle-id", "type": "string", "description": "Advisory host bundle id label echoed in check_permissions output." },
                   { "name": "--grant", "type": "repeatable-string", "description": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Supported value: existing-profile." }
               ] },
@@ -2348,6 +2459,26 @@ pub fn build_manifest() -> serde_json::Value {
     })
 }
 
+/// The Hermes `~/.hermes/config.yaml` snippet: the `cua-driver` entry only,
+/// indented to sit under the existing top-level `mcp_servers` mapping.
+///
+/// Hermes configs normally already have `mcp_servers`, and its loader rejects
+/// a second top-level key of the same name, so the snippet never repeats the
+/// key itself; the comment says to add it when the file has none. The command
+/// is single-quoted so a Windows path's backslashes stay literal in YAML.
+fn hermes_mcp_config_snippet(binary: &str) -> String {
+    let command = binary.replace('\'', "''");
+    format!(
+        "# Hermes: add this entry under the existing top-level mcp_servers key in\n\
+         # ~/.hermes/config.yaml, keeping its indentation. If the file has no\n\
+         # mcp_servers key yet, add a line `mcp_servers:` above it first. Then\n\
+         # run /reload-mcp inside Hermes.\n\
+         \x20 cua-driver:\n\
+         \x20   command: '{command}'\n\
+         \x20   args: [mcp]\n"
+    )
+}
+
 /// Print client-specific connection guidance (MCP config where supported).
 ///
 /// `--client <name>` selects one of: claude, codex, cursor, hermes,
@@ -2439,27 +2570,27 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             );
         }
         Some("opencode") => {
+            let command = serde_json::to_string(&binary).expect("a string serializes");
             println!(
-                r#"// paste under "mcp" in opencode.json:
+                r#"// add to "mcp.servers" in opencode.json (OpenCode V2):
+// On Wayland, add "environment": {{"CUA_DRIVER_RS_ENABLE_WAYLAND": "1"}} to opt into native Wayland.
 {{
   "$schema": "https://opencode.ai/config.json",
   "mcp": {{
-    "cua-driver": {{
-      "type": "local",
-      "command": ["{binary}", "mcp"],
-      "enabled": true
+    "servers": {{
+      "cua-driver": {{
+        "type": "local",
+        "command": [{command}, "mcp"],
+        "codemode": false,
+        "disabled": false
+      }}
     }}
   }}
 }}"#
             );
         }
         Some("hermes") => {
-            println!("# paste under mcp_servers in ~/.hermes/config.yaml,");
-            println!("# then run /reload-mcp inside Hermes:");
-            println!("mcp_servers:");
-            println!("  cua-driver:");
-            println!("    command: \"{binary}\"");
-            println!("    args: [\"mcp\"]");
+            print!("{}", hermes_mcp_config_snippet(&binary));
         }
         Some("antigravity") | Some("gemini") => {
             // Google Antigravity CLI (the `agy` binary, successor to Gemini
@@ -3310,7 +3441,11 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
 
     match subcommand {
         "start" => {
-            let output_dir = match args.first() {
+            let StartRecordingArgs {
+                output_dir,
+                record_video,
+            } = parse_recording_start_args(args);
+            let output_dir = match output_dir {
                 Some(d) => {
                     // Expand ~ manually.
                     if d.starts_with('~') {
@@ -3321,7 +3456,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                     }
                 }
                 None => {
-                    eprintln!("Usage: cua-driver recording start <output-dir>");
+                    eprintln!("Usage: cua-driver recording start <output-dir> [--video]");
                     process::exit(64);
                 }
             };
@@ -3335,9 +3470,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
             let req = crate::serve::DaemonRequest {
                 method: "call".into(),
                 name: Some("start_recording".into()),
-                args: Some(serde_json::json!({
-                    "output_dir": output_dir
-                })),
+                args: Some(start_recording_request_args(&output_dir, record_video)),
                 // CLI `recording start` is anonymous — the recording is owned by
                 // nobody, so only an unconditional stop (CLI / manual) reaps it.
                 session_id: None,
@@ -3347,6 +3480,18 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
             match crate::serve::send_request(&socket_path, &req) {
                 Ok(resp) if resp.ok => {
                     println!("Recording started → {output_dir}");
+                    if let Some(warning) = resp
+                        .result
+                        .as_ref()
+                        .and_then(|result| video_start_warning(result, record_video))
+                    {
+                        eprintln!("{warning}");
+                    }
+                    if !record_video {
+                        println!(
+                            "Video is off; pass --video to also write recording.mp4 for `cua-driver recording render`."
+                        );
+                    }
                     // Query state to show next_turn.
                     let state_req = crate::serve::DaemonRequest {
                         method: "call".into(),
@@ -3453,29 +3598,187 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
         }
 
         other => {
-            eprintln!("Unknown recording subcommand '{other}'. Valid: start <dir>, stop, status, render <input-dir> <out.mp4> [--no-zoom] [--scale N]");
+            eprintln!("Unknown recording subcommand '{other}'. Valid: start <dir> [--video], stop, status, render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]");
             process::exit(64);
         }
     }
 }
 
-/// `cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N]`
+/// The words `run_recording_cmd` gets after the `recording` subcommand.
+/// `pos` holds the positionals after it; the global parser keeps only
+/// positionals, so the flags a subcommand reads are carried through here.
+fn recording_subcommand_args<'a>(
+    subcommand: &str,
+    args: &[String],
+    pos: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    if subcommand == "render" {
+        return recording_render_args(args);
+    }
+    let mut rest: Vec<String> = pos.map(str::to_owned).collect();
+    if subcommand == "start" && args.iter().any(|arg| arg == "--video") {
+        rest.push("--video".to_owned());
+    }
+    rest
+}
+
+/// Parsed `recording start` words.
+#[derive(Debug, PartialEq)]
+struct StartRecordingArgs<'a> {
+    output_dir: Option<&'a String>,
+    record_video: bool,
+}
+
+fn parse_recording_start_args(args: &[String]) -> StartRecordingArgs<'_> {
+    StartRecordingArgs {
+        output_dir: args.iter().find(|arg| !arg.starts_with('-')),
+        record_video: args.iter().any(|arg| arg == "--video"),
+    }
+}
+
+/// `start_recording` arguments for `cua-driver recording start`.
+/// `recording render` reads the `recording.mp4` that `record_video` writes.
+fn start_recording_request_args(output_dir: &str, record_video: bool) -> serde_json::Value {
+    serde_json::json!({
+        "output_dir": output_dir,
+        "record_video": record_video,
+    })
+}
+
+/// The warning to print when `--video` was asked for but the daemon's
+/// `start_recording` result says video capture is not running (for example,
+/// ffmpeg is missing). Per-turn recording still runs in that case.
+fn video_start_warning(result: &serde_json::Value, record_video: bool) -> Option<String> {
+    if !record_video {
+        return None;
+    }
+    let state = result
+        .get("structuredContent")
+        .or_else(|| result.get("structured_content"))?;
+    if state.get("video_active").and_then(|v| v.as_bool()) != Some(false) {
+        return None;
+    }
+    // The daemon's text carries the reason and an install hint after the
+    // "Recording started" line.
+    let text: String = result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let detail = text
+        .split_once('\n')
+        .map(|(_, rest)| rest.trim())
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let error = state
+                .get("last_error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            format!("Video capture failed (per-turn recording still running): {error}")
+        });
+    Some(format!(
+        "{detail}\nrecording.mp4 will not be written, so `cua-driver recording render` cannot use this recording."
+    ))
+}
+
+/// The words after `recording render`, flags included. The global parser
+/// keeps only positionals, which would drop `--no-zoom`, `--scale N`, and
+/// `--fast-forward`; global value options such as `--socket` are left out.
+fn recording_render_args(args: &[String]) -> Vec<String> {
+    let mut positional_count = 0;
+    let mut index = 0;
+    while index < args.len() && positional_count < 2 {
+        let arg = args[index].as_str();
+        if VALUE_FLAGS.contains(&arg) {
+            index += 1;
+        } else if !arg.starts_with('-') {
+            positional_count += 1;
+        }
+        index += 1;
+    }
+    let mut out = Vec::new();
+    let mut tail = args[index.min(args.len())..].iter();
+    while let Some(arg) = tail.next() {
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            tail.next();
+        } else if !VALUE_FLAGS
+            .iter()
+            .any(|flag| arg.strip_prefix(flag).is_some_and(|v| v.starts_with('=')))
+        {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// Parsed `recording render` words.
+#[derive(Debug, PartialEq)]
+struct RecordingRenderArgs {
+    positionals: Vec<String>,
+    no_zoom: bool,
+    scale: f64,
+    fast_forward: bool,
+}
+
+fn parse_recording_render_args(args: &[String]) -> RecordingRenderArgs {
+    let mut parsed = RecordingRenderArgs {
+        positionals: Vec::new(),
+        no_zoom: false,
+        scale: 2.0,
+        fast_forward: false,
+    };
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        let scale_value = match a.as_str() {
+            "--no-zoom" => {
+                parsed.no_zoom = true;
+                None
+            }
+            "--fast-forward" => {
+                parsed.fast_forward = true;
+                None
+            }
+            "--scale" => iter.next().map(String::as_str),
+            other => {
+                if let Some(value) = other.strip_prefix("--scale=") {
+                    Some(value)
+                } else {
+                    if !other.starts_with('-') {
+                        parsed.positionals.push(other.to_owned());
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(f) = scale_value.and_then(|v| v.parse::<f64>().ok()) {
+            parsed.scale = f;
+        }
+    }
+    parsed
+}
+
+/// `cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]`
 /// Pure file-to-file work — does NOT go through the daemon.
 ///
-/// Note on flag parsing: the global cua-driver CLI parser strips
-/// recognised flags before this subcommand sees them, leaving only
-/// positionals. So instead of `--output <out>` (which the parser
-/// would consume and lose) we accept the output path as the second
-/// positional. `--no-zoom` and `--scale N` survive because their
-/// values are inline (no separate value token).
+/// The output path is the second positional rather than `--output <out>`.
+/// `args` holds the words after `render`, flags included (see
+/// [`recording_render_args`]).
 fn run_recording_render(args: &[String]) {
-    // First positional = input dir, second positional = output mp4.
-    let positionals: Vec<&String> = args.iter().filter(|s| !s.starts_with("--")).collect();
+    let RecordingRenderArgs {
+        positionals,
+        no_zoom,
+        scale,
+        fast_forward,
+    } = parse_recording_render_args(args);
     let input_dir = match positionals.first() {
         Some(s) if !s.is_empty() => std::path::PathBuf::from(s),
         _ => {
             eprintln!(
-                "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N]"
+                "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]"
             );
             process::exit(64);
         }
@@ -3484,44 +3787,42 @@ fn run_recording_render(args: &[String]) {
         Some(s) if !s.is_empty() => std::path::PathBuf::from(s),
         _ => {
             eprintln!(
-                "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N]"
+                "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]"
             );
             eprintln!("(second positional argument is the output path)");
             process::exit(64);
         }
     };
-    let mut no_zoom = false;
-    let mut scale: f64 = 2.0;
-    let mut iter = args.iter();
-    while let Some(a) = iter.next() {
-        match a.as_str() {
-            "--no-zoom" => no_zoom = true,
-            "--scale" => {
-                if let Some(v) = iter.next() {
-                    if let Ok(f) = v.parse::<f64>() {
-                        scale = f;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 
     let opts = cua_driver_core::recording_render::RenderOptions {
         no_zoom,
         default_scale: scale,
+        fast_forward,
     };
     println!(
-        "Rendering {} -> {}{}",
+        "Rendering {} -> {}{}{}",
         input_dir.display(),
         output_path.display(),
-        if no_zoom { " (no-zoom baseline)" } else { "" }
+        if no_zoom { " (no-zoom baseline)" } else { "" },
+        if fast_forward { " (fast-forward)" } else { "" }
     );
     match cua_driver_core::recording_render::render(&input_dir, &output_path, &opts) {
         Ok(res) => {
             println!("✅ Wrote {}", res.output_path.display());
             println!("   input_duration_ms: {:.0}", res.input_duration_ms);
             println!("   zoom_region_count: {}", res.zoom_region_count);
+            if fast_forward {
+                println!(
+                    "   fast_forwarded: {} stretches, {:.1} s",
+                    res.skipped_count,
+                    res.skipped_ms / 1000.0
+                );
+                if !res.skip_labels_drawn {
+                    eprintln!(
+                        "warning: this ffmpeg has no drawtext filter, so skipped stretches carry no '+N s' label"
+                    );
+                }
+            }
         }
         Err(e) => {
             eprintln!("Render failed: {e}");
@@ -4802,7 +5103,8 @@ fn cli_docs_literal() -> serde_json::Value {
                 ],
                 "flags": [
                     {"name":"direct","short_name":null,"help":"Own the runtime in this MCP process; mutually exclusive with --socket.","default_value":false},
-                    {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false}
+                    {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false},
+                    {"name":"text-only","short_name":null,"help":"Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },
@@ -4985,7 +5287,7 @@ fn cli_docs_literal() -> serde_json::Value {
                         "discussion":"",
                         "arguments":[{"name":"output-dir","help":"Directory to write turn folders into.","type":"Path","is_optional":false}],
                         "options":[],
-                        "flags":[],
+                        "flags":[{"name":"video","short_name":null,"help":"Also record the screen to recording.mp4, which `recording render` reads.","default_value":false}],
                         "subcommands":[]
                     },
                     {
@@ -5015,7 +5317,10 @@ fn cli_docs_literal() -> serde_json::Value {
                             {"name":"out-mp4","help":"Output MP4 path.","type":"Path","is_optional":false}
                         ],
                         "options":[{"name":"scale","short_name":null,"help":"Scale factor for rendered frames.","type":"Number","default_value":null,"is_optional":true}],
-                        "flags":[{"name":"no-zoom","short_name":null,"help":"Disable cursor/action zoom effects in the rendered video.","default_value":false}],
+                        "flags":[
+                            {"name":"no-zoom","short_name":null,"help":"Disable cursor/action zoom effects in the rendered video.","default_value":false},
+                            {"name":"fast-forward","short_name":null,"help":"Play each recorded action and the 1.5 s after it at real speed, and squeeze each idle stretch between actions into 0.6 s labelled with its real length.","default_value":false}
+                        ],
                         "subcommands":[]
                     }
                 ]
@@ -5097,7 +5402,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "test",
                 "abstract": "Check that Cua Driver works on this computer.",
-                "discussion": "Checks permissions, a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
+                "discussion": "Checks the macOS permissions (Linux and Windows have none to check), a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
                 "arguments": no_args,
                 "options": no_options,
                 "flags": [{"name":"json","short_name":null,"help":"Emit the result as JSON.","default_value":false}],
@@ -5134,9 +5439,9 @@ fn cli_docs_literal() -> serde_json::Value {
                 "options": no_options,
                 "flags": no_flags,
                 "subcommands": [
-                    {"name":"status","abstract":"Show the setting and the desktop entry. The default subcommand.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"on","abstract":"Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks.","discussion":"A screenshot Deny saved in the desktop portal keeps it off unless --override-portal-deny is given.","arguments":[],"options":[],"flags":[{"name":"override-portal-deny","short_name":null,"help":"Ignore a screenshot Deny saved in the desktop portal.","default_value":false}],"subcommands":[]},
-                    {"name":"off","abstract":"Turn it off and remove the desktop entry.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
+                    {"name":"status","abstract":"Show the setting, the desktop entry and the Cua KWin helper. The default subcommand.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
+                    {"name":"on","abstract":"Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks.","discussion":"A screenshot Deny saved in the desktop portal keeps it off unless --override-portal-deny is given. Also loads the Cua KWin helper, when it is installed, and has KWin start it with every session.","arguments":[],"options":[],"flags":[{"name":"override-portal-deny","short_name":null,"help":"Ignore a screenshot Deny saved in the desktop portal.","default_value":false}],"subcommands":[]},
+                    {"name":"off","abstract":"Turn it off, remove the desktop entry and unload the Cua KWin helper.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
                 ]
             },
             {
@@ -5292,7 +5597,10 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver mcp-config --client codex --no-skills", "Print setup for Codex only"),
     ]),
     ("recording", &[("cua-driver recording", "Print the current recording state")]),
-    ("recording start", &[("cua-driver recording start ~/cua-trajectories/demo1", "Record turns into a directory")]),
+    ("recording start", &[
+        ("cua-driver recording start ~/cua-trajectories/demo1", "Record turns into a directory"),
+        ("cua-driver recording start ~/cua-trajectories/demo1 --video", "Also record recording.mp4 for `recording render`"),
+    ]),
     ("recording stop", &[("cua-driver recording stop", "Stop recording")]),
     ("recording status", &[("cua-driver recording status", "Print the recording state")]),
     ("recording render", &[("cua-driver recording render ~/cua-trajectories/demo1 demo1.mp4", "Render a recorded trajectory to MP4")]),
@@ -5341,7 +5649,7 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ("autostart status", &[("cua-driver autostart status", "Check the autostart entry")]),
     ("autostart kick", &[("cua-driver autostart kick", "Start the entry now")]),
     ("kwin-capture", &[("cua-driver kwin-capture", "Show whether exact KWin window capture is on")]),
-    ("kwin-capture status", &[("cua-driver kwin-capture status", "Show the setting and the desktop entry")]),
+    ("kwin-capture status", &[("cua-driver kwin-capture status", "Show the setting, the desktop entry and the Cua KWin helper")]),
     ("kwin-capture on", &[("cua-driver kwin-capture on", "Turn exact KWin window capture on")]),
     ("kwin-capture off", &[("cua-driver kwin-capture off", "Turn exact KWin window capture off")]),
     ("skills", &[("cua-driver skills", "Report skill-pack state")]),
@@ -6030,6 +6338,38 @@ fn first_sentence(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// #7285: pasting the Hermes snippet under an existing `mcp_servers`
+    /// mapping must leave one valid mapping holding both servers, not a
+    /// duplicate top-level key that Hermes' YAML loader rejects.
+    #[test]
+    fn hermes_snippet_merges_into_existing_mcp_servers() {
+        let binary = r"C:\Users\o'neil\cua-driver.exe";
+        let snippet = super::hermes_mcp_config_snippet(binary);
+        let existing =
+            "model: x\nmcp_servers:\n  telegram:\n    command: telegram-mcp\n    args: []\n";
+        let fresh = "model: x\nmcp_servers:\n";
+
+        for base in [existing, fresh] {
+            let merged = format!("{base}{snippet}");
+            let config: serde_yaml::Value =
+                serde_yaml::from_str(&merged).unwrap_or_else(|error| panic!("{error}\n{merged}"));
+            let entry = &config["mcp_servers"]["cua-driver"];
+            assert_eq!(entry["command"].as_str(), Some(binary), "{merged}");
+            assert_eq!(entry["args"][0].as_str(), Some("mcp"), "{merged}");
+            assert_eq!(config["model"].as_str(), Some("x"), "{merged}");
+        }
+        let merged: serde_yaml::Value =
+            serde_yaml::from_str(&format!("{existing}{snippet}")).unwrap();
+        assert_eq!(
+            merged["mcp_servers"]["telegram"]["command"].as_str(),
+            Some("telegram-mcp")
+        );
+        assert!(
+            !snippet.lines().any(|line| line.starts_with("mcp_servers")),
+            "snippet must not repeat the top-level key:\n{snippet}"
+        );
+    }
+
     #[test]
     fn launch_reasons_are_closed_labels() {
         assert_eq!(
@@ -6044,6 +6384,14 @@ mod tests {
         assert_eq!(
             LaunchDaemonReason::AppBundleMissing.telemetry_value(),
             "app_bundle_missing"
+        );
+        assert_eq!(
+            LaunchDaemonReason::LaunchAgentNotLoaded.telemetry_value(),
+            "launch_agent_not_loaded"
+        );
+        assert_eq!(
+            LaunchDaemonReason::LaunchAgentIgnoresGrants.telemetry_value(),
+            "launch_agent_ignores_grants"
         );
     }
 
@@ -6627,6 +6975,7 @@ mod tests {
                 "--scale",
                 "2",
                 "--no-zoom",
+                "--fast-forward",
             ],
             &["history", "delete", "--yes"],
             &["history", "show", "42", "--json"],
@@ -6681,6 +7030,113 @@ mod tests {
         for argv in accepted {
             assert_eq!(options_error(argv), None, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn recording_start_video_flag_reaches_start_recording() {
+        let start_args = |values: &[&str]| {
+            let argv = args(values);
+            let positionals = positional_args(&argv);
+            assert_eq!(positionals[..2], ["recording", "start"]);
+            recording_subcommand_args("start", &argv, positionals[2..].iter().copied())
+        };
+        assert_eq!(
+            options_error(&["recording", "start", "/tmp/demo", "--video"]),
+            None
+        );
+        let rest = start_args(&[
+            "recording",
+            "start",
+            "--video",
+            "/tmp/demo",
+            "--socket",
+            "/s",
+        ]);
+        let parsed = parse_recording_start_args(&rest);
+        assert_eq!(parsed.output_dir.map(String::as_str), Some("/tmp/demo"));
+        assert!(parsed.record_video);
+        assert_eq!(
+            start_recording_request_args("/tmp/demo", parsed.record_video),
+            serde_json::json!({"output_dir": "/tmp/demo", "record_video": true})
+        );
+
+        let rest = start_args(&["recording", "start", "/tmp/demo"]);
+        assert!(!parse_recording_start_args(&rest).record_video);
+        assert_eq!(
+            start_recording_request_args("/tmp/demo", false)["record_video"],
+            false
+        );
+    }
+
+    #[test]
+    fn recording_start_reports_video_that_did_not_start() {
+        let failed = serde_json::json!({
+            "content": [{"type": "text", "text": "✅ Recording started -> /tmp/demo\n\n⚠️ Video capture failed (per-turn JSON+screenshot still running):\nffmpeg not found"}],
+            "structuredContent": {"enabled": true, "video_active": false, "last_error": "ffmpeg not found"}
+        });
+        let warning = video_start_warning(&failed, true).expect("warning");
+        assert!(warning.contains("Video capture failed"), "{warning}");
+        assert!(warning.contains("ffmpeg not found"), "{warning}");
+        assert!(!warning.contains("Recording started"), "{warning}");
+
+        let no_text = serde_json::json!({
+            "structuredContent": {"video_active": false, "last_error": "x11grab refused"}
+        });
+        assert!(video_start_warning(&no_text, true)
+            .expect("warning")
+            .contains("x11grab refused"));
+
+        let active = serde_json::json!({"structuredContent": {"video_active": true}});
+        assert_eq!(video_start_warning(&active, true), None);
+        // Without --video, video being off is expected.
+        assert_eq!(video_start_warning(&failed, false), None);
+    }
+
+    #[test]
+    fn recording_render_flags_survive_the_global_parser() {
+        let argv = args(&[
+            "--socket",
+            "/s",
+            "recording",
+            "render",
+            "in",
+            "--scale",
+            "2.5",
+            "out.mp4",
+            "--fast-forward",
+            "--no-zoom",
+            "--socket=/t",
+        ]);
+        let tail = recording_render_args(&argv);
+        assert_eq!(
+            tail,
+            args(&[
+                "in",
+                "--scale",
+                "2.5",
+                "out.mp4",
+                "--fast-forward",
+                "--no-zoom"
+            ])
+        );
+        assert_eq!(
+            parse_recording_render_args(&tail),
+            RecordingRenderArgs {
+                positionals: args(&["in", "out.mp4"]),
+                no_zoom: true,
+                scale: 2.5,
+                fast_forward: true,
+            }
+        );
+        assert_eq!(
+            parse_recording_render_args(&args(&["in", "out.mp4", "--scale=3"])),
+            RecordingRenderArgs {
+                positionals: args(&["in", "out.mp4"]),
+                no_zoom: false,
+                scale: 3.0,
+                fast_forward: false,
+            }
+        );
     }
 
     #[test]

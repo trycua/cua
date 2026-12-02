@@ -22,7 +22,8 @@ import subprocess
 import sys
 import textwrap
 from typing import Any, Callable, Iterable, Mapping, Sequence
-from urllib.error import HTTPError
+from time import sleep
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -148,6 +149,11 @@ class ConventionalEntry:
 PULL_COMMITS_ENDPOINT_CAP = 250
 MAX_COMPARE_PAGES = 100
 
+GET_ATTEMPTS = 5
+GET_BACKOFF_SECONDS = 2.0
+TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
 class GitHubClient:
     """Small GitHub REST client with explicit, testable endpoints."""
 
@@ -168,12 +174,27 @@ class GitHubClient:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        try:
-            with urlopen(request, timeout=30) as response:
-                return json.load(response)
-        except HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")
-            raise ReleaseError(f"GitHub API GET {path} failed: {error.code} {detail}") from error
+        # GET is idempotent, so ride out transient GitHub 5xx, 429 and network
+        # errors instead of failing a whole release over one flaky response.
+        for attempt in range(GET_ATTEMPTS):
+            last = attempt == GET_ATTEMPTS - 1
+            try:
+                with urlopen(request, timeout=30) as response:
+                    return json.load(response)
+            except HTTPError as error:
+                detail = error.read().decode("utf-8", errors="replace")
+                if error.code in TRANSIENT_STATUSES and not last:
+                    sleep(GET_BACKOFF_SECONDS * 2**attempt)
+                    continue
+                raise ReleaseError(
+                    f"GitHub API GET {path} failed: {error.code} {detail}"
+                ) from error
+            except (URLError, TimeoutError) as error:
+                if not last:
+                    sleep(GET_BACKOFF_SECONDS * 2**attempt)
+                    continue
+                raise ReleaseError(f"GitHub API GET {path} failed: {error}") from error
+        raise AssertionError("unreachable")
 
     def send(self, method: str, path: str, payload: Mapping[str, Any]) -> Any:
         request = Request(

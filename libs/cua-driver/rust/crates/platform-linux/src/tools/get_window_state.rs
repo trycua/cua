@@ -690,8 +690,8 @@ impl Tool for GetWindowStateTool {
                 "screenshot_out_file":{"type":"string",
                     "description":"When set, write the PNG to this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead."},
                 "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count. A query that matches nothing says `0 of N elements match`."},
-                "max_elements":{"type":"integer","minimum":1,"description":"Cap on total AT-SPI nodes walked. Default 250, or the saved get_window_state.max_elements (5 000 with query or full_output:true); the response states when the tree was cut. Raise it to read further into a large window."},
-                "max_depth":{"type":"integer","minimum":1,"description":"Cap on the AT-SPI tree walk depth. Omit for the default (uncapped, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deeply nested apps."},
+                "max_elements":{"type":"integer","minimum":1,"description":"Cap on total AT-SPI nodes walked. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search."},
+                "max_depth":{"type":"integer","minimum":1,"description":"Cap on the AT-SPI tree walk depth. Anonymous panel/section/filler/grouping/scroll pane wrappers (no name, description, value or action, such as Electron's nested divs) do not count toward it. Omit for the default (uncapped, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deeply nested apps."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
                 "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge. Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted."},
                 "max_image_dimension":{"type":"integer","minimum":0,"description":"Per-call long-edge override. This value wins over configured and legacy limits; 0 returns native-resolution PNG bytes. Omit to preserve configured behavior."}
@@ -1077,6 +1077,8 @@ impl Tool for GetWindowStateTool {
                             tr.nodes_pending,
                         ));
                         header.push('\n');
+                    } else if let Some(reason) = &tr.frame_suppressed {
+                        header.push_str(&format!("⚠️ element frames omitted: {reason}\n"));
                     } else if !tr.bounds_complete {
                         header.push_str(
                             "⚠️ bounds phase ran out of time: some elements have no frame \
@@ -1101,6 +1103,10 @@ impl Tool for GetWindowStateTool {
                     structured["nodes_visited"] = json!(tr.nodes_visited);
                     structured["nodes_pending"] = json!(tr.nodes_pending);
                     structured["bounds_complete"] = json!(tr.bounds_complete);
+                    if let Some(reason) = &tr.frame_suppressed {
+                        structured["frame_suppressed"] = json!(true);
+                        structured["frame_suppressed_reason"] = json!(reason);
+                    }
                     structured["walk_elapsed_ms"] = json!(tr.elapsed_ms as u64);
                     structured["timeout_ms"] = json!(timeout_ms);
                     structured["tree_markdown"] = json!(tr.tree_markdown);
@@ -1345,10 +1351,7 @@ impl Tool for GetWindowStateTool {
                     structured["screenshot_height"] = json!(h);
                     structured["screenshot_frame_valid"] = json!(true);
                     if let Some(ow) = orig_w {
-                        if ow > 0 {
-                            structured["frame_scale"] = json!(w as f64 / ow as f64);
-                            structured["screenshot_original_width"] = json!(ow);
-                        }
+                        cua_driver_core::element_frame::publish_frame_scale(&mut structured, w, ow);
                     }
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
@@ -1398,16 +1401,7 @@ impl Tool for GetWindowStateTool {
                     structured["follow_up"] = json!(note);
                     content.push(cua_driver_core::protocol::Content::text(note));
                 }
-                structured["coordinate_frame"] = json!("window");
-                structured["frame_note"] = json!(
-                    "x/y for click / double_click / right_click / drag / scroll on this \
-                     window are pixels of THIS screenshot (window-local, 0..screenshot_width \
-                     x 0..screenshot_height), as are the element frames; the screenshot is \
-                     kept at or below 1.15 megapixels so the image you read is the image these \
-                     pixels index (frame_scale < 1 says the window was downsized to it). \
-                     window_bounds is where it sits on the screen. Pass scope:\"desktop\" only \
-                     for get_desktop_state pixels."
-                );
+                cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
                 if display_only {
                     cua_driver_core::window_state_view::mark_display_only(&mut structured);
                 }

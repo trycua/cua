@@ -230,6 +230,23 @@ There is no standalone `screenshot` tool. Use `get_window_state` for a window
 tree plus screenshot, `get_desktop_state` for a full-display screenshot, and
 `zoom` for a cropped region.
 
+### Text-only models
+
+Some model endpoints reject any request that carries an image, and one
+screenshot in the history ends the session. Start the server with
+`--text-only` for those models:
+
+```bash
+claude mcp add --transport stdio cua-driver -- cua-driver mcp --text-only
+```
+
+The MCP process then sends every tool that accepts `include_screenshot` a
+`false` value and replaces any image the driver still returns (for example
+from `zoom` or `get_desktop_state`) with a text note. Text, `snapshot_id`, and
+`element_token` values are unchanged, so the model works from the
+accessibility tree. `--text-only` cannot be combined with
+`CUA_DRIVER_MCP_ENVELOPES=1`.
+
 ## macOS process identity and permissions
 
 macOS attributes Accessibility and Screen Recording grants to a responsible app identity, not simply to an executable path. Use one of these supported launch modes:

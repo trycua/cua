@@ -1598,6 +1598,13 @@ pub(crate) fn foreground_structured(
 pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::ForegroundReport) {
     v["foreground"] = report.to_json();
     v["focus_after"] = json!(report.focus_after.as_str());
+    if report.keyboard_grabbed {
+        v["warning"] = json!(
+            "an active keyboard grab that could not be attributed to the target was \
+             observed before the keys were sent; they may have gone to the grab's owner \
+             instead. Verify with a screenshot."
+        );
+    }
     let confirming_change = report
         .window_change
         .as_ref()
@@ -1611,7 +1618,9 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
                 "detail": format!("focus_after={}; {change}", report.focus_after.as_str()),
             })
         }
-        None if report.focus_after == crate::input::FocusAfter::Elsewhere => {
+        None if report.focus_after == crate::input::FocusAfter::Elsewhere
+            && !report.keyboard_grabbed =>
+        {
             v["effect"] = json!("suspected_noop");
             v["warning"] = json!(
                 "input focus left the target process before the post-check; the input \
@@ -1622,9 +1631,18 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
         None => json!({
             "kind": "native_api_result",
             "detail": format!(
-                "real input delivered to the activated window (focus_after={}); {}",
+                "{} (focus_after={}); {}",
+                if report.keyboard_grabbed {
+                    "real input sent after a keyboard grab of unknown owner was observed, \
+                     so its delivery to the activated window is unproven"
+                } else {
+                    "real input delivered to the activated window"
+                },
                 report.focus_after.as_str(),
                 match &report.window_change {
+                    Some(change) if report.window_change_owned => {
+                        format!("{change}, not attributed to this input")
+                    }
                     Some(change) => format!("{change}, not attributed to the target process"),
                     None => "no window change observed".to_owned(),
                 }
@@ -1714,6 +1732,7 @@ mod pointer_argument_tests {
             window_change: Some("appeared: window 9 \"Brightness-Contrast\"".into()),
             window_change_owned: true,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured("x11_xtest_fg", report, serde_json::Map::new());
         assert_eq!(v["effect"], "confirmed");
@@ -1727,6 +1746,7 @@ mod pointer_argument_tests {
             window_change: None,
             window_change_owned: false,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured("x11_xtest_fg", quiet, serde_json::Map::new());
         assert_eq!(v["effect"], "unverifiable");
@@ -1739,6 +1759,7 @@ mod pointer_argument_tests {
             window_change: Some("closed: window 3 \"Format Cells\"".into()),
             window_change_owned: true,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured("x11_xtest_fg", closed, serde_json::Map::new());
         assert_eq!(v["effect"], "confirmed");
@@ -1754,6 +1775,7 @@ mod pointer_argument_tests {
             window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
             window_change_owned: false,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured(
             "x11_xtest_fg",
@@ -1782,9 +1804,46 @@ mod pointer_argument_tests {
             window_change: None,
             window_change_owned: false,
             menu_open: None,
+            keyboard_grabbed: false,
         };
         let v = foreground_structured("x11_xtest_fg", lost, serde_json::Map::new());
         assert_eq!(v["effect"], "suspected_noop");
+        // Keys sent after a grab of unknown owner was observed are unproven: no
+        // delivery claim, and no window change confirms them, not even one
+        // of the target's own, which may change on its own.
+        let grabbed = |window_change_owned| crate::input::ForegroundReport {
+            already_active: true,
+            retried_activation: false,
+            confirm_ms: 0,
+            focus_after: crate::input::FocusAfter::Target,
+            window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
+            window_change_owned,
+            menu_open: None,
+            keyboard_grabbed: true,
+        };
+        let v = foreground_structured("x11_xtest_fg", grabbed(false), serde_json::Map::new());
+        assert_eq!(v["effect"], "unverifiable");
+        assert_eq!(v["verified"], false);
+        assert_eq!(v["foreground"]["keyboard_grab"], "unattributed");
+        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
+        let detail = v["evidence"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("unproven"), "{detail}");
+        assert!(!detail.contains("delivered to"), "{detail}");
+        let v = foreground_structured("x11_xtest_fg", grabbed(true), serde_json::Map::new());
+        assert_eq!(v["effect"], "unverifiable");
+        assert_eq!(v["verified"], false);
+        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
+        // Focus that left the target does not hide the grab either: the
+        // keys still stay unproven, with the grab named, not a no-op.
+        let elsewhere = crate::input::ForegroundReport {
+            focus_after: crate::input::FocusAfter::Elsewhere,
+            ..grabbed(false)
+        };
+        let v = foreground_structured("x11_xtest_fg", elsewhere, serde_json::Map::new());
+        assert_eq!(v["effect"], "unverifiable");
+        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
+        let detail = v["evidence"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("unproven"), "{detail}");
     }
 }
 
@@ -2220,7 +2279,7 @@ pub(crate) enum KeyRoute {
     /// Activated the window and injected via XTest.
     Foreground(crate::input::ForegroundReport),
     /// Real key events through the session's XI2 virtual master keyboard.
-    Mpx(crate::input::KeyboardDeliveryReport),
+    Mpx(Box<crate::input::KeyboardDeliveryReport>),
     /// Legacy synthetic XSendEvent (core-only toolkits, Tk, xterm).
     Synthetic,
     /// Written to the terminal's pty master.
@@ -2304,7 +2363,7 @@ pub(crate) fn background_key_route(
         match delivered {
             Ok((mut report, guard)) => {
                 report.focus_guard = guard;
-                return Ok(KeyRoute::Mpx(report));
+                return Ok(KeyRoute::Mpx(Box::new(report)));
             }
             Err(error) if crate::input::is_uinput_unavailable(&error) => return Err(error),
             Err(error) if is_popup_keyboard_grab(&error) => return Err(error),

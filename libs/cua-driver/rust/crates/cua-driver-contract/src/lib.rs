@@ -23,6 +23,7 @@ mod outputs;
 mod session;
 mod verification;
 mod visual;
+pub mod window_id;
 mod windows;
 pub mod witness;
 pub use windows::*;

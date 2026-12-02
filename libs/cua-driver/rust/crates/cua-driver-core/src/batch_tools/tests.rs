@@ -244,6 +244,27 @@ async fn a_one_step_batch_keeps_the_full_waits() {
     assert_eq!(pacings, vec![("click".to_owned(), Single)]);
 }
 
+/// #5617: a step names a window id above 2^53 - 1 by the decimal string the
+/// MCP boundary emitted for it; the step and the end observation of that
+/// window both run against the exact `u64`.
+#[tokio::test]
+async fn a_decimal_string_window_id_in_a_step_addresses_the_exact_window() {
+    const ID: u64 = 8_150_598_731_930_175_945;
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "steps": [{"tool": "click", "args": {"pid": 46, "window_id": ID.to_string()}}],
+            "observe": {},
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.last("click")["window_id"].as_u64(), Some(ID));
+    assert_eq!(
+        harness.last("get_window_state")["window_id"].as_u64(),
+        Some(ID)
+    );
+}
+
 #[tokio::test]
 async fn runs_steps_in_order_and_reports_each() {
     let harness = Harness::new();

@@ -38,8 +38,8 @@ use uuid::Uuid;
 use crate::session::register_scoped_fallible_session_end_hook;
 
 use super::binding::{
-    cardinality_exact_candidate, correlate, selected_tab_target_id, BindingOutcome,
-    CdpWindowCandidate,
+    cardinality_exact_candidate, correlate, correlate_with_native_windows, selected_tab_target_id,
+    BindingOutcome, CdpWindowCandidate,
 };
 use super::cdp_ws::{CdpConnection, CdpPool};
 use super::grant::{Attachment, ExistingProfileGrant, ExistingProfileGrants, GrantLookup};
@@ -434,6 +434,9 @@ fn is_semantic_document_size_error(error: &anyhow::Error) -> bool {
         "object reference chain is too long",
         "message is too large",
         "serialization",
+        // Chromium refuses replies nested past its CBOR stack limit.
+        "stack limit exceeded",
+        "reply could not be decoded",
     ]
     .iter()
     .any(|needle| message.contains(needle))
@@ -556,12 +559,82 @@ pub(crate) struct SemanticSnapshotOutcome {
 
 pub(crate) struct BrowserTabScreenshot {
     pub data_base64: String,
+    pub mime_type: &'static str,
     pub width: u32,
     pub height: u32,
     pub viewport_css_width: f64,
     pub viewport_css_height: f64,
     pub pixel_to_css_scale_x: f64,
     pub pixel_to_css_scale_y: f64,
+    /// The captured region when the caller asked for `screenshot_clip`.
+    pub clip: Option<AppliedViewportClip>,
+}
+
+/// A caller-requested region, in viewport CSS pixels from the viewport's
+/// top-left corner. Validated by the tool before it reaches the engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ViewportClip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The region actually captured: the requested clip intersected with the
+/// live viewport. `clamped` says the right or bottom edge was cut.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AppliedViewportClip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub clamped: bool,
+}
+
+/// What a tab screenshot should deliver. The default is the full viewport
+/// as a native-resolution PNG.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TabScreenshotRequest {
+    pub max_dim: u32,
+    pub encoding: crate::image_utils::ScreenshotEncoding,
+    pub clip: Option<ViewportClip>,
+}
+
+/// A tab screenshot fails either because the request does not fit the live
+/// page (an argument error the caller can fix) or because the browser route
+/// refused.
+pub(crate) enum CaptureTabScreenshotError {
+    InvalidArguments(String),
+    Refusal(BrowserRefusal),
+}
+
+impl From<BrowserRefusal> for CaptureTabScreenshotError {
+    fn from(refusal: BrowserRefusal) -> Self {
+        Self::Refusal(refusal)
+    }
+}
+
+/// Intersect `clip` with a `width` x `height` viewport. Only the right and
+/// bottom edges can be cut, since the tool refuses negative origins.
+fn apply_viewport_clip(
+    clip: ViewportClip,
+    width: f64,
+    height: f64,
+) -> Result<AppliedViewportClip, String> {
+    let clipped_width = (width - clip.x).min(clip.width);
+    let clipped_height = (height - clip.y).min(clip.height);
+    if clipped_width < 1.0 || clipped_height < 1.0 {
+        return Err(format!(
+            "screenshot_clip lies outside the {width}x{height} viewport"
+        ));
+    }
+    Ok(AppliedViewportClip {
+        x: clip.x,
+        y: clip.y,
+        width: clipped_width,
+        height: clipped_height,
+        clamped: clip.x + clip.width > width || clip.y + clip.height > height,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -946,11 +1019,23 @@ impl BrowserEngine {
     /// for its session end to retry.
     async fn release_ended_grant(&self, grant: ExistingProfileGrant) {
         if let Some(request) = grant.setup_cleanup() {
-            if self
-                .platform
-                .cleanup_existing_profile_setup(request)
-                .is_err()
-            {
+            // The cleanup drives the browser's own UI synchronously for
+            // seconds, so it runs on the blocking pool: that keeps the
+            // runtime's sockets and timers going on every runtime flavour,
+            // including current-thread ones. The debt is recorded inside the
+            // closure, so a caller cancelled while waiting still leaves a
+            // failed cleanup owed to the session end.
+            let platform = Arc::clone(&self.platform);
+            let grants = Arc::clone(&self.existing_profile_grants);
+            let owed = grant.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                let cleaned = platform.cleanup_existing_profile_setup(request);
+                if cleaned.is_err() {
+                    grants.owe_cleanup(owed);
+                }
+            });
+            if task.await.is_err() {
+                // The cleanup panicked before it could report; it is still owed.
                 self.existing_profile_grants.owe_cleanup(grant.clone());
             }
         }
@@ -1625,7 +1710,17 @@ impl BrowserEngine {
         };
         let candidates = self.window_candidates(&conn).await?;
 
-        let correlation = correlate(&native, &candidates, BOUNDS_TOLERANCE_PX);
+        let mut correlation = correlate(&native, &candidates, BOUNDS_TOLERANCE_PX);
+        if matches!(correlation, BindingOutcome::Ambiguous(_)) {
+            if let Some(windows) = self.platform.native_windows(pid).await? {
+                correlation = correlate_with_native_windows(
+                    &native,
+                    &candidates,
+                    &windows,
+                    BOUNDS_TOLERANCE_PX,
+                );
+            }
+        }
         let (candidate, quality) = match correlation {
             BindingOutcome::Bound {
                 candidate,
@@ -2300,12 +2395,18 @@ impl BrowserEngine {
     /// CDP session. This route never calls `Target.activateTarget`,
     /// `Page.bringToFront`, or a native foreground API, so an already-open
     /// inactive tab stays inactive.
+    ///
+    /// The endpoint's PNG is bounded and validated before it is decoded, then
+    /// downscaled to `request.max_dim` (`0`: native) and encoded as
+    /// `request.encoding`. A `request.clip` narrows the capture to that region
+    /// of the viewport.
     pub(crate) async fn capture_tab_screenshot(
         &self,
         session: &str,
         target_id: &str,
         tab_id: &str,
-    ) -> Result<BrowserTabScreenshot, BrowserRefusal> {
+        request: TabScreenshotRequest,
+    ) -> Result<BrowserTabScreenshot, CaptureTabScreenshotError> {
         let record = self.store.get_target(session, target_id)?;
         let tab = record.tabs.get(tab_id).cloned().ok_or_else(|| {
             refuse(
@@ -2320,6 +2421,16 @@ impl BrowserEngine {
             .await
             .map_err(|error| route_err("Page.getLayoutMetrics failed", error))?;
         let viewport = browser_screenshot_viewport(&metrics)?;
+        let clip = request
+            .clip
+            .map(|clip| apply_viewport_clip(clip, viewport.width, viewport.height))
+            .transpose()
+            .map_err(CaptureTabScreenshotError::InvalidArguments)?;
+        // CDP takes the clip in document coordinates: offset by the scroll.
+        let (clip_x, clip_y, clip_width, clip_height) = match clip {
+            Some(clip) => (clip.x, clip.y, clip.width, clip.height),
+            None => (0.0, 0.0, viewport.width, viewport.height),
+        };
         let response = conn
             .call(
                 Some(&cdp_session),
@@ -2329,10 +2440,10 @@ impl BrowserEngine {
                     "fromSurface": true,
                     "captureBeyondViewport": false,
                     "clip": {
-                        "x": viewport.page_x,
-                        "y": viewport.page_y,
-                        "width": viewport.width,
-                        "height": viewport.height,
+                        "x": viewport.page_x + clip_x,
+                        "y": viewport.page_y + clip_y,
+                        "width": clip_width,
+                        "height": clip_height,
                         "scale": 1.0,
                     },
                 }),
@@ -2353,7 +2464,8 @@ impl BrowserEngine {
             return Err(route_err(
                 "Page.captureScreenshot returned oversized data",
                 "encoded payload exceeds the browser screenshot limit",
-            ));
+            )
+            .into());
         }
         let png = BASE64.decode(&data_base64).map_err(|error| {
             route_err(
@@ -2368,7 +2480,8 @@ impl BrowserEngine {
                     "decoded PNG is {} bytes; limit is {MAX_BROWSER_SCREENSHOT_BYTES}",
                     png.len()
                 ),
-            ));
+            )
+            .into());
         }
         let (width, height) = crate::image_utils::png_dimensions(&png).map_err(|error| {
             route_err(
@@ -2380,16 +2493,25 @@ impl BrowserEngine {
             return Err(route_err(
                 "Page.captureScreenshot returned malformed data",
                 "PNG dimensions must be non-zero",
-            ));
+            )
+            .into());
         }
+        // A PNG that needs no downscale passes through `encode` byte for
+        // byte, so callers that pass no screenshot options see no change.
+        let (bytes, width, height) = crate::image_utils::CapturedImage::Png(png)
+            .encode(request.max_dim, request.encoding)
+            .map_err(|error| route_err("browser screenshot encoding failed", error))?;
+        let data_base64 = BASE64.encode(bytes);
         Ok(BrowserTabScreenshot {
             data_base64,
+            mime_type: request.encoding.mime_type(),
             width,
             height,
             viewport_css_width: viewport.width,
             viewport_css_height: viewport.height,
-            pixel_to_css_scale_x: viewport.width / f64::from(width),
-            pixel_to_css_scale_y: viewport.height / f64::from(height),
+            pixel_to_css_scale_x: clip_width / f64::from(width),
+            pixel_to_css_scale_y: clip_height / f64::from(height),
+            clip,
         })
     }
 
@@ -3335,6 +3457,164 @@ async fn live_title(conn: &Arc<CdpConnection>, cdp_target_id: &str, fallback: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A platform whose remote-debugging cleanup blocks the calling thread
+    /// for `delay` and then fails, as a stuck browser UI would.
+    struct SlowCleanupPlatform {
+        delay: std::time::Duration,
+        started: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl BrowserPlatform for SlowCleanupPlatform {
+        fn cleanup_existing_profile_setup(
+            &self,
+            _request: super::super::platform::ExistingProfileSetupRequest,
+        ) -> Result<bool, BrowserRefusal> {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            Err(BrowserRefusal::new(
+                BrowserRefusalCode::BrowserRequiresSetup,
+                "cleanup failed",
+            ))
+        }
+
+        async fn classify_browser(&self, _: i64) -> Result<BrowserClassification, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn native_window(&self, _: i64, _: u64) -> Result<NativeWindowInfo, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn is_only_exact_native_window(
+            &self,
+            _: i64,
+            _: u64,
+        ) -> Result<Option<bool>, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn discover_owned_endpoint(
+            &self,
+            _: i64,
+        ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn process_fingerprint(
+            &self,
+            _: i64,
+        ) -> Result<crate::browser::types::ProcessFingerprint, BrowserRefusal> {
+            unreachable!()
+        }
+        async fn prepare_endpoint(
+            &self,
+            _: crate::browser::platform::PrepareRequest,
+        ) -> Result<crate::browser::platform::PrepareOutcome, BrowserRefusal> {
+            unreachable!()
+        }
+    }
+
+    fn engine_with_owed_cleanup(
+        delay: std::time::Duration,
+    ) -> (Arc<BrowserEngine>, Arc<SlowCleanupPlatform>) {
+        let platform = Arc::new(SlowCleanupPlatform {
+            delay,
+            started: Default::default(),
+        });
+        let engine = BrowserEngine::new(platform.clone());
+        let grant = engine.existing_profile_grants.mint(
+            "s",
+            None,
+            42,
+            9,
+            crate::browser::types::ProcessFingerprint {
+                pid: 42,
+                start_time: Some(7),
+                executable: Some("chrome".to_owned()),
+            },
+            "chromium".to_owned(),
+            crate::browser::types::BrowserProduct::GoogleChrome,
+            "ws://127.0.0.1:1/devtools/browser/x".to_owned(),
+            true,
+            None,
+        );
+        assert!(grant.setup_cleanup().is_some());
+        (engine, platform)
+    }
+
+    /// How long a 10 ms timer task takes to fire while a grant's cleanup
+    /// blocks its thread for 1.5 s.
+    async fn timer_latency_during_cleanup() -> std::time::Duration {
+        let (engine, platform) = engine_with_owed_cleanup(std::time::Duration::from_millis(1500));
+        let revoke = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.revoke_existing_profile_grant("s", None, 42).await }
+        });
+        while !platform.started.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let started = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let latency = started.elapsed();
+        revoke.await.unwrap();
+        // A failed cleanup stays owed to the session end.
+        assert_eq!(
+            engine
+                .existing_profile_grants
+                .end_session("s")
+                .owed_cleanups
+                .len(),
+            1
+        );
+        latency
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn ended_grant_cleanup_keeps_a_multi_thread_runtime_running() {
+        assert!(timer_latency_during_cleanup().await < std::time::Duration::from_millis(1000));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ended_grant_cleanup_keeps_a_current_thread_runtime_running() {
+        assert!(timer_latency_during_cleanup().await < std::time::Duration::from_millis(1000));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_release_still_owes_a_failed_cleanup() {
+        let (engine, platform) = engine_with_owed_cleanup(std::time::Duration::from_millis(300));
+        let revoke = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.revoke_existing_profile_grant("s", None, 42).await }
+        });
+        while !platform.started.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        revoke.abort();
+        let _ = revoke.await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert_eq!(
+            engine
+                .existing_profile_grants
+                .end_session("s")
+                .owed_cleanups
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn reply_depth_refusals_take_the_bounded_dom_fallback() {
+        for message in [
+            // Verbatim from Chrome 156 for a page about 150 elements deep.
+            "CDP DOM.getDocument failed (-32000): Failed to convert response to JSON: \
+             CBOR: stack limit exceeded at position 20082",
+            "CDP DOM.getDocument reply could not be decoded: it nests 600 levels deep, \
+             above the 512-level limit",
+        ] {
+            let error = anyhow::anyhow!(message);
+            assert!(is_semantic_document_fallback_error(&error), "{message}");
+            assert!(!is_semantic_document_timeout_error(&error), "{message}");
+        }
+    }
 
     #[test]
     fn endpoint_access_policy_requires_grants_for_standalone_consumers() {

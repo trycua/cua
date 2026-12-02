@@ -215,22 +215,29 @@ fn probe_install_layout() -> Probe {
     }
 }
 
-/// Probe: package-home directory (`~/.cua-driver`) — counts cached
-/// release dirs so the user can sanity-check
-/// `CUA_DRIVER_RS_KEEP_VERSIONS` is doing the right thing. Renamed from
-/// `.cua-driver-rs/` in v0.2.16 to match the install-path rename (PR #1644).
-fn probe_home_dir(cua_home: Option<&Path>) -> Probe {
+/// Probe: the package home (`~/.cua-driver`, or `CUA_DRIVER_RS_HOME` as the
+/// installers honor it) — counts cached release dirs so the user can
+/// sanity-check `CUA_DRIVER_RS_KEEP_VERSIONS` is doing the right thing, and
+/// names where `config.json` lives when that is somewhere else.
+fn probe_home_dir(cua_home: Option<&Path>, config_home: Option<&Path>) -> Probe {
     let Some(cua_home) = cua_home else {
         return Probe::warn("home dir", "neither HOME nor USERPROFILE set");
     };
+    let with_config = |probe: Probe| match config_home {
+        Some(config_home) if config_home != cua_home => probe.with_detail(format!(
+            "config.json: {}",
+            config_home.join("config.json").display()
+        )),
+        _ => probe,
+    };
     if !cua_home.exists() {
-        return Probe::warn(
+        return with_config(Probe::warn(
             "home dir",
             format!(
                 "{} does not exist yet (created on first run)",
                 cua_home.display()
             ),
-        );
+        ));
     }
     let releases = cua_home.join("packages").join("releases");
     // Only count subdirectories — bare files inside `releases/` (stray
@@ -244,14 +251,14 @@ fn probe_home_dir(cua_home: Option<&Path>) -> Probe {
                 .count()
         })
         .unwrap_or(0);
-    Probe::ok(
+    with_config(Probe::ok(
         "home dir",
         format!(
             "{} ({release_count} release dir{} cached)",
             cua_home.display(),
             if release_count == 1 { "" } else { "s" },
         ),
-    )
+    ))
 }
 
 /// Probe the same effective persisted/environment state as `telemetry status`.
@@ -629,9 +636,11 @@ fn append_platform_probes(report: &mut Report) {
 /// can be repaired safely: on macOS it makes LaunchServices forget every other
 /// copy of the app (no files are deleted).
 pub fn run(fix: bool) -> Report {
+    let paths = crate::bundle::app_paths();
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut report = assemble(
-        crate::bundle::app_paths().home.as_deref(),
+        paths.package_home.as_deref(),
+        paths.home.as_deref(),
         &crate::telemetry::status(),
         append_platform_probes,
     );
@@ -690,13 +699,14 @@ fn append_install_hygiene_probes(report: &mut Report, fix: bool) {
 /// The cross-platform probes over explicit host inputs, then `platform`'s.
 fn assemble(
     cua_home: Option<&Path>,
+    config_home: Option<&Path>,
     telemetry: &crate::telemetry::TelemetryStatus,
     platform: impl FnOnce(&mut Report),
 ) -> Report {
     let mut report = Report::default();
     report.push(probe_version());
     report.push(probe_install_layout());
-    report.push(probe_home_dir(cua_home));
+    report.push(probe_home_dir(cua_home, config_home));
     report.push(probe_telemetry(telemetry));
     platform(&mut report);
     report
@@ -786,17 +796,49 @@ mod tests {
         assert_eq!(v.label, "binary");
         let i = probe_install_layout();
         assert_eq!(i.label, "install dir");
-        let h = probe_home_dir(Some(home.path()));
+        let h = probe_home_dir(Some(home.path()), Some(home.path()));
         assert_eq!(h.label, "home dir");
-        assert_eq!(probe_home_dir(None).status, Status::Warn);
+        assert_eq!(probe_home_dir(None, None).status, Status::Warn);
         let t = probe_telemetry(&telemetry_status());
         assert_eq!(t.label, "telemetry");
     }
 
     #[test]
+    fn home_dir_probe_reports_the_package_home_and_where_config_lives() {
+        let package_home = tempfile::tempdir().unwrap();
+        let config_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(package_home.path().join("packages/releases/1.0.0")).unwrap();
+
+        let split = probe_home_dir(Some(package_home.path()), Some(config_home.path()));
+        assert_eq!(split.status, Status::Ok);
+        assert_eq!(
+            split.message,
+            format!("{} (1 release dir cached)", package_home.path().display())
+        );
+        assert_eq!(
+            split.detail.as_deref(),
+            Some(
+                format!(
+                    "config.json: {}",
+                    config_home.path().join("config.json").display()
+                )
+                .as_str()
+            )
+        );
+
+        let missing = package_home.path().join("not-yet");
+        let warned = probe_home_dir(Some(&missing), Some(config_home.path()));
+        assert_eq!(warned.status, Status::Warn);
+        assert_eq!(split.detail, warned.detail);
+
+        let same = probe_home_dir(Some(package_home.path()), Some(package_home.path()));
+        assert_eq!(same.detail, None);
+    }
+
+    #[test]
     fn run_emits_at_least_cross_platform_probes() {
         let home = tempfile::tempdir().unwrap();
-        let report = assemble(Some(home.path()), &telemetry_status(), |report| {
+        let report = assemble(Some(home.path()), None, &telemetry_status(), |report| {
             report.push(Probe::ok("platform", "probed"))
         });
         // 4 cross-platform + the platform-specific ones.

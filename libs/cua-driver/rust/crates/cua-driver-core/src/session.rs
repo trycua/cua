@@ -380,13 +380,14 @@ enum EpisodePhase {
     /// against any stray legacy `session_end` that a mixed-version rollout
     /// might still send: `fire_session_end` is the single fan-out point and
     /// must be idempotent because the overlay Remove and recording stop run
-    /// exactly once. Growth is bounded (one short entry per ended session over
-    /// the daemon's lifetime); eviction is a deliberate non-blocking
-    /// follow-up.
+    /// exactly once.
     ///
     /// It is also the resurrection guard: later calls on the id are refused,
     /// so a stray late action cannot recreate session-owned state, except as
-    /// [`Lifecycle::claim`] allows.
+    /// [`Lifecycle::claim`] allows. It is forgotten only when its absence
+    /// admits exactly what it admits (see
+    /// [`Lifecycle::released_tombstones`]), so an ended id is never
+    /// treated as never-ended by a transport that can still reach it.
     Ended {
         by: EndedBy,
         /// The transport that held the episode. `None` only for a legacy end
@@ -700,6 +701,48 @@ impl Lifecycle {
         }
         live.last_activity = Instant::now();
         live
+    }
+
+    /// The ended episodes whose absence admits exactly the
+    /// claims their presence does, for every transport that can still reach
+    /// the daemon. That holds once the episode's owner transport has closed,
+    /// [`CLOSED_OWNER_GRACE`] has passed since (the same boundary after which
+    /// [`Lifecycle::forget_closed_owners`] stops refusing that owner), and the
+    /// episode's cleanup has finished, for a label not ended with
+    /// `end_session`: [`Lifecycle::claim`] already releases it to every other
+    /// transport, as absence would.
+    ///
+    /// A label ended with `end_session` stays: other transports' ordinary
+    /// calls on it are refused until a `start_session`, and absence would
+    /// admit them. So does the closed owner's own unnamed id, which another
+    /// transport can still name as a public `session` label and which is
+    /// never released, and every episode a live or recently closed owner
+    /// holds or held.
+    fn released_tombstones(&self, now: Instant) -> Vec<String> {
+        self.episodes
+            .iter()
+            .filter(|(id, episode)| self.is_released_tombstone(id, episode, now))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Whether `episode`, the one recorded for `id`, is a tombstone
+    /// [`Lifecycle::released_tombstones`] would return.
+    fn is_released_tombstone(&self, id: &str, episode: &Episode, now: Instant) -> bool {
+        match &episode.phase {
+            EpisodePhase::Ended {
+                by,
+                owner: Some(owner),
+                cleanup: Cleanup::Done,
+            } => {
+                owner != id
+                    && *by != EndedBy::Explicit
+                    && self.closed_transports.get(owner).is_some_and(|closed_at| {
+                        now.saturating_duration_since(*closed_at) >= CLOSED_OWNER_GRACE
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// Forget closed owners past [`CLOSED_OWNER_GRACE`] that no labelled
@@ -1195,16 +1238,15 @@ fn snapshots_matching(
 /// call it sent before the close that lands after it. These ends are never
 /// explicit, whatever `reason` the transport reports.
 pub fn end_sessions_for_owner(owner_transport: &str, reason: SessionEndReason) -> usize {
+    forget_released_tombstones();
     let ids = {
         let mut lifecycle = lifecycle();
         // Refuse the owner before ending what it holds, so a call it sent
         // before closing cannot bind a new episode while the ends below run.
         if is_trackable(owner_transport) {
-            let now = Instant::now();
-            lifecycle.forget_closed_owners(now);
             lifecycle
                 .closed_transports
-                .insert(owner_transport.to_owned(), now);
+                .insert(owner_transport.to_owned(), Instant::now());
         }
         let mut ids = lifecycle.live_ids(|_, live| live.owner_transport == owner_transport);
         ids.extend(lifecycle.dormant_ids(|_, owner| owner == Some(owner_transport)));
@@ -1216,6 +1258,62 @@ pub fn end_sessions_for_owner(owner_transport: &str, reason: SessionEndReason) -
         end_session_with_reason(id, reason, false, Some(owner_transport));
     }
     ids.len()
+}
+
+/// Forget every tombstone [`Lifecycle::released_tombstones`] proves
+/// redundant, and the closed owners nothing names any more. Released labels
+/// then no longer accumulate; tombstones of labels ended with `end_session`
+/// and of closed transports' unnamed ids are kept.
+///
+/// Each id's revive hooks run first, while its tombstone still refuses or
+/// replaces every claim, as a claim that replaced the tombstone would run
+/// them. Platform render-side tombstones keyed on the id are dropped before
+/// any call can find the id absent and start a fresh episode without a
+/// revival, so that episode's first cursor command reaches the renderer
+/// after the revival. The end-order lock is held throughout, so no end can
+/// change an ended episode in between; a claim that replaces one in the
+/// meantime leaves it live, and it is not forgotten.
+pub(crate) fn forget_released_tombstones() -> usize {
+    let registered = revive_hooks()
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    let _ends = end_order();
+    let candidates = lifecycle().released_tombstones(Instant::now());
+    for id in &candidates {
+        for hook in &registered {
+            hook(id.as_str());
+        }
+    }
+    let mut lifecycle = lifecycle();
+    let now = Instant::now();
+    let mut forgotten = 0;
+    for id in &candidates {
+        let still_released = lifecycle
+            .episodes
+            .get(id)
+            .is_some_and(|episode| lifecycle.is_released_tombstone(id, episode, now));
+        if still_released {
+            lifecycle.episodes.remove(id);
+            forgotten += 1;
+        }
+    }
+    lifecycle.forget_closed_owners(now);
+    forgotten
+}
+
+/// Move `owner_transport`'s close back past [`CLOSED_OWNER_GRACE`], so a
+/// test can reach the point where its tombstones may be forgotten.
+#[cfg(test)]
+pub(crate) fn age_closed_transport_past_grace(owner_transport: &str) {
+    let mut lifecycle = lifecycle();
+    let closed_at = lifecycle
+        .closed_transports
+        .get_mut(owner_transport)
+        .expect("the transport has closed");
+    *closed_at = Instant::now().checked_sub(CLOSED_OWNER_GRACE).unwrap();
 }
 
 /// Whether `id` is a real, trackable session id (not the anonymous fallback).
@@ -1443,8 +1541,10 @@ impl Drop for SessionEndHookRegistration {
     }
 }
 
-/// Register a runtime-owned callback for a successful explicit revival.
-/// Dropping the returned guard removes the callback.
+/// Register a runtime-owned callback for a successful revival, and for an
+/// ended id whose tombstone is forgotten once its owner transport is gone.
+/// Either way the id is no longer ended. Dropping the returned guard removes
+/// the callback.
 pub fn register_scoped_session_revive_hook(
     hook: impl Fn(&str) + Send + Sync + 'static,
 ) -> SessionReviveHookRegistration {
@@ -1750,9 +1850,15 @@ pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
     let mut failures = Vec::new();
     let mut lifecycle = loop {
         for (id, hook) in work {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (hook.callback)(session_id)
-            }));
+            // Hooks are synchronous and may take seconds (a browser hook walks
+            // the browser's UI to turn remote debugging back off). Callers run
+            // on async workers, so keep the runtime's sockets and timers going
+            // meanwhile.
+            let result = crate::blocking::run_blocking_section(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (hook.callback)(session_id)
+                }))
+            });
             match result {
                 Ok(Ok(())) => successes.push(id),
                 Ok(Err(error)) => failures.push(SessionCleanupFailure {
@@ -1901,11 +2007,15 @@ pub fn is_session_ended(session_id: &str) -> bool {
 /// ended lifecycle id instead of being refused: a session of that transport,
 /// named or unnamed, reclaimed only by the idle sweep, or, for any other
 /// transport, a label whose owner transport has since closed and that was
-/// not ended with `end_session`. Every other ended id returns `false`,
-/// including a label ended with `end_session` (only `start_session` claims
-/// it) and every call from a closed transport on a label.
+/// not ended with `end_session`, including one whose tombstone has since
+/// been forgotten. Every other ended id returns `false`, including a label
+/// ended with `end_session` (only `start_session` claims it) and every call
+/// from a closed transport on a label.
 pub fn recreates_on_next_call(session_id: &str, owner_transport: &str) -> bool {
-    lifecycle().claim(session_id, owner_transport, Claim::Call) == Ok(Claimed::Replaces)
+    matches!(
+        lifecycle().claim(session_id, owner_transport, Claim::Call),
+        Ok(Claimed::Replaces | Claimed::Fresh)
+    )
 }
 
 /// Why `owner_transport`'s next session-requiring call on `session_id` would
@@ -2142,6 +2252,9 @@ pub fn evict_idle_with_prefix(ttl: Duration, prefix: &str) -> Vec<String> {
 }
 
 fn evict_idle_matching(ttl: Duration, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    // The sweep also forgets released tombstones, so the last transports to
+    // close do not wait for another close to be forgotten.
+    forget_released_tombstones();
     let idle = IdleCheck {
         now: Instant::now(),
         default_ttl: ttl,
@@ -2167,6 +2280,50 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
+
+    /// A slow session-end hook (the browser hook turning remote debugging back
+    /// off) must not stall the daemon's runtime: on a multi-thread runtime
+    /// whose only worker runs `end_session`, a timer task spawned meanwhile
+    /// still finishes promptly. Before hooks ran in a blocking section, the
+    /// timer waited for the hook, and a standalone daemon stopped accepting
+    /// connections for as long as the browser cleanup took.
+    #[test]
+    fn slow_session_end_hook_keeps_the_runtime_running() {
+        const SESSION: &str = "test-slow-end-hook-keeps-runtime-running";
+        const HOOK_DURATION: std::time::Duration = std::time::Duration::from_millis(1500);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let _hook = register_scoped_fallible_session_end_hook("test_slow_hook", move |id| {
+            if id == SESSION {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(HOOK_DURATION);
+            }
+            Ok(())
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let latency = runtime.block_on(async {
+            let ending = tokio::spawn(async { fire_session_end(SESSION) });
+            entered_rx.await.unwrap();
+            let started = std::time::Instant::now();
+            tokio::spawn(tokio::time::sleep(std::time::Duration::from_millis(10)))
+                .await
+                .unwrap();
+            let latency = started.elapsed();
+            assert!(ending.await.unwrap(), "first end runs the hooks");
+            latency
+        });
+        assert!(
+            latency < std::time::Duration::from_millis(1000),
+            "a timer waited {latency:?} behind a session-end hook"
+        );
+    }
 
     #[derive(Default)]
     struct ProbeObserver {
@@ -2659,6 +2816,111 @@ mod tests {
             end_sessions_for_owner(owner_b, SessionEndReason::ProcessExit),
             2
         );
+    }
+
+    #[test]
+    fn closed_transport_tombstones_are_forgotten_only_where_absence_admits_the_same() {
+        let owner_a = "test-tombstone-bound-transport-a";
+        let owner_b = "test-tombstone-bound-transport-b";
+        let released = "test-tombstone-bound-released";
+        let held_by_b = "test-tombstone-bound-held-by-b";
+        let explicit = (0..8)
+            .map(|n| format!("test-tombstone-bound-explicit-{n}"))
+            .collect::<Vec<_>>();
+        let begin = |sid: &str, owner: &str| {
+            begin_session_dispatch(
+                sid,
+                (sid != owner).then_some("label"),
+                owner,
+                sid == owner,
+                SessionTransport::McpStdio,
+                SessionClientKind::Mcp,
+            )
+        };
+        // Each revival records whether the id was still ended when it ran.
+        let revived = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let seen = revived.clone();
+        let _revive = register_scoped_session_revive_hook(move |id| {
+            if id.starts_with("test-tombstone-bound-") {
+                seen.lock()
+                    .unwrap()
+                    .push((id.to_owned(), is_session_ended(id)));
+            }
+        });
+
+        drop(begin(owner_a, owner_a).unwrap());
+        drop(begin(released, owner_a).unwrap());
+        for label in &explicit {
+            drop(begin(label, owner_a).unwrap());
+            crate::capture_scope::bind_session(label, None).unwrap();
+            assert!(end_session_for_owner(label, owner_a));
+        }
+        drop(begin(owner_b, owner_b).unwrap());
+        drop(begin(held_by_b, owner_b).unwrap());
+        assert!(end_session_for_owner(held_by_b, owner_b));
+        assert_eq!(
+            end_sessions_for_owner(owner_a, SessionEndReason::ProcessExit),
+            2
+        );
+
+        // Within the grace nothing A held is forgotten.
+        forget_released_tombstones();
+        assert!(is_session_ended(owner_a) && is_session_ended(released));
+
+        // Past the grace, the label A did not end with end_session is
+        // forgotten: it is already released to every other transport.
+        age_closed_transport_past_grace(owner_a);
+        forget_released_tombstones();
+        assert_eq!(episode_status(released), EpisodeStatus::Absent);
+        assert_eq!(
+            *revived.lock().unwrap(),
+            [(released.to_owned(), true)],
+            "a forgotten id clears platform tombstones as a replacing claim \
+             would, before any call can find the id absent"
+        );
+
+        // A's unnamed id stays ended: another transport can name it as a
+        // public label, and the closed owner's id is never released to it.
+        assert!(is_session_ended(owner_a));
+        assert!(!recreates_on_next_call(owner_a, owner_b));
+        assert_eq!(begin(owner_a, owner_b).err(), Some(DispatchRefusal::Ended));
+
+        // Every label A ended with end_session stays ended, oldest first: an
+        // ordinary call from a live transport is refused and recreates no
+        // session state.
+        for label in &explicit {
+            assert!(is_session_ended(label), "{label}");
+            assert!(!recreates_on_next_call(label, owner_b));
+            assert_eq!(begin(label, owner_b).err(), Some(DispatchRefusal::Ended));
+            assert_eq!(
+                crate::capture_scope::bind_session(label, None).err(),
+                Some(crate::capture_scope::BindError::Ended)
+            );
+            assert!(crate::capture_scope::get_session(label).is_none());
+        }
+        // A's late call is still refused, since its ended labels name it.
+        assert_eq!(
+            begin(released, owner_a).err(),
+            Some(DispatchRefusal::TransportClosed)
+        );
+        // A live transport's tombstone is never forgotten.
+        assert!(is_session_ended(held_by_b));
+        assert_eq!(
+            begin(held_by_b, owner_b).err(),
+            Some(DispatchRefusal::Ended)
+        );
+
+        // The released label starts fresh for another transport, as it did
+        // before its tombstone was forgotten.
+        assert!(recreates_on_next_call(released, owner_b));
+        drop(begin(released, owner_b).expect("a released label starts fresh"));
+        assert!(!is_session_ended(released));
+
+        assert_eq!(
+            end_sessions_for_owner(owner_b, SessionEndReason::ProcessExit),
+            2
+        );
+        forget_ended_sessions_with_prefix("test-tombstone-bound-");
     }
 
     #[test]

@@ -172,6 +172,25 @@ application's window (a drag dropped onto VLC) reports that window's title
 change and the windows its pid opened as `foreign_window` / `window_change`
 evidence; the focus guard alone only watches the target pid.
 
+**Master pairs.** Background pointer and key input takes an XInput2 master
+pair (a pointer and a keyboard) for its session. By default the pairs are
+pooled: when a session ends or stays idle, its pair is parked and kept for the
+X server's lifetime, because removing a master device crashes every running
+Qt 6.5+ client (QTBUG-146876, #7325). With `CUA_DRIVER_RS_REMOVE_MPX_MASTERS=1`
+in the environment of `cua-driver serve`, the pairs this driver takes are
+removed when released, never pooled: each session adds a fresh pair, the pair
+is removed when the session ends or stays idle (after a popup its click opened
+has closed), and startup removes the pairs left by a driver that is gone. Only
+the value `1` turns it on, and it is read once per process; a daemon started
+without it keeps the pooling. Choose it when a master keyboard left on the
+server costs more than the Qt crash: Chrome on X11 drops core keyboard input,
+the user's typing included, while an extra master keyboard exists. The flag
+does not shorten that time: a session's pair, and with it the Chrome loss,
+exists for the session's whole life, so a client that ends its input session
+right after each action keeps it short, and one that leaves sessions open keeps
+the pair up to the 30-minute idle timeout. That timeout also removes a pair
+whose click opened a popup that is still mapped, as before #7358.
+
 ## Native application menus
 
 Use `invoke_menu({pid, window_id, path:[...]})` for a known GTK/Qt application
@@ -270,7 +289,11 @@ backend from compositor capabilities:
 - KDE/KWin uses AT-SPI and portal facilities where available. Where the
   operator has enabled it, it also gets exact window geometry, stacking,
   capture of a covered window, and `bring_to_front`; otherwise window capture
-  returns `surface_identity_unproven`. Raw input at a window refuses with
+  returns `surface_identity_unproven`. Raw input at a window runs only in the
+  foreground, with the optional Cua KWin helper's input gate (protocol 2)
+  loaded: the input then reaches that window or nothing, and a call whose
+  input was held back because focus left the window fails with
+  `input_interrupted`. Without the gate it refuses with
   `foreground_unavailable`.
 - The optional `cua-compositor` is a separate nested session enabled
   explicitly for controlled automation. GNOME and KDE never switch into it.
@@ -564,7 +587,7 @@ ask the user.
 | Sway/wlroots            | AT-SPI, native discovery, full-display and cropped-window screencopy, foreground input, semantic background actions, and video | Raw background pointer and keyboard input remains focus-bound                                                                                                                                                  |
 | Hyprland/Omarchy        | Experimental source candidate with separate discovery-foundation and bounded two-seat app evidence                             | Default plugin is discovery-only; raw background v3 qualification is limited to the exact native Calc/Inkscape packages and a private agent US keymap; user Caps-to-Ctrl/Super remaps do not alter agent semantics; complete native harness and release acceptance are separate gates |
 | GNOME/Mutter            | AT-SPI, WinRects geometry and activation, capture, and portal/libei foreground input                                           | Requires the helper and portal grant; portal video parity remains open                                                                                                                                         |
-| KDE/KWin                | AT-SPI and generic discovery where exposed; where the operator enabled it, exact window geometry, capture and `bring_to_front` | Raw input at a window refuses with `foreground_unavailable`; otherwise window capture returns `surface_identity_unproven`; video needs a `portal-capture` build and a portal monitor grant                     |
+| KDE/KWin                | AT-SPI and generic discovery where exposed; where the operator enabled it, exact window geometry, capture and `bring_to_front` | Raw input at a window runs only in the foreground with the KWin helper's input gate loaded, else refuses with `foreground_unavailable`; otherwise window capture returns `surface_identity_unproven`; video needs a `portal-capture` build and a portal monitor grant                     |
 | Nested `cua-compositor` | Versioned direct per-surface input, native GTK 31/31, capture/scope 5/5, and partial Electron coverage                         | The complete shared matrix remains experimental; do not infer standard-Wayland support                                                                                                                         |
 
 See [WORKFLOW.md](WORKFLOW.md) for exact targeting and verification and `RECORDING.md` for session

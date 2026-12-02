@@ -124,6 +124,15 @@ impl McpDriver {
         Self::spawn_internal(env, &[], Some(recording_label), false, true)
     }
 
+    /// Spawn a named overlay-enabled driver with environment variables scoped
+    /// to this child (e.g. `CUA_OVERLAY_DEBUG=1` for visual regression checks).
+    pub fn spawn_named_with_overlay_and_env(
+        recording_label: &str,
+        env: &[(&str, &str)],
+    ) -> Option<Self> {
+        Self::spawn_internal(env, &[], Some(recording_label), true, true)
+    }
+
     /// Spawn a transport proxy through an already-running installed daemon.
     ///
     /// Computer History admission is tied to the installed product path and
@@ -526,7 +535,10 @@ impl McpDriver {
                     }
                     let title = w["title"].as_str().unwrap_or("");
                     if title.contains(title_substr) {
-                        return Some((w["window_id"].as_u64()?, title.to_string()));
+                        return Some((
+                            cua_driver_contract::window_id::window_id_from_json(&w["window_id"])?,
+                            title.to_string(),
+                        ));
                     }
                 }
             }

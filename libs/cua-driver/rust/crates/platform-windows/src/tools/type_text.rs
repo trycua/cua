@@ -44,7 +44,7 @@ impl Tool for TypeTextTool {
                 and writes its ValuePattern value. For no-element foreground typing, a \
                 separate capability-gated path can use the exact focused UIA Document \
                 when it is writable, has one selection, is at most 1M characters, and, \
-                unless empty, has no mixed formatting or embedded objects; the text \
+                unless empty, is a plain-text control that cannot hold formatting; the text \
                 replaces that selection. \
                 Eligibility depends on control capabilities and live focus, not app names. \
                 Chromium/Electron windows keep their existing boundary because a UIA \

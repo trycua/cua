@@ -162,7 +162,10 @@ def runner_env(settings: dict) -> dict[str, str]:
         if k not in {"RAW_LOG", "RAW_TRIAL", "RAW_GRANT", "RAW_ATSPI_SUSPECT"} and not k.startswith("RAW_DRIVER_")
     }
     env["RAW_GRANT"] = "1" if settings.get("foreground_grant") is True else "0"
-    stalled = STALLED.get(str(settings.get("trial_id")))
+    # apps that stalled in an earlier script of this trial, and those the harness's census found unresponsive
+    # before the trial started (atspi_suspect)
+    stalled = set(STALLED.get(str(settings.get("trial_id"))) or ())
+    stalled |= {str(p) for p in settings.get("atspi_suspect") or () if type(p) is int and p > 0}
     if stalled:
         env["RAW_ATSPI_SUSPECT"] = ",".join(sorted(stalled))
     return env
@@ -247,6 +250,7 @@ def run_script(script: str, timeout_ms: int | None) -> tuple[list[dict], bool, d
         "raw_actions": result.get("raw_actions") or {},
         "routes": result.get("routes") or {},
         "atspi_stalled": result.get("atspi_stalled") or {},
+        "atspi_stalled_procs": result.get("atspi_stalled_procs") or {},
         "runtime_blocked": result.get("runtime_blocked") or [],
         "runtime_warned": result.get("runtime_warned") or [],
         "watch_changed": watch.get("changed") or [],

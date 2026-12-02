@@ -28,6 +28,8 @@ never by the script.
 AT-SPI calls time out after RAW_ATSPI_TIMEOUT_MS (default 2000 ms) instead of D-Bus's 15 s, so one app that stopped
 answering on the bus costs a script seconds, not 15 s. Apps that time out are recorded per call; the MCP server hands
 their pids to later scripts of the same trial (RAW_ATSPI_SUSPECT), and raw.app asks those with a 300 ms timeout.
+Each stalled pid is recorded with its process name, command line and parent from /proc (``atspi_stalled_procs``), so
+the trial names the app that stopped answering.
 
 The runtime hook (``Watch``) samples the real pointer, the core focus, the active window and the top of the
 stacking order every 50 ms while the script runs, and reports every change. It does not undo anything.
@@ -57,6 +59,7 @@ gi.require_version("Atspi", "2.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Atspi, Gdk  # noqa: E402
 
+import procinfo  # noqa: E402
 import rawlint  # noqa: E402
 
 Window = ctypes.c_ulong
@@ -327,6 +330,7 @@ class State:
         self.raw_actions: dict[str, int] = {}  # semantic AT-SPI actions per app name
         self.routes: dict[str, int] = {}  # foreground helper and cell-read uses, by helper
         self.stalled: dict[int, str] = {}  # pid -> error, apps whose AT-SPI calls timed out
+        self.stalled_procs: dict[int, dict[str, Any]] = {}  # pid -> name, cmdline, parent (procinfo.identity)
         self.runtime_blocked: list[str] = []
         self.runtime_warned: list[str] = []
         self.images: list[Path] = []
@@ -846,8 +850,7 @@ class Raw:
                         Atspi.set_timeout(ATSPI_TIMEOUT_MS, ATSPI_TIMEOUT_MS)
                 if time.monotonic() - started >= limit * 0.9:
                     # an app that does not answer: skip it for the rest of this script
-                    with STATE.lock:
-                        STATE.stalled.setdefault(app_pid, "no answer within the AT-SPI timeout")
+                    _record_stall(app_pid, "no answer within the AT-SPI timeout")
                     continue
                 if app_name.casefold() == name.casefold():
                     return a
@@ -1020,8 +1023,19 @@ def _note_stall(acc: Any, error: Exception) -> None:
         pid = int(acc.get_process_id())
     except Exception:  # noqa: BLE001
         pid = -1
+    _record_stall(pid, str(error)[:200])
+
+
+def _record_stall(pid: int, error: str) -> None:
+    """Remember the pid and, once per pid, who it is (read now: the process may be gone when the trial ends)."""
     with STATE.lock:
-        STATE.stalled.setdefault(pid, str(error)[:200])
+        known = pid in STATE.stalled_procs
+        STATE.stalled.setdefault(pid, error)
+    if known:
+        return
+    who = procinfo.identity(pid)
+    with STATE.lock:
+        STATE.stalled_procs.setdefault(pid, who)
 
 
 def make() -> Raw:

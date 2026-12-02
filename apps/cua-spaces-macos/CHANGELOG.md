@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.50](https://github.com/trycua/cua/compare/cua-spaces-v0.41.49...cua-spaces-v0.41.50) (2026-12-02)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.12 in Cua Spaces ([#9133](https://github.com/trycua/cua/issues/9133)) ([b8d8a99](https://github.com/trycua/cua/commit/b8d8a9943fdd0449d60e207e1d3487970d083da9))
+
 ## [0.41.49](https://github.com/trycua/cua/compare/cua-spaces-v0.41.48...cua-spaces-v0.41.49) (2026-12-02)
 
 

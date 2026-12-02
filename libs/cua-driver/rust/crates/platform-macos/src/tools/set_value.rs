@@ -12,10 +12,16 @@
 //!   selection and closed again.  Safari `<select>` elements are set through
 //!   `osascript do JavaScript` instead.
 //!
-//! * **Everything else**: Write `AXValue` directly (sliders, steppers, native
-//!   text fields that expose a settable AXValue).
+//! * **Native single-line text roles**: Replace the text through the keystroke
+//!   rung. An `AXValue` write neither starts nor ends an editing session, so a
+//!   control whose value is a binding target keeps its own value while every
+//!   read-back the driver can perform returns the written string.
+//!
+//! * **Everything else**: Write `AXValue` directly (sliders, steppers, search
+//!   fields whose `AXConfirm` is the commit, web inputs).
 
 use async_trait::async_trait;
+use cua_driver_contract::ActionCommit;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -25,12 +31,13 @@ use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_bool_attr, copy_children, copy_number_attr, copy_string_attr, copy_url_attr,
-    kAXErrorSuccess, perform_action, set_number_attr, set_string_attr, AXUIElementRef,
+    copy_action_names, copy_bool_attr, copy_children, copy_number_attr, copy_string_attr,
+    copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr, set_range_attr,
+    set_string_attr, AXUIElementRef,
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
-use core_foundation::base::CFRelease;
+use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
 
 use super::ToolState;
 
@@ -49,7 +56,7 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "set_value".into(),
-        description: "Set an element's value by `element_token`. A popup button / select dropdown: selects the menu item whose title or value matches `value` (case-insensitive). Safari `<select>` is set through the DOM; AppKit and Chromium popups list items only while open, so the menu is opened, the item pressed and the menu closed again (in the background the user's front window keeps key focus). An unknown value lists the options. Any other element: writes AXValue (sliders, steppers, date pickers, native text fields).\n\
+        description: "Set an element's value by `element_token`. A popup button / select dropdown: selects the menu item whose title or value matches `value` (case-insensitive). Safari `<select>` is set through the DOM; AppKit and Chromium popups list items only while open, so the menu is opened, the item pressed and the menu closed again (in the background the user's front window keeps key focus). An unknown value lists the options. A native app's own non-secure single-line text fields: select the whole value, type its replacement and end editing. Other elements: write AXValue (sliders, steppers, date pickers, search and secure fields, and any browser or web field, sent no keys). `committed` distinguishes an ended typed edit with the value in place from `not_committed` or an AX-only `unproven` readback. Committed does not mean saved to disk.\n\
             \n\
             A LibreOffice Calc cell ignores AXValue writes, so set_value on a cell goes to it through the Name Box with keys posted to its window (Cmd+Shift+F5, the address, Return), types the value and Return (an empty value clears the cell), and reads the cell back into cell_value; the app stays in the background. On the Name Box itself the value is a cell address to go to. A value with Tab or Return is refused: one cell takes one entry.\n\
             \n\
@@ -235,14 +242,30 @@ impl Tool for SetValueTool {
         // the renderer never observes it. Reuse type_text's bounded ancestor
         // check so native browser chrome stays trusted but rendered content is
         // always reported as unverified.
-        let ax_echo_surface = super::type_text::target_in_web_area(
+        let web_area = super::type_text::classify_target_web_area(
             pid,
             Some((element_ptr, Some(element_index))),
             Some(window_id),
         );
+        let ax_echo_surface = super::type_text::web_readback_is_untrusted(web_area);
+        let host = text_field_host(super::type_text::is_browser_pid(pid), web_area);
         // WebKit (not Chromium or Electron) web content: a field that ignores
         // the write may take it once focused.
         let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
+
+        let plan = match resolve_write_plan(
+            &_mutation_lease,
+            window_id,
+            element_guard.clone(),
+            &value,
+            ax_echo_surface,
+            host,
+        )
+        .await
+        {
+            Ok(planned) => planned,
+            Err(refusal) => return refusal,
+        };
 
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
         // AXValue writes on popups / sliders can cause reflex activations
@@ -251,6 +274,12 @@ impl Tool for SetValueTool {
         let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
         let settle_guard = element_guard.clone();
+        // The mutation lease is shared with the worker, which takes and
+        // restores the key window: a cancelled call keeps it until the worker
+        // is done, and a finished one keeps it through cleanup and the
+        // window-change wait below.
+        let _mutation_lease = std::sync::Arc::new(_mutation_lease);
+        let worker_lease = std::sync::Arc::clone(&_mutation_lease);
 
         let result = focus_guard::with_focus_suppressed(
             Some(pid),
@@ -258,19 +287,30 @@ impl Tool for SetValueTool {
             "set_value.AXValue",
             || async move {
                 tokio::task::spawn_blocking(move || {
-                    set_value_blocking(
+                    let lease = worker_lease;
+                    let key_scope = take_key_window(pid, window_id, &plan)?;
+                    let outcome = set_value_blocking(
                         element_guard.as_ptr(),
                         element_index,
                         pid,
                         window_id,
                         &value,
+                        plan,
                         webkit_field,
-                    )
+                    );
+                    drop(key_scope);
+                    drop(lease);
+                    Ok(outcome)
                 })
                 .await
             },
         )
         .await;
+        let result = match result {
+            Ok(Err(refusal)) => return refusal,
+            Ok(Ok(outcome)) => Ok(outcome),
+            Err(error) => Err(error),
+        };
 
         // A native text write the read-back confirmed is done once the field
         // holds the value; the result need not wait out the window-change
@@ -296,16 +336,23 @@ impl Tool for SetValueTool {
             Ok(Ok(mut outcome)) => {
                 apply_surface_trust(&mut outcome, ax_echo_surface);
                 apply_verification_label(&mut outcome);
+                let committed = outcome.committed;
                 let mut msg = outcome.detail;
                 msg.push_str(&changes.result_suffix());
                 let verified = outcome.verified.unwrap_or(false);
                 let mut structured = serde_json::json!({
-                    "path": "ax",
+                    "path": outcome.path,
                     "verified": verified,
                     "effect": if verified { "confirmed" } else { "unverifiable" },
                 });
                 if let Some(edited) = outcome.document_edited {
                     structured["document_key_edit_sent"] = serde_json::json!(edited);
+                }
+                if let Some(committed) = committed {
+                    structured["committed"] = serde_json::json!(committed.as_wire());
+                }
+                if let Some(delivered) = outcome.delivered {
+                    structured["delivered_chars"] = serde_json::json!(delivered);
                 }
                 if ax_echo_surface {
                     structured["escalation"] = serde_json::json!({
@@ -622,6 +669,415 @@ fn file_name_needs_rename(pid: i32, window_id: u32, reason: &str) -> ToolResult 
     }))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WritePlan {
+    ValueOnly,
+    ValueThenConfirm,
+    ValueThenKey(&'static str),
+    Retype(&'static str),
+    Blocked(String),
+    Unprovable(String),
+}
+
+/// Where a field lives, for the keystroke commit plans. Only a native app's
+/// own field (AppKit, including SwiftUI's AppKit-backed fields) is retyped or
+/// sent an end-of-edit key; this is the one commit path for text fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextFieldHost {
+    /// Proven outside any web content: the ancestor walk reached the window
+    /// without passing an `AXWebArea`.
+    NativeApp,
+    /// Any field of a web browser, its address bar included. The address bar
+    /// sits outside the web area, so the walk alone would call it native, and
+    /// typing there opens the suggestion list that Tab or Return can accept.
+    Browser,
+    /// Web content, or a field whose walk did not prove it is outside it.
+    NotProvenNative,
+}
+
+fn text_field_host(
+    browser: bool,
+    web_area: super::type_text::WebAreaClassification,
+) -> TextFieldHost {
+    if browser {
+        TextFieldHost::Browser
+    } else if web_area == super::type_text::WebAreaClassification::NonWebContent {
+        TextFieldHost::NativeApp
+    } else {
+        TextFieldHost::NotProvenNative
+    }
+}
+
+/// Keep keystroke plans to a native app's own fields. Anywhere else the
+/// value is written through `AXValue` alone, no key is sent, and the commit
+/// is reported unproven.
+fn keystrokes_for_host(plan: WritePlan, host: TextFieldHost) -> WritePlan {
+    if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
+        return plan;
+    }
+    match host {
+        TextFieldHost::NativeApp => plan,
+        TextFieldHost::Browser => WritePlan::Unprovable(
+            "a browser's own field is written through AXValue alone, because typed keys or an \
+             end-of-edit key there can open and accept a suggestion"
+                .to_owned(),
+        ),
+        TextFieldHost::NotProvenNative => WritePlan::Unprovable(
+            "the field was not proven to sit outside web content, so it is written through \
+             AXValue alone"
+                .to_owned(),
+        ),
+    }
+}
+
+const COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
+
+pub(super) fn is_binding_target_role(role: &str, subrole: &str) -> bool {
+    role == "AXTextField" && !matches!(subrole, "AXSearchField" | "AXSecureTextField")
+}
+
+fn is_typeable(value: &str) -> bool {
+    !value.chars().any(char::is_control)
+}
+
+fn write_plan(role: &str, subrole: &str, advertised: &[String], value: &str) -> WritePlan {
+    if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+        return WritePlan::ValueOnly;
+    }
+    match role {
+        "AXTextArea" => WritePlan::Blocked(
+            "a multi-line AXTextArea has no end-of-edit gesture, so the app may never \
+             register the write"
+                .to_owned(),
+        ),
+        _ if is_binding_target_role(role, subrole) && is_typeable(value) => {
+            WritePlan::Retype("tab")
+        }
+        "AXTextField" | "AXSecureTextField" | "AXSearchField" | "AXComboBox" | "AXDateField"
+        | "AXTimeField" => {
+            if advertised.iter().any(|action| action == "AXConfirm") {
+                WritePlan::ValueThenConfirm
+            } else if role == "AXSearchField" || subrole == "AXSearchField" {
+                WritePlan::ValueThenKey("return")
+            } else {
+                WritePlan::ValueThenKey("tab")
+            }
+        }
+        _ => WritePlan::ValueOnly,
+    }
+}
+
+async fn resolve_write_plan(
+    lease: &super::BackgroundMutationLease,
+    window_id: u32,
+    element_guard: crate::ax::snapshot::RetainedElement,
+    value: &str,
+    ax_echo_surface: bool,
+    host: TextFieldHost,
+) -> Result<WritePlan, ToolResult> {
+    let element_ptr = element_guard.as_ptr();
+    if ax_echo_surface {
+        return Ok(WritePlan::Unprovable(
+            "web content echoes an AXValue write through accessibility whether or not the page \
+             took it"
+                .to_owned(),
+        ));
+    }
+    let Ok((role, subrole, advertised)) = tokio::task::spawn_blocking(move || unsafe {
+        let element = element_guard.as_ptr() as AXUIElementRef;
+        (
+            copy_string_attr(element, "AXRole").unwrap_or_default(),
+            copy_string_attr(element, "AXSubrole").unwrap_or_default(),
+            copy_action_names(element),
+        )
+    })
+    .await
+    else {
+        return Ok(WritePlan::Blocked(
+            "the element stopped answering AX reads before the write".to_owned(),
+        ));
+    };
+    let plan = keystrokes_for_host(write_plan(&role, &subrole, &advertised, value), host);
+    if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
+        return Ok(plan);
+    }
+    let Err(refusal) = lease
+        .gate_again(
+            window_id,
+            Some(element_ptr),
+            super::window_keyboard_action(
+                cua_driver_core::background_input::BackgroundAction::GenericKey,
+            ),
+        )
+        .await
+    else {
+        return Ok(plan);
+    };
+    let Some(fallback) = refused_keystroke_plan(&plan, &advertised) else {
+        return Err(refusal);
+    };
+    // The fallback is an AX action, gated last as its own route: a refusal
+    // that holds for both routes (target lost, screen locked) stands.
+    lease
+        .gate_again(
+            window_id,
+            Some(element_ptr),
+            cua_driver_core::background_input::BackgroundAction::AxSemantic,
+        )
+        .await?;
+    Ok(fallback)
+}
+
+/// Make `window_id` the app's key window for a keystroke plan, held until the
+/// returned scope drops; a window that cannot be made key refuses the write.
+fn take_key_window(
+    pid: i32,
+    window_id: u32,
+    plan: &WritePlan,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, ToolResult> {
+    if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
+        return Ok(None);
+    }
+    super::key_scope_or_refusal(pid, window_id)
+}
+
+/// The write to make when the keystroke gate refused `plan`, or `None` when
+/// the refusal stands and nothing may be written.
+fn refused_keystroke_plan(plan: &WritePlan, advertised: &[String]) -> Option<WritePlan> {
+    let confirms = advertised.iter().any(|action| action == "AXConfirm");
+    (matches!(plan, WritePlan::Retype(_)) && confirms).then_some(WritePlan::ValueThenConfirm)
+}
+
+/// Focus `element_ptr` and confirm it holds keyboard focus, re-applying once:
+/// AppKit can clobber an accepted `AXFocused` write with the window's
+/// remembered first responder.
+fn take_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
+    for _ in 0..2 {
+        let _ = crate::input::ax_actions::focus_element(element_ptr);
+        std::thread::sleep(FOCUS_SETTLE);
+        if crate::input::ax_actions::is_element_focused(pid, element_ptr) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True only when the app's focused element is readable and is another
+/// element, so the edit session on `element_ptr` is known to have ended.
+fn focus_moved_off(pid: i32, element_ptr: usize) -> bool {
+    unsafe {
+        let Some(focused) = crate::ax::bindings::focused_element_of_pid(pid) else {
+            return false;
+        };
+        let same = CFEqual(focused as CFTypeRef, element_ptr as CFTypeRef) != 0;
+        CFRelease(focused as CFTypeRef);
+        !same
+    }
+}
+
+/// How long one typed character may take to show in the field.
+const KEY_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether the old text must be deleted before `value` is typed over it:
+/// when the new value is empty, or when the field already reads as the first
+/// character to be typed, so its read-back could not show that key landing.
+fn needs_clear_first(current: &str, value: &str) -> bool {
+    if current.is_empty() {
+        return false;
+    }
+    let mut chars = value.chars();
+    match chars.next() {
+        None => true,
+        Some(first) => current.chars().eq(std::iter::once(first)),
+    }
+}
+
+/// Whether the field shows `expected` within [`KEY_CONFIRM_TIMEOUT`].
+fn await_value(element: AXUIElementRef, expected: &str) -> bool {
+    let deadline = std::time::Instant::now() + KEY_CONFIRM_TIMEOUT;
+    loop {
+        if unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The first typed key never showed in the field, which still reads as it
+/// did before typing: nothing went in. A field hosted out of the app's process
+/// (an NSSavePanel's name field) never sees keys posted to the app's pid.
+#[derive(Debug)]
+struct NoKeyLanded;
+
+impl std::fmt::Display for NoKeyLanded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "typed keys did not reach the field, so its value was written through AXValue alone",
+        )
+    }
+}
+
+impl std::error::Error for NoKeyLanded {}
+
+/// Whether a first key that did not show left the field as it was before
+/// typing, read again after one more confirmation window so a late key is
+/// not mistaken for none.
+fn first_key_never_landed(element: AXUIElementRef, baseline: &str) -> bool {
+    std::thread::sleep(KEY_CONFIRM_TIMEOUT);
+    unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(baseline)
+}
+
+/// Type `value` into the focused, empty field one character at a time. Each
+/// character goes out only while the field still takes the keys (checked
+/// without refocusing) and only after the field shows everything typed before
+/// it. Starting empty, each key changes the value, so a key the app has not
+/// handled yet is never taken as delivered, and neither a field that
+/// auto-advances nor a slow app can pass text to another control. Stops with
+/// an error naming how much went out.
+fn type_confirmed(
+    pid: i32,
+    element: AXUIElementRef,
+    element_ptr: usize,
+    window_id: u32,
+    value: &str,
+    baseline: &str,
+) -> anyhow::Result<(bool, Option<usize>)> {
+    let total = value.chars().count();
+    let mut typed = String::with_capacity(value.len());
+    for (sent, ch) in value.chars().enumerate() {
+        if !keys_reach(pid, element_ptr, window_id) {
+            anyhow::bail!(
+                "the field stopped holding keyboard focus after {sent} of {total} character(s), \
+                 so typing stopped; it may hold part of the text"
+            );
+        }
+        let mut key = [0u8; 4];
+        crate::input::keyboard::type_text_with_delay(pid, ch.encode_utf8(&mut key), 0)?;
+        typed.push(ch);
+        if !await_value(element, &typed) {
+            if sent == 0 && first_key_never_landed(element, baseline) {
+                return Err(NoKeyLanded.into());
+            }
+            anyhow::bail!(
+                "the field did not show character {} of {total} in time, so typing stopped; it \
+                 may hold part of the text",
+                sent + 1
+            );
+        }
+    }
+    Ok((true, Some(total)))
+}
+
+/// Whether pid-routed keys would reach `element_ptr` now: it holds keyboard
+/// focus and no sibling window of the app has taken it. Never refocuses.
+fn keys_reach(pid: i32, element_ptr: usize, window_id: u32) -> bool {
+    crate::input::ax_actions::element_has_keyboard_focus(pid, element_ptr)
+        && !crate::input::skylight::sibling_window_focused(pid, window_id)
+}
+
+/// After a dispatched gesture and a settle, whether the field still holds
+/// `requested`; `None` when its value could not be read.
+fn settled_value_survived(
+    element: AXUIElementRef,
+    requested: &str,
+    numeric: bool,
+    dispatched: bool,
+) -> Option<bool> {
+    if !dispatched {
+        return Some(false);
+    }
+    std::thread::sleep(COMMIT_SETTLE);
+    let after = unsafe { copy_string_attr(element, "AXValue") }?;
+    Some(value_equal(&after, requested, numeric))
+}
+
+fn commit_written_value(
+    element: AXUIElementRef,
+    pid: i32,
+    window_id: u32,
+    requested: &str,
+    numeric: bool,
+    plan: WritePlan,
+) -> (Option<ActionCommit>, String) {
+    match plan {
+        WritePlan::ValueOnly => (None, String::new()),
+        WritePlan::Blocked(reason) => (
+            Some(ActionCommit::NotCommitted),
+            format!(" Not committed: {reason}."),
+        ),
+        WritePlan::Unprovable(reason) => (
+            Some(ActionCommit::Unproven),
+            format!(" Commit unproven: {reason}."),
+        ),
+        WritePlan::Retype(_) => unreachable!("the retype route does not write AXValue"),
+        WritePlan::ValueThenConfirm => {
+            let dispatched = unsafe { perform_action(element, "AXConfirm") } == kAXErrorSuccess;
+            let survived = settled_value_survived(element, requested, numeric, dispatched);
+            judge_commit(dispatched, survived, false, "AXConfirm")
+        }
+        WritePlan::ValueThenKey(key) => {
+            let focused = take_keyboard_focus(pid, element as usize)
+                && keys_reach(pid, element as usize, window_id);
+            let dispatched = focused && crate::input::keyboard::press_key(pid, key, &[]).is_ok();
+            let survived = settled_value_survived(element, requested, numeric, dispatched);
+            judge_commit(dispatched, survived, false, key)
+        }
+    }
+}
+
+fn judge_commit(
+    dispatched: bool,
+    survived: Option<bool>,
+    typed_edit_ended: bool,
+    gesture: &str,
+) -> (Option<ActionCommit>, String) {
+    if !dispatched {
+        return (
+            Some(ActionCommit::NotCommitted),
+            format!(" Not committed: the {gesture} commit gesture could not be dispatched."),
+        );
+    }
+    let Some(survived) = survived else {
+        return (
+            Some(ActionCommit::Unproven),
+            format!(
+                " Commit unproven: the field's value could not be read after {gesture}, so \
+                 whether it kept the value is unknown."
+            ),
+        );
+    };
+    if !survived {
+        return (
+            Some(ActionCommit::NotCommitted),
+            " Not committed: the value did not survive the app's end-of-edit, so the app \
+             still holds its own value."
+                .to_owned(),
+        );
+    }
+    if typed_edit_ended {
+        return (
+            Some(ActionCommit::Committed),
+            format!(
+                " Committed via {gesture}: the typed edit session ended with this value in \
+                 place."
+            ),
+        );
+    }
+    (
+        Some(ActionCommit::Unproven),
+        format!(
+            " Commit unproven: the value survived {gesture}, but the app's own model was not \
+             observed — an accessibility read-back is echoed by a bound control whether or not \
+             the app took the value. Check the app's own output."
+        ),
+    )
+}
+
 // ── Blocking implementation (runs on spawn_blocking thread) ─────────────────
 
 /// Outcome of a `set_value` write.
@@ -647,6 +1103,9 @@ struct SetValueOutcome {
     /// The document's edited mark after the write; `None` outside a
     /// document or when the value did not move.
     document_edited: Option<bool>,
+    committed: Option<ActionCommit>,
+    path: &'static str,
+    delivered: Option<usize>,
 }
 
 fn apply_surface_trust(outcome: &mut SetValueOutcome, ax_echo_surface: bool) {
@@ -662,8 +1121,11 @@ fn apply_surface_trust(outcome: &mut SetValueOutcome, ax_echo_surface: bool) {
 
 fn apply_verification_label(outcome: &mut SetValueOutcome) {
     if outcome.verified != Some(true) {
-        if let Some(rest) = outcome.detail.strip_prefix("✅ Set") {
-            outcome.detail = format!("📨 Sent (unverified){rest}");
+        for prefix in ["✅ Set", "✅ Typed", "✅ Cleared"] {
+            if let Some(rest) = outcome.detail.strip_prefix(prefix) {
+                outcome.detail = format!("📨 Sent (unverified){rest}");
+                return;
+            }
         }
     }
 }
@@ -674,6 +1136,7 @@ fn set_value_blocking(
     pid: i32,
     window_id: u32,
     value: &str,
+    plan: WritePlan,
     webkit_field: bool,
 ) -> anyhow::Result<SetValueOutcome> {
     let element = element_ptr as AXUIElementRef;
@@ -698,7 +1161,33 @@ fn set_value_blocking(
             changed: None,
             not_applied: false,
             document_edited: None,
+            committed: None,
+            path: "ax",
+            delivered: None,
         })
+    } else if let WritePlan::Retype(end) = plan {
+        match retype_blocking(
+            element,
+            element_ptr,
+            element_index,
+            pid,
+            window_id,
+            value,
+            end,
+            &role,
+        ) {
+            // Nothing was typed: write AXValue as for any other field.
+            Err(error) if error.is::<NoKeyLanded>() => set_value_blocking(
+                element_ptr,
+                element_index,
+                pid,
+                window_id,
+                value,
+                WritePlan::Unprovable(error.to_string()),
+                webkit_field,
+            ),
+            result => result,
+        }
     } else {
         // Default path: write AXValue directly. Numeric controls (AXSlider /
         // AXStepper) reject a CFString with -25201 and need a CFNumber; text
@@ -792,6 +1281,14 @@ fn set_value_blocking(
                 after.as_deref(),
             );
             (verified, changed) = honest_verdict(verified, changed, blank_terminal);
+            let (committed, commit_detail) = commit_written_value(
+                element,
+                pid,
+                window_id,
+                value,
+                numeric_target.is_some(),
+                plan,
+            );
             let suffix = match (verified, changed) {
                 (Some(true), Some(false)) => " Value already matched; write was idempotent.",
                 (Some(true), _) => "",
@@ -810,7 +1307,7 @@ fn set_value_blocking(
             };
             Ok(SetValueOutcome {
                 detail: format!(
-                    "✅ Set AXValue on [{element_index}] {role}{}.{suffix}{}",
+                    "✅ Set AXValue on [{element_index}] {role}{}.{suffix}{commit_detail}{}",
                     if focused_retry {
                         " after focusing it (the first write was not applied)"
                     } else {
@@ -825,6 +1322,9 @@ fn set_value_blocking(
                 // read-back proves nothing either way.
                 not_applied: !secure && write_not_applied(verified, changed),
                 document_edited: document.structured(),
+                committed,
+                path: "ax",
+                delivered: None,
             })
         } else if let Some(target) = numeric_target {
             // Both direct writes failed for a numeric target — fall back to
@@ -842,6 +1342,9 @@ fn set_value_blocking(
                     changed,
                     not_applied: false,
                     document_edited: None,
+                    committed: None,
+                    path: "ax",
+                    delivered: None,
                 })
             } else {
                 anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
@@ -979,6 +1482,144 @@ fn not_applied_result(element_index: usize, vcl: bool) -> ToolResult {
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn retype_blocking(
+    element: AXUIElementRef,
+    element_ptr: usize,
+    element_index: usize,
+    pid: i32,
+    window_id: u32,
+    value: &str,
+    end: &'static str,
+    role: &str,
+) -> anyhow::Result<SetValueOutcome> {
+    let Some(before) = (unsafe { copy_string_attr(element, "AXValue") }) else {
+        anyhow::bail!(
+            "[{element_index}] {role} does not expose a readable AXValue, so its current text \
+             cannot be selected and typing could append to it"
+        );
+    };
+
+    if !take_keyboard_focus(pid, element_ptr) {
+        anyhow::bail!(
+            "[{element_index}] {role} did not take keyboard focus, so typed keystrokes cannot \
+             be proven to reach it; click the control, then type_text the value and press_key \
+             tab with delivery_mode \"foreground\""
+        );
+    }
+
+    let existing = before.encode_utf16().count();
+    if existing > 0 && !select_all_text(element, existing) {
+        anyhow::bail!(
+            "[{element_index}] {role} refused both an AXSelectedTextRange selection and an \
+             AXValue clear, so typing would append to its current value"
+        );
+    }
+    // Typing over the selection, each key's read-back differs from the state
+    // before it except when the old text already reads as the first typed
+    // character (old "a", new "ab"): then a key still queued in the app would
+    // pass as handled. Only that case, and an empty new value, delete the old
+    // text first; a formatter may reject an empty intermediate value.
+    let Some(current) = (unsafe { copy_string_attr(element, "AXValue") }) else {
+        anyhow::bail!(
+            "[{element_index}] {role} stopped exposing a readable AXValue after its text was \
+             selected, so no key could be confirmed; nothing was typed"
+        );
+    };
+    let mut baseline = current.as_str();
+    if needs_clear_first(&current, value) {
+        if !keys_reach(pid, element_ptr, window_id) {
+            anyhow::bail!(
+                "[{element_index}] {role} lost keyboard focus before its text was deleted, so \
+                 nothing was sent"
+            );
+        }
+        crate::input::keyboard::press_key(pid, "delete", &[])?;
+        if !await_value(element, "") {
+            anyhow::bail!(
+                "[{element_index}] {role} did not clear its old text after Delete, so nothing \
+                 was typed"
+            );
+        }
+        baseline = "";
+    }
+
+    let (delivered_all, delivered) = if value.is_empty() {
+        (true, Some(0))
+    } else {
+        type_confirmed(pid, element, element_ptr, window_id, value, baseline)?
+    };
+
+    // A field that auto-advanced or lost focus while typing would pass the
+    // end key to another control, so the key goes only to this field.
+    let dispatched = keys_reach(pid, element_ptr, window_id)
+        && crate::input::keyboard::press_key(pid, end, &[]).is_ok();
+    let survived = settled_value_survived(element, value, false, dispatched);
+    let edit_ended = dispatched && focus_moved_off(pid, element_ptr);
+    let (committed, commit_detail) = judge_commit(dispatched, survived, edit_ended, end);
+
+    let after = unsafe { copy_string_attr(element, "AXValue") };
+    let (verified, changed) = classify_write(Some(&before), after.as_deref(), value, false);
+    let delivery = match (delivered_all, delivered) {
+        (true, _) => String::new(),
+        (false, Some(count)) => format!(
+            " Only {count} of {} character(s) were observed in the control.",
+            value.chars().count()
+        ),
+        (false, None) => " Delivery is not readable through AX.".to_owned(),
+    };
+    let gesture = if value.is_empty() {
+        format!("✅ Cleared [{element_index}] {role}")
+    } else {
+        format!(
+            "✅ Typed {} character(s) into [{element_index}] {role}",
+            value.chars().count()
+        )
+    };
+    Ok(SetValueOutcome {
+        detail: format!(
+            "{gesture} through the app's own editing pipeline.{delivery}{commit_detail}"
+        ),
+        value: after,
+        verified,
+        changed,
+        committed,
+        path: "key_events",
+        delivered,
+        not_applied: false,
+        document_edited: None,
+    })
+}
+
+fn select_all_text(element: AXUIElementRef, utf16_length: usize) -> bool {
+    if unsafe { set_range_attr(element, "AXSelectedTextRange", 0, utf16_length as isize) }
+        == kAXErrorSuccess
+    {
+        return true;
+    }
+    (unsafe { set_string_attr(element, "AXValue", "") }) == kAXErrorSuccess
+        && unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some("")
+}
+
+fn value_equal(observed: &str, expected: &str, numeric: bool) -> bool {
+    if observed == expected {
+        return true;
+    }
+    if !numeric {
+        return false;
+    }
+    match (
+        observed.trim().parse::<f64>(),
+        expected.trim().parse::<f64>(),
+    ) {
+        (Ok(a), Ok(b)) => {
+            let scale = a.abs().max(b.abs()).max(1.0);
+            (a - b).abs() <= 1e-9 * scale
+        }
+        _ => false,
+    }
+}
+
 /// Decide what a post-write AXValue read proves.
 ///
 /// Returns `(verified, changed)`:
@@ -1000,26 +1641,8 @@ fn classify_write(
     let Some(after) = after else {
         return (None, None);
     };
-    let matches = |observed: &str, expected: &str| -> bool {
-        if observed == expected {
-            return true;
-        }
-        if !numeric {
-            return false;
-        }
-        match (
-            observed.trim().parse::<f64>(),
-            expected.trim().parse::<f64>(),
-        ) {
-            (Ok(a), Ok(b)) => {
-                let scale = a.abs().max(b.abs()).max(1.0);
-                (a - b).abs() <= 1e-9 * scale
-            }
-            _ => false,
-        }
-    };
-    let verified = matches(after, requested);
-    let changed = before.map(|before| !matches(after, before));
+    let verified = value_equal(after, requested, numeric);
+    let changed = before.map(|before| !value_equal(after, before, numeric));
     (Some(verified), changed)
 }
 
@@ -1633,10 +2256,13 @@ fn hex_digit(n: u8) -> char {
 mod tests {
     use super::{
         apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record,
-        classify_write, file_name_needs_rename, honest_verdict, is_file_name_cell,
-        is_get_info_name_field, not_applied_result, write_not_applied, FieldSettle,
-        SetValueOutcome, FIELD_QUIET, GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
+        classify_write, commit_written_value, file_name_needs_rename, honest_verdict,
+        is_file_name_cell, is_get_info_name_field, judge_commit, keystrokes_for_host,
+        needs_clear_first, not_applied_result, refused_keystroke_plan, text_field_host,
+        write_not_applied, write_plan, FieldSettle, SetValueOutcome, TextFieldHost, WritePlan,
+        FIELD_QUIET, GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
     };
+    use cua_driver_contract::ActionCommit;
     use std::time::Duration;
 
     #[test]
@@ -1854,6 +2480,234 @@ mod tests {
         }
     }
 
+    fn outcome(
+        detail: &str,
+        verified: Option<bool>,
+        committed: Option<ActionCommit>,
+    ) -> SetValueOutcome {
+        SetValueOutcome {
+            detail: detail.to_owned(),
+            value: None,
+            verified,
+            changed: Some(true),
+            committed,
+            path: "ax",
+            delivered: None,
+            not_applied: false,
+            document_edited: None,
+        }
+    }
+
+    #[test]
+    fn a_binding_target_field_is_written_by_typing() {
+        assert_eq!(
+            write_plan("AXTextField", "", &["AXConfirm".to_owned()], "name.txt"),
+            WritePlan::Retype("tab")
+        );
+        assert_eq!(
+            write_plan("AXTextField", "", &[], "name.txt"),
+            WritePlan::Retype("tab")
+        );
+        assert_eq!(
+            write_plan("AXSecureTextField", "", &[], "name.txt"),
+            WritePlan::ValueOnly
+        );
+        assert_eq!(
+            write_plan("AXTextField", "AXSecureTextField", &[], "secret"),
+            WritePlan::ValueOnly
+        );
+    }
+
+    #[test]
+    fn a_value_keystrokes_cannot_carry_keeps_the_ax_value_route() {
+        for value in ["\n", " \tΩ café\n", "a\rb"] {
+            assert_eq!(
+                write_plan("AXTextField", "", &["AXConfirm".to_owned()], value),
+                WritePlan::ValueThenConfirm,
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            write_plan("AXTextField", "", &[], ""),
+            WritePlan::Retype("tab"),
+            "an empty value is delivered as a deletion, which is typeable"
+        );
+    }
+
+    #[test]
+    fn a_search_field_keeps_the_ax_value_route() {
+        assert_eq!(
+            write_plan(
+                "AXTextField",
+                "AXSearchField",
+                &["AXConfirm".to_owned()],
+                "name.txt"
+            ),
+            WritePlan::ValueThenConfirm
+        );
+        assert_eq!(
+            write_plan("AXSearchField", "", &[], "name.txt"),
+            WritePlan::ValueThenKey("return")
+        );
+        assert_eq!(
+            write_plan("AXComboBox", "", &[], "name.txt"),
+            WritePlan::ValueThenKey("tab")
+        );
+    }
+
+    #[test]
+    fn controls_without_an_editing_pipeline_report_no_commit() {
+        assert_eq!(
+            write_plan("AXSlider", "", &[], "name.txt"),
+            WritePlan::ValueOnly
+        );
+        assert_eq!(
+            write_plan("AXCheckBox", "", &[], "name.txt"),
+            WritePlan::ValueOnly
+        );
+        let (committed, detail) = commit_written_value(
+            std::ptr::null_mut(),
+            0,
+            0,
+            "value",
+            false,
+            WritePlan::ValueOnly,
+        );
+        assert_eq!(committed, None, "a slider write has nothing to commit");
+        assert!(detail.is_empty());
+    }
+
+    #[test]
+    fn a_text_area_write_is_reported_as_uncommitted() {
+        let plan = write_plan("AXTextArea", "", &[], "name.txt");
+        assert!(matches!(plan, WritePlan::Blocked(_)), "{plan:?}");
+        let (committed, detail) =
+            commit_written_value(std::ptr::null_mut(), 0, 0, "value", false, plan);
+        assert_eq!(committed, Some(ActionCommit::NotCommitted));
+        assert!(detail.contains("Not committed"), "{detail}");
+    }
+
+    #[test]
+    fn only_a_native_app_field_gets_keystroke_plans() {
+        use super::super::type_text::WebAreaClassification as Area;
+        assert_eq!(
+            text_field_host(false, Area::NonWebContent),
+            TextFieldHost::NativeApp
+        );
+        assert_eq!(
+            text_field_host(true, Area::NonWebContent),
+            TextFieldHost::Browser,
+            "a browser's address bar sits outside its web area"
+        );
+        for area in [
+            Area::WebContent,
+            Area::Incomplete,
+            Area::WindowFocusUnavailable,
+        ] {
+            assert_eq!(
+                text_field_host(false, area),
+                TextFieldHost::NotProvenNative,
+                "{area:?}"
+            );
+        }
+
+        for plan in [WritePlan::Retype("tab"), WritePlan::ValueThenKey("return")] {
+            assert_eq!(
+                keystrokes_for_host(plan.clone(), TextFieldHost::NativeApp),
+                plan
+            );
+            for host in [TextFieldHost::Browser, TextFieldHost::NotProvenNative] {
+                let kept = keystrokes_for_host(plan.clone(), host);
+                assert!(
+                    matches!(kept, WritePlan::Unprovable(_)),
+                    "{host:?} must not be sent keys: {kept:?}"
+                );
+            }
+        }
+        for host in [TextFieldHost::Browser, TextFieldHost::NotProvenNative] {
+            assert_eq!(
+                keystrokes_for_host(WritePlan::ValueThenConfirm, host),
+                WritePlan::ValueThenConfirm
+            );
+            assert_eq!(
+                keystrokes_for_host(WritePlan::ValueOnly, host),
+                WritePlan::ValueOnly
+            );
+        }
+    }
+
+    #[test]
+    fn a_web_content_write_is_unproven_not_uncommitted() {
+        let (committed, detail) = commit_written_value(
+            std::ptr::null_mut(),
+            0,
+            0,
+            "value",
+            false,
+            WritePlan::Unprovable("the page echoes the write".to_owned()),
+        );
+        assert_eq!(committed, Some(ActionCommit::Unproven));
+        assert!(detail.contains("Commit unproven"), "{detail}");
+    }
+
+    #[test]
+    fn the_old_text_is_deleted_first_only_when_a_key_could_not_be_seen() {
+        assert!(
+            needs_clear_first("a", "ab"),
+            "old text reads as the first key"
+        );
+        assert!(needs_clear_first("old", ""), "an empty value is a deletion");
+        assert!(!needs_clear_first("a", "b"), "a formatter may reject empty");
+        assert!(!needs_clear_first("ab", "a"));
+        assert!(!needs_clear_first("", "a"));
+        assert!(!needs_clear_first("", ""));
+    }
+
+    #[test]
+    fn only_a_typed_ended_edit_is_a_commit() {
+        let (committed, detail) = judge_commit(true, Some(true), false, "AXConfirm");
+        assert_eq!(committed, Some(ActionCommit::Unproven));
+        assert!(detail.contains("Commit unproven"), "{detail}");
+
+        assert_eq!(
+            judge_commit(true, Some(true), false, "tab").0,
+            Some(ActionCommit::Unproven)
+        );
+        assert_eq!(
+            judge_commit(true, Some(true), true, "tab").0,
+            Some(ActionCommit::Committed)
+        );
+        assert_eq!(
+            judge_commit(true, Some(false), true, "tab").0,
+            Some(ActionCommit::NotCommitted)
+        );
+        assert_eq!(
+            judge_commit(false, Some(false), false, "tab").0,
+            Some(ActionCommit::NotCommitted)
+        );
+        assert_eq!(
+            judge_commit(true, None, true, "tab").0,
+            Some(ActionCommit::Unproven),
+            "an unreadable value after the gesture is not a failed commit"
+        );
+    }
+
+    #[test]
+    fn a_refused_retype_falls_back_to_an_advertised_confirm() {
+        assert_eq!(
+            refused_keystroke_plan(
+                &WritePlan::Retype("tab"),
+                &["AXShowMenu".to_owned(), "AXConfirm".to_owned()],
+            ),
+            Some(WritePlan::ValueThenConfirm)
+        );
+        assert_eq!(refused_keystroke_plan(&WritePlan::Retype("tab"), &[]), None);
+        assert_eq!(
+            refused_keystroke_plan(&WritePlan::ValueThenKey("tab"), &["AXConfirm".to_owned()]),
+            None
+        );
+    }
+
     #[test]
     fn a_calc_cell_write_publishes_a_background_key_record() {
         use cua_driver_core::action_record::ActionEffect;
@@ -1955,50 +2809,44 @@ mod tests {
 
     #[test]
     fn web_content_ax_echo_is_never_reported_as_verified() {
-        let mut outcome = SetValueOutcome {
-            detail: "Set value.".to_owned(),
-            value: None,
-            verified: Some(true),
-            changed: Some(true),
-            not_applied: false,
-            document_edited: None,
-        };
-        apply_surface_trust(&mut outcome, true);
-        assert_eq!(outcome.verified, Some(false));
-        assert_eq!(outcome.changed, None);
-        assert!(outcome.detail.contains("not trusted for web content"));
+        let mut result = outcome("Set value.", Some(true), Some(ActionCommit::Committed));
+        apply_surface_trust(&mut result, true);
+        assert_eq!(result.verified, Some(false));
+        assert_eq!(result.changed, None);
+        assert!(result.detail.contains("not trusted for web content"));
     }
 
     #[test]
     fn native_read_back_remains_trusted() {
-        let mut outcome = SetValueOutcome {
-            detail: "Set value.".to_owned(),
-            value: None,
-            verified: Some(true),
-            changed: Some(true),
-            not_applied: false,
-            document_edited: None,
-        };
-        apply_surface_trust(&mut outcome, false);
-        assert_eq!(outcome.verified, Some(true));
-        assert_eq!(outcome.changed, Some(true));
-        assert_eq!(outcome.detail, "Set value.");
+        let mut result = outcome("Set value.", Some(true), Some(ActionCommit::Committed));
+        apply_surface_trust(&mut result, false);
+        assert_eq!(result.verified, Some(true));
+        assert_eq!(result.changed, Some(true));
+        assert_eq!(result.detail, "Set value.");
     }
 
     #[test]
     fn unverified_result_does_not_keep_a_success_checkmark() {
-        let mut outcome = SetValueOutcome {
-            detail: "✅ Set AXValue on [4] AXTextField.".to_owned(),
-            value: None,
-            verified: Some(false),
-            changed: Some(false),
-            not_applied: false,
-            document_edited: None,
-        };
-        apply_verification_label(&mut outcome);
+        let mut result = outcome(
+            "✅ Set AXValue on [4] AXTextField.",
+            Some(false),
+            Some(ActionCommit::NotCommitted),
+        );
+        apply_verification_label(&mut result);
         assert_eq!(
-            outcome.detail,
+            result.detail,
             "📨 Sent (unverified) AXValue on [4] AXTextField."
+        );
+
+        let mut typed = outcome(
+            "✅ Typed 4 character(s) into [4] AXTextField.",
+            Some(false),
+            Some(ActionCommit::Unproven),
+        );
+        apply_verification_label(&mut typed);
+        assert_eq!(
+            typed.detail,
+            "📨 Sent (unverified) 4 character(s) into [4] AXTextField."
         );
     }
 }

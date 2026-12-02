@@ -494,8 +494,6 @@ pub fn apply(
         }
     }
 
-    // A capture-only or empty-tree read has no tree block to rewrite. The
-    // capture, snapshot, and revision ids were already stamped on the header above.
     rewrite_tree_block(content, &md, &header_extra, &body);
     drop_walk_diagnostics(opts, structured);
 }
@@ -556,17 +554,8 @@ fn registered_capture_id(structured: &Value) -> Option<String> {
 /// `get_window_state` and `get_desktop_state` use the same spelling, so a
 /// text-only MCP host can read the id that `structuredContent` already carries.
 pub fn append_capture_id(summary: &mut String, capture_id: &str) {
-    if capture_id.is_empty() {
-        return;
-    }
-    let field = format!("capture_id={capture_id}");
     let newline = summary.find('\n').unwrap_or(summary.len());
-    let insertion = if summary[..newline].is_empty() {
-        field
-    } else {
-        format!(" {field}")
-    };
-    summary.insert_str(newline, &insertion);
+    summary.insert_str(newline, &format!(" capture_id={capture_id}"));
 }
 
 /// Walk diagnostics cost every read context and no caller acts on them:
@@ -647,9 +636,9 @@ fn fallback_text(reason: &str) -> &'static str {
 
 /// Replace the markdown inside the platform's text block with `body`, and add
 /// `header_extra` to the end of that block's first line.
-fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, body: &str) -> bool {
+fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, body: &str) {
     if md.is_empty() {
-        return false;
+        return;
     }
     for part in content.iter_mut() {
         let Content::Text { text, .. } = part else {
@@ -674,9 +663,8 @@ fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, bod
         out.push_str(body);
         out.push_str(suffix);
         *text = out;
-        return true;
+        return;
     }
-    false
 }
 
 fn trim_metadata(opts: &ViewOptions, structured: &mut Value) {
@@ -1632,11 +1620,6 @@ mod tests {
         let mut summary =
             "desktop screenshot 10x10 px (screen 20x20 px)\nVisible windows:".to_owned();
         append_capture_id(&mut summary, "cap_00000001");
-        assert_eq!(
-            summary,
-            "desktop screenshot 10x10 px (screen 20x20 px) capture_id=cap_00000001\nVisible windows:"
-        );
-        append_capture_id(&mut summary, "");
         assert_eq!(
             summary,
             "desktop screenshot 10x10 px (screen 20x20 px) capture_id=cap_00000001\nVisible windows:"

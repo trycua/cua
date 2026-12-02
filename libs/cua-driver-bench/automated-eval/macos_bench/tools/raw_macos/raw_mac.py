@@ -992,6 +992,14 @@ class Raw:
         lowered = [k.lower() for k in combo]
         if lint.combo(lowered) in lint.FOCUS_COMBOS:
             STATE.check("MB9", "keys " + "+".join(lowered))
+        focused = _ax_get(self.ax.app(pid), "AXFocusedUIElement")
+        role = _ax_get(focused, "AXRole") if focused is not None else None
+        rule = lint.popup_key_rule(lowered, role)
+        if rule:
+            STATE.check(
+                rule,
+                f"posted {'+'.join(lowered)} to {app_name(pid)}'s focused {role} (opens its menu)",
+            )
         flags = 0
         for k in lowered[:-1]:
             if k not in FLAGS:

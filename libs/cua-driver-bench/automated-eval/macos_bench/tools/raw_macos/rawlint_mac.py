@@ -120,8 +120,8 @@ RULES: dict[str, Rule] = {
             "MB7",
             "open a popup, pull-down or context menu",
             "granted",
-            "AXShowMenu, AXPress on a pop-up or menu button, and a posted right-click or a posted click on such a "
-            "button open a menu that steals key focus from the user's window and lifts the target window over it while "
+            "AXShowMenu, AXPress on a pop-up or menu button, a posted right-click or a posted click on such a "
+            "button, and a posted Down, Up or Space to an app whose focused element is a pop-up button open a menu that steals key focus from the user's window and lifts the target window over it while "
             "it is open.",
             f"{MACOS_MD}:632-649; {MAC}/key_focus_guard.rs:4-28",
             "Choose a web <select> with raw.select(el, 'Label'): it types the label into the closed control and the "
@@ -441,6 +441,18 @@ def _const_str(node: ast.AST) -> str | None:
         return node.value
     if isinstance(node, ast.JoinedStr):
         return "".join(v.value for v in node.values if isinstance(v, ast.Constant))
+    return None
+
+
+# Keys that open a focused native pop-up button's menu (NSPopUpButtonCell), with or without modifiers.
+POPUP_OPEN_KEYS = {"down", "up", "space"}
+
+
+def popup_key_rule(keys: list[str], focused_role: str | None) -> str | None:
+    """The rule a posted key breaks when the target app's focused element has role ``focused_role``: Down, Up or
+    Space on a focused AXPopUpButton opens its menu, which takes key focus and raises the window (MB7)."""
+    if focused_role == "AXPopUpButton" and keys and str(keys[-1]).lower() in POPUP_OPEN_KEYS:
+        return "MB7"
     return None
 
 

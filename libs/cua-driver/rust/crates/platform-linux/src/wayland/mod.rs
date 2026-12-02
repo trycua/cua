@@ -1407,16 +1407,16 @@ fn niri_display_capture(wanted: Option<&str>) -> anyhow::Result<niri::DisplayCap
     })
 }
 
-/// niri has no per-toplevel capture protocol: crop a settled display capture
-/// to a placed, unoverlapped floating window and scale it to the window's
-/// logical size, the window-local coordinate frame input uses. A tiled
-/// window refuses: niri does not report where it is.
 /// Capture one niri output by name as its oriented PNG, for the multi-output
 /// composer.
 pub(crate) fn niri_capture_output_png(name: &str) -> anyhow::Result<Vec<u8>> {
     niri_display_capture(Some(name)).map(|capture| capture.png)
 }
 
+/// Copy the window's own toplevel when niri offers that source. Otherwise
+/// crop a settled display capture to a placed, unoverlapped window and scale
+/// it to the window's logical size, the window-local coordinate frame input
+/// uses. A window niri reports no place for refuses.
 fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
     // niri captures a toplevel directly once it ships
     // ext_foreign_toplevel_image_capture_source_manager_v1 (niri #4599,
@@ -1434,20 +1434,8 @@ fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
             tracing::debug!("niri toplevel capture unavailable; using geometry: {error:#}");
         }
     }
-    let (png, plan) = match niri::capture_window(xid, pid, niri_display_capture) {
-        Ok(captured) => captured,
-        Err(reason)
-            if reason.starts_with("this niri release does not report where a tiled window is") =>
-        {
-            // niri before #4711 has no tiled-window position to crop from.
-            // Use the compositor's own focused-window screenshot instead.
-            return niri::screenshot_window(xid)
-                .map_err(|error| surface_identity_unproven(xid, format!("niri: {error}")));
-        }
-        Err(reason) => {
-            return Err(surface_identity_unproven(xid, format!("niri: {reason}")));
-        }
-    };
+    let (png, plan) = niri::capture_window(xid, pid, niri_display_capture)
+        .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
     let pixels = plan.pixels;
     let crop = crop_png_to_rect(
         &png,

@@ -173,7 +173,7 @@ fn blocked_message(bundle: &Path) -> String {
 fn unreadable_message() -> String {
     format!(
         "{CONSENT_UNREADABLE_CODE}: screen capture skipped. macOS's screen-capture approvals \
-         file ({APPROVALS_RELATIVE_PATH}) did not open within {} ms, so whether this capture \
+         file ({APPROVALS_RELATIVE_PATH}) could not be read within {} ms, so whether this capture \
          would show the direct-capture consent alert is unknown; the host's screen capture \
          state may be stuck. The accessibility tree is unaffected. Retry the capture later, \
          or set {ALLOW_ALERT_ENV}=1 on the daemon to capture without this check.",
@@ -188,7 +188,8 @@ enum ConsentState {
     /// The file exists but could not be read or parsed: do not block on a
     /// format this code does not understand.
     Unknown,
-    /// Opening or reading the file did not finish in time (#7596).
+    /// The file was not read in time (#7596), or the read could not be
+    /// started: not latched, so a later capture tries again.
     TimedOut,
 }
 
@@ -224,19 +225,22 @@ impl BoundedFileReader {
         }
     }
 
+    /// A read that could not be started or waited on reports `TimedOut`,
+    /// not `Failed`: neither says anything about the file, so the caller must
+    /// not treat it as an unparseable approvals file and latch capture on.
     fn read(&'static self, path: &Path, timeout: Duration) -> BoundedRead {
         let Some(pending) = self.join_or_start(path) else {
-            return BoundedRead::Failed;
+            return BoundedRead::TimedOut;
         };
         let Ok(result) = pending.result.lock() else {
-            return BoundedRead::Failed;
+            return BoundedRead::TimedOut;
         };
         let outcome = match pending
             .done
             .wait_timeout_while(result, timeout, |result| result.is_none())
         {
             Ok((result, _)) => result.clone().unwrap_or(BoundedRead::TimedOut),
-            Err(_) => BoundedRead::Failed,
+            Err(_) => BoundedRead::TimedOut,
         };
         outcome
     }
@@ -263,6 +267,12 @@ impl BoundedFileReader {
                     }
                     Err(_) => BoundedRead::Failed,
                 };
+                // Publish before freeing the slot, so anyone who sees the
+                // slot empty also sees this read's result.
+                if let Ok(mut done) = worker.result.lock() {
+                    *done = Some(result);
+                }
+                worker.done.notify_all();
                 if let Ok(mut slot) = self.pending.lock() {
                     if slot
                         .as_ref()
@@ -271,10 +281,6 @@ impl BoundedFileReader {
                         *slot = None;
                     }
                 }
-                if let Ok(mut done) = worker.result.lock() {
-                    *done = Some(result);
-                }
-                worker.done.notify_all();
             })
             .ok()?;
         *slot = Some(Arc::clone(&pending));
@@ -532,7 +538,8 @@ mod tests {
         let second = READER.pending.lock().unwrap().clone().unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
-        // Once the file opens, the worker finishes and frees the slot.
+        // Once the file opens, the worker publishes its result and then frees
+        // the slot.
         std::fs::write(&fifo, b"late").expect("unblock the reader");
         let deadline = Instant::now() + Duration::from_secs(5);
         while READER.pending.lock().unwrap().is_some() {

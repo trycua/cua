@@ -649,13 +649,18 @@ mod tests {
     #[test]
     fn a_full_backlog_fails_by_the_deadline() {
         let (_dir, socket, _listener) = backlog_of_one();
-        // Fill the backlog with connections nobody accepts.
+        // Fill the backlog with connections nobody accepts. A slot is taken
+        // on the first attempt, so the generous deadline only bounds the
+        // last, refused attempt.
         let mut pending = Vec::new();
-        while let Ok(stream) = connect_bounded(&socket, Instant::now() + Duration::from_millis(50))
-        {
-            pending.push(stream);
+        let full = loop {
+            match connect_bounded(&socket, Instant::now() + Duration::from_secs(1)) {
+                Ok(stream) => pending.push(stream),
+                Err(error) => break error,
+            }
             assert!(pending.len() < 1024, "the backlog never filled");
-        }
+        };
+        assert_eq!(full.to_string(), "gamescope accepted no connection in time");
         assert!(!pending.is_empty());
         let started = Instant::now();
         let error = connect_bounded(&socket, started + Duration::from_millis(200)).unwrap_err();

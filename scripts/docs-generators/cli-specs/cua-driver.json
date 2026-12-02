@@ -1021,9 +1021,20 @@
       {
        "command": "cua-driver recording start ~/cua-trajectories/demo1",
        "description": "Record turns into a directory"
+      },
+      {
+       "command": "cua-driver recording start ~/cua-trajectories/demo1 --video",
+       "description": "Also record recording.mp4 for `recording render`"
       }
      ],
-     "flags": [],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Also record the screen to recording.mp4, which `recording render` reads.",
+       "name": "video",
+       "short_name": null
+      }
+     ],
      "name": "start",
      "options": [],
      "subcommands": []

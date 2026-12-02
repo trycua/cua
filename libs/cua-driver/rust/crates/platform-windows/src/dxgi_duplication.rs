@@ -128,10 +128,8 @@ unsafe fn capture_output_covered_by_impl(window_rect: RECT) -> Result<CapturedOu
         Some(&mut context),
     )
     .context("DXGI duplication: D3D11CreateDevice failed")?;
-    let device =
-        device.context("DXGI duplication: D3D11CreateDevice returned no device")?;
-    let context =
-        context.context("DXGI duplication: D3D11CreateDevice returned no context")?;
+    let device = device.context("DXGI duplication: D3D11CreateDevice returned no device")?;
+    let context = context.context("DXGI duplication: D3D11CreateDevice returned no context")?;
 
     let output1: IDXGIOutput1 = output
         .cast()
@@ -300,7 +298,7 @@ fn single_covered_monitor(window: RECT, monitors: &[RECT]) -> Option<usize> {
 }
 
 /// True when `outer` fully contains `inner` (and `inner` has area).
-fn rect_covers(outer: RECT, inner: RECT) -> bool {
+pub(crate) fn rect_covers(outer: RECT, inner: RECT) -> bool {
     rect_has_area(inner)
         && outer.left <= inner.left
         && outer.top <= inner.top
@@ -352,9 +350,18 @@ mod tests {
     #[test]
     fn window_spanning_two_monitors_covers_no_single_monitor() {
         let monitors = [rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)];
-        assert_eq!(single_covered_monitor(rect(0, 0, 3840, 1080), &monitors), None);
-        assert_eq!(single_covered_monitor(rect(1920, 0, 3840, 1080), &monitors), Some(1));
-        assert_eq!(single_covered_monitor(rect(0, 0, 1280, 720), &monitors), None);
+        assert_eq!(
+            single_covered_monitor(rect(0, 0, 3840, 1080), &monitors),
+            None
+        );
+        assert_eq!(
+            single_covered_monitor(rect(1920, 0, 3840, 1080), &monitors),
+            Some(1)
+        );
+        assert_eq!(
+            single_covered_monitor(rect(0, 0, 1280, 720), &monitors),
+            None
+        );
     }
 
     #[test]

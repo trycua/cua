@@ -1019,16 +1019,26 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
         }
         // Fullscreen flip-model Direct3D content is scanned out without
         // passing through DWM's redirection surface, so the GDI BitBlt below
-        // can return a stale desktop image. Prefer the real display image via
-        // DXGI Desktop Duplication and keep BitBlt as the fallback.
+        // can return a stale desktop image. When the foreground window covers
+        // the primary monitor, prefer the real display image via DXGI Desktop
+        // Duplication. Any other desktop is composed by DWM and goes straight
+        // to BitBlt, so it does not wait on duplication for a presented frame.
         use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
         let primary_rect = RECT {
             left: 0,
             top: 0,
             right: w,
             bottom: h,
         };
-        if let Ok(captured) = crate::dxgi_duplication::capture_output_covered_by(primary_rect) {
+        let mut foreground_rect = RECT::default();
+        let fullscreen_foreground = GetWindowRect(GetForegroundWindow(), &mut foreground_rect)
+            .is_ok()
+            && crate::dxgi_duplication::rect_covers(foreground_rect, primary_rect);
+        if let Some(captured) = fullscreen_foreground
+            .then(|| crate::dxgi_duplication::capture_output_covered_by(primary_rect).ok())
+            .flatten()
+        {
             if captured.width as i32 == w && captured.height as i32 == h {
                 return cua_driver_core::image_utils::encode_bgra_to_png(
                     &captured.bgra,

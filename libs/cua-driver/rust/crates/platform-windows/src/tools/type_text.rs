@@ -196,17 +196,6 @@ impl Tool for TypeTextTool {
             }
         }
 
-        // Same no-raise guard as click: a XAML/WPF ValuePattern.SetValue handler
-        // calls UIElement.Focus()→SetForegroundWindow; WS_EX_NOACTIVATE on the
-        // target makes that a no-op while the value still gets set. Safe because
-        // type_text never uses the SendInput foreground-swap path. No-op for
-        // delivery_mode:"foreground" and when no window_id was given.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(h as *mut _),
-            )),
-            _ => None,
-        };
         let _delay_ms = cua_driver_core::type_pacing::delay_from_args(&args);
         let hwnd = match hwnd_opt {
             Some(h) => h,
@@ -229,6 +218,28 @@ impl Tool for TypeTextTool {
                     }
                 }
             }
+        };
+        if elem_idx.is_none()
+            && delivery.is_background()
+            && (args.get("x").and_then(Value::as_f64).is_none()
+                || args.get("y").and_then(Value::as_f64).is_none())
+        {
+            if let Some(refusal) =
+                super::impl_::refuse_if_window_unanswered(hwnd, "type_text").await
+            {
+                return refusal;
+            }
+        }
+        // Same no-raise guard as click: a XAML/WPF ValuePattern.SetValue handler
+        // calls UIElement.Focus()→SetForegroundWindow; WS_EX_NOACTIVATE on the
+        // target makes that a no-op while the value still gets set. Safe because
+        // type_text never uses the SendInput foreground-swap path. No-op for
+        // delivery_mode:"foreground" and when no window_id was given.
+        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
+            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
+                windows::Win32::Foundation::HWND(h as *mut _),
+            )),
+            _ => None,
         };
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;

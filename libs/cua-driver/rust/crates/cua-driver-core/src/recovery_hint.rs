@@ -324,8 +324,8 @@ static RULES: &[Rule] = &[
         codes: &["app_unresponsive"],
         build: |c| {
             RecoveryHint::new(
-                "The app did not answer UI Automation in time, so nothing was sent. Wait until it \
-                 responds, then read the window again and retry.",
+                "The app did not answer in time, so nothing was sent. Wait until it responds, then \
+                 read the window again and retry.",
             )
             .call(c.read_window())
         },

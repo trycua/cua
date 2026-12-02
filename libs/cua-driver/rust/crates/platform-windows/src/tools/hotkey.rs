@@ -408,6 +408,11 @@ impl Tool for HotkeyTool {
         // global modifier state, so Chromium never observes Ctrl+Shift+H as a
         // chord even though the renderer control is focused.
         let use_send_input = delivery == DeliveryMode::Foreground;
+        if !use_send_input && elem_idx.is_none() {
+            if let Some(refusal) = super::impl_::refuse_if_window_unanswered(hwnd, "hotkey").await {
+                return refusal;
+            }
+        }
         let focus_target = elem_idx.map(|idx| {
             let point = admitted.as_ref().map(|element| element.center);
             (idx, point)

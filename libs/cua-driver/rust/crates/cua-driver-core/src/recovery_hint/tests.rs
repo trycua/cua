@@ -359,8 +359,8 @@ fn an_unresponsive_app_waits_then_reads_the_same_window_again() {
     );
     assert_eq!(
         hint.hint,
-        "The app did not answer UI Automation in time, so nothing was sent. Wait until it responds, \
-         then read the window again and retry."
+        "The app did not answer in time, so nothing was sent. Wait until it responds, then read \
+         the window again and retry."
     );
     assert_eq!(
         call_value(&hint),

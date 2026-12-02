@@ -77,6 +77,22 @@ class LintTest(unittest.TestCase):
                 self.assertIn(rule, found)
                 self.assertTrue(ok)
 
+    def test_posted_menu_keys_on_a_focused_pop_up_need_the_grant(self):
+        """raw.post_key checks this before posting: Down, Up or Space to a focused pop-up button opens its menu."""
+        for keys in (["down"], ["up"], ["space"], ["Space"], ["shift", "down"]):
+            with self.subTest(keys=keys):
+                self.assertEqual(lint.popup_key_rule(keys, "AXPopUpButton"), "MB7")
+        for keys, role in (
+            (["down"], "AXTextArea"),
+            (["space"], None),
+            (["return"], "AXPopUpButton"),
+            (["tab"], "AXPopUpButton"),
+            ([], "AXPopUpButton"),
+        ):
+            with self.subTest(keys=keys, role=role):
+                self.assertIsNone(lint.popup_key_rule(keys, role))
+        self.assertEqual(lint.RULES["MB7"].severity, "granted")
+
     def test_read_back_warning(self):
         found, ok = rules('raw.ax.perform(el, "AXPress")')
         self.assertIn("VR1", found)

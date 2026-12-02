@@ -1051,10 +1051,7 @@ mod tests {
             grant.last_used_at = Instant::now() - idle - Duration::from_secs(1);
         }
         assert!(
-            matches!(
-                grants.lookup("a", None, 42),
-                GrantLookup::Expired(_)
-            ),
+            matches!(grants.lookup("a", None, 42), GrantLookup::Expired(_)),
             "the configured idle bound expires the grant"
         );
 
@@ -1067,12 +1064,8 @@ mod tests {
             grant.created_at = Instant::now() - absolute - Duration::from_secs(1);
         }
         assert!(
-            matches!(
-                grants.lookup("b", None, 42),
-                GrantLookup::Expired(_)
-            ),
+            matches!(grants.lookup("b", None, 42), GrantLookup::Expired(_)),
             "the configured absolute bound expires the grant"
         );
     }
-
 }

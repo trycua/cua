@@ -3638,24 +3638,28 @@ impl Drop for Delivered {
         if self.0.is_empty() {
             return;
         }
-        let presses = self
+        let releases = self
             .0
             .drain(..)
+            .rev()
             .map(|(release, detail, _)| (release, detail));
-        if let Err(error) = release_abandoned(action, presses.collect()) {
+        if let Err(error) = send_abandoned(action, releases.collect()) {
             tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
         }
     }
 }
 
-fn release_abandoned(action: Arc<action::Action>, presses: Vec<(u8, u8)>) -> Result<()> {
+/// Send `events`, in order, on a fresh connection for an abandoned call whose
+/// own connection is shut, holding `action` (and its desktop) until they are
+/// done.
+fn send_abandoned(action: Arc<action::Action>, events: Vec<(u8, u8)>) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _desktop = action;
         let released = (|| -> Result<()> {
             let (conn, _) = RustConnection::connect(None)?;
-            for &(kind, detail) in presses.iter().rev() {
+            for &(kind, detail) in &events {
                 conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
             }
             conn.get_input_focus()?.reply()?;
@@ -3664,7 +3668,7 @@ fn release_abandoned(action: Arc<action::Action>, presses: Vec<(u8, u8)>) -> Res
         let _ = done.send(released);
     });
     finished.recv_timeout(ABANDONED_RELEASE_WAIT).map_err(|_| {
-        anyhow!("the X server did not take the releases within {ABANDONED_RELEASE_WAIT:?}")
+        anyhow!("the X server did not take the events within {ABANDONED_RELEASE_WAIT:?}")
     })?
 }
 
@@ -4164,7 +4168,19 @@ impl<'a> CapsLockOff<'a> {
 
 impl Drop for CapsLockOff<'_> {
     fn drop(&mut self) {
-        let _ = Self::tap(self.conn, self.keycode);
+        if Self::tap(self.conn, self.keycode).is_ok() {
+            return;
+        }
+        let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
+            return;
+        };
+        let tap = vec![
+            (KEY_PRESS_EVENT, self.keycode),
+            (KEY_RELEASE_EVENT, self.keycode),
+        ];
+        if let Err(error) = send_abandoned(action, tap) {
+            tracing::warn!("turning Caps Lock back on after an abandoned call failed: {error:#}");
+        }
     }
 }
 
@@ -5213,6 +5229,61 @@ mod caps_lock_tests {
         }
         assert_eq!(typed, "Hello");
         assert!(locked(&conn, root));
+    }
+
+    #[test]
+    fn abandoned_xtest_typing_turns_caps_lock_back_on() {
+        let mut server = Server(
+            Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run caps lock tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let display = format!(":{}", number.trim());
+        let _display = crate::test_env::x11_display(&display);
+        let (conn, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let modmap = conn.get_modifier_mapping().unwrap().reply().unwrap();
+        let kpm = modmap.keycodes_per_modifier() as usize;
+        let lock = modmap.keycodes[kpm..2 * kpm]
+            .iter()
+            .copied()
+            .find(|&k| k != 0)
+            .unwrap();
+        for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            conn.xtest_fake_input(kind, lock, 0, x11rb::NONE, 0, 0, 0)
+                .unwrap();
+        }
+        conn.get_input_focus().unwrap().reply().unwrap();
+        assert!(locked(&conn, root));
+
+        let action = action::Action::new(Duration::from_secs(60));
+        let typing = {
+            let action = action.clone();
+            std::thread::spawn(move || {
+                let _bound = action::bind(action);
+                send_type_text_xtest_paced(&"a".repeat(200), TypePacing { delay_ms: 50 })
+            })
+        };
+        let unlocked_by = std::time::Instant::now() + Duration::from_secs(2);
+        while locked(&conn, root) {
+            assert!(
+                std::time::Instant::now() < unlocked_by,
+                "the typing never turned Caps Lock off"
+            );
+            sleep(Duration::from_millis(20));
+        }
+        action.abandon();
+        typing.join().unwrap().unwrap_err();
+        assert!(
+            locked(&conn, root),
+            "the abandoned typing left Caps Lock off"
+        );
     }
 }
 

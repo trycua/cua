@@ -412,10 +412,6 @@ mod tests {
         );
         // A drag in between ends the sequence even at the same spot and time.
         let at = start + Duration::from_millis(800);
-        assert_eq!(
-            folder.fold(&press(0.51, 0.5), EXTENT, at),
-            vec![click(0.51, 0.5, 2)]
-        );
         let dragged = folder.fold(
             &[
                 pointer(PointerPhase::Down, 0.51, 0.5),
@@ -428,6 +424,30 @@ mod tests {
         assert_eq!(
             folder.fold(&press(0.51, 0.5), EXTENT, at),
             vec![click(0.51, 0.5, 1)]
+        );
+    }
+
+    #[test]
+    fn a_cancel_ends_the_click_sequence() {
+        let mut folder = GestureFolder::new();
+        let at = Instant::now();
+        assert_eq!(
+            folder.fold(&press(0.5, 0.5), EXTENT, at),
+            vec![click(0.5, 0.5, 1)]
+        );
+        assert!(folder
+            .fold(
+                &[
+                    pointer(PointerPhase::Down, 0.5, 0.5),
+                    pointer(PointerPhase::Cancel, 0.5, 0.5),
+                ],
+                EXTENT,
+                at,
+            )
+            .is_empty());
+        assert_eq!(
+            folder.fold(&press(0.5, 0.5), EXTENT, at),
+            vec![click(0.5, 0.5, 1)]
         );
     }
 

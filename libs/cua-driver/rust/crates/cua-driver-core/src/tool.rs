@@ -2697,35 +2697,40 @@ impl ToolRegistry {
         });
         let pending_turn = should_record
             .then(|| {
-                // Use the same trusted identities the recording owner was minted from.
-                let caller = crate::recording::RecordingCaller {
-                    session: identity.lifecycle(),
-                    transport: identity.transport(),
-                };
-                if private_consent_turn {
-                    self.recording.begin_private_turn(
-                        resolved_name,
-                        &recording_args,
-                        start_ms,
-                        caller,
-                    )
-                } else {
-                    // A capture-bound click whose capture is already unknown,
-                    // expired, or superseded is refused by every platform
-                    // adapter before dispatch. Do not walk the application for
-                    // evidence of an action that cannot happen.
-                    let predicted_refusal =
-                        matches!(resolved_name, "click" | "double_click" | "right_click")
-                            .then(|| self.capture_service.predict_action_refusal(&args))
-                            .flatten();
-                    self.recording.begin_turn_with_refusal_hint(
-                        resolved_name,
-                        &recording_args,
-                        start_ms,
-                        caller,
-                        predicted_refusal,
-                    )
-                }
+                // Beginning a turn captures the target's accessibility state:
+                // a bounded walk that waits on a worker thread and may retry
+                // after a sleep, so it must not hold an async worker.
+                crate::blocking::run_blocking_section(|| {
+                    // Use the same trusted identities the recording owner was minted from.
+                    let caller = crate::recording::RecordingCaller {
+                        session: identity.lifecycle(),
+                        transport: identity.transport(),
+                    };
+                    if private_consent_turn {
+                        self.recording.begin_private_turn(
+                            resolved_name,
+                            &recording_args,
+                            start_ms,
+                            caller,
+                        )
+                    } else {
+                        // A capture-bound click whose capture is already unknown,
+                        // expired, or superseded is refused by every platform
+                        // adapter before dispatch. Do not walk the application for
+                        // evidence of an action that cannot happen.
+                        let predicted_refusal =
+                            matches!(resolved_name, "click" | "double_click" | "right_click")
+                                .then(|| self.capture_service.predict_action_refusal(&args))
+                                .flatten();
+                        self.recording.begin_turn_with_refusal_hint(
+                            resolved_name,
+                            &recording_args,
+                            start_ms,
+                            caller,
+                            predicted_refusal,
+                        )
+                    }
+                })
             })
             .flatten();
 
@@ -2880,12 +2885,16 @@ impl ToolRegistry {
         // stream stays the actual user-action sequence (not the meta
         // start/stop frames).
         if let Some(pending_turn) = pending_turn {
-            self.recording.finish_turn_with_outcome(
-                pending_turn,
-                recording_result_text.as_deref().unwrap_or(""),
-                result.action_record.as_ref(),
-                result.is_error == Some(true),
-            );
+            // The after-state capture walks the target's accessibility tree
+            // with the same waits as the before-state capture.
+            crate::blocking::run_blocking_section(|| {
+                self.recording.finish_turn_with_outcome(
+                    pending_turn,
+                    recording_result_text.as_deref().unwrap_or(""),
+                    result.action_record.as_ref(),
+                    result.is_error == Some(true),
+                );
+            });
         }
 
         if renamed_tool(original_name).is_some() {

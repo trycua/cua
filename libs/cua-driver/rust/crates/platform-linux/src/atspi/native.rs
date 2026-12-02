@@ -1106,14 +1106,17 @@ fn correlate_frame_to_window(
     Some(best_ordinal)
 }
 
-/// [`correlate_frame_to_window`], with an exact match confirmed against the
-/// window's bounds as `reread` reports them after the extents were read. An
-/// exact match can skip [`FRAME_MATCH_MARGIN_PX`], so it holds only for bounds
-/// that stood meanwhile: a window that moved can leave a stacked sibling's
-/// frame exactly where the window used to be.
+/// [`correlate_frame_to_window`], with an exact match confirmed before it
+/// skips [`FRAME_MATCH_MARGIN_PX`]. A frame on the window's exact bounds is
+/// another window's when one of the process's other native windows (`others`)
+/// has the same bounds, or when the window moved while the extents were read
+/// (`reread` reports its bounds afterwards): AT-SPI extents can lag a move,
+/// leaving a sibling's frame on the window's bounds and the window's own frame
+/// a few pixels away.
 fn settled_frame_match(
     candidates: &[FrameExtents],
     window: &crate::x11::WindowInfo,
+    others: &[crate::x11::WindowInfo],
     reread: impl FnOnce() -> Option<crate::x11::WindowInfo>,
 ) -> Option<usize> {
     let ordinal = correlate_frame_to_window(candidates, window)?;
@@ -1124,11 +1127,15 @@ fn settled_frame_match(
         return Some(ordinal);
     }
     let bounds = |w: &crate::x11::WindowInfo| (w.x, w.y, w.width, w.height);
-    if reread().as_ref().map(bounds) == Some(bounds(window)) {
+    let shared = others
+        .iter()
+        .any(|other| other.xid != window.xid && bounds(other) == bounds(window));
+    if !shared && reread().as_ref().map(bounds) == Some(bounds(window)) {
         Some(ordinal)
     } else {
         dlog!(
-            "xid {} moved while its frames were read; refusing the exact match",
+            "xid {} shares its bounds or moved while its frames were read; \
+             refusing the exact match",
             window.xid
         );
         None
@@ -1616,11 +1623,9 @@ async fn resolve_window_frame(
     // list never carries: describe it from the server directly, and let it
     // correlate with the toolkit's popup toplevels (role `window` for GTK
     // menus, `menu` / `popup menu` elsewhere).
-    let (window, popup) = match crate::x11::list_windows(Some(pid))
-        .into_iter()
-        .find(|candidate| candidate.xid == xid)
-    {
-        Some(window) => (window, false),
+    let natives = crate::x11::list_windows(Some(pid));
+    let (window, popup) = match natives.iter().find(|candidate| candidate.xid == xid) {
+        Some(window) => (window.clone(), false),
         None => (
             crate::x11::window_info(xid).filter(|w| w.is_on_screen)?,
             true,
@@ -1655,7 +1660,9 @@ async fn resolve_window_frame(
             candidates.push((ordinal, extents));
         }
     }
-    let resolved = settled_frame_match(&candidates, &window, || crate::x11::window_info(xid));
+    let resolved = settled_frame_match(&candidates, &window, &natives, || {
+        crate::x11::window_info(xid)
+    });
     if resolved.is_none() {
         dlog!(
             "could not correlate xid {xid} to one of pid {pid}'s {} top-level frame(s); \
@@ -9006,14 +9013,47 @@ mod frame_correlation_tests {
         let candidates = [(0usize, (100, 100, 600, 400)), (1, (102, 102, 600, 400))];
         let stale = window(100, 100, 600, 400);
         assert_eq!(
-            settled_frame_match(&candidates, &stale, || Some(window(102, 102, 600, 400))),
+            settled_frame_match(&candidates, &stale, &[], || Some(window(
+                102, 102, 600, 400
+            ))),
             None
         );
         assert_eq!(
-            settled_frame_match(&candidates, &stale, || Some(window(100, 100, 600, 400))),
+            settled_frame_match(&candidates, &stale, &[], || Some(window(
+                100, 100, 600, 400
+            ))),
             Some(0)
         );
-        assert_eq!(settled_frame_match(&candidates, &stale, || None), None);
+        assert_eq!(settled_frame_match(&candidates, &stale, &[], || None), None);
+    }
+
+    /// The target moved onto a same-size sibling and AT-SPI still reports the
+    /// target's old position: the sibling's frame is the exact match. Both
+    /// native reads agree, so only the shared native bounds give it away.
+    #[test]
+    fn refuses_an_exact_match_when_another_native_window_shares_the_bounds() {
+        let candidates = [(0usize, (100, 100, 600, 400)), (1, (110, 110, 600, 400))];
+        let target = window(100, 100, 600, 400);
+        let sibling = WindowInfo {
+            xid: 7,
+            ..window(100, 100, 600, 400)
+        };
+        let elsewhere = WindowInfo {
+            xid: 7,
+            ..window(300, 300, 600, 400)
+        };
+        assert_eq!(
+            settled_frame_match(&candidates, &target, &[target.clone(), sibling], || {
+                Some(target.clone())
+            }),
+            None
+        );
+        assert_eq!(
+            settled_frame_match(&candidates, &target, &[target.clone(), elsewhere], || {
+                Some(target.clone())
+            }),
+            Some(0)
+        );
     }
 
     #[test]

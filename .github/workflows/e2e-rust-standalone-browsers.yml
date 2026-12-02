@@ -64,11 +64,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # One Windows job per browser: each case drives every listed browser
+        # in turn, and with both in one job the build plus the two browsers
+        # ran 43-60 minutes against the 60-minute job limit (cancelled on
+        # 2 Dec 2026). Split, each job does about half the browser work.
         include:
           - label: Windows
             os: windows-latest
-            artifact: rust-browser-windows
-            products: chrome,edge
+            artifact: rust-browser-windows-chrome
+            products: chrome
+          - label: Windows
+            os: windows-latest
+            artifact: rust-browser-windows-edge
+            products: edge
           - label: Linux X11
             os: ubuntu-latest
             artifact: rust-browser-linux-x11

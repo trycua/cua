@@ -16,6 +16,7 @@ use cua_driver_core::browser::{
 
 use crate::atspi::AtspiNode;
 use crate::interaction::{session_policy, with_target_foreground};
+use crate::routes::LinuxPointer as _;
 
 fn field_equals(node: &AtspiNode, expected: &str) -> bool {
     [
@@ -133,7 +134,7 @@ fn exact_setup_checkbox<'a>(
 
 fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
     format!(
-        "the exact {} remote-debugging setup page did not become ready; on Linux, existing-profile setup requires the browser's complete AT-SPI tree (launch Chromium-family browsers with --force-renderer-accessibility, or use a screen reader that enables full renderer accessibility)",
+        "the exact {} remote-debugging setup page did not become ready; on Linux, existing-profile setup requires the browser's complete AT-SPI tree (turn the accessibility bus on and restart the browser, or launch it with --force-renderer-accessibility)",
         descriptor.product_name
     )
 }
@@ -176,6 +177,49 @@ fn omnibox_holds_setup_url(node: &AtspiNode, descriptor: &BrowserSetupDescriptor
         .as_deref()
         .or(node.name.as_deref())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(descriptor.setup_url))
+}
+
+/// One input that puts the setup address in the focused omnibox.
+#[derive(Debug, PartialEq)]
+enum AddressInput<'a> {
+    /// `ctrl` plus a single letter, which carries no layout dependency.
+    Ctrl(&'static str),
+    /// Text typed on niri's own keymap.
+    Text(&'a str),
+}
+
+/// Replace the focused address field's contents with `url`, sending the
+/// inputs through `send` in one foreground transaction.
+///
+/// Chromium's AT-SPI bridge does not honour EditableText writes on the
+/// omnibox, so the accessibility set-value that macOS (`AXValue`) and
+/// Windows (`ValuePattern::SetValue`) rely on has no working counterpart
+/// here. Elsewhere the URL is pasted: the exact string arrives in one
+/// operation, with no per-keysym synthesis to be mistranslated by the active
+/// layout or dropped by a virtual-keyboard seat, and the clipboard's previous
+/// text is put back. That restore keeps only text, so on niri, whose
+/// keyboard types any character on its own keymap, the URL is typed and the
+/// user's clipboard is never read or written.
+fn enter_setup_url(
+    url: &str,
+    niri: bool,
+    clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
+    mut send: impl FnMut(&[AddressInput<'_>]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if niri {
+        return send(&[AddressInput::Ctrl("a"), AddressInput::Text(url)]);
+    }
+    let restore = clipboard.read_text().ok().flatten();
+    clipboard
+        .write_text(url.to_owned())
+        .map_err(|error| anyhow::anyhow!("could not stage the fixed setup URL: {error}"))?;
+    let paste = send(&[AddressInput::Ctrl("a"), AddressInput::Ctrl("v")]);
+    // The user's clipboard is theirs; put it back whether or not the paste took.
+    std::thread::sleep(Duration::from_millis(120));
+    if let Some(previous) = restore {
+        let _ = clipboard.write_text(previous);
+    }
+    paste
 }
 
 /// Navigate the approved window to its fixed setup page.
@@ -246,36 +290,30 @@ fn trusted_setup_navigation(
         std::thread::sleep(Duration::from_millis(150));
     }
 
-    // Transfer the URL through the clipboard rather than the keyboard.
-    //
-    // Chromium's AT-SPI bridge does not honour EditableText writes on the
-    // omnibox, so the accessibility set-value that macOS (`AXValue`) and
-    // Windows (`ValuePattern::SetValue`) rely on has no working counterpart
-    // here. A paste keeps the property that actually matters: the exact string
-    // arrives in one operation, with no per-keysym synthesis to be mistranslated
-    // by the active layout or dropped by a virtual-keyboard seat. `ctrl+a` and
-    // `ctrl+v` are plain letters, so they carry no layout dependency of their own.
-    let restore = clipboard.read_text().ok().flatten();
-    clipboard
-        .write_text(descriptor.setup_url.to_owned())
-        .map_err(|error| anyhow::anyhow!("could not stage the fixed setup URL: {error}"))?;
-    let paste = with_target_foreground(pid, window_id, session_policy().setup, || {
-        if wayland {
-            crate::wayland::hotkey_focused(&["ctrl".to_owned(), "a".to_owned()])?;
-            std::thread::sleep(Duration::from_millis(60));
-            crate::wayland::hotkey_focused(&["ctrl".to_owned(), "v".to_owned()])
-        } else {
-            crate::input::send_key_xtest("a", &["ctrl"])?;
-            std::thread::sleep(Duration::from_millis(60));
-            crate::input::send_key_xtest("v", &["ctrl"])
-        }
-    });
-    // The user's clipboard is theirs; put it back whether or not the paste took.
-    std::thread::sleep(Duration::from_millis(120));
-    if let Some(previous) = restore {
-        let _ = clipboard.write_text(previous);
-    }
-    paste?;
+    enter_setup_url(
+        descriptor.setup_url,
+        wayland && crate::wayland::niri::is_session(),
+        clipboard,
+        |inputs| {
+            with_target_foreground(pid, window_id, session_policy().setup, || {
+                for (index, input) in inputs.iter().enumerate() {
+                    if index > 0 {
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    match (input, wayland) {
+                        (AddressInput::Ctrl(key), true) => {
+                            crate::wayland::hotkey_focused(&["ctrl".to_owned(), (*key).to_owned()])?
+                        }
+                        (AddressInput::Ctrl(key), false) => {
+                            crate::input::send_key_xtest(key, &["ctrl"])?
+                        }
+                        (AddressInput::Text(text), _) => crate::wayland::type_text_focused(text)?,
+                    }
+                }
+                Ok(())
+            })
+        },
+    )?;
 
     // Commit. Enter is the one synthesized keystroke left, and it carries no
     // layout dependency.
@@ -504,28 +542,14 @@ pub fn abort_pending(pid: u32, window_id: u64, error: BrowserRefusal) -> Browser
     }
 }
 
-/// Navigate the exact window to its fixed setup page. Under niri this route
-/// has no foreground path: it focuses the window through the GNOME Shell
-/// helper and writes the address field through the user's clipboard, so it
-/// refuses before any input and before the clipboard is read or written.
+/// Navigate the exact window to its fixed setup page. The focus and key
+/// delivery go through the shared foreground transaction, which niri supports.
 fn open_setup_page(
     pid: u32,
     window_id: u64,
     descriptor: &'static BrowserSetupDescriptor,
-    on_niri: bool,
     clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
-    if on_niri {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!(
-                "existing-profile {} setup has no niri foreground route: it would focus the \
-                 window through the GNOME Shell helper and paste the setup address through \
-                 the clipboard; nothing was sent and the clipboard was not touched",
-                descriptor.product_name
-            ),
-        ));
-    }
     let handle = SetupUiHandle {
         pid,
         window_id,
@@ -578,7 +602,6 @@ fn set_remote_debugging(
             pid,
             window_id,
             descriptor,
-            crate::wayland::is_wayland() && crate::wayland::niri::is_session(),
             &crate::clipboard::LinuxClipboard::new(),
         )?
     };
@@ -600,7 +623,12 @@ fn set_remote_debugging(
                     return Ok(handle);
                 }
                 Some(_) if !handle.enable_attempted => {
-                    if let Err(error) = crate::atspi::perform_action_walked(pid, window_id, node) {
+                    // A toggle that failed after it was sent may have
+                    // switched remote debugging: read it back like a success,
+                    // so a rollback knows what to restore.
+                    if let Err(error) = crate::atspi::action_sent(
+                        crate::atspi::perform_action_walked(pid, window_id, node),
+                    ) {
                         return Err(handle.abort(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserWrongTargetRefused,
                             format!("the exact checkbox action failed: {error}"),
@@ -665,15 +693,24 @@ fn set_remote_debugging(
                             let center_y = y
                                 .checked_add(i32::try_from(height / 2)?)
                                 .ok_or_else(|| anyhow::anyhow!("checkbox center y overflowed"))?;
-                            if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-                                // AT-SPI screen bounds are layout coordinates, as in
-                                // browser_consent_ui's click_focused path, not
-                                // desktop-frame points, so no frame conversion applies.
-                                let space = crate::wayland::DesktopInputSpace::default();
-                                crate::wayland::click_desktop(&space, center_x, center_y, 1, 1)?;
-                            } else {
-                                crate::input::send_click_xtest_desktop(center_x, center_y, 1, 1)?;
-                            }
+                            // AT-SPI screen bounds are layout coordinates, as in
+                            // browser_consent_ui's click_focused path, not
+                            // desktop-frame points, so no frame conversion applies.
+                            // As there, any Wayland session, XWayland included,
+                            // takes the native Wayland routes.
+                            let desktop = match crate::desktop::desktop() {
+                                crate::desktop::Desktop::XWayland(compositor) => {
+                                    crate::desktop::Desktop::Wayland(compositor)
+                                }
+                                desktop => desktop,
+                            };
+                            crate::routes::LinuxRoutes::new(desktop).click_desktop(
+                                &crate::wayland::DesktopInputSpace::default(),
+                                (center_x, center_y),
+                                1,
+                                1,
+                                &[],
+                            )?;
                             Ok(true)
                         },
                     );
@@ -822,48 +859,80 @@ mod tests {
         );
     }
 
-    /// Counts every clipboard call; the niri refusal must make none.
+    /// Counts every clipboard call.
     #[derive(Default)]
     struct WatchedClipboard {
         calls: std::sync::atomic::AtomicUsize,
     }
 
+    impl WatchedClipboard {
+        fn called(&self) -> usize {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+        }
+    }
+
     impl cua_driver_core::clipboard::ClipboardBackend for WatchedClipboard {
         fn available_formats(&self) -> Result<Vec<String>, String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Vec::new())
+            self.called();
+            Ok(vec!["image/png".to_owned()])
         }
         fn read_text(&self) -> Result<Option<String>, String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.called();
             Ok(None)
         }
         fn write_text(&self, _: String) -> Result<(), String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.called();
             Ok(())
         }
         fn write_image(&self, _: &str) -> Result<(), String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.called();
             Ok(())
         }
         fn write_file_url(&self, _: &str) -> Result<(), String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.called();
             Ok(())
         }
     }
 
     #[test]
-    fn niri_refuses_setup_navigation_without_touching_the_clipboard() {
+    fn niri_types_the_setup_url_without_touching_the_clipboard() {
         let clipboard = WatchedClipboard::default();
-        let Err(refused) = open_setup_page(1, 2, descriptor(), true, &clipboard) else {
-            panic!("setup navigation ran under niri");
-        };
-        assert_eq!(refused.code, BrowserRefusalCode::BrowserRouteUnavailable);
-        assert!(
-            refused.message.contains("no niri foreground route"),
-            "{}",
-            refused.message
-        );
+        let mut sent = Vec::new();
+        enter_setup_url(descriptor().setup_url, true, &clipboard, |inputs| {
+            sent.push(format!("{inputs:?}"));
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(clipboard.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            sent,
+            vec![format!(
+                "{:?}",
+                [
+                    AddressInput::Ctrl("a"),
+                    AddressInput::Text(descriptor().setup_url)
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn other_sessions_paste_the_setup_url() {
+        let clipboard = WatchedClipboard::default();
+        let mut sent = Vec::new();
+        enter_setup_url(descriptor().setup_url, false, &clipboard, |inputs| {
+            sent.push(format!("{inputs:?}"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            sent,
+            vec![format!(
+                "{:?}",
+                [AddressInput::Ctrl("a"), AddressInput::Ctrl("v")]
+            )]
+        );
+        assert!(clipboard.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 
     /// The setup page as Chromium 156 exposed it under a German UI: the

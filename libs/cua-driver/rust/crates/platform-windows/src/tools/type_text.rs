@@ -72,6 +72,7 @@ impl Tool for TypeTextTool {
                     "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id to type into the current foreground application."},
                     "pid":{"type":"integer","description":"Target process ID."},
                     "text":{"type":"string","description":"Text to insert at the focused element's cursor."},
+                    "literal":{"type":"boolean","description":"Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped."},
                     "window_id":{"type":"integer","description":"HWND of the target window. Omit when element_token is supplied (the token carries it)."},
                     "element_token":{"type":"string","pattern":"^s[0-9a-f]{8}:[0-9]+$","description":"Opaque element handle from get_window_state. When supplied, type_text writes through UIA ValuePattern and reads that exact element back by handle. The shared ActionResult is confirmed only when the complete expected value is synchronously visible. If SetValue succeeds but read-back is stale or unavailable, the result is unverifiable with no escalation; take a fresh snapshot before retrying because deferred providers may publish only after this call returns."},
                     "x":{"type":"number","description":"Window-local screenshot-pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the UIA/WM_CHAR path can't reach. Read straight off the get_window_state PNG, same convention as click."},
@@ -96,9 +97,8 @@ impl Tool for TypeTextTool {
                 Ok(input) => input,
                 Err(result) => return result,
             };
-            let text =
-                cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&input.text)
-                    .into_owned();
+            let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
+                .into_owned();
             let hwnd = match crate::input::mouse::foreground_window() {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
@@ -139,8 +139,8 @@ impl Tool for TypeTextTool {
         // invocation tags into the text param (see text_sanitize docs).
         // Returns Cow::Borrowed on the no-match fast path so the common
         // case is allocation-free.
-        let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
-            .into_owned();
+        let text =
+            cua_driver_core::text_sanitize::strip_unless_literal(&text_raw, &args).into_owned();
         let raw_pid = match args.require_i64("pid") {
             Ok(v) => v,
             Err(e) => return e,
@@ -269,11 +269,19 @@ impl Tool for TypeTextTool {
             crate::terminal::TypeTextPolicy::Supported => {}
         }
 
+        // A renderer ValuePattern write changes the value without supplying the
+        // InputEvent payload that event-driven editors consume. Refuse before
+        // SetValue; explicit set_value and foreground input remain separate.
+        //
         // Refuse known background drops before the final WM_CHAR path. WPF is
         // conditional: indexed text still has a working UIA ValuePattern route,
         // while unindexed text would be posted to the top-level and disappear.
-        if delivery == DeliveryMode::Background
-            && (crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
+        if delivery.is_background()
+            && ((admitted
+                .as_ref()
+                .is_some_and(|element| element.in_web_content)
+                && crate::input::has_chromium_descendant(hwnd))
+                || crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
                 || (elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd)))
         {
             return crate::input::delivery::background_unavailable_error(
@@ -632,11 +640,18 @@ impl Tool for TypeTextTool {
                 match (&before, &after) {
                     (Some(_), Some(_)) if observed => ToolResult::text(format!(
                         "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage \
-                         ({_delay_ms}ms delay; the field changed and now contains the \
+                         ({_delay_ms}ms delay; the field now contains the \
                          requested text, but the insertion point is not known). Take a \
                          fresh snapshot to verify the intended final value before retrying."
                     ))
                     .with_structured(changed_contains_post_message_result(text_len)),
+                    (Some(b), Some(a)) if b == a => ToolResult::text(format!(
+                        "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage, but \
+                         the focused field's value is unchanged: the text was dropped, or it \
+                         replaced an identical selection. Take a fresh snapshot before \
+                         retrying; if it did not land, retry with delivery_mode:\"foreground\"."
+                    ))
+                    .with_structured(unchanged_post_message_result(text_len)),
                     (Some(_), Some(_)) => ToolResult::text(format!(
                         "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage, but \
                          the focused field's value did not contain the requested text \
@@ -646,7 +661,7 @@ impl Tool for TypeTextTool {
                     ))
                     .with_structured(serde_json::json!({
                         "path": "key_events", "characters": text_len,
-                        "verified": false, "verify": "unchanged",
+                        "verified": false, "verify": "missing",
                         "effect": "unverifiable",
                         "escalation": {
                             "recommended": "foreground",
@@ -711,6 +726,9 @@ fn focused_document_tool_result(
 
     match outcome {
         FocusedDocumentTypeOutcome::NotApplicable => None,
+        FocusedDocumentTypeOutcome::Unanswered => Some(ToolResult::error(
+            "The target did not answer UI Automation in time; nothing was written and no keys were sent. Retry when the app responds.",
+        )),
         FocusedDocumentTypeOutcome::Confirmed => Some(
             ToolResult::text(format!(
                 "Wrote and verified {text_len} character(s) in the focused Document; caret is at the document end."
@@ -772,6 +790,10 @@ mod focused_document_result_tests {
         assert_eq!(confirmed.route, ActionRoute::Accessibility);
         assert_eq!(confirmed.effect, ActionEffect::Confirmed);
 
+        let unanswered = focused_document_tool_result(FocusedDocumentTypeOutcome::Unanswered, 12)
+            .expect("unanswered focused-document output");
+        assert_eq!(unanswered.is_error, Some(true));
+
         let unknown = focused_document_tool_result(
             FocusedDocumentTypeOutcome::Unknown("value read-back failed"),
             12,
@@ -797,16 +819,23 @@ enum TailPlan {
     Retype(String),
 }
 
+/// Map CRLF and a bare CR to LF, as keyboard dispatch sends each as one Enter.
 fn normalize_newlines(s: &str) -> String {
-    s.chars().filter(|c| *c != '\r').collect()
+    s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// The text `after` has that `before` did not: strip the common prefix and
-/// suffix of the two values. Newlines are normalized (Edit controls store
-/// Enter as CRLF).
-fn inserted_segment(before: &str, after: &str) -> String {
+/// Decide whether a typing diff can be repaired by retyping a tail. A field
+/// that the whole text was typed into, at the caret or over a selection, is
+/// done. Otherwise only a non-empty strict prefix of the requested text counts:
+/// an empty insert means the target ignores WM_CHAR (retrying cannot help), and
+/// a non-prefix insert is reordered or garbled (retyping would make it worse).
+fn plan_tail_retry(before: &str, after: &str, requested: &str) -> TailPlan {
+    let w: Vec<char> = normalize_newlines(requested).chars().collect();
     let b: Vec<char> = normalize_newlines(before).chars().collect();
     let a: Vec<char> = normalize_newlines(after).chars().collect();
+    if typed_over(&b, &a, &w) {
+        return TailPlan::Done;
+    }
     let p = b.iter().zip(a.iter()).take_while(|(x, y)| x == y).count();
     let s = b[p..]
         .iter()
@@ -814,20 +843,37 @@ fn inserted_segment(before: &str, after: &str) -> String {
         .zip(a[p..].iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
-    a[p..a.len() - s].iter().collect()
-}
-
-/// Decide whether a typing diff can be repaired by retyping a tail. Only a
-/// non-empty strict prefix of the requested text counts: an empty insert means
-/// the target ignores WM_CHAR (retrying cannot help), and a non-prefix insert
-/// is reordered or garbled (retyping would make it worse).
-fn plan_tail_retry(before: &str, after: &str, requested: &str) -> TailPlan {
-    let want = normalize_newlines(requested);
-    let got = inserted_segment(before, after);
-    if got.is_empty() || got.len() >= want.len() || !want.starts_with(&got) {
+    let got = &a[p..a.len() - s];
+    if got.is_empty() || got.len() >= w.len() || !w.starts_with(got) {
         return TailPlan::Done;
     }
-    TailPlan::Retype(want[got.len()..].to_string())
+    TailPlan::Retype(w[got.len()..].iter().collect())
+}
+
+/// True when `after` is a prefix of `before`, then all of `typed`, then a
+/// suffix of `before`, with the prefix and suffix not overlapping in `before`:
+/// the text was typed at a caret or over a selection. A drop whose missing tail
+/// happens to equal the text after the caret reads the same way; it is left
+/// alone, because retyping a real selection replacement duplicates text.
+fn typed_over(before: &[char], after: &[char], typed: &[char]) -> bool {
+    let p = before
+        .iter()
+        .zip(after.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let tail = before
+        .iter()
+        .rev()
+        .zip(after.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    after
+        .len()
+        .checked_sub(typed.len())
+        .filter(|room| *room <= before.len())
+        .is_some_and(|room| {
+            (room.saturating_sub(tail)..=p.min(room)).any(|q| after[q..q + typed.len()] == *typed)
+        })
 }
 
 /// Poll `read` until two consecutive reads agree (or ~600 ms pass), so the
@@ -851,6 +897,16 @@ mod tail_retry_tests {
     #[test]
     fn complete_insert_needs_no_retry() {
         assert_eq!(plan_tail_retry("ab", "abXY\r\nZ", "XY\nZ"), TailPlan::Done);
+    }
+
+    #[test]
+    fn text_that_replaced_a_selection_ending_like_it_is_not_retyped() {
+        assert_eq!(plan_tail_retry("c", "abc", "abc"), TailPlan::Done);
+        assert_eq!(plan_tail_retry("xyz", "abz", "abz"), TailPlan::Done);
+        assert_eq!(plan_tail_retry("c", "abc", "ab"), TailPlan::Done);
+        assert_eq!(plan_tail_retry("10", "110", "110"), TailPlan::Done);
+        assert_eq!(plan_tail_retry("c", "cc", "cc"), TailPlan::Done);
+        assert_eq!(plan_tail_retry("ab", "abab", "abab"), TailPlan::Done);
     }
 
     #[test]
@@ -881,10 +937,13 @@ fn post_message_readback_observed(
     after: Option<&str>,
     requested_text: &str,
 ) -> bool {
+    let chars = |s: &str| normalize_newlines(s).chars().collect::<Vec<char>>();
     matches!(
         (before, after),
         (Some(before), Some(after))
-            if before != after && after.contains(requested_text)
+            if before != after
+                && (after.contains(requested_text)
+                    || typed_over(&chars(before), &chars(after), &chars(requested_text)))
     )
 }
 
@@ -902,6 +961,21 @@ fn value_write_structured_result(
     })
 }
 
+fn unchanged_post_message_result(text_len: usize) -> serde_json::Value {
+    serde_json::json!({
+        "path": "key_events",
+        "characters": text_len,
+        "verified": false,
+        "verify": "unchanged",
+        "effect": "unverifiable",
+        "escalation": {
+            "recommended": "foreground",
+            "reason": "the field kept its value: re-call with delivery_mode:\"foreground\" if a \
+                       fresh snapshot shows the text did not land."
+        },
+    })
+}
+
 fn changed_contains_post_message_result(text_len: usize) -> serde_json::Value {
     serde_json::json!({
         "path": "key_events",
@@ -914,7 +988,10 @@ fn changed_contains_post_message_result(text_len: usize) -> serde_json::Value {
 
 #[cfg(test)]
 mod post_message_readback_tests {
-    use super::{changed_contains_post_message_result, post_message_readback_observed};
+    use super::{
+        changed_contains_post_message_result, post_message_readback_observed,
+        unchanged_post_message_result,
+    };
 
     #[test]
     fn observes_only_a_changed_value_containing_the_requested_text() {
@@ -939,6 +1016,48 @@ mod post_message_readback_tests {
             Some("different"),
             "hello"
         ));
+    }
+
+    #[test]
+    fn text_typed_over_a_selection_is_observed_and_an_unchanged_value_is_not() {
+        assert!(!post_message_readback_observed(
+            Some(""),
+            Some("ab"),
+            "a\rb"
+        ));
+        assert!(post_message_readback_observed(
+            Some(""),
+            Some("a\r\nb"),
+            "a\rb"
+        ));
+        assert!(post_message_readback_observed(
+            Some(""),
+            Some("a\r\nb"),
+            "a\nb"
+        ));
+        assert!(post_message_readback_observed(
+            Some("10"),
+            Some("110"),
+            "110"
+        ));
+        assert!(post_message_readback_observed(
+            Some("xyz"),
+            Some("abz"),
+            "abz"
+        ));
+        assert!(!post_message_readback_observed(
+            Some("abc"),
+            Some("abc"),
+            "abc"
+        ));
+        assert!(!post_message_readback_observed(
+            Some("hello world"),
+            Some("hello world"),
+            "lo"
+        ));
+        let unchanged = unchanged_post_message_result(2);
+        assert_eq!(unchanged["verify"], "unchanged");
+        assert_eq!(unchanged["effect"], "unverifiable");
     }
 
     #[test]

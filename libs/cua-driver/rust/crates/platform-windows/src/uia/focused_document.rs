@@ -29,6 +29,7 @@ use super::windows_enum::{run_focused_document_uia, UiaDeadlineError};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusedDocumentTypeOutcome {
     NotApplicable,
+    Unanswered,
     Confirmed,
     Unknown(&'static str),
 }
@@ -47,7 +48,7 @@ pub(crate) fn try_type_focused_document_append(
     let text = text.to_owned();
     let state = Arc::new(AtomicU8::new(0));
     let worker_state = Arc::clone(&state);
-    match run_focused_document_uia(move |cancelled| {
+    match run_focused_document_uia(target_hwnd, move |cancelled| {
         let outcome = try_type_focused_document_append_unbounded(
             target_hwnd,
             expected_pid,
@@ -59,12 +60,13 @@ pub(crate) fn try_type_focused_document_append(
         outcome
     }) {
         Ok(outcome) => outcome,
-        Err(error) => focused_document_worker_error(
+        Err((error, probe_is_for_target)) => focused_document_worker_error(
             error,
             state
                 .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
                 .unwrap_or_else(|state| state),
             PENDING_WRITE.load(Ordering::Acquire),
+            probe_is_for_target,
         ),
     }
 }
@@ -325,7 +327,7 @@ fn focused_document_matches_target(
 
 fn exact_foreground_target(target: HWND, expected_pid: Option<u32>) -> bool {
     !target.0.is_null()
-        && unsafe { IsWindow(target) }.as_bool()
+        && unsafe { IsWindow(Some(target)) }.as_bool()
         && unsafe { GetForegroundWindow() } == target
         && crate::win32::windows::window_owner_pid(target.0 as usize as u64)
             .is_some_and(|pid| expected_pid.is_none_or(|expected| expected == pid))
@@ -366,12 +368,19 @@ fn focused_document_worker_error(
     error: UiaDeadlineError,
     state: u8,
     pending_write: bool,
+    probe_is_for_target: bool,
 ) -> FocusedDocumentTypeOutcome {
     if pending_write {
         return FocusedDocumentTypeOutcome::Unknown("focused UIA write is still in flight");
     }
     if state == 0 {
-        return FocusedDocumentTypeOutcome::NotApplicable;
+        return match error {
+            UiaDeadlineError::Timeout => FocusedDocumentTypeOutcome::Unanswered,
+            UiaDeadlineError::Busy if probe_is_for_target => FocusedDocumentTypeOutcome::Unanswered,
+            UiaDeadlineError::Busy | UiaDeadlineError::Unavailable => {
+                FocusedDocumentTypeOutcome::NotApplicable
+            }
+        };
     }
     match error {
         UiaDeadlineError::Busy => FocusedDocumentTypeOutcome::NotApplicable,
@@ -425,34 +434,42 @@ mod tests {
     #[test]
     fn busy_during_pending_write_disallows_native_fallback() {
         assert!(matches!(
-            focused_document_worker_error(UiaDeadlineError::Busy, 0, true),
+            focused_document_worker_error(UiaDeadlineError::Busy, 0, true, true),
             FocusedDocumentTypeOutcome::Unknown(_)
         ));
+    }
+
+    #[test]
+    fn an_unavailable_worker_before_the_write_allows_native_fallback() {
         assert_eq!(
-            focused_document_worker_error(UiaDeadlineError::Busy, 0, false),
+            focused_document_worker_error(UiaDeadlineError::Unavailable, 0, false, true),
             FocusedDocumentTypeOutcome::NotApplicable
         );
     }
 
     #[test]
-    fn worker_errors_before_write_allow_native_fallback() {
-        for error in [
-            UiaDeadlineError::Busy,
-            UiaDeadlineError::Timeout,
-            UiaDeadlineError::Unavailable,
-        ] {
+    fn a_probe_past_its_deadline_or_still_running_before_the_write_sends_no_keys() {
+        for error in [UiaDeadlineError::Timeout, UiaDeadlineError::Busy] {
             assert_eq!(
-                focused_document_worker_error(error, 0, false),
-                FocusedDocumentTypeOutcome::NotApplicable
+                focused_document_worker_error(error, 0, false, true),
+                FocusedDocumentTypeOutcome::Unanswered
             );
         }
+    }
+
+    #[test]
+    fn a_probe_still_running_for_another_window_allows_native_fallback() {
+        assert_eq!(
+            focused_document_worker_error(UiaDeadlineError::Busy, 0, false, false),
+            FocusedDocumentTypeOutcome::NotApplicable
+        );
     }
 
     #[test]
     fn worker_errors_after_write_never_enable_a_second_input_route() {
         for error in [UiaDeadlineError::Timeout, UiaDeadlineError::Unavailable] {
             assert!(matches!(
-                focused_document_worker_error(error, 1, false),
+                focused_document_worker_error(error, 1, false, true),
                 FocusedDocumentTypeOutcome::Unknown(_)
             ));
         }

@@ -27,26 +27,33 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 /// call may still be waiting on its messaging timeout.
 const AX_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The AX walker's own caps, which bound the saved walk defaults.
+pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
+    cua_driver_core::walk_defaults::WalkLimits {
+        max_elements: crate::ax::tree::DEFAULT_MAX_ELEMENTS,
+        max_depth: Some(crate::ax::tree::DEFAULT_MAX_DEPTH),
+    };
+
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "get_window_state".into(),
-        description: "Snapshot a window: the accessibility tree plus a screenshot. By default the tree is ONE compact Markdown rendering (`tree_format:\"markdown\"`): a row `[N]` is addressed with `element_token` `<snapshot_id>:N`, where `snapshot_id` is in the response header and in structuredContent. `tree_format:\"elements\"` returns the structured `elements` array instead (`element_index`, `element_token`, `role`, `label`, `value`, `actions`, `frame`, `parent_index`, `depth`); `\"both\"` returns both (about twice the size). Pass the token to click, type_text, press_key, etc.\n\
+        description: "Snapshot a window: the accessibility tree plus a screenshot. By default the tree is ONE compact Markdown rendering (`tree_format:\"markdown\"`): a row `[N]` is addressed with `element_token` `<snapshot_id>:N`, where `snapshot_id` is in the response header and in structuredContent. `tree_format:\"elements\"` returns the structured `elements` array instead (`element_index`, `element_token`, `role`, `label`, `value`, `actions`, `url` on links, `frame`, `parent_index`, `depth`); `\"both\"` returns both (about twice the size). Pass the token to click, type_text, press_key, etc.\n\
             \n\
-            START NARROW: a read walks at most 250 nodes by default and says `Tree truncated at max_elements=…` (`truncated:true`) when it stops; raise `max_elements`, or use `query` (case-insensitive substring; matching rows plus ancestors) and `max_depth`. Indices and tokens stay valid for the whole snapshot. `verbose:true` adds `_note` and the full `background_input` report; `full_output:true` restores the previous full response (both representations, all metadata, ≤2 000 nodes).\n\
+            START NARROW: a read walks at most 250 nodes by default (or the saved `get_window_state.max_elements` from `set_config`; `get_config` shows it) and says `Tree truncated at max_elements=…` (`truncated:true`) when it stops; raise `max_elements`, or use `query` (case-insensitive substring, `a|b` for either; matching rows plus ancestors, or a `0 of N elements match` line) and `max_depth`. Indices and tokens stay valid for the whole snapshot. `verbose:true` adds `_note` and the full `background_input` report; `full_output:true` restores the previous full response (both representations, all metadata, ≤2 000 nodes).\n\
             \n\
             DIFF READS (use them for every re-read after acting): `since:\"latest\"`, or `since:<snapshot_id>` from an earlier read of the same window, returns only what changed: `+` added, `~` changed, `-` removed rows (removed ids are the old snapshot's), a `reindexed:` line if indices shifted, or `no change since …; focused element is …`. The response carries a NEW snapshot_id: use it in tokens. An unknown, expired, other-window or differently-scoped (query/max_elements/max_depth) `since` falls back to a full read; `since_status` says why.\n\
             \n\
-            A new snapshot of the same (pid, window_id) replaces the previous one and stales its tokens (`invalidated_snapshot_ids`). `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
+            A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
             \n\
             Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
         input_schema: cua_driver_core::window_state_view::extend_input_schema(serde_json::json!({
             "type": "object",
             "required": ["pid", "window_id"],
             "properties": {
-                "session": { "type": "string", "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it." },
+                "session": cua_driver_core::tool_schema::session_schema(),
                 "pid": { "type": "integer", "description": "Target process ID." },
                 "window_id": { "type": "integer", "description": "Target window ID from list_windows." },
-                "query": { "type": "string", "description": "Case-insensitive substring filter: returns matching rows plus ancestors; element_index values are not renumbered. Try this before a full read." },
+                "query": { "type": "string", "description": "Case-insensitive substring filter; `a|b` matches rows containing either. Returns matching rows plus ancestors, or says `0 of N elements match` when none does; element_index values are not renumbered. Try this before a full read." },
                 "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
                 "include_accessibility_tree": {
                     "type": "boolean",
@@ -74,12 +81,12 @@ fn def() -> &'static ToolDef {
                 "max_elements": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250 (2 000 with full_output:true); the response states when the tree was cut."
+                    "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250, or the saved get_window_state.max_elements (2 000 with full_output:true); the response states when the tree was cut. With query it caps the rows that match instead (default 2 000): rows that do not match cost nothing, and timeout_ms bounds the search."
                 },
                 "max_depth": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Cap on walk depth. Default 25."
+                    "description": "Cap on walk depth. Default 25, or the saved get_window_state.max_depth (25 with query or full_output:true)."
                 },
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
                 "max_dimension": {
@@ -146,17 +153,63 @@ fn verified_capture(
 /// Chromium stops painting and stops updating its accessibility tree while its
 /// window is not visible, which includes sitting on another Space (CUA-1351,
 /// cdb-v2-40: a click delivered off-Space only showed once the Space was shown).
-/// AppKit windows keep drawing, so they get no note.
+/// Other apps that draw with their own renderer stop painting too; their
+/// accessibility tree is the better signal but can lag as well (an Electron
+/// app throttles it like Chromium). AppKit windows keep drawing, so they get
+/// no note.
 fn off_space_staleness_note(
     on_current_space: Option<bool>,
     chromium: bool,
+    own_renderer: bool,
 ) -> Option<&'static str> {
-    (on_current_space == Some(false) && chromium).then_some(
-        "This browser window is on another Space. Chromium pauses painting and \
-         accessibility updates while its window is not visible, so this screenshot \
-         and tree can show an older state. Actions are still delivered: confirm \
-         their effect after the window is shown, not from this read.",
+    if on_current_space != Some(false) {
+        return None;
+    }
+    if chromium {
+        return Some(
+            "This browser window is on another Space. Chromium pauses painting and \
+             accessibility updates while its window is not visible, so this screenshot \
+             and tree can show an older state. Actions are still delivered: confirm \
+             their effect after the window is shown, not from this read.",
+        );
+    }
+    own_renderer.then_some(
+        "This window is on another Space and its app bundles a renderer that can pause \
+         painting while hidden, so this screenshot may show an older state; the \
+         accessibility tree is the better \
+         signal but can lag too, so confirm an action's effect in a later read or after \
+         the window is shown.",
     )
+}
+
+/// Bundled frameworks of apps that draw with their own renderer, which can stop
+/// painting while the window is not visible: ANGLE (Chromium-based apps,
+/// WeChat), Electron, CEF and Qt.
+const OWN_RENDERER_FRAMEWORKS: &[&str] = &[
+    "Chromium Embedded Framework.framework",
+    "Electron Framework.framework",
+    "QtGui.framework",
+    "libEGL.dylib",
+];
+
+fn bundles_own_renderer<'a>(frameworks: impl IntoIterator<Item = &'a str>) -> bool {
+    frameworks
+        .into_iter()
+        .any(|name| OWN_RENDERER_FRAMEWORKS.contains(&name))
+}
+
+fn own_renderer_app(pid: i32) -> bool {
+    let Some(bundle) = crate::apps::bundle_path_for_pid(pid) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(bundle.join("Contents/Frameworks")) else {
+        return false;
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    bundles_own_renderer(names.iter().map(String::as_str))
 }
 
 fn chromium_browser_window(pid: i32) -> bool {
@@ -274,7 +327,9 @@ impl Tool for GetWindowStateTool {
         // Fast path `on`: re-reads skip the screenshot unless asked for one.
         let should_capture = should_capture
             && !cua_driver_core::fast_path::wire::skip_reread_screenshot(
+                &self.state.guard_store,
                 &args,
+                session_id.as_deref(),
                 pid,
                 u64::from(window_id),
             );
@@ -333,19 +388,12 @@ impl Tool for GetWindowStateTool {
                 .get("_observation_only")
                 .and_then(|value| value.as_bool())
                 == Some(true);
-        // Optional caps — when omitted, fall back to the defaults baked into
-        // the AX walker. minimum:1 is keyed in the schema, but defend
-        // against 0 here as well so a misbehaving client can't disable the
-        // walk entirely.
-        let max_elements = view.max_elements(
-            &args,
-            crate::ax::tree::DEFAULT_MAX_ELEMENTS,
-            observation_only,
-        );
-        let max_depth = args
-            .get("max_depth")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.max(1) as usize)
+        // Optional caps — when omitted, fall back to the saved defaults or
+        // the AX walker's own.
+        let walk_defaults = cua_driver_core::walk_defaults::active();
+        let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
+        let max_depth = view
+            .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
         let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
 
@@ -414,7 +462,11 @@ impl Tool for GetWindowStateTool {
         let scope_matched = window_scope.as_ref().is_none_or(|s| s.is_matched());
 
         let removed = (!scope_matched && !observation_only)
-            .then(|| self.state.snapshots.remove(pid, u64::from(window_id)))
+            .then(|| {
+                self.state
+                    .snapshots
+                    .remove(pid, u64::from(window_id), session_id.as_deref())
+            })
             .flatten();
 
         // Capture the screenshot and deliver it alongside the tree — the
@@ -452,6 +504,7 @@ impl Tool for GetWindowStateTool {
                     u32,
                     crate::windows::WindowBounds,
                     f64,
+                    Option<cua_driver_core::fast_path::store::ReadImage>,
                 ),
                 super::px_frame::PxFrameError,
             > {
@@ -464,7 +517,9 @@ impl Tool for GetWindowStateTool {
                     &bounds,
                     || crate::capture::screenshot_window_image(window_id),
                 )?;
-                crate::fast_path_guard::record_read_image(pid, window_id, &raw, &bounds);
+                // Published after the join, while this call still holds its
+                // session, so a cancelled read cannot outlive session_end.
+                let guard_read = crate::fast_path_guard::read_image(pid, window_id, &raw, &bounds);
                 // Resize and encode once from the raw pixels; the PNG bytes
                 // are identical to the former encode-decode-resize round trip.
                 let (png, w, h) = raw.encode(max_dim, encoding).map_err(|e| {
@@ -489,6 +544,7 @@ impl Tool for GetWindowStateTool {
                         orig_h,
                         bounds,
                         scale,
+                        guard_read,
                     ))
                 } else {
                     Ok((
@@ -500,11 +556,17 @@ impl Tool for GetWindowStateTool {
                         orig_h,
                         bounds,
                         scale,
+                        guard_read,
                     ))
                 }
             }).await;
             match res {
-                Ok(Ok((png, file_path, w, h, orig_w, orig_h, bounds, scale))) => {
+                Ok(Ok((png, file_path, w, h, orig_w, orig_h, bounds, scale, guard_read))) => {
+                    if let Some(read) = guard_read {
+                        self.state
+                            .guard_store
+                            .put_image(session_id.as_deref(), pid, read);
+                    }
                     if !observation_only {
                         screenshot_resize_scale = Some(orig_w as f64 / w as f64);
                     }
@@ -634,13 +696,20 @@ impl Tool for GetWindowStateTool {
         if let (Some(sid), Some(tree)) = (snapshot_id, tree_result.as_ref()) {
             if !observation_only {
                 crate::fast_path_guard::record_snapshot(
+                    &self.state.guard_store,
+                    session_id.as_deref(),
                     pid,
                     u64::from(window_id),
                     sid,
                     &tree.nodes,
                 );
                 if screenshot.is_none() {
-                    crate::fast_path_guard::record_window(pid, window_id);
+                    crate::fast_path_guard::record_window(
+                        &self.state.guard_store,
+                        session_id.as_deref(),
+                        pid,
+                        window_id,
+                    );
                 }
             }
         }
@@ -670,9 +739,6 @@ impl Tool for GetWindowStateTool {
         // preferred-for-back-compat-only via the `_note` field below.
         let elements_json: Vec<serde_json::Value> = match (snapshot_id, tree_result.as_ref()) {
             (Some(sid), Some(r)) => build_elements_array_with_token(&r.nodes, Some(sid)),
-            (None, Some(r)) if scope_matched && observation_only => {
-                build_observation_elements_array(&r.nodes)
-            }
             (None, Some(r)) if scope_matched => build_elements_array_with_token(&r.nodes, None),
             _ => Vec::new(),
         };
@@ -719,6 +785,13 @@ impl Tool for GetWindowStateTool {
         }
         if let Some(r) = tree_result.as_ref() {
             r.walk.apply(&mut structured);
+            if scope_matched {
+                cua_driver_core::element_query::publish_observations(
+                    &mut structured,
+                    build_observations(&r.nodes),
+                    query.as_deref(),
+                );
+            }
         }
         // Surface 6: an opaque snapshot identifier consumers can log
         // alongside the per-element tokens for debug correlation. Same value
@@ -743,6 +816,19 @@ impl Tool for GetWindowStateTool {
         }
         if let Some(capture_id) = capture_id {
             structured["capture_id"] = serde_json::json!(capture_id);
+        }
+        // Set only when the window scope is unresolved (issue #4039).
+        if let Some(summary) = tree_result
+            .as_ref()
+            .and_then(|result| result.ax_enumeration.as_ref())
+        {
+            structured["ax_enumeration"] = serde_json::json!({
+                "children_count": summary.children_count,
+                "windows_count": summary.windows_count,
+                "union_count": summary.union_count,
+                "ax_window_count": summary.ax_window_count,
+                "mapped_window_count": summary.mapped_window_count,
+            });
         }
         if let Some(id) = refreshed {
             let sid = cua_driver_core::element_token::format_snapshot_id(id);
@@ -856,6 +942,9 @@ impl Tool for GetWindowStateTool {
                 cua_driver_core::background_input::background_input_capability_report(
                     cua_driver_core::background_input::ExactWindowTarget { pid, window_id },
                     &facts,
+                    super::window_keyboard_action(
+                        cua_driver_core::background_input::BackgroundAction::GenericKey,
+                    ),
                     Some(capture_available),
                 )
             })
@@ -910,7 +999,20 @@ impl Tool for GetWindowStateTool {
             structured["on_current_space"] = serde_json::json!(false);
         }
         let chromium = chromium_browser_window(pid);
-        if let Some(note) = off_space_staleness_note(on_current_space, chromium) {
+        // The framework scan reads the app bundle from disk, which can sit on a
+        // slow volume: run it off the async worker, and drop the note when it
+        // does not finish within the request's `timeout_ms`.
+        let own_renderer = on_current_space == Some(false)
+            && !chromium
+            && matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms),
+                    tokio::task::spawn_blocking(move || own_renderer_app(pid)),
+                )
+                .await,
+                Ok(Ok(true))
+            );
+        if let Some(note) = off_space_staleness_note(on_current_space, chromium, own_renderer) {
             structured["off_space_staleness"] = serde_json::json!(note);
             content.push(Content::text(note));
         }
@@ -933,10 +1035,7 @@ impl Tool for GetWindowStateTool {
                     key: cua_driver_core::window_state_view::ViewKey {
                         query: query.clone(),
                         max_elements,
-                        max_depth: args
-                            .get("max_depth")
-                            .and_then(|v| v.as_u64())
-                            .map(|v| v as usize),
+                        max_depth: Some(max_depth),
                     },
                     focus_probe: Some(&focus_probe),
                 },
@@ -1171,17 +1270,45 @@ pub(crate) fn build_elements_array_with_token(
         .collect()
 }
 
-/// Observation-only `elements` for `verify_state`: every actionable row as
-/// [`build_elements_array_with_token`] emits it, plus the display-only rows
-/// (static text, labels, read-only values) the public array omits, in DFS
-/// order. Display-only rows carry `"display_only": true` and no
-/// `element_index`/`element_token`, because they are not addressable. They let
-/// a postcondition read text that only a display node holds, such as a
-/// label-less AXStaticText whose content lives in AXValue (#4526).
-pub(crate) fn build_observation_elements_array(
+/// The walk's display-only rows (static text, labels, read-only values) as
+/// `observations`, in DFS order. They carry no `element_index` or
+/// `element_token` because no action can target them; they let a caller and
+/// `verify_state` read text only a display node holds, such as Calculator's
+/// result (#2958) or a label-less AXStaticText whose content lives in AXValue
+/// (#4526).
+pub(crate) fn build_observations(
     nodes: &[crate::ax::tree::AXNode],
-) -> Vec<serde_json::Value> {
-    nodes.iter().map(|node| element_entry(node, None)).collect()
+) -> Vec<cua_driver_contract::WindowObservation> {
+    nodes
+        .iter()
+        .filter(|node| node.element_index.is_none())
+        .filter_map(|node| {
+            let value = node
+                .value_state
+                .clone()
+                .or_else(|| node.value.clone())
+                .filter(|value| !value.is_empty());
+            let label = node
+                .title
+                .clone()
+                .or_else(|| node.description.clone())
+                .or_else(|| node.value.clone())
+                .or_else(|| node.identifier.clone());
+            // An unindexed window or sheet row is kept in the tree for
+            // structure; with no text it has nothing to observe.
+            (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
+                role: node.role.clone(),
+                depth: node.depth as u32,
+                label,
+                value,
+                frame: node
+                    .frame
+                    .map(|[x, y, w, h]| cua_driver_contract::ElementFrame { x, y, w, h }),
+                parent_index: node.parent_element_index.map(|index| index as u64),
+                in_web_content: node.in_web_content.then_some(true),
+            })
+        })
+        .collect()
 }
 
 fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> serde_json::Value {
@@ -1212,8 +1339,6 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
             entry["element_token"] =
                 serde_json::json!(cua_driver_core::element_token::token_for(sid, idx));
         }
-    } else {
-        entry["display_only"] = serde_json::Value::Bool(true);
     }
     if let Some(label) = label {
         entry["label"] = serde_json::Value::String(label);
@@ -1282,8 +1407,27 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
     if !node.actions.is_empty() {
         entry["actions"] = serde_json::json!(node.actions);
     }
+    if !node.custom_actions.is_empty() {
+        entry["custom_actions"] = serde_json::Value::Array(
+            node.custom_actions
+                .iter()
+                .map(|action| {
+                    serde_json::json!({
+                        "name": action.name,
+                        "raw": action.raw,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
     if node.in_web_content {
         entry["in_web_content"] = serde_json::Value::Bool(true);
+    }
+    // A link's navigation target (AXURL). Without it a caller reading
+    // web content could see a link's text but not where it leads, and
+    // would have to press it to find out.
+    if let Some(url) = node.url.clone() {
+        entry["url"] = serde_json::Value::String(url);
     }
     if let Some(frame) = frame {
         entry["frame"] = frame;
@@ -1715,10 +1859,39 @@ mod tests {
 
     #[test]
     fn only_off_space_chromium_windows_get_the_staleness_note() {
-        assert!(off_space_staleness_note(Some(false), true).is_some());
-        assert!(off_space_staleness_note(Some(false), false).is_none());
-        assert!(off_space_staleness_note(Some(true), true).is_none());
-        assert!(off_space_staleness_note(None, true).is_none());
+        assert!(off_space_staleness_note(Some(false), true, false).is_some());
+        assert!(off_space_staleness_note(Some(false), false, false).is_none());
+        assert!(off_space_staleness_note(Some(true), true, false).is_none());
+        assert!(off_space_staleness_note(None, true, false).is_none());
+    }
+
+    #[test]
+    fn an_off_space_own_renderer_window_gets_a_pixels_only_note() {
+        let note = off_space_staleness_note(Some(false), false, true).unwrap();
+        assert!(note.contains("accessibility tree is the better signal but can lag too"));
+        assert!(off_space_staleness_note(Some(true), false, true).is_none());
+        assert!(off_space_staleness_note(Some(false), true, true)
+            .unwrap()
+            .contains("Chromium"));
+    }
+
+    /// WeChat 4 bundles ANGLE and no Qt; TextEdit bundles nothing.
+    #[test]
+    fn bundled_angle_electron_cef_or_qt_marks_an_own_renderer() {
+        let wechat = [
+            "andromeda.framework",
+            "libEGL.dylib",
+            "libGLESv2.dylib",
+            "owl.framework",
+        ];
+        assert!(bundles_own_renderer(wechat));
+        assert!(bundles_own_renderer(["Electron Framework.framework"]));
+        assert!(bundles_own_renderer([
+            "QtGui.framework",
+            "QtCore.framework"
+        ]));
+        assert!(!bundles_own_renderer(["Sparkle.framework"]));
+        assert!(!bundles_own_renderer(std::iter::empty()));
     }
     use crate::ax::tree::AXNode;
     use serde_json::json;
@@ -1772,6 +1945,7 @@ mod tests {
             identifier: None,
             help: None,
             actions,
+            custom_actions: vec![],
             element_ptr: 0,
             depth,
             parent_element_index: parent,
@@ -1782,6 +1956,7 @@ mod tests {
             max_value: None,
             enabled: None,
             selected: None,
+            url: None,
             in_web_content: false,
         }
     }
@@ -1837,33 +2012,44 @@ mod tests {
     }
 
     #[test]
-    fn observation_elements_include_display_only_rows_in_dfs_order() {
-        // #4526: verify_state must be able to read a label-less static text
-        // whose content lives in AXValue. The public array omits it; the
-        // observation-only array keeps it, marked display-only and without
-        // an element_index.
+    fn display_only_rows_are_observations_without_action_handles() {
+        // #2958 / #4526: a label-less static text whose content lives in
+        // AXValue is not addressable, so it stays out of `elements` and is
+        // published as an observation instead.
         let mut text = node(None, "AXStaticText", None, 1, Some(0), None, vec![]);
-        text.value = Some("Saved".into());
+        text.value = Some("\u{200e}6".into());
+        text.frame = Some([10.0, 20.0, 30.0, 40.0]);
+        let mut sheet = node(None, "AXSheet", None, 1, Some(0), None, vec![]);
+        sheet.title = None;
         let nodes = vec![
             node(Some(0), "AXGroup", Some("Form"), 0, None, None, vec![]),
             text,
+            sheet,
             node(Some(1), "AXButton", Some("OK"), 1, Some(0), None, vec![]),
         ];
 
-        assert_eq!(build_elements_array_with_token(&nodes, None).len(), 2);
-        let observed = build_observation_elements_array(&nodes);
-        assert_eq!(observed.len(), 3);
-        assert_eq!(observed[0]["element_index"], 0);
-        let display = &observed[1];
-        assert_eq!(display["role"], "AXStaticText");
-        assert_eq!(display["label"], "Saved");
-        assert_eq!(display["value"], "Saved");
-        assert_eq!(display["display_only"], true);
-        assert_eq!(display["parent_index"], 0);
-        assert!(display.get("element_index").is_none());
-        assert!(display.get("element_token").is_none());
-        assert_eq!(observed[2]["element_index"], 1);
-        assert!(observed[2].get("display_only").is_none());
+        let elements = build_elements_array_with_token(&nodes, Some(3));
+        assert_eq!(elements.len(), 2);
+        assert!(elements.iter().all(|e| e.get("display_only").is_none()));
+
+        let observations = build_observations(&nodes);
+        assert_eq!(
+            observations.len(),
+            1,
+            "a text-less sheet row is not an observation"
+        );
+        let wire = serde_json::to_value(&observations[0]).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "role": "AXStaticText",
+                "depth": 1,
+                "label": "\u{200e}6",
+                "value": "\u{200e}6",
+                "frame": {"x": 10.0, "y": 20.0, "w": 30.0, "h": 40.0},
+                "parent_index": 0
+            })
+        );
     }
 
     #[test]
@@ -1982,6 +2168,22 @@ mod tests {
     }
 
     #[test]
+    fn elements_surface_link_url() {
+        let mut nodes = vec![node(
+            Some(0),
+            "AXLink",
+            Some("Background mode"),
+            2,
+            None,
+            None,
+            vec!["AXPress".into()],
+        )];
+        nodes[0].url = Some("https://example.com/docs/guides/background".into());
+        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        assert_eq!(entry["url"], "https://example.com/docs/guides/background");
+    }
+
+    #[test]
     fn checkbox_value_state_normalizes_to_selected() {
         let mut nodes = vec![node(
             Some(0),
@@ -2002,7 +2204,14 @@ mod tests {
         // Stock behaviour is unchanged for elements without control state.
         let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
         let entry = &build_elements_array_with_token(&nodes, None)[0];
-        for key in ["value_description", "min", "max", "enabled", "selected"] {
+        for key in [
+            "value_description",
+            "min",
+            "max",
+            "enabled",
+            "selected",
+            "url",
+        ] {
             assert!(entry.get(key).is_none(), "{key} must be omitted");
         }
     }

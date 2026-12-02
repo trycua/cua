@@ -348,6 +348,8 @@ fi
         self.assertIn('index("no-release") != null', workflow)
         self.assertIn('"$HEAD_REF" == release-please--branches--*', workflow)
         self.assertIn("labeled, unlabeled", workflow)
+        self.assertIn('--head-ref "$HEAD_REF"', workflow)
+        self.assertIn('--changed-path "$CHANGED_PATH"', workflow)
 
     def test_agent_and_human_guidance_explain_the_release_title_contract(self) -> None:
         """The release-title contract must be documented, and reachable from AGENTS.md.
@@ -1142,7 +1144,7 @@ fi
             package["dependencies"],
             {
                 "@anthropic-ai/claude-code": "2.1.322",
-                "@modelcontextprotocol/sdk": "1.30.0",
+                "@modelcontextprotocol/sdk": "1.32.2",
                 "@openai/codex": "0.146.1",
             },
         )
@@ -1152,14 +1154,15 @@ fi
         self.assertEqual(
             len(expected["baseTools"]), len(set(expected["baseTools"]))
         )
-        self.assertEqual(len(expected["baseTools"]), 60)
+        self.assertEqual(len(expected["baseTools"]), 62)
         self.assertEqual(
             expected["outputSchemaCountByPlatform"],
-            {"darwin": 33, "linux": 37, "win32": 33},
+            {"darwin": 34, "linux": 38, "win32": 34},
         )
         self.assertEqual(
             expected["platformTools"],
             {
+                "darwin": ["agent_display"],
                 "linux": [
                     "mouse_button_down",
                     "mouse_button_up",
@@ -1233,8 +1236,10 @@ fi
         telemetry = self.read("libs/cua-driver/rust/crates/cua-driver/src/telemetry.rs")
 
         self.assertNotIn("telemetry::ensure_first_run_registration();", main)
-        self.assertGreaterEqual(main.count("telemetry::run_lifecycle_worker_if_requested()"), 2)
-        self.assertGreaterEqual(main.count("telemetry::spawn_first_run_registration_worker()"), 3)
+        # One shared main: the lifecycle worker check, and registration in
+        # both the finite-command wrapper and the command dispatch.
+        self.assertGreaterEqual(main.count("telemetry::run_lifecycle_worker_if_requested()"), 1)
+        self.assertGreaterEqual(main.count("telemetry::spawn_first_run_registration_worker()"), 2)
         self.assertIn("CUA_DRIVER_LIFECYCLE_TELEMETRY_WORKER", telemetry)
         self.assertIn(".stdin(Stdio::null())", telemetry)
         self.assertIn(".stdout(Stdio::null())", telemetry)

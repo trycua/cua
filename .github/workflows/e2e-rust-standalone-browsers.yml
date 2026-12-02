@@ -58,36 +58,15 @@ jobs:
           fi
           echo "sha=${sha,,}" >> "$GITHUB_OUTPUT"
 
-  browser:
-    name: "${{ matrix.label }} / ${{ matrix.products }}"
+  # The Windows driver, test binary, report binary and Electron sentinel are
+  # the same for every browser, so they are built once here and the Chrome and
+  # Edge jobs download them. Built in each job, they cost about 15 minutes per
+  # job and the two jobs raced on one cache key.
+  build-windows:
+    name: "Windows / build"
     needs: source
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Windows
-            os: windows-latest
-            artifact: rust-browser-windows
-            products: chrome,edge
-          - label: Linux X11
-            os: ubuntu-latest
-            artifact: rust-browser-linux-x11
-            products: chrome
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    env:
-      CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
-      CUA_TEST_REQUIRE_EXTERNAL_BROWSERS: "1"
-      CUA_E2E_FORBID_SKIPS: "1"
-      CUA_TEST_DRIVER_STDERR: "1"
-      CUA_E2E_BROWSER_STDERR: "1"
-      CUA_E2E_BROWSER_PRODUCTS: ${{ matrix.products }}
-      CUA_TEST_REQUIRE_PROTECTED_WINDOWS_BROWSER: ${{ matrix.label == 'Windows' && '1' || '0' }}
-      # GitHub-hosted Windows runs the job, and so the Driver, with an
-      # elevated administrator token. The isolated-launch case must prove the
-      # Driver launches its browser with a derived standard-user token.
-      CUA_E2E_EXPECT_ELEVATED_DRIVER: ${{ matrix.label == 'Windows' && '1' || '0' }}
-      RUST_BACKTRACE: "1"
+    runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -96,36 +75,61 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua-driver/rust
+      - name: Build the driver, test binary, report binary and Electron sentinel
+        shell: pwsh
+        run: .\scripts\ci\windows\build-standalone-browser-e2e.ps1 -OutputDir "$env:RUNNER_TEMP\standalone-browser-prebuilt"
+      - name: Upload the prebuilt binaries for the browser jobs
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: standalone-browser-windows-prebuilt
+          path: ${{ runner.temp }}\standalone-browser-prebuilt
+          if-no-files-found: error
+          retention-days: 1
+
+  browser-windows:
+    name: "${{ matrix.label }} / ${{ matrix.products }}"
+    needs: [source, build-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        # One Windows job per browser: each case drives every listed browser
+        # in turn, and with both in one job the build plus the two browsers
+        # ran 43-60 minutes against the 60-minute job limit (cancelled on
+        # 2 Dec 2026). Split, each job does about half the browser work.
+        include:
+          - label: Windows
+            artifact: rust-browser-windows-chrome
+            products: chrome
+          - label: Windows
+            artifact: rust-browser-windows-edge
+            products: edge
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      CUA_TEST_REQUIRE_EXTERNAL_BROWSERS: "1"
+      CUA_E2E_FORBID_SKIPS: "1"
+      CUA_TEST_DRIVER_STDERR: "1"
+      CUA_E2E_BROWSER_STDERR: "1"
+      CUA_E2E_BROWSER_PRODUCTS: ${{ matrix.products }}
+      CUA_TEST_REQUIRE_PROTECTED_WINDOWS_BROWSER: "1"
+      # GitHub-hosted Windows runs the job, and so the Driver, with an
+      # elevated administrator token. The isolated-launch case must prove the
+      # Driver launches its browser with a derived standard-user token.
+      CUA_E2E_EXPECT_ELEVATED_DRIVER: "1"
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+      - name: Download the prebuilt binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: standalone-browser-windows-prebuilt
+          path: ${{ runner.temp }}\standalone-browser-prebuilt
       - name: Install Windows video tools
-        if: runner.os == 'Windows'
         shell: pwsh
         run: .\scripts\ci\windows\setup-ffmpeg.ps1
-      - name: Install Linux desktop dependencies
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            xvfb dbus-x11 at-spi2-core openbox picom libgtk-3-dev clang pkg-config \
-            libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev \
-            libx11-dev libxi-dev libxtst-dev libxext-dev libssl-dev \
-            libxdo-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev ffmpeg
-          google-chrome --version
-          chrome_payload="$(readlink -f "$(command -v google-chrome)")"
-          if [[ "$chrome_payload" != /opt/google/chrome/google-chrome ]]; then
-            echo "Hosted Chrome did not resolve to the supported system package payload: $chrome_payload" >&2
-            exit 1
-          fi
-          # Pid-free isolated launch accepts only a root-owned installation
-          # whose complete path is not group- or world-writable. Normalize the
-          # disposable hosted image to that same production trust contract.
-          sudo chown root:root /opt /opt/google /opt/google/chrome "$chrome_payload"
-          sudo chmod go-w /opt /opt/google /opt/google/chrome "$chrome_payload"
-      - name: Build source driver on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: cargo build --release -p cua-driver --manifest-path libs/cua-driver/rust/Cargo.toml
       - name: Verify Windows browser trees for isolated launch
         if: runner.os == 'Windows'
         shell: pwsh
@@ -146,7 +150,6 @@ jobs:
             Write-Host "[browser-trust] verified vendor-signed candidate: $($browser.Executable)"
           }
       - name: Run standalone browsers on Windows from an elevated Driver
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -155,14 +158,84 @@ jobs:
           # The elevated Driver launches isolated browsers with a derived
           # standard-user token; the suite verifies that token independently.
           $env:CUA_E2E_ARTIFACT_DIR = $artifactDir
-          & $scriptPath -NoBuild
+          & $scriptPath -PrebuiltDir (Join-Path $env:RUNNER_TEMP 'standalone-browser-prebuilt')
           if ($LASTEXITCODE -ne 0) { throw "standalone-browser E2E failed with exit code $LASTEXITCODE" }
+      - name: Publish job summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f artifacts/cua-driver/standalone-browser/summary.md ]]; then
+            cat artifacts/cua-driver/standalone-browser/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Standalone browser summary was not produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          scripts/ci/summarize-flaky-cases.sh artifacts/cua-driver/standalone-browser >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload browser evidence
+        if: always()
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifacts/cua-driver/standalone-browser
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  browser:
+    name: "${{ matrix.label }} / ${{ matrix.products }}"
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux X11
+            os: ubuntu-latest
+            artifact: rust-browser-linux-x11
+            products: chrome
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      CUA_TEST_REQUIRE_EXTERNAL_BROWSERS: "1"
+      CUA_E2E_FORBID_SKIPS: "1"
+      CUA_TEST_DRIVER_STDERR: "1"
+      CUA_E2E_BROWSER_STDERR: "1"
+      CUA_E2E_BROWSER_PRODUCTS: ${{ matrix.products }}
+      CUA_TEST_REQUIRE_PROTECTED_WINDOWS_BROWSER: "0"
+      CUA_E2E_EXPECT_ELEVATED_DRIVER: "0"
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: libs/cua-driver/rust
+      - name: Install Linux desktop dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb dbus-x11 at-spi2-core openbox picom libgtk-3-dev clang pkg-config \
+            libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev \
+            libx11-dev libxi-dev libxtst-dev libxext-dev libssl-dev \
+            libxdo-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev ffmpeg
+          google-chrome --version
+          chrome_payload="$(readlink -f "$(command -v google-chrome)")"
+          if [[ "$chrome_payload" != /opt/google/chrome/google-chrome ]]; then
+            echo "Hosted Chrome did not resolve to the supported system package payload: $chrome_payload" >&2
+            exit 1
+          fi
+          # Pid-free isolated launch accepts only a root-owned installation
+          # whose complete path is not group- or world-writable. Normalize the
+          # disposable hosted image to that same production trust contract.
+          sudo chown root:root /opt /opt/google /opt/google/chrome "$chrome_payload"
+          sudo chmod go-w /opt /opt/google /opt/google/chrome "$chrome_payload"
       - name: Build source driver on Linux
-        if: runner.os == 'Linux'
         shell: bash
         run: cargo build --release -p cua-driver --features portal-input --manifest-path libs/cua-driver/rust/Cargo.toml
       - name: Run standalone browsers on Linux X11
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           export CUA_E2E_ARTIFACT_DIR="$PWD/artifacts/cua-driver/standalone-browser"

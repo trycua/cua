@@ -2511,6 +2511,95 @@ class _UniffiFfiConverterTypeClipboardWriteOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.write(value.privacy_sensitive, buf)
         _UniffiFfiConverterBoolean.write(value.content_redacted_from_telemetry, buf)
 
+@dataclass
+class CursorBadgeOutput:
+    def __init__(self, *, show_session_label:bool):
+        self.show_session_label = show_session_label
+
+
+
+
+    def __str__(self):
+        return "CursorBadgeOutput(show_session_label={})".format(self.show_session_label)
+    def __eq__(self, other):
+        if self.show_session_label != other.show_session_label:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeCursorBadgeOutput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return CursorBadgeOutput(
+            show_session_label=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterBoolean.check_lower(value.show_session_label)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterBoolean.write(value.show_session_label, buf)
+
+class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterBoolean.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterBoolean.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterBoolean.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class CursorBadgeSelection:
+    """
+    Cursor badge settings for a session, with the fields of `set_agent_cursor_badge` minus
+    `session`.
+"""
+    def __init__(self, *, show_session_label:typing.Optional[bool]):
+        self.show_session_label = show_session_label
+
+
+
+
+    def __str__(self):
+        return "CursorBadgeSelection(show_session_label={})".format(self.show_session_label)
+    def __eq__(self, other):
+        if self.show_session_label != other.show_session_label:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeCursorBadgeSelection(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return CursorBadgeSelection(
+            show_session_label=_UniffiFfiConverterOptionalBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.show_session_label)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterOptionalBoolean.write(value.show_session_label, buf)
+
 
 
 
@@ -3732,6 +3821,42 @@ class _UniffiFfiConverterTypeDragInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalSequenceString.write(value.modifier, buf)
 
 @dataclass
+class ElementCustomAction:
+    def __init__(self, *, name:str, raw:str):
+        self.name = name
+        self.raw = raw
+
+
+
+
+    def __str__(self):
+        return "ElementCustomAction(name={}, raw={})".format(self.name, self.raw)
+    def __eq__(self, other):
+        if self.name != other.name:
+            return False
+        if self.raw != other.raw:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeElementCustomAction(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ElementCustomAction(
+            name=_UniffiFfiConverterString.read(buf),
+            raw=_UniffiFfiConverterString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.name)
+        _UniffiFfiConverterString.check_lower(value.raw)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.name, buf)
+        _UniffiFfiConverterString.write(value.raw, buf)
+
+@dataclass
 class ElementFrame:
     def __init__(self, *, x:float, y:float, w:float, h:float):
         self.x = x
@@ -3814,31 +3939,6 @@ class _UniffiFfiConverterTypeElementSelector(_UniffiConverterRustBuffer):
     def write(value, buf):
         _UniffiFfiConverterOptionalString.write(value.role, buf)
         _UniffiFfiConverterOptionalString.write(value.label_contains, buf)
-
-class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterBoolean.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterBoolean.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterBoolean.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
 
 @dataclass
 class ElementPredicate:
@@ -4018,21 +4118,47 @@ class _UniffiFfiConverterOptionalTypeCursorPointOutput(_UniffiConverterRustBuffe
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+class _UniffiFfiConverterOptionalTypeCursorBadgeOutput(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeCursorBadgeOutput.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeCursorBadgeOutput.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeCursorBadgeOutput.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class GetAgentCursorStateOutput:
-    def __init__(self, *, session:str, enabled:bool, position:typing.Optional[CursorPointOutput], theme:CursorThemeOutput, visual_state:CursorVisualOutput, motion:CursorMotionOutput):
+    def __init__(self, *, session:str, enabled:bool, position:typing.Optional[CursorPointOutput], theme:CursorThemeOutput, visual_state:CursorVisualOutput, motion:CursorMotionOutput, badge:typing.Optional[CursorBadgeOutput]):
         self.session = session
         self.enabled = enabled
         self.position = position
         self.theme = theme
         self.visual_state = visual_state
         self.motion = motion
+        self.badge = badge
 
 
 
 
     def __str__(self):
-        return "GetAgentCursorStateOutput(session={}, enabled={}, position={}, theme={}, visual_state={}, motion={})".format(self.session, self.enabled, self.position, self.theme, self.visual_state, self.motion)
+        return "GetAgentCursorStateOutput(session={}, enabled={}, position={}, theme={}, visual_state={}, motion={}, badge={})".format(self.session, self.enabled, self.position, self.theme, self.visual_state, self.motion, self.badge)
     def __eq__(self, other):
         if self.session != other.session:
             return False
@@ -4046,6 +4172,8 @@ class GetAgentCursorStateOutput:
             return False
         if self.motion != other.motion:
             return False
+        if self.badge != other.badge:
+            return False
         return True
 
 class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffer):
@@ -4058,6 +4186,7 @@ class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffe
             theme=_UniffiFfiConverterTypeCursorThemeOutput.read(buf),
             visual_state=_UniffiFfiConverterTypeCursorVisualOutput.read(buf),
             motion=_UniffiFfiConverterTypeCursorMotionOutput.read(buf),
+            badge=_UniffiFfiConverterOptionalTypeCursorBadgeOutput.read(buf),
         )
 
     @staticmethod
@@ -4068,6 +4197,7 @@ class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffe
         _UniffiFfiConverterTypeCursorThemeOutput.check_lower(value.theme)
         _UniffiFfiConverterTypeCursorVisualOutput.check_lower(value.visual_state)
         _UniffiFfiConverterTypeCursorMotionOutput.check_lower(value.motion)
+        _UniffiFfiConverterOptionalTypeCursorBadgeOutput.check_lower(value.badge)
 
     @staticmethod
     def write(value, buf):
@@ -4077,6 +4207,7 @@ class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffe
         _UniffiFfiConverterTypeCursorThemeOutput.write(value.theme, buf)
         _UniffiFfiConverterTypeCursorVisualOutput.write(value.visual_state, buf)
         _UniffiFfiConverterTypeCursorMotionOutput.write(value.motion, buf)
+        _UniffiFfiConverterOptionalTypeCursorBadgeOutput.write(value.badge, buf)
 
 @dataclass
 class GetCursorPositionInput:
@@ -5107,7 +5238,7 @@ class _UniffiFfiConverterOptionalSequenceUInt64(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowInfo:
-    def __init__(self, *, window_id:int, pid:typing.Optional[int], app_name:str, title:str, bounds:WindowBounds, is_on_screen:bool, z_index:typing.Optional[int], layer:typing.Optional[int], minimized:typing.Optional[bool], current_space_id:typing.Optional[int], on_current_space:typing.Optional[bool], space_ids:typing.Optional[typing.List[int]]):
+    def __init__(self, *, window_id:int, pid:typing.Optional[int], app_name:str, title:str, bounds:WindowBounds, is_on_screen:bool, z_index:typing.Optional[int], layer:typing.Optional[int], minimized:typing.Optional[bool], current_space_id:typing.Optional[int], on_current_space:typing.Optional[bool], space_ids:typing.Optional[typing.List[int]], kind:typing.Optional[str] = _DEFAULT):
         self.window_id = window_id
         self.pid = pid
         self.app_name = app_name
@@ -5120,12 +5251,16 @@ class WindowInfo:
         self.current_space_id = current_space_id
         self.on_current_space = on_current_space
         self.space_ids = space_ids
+        if kind is _DEFAULT:
+            self.kind = None
+        else:
+            self.kind = kind
 
 
 
 
     def __str__(self):
-        return "WindowInfo(window_id={}, pid={}, app_name={}, title={}, bounds={}, is_on_screen={}, z_index={}, layer={}, minimized={}, current_space_id={}, on_current_space={}, space_ids={})".format(self.window_id, self.pid, self.app_name, self.title, self.bounds, self.is_on_screen, self.z_index, self.layer, self.minimized, self.current_space_id, self.on_current_space, self.space_ids)
+        return "WindowInfo(window_id={}, pid={}, app_name={}, title={}, bounds={}, is_on_screen={}, z_index={}, layer={}, minimized={}, current_space_id={}, on_current_space={}, space_ids={}, kind={})".format(self.window_id, self.pid, self.app_name, self.title, self.bounds, self.is_on_screen, self.z_index, self.layer, self.minimized, self.current_space_id, self.on_current_space, self.space_ids, self.kind)
     def __eq__(self, other):
         if self.window_id != other.window_id:
             return False
@@ -5151,6 +5286,8 @@ class WindowInfo:
             return False
         if self.space_ids != other.space_ids:
             return False
+        if self.kind != other.kind:
+            return False
         return True
 
 class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
@@ -5169,6 +5306,7 @@ class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
             current_space_id=_UniffiFfiConverterOptionalUInt64.read(buf),
             on_current_space=_UniffiFfiConverterOptionalBoolean.read(buf),
             space_ids=_UniffiFfiConverterOptionalSequenceUInt64.read(buf),
+            kind=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -5185,6 +5323,7 @@ class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalUInt64.check_lower(value.current_space_id)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.on_current_space)
         _UniffiFfiConverterOptionalSequenceUInt64.check_lower(value.space_ids)
+        _UniffiFfiConverterOptionalString.check_lower(value.kind)
 
     @staticmethod
     def write(value, buf):
@@ -5200,6 +5339,7 @@ class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalUInt64.write(value.current_space_id, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.on_current_space, buf)
         _UniffiFfiConverterOptionalSequenceUInt64.write(value.space_ids, buf)
+        _UniffiFfiConverterOptionalString.write(value.kind, buf)
 
 class _UniffiFfiConverterSequenceTypeWindowInfo(_UniffiConverterRustBuffer):
     @classmethod
@@ -6703,7 +6843,7 @@ class _UniffiFfiConverterOptionalTypeScrollBy(_UniffiConverterRustBuffer):
 
 @dataclass
 class ScrollInput:
-    def __init__(self, *, x:float, y:float, direction:ScrollDirection, target:typing.Optional[ActionTarget], scope:typing.Optional[DesktopScope], session:typing.Optional[str], by:typing.Optional[ScrollBy], amount:typing.Optional[int]):
+    def __init__(self, *, x:float, y:float, direction:ScrollDirection, target:typing.Optional[ActionTarget], scope:typing.Optional[DesktopScope], session:typing.Optional[str], by:typing.Optional[ScrollBy], amount:typing.Optional[int], delivery_mode:typing.Optional[InputDeliveryMode] = _DEFAULT):
         self.x = x
         self.y = y
         self.direction = direction
@@ -6712,12 +6852,16 @@ class ScrollInput:
         self.session = session
         self.by = by
         self.amount = amount
+        if delivery_mode is _DEFAULT:
+            self.delivery_mode = None
+        else:
+            self.delivery_mode = delivery_mode
 
 
 
 
     def __str__(self):
-        return "ScrollInput(x={}, y={}, direction={}, target={}, scope={}, session={}, by={}, amount={})".format(self.x, self.y, self.direction, self.target, self.scope, self.session, self.by, self.amount)
+        return "ScrollInput(x={}, y={}, direction={}, target={}, scope={}, session={}, by={}, amount={}, delivery_mode={})".format(self.x, self.y, self.direction, self.target, self.scope, self.session, self.by, self.amount, self.delivery_mode)
     def __eq__(self, other):
         if self.x != other.x:
             return False
@@ -6735,6 +6879,8 @@ class ScrollInput:
             return False
         if self.amount != other.amount:
             return False
+        if self.delivery_mode != other.delivery_mode:
+            return False
         return True
 
 class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
@@ -6749,6 +6895,7 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
             session=_UniffiFfiConverterOptionalString.read(buf),
             by=_UniffiFfiConverterOptionalTypeScrollBy.read(buf),
             amount=_UniffiFfiConverterOptionalUInt64.read(buf),
+            delivery_mode=_UniffiFfiConverterOptionalTypeInputDeliveryMode.read(buf),
         )
 
     @staticmethod
@@ -6761,6 +6908,7 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.session)
         _UniffiFfiConverterOptionalTypeScrollBy.check_lower(value.by)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.amount)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.check_lower(value.delivery_mode)
 
     @staticmethod
     def write(value, buf):
@@ -6772,6 +6920,7 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.session, buf)
         _UniffiFfiConverterOptionalTypeScrollBy.write(value.by, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.amount, buf)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.write(value.delivery_mode, buf)
 
 
 
@@ -6917,6 +7066,78 @@ class _UniffiFfiConverterTypeSessionStateOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterTypeEffectiveScope.write(value.effective_scope, buf)
         _UniffiFfiConverterBoolean.write(value.desktop_capture_authorized, buf)
         _UniffiFfiConverterBoolean.write(value.desktop_unlocked, buf)
+
+@dataclass
+class SetAgentCursorBadgeInput:
+    def __init__(self, *, session:str, show_session_label:bool):
+        self.session = session
+        self.show_session_label = show_session_label
+
+
+
+
+    def __str__(self):
+        return "SetAgentCursorBadgeInput(session={}, show_session_label={})".format(self.session, self.show_session_label)
+    def __eq__(self, other):
+        if self.session != other.session:
+            return False
+        if self.show_session_label != other.show_session_label:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeSetAgentCursorBadgeInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return SetAgentCursorBadgeInput(
+            session=_UniffiFfiConverterString.read(buf),
+            show_session_label=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.session)
+        _UniffiFfiConverterBoolean.check_lower(value.show_session_label)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.session, buf)
+        _UniffiFfiConverterBoolean.write(value.show_session_label, buf)
+
+@dataclass
+class SetAgentCursorBadgeOutput:
+    def __init__(self, *, session:str, badge:CursorBadgeOutput):
+        self.session = session
+        self.badge = badge
+
+
+
+
+    def __str__(self):
+        return "SetAgentCursorBadgeOutput(session={}, badge={})".format(self.session, self.badge)
+    def __eq__(self, other):
+        if self.session != other.session:
+            return False
+        if self.badge != other.badge:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeSetAgentCursorBadgeOutput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return SetAgentCursorBadgeOutput(
+            session=_UniffiFfiConverterString.read(buf),
+            badge=_UniffiFfiConverterTypeCursorBadgeOutput.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.session)
+        _UniffiFfiConverterTypeCursorBadgeOutput.check_lower(value.badge)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.session, buf)
+        _UniffiFfiConverterTypeCursorBadgeOutput.write(value.badge, buf)
 
 @dataclass
 class SetAgentCursorEnabledInput:
@@ -7383,19 +7604,45 @@ class _UniffiFfiConverterOptionalTypeCursorMotionSelection(_UniffiConverterRustB
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+class _UniffiFfiConverterOptionalTypeCursorBadgeSelection(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeCursorBadgeSelection.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeCursorBadgeSelection.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeCursorBadgeSelection.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class StartSessionInput:
-    def __init__(self, *, session:typing.Optional[str], capture_scope:typing.Optional[CaptureScope], cursor_theme:typing.Optional[CursorThemeSelection], cursor_motion:typing.Optional[CursorMotionSelection]):
+    def __init__(self, *, session:typing.Optional[str], capture_scope:typing.Optional[CaptureScope], cursor_theme:typing.Optional[CursorThemeSelection], cursor_motion:typing.Optional[CursorMotionSelection], cursor_badge:typing.Optional[CursorBadgeSelection]):
         self.session = session
         self.capture_scope = capture_scope
         self.cursor_theme = cursor_theme
         self.cursor_motion = cursor_motion
+        self.cursor_badge = cursor_badge
 
 
 
 
     def __str__(self):
-        return "StartSessionInput(session={}, capture_scope={}, cursor_theme={}, cursor_motion={})".format(self.session, self.capture_scope, self.cursor_theme, self.cursor_motion)
+        return "StartSessionInput(session={}, capture_scope={}, cursor_theme={}, cursor_motion={}, cursor_badge={})".format(self.session, self.capture_scope, self.cursor_theme, self.cursor_motion, self.cursor_badge)
     def __eq__(self, other):
         if self.session != other.session:
             return False
@@ -7404,6 +7651,8 @@ class StartSessionInput:
         if self.cursor_theme != other.cursor_theme:
             return False
         if self.cursor_motion != other.cursor_motion:
+            return False
+        if self.cursor_badge != other.cursor_badge:
             return False
         return True
 
@@ -7415,6 +7664,7 @@ class _UniffiFfiConverterTypeStartSessionInput(_UniffiConverterRustBuffer):
             capture_scope=_UniffiFfiConverterOptionalTypeCaptureScope.read(buf),
             cursor_theme=_UniffiFfiConverterOptionalTypeCursorThemeSelection.read(buf),
             cursor_motion=_UniffiFfiConverterOptionalTypeCursorMotionSelection.read(buf),
+            cursor_badge=_UniffiFfiConverterOptionalTypeCursorBadgeSelection.read(buf),
         )
 
     @staticmethod
@@ -7423,6 +7673,7 @@ class _UniffiFfiConverterTypeStartSessionInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeCaptureScope.check_lower(value.capture_scope)
         _UniffiFfiConverterOptionalTypeCursorThemeSelection.check_lower(value.cursor_theme)
         _UniffiFfiConverterOptionalTypeCursorMotionSelection.check_lower(value.cursor_motion)
+        _UniffiFfiConverterOptionalTypeCursorBadgeSelection.check_lower(value.cursor_badge)
 
     @staticmethod
     def write(value, buf):
@@ -7430,23 +7681,25 @@ class _UniffiFfiConverterTypeStartSessionInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeCaptureScope.write(value.capture_scope, buf)
         _UniffiFfiConverterOptionalTypeCursorThemeSelection.write(value.cursor_theme, buf)
         _UniffiFfiConverterOptionalTypeCursorMotionSelection.write(value.cursor_motion, buf)
+        _UniffiFfiConverterOptionalTypeCursorBadgeSelection.write(value.cursor_badge, buf)
 
 @dataclass
 class StartSessionOutput:
     """
     Successful structured result returned by `start_session`.
 """
-    def __init__(self, *, state:SessionStateOutput, active:bool, revived:bool, cursor_motion:typing.Optional[CursorMotionSelection]):
+    def __init__(self, *, state:SessionStateOutput, active:bool, revived:bool, cursor_motion:typing.Optional[CursorMotionSelection], cursor_badge:typing.Optional[CursorBadgeSelection]):
         self.state = state
         self.active = active
         self.revived = revived
         self.cursor_motion = cursor_motion
+        self.cursor_badge = cursor_badge
 
 
 
 
     def __str__(self):
-        return "StartSessionOutput(state={}, active={}, revived={}, cursor_motion={})".format(self.state, self.active, self.revived, self.cursor_motion)
+        return "StartSessionOutput(state={}, active={}, revived={}, cursor_motion={}, cursor_badge={})".format(self.state, self.active, self.revived, self.cursor_motion, self.cursor_badge)
     def __eq__(self, other):
         if self.state != other.state:
             return False
@@ -7455,6 +7708,8 @@ class StartSessionOutput:
         if self.revived != other.revived:
             return False
         if self.cursor_motion != other.cursor_motion:
+            return False
+        if self.cursor_badge != other.cursor_badge:
             return False
         return True
 
@@ -7466,6 +7721,7 @@ class _UniffiFfiConverterTypeStartSessionOutput(_UniffiConverterRustBuffer):
             active=_UniffiFfiConverterBoolean.read(buf),
             revived=_UniffiFfiConverterBoolean.read(buf),
             cursor_motion=_UniffiFfiConverterOptionalTypeCursorMotionSelection.read(buf),
+            cursor_badge=_UniffiFfiConverterOptionalTypeCursorBadgeSelection.read(buf),
         )
 
     @staticmethod
@@ -7474,6 +7730,7 @@ class _UniffiFfiConverterTypeStartSessionOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.check_lower(value.active)
         _UniffiFfiConverterBoolean.check_lower(value.revived)
         _UniffiFfiConverterOptionalTypeCursorMotionSelection.check_lower(value.cursor_motion)
+        _UniffiFfiConverterOptionalTypeCursorBadgeSelection.check_lower(value.cursor_badge)
 
     @staticmethod
     def write(value, buf):
@@ -7481,6 +7738,7 @@ class _UniffiFfiConverterTypeStartSessionOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.write(value.active, buf)
         _UniffiFfiConverterBoolean.write(value.revived, buf)
         _UniffiFfiConverterOptionalTypeCursorMotionSelection.write(value.cursor_motion, buf)
+        _UniffiFfiConverterOptionalTypeCursorBadgeSelection.write(value.cursor_badge, buf)
 
 class _UniffiFfiConverterOptionalTypeBoundsExpectation(_UniffiConverterRustBuffer):
     @classmethod
@@ -8046,6 +8304,54 @@ class _UniffiFfiConverterTypeVisualParseError(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.write(value.retryable, buf)
         _UniffiFfiConverterOptionalString.write(value.detail, buf)
 
+class _UniffiFfiConverterSequenceTypeElementCustomAction(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypeElementCustomAction.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypeElementCustomAction.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypeElementCustomAction.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterOptionalSequenceTypeElementCustomAction(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterSequenceTypeElementCustomAction.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterSequenceTypeElementCustomAction.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterSequenceTypeElementCustomAction.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 class _UniffiFfiConverterOptionalTypeElementFrame(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -8073,7 +8379,7 @@ class _UniffiFfiConverterOptionalTypeElementFrame(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowElement:
-    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], in_web_content:typing.Optional[bool], actions:typing.Optional[typing.List[str]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float]):
+    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], is_password:typing.Optional[bool], in_web_content:typing.Optional[bool], actions:typing.Optional[typing.List[str]], custom_actions:typing.Optional[typing.List[ElementCustomAction]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float], url:typing.Optional[str]):
         self.element_index = element_index
         self.role = role
         self.depth = depth
@@ -8083,18 +8389,21 @@ class WindowElement:
         self.value_description = value_description
         self.enabled = enabled
         self.selected = selected
+        self.is_password = is_password
         self.in_web_content = in_web_content
         self.actions = actions
+        self.custom_actions = custom_actions
         self.parent_index = parent_index
         self.frame = frame
         self.min = min
         self.max = max
+        self.url = url
 
 
 
 
     def __str__(self):
-        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, label={}, value={}, value_description={}, enabled={}, selected={}, in_web_content={}, actions={}, parent_index={}, frame={}, min={}, max={})".format(self.element_index, self.role, self.depth, self.element_token, self.label, self.value, self.value_description, self.enabled, self.selected, self.in_web_content, self.actions, self.parent_index, self.frame, self.min, self.max)
+        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, label={}, value={}, value_description={}, enabled={}, selected={}, is_password={}, in_web_content={}, actions={}, custom_actions={}, parent_index={}, frame={}, min={}, max={}, url={})".format(self.element_index, self.role, self.depth, self.element_token, self.label, self.value, self.value_description, self.enabled, self.selected, self.is_password, self.in_web_content, self.actions, self.custom_actions, self.parent_index, self.frame, self.min, self.max, self.url)
     def __eq__(self, other):
         if self.element_index != other.element_index:
             return False
@@ -8114,9 +8423,13 @@ class WindowElement:
             return False
         if self.selected != other.selected:
             return False
+        if self.is_password != other.is_password:
+            return False
         if self.in_web_content != other.in_web_content:
             return False
         if self.actions != other.actions:
+            return False
+        if self.custom_actions != other.custom_actions:
             return False
         if self.parent_index != other.parent_index:
             return False
@@ -8125,6 +8438,8 @@ class WindowElement:
         if self.min != other.min:
             return False
         if self.max != other.max:
+            return False
+        if self.url != other.url:
             return False
         return True
 
@@ -8141,12 +8456,15 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
             value_description=_UniffiFfiConverterOptionalString.read(buf),
             enabled=_UniffiFfiConverterOptionalBoolean.read(buf),
             selected=_UniffiFfiConverterOptionalBoolean.read(buf),
+            is_password=_UniffiFfiConverterOptionalBoolean.read(buf),
             in_web_content=_UniffiFfiConverterOptionalBoolean.read(buf),
             actions=_UniffiFfiConverterOptionalSequenceString.read(buf),
+            custom_actions=_UniffiFfiConverterOptionalSequenceTypeElementCustomAction.read(buf),
             parent_index=_UniffiFfiConverterOptionalUInt64.read(buf),
             frame=_UniffiFfiConverterOptionalTypeElementFrame.read(buf),
             min=_UniffiFfiConverterOptionalFloat64.read(buf),
             max=_UniffiFfiConverterOptionalFloat64.read(buf),
+            url=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -8160,12 +8478,15 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.value_description)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.enabled)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.selected)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.is_password)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.in_web_content)
         _UniffiFfiConverterOptionalSequenceString.check_lower(value.actions)
+        _UniffiFfiConverterOptionalSequenceTypeElementCustomAction.check_lower(value.custom_actions)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.parent_index)
         _UniffiFfiConverterOptionalTypeElementFrame.check_lower(value.frame)
         _UniffiFfiConverterOptionalFloat64.check_lower(value.min)
         _UniffiFfiConverterOptionalFloat64.check_lower(value.max)
+        _UniffiFfiConverterOptionalString.check_lower(value.url)
 
     @staticmethod
     def write(value, buf):
@@ -8178,12 +8499,87 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.value_description, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.enabled, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.selected, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.is_password, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.in_web_content, buf)
         _UniffiFfiConverterOptionalSequenceString.write(value.actions, buf)
+        _UniffiFfiConverterOptionalSequenceTypeElementCustomAction.write(value.custom_actions, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.parent_index, buf)
         _UniffiFfiConverterOptionalTypeElementFrame.write(value.frame, buf)
         _UniffiFfiConverterOptionalFloat64.write(value.min, buf)
         _UniffiFfiConverterOptionalFloat64.write(value.max, buf)
+        _UniffiFfiConverterOptionalString.write(value.url, buf)
+
+@dataclass
+class WindowObservation:
+    """
+    A readable native row with no action handle: static text, a label, a
+    read-only value. It comes from the same walk as `elements`, carries no
+    `element_index` or `element_token`, and no action tool accepts it.
+    `parent_index` names the nearest addressable ancestor in `elements`.
+"""
+    def __init__(self, *, role:str, depth:int, label:typing.Optional[str], value:typing.Optional[str], frame:typing.Optional[ElementFrame], parent_index:typing.Optional[int], in_web_content:typing.Optional[bool]):
+        self.role = role
+        self.depth = depth
+        self.label = label
+        self.value = value
+        self.frame = frame
+        self.parent_index = parent_index
+        self.in_web_content = in_web_content
+
+
+
+
+    def __str__(self):
+        return "WindowObservation(role={}, depth={}, label={}, value={}, frame={}, parent_index={}, in_web_content={})".format(self.role, self.depth, self.label, self.value, self.frame, self.parent_index, self.in_web_content)
+    def __eq__(self, other):
+        if self.role != other.role:
+            return False
+        if self.depth != other.depth:
+            return False
+        if self.label != other.label:
+            return False
+        if self.value != other.value:
+            return False
+        if self.frame != other.frame:
+            return False
+        if self.parent_index != other.parent_index:
+            return False
+        if self.in_web_content != other.in_web_content:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return WindowObservation(
+            role=_UniffiFfiConverterString.read(buf),
+            depth=_UniffiFfiConverterUInt32.read(buf),
+            label=_UniffiFfiConverterOptionalString.read(buf),
+            value=_UniffiFfiConverterOptionalString.read(buf),
+            frame=_UniffiFfiConverterOptionalTypeElementFrame.read(buf),
+            parent_index=_UniffiFfiConverterOptionalUInt64.read(buf),
+            in_web_content=_UniffiFfiConverterOptionalBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.role)
+        _UniffiFfiConverterUInt32.check_lower(value.depth)
+        _UniffiFfiConverterOptionalString.check_lower(value.label)
+        _UniffiFfiConverterOptionalString.check_lower(value.value)
+        _UniffiFfiConverterOptionalTypeElementFrame.check_lower(value.frame)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.parent_index)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.in_web_content)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.role, buf)
+        _UniffiFfiConverterUInt32.write(value.depth, buf)
+        _UniffiFfiConverterOptionalString.write(value.label, buf)
+        _UniffiFfiConverterOptionalString.write(value.value, buf)
+        _UniffiFfiConverterOptionalTypeElementFrame.write(value.frame, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.parent_index, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.in_web_content, buf)
 
 class _UniffiFfiConverterSequenceTypeWindowElement(_UniffiConverterRustBuffer):
     @classmethod
@@ -8230,6 +8626,54 @@ class _UniffiFfiConverterOptionalSequenceTypeWindowElement(_UniffiConverterRustB
             return None
         elif flag == 1:
             return _UniffiFfiConverterSequenceTypeWindowElement.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+class _UniffiFfiConverterSequenceTypeWindowObservation(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypeWindowObservation.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypeWindowObservation.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypeWindowObservation.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterOptionalSequenceTypeWindowObservation(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterSequenceTypeWindowObservation.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterSequenceTypeWindowObservation.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterSequenceTypeWindowObservation.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
@@ -8283,7 +8727,7 @@ class _UniffiFfiConverterSequenceTypeSnapshotImage(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowStateOutput:
-    def __init__(self, *, pid:int, window_id:int, snapshot_id:typing.Optional[str], app_name:typing.Optional[str], window_title:typing.Optional[str], tree_markdown:typing.Optional[str], elements:typing.Optional[typing.List[WindowElement]], element_count:typing.Optional[int], total_element_count:typing.Optional[int], returned_element_count:typing.Optional[int], filtered_element_count:typing.Optional[int], elements_complete:typing.Optional[bool], degraded:typing.Optional[bool], degraded_reason:typing.Optional[str], truncated:typing.Optional[bool], truncation_reason:typing.Optional[str], truncation_hint:typing.Optional[str], tree_format:typing.Optional[str], since:typing.Optional[str], since_status:typing.Optional[str], tree_diff:typing.Optional[str], screenshot_width:typing.Optional[int], screenshot_height:typing.Optional[int], screenshot_scale:typing.Optional[float], screenshot_mime_type:typing.Optional[str], screenshot_file_path:typing.Optional[str], screenshot_frame_valid:typing.Optional[bool], window_bounds:typing.Optional[WindowBounds], images:typing.List[SnapshotImage]):
+    def __init__(self, *, pid:int, window_id:int, snapshot_id:typing.Optional[str], app_name:typing.Optional[str], window_title:typing.Optional[str], tree_markdown:typing.Optional[str], elements:typing.Optional[typing.List[WindowElement]], observations:typing.Optional[typing.List[WindowObservation]], observations_truncated:typing.Optional[bool], element_count:typing.Optional[int], total_element_count:typing.Optional[int], returned_element_count:typing.Optional[int], filtered_element_count:typing.Optional[int], elements_complete:typing.Optional[bool], degraded:typing.Optional[bool], degraded_reason:typing.Optional[str], truncated:typing.Optional[bool], truncation_reason:typing.Optional[str], truncation_hint:typing.Optional[str], tree_format:typing.Optional[str], since:typing.Optional[str], since_status:typing.Optional[str], tree_diff:typing.Optional[str], screenshot_width:typing.Optional[int], screenshot_height:typing.Optional[int], screenshot_scale:typing.Optional[float], screenshot_mime_type:typing.Optional[str], screenshot_file_path:typing.Optional[str], screenshot_frame_valid:typing.Optional[bool], window_bounds:typing.Optional[WindowBounds], images:typing.List[SnapshotImage]):
         self.pid = pid
         self.window_id = window_id
         self.snapshot_id = snapshot_id
@@ -8291,6 +8735,8 @@ class WindowStateOutput:
         self.window_title = window_title
         self.tree_markdown = tree_markdown
         self.elements = elements
+        self.observations = observations
+        self.observations_truncated = observations_truncated
         self.element_count = element_count
         self.total_element_count = total_element_count
         self.returned_element_count = returned_element_count
@@ -8318,7 +8764,7 @@ class WindowStateOutput:
 
 
     def __str__(self):
-        return "WindowStateOutput(pid={}, window_id={}, snapshot_id={}, app_name={}, window_title={}, tree_markdown={}, elements={}, element_count={}, total_element_count={}, returned_element_count={}, filtered_element_count={}, elements_complete={}, degraded={}, degraded_reason={}, truncated={}, truncation_reason={}, truncation_hint={}, tree_format={}, since={}, since_status={}, tree_diff={}, screenshot_width={}, screenshot_height={}, screenshot_scale={}, screenshot_mime_type={}, screenshot_file_path={}, screenshot_frame_valid={}, window_bounds={}, images={})".format(self.pid, self.window_id, self.snapshot_id, self.app_name, self.window_title, self.tree_markdown, self.elements, self.element_count, self.total_element_count, self.returned_element_count, self.filtered_element_count, self.elements_complete, self.degraded, self.degraded_reason, self.truncated, self.truncation_reason, self.truncation_hint, self.tree_format, self.since, self.since_status, self.tree_diff, self.screenshot_width, self.screenshot_height, self.screenshot_scale, self.screenshot_mime_type, self.screenshot_file_path, self.screenshot_frame_valid, self.window_bounds, self.images)
+        return "WindowStateOutput(pid={}, window_id={}, snapshot_id={}, app_name={}, window_title={}, tree_markdown={}, elements={}, observations={}, observations_truncated={}, element_count={}, total_element_count={}, returned_element_count={}, filtered_element_count={}, elements_complete={}, degraded={}, degraded_reason={}, truncated={}, truncation_reason={}, truncation_hint={}, tree_format={}, since={}, since_status={}, tree_diff={}, screenshot_width={}, screenshot_height={}, screenshot_scale={}, screenshot_mime_type={}, screenshot_file_path={}, screenshot_frame_valid={}, window_bounds={}, images={})".format(self.pid, self.window_id, self.snapshot_id, self.app_name, self.window_title, self.tree_markdown, self.elements, self.observations, self.observations_truncated, self.element_count, self.total_element_count, self.returned_element_count, self.filtered_element_count, self.elements_complete, self.degraded, self.degraded_reason, self.truncated, self.truncation_reason, self.truncation_hint, self.tree_format, self.since, self.since_status, self.tree_diff, self.screenshot_width, self.screenshot_height, self.screenshot_scale, self.screenshot_mime_type, self.screenshot_file_path, self.screenshot_frame_valid, self.window_bounds, self.images)
     def __eq__(self, other):
         if self.pid != other.pid:
             return False
@@ -8333,6 +8779,10 @@ class WindowStateOutput:
         if self.tree_markdown != other.tree_markdown:
             return False
         if self.elements != other.elements:
+            return False
+        if self.observations != other.observations:
+            return False
+        if self.observations_truncated != other.observations_truncated:
             return False
         if self.element_count != other.element_count:
             return False
@@ -8391,6 +8841,8 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
             window_title=_UniffiFfiConverterOptionalString.read(buf),
             tree_markdown=_UniffiFfiConverterOptionalString.read(buf),
             elements=_UniffiFfiConverterOptionalSequenceTypeWindowElement.read(buf),
+            observations=_UniffiFfiConverterOptionalSequenceTypeWindowObservation.read(buf),
+            observations_truncated=_UniffiFfiConverterOptionalBoolean.read(buf),
             element_count=_UniffiFfiConverterOptionalUInt64.read(buf),
             total_element_count=_UniffiFfiConverterOptionalUInt64.read(buf),
             returned_element_count=_UniffiFfiConverterOptionalUInt64.read(buf),
@@ -8424,6 +8876,8 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.window_title)
         _UniffiFfiConverterOptionalString.check_lower(value.tree_markdown)
         _UniffiFfiConverterOptionalSequenceTypeWindowElement.check_lower(value.elements)
+        _UniffiFfiConverterOptionalSequenceTypeWindowObservation.check_lower(value.observations)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.observations_truncated)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.element_count)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.total_element_count)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.returned_element_count)
@@ -8456,6 +8910,8 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.window_title, buf)
         _UniffiFfiConverterOptionalString.write(value.tree_markdown, buf)
         _UniffiFfiConverterOptionalSequenceTypeWindowElement.write(value.elements, buf)
+        _UniffiFfiConverterOptionalSequenceTypeWindowObservation.write(value.observations, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.observations_truncated, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.element_count, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.total_element_count, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.returned_element_count, buf)
@@ -8585,6 +9041,8 @@ __all__ = [
     "ClipboardReadOutput",
     "ClipboardWriteInput",
     "ClipboardWriteOutput",
+    "CursorBadgeOutput",
+    "CursorBadgeSelection",
     "CursorMotionEffects",
     "CursorMotionEffectsOutput",
     "CursorMotionOutput",
@@ -8594,6 +9052,7 @@ __all__ = [
     "CursorThemeSelection",
     "CursorVisualOutput",
     "DragInput",
+    "ElementCustomAction",
     "ElementFrame",
     "ElementSelector",
     "ElementPredicate",
@@ -8632,6 +9091,8 @@ __all__ = [
     "PressKeyInput",
     "ScrollInput",
     "SessionStateOutput",
+    "SetAgentCursorBadgeInput",
+    "SetAgentCursorBadgeOutput",
     "SetAgentCursorEnabledInput",
     "SetAgentCursorEnabledOutput",
     "SetAgentCursorMotionInput",
@@ -8649,5 +9110,6 @@ __all__ = [
     "VerifyStateOutput",
     "VisualParseError",
     "WindowElement",
+    "WindowObservation",
     "WindowStateOutput",
 ]

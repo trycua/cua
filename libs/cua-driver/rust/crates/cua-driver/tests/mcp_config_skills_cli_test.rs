@@ -138,6 +138,41 @@ fn the_generic_snippet_and_unsupported_clients_install_nothing() {
 }
 
 #[test]
+fn the_opencode_snippet_uses_the_v2_server_shape() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["--client", "opencode", "--no-skills"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = stdout(&output);
+    let json: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let config: serde_json::Value = serde_json::from_str(&json).expect("snippet is JSON");
+    let server = &config["mcp"]["servers"]["cua-driver"];
+    let command = server["command"][0]
+        .as_str()
+        .expect("command starts with the binary");
+    let driver = fs::canonicalize(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
+    assert_eq!(fs::canonicalize(command).unwrap(), driver);
+    assert_eq!(
+        server,
+        &serde_json::json!({
+            "type": "local",
+            "command": [command, "mcp"],
+            "codemode": false,
+            "disabled": false,
+        }),
+        "{text}"
+    );
+    assert_eq!(
+        config["mcp"].as_object().map(|mcp| mcp.len()),
+        Some(1),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_unknown_client_is_refused_before_anything_is_installed() {
     let sandbox = Sandbox::new();
     sandbox.has(".claude");
@@ -195,6 +230,9 @@ mod placement {
             ".gemini/antigravity-cli",
             &[".gemini/antigravity-cli/skills/cua-driver"],
         ),
+        // DSH's default skill provider scans ~/.agents/skills next to
+        // ~/.dsh/skills.
+        ("deepseek-harness", ".dsh", &[".agents/skills/cua-driver"]),
     ];
 
     fn assert_linked_to_the_pack(sandbox: &Sandbox, link: &Path) {
@@ -341,4 +379,33 @@ mod placement {
                 .is_symlink()
         );
     }
+}
+
+/// DeepSeek Harness reads a user patch layer (`cordis.patch.yml`): a YAML
+/// list of Loader patches. The printed entry must parse as that list and
+/// insert one stdio `@deepseek-ai/dsh-mcp-client` row that runs `<this
+/// driver> mcp`.
+#[test]
+fn deepseek_harness_gets_a_cordis_patch_that_starts_this_driver() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["--client", "deepseek-harness", "--no-skills"]);
+    assert!(output.status.success(), "{output:?}");
+    let patch: serde_yaml::Value = serde_yaml::from_str(&stdout(&output)).expect("stdout is YAML");
+    let patches = patch.as_sequence().expect("a top-level list of patches");
+    assert_eq!(patches.len(), 1, "{patch:?}");
+    let rows = patches[0]["insert"].as_sequence().expect("an insert patch");
+    assert_eq!(rows.len(), 1, "{patch:?}");
+    let row = &rows[0];
+    assert_eq!(row["id"], "cua-driver");
+    assert_eq!(row["name"], "@deepseek-ai/dsh-mcp-client");
+    let config = &row["config"];
+    assert_eq!(config["serverName"], "cua-driver");
+    assert_eq!(config["transport"], "stdio");
+    let driver = fs::canonicalize(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
+    let command = config["command"].as_str().expect("command is a string");
+    assert_eq!(fs::canonicalize(command).unwrap(), driver);
+    assert_eq!(
+        config["args"],
+        serde_yaml::from_str::<serde_yaml::Value>("[mcp]").unwrap()
+    );
 }

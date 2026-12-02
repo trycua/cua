@@ -1,6 +1,7 @@
 // Shared-case conformance harness for @daytonaio/sdk. A case registers once with
 // `testCase(id, needs, fn)` under the same id as its Python twin (see ../cases.json)
 // and returns a JSON-able observation that must equal the Python one and the golden.
+import './tar8-compat.js'
 import { Daytona, DaytonaConfig } from '@daytonaio/sdk'
 import * as sdk from '@daytonaio/sdk'
 

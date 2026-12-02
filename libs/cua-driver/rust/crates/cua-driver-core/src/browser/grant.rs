@@ -34,13 +34,13 @@ pub const MAX_RECONNECT_ATTEMPTS: u8 = 3;
 /// bound passes without a browser call. The documented default is 30 minutes;
 /// hosts that run long-lived approved sessions (a CI box, an unattended Mac)
 /// raise it instead of re-answering Chrome's remote-debugging prompt.
-pub const GRANT_IDLE_TTL_ENV: &str = "CUA_DRIVER_BROWSER_GRANT_IDLE_TTL_SECS";
+pub(crate) const GRANT_IDLE_TTL_ENV: &str = "CUA_DRIVER_BROWSER_GRANT_IDLE_TTL_SECS";
 
 /// Environment variable that overrides the absolute bound, in whole seconds.
 ///
 /// Measured from the consent prompt, this bound ends a grant no matter how
 /// actively it is used. The documented default is 8 hours.
-pub const GRANT_ABSOLUTE_TTL_ENV: &str = "CUA_DRIVER_BROWSER_GRANT_ABSOLUTE_TTL_SECS";
+pub(crate) const GRANT_ABSOLUTE_TTL_ENV: &str = "CUA_DRIVER_BROWSER_GRANT_ABSOLUTE_TTL_SECS";
 
 /// `config.json` keys read when the matching environment variable is unset.
 const GRANT_IDLE_TTL_CONFIG_KEY: &str = "browser_grant_idle_ttl_secs";
@@ -62,7 +62,7 @@ fn resolve_ttl(env_value: Option<&str>, config_value: Option<u64>, default: Dura
 ///
 /// Read once per registry construction, so a grant keeps the bounds that were
 /// in force when the driver approved it.
-pub fn configured_grant_ttls() -> (Duration, Duration) {
+pub(crate) fn configured_grant_ttls() -> (Duration, Duration) {
     let idle = resolve_ttl(
         std::env::var(GRANT_IDLE_TTL_ENV).ok().as_deref(),
         crate::config_file::read_config_value(GRANT_IDLE_TTL_CONFIG_KEY).and_then(|v| v.as_u64()),

@@ -54,8 +54,9 @@ assuming the convenience command supports every raw-tool argument.
   desktop session.
 - Linux X11 video uses ffmpeg `x11grab`. Native Wayland picks a recorder by
   compositor; on KDE/KWin and on GNOME without the Shell helper,
-  `start_recording` can wait more than a minute on a portal consent dialog.
-  See [LINUX.md](LINUX.md) for the routes and their prerequisites.
+  `start_recording` can wait more than a minute for portal consent and the
+  first encoded frame. See [LINUX.md](LINUX.md) for the routes and their
+  prerequisites.
   A successful desktop PNG does not establish video availability.
 
 ## What each turn folder contains

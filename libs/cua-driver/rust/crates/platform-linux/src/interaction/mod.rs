@@ -262,21 +262,14 @@ pub fn with_x11_foreground<T>(
     let delivered_at = delivered_at.unwrap_or_else(Instant::now);
     // Judged on whether the focus came back, not on the background guard's
     // outcome order: a focused new dialog of the target is not a restore.
-    // Only a prior window the body closed leaves nothing to restore, and a
-    // menu the body opened keeps the focus, since giving it back would
-    // close the menu.
+    // Only a prior window the body closed leaves nothing to restore, a
+    // dialog the body opened over the prior window blocks it, and a menu
+    // the body opened keeps the focus, since giving it back would close it.
     let restored = prior.map(|prior| prior.restore_after_foreground(target_pid, delivered_at));
-    let kept = |r: &FocusGuardReport| r.changed && !r.restored && r.closed_window.is_none();
     let menu_open = restored
         .as_ref()
-        .and_then(|r| r.as_ref().filter(|r| kept(r))?.grab_held_by);
-    let unrestored = restored.and_then(|r| match r {
-        None => Some("the display could not be opened".to_owned()),
-        Some(r) if kept(&r) && r.grab_held_by.is_none() => {
-            Some(format!("not_restored ({})", r.changes.join(", ")))
-        }
-        Some(_) => None,
-    });
+        .and_then(|r| r.as_ref().filter(|r| kept_focus(r))?.grab_held_by);
+    let unrestored = restored.and_then(|r| unrestored_reason(r.as_ref()));
     let ran = ran.map(|(value, report)| {
         (
             value,
@@ -295,6 +288,27 @@ pub fn with_x11_foreground<T>(
             let note = format!("{error}; the prior focus also could not be restored: {why}");
             Err(error.context(note))
         }
+    }
+}
+
+/// The focus moved and was not given back, though the prior window still
+/// exists and the action did not open a dialog over it.
+fn kept_focus(r: &FocusGuardReport) -> bool {
+    r.changed && !r.restored && r.closed_window.is_none() && r.modal_for.is_none()
+}
+
+/// Why an X11 foreground restore failed, or `None` when the focus is where
+/// the action should leave it: given back, on the window that replaced a
+/// closed prior, on a dialog the action opened over the prior window (a
+/// modal blocks its parent, so giving the focus back cannot hold), or on
+/// the target while a menu it opened holds the grab.
+fn unrestored_reason(report: Option<&FocusGuardReport>) -> Option<String> {
+    match report {
+        None => Some("the display could not be opened".to_owned()),
+        Some(r) if kept_focus(r) && r.grab_held_by.is_none() => {
+            Some(format!("not_restored ({})", r.changes.join(", ")))
+        }
+        Some(_) => None,
     }
 }
 
@@ -470,6 +484,30 @@ pub fn settled<T, K: PartialEq, E>(
 mod tests {
     use super::*;
     use crate::input::action::{bind, Action};
+
+    #[test]
+    fn a_dialog_opened_over_the_prior_window_is_not_a_failed_restore() {
+        let moved = FocusGuardReport {
+            changed: true,
+            changes: vec!["active 0x1->0x2".into()],
+            ..FocusGuardReport::default()
+        };
+        assert_eq!(
+            unrestored_reason(Some(&moved)).as_deref(),
+            Some("not_restored (active 0x1->0x2)")
+        );
+        let modal = FocusGuardReport {
+            modal_for: Some(1),
+            ..moved.clone()
+        };
+        assert_eq!(unrestored_reason(Some(&modal)), None);
+        let restored = FocusGuardReport {
+            restored: true,
+            ..moved
+        };
+        assert_eq!(unrestored_reason(Some(&restored)), None);
+        assert!(unrestored_reason(None).is_some());
+    }
 
     #[test]
     fn the_operation_deadline_never_passes_the_bound_action() {

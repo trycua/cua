@@ -1200,6 +1200,28 @@ fn registry_credentials(_reference: &str) -> Option<bollard::auth::DockerCredent
     })
 }
 
+/// The last `tail` lines of container `id`'s console (its stdout and
+/// stderr) on the engine at `endpoint`. `Ok(None)` when that engine has no
+/// such container, so the caller can ask the next engine.
+pub async fn console_log(endpoint: &str, id: &str, tail: u32) -> Result<Option<String>> {
+    let docker = connect_uri(endpoint).await?;
+    let opts = bollard::query_parameters::LogsOptionsBuilder::default()
+        .stdout(true)
+        .stderr(true)
+        .tail(&tail.to_string())
+        .build();
+    let mut stream = docker.logs(id, Some(opts));
+    let mut out = String::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(chunk) => out.push_str(&String::from_utf8_lossy(&chunk.into_bytes())),
+            Err(e) if is_not_found(&e) => return Ok(None),
+            Err(e) => return Err(VmmError::Engine(format!("logs of {id}: {e}"))),
+        }
+    }
+    Ok(Some(out))
+}
+
 fn connect_uri_once(uri: &str) -> std::result::Result<Docker, bollard::errors::Error> {
     let v = bollard::API_DEFAULT_VERSION;
     if uri.starts_with("unix://") || uri.starts_with("npipe://") || uri.starts_with('/') {
@@ -3377,6 +3399,57 @@ fn pull_fraction(download: Option<f64>, extract: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+
+    /// An engine that does not know the container says so (`Ok(None)`, so the
+    /// caller asks the next engine); one that has it returns its console.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn console_log_tells_a_missing_container_from_a_present_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = c.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let reply = if req.contains("/containers/present/logs") {
+                        // One stdout frame (multiplexed stream): "hello\n".
+                        let mut body = vec![1u8, 0, 0, 0, 0, 0, 0, 6];
+                        body.extend_from_slice(b"hello\n");
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.docker.raw-stream\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend(body);
+                        r
+                    } else {
+                        let body = br#"{"message":"No such container: absent"}"#;
+                        let mut r = format!(
+                            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(body);
+                        r
+                    };
+                    let _ = c.write_all(&reply).await;
+                });
+            }
+        });
+        let uri = format!("unix://{}", sock.display());
+        assert_eq!(console_log(&uri, "absent", 10).await.unwrap(), None);
+        assert_eq!(
+            console_log(&uri, "present", 10).await.unwrap().as_deref(),
+            Some("hello\n")
+        );
+    }
     use super::*;
 
     #[test]

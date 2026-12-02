@@ -700,6 +700,20 @@ fn unverifiable_actions_read_what_changed() {
     assert!(drag.hint.contains("start the press inside the item"));
     let noop = hint_for("click", &seed, false, json!({"effect": "suspected_noop"}));
     assert!(noop.hint.starts_with("The click probably did nothing."));
+    // A suspected no-op typing must not tell the caller the text was
+    // delivered and may duplicate on retry (#7326).
+    let typed = hint_for("type_text", &seed, false, json!({"effect": "unverifiable"}));
+    assert!(typed.hint.starts_with("The text was delivered"));
+    let missed = hint_for(
+        "type_text",
+        &seed,
+        false,
+        json!({"effect": "suspected_noop"}),
+    );
+    assert!(missed
+        .hint
+        .starts_with("The text probably did not reach a field."));
+    assert!(!missed.hint.contains("delivered"));
 }
 
 #[test]

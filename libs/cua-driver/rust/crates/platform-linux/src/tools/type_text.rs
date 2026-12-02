@@ -919,7 +919,7 @@ impl Tool for TypeTextTool {
             .await;
             return match result {
                 Ok(Ok(("background_unavailable", _))) => background_keyboard_refusal(atspi_up()),
-                Ok(Ok((_, Some(report)))) => type_text_mpx_result(text_len, report),
+                Ok(Ok((_, Some(report)))) => type_text_mpx_result(text_len, report, None),
                 Ok(Ok((path, None))) => ToolResult::text(format!(
                     "Typed {text_len} character(s) (terminal emulator: pty/XTest key events)."
                 ))
@@ -1004,7 +1004,8 @@ impl Tool for TypeTextTool {
             .await;
             match result {
                 Ok(Ok(Some(KeyRoute::Mpx(report)))) => {
-                    return type_text_mpx_result(text_len, report)
+                    let focus = focused_input_after_keys(pid).await;
+                    return type_text_mpx_result(text_len, report, focus.as_ref());
                 }
                 Ok(Err(e)) => return input_error_result(e),
                 Err(e) => return ToolResult::error(format!("Task error: {e}")),
@@ -1050,7 +1051,9 @@ impl Tool for TypeTextTool {
                         "Typed {text_len} character(s) into the focused terminal (pty)."
                     ))
                     .with_structured(type_text_structured("key_events", text_len, false)),
-                    Ok(Ok(Some(KeyRoute::Mpx(report)))) => type_text_mpx_result(text_len, report),
+                    Ok(Ok(Some(KeyRoute::Mpx(report)))) => {
+                        type_text_mpx_result(text_len, report, None)
+                    }
                     Ok(Ok(_)) => background_keyboard_refusal(atspi_up()),
                     Ok(Err(e)) => input_error_result(e),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -1209,7 +1212,10 @@ impl Tool for TypeTextTool {
                 &format!("via X11, delivery_mode={mode_label}"),
             ),
             Ok(Ok(("background_unavailable", _))) => background_keyboard_refusal(atspi_up()),
-            Ok(Ok((_, Some(report)))) => type_text_mpx_result(text_len, report),
+            Ok(Ok((_, Some(report)))) => {
+                let focus = focused_input_after_keys(pid).await;
+                type_text_mpx_result(text_len, report, focus.as_ref())
+            }
             Ok(Ok((path, None))) => ToolResult::text(format!(
                 "Typed {text_len} character(s) (via X11, delivery_mode={mode_label})."
             ))
@@ -1252,10 +1258,36 @@ fn background_text_route(
     }
 }
 
+/// The app's widget focus once the keys were sent: `(role, has
+/// EditableText)` from the AT-SPI focus-event log, or `None` when it has
+/// nothing current.
+async fn focused_input_after_keys(pid: u32) -> Option<(String, bool)> {
+    tokio::task::spawn_blocking(move || crate::atspi::focused_input(pid))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Whether the widget focus after a key delivery shows the keys reached no
+/// field: the focus sits on the web page itself, which takes no text. A
+/// Chromium page whose `document.activeElement` is `<body>` reports its
+/// document as focused once the window gets the keyboard, so keys typed into
+/// it go nowhere (#7326). An editable document (`designMode`) implements
+/// `EditableText` and does not count.
+fn focus_takes_no_text(role: &str, editable: bool) -> bool {
+    !editable
+        && matches!(
+            role.to_ascii_lowercase().as_str(),
+            "document web" | "document frame"
+        )
+}
+
 /// `type_text` result for a delivery through the virtual master keyboard.
+/// `focus` is the app's widget focus after the keys, when known.
 fn type_text_mpx_result(
     text_len: usize,
     report: crate::input::KeyboardDeliveryReport,
+    focus: Option<&(String, bool)>,
 ) -> ToolResult {
     let mut structured = type_text_structured(report.path, text_len, false);
     for (key, value) in report.to_json().as_object().into_iter().flatten() {
@@ -1285,6 +1317,17 @@ fn type_text_mpx_result(
             " Warning: the target lost the virtual keyboard's focus or the server did \
              not confirm the last key; the text may not have landed.",
         );
+    } else if let Some((role, _)) =
+        focus.filter(|(role, editable)| focus_takes_no_text(role, *editable))
+    {
+        structured["effect"] = json!("suspected_noop");
+        structured["focused_role"] = json!(role);
+        text.push_str(&format!(
+            " Warning: no text field has focus in the window (the focus is on the page \
+             itself, role {role:?}), so the text probably went nowhere. Focus the field \
+             first: click it where it is visible, or pass its element_token or x,y to \
+             type_text."
+        ));
     }
     text.push_str(&report.delivery_notes());
     let result = if report.skipped_characters.is_empty() {
@@ -1309,12 +1352,48 @@ fn mpx_type_text_with_skipped_characters_is_an_error() {
         path: crate::input::MPX_UINPUT_PATH,
         grab_popup: None,
     };
-    assert_eq!(type_text_mpx_result(2, report(Vec::new())).is_error, None);
-    let skipped = type_text_mpx_result(2, report(vec!['約']));
+    assert_eq!(
+        type_text_mpx_result(2, report(Vec::new()), None).is_error,
+        None
+    );
+    let skipped = type_text_mpx_result(2, report(vec!['約']), None);
     assert_eq!(skipped.is_error, Some(true));
     assert!(!format!("{:?}", skipped.content).contains("Typed 2 character(s)"));
     assert_eq!(
         skipped.structured_content.unwrap()["skipped_characters"],
         "約"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn mpx_type_text_into_a_focused_web_document_is_a_suspected_noop() {
+    let report = || crate::input::KeyboardDeliveryReport {
+        virtual_focus_held: true,
+        core_focus_unchanged: true,
+        delivery_confirmed: true,
+        key_events: 12,
+        skipped_characters: Vec::new(),
+        focus_guard: None,
+        released_stuck: Vec::new(),
+        path: crate::input::MPX_UINPUT_PATH,
+        grab_popup: None,
+    };
+    let effect = |focus: Option<(&str, bool)>| {
+        let focus = focus.map(|(role, editable)| (role.to_owned(), editable));
+        let result = type_text_mpx_result(6, report(), focus.as_ref());
+        assert_eq!(result.is_error, None);
+        result.structured_content.unwrap()["effect"].clone()
+    };
+    // #7326: a Chromium page with no focused input reports its document as
+    // focused; the keys reached no field.
+    assert_eq!(effect(Some(("document web", false))), "suspected_noop");
+    assert_eq!(effect(Some(("document frame", false))), "suspected_noop");
+    // A focused field, an editable document, a non-editable widget that
+    // takes keys (terminal, spreadsheet), or no focus record stay as before.
+    assert_eq!(effect(Some(("entry", true))), "unverifiable");
+    assert_eq!(effect(Some(("document web", true))), "unverifiable");
+    assert_eq!(effect(Some(("terminal", false))), "unverifiable");
+    assert_eq!(effect(Some(("table", false))), "unverifiable");
+    assert_eq!(effect(None), "unverifiable");
 }

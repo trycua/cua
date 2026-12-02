@@ -104,6 +104,9 @@ pub struct AXNode {
     pub enabled: Option<bool>,
     /// AXSelected. `None` when the app doesn't report the attribute.
     pub selected: Option<bool>,
+    /// AXURL of a link — the target a press would navigate to. Read only for
+    /// actionable `AXLink` nodes; `None` everywhere else.
+    pub url: Option<String>,
     /// True when this node is an AX web-document root or descends from one.
     /// This trust marker is independent of actionable ancestry because
     /// AXWebArea is commonly non-actionable and therefore has no element index.
@@ -118,6 +121,14 @@ struct ControlState {
     max_value: Option<f64>,
     enabled: Option<bool>,
     selected: Option<bool>,
+    url: Option<String>,
+}
+
+/// Roles whose `AXURL` names a navigation target worth surfacing. `AXWebArea`
+/// also carries `AXURL` (the document URL) but is not actionable, so it never
+/// reaches the structured `elements` array.
+fn role_exposes_link_url(role: &str) -> bool {
+    role == "AXLink"
 }
 
 fn read_control_state_if_actionable<F>(is_actionable: bool, read: F) -> ControlState
@@ -159,6 +170,41 @@ fn read_identity_attrs(
             None
         },
     }
+}
+
+/// AXTitle, or, for a control with neither AXTitle nor AXDescription, the
+/// text of its AXTitleUIElement. A SwiftUI grouped `Form` names its toggles
+/// only through that separate label (#6697), and VoiceOver reads it the same
+/// way. Following it costs round trips only for unnamed controls.
+pub(crate) fn title_or_title_element(
+    title: Option<&str>,
+    description: Option<&str>,
+    title_element_text: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let named = |text: Option<&str>| text.is_some_and(|t| !t.trim().is_empty());
+    if named(title) || named(description) {
+        return title.map(str::to_owned);
+    }
+    title_element_text()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// The text of `element`'s AXTitleUIElement: its AXValue (a static text
+/// label), else its AXTitle.
+///
+/// # Safety
+///
+/// `element` must be a valid `AXUIElementRef`.
+pub(crate) unsafe fn copy_title_element_text(
+    element: AXUIElementRef,
+    timeout_seconds: f32,
+) -> Option<String> {
+    let label = copy_element_attr(element, "AXTitleUIElement")?;
+    AXUIElementSetMessagingTimeout(label, timeout_seconds);
+    let [value, title] = copy_string_attrs(label, ["AXValue", "AXTitle"]);
+    CFRelease(label as CFTypeRef);
+    value.filter(|v| !v.trim().is_empty()).or(title)
 }
 
 fn role_supports_value_addressing(role: &str) -> bool {
@@ -408,6 +454,13 @@ fn walk_tree_with_web_content(
             }
         }
 
+        // A query read spends `max_elements` on matching rows only, so a
+        // match past a long run of other rows is still reached within
+        // `timeout_ms` (#6270).
+        if let Some(q) = query {
+            budget.count_matches(q);
+        }
+
         // Walk each top-level child at depth 0.
         let shares = SiblingShares::reserve(&mut budget, false, walk_these.len());
         for (position, child) in walk_these.into_iter().enumerate() {
@@ -434,14 +487,15 @@ fn walk_tree_with_web_content(
         CFRelease(app_elem as CFTypeRef);
     }
 
-    let walk = budget.outcome();
     prune_echo_text_rows(&mut lines);
-    let raw_markdown = render_lines(&lines);
+    // The capped filter cuts matches the walk could not charge in time (an
+    // echo row and its matching child confirm at one admission).
     let mut tree_markdown = if let Some(q) = query {
-        cua_driver_core::element_query::filter_tree(&raw_markdown, q)
+        budget.filter_query_rows(&lines, q)
     } else {
-        raw_markdown
+        render_lines(&lines)
     };
+    let walk = budget.outcome();
 
     if let Some(note) = walk.note() {
         tree_markdown.push('\n');
@@ -766,6 +820,13 @@ unsafe fn walk_element(
         None
     };
     let is_actionable = is_addressable(!advertised.is_empty(), value_settable);
+    let title = if is_actionable {
+        title_or_title_element(title.as_deref(), description.as_deref(), || {
+            copy_title_element_text(element, AX_MESSAGING_TIMEOUT_SECONDS)
+        })
+    } else {
+        title
+    };
     let identity = read_identity_attrs(is_actionable, value.is_none(), |attr| attrs.string(attr));
     let value = value.or_else(|| identity.placeholder.clone());
 
@@ -825,6 +886,14 @@ unsafe fn walk_element(
         max_value: attrs.number(NodeAttr::MaxValue),
         enabled,
         selected: attrs.bool(NodeAttr::Selected),
+        url: if role_exposes_link_url(&role) {
+            attrs
+                .url(NodeAttr::Url)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        },
     });
     let node = if is_actionable {
         let idx = *counter;
@@ -866,6 +935,7 @@ unsafe fn walk_element(
             max_value: control_state.max_value,
             enabled: control_state.enabled,
             selected: control_state.selected,
+            url: control_state.url.clone(),
             in_web_content,
         }
     } else {
@@ -903,6 +973,7 @@ unsafe fn walk_element(
             max_value: control_state.max_value,
             enabled: control_state.enabled,
             selected: control_state.selected,
+            url: control_state.url.clone(),
             in_web_content,
         }
     };
@@ -924,6 +995,7 @@ unsafe fn walk_element(
     } else {
         format_node_line(&node)
     };
+    observe_surviving_row(budget, lines, depth, &line);
     lines.push((depth, line));
     nodes.push(node);
     if collapse_here {
@@ -1181,17 +1253,8 @@ fn prune_echo_text_rows(lines: &mut Vec<(usize, String)>) {
     let mut keep = vec![true; lines.len()];
     for i in 0..lines.len() {
         let (depth, line) = &lines[i];
-        let Some(text) = echo_text_of(line) else {
-            continue;
-        };
         let is_leaf = lines.get(i + 1).is_none_or(|(next, _)| next <= depth);
-        if !is_leaf || *depth == 0 {
-            continue;
-        }
-        let parent = lines[..i].iter().rev().find(|(d, _)| *d + 1 == *depth);
-        if parent.is_some_and(|(_, parent_line)| {
-            parent_line.starts_with("- [") && quoted_text_contains(parent_line, text)
-        }) {
+        if is_leaf && echoes_its_parent(&lines[..i], *depth, line) {
             keep[i] = false;
         }
     }
@@ -1201,6 +1264,45 @@ fn prune_echo_text_rows(lines: &mut Vec<(usize, String)>) {
         index += 1;
         kept
     });
+}
+
+/// Whether `line`, about to follow `before`, is a bare static-text row whose
+/// text its indexed parent row already shows. [`prune_echo_text_rows`] drops
+/// such a row when it turns out to be a leaf.
+fn echoes_its_parent(before: &[(usize, String)], depth: usize, line: &str) -> bool {
+    let Some(text) = echo_text_of(line) else {
+        return false;
+    };
+    if depth == 0 {
+        return false;
+    }
+    before
+        .iter()
+        .rev()
+        .find(|(d, _)| *d + 1 == depth)
+        .is_some_and(|(_, parent_line)| {
+            parent_line.starts_with("- [") && quoted_text_contains(parent_line, text)
+        })
+}
+
+/// Report `line`, about to be pushed after `lines`, to a query budget the
+/// way the tree will show it: an echo row counts only once a child below it
+/// shows [`prune_echo_text_rows`] will keep it, so a pruned duplicate never
+/// spends one of `max_elements` (#6270).
+fn observe_surviving_row(
+    budget: &mut WalkBudget,
+    lines: &[(usize, String)],
+    depth: usize,
+    line: &str,
+) {
+    if let Some(((previous_depth, previous), before)) = lines.split_last() {
+        if depth > *previous_depth && echoes_its_parent(before, *previous_depth, previous) {
+            budget.observe_row(previous);
+        }
+    }
+    if !echoes_its_parent(lines, depth, line) {
+        budget.observe_row(line);
+    }
 }
 
 /// The text of a bare static-text row: `- [N] AXStaticText = "text"` with
@@ -1372,6 +1474,7 @@ mod tests {
             max_value: None,
             enabled: None,
             selected: None,
+            url: None,
             in_web_content: false,
         };
         assert_eq!(
@@ -1414,6 +1517,7 @@ mod tests {
             max_value: None,
             enabled: Some(false),
             selected: None,
+            url: None,
             in_web_content: false,
         };
         assert_eq!(
@@ -1450,6 +1554,7 @@ mod tests {
             max_value: None,
             enabled: Some(true),
             selected: None,
+            url: None,
             in_web_content: false,
         };
         let rendered = format_node_line(&node);
@@ -1533,6 +1638,34 @@ mod tests {
     }
 
     #[test]
+    fn an_unnamed_control_takes_its_title_element_text() {
+        let label = || Some(" Launch at login ".to_owned());
+        assert_eq!(
+            title_or_title_element(None, None, label).as_deref(),
+            Some("Launch at login")
+        );
+        assert_eq!(
+            title_or_title_element(Some(" "), Some(""), label).as_deref(),
+            Some("Launch at login")
+        );
+        assert_eq!(title_or_title_element(None, None, || None), None);
+        assert_eq!(
+            title_or_title_element(None, None, || Some("  ".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_named_control_never_reads_its_title_element() {
+        let unread = || -> Option<String> { panic!("AXTitleUIElement read for a named control") };
+        assert_eq!(
+            title_or_title_element(Some("Save"), None, unread).as_deref(),
+            Some("Save")
+        );
+        assert_eq!(title_or_title_element(None, Some("2"), unread), None);
+    }
+
+    #[test]
     fn actionable_nodes_read_placeholder_and_subrole_once() {
         for value_is_empty in [false, true] {
             let (reads, identity) = identity_reads(true, value_is_empty);
@@ -1544,14 +1677,92 @@ mod tests {
             assert_eq!(identity.subrole.as_deref(), Some("raw AXSubrole"));
         }
     }
+
+    #[test]
+    fn link_url_is_read_only_for_links() {
+        assert!(role_exposes_link_url("AXLink"));
+        for role in [
+            "AXWebArea",
+            "AXButton",
+            "AXStaticText",
+            "AXImage",
+            "AXTextField",
+        ] {
+            assert!(!role_exposes_link_url(role), "{role}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod lean_row_tests {
-    use super::{echo_text_of, prune_echo_text_rows};
+    use super::{echo_text_of, observe_surviving_row, prune_echo_text_rows};
+    use cua_driver_core::walk_budget::WalkBudget;
 
     fn rows(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
         lines.iter().map(|(d, l)| (*d, l.to_string())).collect()
+    }
+
+    /// A query budget counts the rows pruning keeps: an echo of a matching
+    /// button does not spend a slot, so a later match still fits (#6270).
+    #[test]
+    fn a_query_budget_counts_only_rows_that_survive_pruning() {
+        let mut budget = WalkBudget::new(60_000, 2);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        let mut push = |budget: &mut WalkBudget, depth: usize, line: &str| {
+            assert!(budget.admit(), "{line}");
+            observe_surviving_row(budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        };
+        push(&mut budget, 0, "- AXWindow \"Doc\"");
+        push(
+            &mut budget,
+            1,
+            "- [0] AXButton \"Save\" [actions=[AXPress]]",
+        );
+        push(&mut budget, 2, "- AXStaticText = \"Save\"");
+        push(
+            &mut budget,
+            1,
+            "- [1] AXButton \"Save As\" [actions=[AXPress]]",
+        );
+        assert!(!budget.admit(), "two surviving matches spend the budget");
+        prune_echo_text_rows(&mut lines);
+        assert_eq!(lines.len(), 3);
+
+        // An echo row that has a child is kept, and counts once it does.
+        let mut budget = WalkBudget::new(60_000, 2);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        for (depth, line) in [
+            (0, "- [0] AXButton \"Save\" [actions=[AXPress]]"),
+            (1, "- AXStaticText = \"Save\""),
+        ] {
+            assert!(budget.admit());
+            observe_surviving_row(&mut budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        }
+        assert!(budget.admit(), "the leaf echo has not counted");
+        observe_surviving_row(&mut budget, &lines, 2, "- AXImage");
+        assert!(!budget.admit(), "its child made it count");
+
+        // A matching child confirms its echo parent at the same admission,
+        // so the walk ends one match over; the capped filter cuts it.
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        for (depth, line) in [
+            (0, "- [0] AXButton \"Save\" [actions=[AXPress]]"),
+            (1, "- AXStaticText = \"Save\""),
+            (2, "- AXStaticText = \"Save draft\""),
+        ] {
+            observe_surviving_row(&mut budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        }
+        prune_echo_text_rows(&mut lines);
+        let tree = budget.filter_query_rows(&lines, "Save");
+        assert_eq!(tree.lines().count(), 1, "{tree}");
+        assert!(budget.outcome().truncated());
     }
 
     #[test]

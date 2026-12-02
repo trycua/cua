@@ -465,6 +465,84 @@ fn resolve_owning_window<E>(
     }
 }
 
+/// Whether an attached sheet blocks `element` from input.
+///
+/// Element ownership maps a sheet's controls to the window it is attached to
+/// (issue #4392), so a token taken from that window before a sheet opened
+/// still passes the ownership checks while the sheet is modal over it (issue
+/// #4697). This walks `AXParent` from the element and reports a block when a
+/// window or sheet on the way has an `AXSheet` child the element is not
+/// inside. An `AXMenu` that answers `AXParent` as absent ends the walk clear;
+/// a failed read of it does not. Which window the element belongs to is the
+/// exact-target gate's question, not this one. `None` means a role, parent or
+/// child list could not be read; callers refuse.
+///
+/// # Safety
+///
+/// `element` must be a valid `AXUIElementRef` for the duration of the call.
+pub unsafe fn element_blocked_by_sheet(element: AXUIElementRef) -> Option<bool> {
+    blocked_by_sheet(
+        RetainedElement::retain(element as usize),
+        role_of,
+        parent_of,
+        is_absent,
+        |element| unsafe {
+            let children =
+                super::bindings::copy_children_checked(element.as_ptr() as AXUIElementRef).ok()?;
+            Some(
+                children
+                    .into_iter()
+                    .map(|child| {
+                        let retained = RetainedElement::retain(child as usize);
+                        CFRelease(child as CFTypeRef);
+                        retained
+                    })
+                    .collect(),
+            )
+        },
+        |a, b| unsafe {
+            core_foundation::base::CFEqual(a.as_ptr() as CFTypeRef, b.as_ptr() as CFTypeRef) != 0
+        },
+    )
+}
+
+/// The ancestry walk behind [`element_blocked_by_sheet`], over any element
+/// type so tests can drive it with a fake tree.
+fn blocked_by_sheet<E>(
+    start: E,
+    role: impl Fn(&E) -> Option<String>,
+    parent: impl Fn(&E) -> Option<E>,
+    absent: impl Fn(&E, &str) -> bool,
+    children: impl Fn(&E) -> Option<Vec<E>>,
+    same: impl Fn(&E, &E) -> bool,
+) -> Option<bool> {
+    let mut ancestry = vec![start];
+    for _ in 0..MAX_ANCESTRY_DEPTH {
+        let current = ancestry.last()?;
+        let current_role = role(current)?;
+        if matches!(current_role.as_str(), "AXWindow" | "AXSheet") {
+            for child in children(current)? {
+                if role(&child)? == "AXSheet" && !ancestry.iter().any(|a| same(a, &child)) {
+                    return Some(true);
+                }
+            }
+        }
+        if matches!(current_role.as_str(), "AXWindow" | "AXApplication") {
+            return Some(false);
+        }
+        let Some(next) = parent(current) else {
+            // A context or Catalyst menu has no parent and draws above every
+            // window, so no sheet can cover it.
+            return (current_role == "AXMenu" && absent(current, "AXParent")).then_some(false);
+        };
+        if ancestry.iter().any(|a| same(a, &next)) {
+            return None;
+        }
+        ancestry.push(next);
+    }
+    None
+}
+
 /// The process's focused AX element, but only when it provably belongs to the
 /// requested window. Returns a retained element the caller must release.
 ///
@@ -678,6 +756,16 @@ pub fn gather_background_facts(
         target.is_some() && focused_window_id.is_some_and(|focused| focused.is(window_id)),
     );
 
+    let screen_locked = crate::session::screen_locked();
+    let locked_on_screen_siblings = if screen_locked {
+        locked_on_screen_siblings(
+            window_id,
+            crate::windows::pid_on_screen_windows_any_layer(pid),
+        )
+    } else {
+        None
+    };
+
     BackgroundTargetFacts {
         window_server,
         ax_window_present: target.is_some(),
@@ -685,8 +773,30 @@ pub fn gather_background_facts(
         app_hidden,
         competing_keyboard_destinations,
         element: element.unwrap_or(ElementAncestry::NotAddressed),
-        screen_locked: crate::session::screen_locked(),
+        screen_locked,
+        locked_on_screen_siblings,
     }
+}
+
+/// The pid's on-screen windows other than the target, on every layer and of
+/// any size, from
+/// WindowServer alone; `None` when the target itself is not among them. A
+/// floating panel or other raised surface can be the key window, and under a
+/// lock nothing tells which surfaces can take keys, so each one counts.
+pub(crate) fn locked_on_screen_siblings(
+    window_id: u32,
+    on_screen: impl IntoIterator<Item = crate::windows::WindowInfo>,
+) -> Option<usize> {
+    let mut target_on_screen = false;
+    let mut siblings = 0;
+    for window in on_screen {
+        if window.window_id == window_id {
+            target_on_screen = true;
+        } else {
+            siblings += 1;
+        }
+    }
+    target_on_screen.then_some(siblings)
 }
 
 #[cfg(test)]
@@ -711,6 +821,41 @@ mod tests {
 
     fn resolve(tree: &[FakeNode], start: usize) -> Option<u32> {
         ids(tree, start).map(|window| window.root)
+    }
+
+    #[test]
+    fn locked_siblings_count_every_window_beside_an_on_screen_target() {
+        use crate::windows::{WindowBounds, WindowInfo};
+        let window = |window_id, layer, size| WindowInfo {
+            window_id,
+            pid: 42,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: size,
+                height: size,
+            },
+            layer,
+            z_index: None,
+            is_on_screen: true,
+            current_space_id: None,
+            on_current_space: None,
+            space_ids: None,
+        };
+        let sole = [window(7, 0, 400.0)];
+        assert_eq!(super::locked_on_screen_siblings(7, sole.clone()), Some(0));
+        let mut tiny = sole.to_vec();
+        tiny.push(window(9, 0, 1.0));
+        assert_eq!(super::locked_on_screen_siblings(7, tiny), Some(1));
+        let mut panel = sole.to_vec();
+        panel.push(window(8, 3, 400.0));
+        assert_eq!(super::locked_on_screen_siblings(7, panel), Some(1));
+        let mut two = sole.to_vec();
+        two.push(window(10, 0, 400.0));
+        assert_eq!(super::locked_on_screen_siblings(7, two), Some(1));
+        assert_eq!(super::locked_on_screen_siblings(11, sole), None);
     }
 
     #[test]
@@ -879,6 +1024,92 @@ mod tests {
             element_ancestry(Some(AxWindowId::window(200)), false, false, 15304),
             OutsideTargetWindow
         );
+    }
+
+    /// A fake AX node for the sheet-block checks: (role, AXParent index).
+    type SheetNode = (&'static str, Option<usize>);
+
+    fn blocked(tree: &[SheetNode], start: usize) -> Option<bool> {
+        blocked_with_absent_parent(tree, start, |&i| tree[i].1.is_none())
+    }
+
+    fn blocked_with_absent_parent(
+        tree: &[SheetNode],
+        start: usize,
+        parent_absent: impl Fn(&usize) -> bool,
+    ) -> Option<bool> {
+        super::blocked_by_sheet(
+            start,
+            |&i| (tree[i].0 != "?").then(|| tree[i].0.to_owned()),
+            |&i| tree[i].1,
+            |i, attr| attr == "AXParent" && parent_absent(i),
+            |&i| Some((0..tree.len()).filter(|&c| tree[c].1 == Some(i)).collect()),
+            |a, b| a == b,
+        )
+    }
+
+    #[test]
+    fn a_sheet_blocks_the_parent_windows_controls_but_not_its_own() {
+        let tree = [
+            ("AXWindow", None),
+            ("AXButton", Some(0)),
+            ("AXSheet", Some(0)),
+            ("AXButton", Some(2)),
+        ];
+        assert_eq!(blocked(&tree, 1), Some(true));
+        assert_eq!(blocked(&tree, 3), Some(false));
+    }
+
+    #[test]
+    fn a_window_without_a_sheet_blocks_nothing() {
+        let tree = [
+            ("AXWindow", None),
+            ("AXGroup", Some(0)),
+            ("AXButton", Some(1)),
+        ];
+        assert_eq!(blocked(&tree, 2), Some(false));
+    }
+
+    #[test]
+    fn a_nested_sheet_blocks_the_sheet_under_it() {
+        let tree = [
+            ("AXWindow", None),
+            ("AXSheet", Some(0)),
+            ("AXButton", Some(1)),
+            ("AXSheet", Some(1)),
+            ("AXButton", Some(3)),
+        ];
+        assert_eq!(blocked(&tree, 2), Some(true));
+        assert_eq!(blocked(&tree, 4), Some(false));
+    }
+
+    #[test]
+    fn app_menu_items_are_not_behind_a_window_sheet() {
+        let tree = [
+            ("AXApplication", None),
+            ("AXMenuBar", Some(0)),
+            ("AXMenuBarItem", Some(1)),
+            ("AXMenu", Some(2)),
+            ("AXMenuItem", Some(3)),
+            ("AXWindow", Some(0)),
+            ("AXSheet", Some(5)),
+        ];
+        assert_eq!(blocked(&tree, 4), Some(false));
+        let context_menu = [("AXMenu", None), ("AXMenuItem", Some(0))];
+        assert_eq!(blocked(&context_menu, 1), Some(false));
+    }
+
+    #[test]
+    fn unreadable_or_cyclic_ancestry_is_not_proven_clear() {
+        let unreadable = [("AXWindow", None), ("?", Some(0)), ("AXButton", Some(1))];
+        assert_eq!(blocked(&unreadable, 2), None);
+        let orphan = [("AXButton", None)];
+        assert_eq!(blocked(&orphan, 0), None);
+        let cycle = [("AXGroup", Some(1)), ("AXGroup", Some(0))];
+        assert_eq!(blocked(&cycle, 0), None);
+        // A menu whose AXParent read failed may belong to the blocked window.
+        let menu = [("AXMenu", None), ("AXMenuItem", Some(0))];
+        assert_eq!(blocked_with_absent_parent(&menu, 1, |_| false), None);
     }
 
     #[test]

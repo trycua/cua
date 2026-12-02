@@ -15,7 +15,8 @@
 //! and the hint names the input path that reaches the control's own handlers.
 //!
 //! A password field's value is never echoed, requested or read back, matching
-//! the snapshot redaction in `uia::redact_password_value`.
+//! the snapshot redaction in `uia::redact_password_value`. When the
+//! `IsPassword` query fails the status is unknown, and that redacts too.
 //! Pure, so the table test runs on every host.
 
 use serde_json::{json, Value};
@@ -31,24 +32,26 @@ pub(crate) const CHANGE_NOTIFICATION_HINT: &str =
 
 /// Text and structured result for a `ValuePattern` write on element `idx`.
 /// `readback` is the element's `CurrentValue` right after the write, `None`
-/// when it could not be read. `is_password` is the element's
-/// `IsPassword`; when set, neither value appears in the result.
+/// when it could not be read. `is_password` is the element's `IsPassword`,
+/// `None` when the query failed. Neither value appears in the result unless
+/// the element said it is not a password field: an unknown status redacts.
 pub(crate) fn value_pattern_set_result(
     idx: usize,
     requested: &str,
     readback: Option<&str>,
-    is_password: bool,
+    is_password: Option<bool>,
 ) -> (String, Value) {
     let written = readback == Some(requested);
-    let text = if is_password {
+    let redact = is_password != Some(false);
+    let text = if redact {
         let outcome = match readback {
             _ if written => "it reads back the value sent",
             Some(_) => "it reads back a different value (check with get_window_state)",
             None => "its value could not be read back (check with get_window_state)",
         };
         format!(
-            "Sent a value to password field [{idx}] via UIA ValuePattern; {outcome}. The value \
-             is not shown. {CHANGE_NOTIFICATION_HINT}"
+            "Sent a value to [{idx}] via UIA ValuePattern; {outcome}. The value is not shown \
+             because the field is, or may be, a password field. {CHANGE_NOTIFICATION_HINT}"
         )
     } else {
         match readback {
@@ -72,11 +75,11 @@ pub(crate) fn value_pattern_set_result(
         "verified": false,
         "effect": "unverifiable",
         "written": written,
-        "value_readback": if is_password { None } else { readback },
+        "value_readback": if redact { None } else { readback },
         "change_notified": false,
         "hint": CHANGE_NOTIFICATION_HINT,
     });
-    if is_password {
+    if redact {
         structured["value_redacted"] = json!(true);
     }
     (text, structured)
@@ -88,11 +91,11 @@ mod tests {
 
     #[test]
     fn a_value_pattern_write_never_claims_the_app_was_notified() {
-        for is_password in [false, true] {
+        for is_password in [Some(false), Some(true), None] {
             for (readback, written) in
                 [(Some("hello"), true), (Some("stale"), false), (None, false)]
             {
-                let case = format!("{readback:?} password={is_password}");
+                let case = format!("{readback:?} password={is_password:?}");
                 let (text, structured) =
                     value_pattern_set_result(3, "hello", readback, is_password);
                 assert_eq!(structured["verified"], false, "{case}");
@@ -106,8 +109,9 @@ mod tests {
                 );
                 assert!(text.contains("type_text"), "{text}");
                 assert!(!text.starts_with('✅'), "{text}");
-                if is_password {
-                    // Neither the requested secret nor the read-back leaks.
+                if is_password != Some(false) {
+                    // Neither the requested secret nor the read-back leaks,
+                    // also when the IsPassword query failed.
                     let rendered = format!("{text}{structured}");
                     assert!(!rendered.contains("hello"), "{rendered}");
                     assert!(!rendered.contains("stale"), "{rendered}");

@@ -180,8 +180,10 @@ impl Tool for SetValueTool {
                                 .map(|value| value.to_string());
                             // Never echo a password field's value, as the
                             // snapshot does not (`uia::redact_password_value`).
+                            // A failed query stays unknown, which redacts.
                             let is_password = unsafe { elem.CurrentIsPassword() }
-                                .is_ok_and(|password| password.as_bool());
+                                .ok()
+                                .map(|password| password.as_bool());
                             return Ok(SetValueRoute::ValuePattern {
                                 readback,
                                 is_password,
@@ -257,7 +259,7 @@ enum SetValueRoute {
     /// after the write. The driver sends the app no change notification.
     ValuePattern {
         readback: Option<String>,
-        is_password: bool,
+        is_password: Option<bool>,
     },
     /// Another UIA pattern on a non-combo element (`RangeValuePattern`).
     Pattern(&'static str),

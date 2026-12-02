@@ -89,6 +89,35 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// service token: a configuration problem, never worth asking again.
 pub const TOKEN_REFUSED: &str = "Spaces API refused the relay's service token";
 
+/// How long the relay waits to open a connection to the Spaces API. One lost
+/// first packet on the cross-node pod network costs the TCP retransmit
+/// (1 s) and must not fail the call (CUA-4952).
+const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Whole-request timeout for one attempt.
+const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extra attempts after a connect-phase error (connect timeout, connection
+/// refused, reset while connecting), for idempotent GETs only.
+const API_CONNECT_RETRIES: u32 = 2;
+/// Pause before a connect retry: 100-300 ms, jittered.
+const API_CONNECT_RETRY_PAUSE: (u64, u64) = (100, 300);
+/// Total time one call may spend, retries included. The caller is served the
+/// last-known-good answer only after this.
+const API_CALL_BUDGET: Duration = Duration::from_secs(7);
+/// An attempt is not started with less than this left of the budget.
+const API_MIN_ATTEMPT: Duration = Duration::from_secs(1);
+/// Idle connections to the API are kept this long, so steady traffic reuses
+/// a warm connection instead of paying a fresh connect.
+const API_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// TCP keepalive on API connections, so idle ones are not dropped by NAT
+/// and dead ones are noticed.
+const API_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// The pause before a connect retry, for `unit` in `[0, 1]`.
+fn connect_retry_pause(unit: f64) -> Duration {
+    let (lo, hi) = API_CONNECT_RETRY_PAUSE;
+    Duration::from_millis(lo + ((hi - lo) as f64 * unit.clamp(0.0, 1.0)) as u64)
+}
+
 /// By when a service token is replaced: half its lifetime (`expires_in`,
 /// 60 s when absent), at least one second. The background refresher starts
 /// minting the next one earlier, at 70-80% of this (see
@@ -306,6 +335,8 @@ pub struct OrgCounters {
     /// 401s to a cached service token, answered by minting a new one and
     /// asking again (not API errors; see [`OrgAccess::send_authed`]).
     pub token_refused: AtomicU64,
+    /// Calls to the Spaces API repeated after a connect-phase error.
+    pub connect_retries: AtomicU64,
 }
 
 /// The organization access path: API client plus caches.
@@ -597,8 +628,11 @@ impl OrgAccess {
 
     fn with_token_budget(config: OrgAccessConfig, budget: Duration) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .connect_timeout(Duration::from_secs(2))
+            .timeout(API_REQUEST_TIMEOUT)
+            .connect_timeout(API_CONNECT_TIMEOUT)
+            .pool_idle_timeout(API_POOL_IDLE_TIMEOUT)
+            .tcp_keepalive(API_TCP_KEEPALIVE)
+            .tcp_nodelay(true)
             .build()
             .unwrap_or_default();
         let counters = Arc::new(OrgCounters::default());
@@ -721,10 +755,19 @@ impl OrgAccess {
     /// returned as such ([`TOKEN_REFUSED`]): that is a configuration
     /// problem (client secret, `SPACES_CP_SERVICE_CLIENTS`), not something
     /// to retry.
+    ///
+    /// With `retry_connect` (idempotent GETs only) a connect-phase error
+    /// (connect timeout, connection refused, reset while connecting) is
+    /// retried up to [`API_CONNECT_RETRIES`] times after a short jittered
+    /// pause, inside [`API_CALL_BUDGET`]: one lost first packet is not a
+    /// failed call (CUA-4952). Each retry is counted and logged.
     async fn send_authed(
         &self,
+        retry_connect: bool,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, String> {
+        let started = Instant::now();
+        let mut connect_retries = 0u32;
         let mut token = self.service_token().await?;
         let mut refreshed = false;
         loop {
@@ -732,11 +775,44 @@ impl OrgAccess {
             if let Some(t) = &token {
                 req = req.bearer_auth(t);
             }
+            if retry_connect {
+                let left = API_CALL_BUDGET.saturating_sub(started.elapsed());
+                req = req.timeout(API_REQUEST_TIMEOUT.min(left));
+            }
             self.counters.api_calls.fetch_add(1, Ordering::Relaxed);
-            let r = req.send().await.map_err(|e| {
-                self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
-                format!("Spaces API: {}", error_chain(&e.without_url()))
-            })?;
+            let r = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if retry_connect && e.is_connect() && connect_retries < API_CONNECT_RETRIES {
+                        let pause = connect_retry_pause(rand::random::<f64>());
+                        if started.elapsed() + pause + API_MIN_ATTEMPT <= API_CALL_BUDGET {
+                            connect_retries += 1;
+                            self.counters
+                                .connect_retries
+                                .fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                connect_retries,
+                                pause_ms = pause.as_millis() as u64,
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                error = %error_chain(&e.without_url()),
+                                "Spaces API connect failed; retrying"
+                            );
+                            tokio::time::sleep(pause).await;
+                            continue;
+                        }
+                    }
+                    self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(format!(
+                        "Spaces API: {}{}",
+                        error_chain(&e.without_url()),
+                        if connect_retries > 0 {
+                            format!(" (after {connect_retries} connect retries)")
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+            };
             if r.status() != reqwest::StatusCode::UNAUTHORIZED {
                 return Ok(r);
             }
@@ -769,7 +845,7 @@ impl OrgAccess {
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
         let url = format!("{}{path}", base.trim_end_matches('/'));
         let r = self
-            .send_authed(|http| {
+            .send_authed(true, |http| {
                 let req = http.get(&url);
                 match etag {
                     Some(e) => req.header(reqwest::header::IF_NONE_MATCH, e),
@@ -801,7 +877,9 @@ impl OrgAccess {
             .as_deref()
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
         let url = format!("{}{path}", base.trim_end_matches('/'));
-        let r = self.send_authed(|http| http.post(&url).json(body)).await?;
+        let r = self
+            .send_authed(false, |http| http.post(&url).json(body))
+            .await?;
         if !r.status().is_success() {
             self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
         }
@@ -821,7 +899,9 @@ impl OrgAccess {
             .as_deref()
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
         let url = format!("{}{path}", base.trim_end_matches('/'));
-        let r = self.send_authed(|http| http.post(&url).json(body)).await?;
+        let r = self
+            .send_authed(false, |http| http.post(&url).json(body))
+            .await?;
         let status = r.status();
         if status.is_server_error() {
             self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
@@ -1389,7 +1469,8 @@ impl OrgAccess {
              # TYPE cua_relay_org_membership_pushes_total counter\ncua_relay_org_membership_pushes_total {}\n\
              # TYPE cua_relay_org_service_token_fetches_total counter\ncua_relay_org_service_token_fetches_total {}\n\
              # TYPE cua_relay_org_service_token_errors_total counter\ncua_relay_org_service_token_errors_total {}\n\
-             # TYPE cua_relay_org_service_token_refused_total counter\ncua_relay_org_service_token_refused_total {}\n",
+             # TYPE cua_relay_org_service_token_refused_total counter\ncua_relay_org_service_token_refused_total {}\n\
+             # TYPE cua_relay_org_api_connect_retries_total counter\ncua_relay_org_api_connect_retries_total {}\n",
             self.config.source.as_str(),
             get(&c.api_calls),
             get(&c.api_errors),
@@ -1402,6 +1483,7 @@ impl OrgAccess {
             get(&c.token_fetches),
             get(&c.token_errors),
             get(&c.token_refused),
+            get(&c.connect_retries),
         )
     }
 }
@@ -1764,6 +1846,91 @@ mod tests {
     }
 
     #[allow(dead_code)]
+    fn retries(o: &OrgAccess) -> u64 {
+        o.counters.connect_retries.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn connect_retry_pause_is_100_to_300_ms() {
+        assert_eq!(connect_retry_pause(0.0), Duration::from_millis(100));
+        assert_eq!(connect_retry_pause(1.0), Duration::from_millis(300));
+        assert_eq!(connect_retry_pause(7.0), Duration::from_millis(300));
+    }
+
+    /// The first connect is refused (nothing listens), the API comes up
+    /// only once that failure has been counted as a retry: the call
+    /// succeeds and the retry is counted. The API is started by the retry
+    /// itself, not by a timer, so the test does not depend on how long the
+    /// OS takes to refuse a connection (Windows retries the SYN for about
+    /// 2 s before reporting "refused"; Linux and macOS refuse at once).
+    #[tokio::test]
+    async fn connect_error_then_success_is_retried() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let o = Arc::new(org_for(&format!("http://{addr}"), 30, 60_000));
+        let watcher = o.clone();
+        tokio::spawn(async move {
+            while retries(&watcher) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let l = tokio::net::TcpListener::bind(addr).await.unwrap();
+            let app = axum::Router::new().route(
+                "/internal/v1/access",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "member": true, "machine_in_org": true, "device_approved": true
+                    }))
+                }),
+            );
+            axum::serve(l, app).await.unwrap();
+        });
+        let a = o.access("ada", "o1", "m1", None).await.unwrap();
+        assert!(a.member);
+        assert!(retries(&o) >= 1 && retries(&o) <= API_CONNECT_RETRIES as u64);
+        assert_eq!(o.counters.api_errors.load(Ordering::Relaxed), 0);
+        assert_eq!(stale(&o), 0);
+        assert!(o.metrics().contains(&format!(
+            "cua_relay_org_api_connect_retries_total {}",
+            retries(&o)
+        )));
+    }
+
+    /// An API that never accepts a connection: two extra attempts, then one
+    /// error, within the call budget.
+    #[tokio::test]
+    async fn persistent_connect_failure_is_two_retries_then_one_error() {
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let o = org_for(&dead, 30, 60_000);
+        let started = Instant::now();
+        let err = o.get("/internal/v1/access", None).await.unwrap_err();
+        assert!(started.elapsed() < API_CALL_BUDGET);
+        assert!(err.starts_with("Spaces API:"), "{err}");
+        assert!(err.contains("after 2 connect retries"), "{err}");
+        assert_eq!(retries(&o), 2);
+        assert_eq!(o.counters.api_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(o.counters.api_errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// POSTs are not idempotent: never retried.
+    #[tokio::test]
+    async fn posts_are_not_retried_on_connect_errors() {
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let o = org_for(&dead, 30, 60_000);
+        assert!(o
+            .post_json_reply("/internal/v1/share-check", &serde_json::json!({}))
+            .await
+            .is_err());
+        assert_eq!(retries(&o), 0);
+        assert_eq!(o.counters.api_calls.load(Ordering::Relaxed), 1);
+    }
+
     fn _send_check(o: &'static OrgAccess) {
         fn is_send<T: Send>(_: T) {}
         is_send(o.decide("a", "o", &[], "m", None, true));

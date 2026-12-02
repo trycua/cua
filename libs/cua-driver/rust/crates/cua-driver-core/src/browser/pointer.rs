@@ -509,11 +509,10 @@ impl BrowserPointerTool {
                     && value.pointer("/result/value").and_then(Value::as_str)
                         == Some("dragstart_canceled") =>
             {
-                BrowserRefusal::new(
+                Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserActionUnavailable,
                     "the source canceled dragstart; no drop was dispatched",
-                )
-                .to_tool_result()
+                ))
             }
             Ok(value)
                 if value.get("exceptionDetails").is_none()

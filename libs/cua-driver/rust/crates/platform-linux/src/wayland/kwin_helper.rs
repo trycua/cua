@@ -172,14 +172,25 @@ pub(crate) fn turn_on() {
     }
 }
 
-/// Unload the helper and stop KWin from starting it.
-pub(crate) fn turn_off() {
+/// Unload the helper and stop KWin from starting it. Refused while an input
+/// gate is armed: unloading removes the gate's filter, and the rest of that
+/// action's input would reach whatever window has focus.
+pub(crate) fn turn_off() -> anyhow::Result<()> {
     if autostarts() {
         write_autostart(false);
     }
-    if loaded().is_some() {
-        effects_call("unloadEffect");
+    let Some((owner, version)) = loaded() else {
+        return Ok(());
+    };
+    let gated = version >= GATE_PROTOCOL_VERSION;
+    if gated {
+        parse_close(&call_once(&owner, "CloseInput", ())?)?;
     }
+    effects_call("unloadEffect");
+    if gated && loaded().is_some() {
+        call_once(&owner, "OpenInput", ())?;
+    }
+    Ok(())
 }
 
 /// The helper's line in `cua-driver kwin-capture status`, or `None` when KWin
@@ -507,6 +518,17 @@ fn parse_arm(raw: &str) -> anyhow::Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("the KWin helper sent no input gate id"))
 }
 
+fn parse_close(raw: &str) -> anyhow::Result<()> {
+    let reply: serde_json::Value = serde_json::from_str(raw)?;
+    if let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) {
+        anyhow::bail!(
+            "the KWin helper stays loaded: {error}; run `cua-driver kwin-capture off` again \
+             once the action finishes"
+        );
+    }
+    Ok(())
+}
+
 fn parse_counts(raw: &str) -> anyhow::Result<GateCounts> {
     let reply: serde_json::Value = serde_json::from_str(raw)?;
     if let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) {
@@ -744,6 +766,18 @@ mod tests {
         );
         assert!(parse_arm(r#"{"arm":0}"#).is_err());
         assert!(parse_arm("{}").is_err());
+    }
+
+    #[test]
+    fn the_helper_unloads_only_once_no_gate_is_armed() {
+        parse_close(r#"{"closed":true}"#).unwrap();
+        let refused = parse_close(r#"{"error":"an input gate is armed"}"#).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .starts_with("the KWin helper stays loaded: an input gate is armed"),
+            "{refused}"
+        );
     }
 
     #[test]

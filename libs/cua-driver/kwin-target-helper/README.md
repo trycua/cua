@@ -65,6 +65,8 @@ The exported D-Bus surface:
 | `ArmInput(uuid, client)` | 2 | an input gate id, or an error |
 | `GetInputGate(id)` | 2 | how many events the gate let through and held back |
 | `DisarmInput(id)` | 2 | the same counts, and removes the gate |
+| `CloseInput()` | 2 | refuses new gates until the helper unloads, or an error while one is armed |
+| `OpenInput()` | 2 | undoes `CloseInput` |
 
 ## Input safety boundary
 
@@ -91,6 +93,11 @@ Limits of the gate:
   another gate is armed, or when the window is gone.
 - A gate lasts until `DisarmInput` or until the D-Bus connection that armed it
   closes, so a driver that dies mid-action leaves nothing armed.
+- Unloading the effect removes the filter. `cua-driver kwin-capture off` calls
+  `CloseInput` first, so it refuses to unload while a gate is armed and no new
+  gate arms once it proceeds. Unloading the effect any other way (System
+  Settings, `qdbus6`) mid-action removes the gate, and the driver then fails
+  the action with `input_unverified`.
 - KWin moves the pointer and updates keyboard modifier state before filters
   run. A held-back event can still move the cursor or briefly change the
   modifier state another window sees, but never delivers a key, button, motion,

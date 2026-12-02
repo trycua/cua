@@ -307,6 +307,10 @@ public slots:
             reply["error"] = QStringLiteral("no live window has this id");
             return toJson(reply);
         }
+        if (m_closed) {
+            reply["error"] = QStringLiteral("the helper is being unloaded");
+            return toJson(reply);
+        }
         if (gate.arm) {
             reply["error"] = QStringLiteral("another input gate is armed");
             return toJson(reply);
@@ -348,6 +352,27 @@ public slots:
     Q_SCRIPTABLE QString DisarmInput(quint64 arm)
     {
         return armState(arm, true);
+    }
+
+    // Refuse new gates until the helper is unloaded, so an unload never
+    // removes the filter from under an armed gate. Refused while one is armed.
+    Q_SCRIPTABLE QString CloseInput()
+    {
+        QJsonObject reply;
+        if (gate.arm) {
+            reply["error"] = QStringLiteral("an input gate is armed");
+        } else {
+            m_closed = true;
+            reply["closed"] = true;
+        }
+        return toJson(reply);
+    }
+
+    // Undo CloseInput, for an unload that did not happen.
+    Q_SCRIPTABLE QString OpenInput()
+    {
+        m_closed = false;
+        return toJson(QJsonObject());
     }
 
 private:
@@ -407,6 +432,7 @@ private:
     QHash<QUuid, quint64> m_tokens;
     quint64 m_nextToken = 1;
     quint64 m_nextArm = 1;
+    bool m_closed = false;
     // Watches the D-Bus connection that armed the gate.
     std::unique_ptr<QDBusServiceWatcher> m_owner;
 };

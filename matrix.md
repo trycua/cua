@@ -1,4 +1,4 @@
-# Hyprland plugin requalification, 2026-12-01T22:49:27Z
+# Hyprland plugin requalification, 2026-12-02T02:53:29Z
 
 CI requalification of the Cua Hyprland plugin per Hyprland build. Not native certification and not a package: the reviewed kit/profile process stays the release gate.
 
@@ -34,13 +34,20 @@ CI requalification of the Cua Hyprland plugin per Hyprland build. Not native cer
 | Hyprland | Binary SHA-256 | Header inventory SHA-256 | GCC | Module SHA-256 | Plugin tree |
 | --- | --- | --- | --- | --- | --- |
 | 0.57.2-12 | `4f6c91e89e96f19760b32c910de14f43f579e17838f1d70b93c88cea5a090534` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `0c66fe34feefaf80231a3ad5044099e0dafb74145b14262f70fbf292fe23385e` | `135325af5f0d` |
-| 0.57.2-12 | `4f6c91e89e96f19760b32c910de14f43f579e17838f1d70b93c88cea5a090534` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `` | `5b3d63841bb6` |
 | 0.57.2-12 | `4f6c91e89e96f19760b32c910de14f43f579e17838f1d70b93c88cea5a090534` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `08626ce8ce18eeacad1d2b53ce79c1c996585821edbacea7a34a6df94807f08d` | `99899b60460b` |
+| 0.57.2-12 | `4f6c91e89e96f19760b32c910de14f43f579e17838f1d70b93c88cea5a090534` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `` | `5b3d63841bb6` |
+| 0.57.2-11 | `aca75d13379fb52571687cf23ecc4e9b1e421b9c465cfb3c746fb83d63bcdd86` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `0c66fe34feefaf80231a3ad5044099e0dafb74145b14262f70fbf292fe23385e` | `135325af5f0d` |
+| 0.57.2-11 | `aca75d13379fb52571687cf23ecc4e9b1e421b9c465cfb3c746fb83d63bcdd86` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `08626ce8ce18eeacad1d2b53ce79c1c996585821edbacea7a34a6df94807f08d` | `99899b60460b` |
+| 0.57.2-11 | `aca75d13379fb52571687cf23ecc4e9b1e421b9c465cfb3c746fb83d63bcdd86` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `` | `5b3d63841bb6` |
+| 0.57.2-10 | `d65fdf912603e8895c29af73819e086a9f90c38ff4aa9ad67dc9eb76e5890bac` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `0c66fe34feefaf80231a3ad5044099e0dafb74145b14262f70fbf292fe23385e` | `135325af5f0d` |
+| 0.57.2-10 | `d65fdf912603e8895c29af73819e086a9f90c38ff4aa9ad67dc9eb76e5890bac` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `08626ce8ce18eeacad1d2b53ce79c1c996585821edbacea7a34a6df94807f08d` | `99899b60460b` |
+| 0.57.2-10 | `d65fdf912603e8895c29af73819e086a9f90c38ff4aa9ad67dc9eb76e5890bac` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `` | `5b3d63841bb6` |
+| 0.57.2-9 | `1ff4a430ad831b036b5222dce6331f6f8c02743085c2729ef7e34d661ed4b16c` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `0c66fe34feefaf80231a3ad5044099e0dafb74145b14262f70fbf292fe23385e` | `135325af5f0d` |
 
 Upstream Hyprland: [v0.57.2](https://github.com/hyprwm/Hyprland/releases/tag/v0.57.2) (packaged).
 
 Omarchy `cua-hyprland-plugin 0.47.8-15` on omarchy-edge: installable.
 
-Omarchy `cua-hyprland-plugin 0.47.8-14` on omarchy-rc: installable.
+Omarchy `cua-hyprland-plugin 0.47.8-15` on omarchy-rc: installable.
 
 Omarchy `cua-hyprland-plugin 0.33.2-3` on omarchy-stable: installable.

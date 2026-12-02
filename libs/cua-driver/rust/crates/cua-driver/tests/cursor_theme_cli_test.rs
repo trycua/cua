@@ -5,9 +5,23 @@
 
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
 
 use cua_driver_testkit::IsolatedStateRoot;
+
+fn cursor_theme(executable: &Path, home: &IsolatedStateRoot, args: &[&str]) -> Output {
+    Command::new(executable)
+        .arg("cursor-theme")
+        .args(args)
+        .envs(home.env())
+        .env("CUA_DRIVER_CLI_TELEMETRY_CHILD", "1")
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .env("DO_NOT_TRACK", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
 
 #[test]
 fn cursor_theme_uses_the_real_executables_sibling_through_symlinks() {
@@ -29,15 +43,11 @@ fn cursor_theme_uses_the_real_executables_sibling_through_symlinks() {
     assert!(!bin_dir.join("cua-cursor-theme").exists());
 
     for executable in [&driver, &link, &chain] {
-        let output = Command::new(executable)
-            .args(["cursor-theme", "list", "--json", "argument with spaces"])
-            .envs(home.env())
-            .env("CUA_DRIVER_CLI_TELEMETRY_CHILD", "1")
-            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-            .env("DO_NOT_TRACK", "1")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let output = cursor_theme(
+            executable,
+            &home,
+            &["list", "--json", "argument with spaces"],
+        );
         assert_eq!(
             output.status.code(),
             Some(17),
@@ -52,15 +62,7 @@ fn cursor_theme_uses_the_real_executables_sibling_through_symlinks() {
     }
 
     fs::remove_file(&sidecar).unwrap();
-    let output = Command::new(&chain)
-        .args(["cursor-theme", "list", "--json"])
-        .envs(home.env())
-        .env("CUA_DRIVER_CLI_TELEMETRY_CHILD", "1")
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-        .env("DO_NOT_TRACK", "1")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = cursor_theme(&chain, &home, &["list", "--json"]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     // macOS may expose /var as /private/var after resolving the executable.

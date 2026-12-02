@@ -489,13 +489,60 @@ mod listener_startup_tests {
     }
 }
 
-/// A node discovered during the pre-order walk, with its proxy retained so the
-/// per-index operations can act on it without re-walking the tree.
+/// Most characters of Text content one walked node reads.
+const TEXT_READ_CAP: i32 = 4096;
+
+/// A terminal widget (VTE's `terminal` role) publishes its buffer through the
+/// Text interface only: no EditableText, no Value. Its buffer is its value.
+fn is_terminal_role(role_lower: &str) -> bool {
+    role_lower == "terminal"
+}
+
+/// The `[start, end)` character range of a `count`-character Text the walk
+/// reads: the first [`TEXT_READ_CAP`] characters, or for a terminal the last
+/// ones, where its newest output is.
+fn text_read_range(count: i32, terminal: bool) -> (i32, i32) {
+    let count = count.max(0);
+    if terminal {
+        ((count - TEXT_READ_CAP).max(0), count)
+    } else {
+        (0, count.min(TEXT_READ_CAP))
+    }
+}
+
+#[cfg(test)]
+mod text_read_range_tests {
+    use super::{is_terminal_role, text_read_range, TEXT_READ_CAP};
+
+    #[test]
+    fn terminal_reads_the_tail_of_a_long_buffer() {
+        assert_eq!(
+            text_read_range(10_000, true),
+            (10_000 - TEXT_READ_CAP, 10_000)
+        );
+        assert_eq!(text_read_range(100, true), (0, 100));
+    }
+
+    #[test]
+    fn other_text_reads_the_head() {
+        assert_eq!(text_read_range(10_000, false), (0, TEXT_READ_CAP));
+        assert_eq!(text_read_range(100, false), (0, 100));
+    }
+
+    #[test]
+    fn only_the_terminal_role_is_a_terminal() {
+        assert!(is_terminal_role("terminal"));
+        assert!(!is_terminal_role("text"));
+        assert!(!is_terminal_role("label"));
+    }
+}
+
 /// The `value` of one walked node: its Value-interface value, else, for an
-/// editable text widget without a Value interface, its non-empty Text
-/// content (the typed string). A SpinButton implements Text and Value, so it
-/// keeps its numeric value. Callers pass `has_editable: false` for password
-/// fields.
+/// editable text widget or a terminal without a Value interface, its
+/// non-empty Text content (the typed string, or the terminal buffer). A
+/// SpinButton implements Text and Value, so it keeps its numeric value.
+/// Callers pass `has_editable: false` for password fields and `true` for a
+/// terminal.
 fn editable_text_value(
     has_editable: bool,
     has_value: bool,
@@ -506,6 +553,115 @@ fn editable_text_value(
         return value;
     }
     Some(text_content.to_owned())
+}
+
+/// The `(value, name)` the walk records for a node from its Text content.
+///
+/// An editable text widget's typed content is its value, reported separately
+/// from its name (parity with macOS AXValue and the Windows ValuePattern).
+/// Without it a named entry ("Note") hides what it holds from
+/// `elements[].value` and `verify_state`. A terminal's buffer is likewise its
+/// value: VTE publishes it through Text alone (#7568). A password field's
+/// content is never promoted to its value.
+///
+/// An unnamed text widget is also named after its Text content. A value
+/// control (GtkSpinButton implements AtkText with its formatted number) is
+/// not, or four spin buttons would all read "0.0". Nor is a terminal: its
+/// buffer is already its value, and an indexed row does not repeat it (see
+/// [`terminal_display_name`] for one that is not indexed).
+fn promote_text_content(
+    role_lower: &str,
+    has_editable: bool,
+    has_value: bool,
+    value: Option<String>,
+    text_content: String,
+    mut name: String,
+) -> (Option<String>, String) {
+    let terminal = is_terminal_role(role_lower);
+    let text_is_value = (has_editable || terminal) && !role_lower.contains("password");
+    let value = editable_text_value(text_is_value, has_value, value, &text_content);
+    if name.trim().is_empty() && !text_content.trim().is_empty() && !has_value && !terminal {
+        name = text_content;
+    }
+    (value, name)
+}
+
+/// The display name of a terminal once the walk knows whether it is indexed.
+/// An indexed terminal shows its buffer as `value`. One that is not indexed
+/// renders as a display-only row, which shows only its name, so an unnamed
+/// one is named after its buffer as before rather than vanish.
+fn terminal_display_name(
+    terminal: bool,
+    indexable: bool,
+    name: String,
+    value: Option<&str>,
+) -> String {
+    match value {
+        Some(buffer) if terminal && !indexable && name.trim().is_empty() => buffer.to_owned(),
+        _ => name,
+    }
+}
+
+#[cfg(test)]
+mod promote_text_content_tests {
+    use super::{promote_text_content, terminal_display_name};
+
+    fn promote(role: &str, editable: bool, name: &str, text: &str) -> (Option<String>, String) {
+        promote_text_content(role, editable, false, None, text.into(), name.into())
+    }
+
+    #[test]
+    fn terminal_buffer_is_the_value_not_the_name() {
+        // VTE: role "terminal", Text only (no EditableText, no Value).
+        assert_eq!(
+            promote("terminal", false, "", "$ echo hi\nhi\n$ "),
+            (Some("$ echo hi\nhi\n$ ".into()), String::new())
+        );
+        assert_eq!(
+            promote("terminal", false, "Terminal", "$ ls\n"),
+            (Some("$ ls\n".into()), "Terminal".into())
+        );
+    }
+
+    #[test]
+    fn non_editable_text_is_a_name_not_a_value() {
+        assert_eq!(
+            promote("label", false, "", "static"),
+            (None, "static".into())
+        );
+    }
+
+    #[test]
+    fn editable_entry_keeps_value_and_name_fallback() {
+        assert_eq!(
+            promote("text", true, "", "typed"),
+            (Some("typed".into()), "typed".into())
+        );
+        assert_eq!(
+            promote("password text", true, "Password", "secret"),
+            (None, "Password".into())
+        );
+    }
+
+    #[test]
+    fn unindexed_unnamed_terminal_keeps_its_buffer_as_name() {
+        assert_eq!(
+            terminal_display_name(true, false, String::new(), Some("out")),
+            "out"
+        );
+        assert_eq!(
+            terminal_display_name(true, true, String::new(), Some("out")),
+            ""
+        );
+        assert_eq!(
+            terminal_display_name(true, false, "Term".into(), Some("out")),
+            "Term"
+        );
+        assert_eq!(
+            terminal_display_name(false, false, String::new(), Some("v")),
+            ""
+        );
+    }
 }
 
 #[cfg(test)]
@@ -539,6 +695,8 @@ mod editable_text_value_tests {
     }
 }
 
+/// A node discovered during the pre-order walk, with its proxy retained so the
+/// per-index operations can act on it without re-walking the tree.
 struct Visited<'a> {
     depth: usize,
     role: String,
@@ -2134,8 +2292,9 @@ async fn collect_visited_bounded_opts<'a>(
                             .and_then(|r| r.ok())
                             .unwrap_or(0);
                         if count > 0 {
-                            let end = count.min(4096);
-                            if let Some(Ok(t)) = call(tp.get_text(0, end)).await {
+                            let (start, end) =
+                                text_read_range(count, is_terminal_role(&role_lower));
+                            if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
                                 text_content = t;
                             }
                         }
@@ -2155,21 +2314,18 @@ async fn collect_visited_bounded_opts<'a>(
             }
         }
 
-        // An editable text widget's typed content is its value, reported
-        // separately from its name (parity with macOS AXValue and the Windows
-        // ValuePattern). Without it a named entry ("Note") hides what it holds
-        // from `elements[].value` and `verify_state`.
-        // A password field's content is never surfaced.
-        let editable_text = has_editable && !role_lower.contains("password");
-        value = editable_text_value(editable_text, has_value, value, &text_content);
-
-        // Surface Text content as the display name when the widget has no
-        // name — for text widgets. A value control (GtkSpinButton implements
-        // AtkText with its formatted number) would otherwise be named after
-        // its own value, and four spin buttons then all read "0.0".
-        if name.trim().is_empty() && !text_content.trim().is_empty() && !has_value {
-            name = text_content;
-        }
+        // Text content becomes the value of an editable widget or terminal,
+        // and the display name of an unnamed text widget (see
+        // `promote_text_content`).
+        let terminal = is_terminal_role(&role_lower);
+        (value, name) = promote_text_content(
+            &role_lower,
+            has_editable,
+            has_value,
+            value,
+            text_content,
+            name,
+        );
 
         // AT-SPI `Description` for controls (one `Get` per actionable node,
         // never for passive containers/labels): Qt reports tooltips there.
@@ -2205,6 +2361,8 @@ async fn collect_visited_bounded_opts<'a>(
                 has_component,
                 enabled,
             );
+
+        name = terminal_display_name(terminal, indexable, name, value.as_deref());
 
         // Enqueue children (fetched above) before moving `acc` into `visited`.
         // Honor max_depth: skip enqueueing descendants whose logical depth
@@ -7460,7 +7618,7 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
-            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
                 _ => return Ok(None),
@@ -7482,7 +7640,9 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                         .await
                         .and_then(|r| r.ok())
                         .unwrap_or(0);
-                    if let Some(Ok(t)) = call(tp.get_text(0, count.min(4096))).await {
+                    let terminal = is_terminal_role(&role.to_ascii_lowercase());
+                    let (start, end) = text_read_range(count, terminal);
+                    if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
                         return Ok(Some(t));
                     }
                 }

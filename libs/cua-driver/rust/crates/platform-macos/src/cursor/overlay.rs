@@ -290,10 +290,17 @@ fn finite_position(pos: (f64, f64)) -> bool {
 
 fn cursor_may_paint(state: &RenderState) -> bool {
     state.core.cfg.enabled
-        && state.core.visible
-        && state.core.placed
-        && state.core.idle_alpha > 0.0
-        && finite_position(state.core.pos)
+        && ((state.core.visible
+            && state.core.placed
+            && state.core.idle_alpha > 0.0
+            && finite_position(state.core.pos))
+            || annotations_shown(state))
+}
+
+/// Whether the session's annotations are on screen. They paint whether or
+/// not its cursor is shown.
+fn annotations_shown(state: &RenderState) -> bool {
+    state.core.cfg.enabled && !state.core.annotations.is_empty()
 }
 
 /// Paint cursor art into a display tile at a global top-left origin.
@@ -358,6 +365,9 @@ fn cursor_paint_bounds<'a>(
     let scale = geometry.scale.max(1.0);
     for rs in cursors {
         let core = &rs.core;
+        if let Some([ax, ay, aw, ah]) = core.annotation_bounds() {
+            add([ax, ay, ax + aw, ay + ah]);
+        }
         if !finite_position(core.pos) || !core.is_revealed() || core.pinned_target_off_workspace {
             continue;
         }
@@ -1293,7 +1303,9 @@ fn render_loop(
                     let raise_unpinned = touched
                         .as_ref()
                         .and_then(|k| map.cursors.get(k))
-                        .is_some_and(cursor_is_externally_visible)
+                        .is_some_and(|rs| {
+                            cursor_is_externally_visible(rs) || annotations_shown(rs)
+                        })
                         && pinned.is_none();
                     let next_frame_tick_needed = map.needs_frame_tick();
                     let next_hover_poll_needed = map
@@ -2281,6 +2293,41 @@ mod tests {
         let core = &mut map.cursors.get_mut("sessA").unwrap().core;
         core.pinned_target_off_workspace = true;
         assert!(!cursor_is_externally_visible(&map.cursors["sessA"]));
+    }
+
+    #[test]
+    fn annotations_paint_and_count_as_overlay_pixels_while_the_cursor_is_hidden() {
+        let mut map = empty_map();
+        map.platform.win_w = 400.0;
+        map.platform.win_h = 300.0;
+        let state = map.cursors.get_mut("default").unwrap();
+        assert!(!cursor_may_paint(state));
+        state.apply_command(OverlayCommand::Annotate {
+            shapes: vec![cursor_overlay::AnnotationShape {
+                kind: cua_driver_contract::AnnotationShapeKind::Rect,
+                points: vec![(100.0, 50.0), (200.0, 150.0)],
+                rgba: [255, 0, 0, 255],
+                stroke_width: 4.0,
+            }],
+            ttl_ms: 0,
+        });
+        let state = &map.cursors["default"];
+        assert!(!cursor_is_externally_visible(state));
+        assert!(
+            cursor_may_paint(state),
+            "desktop captures must exclude the overlay while annotations show"
+        );
+        // The tile covers the shape plus its stroke pad (stroke / 2 + 2).
+        assert_eq!(paint_bounds(&map), Some([96.0, 46.0, 204.0, 154.0]));
+        let tile = paint_tile(&map).unwrap();
+        assert_eq!(tile.pixmap.pixel(54, 4).unwrap().alpha(), 255);
+
+        map.cursors
+            .get_mut("default")
+            .unwrap()
+            .apply_command(OverlayCommand::ClearAnnotations);
+        assert!(!cursor_may_paint(&map.cursors["default"]));
+        assert_eq!(paint_bounds(&map), None);
     }
 
     #[test]

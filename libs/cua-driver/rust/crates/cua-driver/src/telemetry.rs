@@ -620,6 +620,8 @@ impl AgentSessionState {
                 | "set_agent_cursor_theme"
                 | "set_agent_cursor_badge"
                 | "get_agent_cursor_state"
+                | "annotate"
+                | "clear_annotations"
         );
         self.used_recording |= matches!(
             tool_name,

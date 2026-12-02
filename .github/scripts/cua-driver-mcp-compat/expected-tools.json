@@ -1,11 +1,12 @@
 {
   "serverName": "cua-driver",
   "outputSchemaCountByPlatform": {
-    "darwin": 34,
-    "linux": 38,
-    "win32": 34
+    "darwin": 36,
+    "linux": 40,
+    "win32": 36
   },
   "baseTools": [
+    "annotate",
     "bring_to_front",
     "browser_click",
     "browser_dialog",
@@ -19,6 +20,7 @@
     "browser_type",
     "check_for_update",
     "check_permissions",
+    "clear_annotations",
     "click",
     "clipboard_read",
     "clipboard_write",

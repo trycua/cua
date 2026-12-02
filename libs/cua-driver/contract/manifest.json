@@ -8,6 +8,161 @@
   "transport": "mcp_stdio",
   "tools": [
     {
+      "name": "annotate",
+      "description": "Outline rectangles, ellipses or paths on screen to point something out to the user, on the session's overlay layer. Visual only; desktop screenshots treat them like the agent cursor.",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "capabilities": [
+        "agent_cursor.annotate"
+      ],
+      "annotations": {
+        "read_only": false,
+        "destructive": false,
+        "idempotent": false,
+        "open_world": false
+      },
+      "schema_mode": "canonical_runtime",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "description": "Public label of the session that owns the annotation. `end_session` removes it.",
+            "type": "string"
+          },
+          "shapes": {
+            "description": "Shapes to outline on the session's overlay. They take no input. Desktop screenshots\ntreat them like the agent cursor: kept out where the platform can, and otherwise\nreported in the capture's `agent_overlay_capture`.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "color": {
+                  "description": "Outline color as `#RRGGBB` or `#RRGGBBAA`. Omit to use the session's cursor color.",
+                  "type": "string"
+                },
+                "kind": {
+                  "description": "`rect` or `ellipse` take exactly two points, opposite corners of the bounding box;\n`path` takes two or more.",
+                  "enum": [
+                    "rect",
+                    "ellipse",
+                    "path"
+                  ],
+                  "type": "string"
+                },
+                "points": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "A global screen point, in the coordinates `move_cursor` takes without a target.",
+                    "properties": {
+                      "x": {
+                        "type": "number"
+                      },
+                      "y": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "stroke_width": {
+                  "description": "Outline width in screen points (default 3).",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "kind",
+                "points"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ttl_ms": {
+            "description": "How long the shapes stay, in milliseconds (default 3000). `0` keeps them until\n`clear_annotations` or `end_session`.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session",
+          "shapes"
+        ],
+        "type": "object"
+      },
+      "success_output_schema": {
+        "additionalProperties": true,
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "shapes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ttl_ms": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session",
+          "shapes",
+          "ttl_ms"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "clear_annotations",
+      "description": "Remove every annotation a session drew with annotate.",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "capabilities": [
+        "agent_cursor.annotate"
+      ],
+      "annotations": {
+        "read_only": false,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false
+      },
+      "schema_mode": "canonical_runtime",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "description": "Public label of the session whose annotations to remove.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "type": "object"
+      },
+      "success_output_schema": {
+        "additionalProperties": true,
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "type": "object"
+      }
+    },
+    {
       "name": "click",
       "description": "Click coordinates or a snapshot-bound element with an explicit target and delivery mode.",
       "platforms": [

@@ -12,6 +12,7 @@
 //! - `SurfaceFit` — keeps each platform's overlay surface fitted to the live
 //!   display geometry, so screen-coordinate cursors stay on the pointer
 
+pub mod annotations;
 pub mod badge_glyphs;
 pub mod badge_mode;
 pub mod capture_exclusion;
@@ -32,6 +33,7 @@ pub mod trajectory;
 pub use cua_cursor_motion::dubins as path_planner;
 pub mod z_order;
 
+pub use annotations::{AnnotationLayer, AnnotationShape};
 pub use badge_glyphs::{BadgeChip, BadgeGlyph};
 pub use badge_mode::BadgeMode;
 pub use cursor_options::{CursorOptions, RotateMode};
@@ -418,6 +420,14 @@ pub enum OverlayCommand {
     /// Keys of a combo the agent is pressing (such as `["cmd", "c"]`). The
     /// minimal badge shows it briefly; other badge modes ignore it.
     ShowKeyCombo(Vec<String>),
+    /// Add highlight shapes to this session's overlay layer for `ttl_ms`
+    /// (`0` keeps them until cleared). See [`annotations`].
+    Annotate {
+        shapes: Vec<AnnotationShape>,
+        ttl_ms: u64,
+    },
+    /// Remove every annotation this session drew.
+    ClearAnnotations,
     /// Retired: the cursor draws no action marks, so no platform paints a
     /// focus highlight any more and this command is ignored. The variant stays
     /// so existing senders and platform matches keep compiling.

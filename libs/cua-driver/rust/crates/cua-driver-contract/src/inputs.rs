@@ -568,6 +568,73 @@ impl ToolInput for SetAgentCursorBadgeInput {
     const TOOL_NAME: &'static str = "set_agent_cursor_badge";
 }
 
+/// The outline an `annotate` shape draws: `rect` outlines a rectangle and `ellipse` the
+/// ellipse inscribed in it, both from two opposite corners; `path` is an open polyline.
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash, uniffi::Enum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationShapeKind {
+    Rect,
+    Ellipse,
+    Path,
+}
+
+/// A global screen point, in the coordinates `move_cursor` takes without a target.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct AnnotationPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct AnnotationShapeInput {
+    /// `rect` or `ellipse` take exactly two points, opposite corners of the bounding box;
+    /// `path` takes two or more.
+    pub kind: AnnotationShapeKind,
+    pub points: Vec<AnnotationPoint>,
+    /// Outline color as `#RRGGBB` or `#RRGGBBAA`. Omit to use the session's cursor color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "string_schema")]
+    pub color: Option<String>,
+    /// Outline width in screen points (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "number_schema")]
+    pub stroke_width: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct AnnotateInput {
+    /// Public label of the session that owns the annotation. `end_session` removes it.
+    pub session: String,
+    /// Shapes to outline on the session's overlay. They take no input. Desktop screenshots
+    /// treat them like the agent cursor: kept out where the platform can, and otherwise
+    /// reported in the capture's `agent_overlay_capture`.
+    pub shapes: Vec<AnnotationShapeInput>,
+    /// How long the shapes stay, in milliseconds (default 3000). `0` keeps them until
+    /// `clear_annotations` or `end_session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+}
+
+impl ToolInput for AnnotateInput {
+    const TOOL_NAME: &'static str = "annotate";
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct ClearAnnotationsInput {
+    /// Public label of the session whose annotations to remove.
+    pub session: String,
+}
+
+impl ToolInput for ClearAnnotationsInput {
+    const TOOL_NAME: &'static str = "clear_annotations";
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct GetAgentCursorStateInput {

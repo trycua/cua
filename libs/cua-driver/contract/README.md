@@ -72,6 +72,8 @@ generated SDKs:
 - `set_agent_cursor_theme`
 - `set_agent_cursor_badge`
 - `get_agent_cursor_state`
+- `annotate`
+- `clear_annotations`
 
 Cursor artwork is selected by installed theme ID. Theme installation and
 dotLottie compilation are intentionally local CLI operations, not SDK or MCP

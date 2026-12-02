@@ -1619,6 +1619,347 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionNextCall.write(value.next_call, buf)
         _UniffiFfiConverterOptionalString.write(value.fast_path, buf)
 
+
+
+
+
+
+class AnnotationShapeKind(enum.Enum):
+    """
+    The outline an `annotate` shape draws: `rect` outlines a rectangle and `ellipse` the
+    ellipse inscribed in it, both from two opposite corners; `path` is an open polyline.
+"""
+
+    RECT = 0
+
+    ELLIPSE = 1
+
+    PATH = 2
+
+
+
+class _UniffiFfiConverterTypeAnnotationShapeKind(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return AnnotationShapeKind.RECT
+        if variant == 2:
+            return AnnotationShapeKind.ELLIPSE
+        if variant == 3:
+            return AnnotationShapeKind.PATH
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == AnnotationShapeKind.RECT:
+            return
+        if value == AnnotationShapeKind.ELLIPSE:
+            return
+        if value == AnnotationShapeKind.PATH:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == AnnotationShapeKind.RECT:
+            buf.write_i32(1)
+        if value == AnnotationShapeKind.ELLIPSE:
+            buf.write_i32(2)
+        if value == AnnotationShapeKind.PATH:
+            buf.write_i32(3)
+
+
+
+class _UniffiFfiConverterFloat64(_UniffiConverterPrimitiveFloat):
+    @staticmethod
+    def read(buf):
+        return buf.read_double()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_double(value)
+
+@dataclass
+class AnnotationPoint:
+    """
+    A global screen point, in the coordinates `move_cursor` takes without a target.
+"""
+    def __init__(self, *, x:float, y:float):
+        self.x = x
+        self.y = y
+
+
+
+
+    def __str__(self):
+        return "AnnotationPoint(x={}, y={})".format(self.x, self.y)
+    def __eq__(self, other):
+        if self.x != other.x:
+            return False
+        if self.y != other.y:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeAnnotationPoint(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return AnnotationPoint(
+            x=_UniffiFfiConverterFloat64.read(buf),
+            y=_UniffiFfiConverterFloat64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterFloat64.check_lower(value.x)
+        _UniffiFfiConverterFloat64.check_lower(value.y)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterFloat64.write(value.x, buf)
+        _UniffiFfiConverterFloat64.write(value.y, buf)
+
+class _UniffiFfiConverterSequenceTypeAnnotationPoint(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypeAnnotationPoint.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypeAnnotationPoint.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypeAnnotationPoint.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterOptionalFloat64(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterFloat64.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterFloat64.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterFloat64.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class AnnotationShapeInput:
+    def __init__(self, *, kind:AnnotationShapeKind, points:typing.List[AnnotationPoint], color:typing.Optional[str], stroke_width:typing.Optional[float]):
+        self.kind = kind
+        self.points = points
+        self.color = color
+        self.stroke_width = stroke_width
+
+
+
+
+    def __str__(self):
+        return "AnnotationShapeInput(kind={}, points={}, color={}, stroke_width={})".format(self.kind, self.points, self.color, self.stroke_width)
+    def __eq__(self, other):
+        if self.kind != other.kind:
+            return False
+        if self.points != other.points:
+            return False
+        if self.color != other.color:
+            return False
+        if self.stroke_width != other.stroke_width:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeAnnotationShapeInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return AnnotationShapeInput(
+            kind=_UniffiFfiConverterTypeAnnotationShapeKind.read(buf),
+            points=_UniffiFfiConverterSequenceTypeAnnotationPoint.read(buf),
+            color=_UniffiFfiConverterOptionalString.read(buf),
+            stroke_width=_UniffiFfiConverterOptionalFloat64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeAnnotationShapeKind.check_lower(value.kind)
+        _UniffiFfiConverterSequenceTypeAnnotationPoint.check_lower(value.points)
+        _UniffiFfiConverterOptionalString.check_lower(value.color)
+        _UniffiFfiConverterOptionalFloat64.check_lower(value.stroke_width)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeAnnotationShapeKind.write(value.kind, buf)
+        _UniffiFfiConverterSequenceTypeAnnotationPoint.write(value.points, buf)
+        _UniffiFfiConverterOptionalString.write(value.color, buf)
+        _UniffiFfiConverterOptionalFloat64.write(value.stroke_width, buf)
+
+class _UniffiFfiConverterSequenceTypeAnnotationShapeInput(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypeAnnotationShapeInput.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypeAnnotationShapeInput.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypeAnnotationShapeInput.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "u64"
+    VALUE_MIN = 0
+    VALUE_MAX = 2**64
+
+    @staticmethod
+    def read(buf):
+        return buf.read_u64()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_u64(value)
+
+class _UniffiFfiConverterOptionalUInt64(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterUInt64.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterUInt64.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterUInt64.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class AnnotateInput:
+    def __init__(self, *, session:str, shapes:typing.List[AnnotationShapeInput], ttl_ms:typing.Optional[int]):
+        self.session = session
+        self.shapes = shapes
+        self.ttl_ms = ttl_ms
+
+
+
+
+    def __str__(self):
+        return "AnnotateInput(session={}, shapes={}, ttl_ms={})".format(self.session, self.shapes, self.ttl_ms)
+    def __eq__(self, other):
+        if self.session != other.session:
+            return False
+        if self.shapes != other.shapes:
+            return False
+        if self.ttl_ms != other.ttl_ms:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeAnnotateInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return AnnotateInput(
+            session=_UniffiFfiConverterString.read(buf),
+            shapes=_UniffiFfiConverterSequenceTypeAnnotationShapeInput.read(buf),
+            ttl_ms=_UniffiFfiConverterOptionalUInt64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.session)
+        _UniffiFfiConverterSequenceTypeAnnotationShapeInput.check_lower(value.shapes)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.ttl_ms)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.session, buf)
+        _UniffiFfiConverterSequenceTypeAnnotationShapeInput.write(value.shapes, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.ttl_ms, buf)
+
+@dataclass
+class AnnotateOutput:
+    def __init__(self, *, session:str, shapes:int, ttl_ms:int):
+        self.session = session
+        self.shapes = shapes
+        self.ttl_ms = ttl_ms
+
+
+
+
+    def __str__(self):
+        return "AnnotateOutput(session={}, shapes={}, ttl_ms={})".format(self.session, self.shapes, self.ttl_ms)
+    def __eq__(self, other):
+        if self.session != other.session:
+            return False
+        if self.shapes != other.shapes:
+            return False
+        if self.ttl_ms != other.ttl_ms:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeAnnotateOutput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return AnnotateOutput(
+            session=_UniffiFfiConverterString.read(buf),
+            shapes=_UniffiFfiConverterUInt32.read(buf),
+            ttl_ms=_UniffiFfiConverterUInt64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.session)
+        _UniffiFfiConverterUInt32.check_lower(value.shapes)
+        _UniffiFfiConverterUInt64.check_lower(value.ttl_ms)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.session, buf)
+        _UniffiFfiConverterUInt32.write(value.shapes, buf)
+        _UniffiFfiConverterUInt64.write(value.ttl_ms, buf)
+
 class _UniffiFfiConverterBoolean:
     @classmethod
     def check_lower(cls, value):
@@ -1712,40 +2053,6 @@ class _UniffiFfiConverterTypeAppInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.kind, buf)
         _UniffiFfiConverterOptionalString.write(value.last_used, buf)
 
-class _UniffiFfiConverterFloat64(_UniffiConverterPrimitiveFloat):
-    @staticmethod
-    def read(buf):
-        return buf.read_double()
-
-    @staticmethod
-    def write(value, buf):
-        buf.write_double(value)
-
-class _UniffiFfiConverterOptionalFloat64(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterFloat64.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterFloat64.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterFloat64.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
 @dataclass
 class BoundsExpectation:
     def __init__(self, *, x:float, y:float, width:float, height:float, tolerance_px:typing.Optional[float]):
@@ -1800,18 +2107,65 @@ class _UniffiFfiConverterTypeBoundsExpectation(_UniffiConverterRustBuffer):
         _UniffiFfiConverterFloat64.write(value.height, buf)
         _UniffiFfiConverterOptionalFloat64.write(value.tolerance_px, buf)
 
-class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
-    CLASS_NAME = "u64"
-    VALUE_MIN = 0
-    VALUE_MAX = 2**64
+@dataclass
+class ClearAnnotationsInput:
+    def __init__(self, *, session:str):
+        self.session = session
 
+
+
+
+    def __str__(self):
+        return "ClearAnnotationsInput(session={})".format(self.session)
+    def __eq__(self, other):
+        if self.session != other.session:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeClearAnnotationsInput(_UniffiConverterRustBuffer):
     @staticmethod
     def read(buf):
-        return buf.read_u64()
+        return ClearAnnotationsInput(
+            session=_UniffiFfiConverterString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.session)
 
     @staticmethod
     def write(value, buf):
-        buf.write_u64(value)
+        _UniffiFfiConverterString.write(value.session, buf)
+
+@dataclass
+class ClearAnnotationsOutput:
+    def __init__(self, *, session:str):
+        self.session = session
+
+
+
+
+    def __str__(self):
+        return "ClearAnnotationsOutput(session={})".format(self.session)
+    def __eq__(self, other):
+        if self.session != other.session:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeClearAnnotationsOutput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ClearAnnotationsOutput(
+            session=_UniffiFfiConverterString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.session)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.session, buf)
 
 
 
@@ -3677,31 +4031,6 @@ class _UniffiFfiConverterOptionalTypeDesktopScope(_UniffiConverterRustBuffer):
             return None
         elif flag == 1:
             return _UniffiFfiConverterTypeDesktopScope.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-class _UniffiFfiConverterOptionalUInt64(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterUInt64.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterUInt64.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterUInt64.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
@@ -9004,6 +9333,7 @@ __all__ = [
     "ActionEvidenceKind",
     "ActionEffect",
     "ActionRoute",
+    "AnnotationShapeKind",
     "ActionTarget",
     "ClickPosition",
     "InputDeliveryMode",
@@ -9034,8 +9364,14 @@ __all__ = [
     "ActionEvidence",
     "ActionNextCall",
     "ActionResult",
+    "AnnotationPoint",
+    "AnnotationShapeInput",
+    "AnnotateInput",
+    "AnnotateOutput",
     "AppInfo",
     "BoundsExpectation",
+    "ClearAnnotationsInput",
+    "ClearAnnotationsOutput",
     "ClickInput",
     "ClipboardReadInput",
     "ClipboardReadOutput",

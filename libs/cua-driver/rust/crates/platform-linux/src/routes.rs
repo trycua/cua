@@ -348,6 +348,12 @@ pub(crate) struct LinuxRoutes {
 }
 
 impl LinuxRoutes {
+    /// The overlay routes this desktop tries, in order.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn overlay_routes(&self) -> &[OverlayRoute] {
+        &self.overlay
+    }
+
     pub(crate) fn new(desktop: Desktop) -> Self {
         Self {
             display_capture: display_routes(desktop),

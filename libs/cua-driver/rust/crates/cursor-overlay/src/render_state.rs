@@ -208,6 +208,9 @@ pub struct RenderStateCore {
     /// trail). Platforms clear it where they cannot, such as X11 without a
     /// compositing manager.
     pub effects_capable: bool,
+    /// Highlight shapes this session drew with `annotate`. They paint
+    /// whether or not the cursor itself is shown.
+    pub annotations: crate::AnnotationLayer,
 }
 
 impl RenderStateCore {
@@ -271,6 +274,7 @@ impl RenderStateCore {
             minimal_name_presence: 0.0,
             key_chip: None,
             effects_capable: true,
+            annotations: crate::AnnotationLayer::default(),
         }
     }
 
@@ -540,6 +544,20 @@ impl RenderStateCore {
             || self.session_badge_needs_frame_tick()
             || self.has_resting_motion()
             || self.idle_fade_in_progress()
+            || self.annotations.needs_frame_tick()
+    }
+
+    /// Whether the next paint draws anything: the revealed cursor (on the
+    /// current workspace) or an annotation. Platforms that skip, shape or
+    /// exclude the overlay surface by what it paints use this.
+    pub fn paints_pixels(&self) -> bool {
+        (self.is_revealed() && !self.pinned_target_off_workspace) || !self.annotations.is_empty()
+    }
+
+    /// Screen bounds `[x, y, width, height]` of this session's annotations,
+    /// for platforms that repaint only a damaged region.
+    pub fn annotation_bounds(&self) -> Option<[f64; 4]> {
+        self.annotations.bounds()
     }
 
     /// Time until the idle fade starts for a placed, visible, settled cursor,
@@ -832,6 +850,7 @@ impl RenderStateCore {
         }
 
         self.tick_idle(dt);
+        self.annotations.tick(dt);
 
         fire_arrival
     }
@@ -1169,6 +1188,11 @@ impl RenderStateCore {
                 }
                 true
             }
+            OverlayCommand::Annotate { shapes, ttl_ms } => {
+                self.annotations.add(shapes, ttl_ms);
+                true
+            }
+            OverlayCommand::ClearAnnotations => self.annotations.clear(),
             OverlayCommand::ShowFocusRect(_) => false, // caller-specific
         }
     }
@@ -1459,6 +1483,9 @@ pub fn paint_cursor_with_badge(
     backing_scale: f32,
     show_badge: bool,
 ) {
+    // Annotations sit under the cursor and paint even while it is hidden.
+    core.annotations
+        .paint(pm, origin_x, origin_y, backing_scale);
     if !core.is_revealed() || core.pinned_target_off_workspace {
         return;
     }

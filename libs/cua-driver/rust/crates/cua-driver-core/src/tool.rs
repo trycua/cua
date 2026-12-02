@@ -961,7 +961,7 @@ fn deprecated_name_note(old: &str, new: &str) -> String {
 ///   `session.capture_scope.escalate` compatibility tokens
 /// - `agent_cursor.move`, `agent_cursor.set_enabled`,
 ///   `agent_cursor.set_motion`, `agent_cursor.set_theme`,
-///   `agent_cursor.set_badge`, `agent_cursor.state`
+///   `agent_cursor.set_badge`, `agent_cursor.state`, `agent_cursor.annotate`
 /// - `recording.start`, `recording.stop`, `recording.state`,
 ///   `recording.replay`, `recording.install_dependency`
 /// - `page.action`
@@ -1083,6 +1083,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "set_agent_cursor_motion" => &["agent_cursor.set_motion"],
         "set_agent_cursor_theme" => &["agent_cursor.set_theme"],
         "set_agent_cursor_badge" => &["agent_cursor.set_badge"],
+        "annotate" | "clear_annotations" => &["agent_cursor.annotate"],
         "get_agent_cursor_state" => &["agent_cursor.state"],
 
         // ── recording / replay ───────────────────────────────────────
@@ -8832,6 +8833,8 @@ mod capability_tests {
         "set_agent_cursor_theme",
         "set_agent_cursor_badge",
         "get_agent_cursor_state",
+        "annotate",
+        "clear_annotations",
         // recording / replay
         "start_recording",
         "stop_recording",
@@ -8930,6 +8933,7 @@ mod capability_tests {
         "agent_cursor.set_theme",
         "agent_cursor.set_badge",
         "agent_cursor.state",
+        "agent_cursor.annotate",
         // recording
         "recording.start",
         "recording.stop",

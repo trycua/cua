@@ -195,6 +195,76 @@ impl Tool for SetAgentCursorBadgeTool {
     }
 }
 
+// ── annotate / clear_annotations ─────────────────────────────────────────────
+
+/// Refuse when this desktop's overlay cannot draw annotations, naming why.
+fn annotations_unavailable() -> Option<ToolResult> {
+    let reason = crate::overlay::annotations_unsupported_reason()?;
+    let message = format!("Annotations cannot be shown on this desktop: {reason}.");
+    Some(ToolResult::error(message.clone()).with_structured(json!({
+        "status": "refused",
+        "refusal": {
+            "code": "facility_unavailable",
+            "facility": "linux_annotation_overlay",
+            "message": message,
+        }
+    })))
+}
+
+pub struct AnnotateTool;
+
+static ANNOTATE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+#[async_trait]
+impl Tool for AnnotateTool {
+    fn def(&self) -> &ToolDef {
+        ANNOTATE_DEF.get_or_init(|| canonical_cursor_def("annotate"))
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let input = match cua_driver_core::tool_args::parse_typed_projection::<
+            cua_driver_contract::AnnotateInput,
+        >("annotate", &args)
+        {
+            Ok(input) => input,
+            Err(refusal) => return refusal,
+        };
+        if let Some(refusal) = annotations_unavailable() {
+            return refusal;
+        }
+        let session = resolve_cursor_key(&args);
+        let (command, output) =
+            match cursor_overlay::annotations::annotate_command(&input, &session) {
+                Ok(resolved) => resolved,
+                Err(error) => return ToolResult::error(error),
+            };
+        crate::overlay::send_command_for(session, command);
+        ToolResult::text(cursor_overlay::annotations::annotate_summary(&output))
+            .with_structured(serde_json::to_value(&output).expect("annotate output serializes"))
+    }
+}
+
+pub struct ClearAnnotationsTool;
+
+static CLEAR_ANNOTATIONS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+#[async_trait]
+impl Tool for ClearAnnotationsTool {
+    fn def(&self) -> &ToolDef {
+        CLEAR_ANNOTATIONS_DEF.get_or_init(|| canonical_cursor_def("clear_annotations"))
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let session = resolve_cursor_key(&args);
+        crate::overlay::send_command_for(
+            session.clone(),
+            cursor_overlay::OverlayCommand::ClearAnnotations,
+        );
+        ToolResult::text(format!("Cleared the annotations of session '{session}'."))
+            .with_structured(json!({ "session": session }))
+    }
+}
+
 pub struct GetAgentCursorStateV2Tool {
     pub(crate) state: Arc<ToolState>,
 }

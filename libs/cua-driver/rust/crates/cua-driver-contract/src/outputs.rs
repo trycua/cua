@@ -392,6 +392,24 @@ pub struct SetAgentCursorBadgeOutput {
 
 impl ToolOutput for SetAgentCursorBadgeOutput {}
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct AnnotateOutput {
+    pub session: String,
+    /// Number of shapes drawn.
+    pub shapes: u32,
+    /// How long they stay, in milliseconds; `0` until cleared.
+    pub ttl_ms: u64,
+}
+
+impl ToolOutput for AnnotateOutput {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct ClearAnnotationsOutput {
+    pub session: String,
+}
+
+impl ToolOutput for ClearAnnotationsOutput {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct GetAgentCursorStateOutput {
     pub session: String,

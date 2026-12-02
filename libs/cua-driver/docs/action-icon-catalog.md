@@ -189,6 +189,8 @@ distinct resolved action IDs.
 | `set_agent_cursor_theme`   | `agent_cursor.set_theme`                              |
 | `set_agent_cursor_badge`   | `agent_cursor.set_badge`                              |
 | `get_agent_cursor_state`   | `agent_cursor.inspect`                                |
+| `annotate`                 | `agent_cursor.annotate`                               |
+| `clear_annotations`        | `agent_cursor.annotate`                               |
 | `check_permissions`        | `permissions.inspect`, `permissions.request`          |
 | `health_report`            | `system.health.inspect`                               |
 | `get_config`               | `config.inspect`                                      |

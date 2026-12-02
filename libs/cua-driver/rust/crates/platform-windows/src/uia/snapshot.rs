@@ -15,6 +15,7 @@ pub struct RetainedElement {
     pub center: (i32, i32),
     pub rect: Option<(i32, i32, i32, i32)>,
     pub msaa_role: Option<i32>,
+    pub in_web_content: bool,
     pub read_while_minimized: bool,
 }
 
@@ -31,6 +32,7 @@ impl RetainedElement {
             center,
             rect: None,
             msaa_role: None,
+            in_web_content: false,
             read_while_minimized,
         }
     }
@@ -53,6 +55,80 @@ impl RetainedElement {
         let result = unsafe { element.SetFocus() };
         std::mem::forget(element);
         result.map_err(|e| anyhow::anyhow!("UIA SetFocus failed: {e}"))
+    }
+
+    /// Read the admitted element's own HWND without asking its provider to focus.
+    /// Windowless UIA elements have no native keyboard message target.
+    pub fn native_window_handle(&self) -> Option<u64> {
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
+        }
+        let element = unsafe { IUIAutomationElement::from_raw(self.ptr as *mut _) };
+        let hwnd = unsafe { element.CurrentNativeWindowHandle() }
+            .ok()
+            .map(|handle| handle.0 as usize as u64)
+            .filter(|handle| *handle != 0);
+        std::mem::forget(element);
+        hwnd
+    }
+
+    /// The admitted element's own HWND or, for a windowless UIA element, the
+    /// HWND of its nearest raw-view ancestor that has one.
+    pub fn nearest_native_window_handle(&self) -> Option<u64> {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_MULTITHREADED,
+        };
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
+        }
+        let handle_of = |element: &IUIAutomationElement| {
+            unsafe { element.CurrentNativeWindowHandle() }
+                .ok()
+                .map(|handle| handle.0 as usize as u64)
+                .filter(|handle| *handle != 0)
+        };
+        let element = unsafe { IUIAutomationElement::from_raw(self.ptr as *mut _) };
+        let hwnd = handle_of(&element).or_else(|| {
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            // Every COM interface below drops inside this closure, before
+            // CoUninitialize.
+            let hwnd = (|| {
+                let automation: IUIAutomation =
+                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+                let walker = unsafe { automation.RawViewWalker() }.ok()?;
+                let mut current = unsafe { walker.GetParentElement(&element) }.ok()?;
+                for _ in 0..64 {
+                    if let Some(hwnd) = handle_of(&current) {
+                        return Some(hwnd);
+                    }
+                    current = unsafe { walker.GetParentElement(&current) }.ok()?;
+                }
+                None
+            })();
+            if com.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+            hwnd
+        });
+        std::mem::forget(element);
+        hwnd
+    }
+
+    /// The element's live `IsEnabled`. `None` for an MSAA element or when UIA
+    /// cannot read it.
+    pub fn element_is_enabled(&self) -> Option<bool> {
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
+        }
+        let element = std::mem::ManuallyDrop::new(unsafe {
+            IUIAutomationElement::from_raw(self.ptr as *mut _)
+        });
+        unsafe { element.CurrentIsEnabled() }
+            .ok()
+            .map(|value| value.as_bool())
     }
 
     pub fn element_has_keyboard_focus(&self) -> Option<bool> {
@@ -94,6 +170,7 @@ impl Clone for RetainedElement {
             center: self.center,
             rect: self.rect,
             msaa_role: self.msaa_role,
+            in_web_content: self.in_web_content,
             read_while_minimized: self.read_while_minimized,
         }
     }
@@ -123,21 +200,29 @@ pub struct UiaSnapshot {
 }
 
 impl UiaSnapshot {
-    pub fn from_nodes(nodes: &[UiaNode], kind: SnapshotKind) -> Self {
-        Self {
-            elements: nodes
-                .iter()
-                .filter(|node| node.element_index.is_some())
-                .map(|node| RetainedElement {
-                    ptr: node.element_ptr,
-                    kind,
-                    center: (node.center_x, node.center_y),
-                    rect: node.rect,
-                    msaa_role: node.msaa_role,
-                    read_while_minimized: false,
-                })
-                .collect(),
+    /// Take every walker reference out of `nodes`. Indexed nodes become the
+    /// snapshot's elements; the rest (content-only rows) are released here.
+    /// Each `element_ptr` is zeroed, so the nodes no longer own anything.
+    pub fn from_nodes(nodes: &mut [UiaNode], kind: SnapshotKind) -> Self {
+        let mut elements = Vec::new();
+        for node in nodes.iter_mut() {
+            let ptr = std::mem::take(&mut node.element_ptr);
+            let element = RetainedElement {
+                ptr,
+                kind,
+                center: (node.center_x, node.center_y),
+                rect: node.rect,
+                msaa_role: node.msaa_role,
+                in_web_content: node.in_web_content,
+                read_while_minimized: false,
+            };
+            if node.element_index.is_some() {
+                elements.push(element);
+            } else {
+                drop(element);
+            }
         }
+        Self { elements }
     }
 
     pub fn with_read_while_minimized(mut self, minimized: bool) -> Self {

@@ -49,7 +49,8 @@ pub struct ForegroundPolicy {
     /// `double_click`, `scroll` and `drag`.
     pub gesture: RestoreMode,
     /// `right_click` and `set_value`, whose input opens a menu or popup that
-    /// giving focus back would close.
+    /// giving focus back would close. The X11 restore detects that popup and
+    /// keeps the target focused; the Wayland adapters cannot.
     pub menu: RestoreMode,
     /// The browser setup and consent flows, which act for the driver rather
     /// than the agent.
@@ -71,10 +72,19 @@ pub fn foreground_policy(desktop: Desktop) -> ForegroundPolicy {
             menu: Leave,
             setup: Restore,
         },
-        // On X11 a key or click that opens a menu still leaves it open: the
-        // restore sees the menu's popup and keeps the target focused. The
-        // Wayland adapters do not detect one and give the focus back.
-        Desktop::X11 | Desktop::XWayland(_) | Desktop::Wayland(_) => ForegroundPolicy {
+        // On X11 every foreground action gives the active window back. Input
+        // that opens a menu still leaves it open: the restore sees the menu's
+        // popup and keeps the target focused.
+        Desktop::X11 | Desktop::XWayland(_) => ForegroundPolicy {
+            typing: Restore,
+            key: Restore,
+            click: Restore,
+            gesture: Restore,
+            menu: Restore,
+            setup: Restore,
+        },
+        // The Wayland adapters do not detect a menu and would close it.
+        Desktop::Wayland(_) => ForegroundPolicy {
             typing: Restore,
             key: Restore,
             click: Restore,
@@ -158,8 +168,33 @@ pub fn with_target_foreground<T>(
             },
         );
     }
+    if crate::wayland::is_kwin_window(window_id) {
+        use crate::wayland::{kwin_capture, kwin_gate};
+        crate::wayland::refuse_kwin_input(window_id)?;
+        // Activation runs inside the input gate, so focus confirmed for the
+        // target stays bound to it: input that would reach another window if
+        // focus moves again is held back and fails the call.
+        return transaction(
+            &mut (),
+            |()| {
+                Ok(Some(
+                    kwin_gate::active_window()?.filter(|prior| *prior != window_id),
+                ))
+            },
+            |(), _| Ok(()),
+            || {
+                kwin_gate::gated(window_id, || {
+                    kwin_gate::activate_for_input(window_id, Some(pid))?;
+                    body()
+                })
+            },
+            |(), prior, _cleanup| prior.map_or(Ok(()), |prior| kwin_capture::activate(prior, None)),
+        );
+    }
     if kwin_helper::trusted_window_for_id(pid, window_id).is_some() {
-        policy::delivery(&facts::Fact::Known(kwin_helper::available()))?;
+        // A helper token has no activation route; KWin input goes through the
+        // window handles of the KWin capture adapter above.
+        policy::delivery(&facts::Fact::Known(false))?;
     }
     if shell_helper::trusted_window_for_id(pid, window_id).is_some() {
         return transaction(
@@ -446,17 +481,29 @@ mod tests {
     }
 
     #[test]
-    fn every_desktop_restores_all_but_menus_and_gestures_off_niri() {
+    fn x11_restores_every_action_and_wayland_all_but_menus_and_gestures_off_niri() {
         let compositors = [
             Compositor::Injected,
             Compositor::Hyprland,
             Compositor::Niri,
             Compositor::Other,
         ];
-        let desktops = std::iter::once(Desktop::X11)
-            .chain(compositors.map(Desktop::XWayland))
-            .chain(compositors.map(Desktop::Wayland));
-        for desktop in desktops {
+        let x11 = std::iter::once(Desktop::X11).chain(compositors.map(Desktop::XWayland));
+        for desktop in x11 {
+            let policy = foreground_policy(desktop);
+            let modes = [
+                policy.typing,
+                policy.key,
+                policy.click,
+                policy.gesture,
+                policy.menu,
+                policy.setup,
+            ];
+            for mode in modes {
+                assert_eq!(mode, RestoreMode::RestorePrevious, "{desktop:?}");
+            }
+        }
+        for desktop in compositors.map(Desktop::Wayland) {
             let policy = foreground_policy(desktop);
             for restored in [policy.typing, policy.key, policy.click, policy.setup] {
                 assert_eq!(restored, RestoreMode::RestorePrevious, "{desktop:?}");

@@ -46,7 +46,6 @@ with `set_config`:
 
 | Key | What it adds |
 | --- | --- |
-| `cursor.marks` | Action marks: a small cue next to the arrow while the agent observes, clicks, types, presses keys, scrolls, drags, manages apps, moves files, records, or makes system calls. Moves and clicks show the navigate and click marks. On macOS, a clicked element also gets a brief focus box. |
 | `cursor.float` | On by default. A slow sway, bob and slight tilt on a four-second loop, at rest (until the idle fade hides it) and while travelling. It is exactly zero for every click, drag start, drop, scroll and typing focus. |
 | `cursor.halo` | On by default. The soft glow behind the arrow body, in the cursor's color. |
 | `cursor.rotate` | `heading` by default: the tip points along the path. `lean`: the arrow tilts toward where it is going, at most 30° (15° while dragging). `off`: always upright. Both skip hops under 40 pt and are upright again before the cursor arrives, so clicks, typing and scrolling are always upright. `on` means `heading`. |
@@ -55,10 +54,14 @@ with `set_config`:
 | `cursor.motion.effects.squish` | The pointer shrinks briefly on each click and springs back. |
 
 The motion effects can also be set per session with `set_agent_cursor_motion`
-(see below). Every semantic mark inherits the float when both are on, so the
-pointer and mark move as one visual unit. Reduced-motion mode removes the
-float, rotation, and every motion effect (the halo stays), and keeps marks on their still frame.
-With `cursor.marks` off, custom themes also paint only their `idle` animation.
+(see below). Reduced-motion mode removes the float, rotation, and every
+motion effect (the halo stays).
+
+The cursor never draws action marks. Whatever the agent does (click, type,
+press keys, scroll, drag, open a menu), it stays the plain arrow, and custom
+themes paint only their `idle` animation. The old `cursor.marks` setting is
+retired: it is still accepted so existing configs and callers keep working,
+but it does nothing.
 
 The badge below the pointer follows the `cursor.badges` setting, which applies
 to every cursor at once:
@@ -92,6 +95,16 @@ The delivery chip comes first and is filled; the target chip comes second and
 is outlined. Chips stay visible for the active action and fade over 400
 milliseconds when it ends. They do not reveal a session name that has already
 faded. An unlabeled session gets a compact marker-and-chips badge.
+
+A session can hide its name without renaming itself or hiding the cursor:
+`set_agent_cursor_badge` with `show_session_label: false`, or
+`start_session` with `cursor_badge: {"show_session_label": false}` to hide it
+before the cursor first shows. The name then never appears, on reveal, on hover
+or next to other cursors, in any badge mode; the delivery and target chips
+still show on their own. `true` shows it again with a fresh reveal. The setting
+belongs to the session: other sessions keep theirs, a repeated `start_session`
+without `cursor_badge` keeps it, and ending the session drops it.
+`get_agent_cursor_state` reports it as `badge.show_session_label`.
 
 The badge and its context glyphs are not part of the dotLottie theme artifact,
 so custom theme authors do not need to provide badge artwork or a font. Cua
@@ -133,7 +146,9 @@ cursor tip was last placed on.
 Keyboard actions place a named session's cursor before the input.
 `press_key`, `hotkey`, and `type_text` put it on the targeted element, else
 at its last position, else at the target window's centre, so a session whose
-first action is a keyboard action shows its cursor on that window. Anonymous
+first action is a keyboard action shows its cursor on that window. A
+desktop-scope call (no `pid` or `window_id`) uses the frontmost window, and
+the hardware pointer's position when no window geometry is available. Anonymous
 calls keep their existing cursor behavior.
 
 `set_agent_cursor_motion` changes how the cursor moves and when it hides. It
@@ -154,12 +169,13 @@ The default theme fill is derived from the declared `session` id. There is no
 separate fill-color tool argument. Installed custom themes keep the colors
 compiled into their own artwork.
 
-The same four typed operations are available on `CuaDriver` and
+The same five typed operations are available on `CuaDriver` and
 `CuaDriverSession` in the Python and TypeScript SDKs:
 
 - `set_agent_cursor_enabled`
 - `set_agent_cursor_motion`
 - `set_agent_cursor_theme`
+- `set_agent_cursor_badge`
 - `get_agent_cursor_state`
 
 `StartSessionInput.cursor_theme` may select an installed theme when the session

@@ -301,18 +301,17 @@ fi
         self.assertIn("git rebase --abort", replay)
         self.assertIn('--force-with-lease="refs/heads/$BRANCH:$REMOTE_HEAD"', workflow)
         self.assertNotIn("git push --force ", workflow)
-        self.assertIn("sync_driver_release_docs.py", workflow)
+        self.assertNotIn("sync_driver_release_docs.py", workflow)
         self.assertIn(
             "chore(cua-driver-rs): synchronize generated release files",
             workflow,
         )
-        self.assertIn("sync_lume_release_docs.py", workflow)
-        self.assertIn("chore(lume): synchronize release documentation", workflow)
-        self.assertIn(
-            "npx --yes pnpm@9.0.4 --dir docs install --frozen-lockfile --ignore-scripts",
-            workflow,
-        )
-        self.assertIn("runner.ts --library sandbox", workflow)
+        self.assertNotIn("sync_lume_release_docs.py", workflow)
+        self.assertIn("chore(lume): synchronize release files", workflow)
+        # Generated reference pages carry no release version, so a release
+        # never regenerates or re-stamps them (docs-version-stamp.test.ts).
+        self.assertNotIn("runner.ts --library sandbox", workflow)
+        self.assertNotIn("sync_bench_release_docs.py", workflow)
         self.assertNotIn("if: steps.release.outputs.prs_created == 'true'", workflow)
         self.assertNotIn("RELEASE_PRS: ${{ steps.release.outputs.prs }}", workflow)
 
@@ -349,6 +348,8 @@ fi
         self.assertIn('index("no-release") != null', workflow)
         self.assertIn('"$HEAD_REF" == release-please--branches--*', workflow)
         self.assertIn("labeled, unlabeled", workflow)
+        self.assertIn('--head-ref "$HEAD_REF"', workflow)
+        self.assertIn('--changed-path "$CHANGED_PATH"', workflow)
 
     def test_agent_and_human_guidance_explain_the_release_title_contract(self) -> None:
         """The release-title contract must be documented, and reachable from AGENTS.md.
@@ -1142,8 +1143,8 @@ fi
         self.assertEqual(
             package["dependencies"],
             {
-                "@anthropic-ai/claude-code": "2.1.224",
-                "@modelcontextprotocol/sdk": "1.30.0",
+                "@anthropic-ai/claude-code": "2.1.322",
+                "@modelcontextprotocol/sdk": "1.32.2",
                 "@openai/codex": "0.146.1",
             },
         )
@@ -1156,11 +1157,12 @@ fi
         self.assertEqual(len(expected["baseTools"]), 62)
         self.assertEqual(
             expected["outputSchemaCountByPlatform"],
-            {"darwin": 35, "linux": 39, "win32": 35},
+            {"darwin": 34, "linux": 38, "win32": 34},
         )
         self.assertEqual(
             expected["platformTools"],
             {
+                "darwin": ["agent_display"],
                 "linux": [
                     "mouse_button_down",
                     "mouse_button_up",
@@ -1234,8 +1236,10 @@ fi
         telemetry = self.read("libs/cua-driver/rust/crates/cua-driver/src/telemetry.rs")
 
         self.assertNotIn("telemetry::ensure_first_run_registration();", main)
-        self.assertGreaterEqual(main.count("telemetry::run_lifecycle_worker_if_requested()"), 2)
-        self.assertGreaterEqual(main.count("telemetry::spawn_first_run_registration_worker()"), 3)
+        # One shared main: the lifecycle worker check, and registration in
+        # both the finite-command wrapper and the command dispatch.
+        self.assertGreaterEqual(main.count("telemetry::run_lifecycle_worker_if_requested()"), 1)
+        self.assertGreaterEqual(main.count("telemetry::spawn_first_run_registration_worker()"), 2)
         self.assertIn("CUA_DRIVER_LIFECYCLE_TELEMETRY_WORKER", telemetry)
         self.assertIn(".stdin(Stdio::null())", telemetry)
         self.assertIn(".stdout(Stdio::null())", telemetry)

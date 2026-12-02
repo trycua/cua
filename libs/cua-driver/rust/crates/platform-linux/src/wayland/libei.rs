@@ -47,7 +47,8 @@ use xkbcommon::xkb;
 use super::kwin_keystate::{lock_keys, LockKeys};
 use super::portal::RestoreToken;
 use super::text_keys::{
-    chromium_receives, find_key, modifier_chords, refused, text_sym, with_line_feeds, EVDEV_OFFSET,
+    chromium_receives, find_key, modifier_chords, refused, text_sym, with_line_feeds, xkb1, Xkb1,
+    EVDEV_OFFSET,
 };
 use crate::input::action::Action;
 
@@ -252,6 +253,13 @@ fn wait_for_text(
     }
 }
 
+/// The name this process gives its libei client. KWin prefixes every device
+/// it creates for the client with it, which is how the KWin input gate tells
+/// this process's devices from any other program's (see `kwin_gate`).
+pub fn client_name() -> String {
+    format!("cua-driver {}", std::process::id())
+}
+
 /// Spawn the libei worker thread (idempotent — safe to call from every
 /// MCP tool invocation; subsequent calls are no-ops).
 pub fn ensure_started() -> anyhow::Result<()> {
@@ -381,6 +389,10 @@ struct DesktopFacts {
     active_layout: Option<u32>,
     /// The lock keys, from the compositor itself, when it says.
     lock_keys: Option<LockKeys>,
+    /// Whether a KWin input gate binds this input to one window. The gate sees
+    /// only events that pass KWin's input filters, and KWin hands `ei_text`'s
+    /// text to the input method outside them, so text must go as keys.
+    window_bound: bool,
 }
 
 impl DesktopFacts {
@@ -392,6 +404,7 @@ impl DesktopFacts {
                 .then(super::kwin_helper::active_layout)
                 .flatten(),
             lock_keys: (!keyboard_known).then(lock_keys).flatten(),
+            window_bound: super::kwin_gate::armed(),
         }
     }
 }
@@ -805,7 +818,7 @@ impl EisState {
         match event {
             Event::Handshake(handshake, reis::ei::handshake::Event::HandshakeVersion { .. }) => {
                 handshake.handshake_version(1);
-                handshake.name("cua-driver");
+                handshake.name(&client_name());
                 handshake.context_type(reis::ei::handshake::ContextType::Sender);
                 // Advertise the interface set + versions that reis 0.7's own
                 // EIS client examples use against real compositors. The
@@ -1346,15 +1359,22 @@ impl EisState {
         text: &str,
         desktop: DesktopFacts,
     ) -> anyhow::Result<(Vec<TextStep>, Duration)> {
+        let xkb = xkb1()?;
         let text = with_line_feeds(text);
         for ch in text.chars() {
-            text_sym(ch)?;
+            text_sym(xkb, ch)?;
         }
         if self.device_with_interface("ei_keyboard").is_none() {
             if desktop.x11_app_may_have_focus {
                 return Err(refused(
                     "the compositor offers no keyboard, and an X11 app may have focus and \
                      lose text it gets another way",
+                ));
+            }
+            if desktop.window_bound {
+                return Err(refused(
+                    "the compositor offers no keyboard, and the text it takes another way \
+                     would bypass KWin's input gate that binds it to the target window",
                 ));
             }
             if text.contains('\n') {
@@ -1365,14 +1385,14 @@ impl EisState {
             return Ok((vec![TextStep::Utf8(text.into_owned())], Duration::ZERO));
         }
         let ei_text = self.device_with_interface("ei_text").is_some();
-        let keys_only = !ei_text || desktop.x11_app_may_have_focus;
+        let keys_only = !ei_text || desktop.x11_app_may_have_focus || desktop.window_bound;
         if keys_only || text.contains('\n') {
             // Return is a key too, so a line break needs a keyboard state keys can trust.
             let (map, keyboard) = match &self.keymap {
                 Some(map) => (map, keyboard_now(self.keyboard, desktop, map)?),
                 None => return Err(refused("the compositor announced no keyboard layout")),
             };
-            match plan_keys(&text, map, keyboard) {
+            match plan_keys(xkb, &text, map, keyboard) {
                 Ok(keys) => {
                     let steps = keys
                         .chunks(KEYS_PER_STEP)
@@ -1738,12 +1758,13 @@ fn types_sym(
 /// takes Shift. Modifier keys can depend on each other (Shift held first turns
 /// some AltGr keys into `Multi_key`), so both press orders are tried.
 fn typed_key(
+    xkb: &Xkb1,
     map: &xkb::Keymap,
     keyboard: KeyboardState,
     chords: &[Vec<u32>],
     sym: xkb::Keysym,
 ) -> Option<TypedKey> {
-    let (code, modifiers) = find_key(map, keyboard.group, sym, |code, _| {
+    let (code, modifiers) = find_key(xkb, map, keyboard.group, sym, |code, _| {
         chords.iter().find_map(|chord| {
             let reversed = chord.iter().rev().copied().collect();
             let order = [chord.clone(), reversed]
@@ -1759,6 +1780,7 @@ fn typed_key(
 /// produce right now is refused whole instead of arriving wrong or short.
 /// `keyboard` holds no modifier key: [`keyboard_now`] refuses one that does.
 fn plan_keys(
+    xkb: &Xkb1,
     text: &str,
     map: &xkb::Keymap,
     keyboard: KeyboardState,
@@ -1768,10 +1790,10 @@ fn plan_keys(
     let mut plan = Vec::with_capacity(text.len());
     let mut missing = String::new();
     for ch in text.chars() {
-        let sym = text_sym(ch)?;
+        let sym = text_sym(xkb, ch)?;
         let key = known
             .entry(ch)
-            .or_insert_with(|| typed_key(map, keyboard, &chords, sym));
+            .or_insert_with(|| typed_key(xkb, map, keyboard, &chords, sym));
         match key {
             Some(key) => plan.push(key.clone()),
             None if missing.contains(ch) => {}
@@ -2490,6 +2512,24 @@ mod typing_route_tests {
     }
 
     #[test]
+    fn text_bound_to_a_window_goes_as_keys_never_through_ei_text() {
+        let bound = DesktopFacts {
+            window_bound: true,
+            ..DesktopFacts::default()
+        };
+        let send_bound = |text: &str| send_text(tx()?, text, bound, WAIT);
+        let (results, events) = record(|| (send_bound("ab"), send_bound("añ")));
+        results.0.unwrap();
+        assert_eq!(
+            results.1.unwrap_err().to_string(),
+            "foreground_unavailable: the active keyboard layout has no key for \"ñ\". Use \
+             set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was typed"
+        );
+        const B: u32 = 48;
+        assert_eq!(events, [tap(A), tap(B)].concat());
+    }
+
+    #[test]
     fn line_breaks_go_as_keys_when_the_layout_can_type_it_all() {
         let (result, events) = typed("a\r\nb\n", false);
         result.unwrap();
@@ -2797,6 +2837,7 @@ mod typing_route_tests {
             x11_app_may_have_focus: true,
             active_layout: Some(DE),
             lock_keys: Some(LockKeys::default()),
+            window_bound: false,
         };
 
         // The first text taps Shift, once, to see if the compositor reports it.
@@ -2835,6 +2876,7 @@ mod typing_route_tests {
             x11_app_may_have_focus: true,
             active_layout: Some(0),
             lock_keys: None,
+            window_bound: false,
         };
 
         // A held Shift would turn digits into symbols too, so nothing goes out.
@@ -2946,7 +2988,7 @@ mod key_plan_tests {
     }
 
     fn plan(text: &str) -> anyhow::Result<Vec<TypedKey>> {
-        plan_keys(text, &keymap(), KeyboardState::default())
+        plan_keys(xkb1().unwrap(), text, &keymap(), KeyboardState::default())
     }
 
     fn key(code: u32, modifiers: &[u32]) -> TypedKey {
@@ -3003,12 +3045,10 @@ mod key_plan_tests {
     #[test]
     fn a_key_is_never_offered_behind_a_command_modifier() {
         let find = |c: char| {
-            find_key(
-                &keymap(),
-                0,
-                xkb::utf32_to_keysym(u32::from(c)),
-                |_, mask| Some((mask.count_ones(), mask)),
-            )
+            let xkb = xkb1().unwrap();
+            find_key(xkb, &keymap(), 0, text_sym(xkb, c).unwrap(), |_, mask| {
+                Some((mask.count_ones(), mask))
+            })
         };
         assert_eq!(find('÷'), None);
         assert_eq!(find('a'), Some((30, 0)));
@@ -3039,7 +3079,7 @@ mod key_plan_tests {
             ..KeyboardState::default()
         };
         assert_eq!(
-            plan_keys("a", &keymap(), keyboard)
+            plan_keys(xkb1().unwrap(), "a", &keymap(), keyboard)
                 .unwrap_err()
                 .to_string(),
             "foreground_unavailable: the active keyboard layout has no key for \"a\". Use set_value \

@@ -88,87 +88,80 @@ unsafe fn capture_output_covered_by_impl(window_rect: RECT) -> Result<CapturedOu
     let factory: IDXGIFactory1 =
         CreateDXGIFactory1().context("DXGI duplication: CreateDXGIFactory1 failed")?;
 
+    let mut attached = Vec::new();
     let mut adapter_index = 0;
-    loop {
-        let adapter = match factory.EnumAdapters1(adapter_index) {
-            Ok(adapter) => adapter,
-            // DXGI_ERROR_NOT_FOUND: no more adapters.
-            Err(_) => break,
-        };
+    while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
         adapter_index += 1;
-
         let mut output_index = 0;
-        loop {
-            let output = match adapter.EnumOutputs(output_index) {
-                Ok(output) => output,
-                // DXGI_ERROR_NOT_FOUND: no more outputs on this adapter.
-                Err(_) => break,
-            };
+        while let Ok(output) = adapter.EnumOutputs(output_index) {
             output_index += 1;
-
             let output_desc = output
                 .GetDesc()
                 .context("DXGI duplication: IDXGIOutput::GetDesc failed")?;
-            if !output_desc.AttachedToDesktop.as_bool()
-                || !rect_covers(window_rect, output_desc.DesktopCoordinates)
-            {
-                continue;
+            if output_desc.AttachedToDesktop.as_bool() {
+                attached.push((adapter.clone(), output, output_desc));
             }
-
-            // Desktop Duplication requires the D3D11 device and the output to
-            // belong to the same adapter, so create the device on this one.
-            let mut device: Option<ID3D11Device> = None;
-            let mut context: Option<ID3D11DeviceContext> = None;
-            D3D11CreateDevice(
-                Some(&*adapter),
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE(std::ptr::null_mut()),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .context("DXGI duplication: D3D11CreateDevice failed")?;
-            let device =
-                device.context("DXGI duplication: D3D11CreateDevice returned no device")?;
-            let context =
-                context.context("DXGI duplication: D3D11CreateDevice returned no context")?;
-
-            let output1: IDXGIOutput1 = output
-                .cast()
-                .context("DXGI duplication: output does not support IDXGIOutput1")?;
-            let duplication = output1.DuplicateOutput(&device).context(
-                "DXGI duplication: DuplicateOutput failed (output already duplicated, \
-                 protected content, or a remote session)",
-            )?;
-            if duplication.GetDesc().Rotation.0 != DXGI_MODE_ROTATION_IDENTITY.0 {
-                bail!("DXGI duplication: rotated outputs are not supported");
-            }
-
-            let (_frame, texture, texture_desc) = acquire_frame(&duplication)?;
-            if texture_desc.Format.0 != DXGI_FORMAT_B8G8R8A8_UNORM.0 {
-                bail!(
-                    "DXGI duplication: unexpected desktop pixel format {:?}",
-                    texture_desc.Format
-                );
-            }
-
-            let staging = create_staging_texture(&device, &texture_desc)?;
-            context.CopyResource(&staging, &texture);
-            let bgra = read_mapped_texture(&context, &staging, &texture_desc)?;
-
-            return Ok(CapturedOutput {
-                bgra,
-                width: texture_desc.Width,
-                height: texture_desc.Height,
-                desktop_rect: output_desc.DesktopCoordinates,
-            });
         }
     }
+    let monitors: Vec<RECT> = attached
+        .iter()
+        .map(|(_, _, desc)| desc.DesktopCoordinates)
+        .collect();
+    let Some(index) = single_covered_monitor(window_rect, &monitors) else {
+        bail!("DXGI duplication: the window rectangle does not cover exactly one monitor");
+    };
+    let (adapter, output, output_desc) = attached.swap_remove(index);
 
-    bail!("DXGI duplication: no monitor is fully covered by the requested window rectangle")
+    // Desktop Duplication requires the D3D11 device and the output to
+    // belong to the same adapter, so create the device on this one.
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    D3D11CreateDevice(
+        Some(&*adapter),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        HMODULE(std::ptr::null_mut()),
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        Some(&[D3D_FEATURE_LEVEL_11_0]),
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        Some(&mut context),
+    )
+    .context("DXGI duplication: D3D11CreateDevice failed")?;
+    let device =
+        device.context("DXGI duplication: D3D11CreateDevice returned no device")?;
+    let context =
+        context.context("DXGI duplication: D3D11CreateDevice returned no context")?;
+
+    let output1: IDXGIOutput1 = output
+        .cast()
+        .context("DXGI duplication: output does not support IDXGIOutput1")?;
+    let duplication = output1.DuplicateOutput(&device).context(
+        "DXGI duplication: DuplicateOutput failed (output already duplicated, \
+         protected content, or a remote session)",
+    )?;
+    if duplication.GetDesc().Rotation.0 != DXGI_MODE_ROTATION_IDENTITY.0 {
+        bail!("DXGI duplication: rotated outputs are not supported");
+    }
+
+    let (_frame, texture, texture_desc) = acquire_frame(&duplication)?;
+    if texture_desc.Format.0 != DXGI_FORMAT_B8G8R8A8_UNORM.0 {
+        bail!(
+            "DXGI duplication: unexpected desktop pixel format {:?}",
+            texture_desc.Format
+        );
+    }
+
+    let staging = create_staging_texture(&device, &texture_desc)?;
+    context.CopyResource(&staging, &texture);
+    let bgra = read_mapped_texture(&context, &staging, &texture_desc)?;
+
+    Ok(CapturedOutput {
+        bgra,
+        width: texture_desc.Width,
+        height: texture_desc.Height,
+        desktop_rect: output_desc.DesktopCoordinates,
+    })
 }
 
 /// Holds one `AcquireNextFrame` lease so every early return releases the
@@ -294,6 +287,18 @@ fn rect_has_area(rect: RECT) -> bool {
     rect.right > rect.left && rect.bottom > rect.top
 }
 
+/// Index of the one monitor `window` fully covers, or `None` when it covers
+/// none or several (a window spanning monitors is not one monitor's image).
+fn single_covered_monitor(window: RECT, monitors: &[RECT]) -> Option<usize> {
+    let mut covered = monitors
+        .iter()
+        .enumerate()
+        .filter(|(_, monitor)| rect_covers(window, **monitor))
+        .map(|(index, _)| index);
+    let index = covered.next()?;
+    covered.next().is_none().then_some(index)
+}
+
 /// True when `outer` fully contains `inner` (and `inner` has area).
 fn rect_covers(outer: RECT, inner: RECT) -> bool {
     rect_has_area(inner)
@@ -342,6 +347,14 @@ mod tests {
         let monitor = rect(-2560, 0, 0, 1440);
         let window = rect(-2560, 0, 0, 1440);
         assert!(rect_covers(window, monitor));
+    }
+
+    #[test]
+    fn window_spanning_two_monitors_covers_no_single_monitor() {
+        let monitors = [rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)];
+        assert_eq!(single_covered_monitor(rect(0, 0, 3840, 1080), &monitors), None);
+        assert_eq!(single_covered_monitor(rect(1920, 0, 3840, 1080), &monitors), Some(1));
+        assert_eq!(single_covered_monitor(rect(0, 0, 1280, 720), &monitors), None);
     }
 
     #[test]

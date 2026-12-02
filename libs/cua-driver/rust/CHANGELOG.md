@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.72.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.71.1...cua-driver-rs-v0.72.0) (2026-12-02)
+
+
+### Features
+
+* **cua-driver:** bind KDE foreground input to the target window ([#9088](https://github.com/trycua/cua/issues/9088)) ([48e83f3](https://github.com/trycua/cua/commit/48e83f3c92e21e418985640b9f6197c306f90d1d))
+* **cua-driver:** count get_window_state query matches during the walk ([#9049](https://github.com/trycua/cua/issues/9049)) ([ebc4ff7](https://github.com/trycua/cua/commit/ebc4ff72b3c4d87af8359548a1b18a70b42c00e8))
+* **cua-driver:** type_text takes literal, which types the text without stripping trailing agent-protocol tags ([#9076](https://github.com/trycua/cua/issues/9076)) ([8ee028c](https://github.com/trycua/cua/commit/8ee028ce4462de7f1a3bef6d74c12e1c99257c3b))
+
+
+### Bug Fixes
+
+* **cua-driver:** browser_download takes timeout_ms ([#9090](https://github.com/trycua/cua/issues/9090)) ([15a5aec](https://github.com/trycua/cua/commit/15a5aec97f6bd165ef2acc496abddfc1e40ffa59))
+* **cua-driver:** capture fullscreen Direct3D windows through DXGI Desktop Duplication ([#9089](https://github.com/trycua/cua/issues/9089)) ([ed80a50](https://github.com/trycua/cua/commit/ed80a509617dd96b68e11003f280562223749421))
+* **cua-driver:** click web content that does not advertise AXPress ([#9063](https://github.com/trycua/cua/issues/9063)) ([5387d62](https://github.com/trycua/cua/commit/5387d6295d2cdfb5e11ea0dc3a3aa477d902176c))
+* **cua-driver:** deliver deep CDP replies instead of timing out ([#8340](https://github.com/trycua/cua/issues/8340)) ([a7c3046](https://github.com/trycua/cua/commit/a7c30462ce72c2aed0ebbea2524a89f96fca133d))
+* **cua-driver:** document how to start a Windows program that needs admin rights ([#9057](https://github.com/trycua/cua/issues/9057)) ([0e488b6](https://github.com/trycua/cua/commit/0e488b6c2f7eb3cc189e48026ff9ff660635d8c4))
+* **cua-driver:** find localized Chrome setup controls without English names ([#9069](https://github.com/trycua/cua/issues/9069)) ([f753037](https://github.com/trycua/cua/commit/f753037e8e23bc8a02a71dce2f951fed2c170401))
+* **cua-driver:** find Windows DevTools listeners without trusting TCP row state ([#8356](https://github.com/trycua/cua/issues/8356)) ([acf6829](https://github.com/trycua/cua/commit/acf682959d07f4ec8ae535ad9cbc7342d39d4f31))
+* **cua-driver:** Linux XTest typing keeps the text's case while Caps Lock is on ([#9074](https://github.com/trycua/cua/issues/9074)) ([61beb2f](https://github.com/trycua/cua/commit/61beb2fd7bec7ddbd9b05bf672443c369f439aa6))
+* **cua-driver:** refuse web value writes as background typing ([#9064](https://github.com/trycua/cua/issues/9064)) ([59978df](https://github.com/trycua/cua/commit/59978df0e1fb527429c73e374d62f944adbee2e3))
+* **cua-driver:** resolve an exact Linux frame match among cascaded windows of one size ([#9075](https://github.com/trycua/cua/issues/9075)) ([3c4bef0](https://github.com/trycua/cua/commit/3c4bef0d967f22796e84f64af258c7541cbe958c))
+* **cua-driver:** resolve cursor-theme helper through symlinks ([#9071](https://github.com/trycua/cua/issues/9071)) ([7a6a762](https://github.com/trycua/cua/commit/7a6a7627e671fa979102e0dfad65db535944324e))
+* **cua-driver:** show toggle and selection state in the Windows Markdown tree ([#9055](https://github.com/trycua/cua/issues/9055)) ([ab24c1e](https://github.com/trycua/cua/commit/ab24c1e4f271477fdbf77d0b4637940ae01d3857)), closes [#6385](https://github.com/trycua/cua/issues/6385)
+* **cua-driver:** stop cua-driver test from failing Linux and Windows on macOS grants ([#9082](https://github.com/trycua/cua/issues/9082)) ([50a4cff](https://github.com/trycua/cua/commit/50a4cff806aa12f82c90bed0e62cd6a1de77ca6f)), closes [#6998](https://github.com/trycua/cua/issues/6998)
+* **cua-driver:** Windows type_text no longer retypes text that replaced a selection ([#9087](https://github.com/trycua/cua/issues/9087)) ([be9f66c](https://github.com/trycua/cua/commit/be9f66c8f877fecd16bc2493ea1a4147bcc56ed5))
+* **cua-driver:** Windows type_text waits out a slow focused-document probe and sends no keys after it ([#9081](https://github.com/trycua/cua/issues/9081)) ([44f715b](https://github.com/trycua/cua/commit/44f715b119c089c08a40fd75c0607f2d9f654540))
+
 ## [0.71.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.71.0...cua-driver-rs-v0.71.1) (2026-12-01)
 
 

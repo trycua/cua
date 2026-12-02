@@ -1046,13 +1046,18 @@ fn frame_geometry_distance(
 /// Server-side decorations offset a frame's reported origin from the native
 /// window's outer geometry, so an exact match is not required. The correlation
 /// must still be unambiguous: the best candidate has to be within this budget
-/// AND beat the runner-up by [`FRAME_MATCH_MARGIN_PX`].
+/// AND either beat every other frame by [`FRAME_MATCH_MARGIN_PX`] or be the
+/// only exact match while every close frame has the window's size.
 const FRAME_MATCH_TOLERANCE_PX: u64 = 160;
 
-/// How decisively the best frame must beat the second-best. Two windows of
-/// genuinely similar geometry are not disambiguated by this heuristic, and a
-/// caller that needs proof of window identity must get a refusal instead of a
-/// coin flip.
+/// How decisively the best frame must beat every other frame, unless it alone
+/// matches the window exactly and every frame within this margin is the
+/// window's size too, only moved, as a cascaded sibling is. A close frame of
+/// another size may be the window's own frame reporting decorated bounds,
+/// while a sibling's frame happens to equal the window's client rectangle.
+/// Two windows of genuinely similar geometry are not disambiguated by this
+/// heuristic, and a caller that needs proof of window identity must get a
+/// refusal instead of a coin flip.
 const FRAME_MATCH_MARGIN_PX: u64 = 24;
 
 /// Pick the unique application top-level that corresponds to native window
@@ -1071,23 +1076,70 @@ fn correlate_frame_to_window(
     candidates: &[FrameExtents],
     window: &crate::x11::WindowInfo,
 ) -> Option<usize> {
-    let mut scored: Vec<(u64, usize)> = candidates
+    let mut scored: Vec<(u64, usize, (i32, i32))> = candidates
         .iter()
-        .filter_map(|(ordinal, extents)| {
-            frame_geometry_distance(*extents, window).map(|distance| (distance, *ordinal))
+        .filter_map(|(ordinal, (x, y, width, height))| {
+            frame_geometry_distance((*x, *y, *width, *height), window)
+                .map(|distance| (distance, *ordinal, (*width, *height)))
         })
         .collect();
-    scored.sort_by_key(|(distance, ordinal)| (*distance, *ordinal));
-    let (best_distance, best_ordinal) = *scored.first()?;
+    scored.sort_by_key(|(distance, ordinal, _)| (*distance, *ordinal));
+    let (best_distance, best_ordinal, _) = *scored.first()?;
     if best_distance > FRAME_MATCH_TOLERANCE_PX {
         return None;
     }
-    if let Some((runner_up, _)) = scored.get(1) {
-        if runner_up.saturating_sub(best_distance) < FRAME_MATCH_MARGIN_PX {
+    let mut contenders = scored[1..]
+        .iter()
+        .filter(|(distance, ..)| distance.saturating_sub(best_distance) < FRAME_MATCH_MARGIN_PX)
+        .peekable();
+    if contenders.peek().is_some() {
+        let exact = best_distance == 0
+            && contenders.all(|&(distance, _, (width, height))| {
+                distance > 0
+                    && i64::from(width) == i64::from(window.width)
+                    && i64::from(height) == i64::from(window.height)
+            });
+        if !exact {
             return None;
         }
     }
     Some(best_ordinal)
+}
+
+/// [`correlate_frame_to_window`], with an exact match confirmed before it
+/// skips [`FRAME_MATCH_MARGIN_PX`]. A frame on the window's exact bounds is
+/// another window's when one of the process's other native windows (`others`)
+/// has the same bounds, or when the window moved while the extents were read
+/// (`reread` reports its bounds afterwards): AT-SPI extents can lag a move,
+/// leaving a sibling's frame on the window's bounds and the window's own frame
+/// a few pixels away.
+fn settled_frame_match(
+    candidates: &[FrameExtents],
+    window: &crate::x11::WindowInfo,
+    others: &[crate::x11::WindowInfo],
+    reread: impl FnOnce() -> Option<crate::x11::WindowInfo>,
+) -> Option<usize> {
+    let ordinal = correlate_frame_to_window(candidates, window)?;
+    let exact = candidates.iter().any(|&(candidate, extents)| {
+        candidate == ordinal && frame_geometry_distance(extents, window) == Some(0)
+    });
+    if !exact {
+        return Some(ordinal);
+    }
+    let bounds = |w: &crate::x11::WindowInfo| (w.x, w.y, w.width, w.height);
+    let shared = others
+        .iter()
+        .any(|other| other.xid != window.xid && bounds(other) == bounds(window));
+    if !shared && reread().as_ref().map(bounds) == Some(bounds(window)) {
+        Some(ordinal)
+    } else {
+        dlog!(
+            "xid {} shares its bounds or moved while its frames were read; \
+             refusing the exact match",
+            window.xid
+        );
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -1571,11 +1623,9 @@ async fn resolve_window_frame(
     // list never carries: describe it from the server directly, and let it
     // correlate with the toolkit's popup toplevels (role `window` for GTK
     // menus, `menu` / `popup menu` elsewhere).
-    let (window, popup) = match crate::x11::list_windows(Some(pid))
-        .into_iter()
-        .find(|candidate| candidate.xid == xid)
-    {
-        Some(window) => (window, false),
+    let natives = crate::x11::list_windows(Some(pid));
+    let (window, popup) = match natives.iter().find(|candidate| candidate.xid == xid) {
+        Some(window) => (window.clone(), false),
         None => (
             crate::x11::window_info(xid).filter(|w| w.is_on_screen)?,
             true,
@@ -1610,7 +1660,9 @@ async fn resolve_window_frame(
             candidates.push((ordinal, extents));
         }
     }
-    let resolved = correlate_frame_to_window(&candidates, &window);
+    let resolved = settled_frame_match(&candidates, &window, &natives, || {
+        crate::x11::window_info(xid)
+    });
     if resolved.is_none() {
         dlog!(
             "could not correlate xid {xid} to one of pid {pid}'s {} top-level frame(s); \
@@ -8851,7 +8903,7 @@ mod stacking_z_index_tests {
 
 #[cfg(test)]
 mod frame_correlation_tests {
-    use super::{correlate_frame_to_window, FRAME_MATCH_TOLERANCE_PX};
+    use super::{correlate_frame_to_window, settled_frame_match, FRAME_MATCH_TOLERANCE_PX};
     use crate::x11::WindowInfo;
 
     fn window(x: i32, y: i32, width: u32, height: u32) -> WindowInfo {
@@ -8907,6 +8959,100 @@ mod frame_correlation_tests {
         assert_eq!(
             correlate_frame_to_window(&candidates, &window(438, 80, 1050, 953)),
             None
+        );
+    }
+
+    #[test]
+    fn an_exact_match_resolves_among_cascaded_windows_of_one_size() {
+        let candidates = [(0usize, (10, 37, 1050, 753)), (1, (20, 47, 1050, 753))];
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(10, 37, 1050, 753)),
+            Some(0)
+        );
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(20, 47, 1050, 753)),
+            Some(1)
+        );
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(15, 42, 1050, 753)),
+            None
+        );
+    }
+
+    /// GTK3 under a WM with 1 px borders reports each frame's decorated
+    /// bounds, so the second window's frame equals the first window's client
+    /// rectangle while the first window's own frame is 2 px larger.
+    #[test]
+    fn refuses_an_exact_match_when_the_runner_up_may_be_the_decorated_window() {
+        let candidates = [(0usize, (100, 100, 602, 402)), (1, (101, 101, 600, 400))];
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(101, 101, 600, 400)),
+            None
+        );
+    }
+
+    /// A same-size sibling closer than the decorated frame must not hide it.
+    #[test]
+    fn refuses_an_exact_match_when_any_close_frame_may_be_the_decorated_window() {
+        let candidates = [
+            (0usize, (100, 100, 602, 402)),
+            (1, (101, 101, 600, 400)),
+            (2, (103, 103, 600, 400)),
+        ];
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(101, 101, 600, 400)),
+            None
+        );
+    }
+
+    /// Two stacked same-size windows: the target moved 2 px after its bounds
+    /// were read, so the stationary sibling's frame sits exactly on the stale
+    /// bounds. The exact match must not stand.
+    #[test]
+    fn refuses_an_exact_match_when_the_window_moved_while_frames_were_read() {
+        let candidates = [(0usize, (100, 100, 600, 400)), (1, (102, 102, 600, 400))];
+        let stale = window(100, 100, 600, 400);
+        assert_eq!(
+            settled_frame_match(&candidates, &stale, &[], || Some(window(
+                102, 102, 600, 400
+            ))),
+            None
+        );
+        assert_eq!(
+            settled_frame_match(&candidates, &stale, &[], || Some(window(
+                100, 100, 600, 400
+            ))),
+            Some(0)
+        );
+        assert_eq!(settled_frame_match(&candidates, &stale, &[], || None), None);
+    }
+
+    /// The target moved onto a same-size sibling and AT-SPI still reports the
+    /// target's old position: the sibling's frame is the exact match. Both
+    /// native reads agree, so only the shared native bounds give it away.
+    #[test]
+    fn refuses_an_exact_match_when_another_native_window_shares_the_bounds() {
+        let candidates = [(0usize, (100, 100, 600, 400)), (1, (110, 110, 600, 400))];
+        let target = window(100, 100, 600, 400);
+        let sibling = WindowInfo {
+            xid: 7,
+            ..window(100, 100, 600, 400)
+        };
+        let elsewhere = WindowInfo {
+            xid: 7,
+            ..window(300, 300, 600, 400)
+        };
+        assert_eq!(
+            settled_frame_match(&candidates, &target, &[target.clone(), sibling], || {
+                Some(target.clone())
+            }),
+            None
+        );
+        assert_eq!(
+            settled_frame_match(&candidates, &target, &[target.clone(), elsewhere], || {
+                Some(target.clone())
+            }),
+            Some(0)
         );
     }
 

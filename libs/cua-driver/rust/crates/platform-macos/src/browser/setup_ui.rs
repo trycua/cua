@@ -227,7 +227,7 @@ fn initial_setup_tree(
 }
 
 fn setup_page_proven(nodes: &[AXNode], descriptor: &BrowserSetupDescriptor) -> bool {
-    let exact_url = omnibox_reads_setup_url(nodes, descriptor);
+    let exact_url = setup_url_omniboxes(nodes, descriptor).len() == 1;
     let exact_page = nodes.iter().any(|node| {
         node.role == "AXWebArea"
             && descriptor
@@ -460,12 +460,27 @@ fn structural_new_tab_button(
     if row.iter().any(|frame| !same_span(frame[3], strip[3])) {
         return Ok(None);
     }
+    // Walk every indexed ancestor: a tab may wrap its controls in a group.
+    // A chain longer than the tree is malformed and counts as inside a tab,
+    // which drops the candidate.
     let inside_tab = |node: &AXNode| {
-        node.parent_element_index.is_some_and(|parent| {
-            nodes
+        let mut parent = node.parent_element_index;
+        for _ in 0..nodes.len() {
+            let Some(index) = parent else {
+                return false;
+            };
+            let Some(ancestor) = nodes
                 .iter()
-                .any(|candidate| candidate.element_index == Some(parent) && is_tab(candidate))
-        })
+                .find(|candidate| candidate.element_index == Some(index))
+            else {
+                return false;
+            };
+            if is_tab(ancestor) {
+                return true;
+            }
+            parent = ancestor.parent_element_index;
+        }
+        true
     };
     let matches = distinct_elements(
         nodes.iter().enumerate().filter(|(_, node)| {
@@ -541,9 +556,12 @@ fn select_new_tab_close_button(
         .filter(|node| node.role == "AXRadioButton" && node.element_index.is_some())
         .map(|node| node.element_ptr)
         .collect::<Vec<_>>();
+    // `before` may be a native-only walk while `after` includes the page, so
+    // page radio buttons must never pass for a new tab or its controls.
     let new_tabs = distinct_elements(
         after.iter().enumerate().filter(|(_, node)| {
             node.role == "AXRadioButton"
+                && !node.in_web_content
                 && node.element_index.is_some()
                 && !prior_tabs
                     .iter()
@@ -574,7 +592,9 @@ fn select_new_tab_close_button(
         after[tab_index + 1..end]
             .iter()
             .enumerate()
-            .filter(|(_, node)| node.role == "AXButton" && has_action(node, "AXPress"))
+            .filter(|(_, node)| {
+                node.role == "AXButton" && !node.in_web_content && has_action(node, "AXPress")
+            })
     };
     let mut close_buttons = distinct_elements(
         tab_buttons().filter(|(_, node)| {
@@ -2428,6 +2448,48 @@ mod tests {
     }
 
     #[test]
+    fn structural_new_tab_button_treats_a_grouped_tab_control_as_inside_the_tab() {
+        let same = |left: usize, right: usize| left == right;
+        let mut nodes = localized_tab_strip();
+        let mut group = tree_node("AXGroup", None, 108, 2);
+        group.element_index = Some(8);
+        group.parent_element_index = Some(4);
+        group.frame = Some([259.0, 33.0, 163.0, 41.0]);
+        let mut grouped = tree_node("AXButton", Some("静音"), 109, 3);
+        grouped.element_index = Some(9);
+        grouped.parent_element_index = Some(8);
+        grouped.frame = Some([340.0, 33.0, 28.0, 41.0]);
+        nodes.extend([group, grouped]);
+        assert_eq!(structural_new_tab_button(&nodes, same).unwrap(), Some(106));
+    }
+
+    #[test]
+    fn new_tab_cleanup_ignores_page_radio_buttons() {
+        let before = vec![
+            tree_node("AXRadioButton", Some("首页"), 10, 2),
+            tree_node("AXButton", Some("关闭"), 11, 3),
+        ];
+        let mut page_radio = tree_node("AXRadioButton", Some("选项"), 40, 5);
+        page_radio.in_web_content = true;
+        let mut page_button = tree_node("AXButton", Some("删除"), 41, 6);
+        page_button.in_web_content = true;
+        let mut after = before.clone();
+        after.extend([page_radio, page_button]);
+        let same = |left: usize, right: usize| left == right;
+        assert_eq!(
+            select_new_tab_close_button(&before, &after, same, chrome()).unwrap(),
+            None
+        );
+
+        after.push(tree_node("AXRadioButton", Some("新标签页"), 20, 2));
+        after.push(tree_node("AXButton", Some("关闭"), 21, 3));
+        assert_eq!(
+            select_new_tab_close_button(&before, &after, same, chrome()).unwrap(),
+            Some(21)
+        );
+    }
+
+    #[test]
     fn new_tab_cleanup_selects_the_one_localized_button_inside_the_new_tab() {
         let before = vec![
             tree_node("AXRadioButton", Some("首页"), 10, 2),
@@ -2637,6 +2699,35 @@ mod tests {
             exact_setup_checkbox(&tree(wrong_url), chrome()).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn checkbox_requires_one_address_field_holding_the_setup_url() {
+        let first = ApplicationElement::new(std::process::id() as i32);
+        let second = ApplicationElement::new(std::process::id() as i32 + 1);
+        let field = || {
+            node(
+                "AXTextField",
+                Some("Address and search bar"),
+                Some(chrome().setup_url),
+                &["AXPress"],
+            )
+        };
+        let mut nodes = vec![
+            node("AXWebArea", Some(chrome().page_titles[0]), None, &[]),
+            node("AXHeading", Some(chrome().page_heading), None, &[]),
+            field(),
+            field(),
+            node(
+                "AXCheckBox",
+                Some(chrome().checkbox_label),
+                None,
+                &["AXPress"],
+            ),
+        ];
+        nodes[2].element_ptr = first.0 as usize;
+        nodes[3].element_ptr = second.0 as usize;
+        assert_eq!(exact_setup_checkbox(&tree(nodes), chrome()).unwrap(), None);
     }
 
     #[test]

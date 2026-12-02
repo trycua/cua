@@ -80,11 +80,21 @@ fn socket_path(name: Option<OsString>, runtime_dir: Option<OsString>) -> Option<
 /// gamescope's full composition, as PNG bytes, from the gamescope at
 /// `socket`. Fails when that gamescope offers no `gamescope_control` of
 /// version 3 or later, or writes no screenshot within `deadline`.
+/// `deadline` covers the wait for an earlier capture from this process too.
 pub(crate) fn capture_display(socket: &Path, deadline: Duration) -> Result<Vec<u8>> {
-    let _one = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let deadline = Instant::now() + deadline;
+    let _one = loop {
+        match ONE_AT_A_TIME.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                bail!("an earlier gamescope capture is still running")
+            }
+        }
+    };
     let stream = std::os::unix::net::UnixStream::connect(socket)
         .with_context(|| format!("gamescope socket {} unreachable", socket.display()))?;
     let connection =
@@ -112,7 +122,7 @@ pub(crate) fn capture_display(socket: &Path, deadline: Duration) -> Result<Vec<u
         ScreenshotFlags::empty(),
     );
     dispatch_until(&mut queue, &mut state, deadline, |state| {
-        state.taken.iter().any(|taken| *taken == path_text)
+        state.taken.contains(&path_text)
     })
     .context("gamescope wrote no screenshot in time")?;
     control.destroy();
@@ -437,6 +447,15 @@ mod tests {
         (text, &bytes[4 + len.div_ceil(4) * 4..])
     }
 
+    /// Tests that capture run one at a time, so one test holding
+    /// [`ONE_AT_A_TIME`] never eats another's deadline.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn fake_socket(version: Option<u32>, answer: Answer) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("gamescope-0");
@@ -447,6 +466,7 @@ mod tests {
 
     #[test]
     fn the_capture_is_the_frame_gamescope_wrote() {
+        let _serial = serial();
         let (_dir, socket) = fake_socket(Some(7), Answer::Write);
         let captured = capture_display(&socket, Duration::from_secs(5)).unwrap();
         assert_eq!(captured, png());
@@ -454,6 +474,7 @@ mod tests {
 
     #[test]
     fn a_gamescope_without_take_screenshot_is_refused() {
+        let _serial = serial();
         for version in [None, Some(2)] {
             let (_dir, socket) = fake_socket(version, Answer::Write);
             let error = capture_display(&socket, Duration::from_secs(5)).unwrap_err();
@@ -467,6 +488,7 @@ mod tests {
 
     #[test]
     fn on_x11_only_a_frame_of_the_root_size_is_the_desktop() {
+        let _serial = serial();
         use crate::desktop::{Compositor, Desktop};
         use crate::routes::Outcome;
         let route = |desktop, root: anyhow::Result<(u32, u32)>| {
@@ -496,6 +518,7 @@ mod tests {
 
     #[test]
     fn an_unreachable_gamescope_passes_on() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let outcome = display_route(
             &dir.path().join("gamescope-0"),
@@ -506,7 +529,24 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_waiting_on_an_earlier_one_keeps_its_deadline() {
+        let _serial = serial();
+        let _earlier = ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_dir, socket) = fake_socket(Some(3), Answer::Write);
+        let started = Instant::now();
+        let error = capture_display(&socket, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "an earlier gamescope capture is still running"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn a_screenshot_gamescope_never_reports_times_out() {
+        let _serial = serial();
         let (_dir, socket) = fake_socket(Some(3), Answer::Silent);
         let started = Instant::now();
         let error = capture_display(&socket, Duration::from_millis(300)).unwrap_err();

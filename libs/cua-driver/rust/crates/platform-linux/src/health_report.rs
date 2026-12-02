@@ -180,8 +180,16 @@ async fn check_screen_capture_capability() -> CheckEntry {
     // misleading "screen capture will fail" just because wlroots isn't
     // present.
     if is_wayland_session() {
-        // Tier order follows `routes::display_routes`: the KWin adapter,
-        // when the operator switched it on, comes before the native tiers.
+        // Tier order follows `routes::display_routes`: gamescope's own
+        // capture comes first, then the KWin adapter, when the operator
+        // switched it on, before the native tiers.
+        if let Some(entry) = gamescope_wayland_entry(
+            gamescope_session()
+                && crate::desktop::desktop().compositor()
+                    != Some(crate::desktop::Compositor::Injected),
+        ) {
+            return entry;
+        }
         let kwin = tokio::task::spawn_blocking(kwin_switch)
             .await
             .unwrap_or(KwinSwitch::Off);
@@ -279,6 +287,19 @@ fn gamescope_session() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn gamescope_session() -> bool {
     false
+}
+
+/// The native Wayland verdict under gamescope, whose socket offers no
+/// screencopy and whose session runs no portal, or `None` elsewhere.
+fn gamescope_wayland_entry(gamescope: bool) -> Option<CheckEntry> {
+    gamescope.then(|| {
+        CheckEntry::pass(
+            NAME_SCREEN_CAPTURE_CAPABILITY,
+            "Wayland session under gamescope: desktop capture asks gamescope for \
+             its composited frame through gamescope_control, and tries the other \
+             capture routes only when gamescope does not answer.",
+        )
+    })
 }
 
 /// The X11 capture verdict, or `None` when X11 is not reachable.
@@ -850,6 +871,18 @@ mod tests {
             gamescope.message
         );
         assert!(x11_capture_entry(X11RootRead::Unreachable, true).is_none());
+    }
+
+    #[test]
+    fn a_wayland_session_under_gamescope_names_gamescope_capture() {
+        let entry = gamescope_wayland_entry(true).unwrap();
+        assert_eq!(entry.status, CheckStatus::Pass);
+        assert!(
+            entry.message.contains("gamescope_control"),
+            "{}",
+            entry.message
+        );
+        assert!(gamescope_wayland_entry(false).is_none());
     }
 
     #[test]

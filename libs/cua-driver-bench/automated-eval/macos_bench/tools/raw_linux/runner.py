@@ -156,6 +156,7 @@ def run(source: str, image_dir: Path) -> dict[str, Any]:
         out["raw_actions"] = dict(raw.STATE.raw_actions)
         out["routes"] = dict(raw.STATE.routes)
         out["atspi_stalled"] = {str(k): v for k, v in raw.STATE.stalled.items()}
+        out["atspi_stalled_procs"] = {str(k): v for k, v in raw.STATE.stalled_procs.items()}
         out["images"] = [str(p) for p in raw.STATE.images]
     return out
 

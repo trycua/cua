@@ -1006,6 +1006,10 @@ def raw_linux_summary(log: Path, dest: Path) -> dict[str, Any]:
     blocked_rules: dict[str, int] = {}
     raw_by_app: dict[str, int] = {}
     stalled_pids = sorted({p for c in calls for p in (c.get("atspi_stalled") or {})})
+    stalled_procs: dict[str, Any] = {}
+    for call in calls:
+        for pid, who in (call.get("atspi_stalled_procs") or {}).items():
+            stalled_procs.setdefault(pid, who)
     for call in calls:
         for finding in call.get("lint") or []:
             rules[finding["rule"]] = rules.get(finding["rule"], 0) + 1
@@ -1038,7 +1042,42 @@ def raw_linux_summary(log: Path, dest: Path) -> dict[str, Any]:
         # calls in which an app's AT-SPI request hit the runner's timeout (an app not answering on the bus)
         "atspi_stalled_calls": sum(1 for c in calls if c.get("atspi_stalled")),
         "atspi_stalled_pids": stalled_pids,
+        # who each stalled pid was (name, command line, parent), read from /proc when the runner first saw it stall
+        "atspi_stalled_procs": stalled_procs,
         "raw_tool_s": round(sum(float(c.get("elapsed_s") or 0) for c in calls), 2),
+    }
+
+
+def raw_linux_census(dest: Path, timeout_s: float = 60) -> dict[str, Any]:
+    """Before a raw-linux trial: every app on the AT-SPI bus, and who does not answer. Never raises.
+
+    The full census goes to ``dest``; the row gets the count and the unresponsive apps' identities, and the trial's
+    runner gets their pids as suspects (raw_mcp.runner_env).
+    """
+    entry = ca.adapter_entry(ca.RAW_LINUX_ARM)
+    try:
+        done = subprocess.run(
+            [entry["command"], "-I", "-B", str(ca.RAW_LINUX_CENSUS)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=entry["env"],
+        )
+        found = json.loads((done.stdout.strip().splitlines() or ["{}"])[-1])
+        if not isinstance(found, dict) or "apps" not in found:
+            raise ValueError(f"census exited {done.returncode}: {done.stderr.strip()[-300:]}")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {"error": str(error)[:300], "apps": None, "unresponsive": []}
+    try:
+        dest.write_text(json.dumps(found, indent=2) + "\n", "utf-8")
+    except OSError:
+        pass
+    unresponsive = [a for a in found["apps"] if not a.get("answered")]
+    return {
+        "apps": len(found["apps"]),
+        "unresponsive": [
+            {"pid": a.get("pid"), "ms": a.get("ms"), **(a.get("proc") or {})} for a in unresponsive
+        ],
     }
 
 
@@ -1237,10 +1276,15 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
         if raw_arm:
             ca.RAW_LINUX_LOG.parent.mkdir(parents=True, exist_ok=True)
             ca.RAW_LINUX_LOG.unlink(missing_ok=True)
+            census = raw_linux_census(artifacts / "atspi-census.json")
+            row["raw_linux_census"] = census
             settings = {
                 "trial_id": entry["trial_id"],
                 "foreground_grant": v2.foreground_grant(spec),
                 "coverage": spec.get("atspi_coverage") or {},
+                "atspi_suspect": sorted(
+                    {u["pid"] for u in census["unresponsive"] if isinstance(u.get("pid"), int)}
+                ),
             }
             ca.RAW_LINUX_TRIAL.write_text(json.dumps(settings) + "\n", "utf-8")
             shutil.copy(ca.RAW_LINUX_TRIAL, artifacts / "raw-trial.json")

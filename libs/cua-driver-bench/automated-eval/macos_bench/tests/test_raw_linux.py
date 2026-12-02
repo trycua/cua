@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -424,6 +425,105 @@ class TaskGrantTest(unittest.TestCase):
             self.assertEqual(v2.foreground_grant_problems(t, specs[t]), [], t)
         self.assertFalse(v2.foreground_grant({"foreground_grant": {"granted": "yes", "reason": "x"}}))
         self.assertTrue(v2.foreground_grant_problems("X", {"foreground_grant": True}))
+
+
+
+class StalledAppIdentityTest(unittest.TestCase):
+    """#7621: a pid that stalls the AT-SPI bus is named (process name, command line, parent), not just counted."""
+
+    def fake_proc(self, root: Path) -> None:
+        for pid, comm, argv, ppid in ((773, "xfdesktop", b"xfdesktop\0--sm-client-id\0x1\0", 1), (1, "init", b"/sbin/init\0", 0)):
+            d = root / str(pid)
+            d.mkdir()
+            (d / "comm").write_text(comm + "\n")
+            (d / "cmdline").write_bytes(argv)
+            (d / "stat").write_text(f"{pid} ({comm}) S {ppid} " + " ".join(["0"] * 17) + " 4242 0\n")
+            (d / "status").write_text(f"Name:\t{comm}\nPPid:\t{ppid}\n")
+
+    def test_identity_reads_proc_and_reports_a_gone_pid(self):
+        import procinfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_proc(root)
+            who = procinfo.identity(773, root)
+            self.assertEqual(
+                {k: who[k] for k in ("pid", "name", "cmdline", "ppid", "parent", "start_ticks")},
+                {
+                    "pid": 773,
+                    "name": "xfdesktop",
+                    "cmdline": "xfdesktop --sm-client-id x1",
+                    "ppid": 1,
+                    "parent": "init",
+                    "start_ticks": 4242,
+                },
+            )
+            self.assertEqual(procinfo.identity(9999, root), {"pid": 9999, "gone": True})
+            self.assertEqual(procinfo.identity(-1, root), {"pid": -1, "gone": True})
+
+    def test_runner_records_each_stalled_pid_once_with_its_identity(self):
+        fake = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {"gi": fake, "gi.repository": fake}):
+            sys.modules.pop("raw", None)
+            with mock.patch("ctypes.CDLL"), mock.patch("ctypes.util.find_library", return_value="x"):
+                import raw  # noqa: PLC0415
+
+                try:
+                    seen = []
+                    with mock.patch.object(raw.procinfo, "identity", side_effect=lambda pid: seen.append(pid) or {"pid": pid, "name": "hung"}):
+                        acc = mock.MagicMock()
+                        acc.get_process_id.return_value = 773
+                        raw._note_stall(acc, RuntimeError("Timeout was reached"))
+                        raw._note_stall(acc, RuntimeError("Timeout was reached"))
+                        raw._note_stall(acc, RuntimeError("not a timeout"))
+                        raw._record_stall(12, "no answer within the AT-SPI timeout")
+                    self.assertEqual(seen, [773, 12])
+                    self.assertEqual(raw.STATE.stalled, {773: "Timeout was reached", 12: "no answer within the AT-SPI timeout"})
+                    self.assertEqual(raw.STATE.stalled_procs[773], {"pid": 773, "name": "hung"})
+                finally:
+                    sys.modules.pop("raw", None)
+
+    def test_census_names_the_apps_that_do_not_answer(self):
+        import atspi_census
+
+        def app(pid, name=None, error=None, slow=False):
+            a = mock.MagicMock()
+            a.get_process_id.return_value = pid
+
+            def get_name():
+                if slow:
+                    now[0] += 0.95
+                if error:
+                    raise error
+                return name
+
+            a.get_name.side_effect = get_name
+            return a
+
+        now = [0.0]
+        apps = [
+            app(10, "BenchLab"),
+            None,
+            app(773, error=RuntimeError("Timeout was reached")),
+            app(800, "slow", slow=True),
+        ]
+        desktop = mock.MagicMock()
+        desktop.get_child_count.return_value = len(apps)
+        desktop.get_child_at_index.side_effect = lambda i: apps[i]
+        found = atspi_census.census(desktop, 1000, clock=lambda: now[0], identify=lambda pid: {"name": f"p{pid}"})
+        self.assertEqual(found["unresponsive"], [773, 800])
+        self.assertEqual([a["pid"] for a in found["apps"]], [10, 773, 800])
+        self.assertTrue(found["apps"][0]["answered"])
+        self.assertEqual(found["apps"][1]["error"], "Timeout was reached")
+        self.assertEqual(found["apps"][1]["proc"], {"name": "p773"})
+
+    def test_census_suspects_reach_the_first_script_of_the_trial(self):
+        import raw_mcp
+
+        with mock.patch.dict(raw_mcp.STALLED, {"t1": {"42"}}, clear=True):
+            env = raw_mcp.runner_env({"trial_id": "t1", "atspi_suspect": [773, "7", -1, True]})
+            self.assertEqual(env["RAW_ATSPI_SUSPECT"], "42,773")
+            self.assertEqual(raw_mcp.runner_env({"trial_id": "t2", "atspi_suspect": [773]})["RAW_ATSPI_SUSPECT"], "773")
 
 
 if __name__ == "__main__":

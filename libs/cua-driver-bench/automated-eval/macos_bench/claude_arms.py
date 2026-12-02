@@ -359,6 +359,8 @@ RAW_LINUX_LOG = Path("/tmp/cdb-raw-linux/calls.jsonl")  # the session's private 
 # its AT-SPI coverage labels. The arm has no Cua Driver: no daemon runs during its trials and its lint blocks any call
 # path to one (DRV1).
 RAW_LINUX_TRIAL = RAW_LINUX_LOG.parent / "trial.json"
+# Lists every app on the AT-SPI bus before a raw-linux trial and names those that do not answer (run_bench).
+RAW_LINUX_CENSUS = ADAPTER_TOOLS / "raw_linux" / "atspi_census.py"
 ADAPTER_ARMS = {
     "cc-agent-desktop": AGENT_DESKTOP_SERVER,
     "cc-browser-use": BROWSER_USE_SERVER,

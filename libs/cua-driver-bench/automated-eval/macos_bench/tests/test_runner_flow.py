@@ -1050,6 +1050,56 @@ class GateTest(unittest.TestCase):
             self.assertEqual(caught.exception.reason, "TIME")
 
 
+class RawLinuxStallTest(unittest.TestCase):
+    """#7621: a raw-linux trial names every app that stalls the AT-SPI bus, before and during the trial."""
+
+    def test_summary_names_each_stalled_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "calls.jsonl"
+            who = {"pid": 773, "name": "xfdesktop", "cmdline": "xfdesktop"}
+            calls = [
+                {"ok": True, "atspi_stalled": {"773": "Timeout"}, "atspi_stalled_procs": {"773": who}},
+                {"ok": True, "atspi_stalled": {"773": "Timeout"}, "atspi_stalled_procs": {"773": {"pid": 773, "gone": True}}},
+                {"ok": True},
+            ]
+            log.write_text("".join(json.dumps(c) + "\n" for c in calls))
+            summary = rb.raw_linux_summary(log, Path(tmp) / "raw-calls.jsonl")
+        self.assertEqual(summary["atspi_stalled_calls"], 2)
+        self.assertEqual(summary["atspi_stalled_pids"], ["773"])
+        self.assertEqual(summary["atspi_stalled_procs"], {"773": who})  # first sighting, while the process lived
+
+    def test_census_before_the_trial_names_unresponsive_apps_and_never_raises(self) -> None:
+        found = {
+            "timeout_ms": 1000,
+            "apps": [
+                {"pid": 10, "name": "BenchLab", "answered": True, "ms": 3, "proc": {"pid": 10, "name": "python3"}},
+                {"pid": 773, "name": None, "answered": False, "ms": 1000, "proc": {"pid": 773, "name": "xfdesktop"}},
+            ],
+            "unresponsive": [773],
+        }
+        entry = {"command": "/usr/bin/python3", "env": {"DISPLAY": ":9"}}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rb.ca, "adapter_entry", return_value=entry):
+            dest = Path(tmp) / "atspi-census.json"
+            done = mock.Mock(returncode=0, stdout=json.dumps(found) + "\n", stderr="")
+            with mock.patch.object(rb.subprocess, "run", return_value=done) as run:
+                got = rb.raw_linux_census(dest)
+            self.assertEqual(run.call_args.args[0][-1], str(rb.ca.RAW_LINUX_CENSUS))
+            self.assertEqual(run.call_args.kwargs["env"], entry["env"])
+            self.assertEqual(json.loads(dest.read_text()), found)
+            self.assertEqual(got, {"apps": 2, "unresponsive": [{"pid": 773, "ms": 1000, "name": "xfdesktop"}]})
+            for side in (
+                rb.subprocess.TimeoutExpired("census", 60),
+                OSError("no python"),
+                mock.Mock(returncode=1, stdout="", stderr="no bus"),
+            ):
+                kwargs = {"side_effect": side} if isinstance(side, BaseException) else {"return_value": side}
+                with self.subTest(side=side), mock.patch.object(rb.subprocess, "run", **kwargs):
+                    got = rb.raw_linux_census(dest)
+                self.assertIsNone(got["apps"])
+                self.assertEqual(got["unresponsive"], [])
+                self.assertTrue(got["error"])
+
+
 class FinalizeTest(unittest.TestCase):
     def test_finalize_flags_incomplete_blocks_and_keeps_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -4230,12 +4230,14 @@ fn num_lock_mask(modmap: &GetModifierMappingReply, mapping: &GetKeyboardMappingR
     let mut mask = 0;
     for (index, row) in modmap.keycodes.chunks(kpm.max(1)).take(8).enumerate() {
         let num_lock = row.iter().any(|&keycode| {
-            let start = (keycode as usize).wrapping_sub(8) * per;
-            keycode >= 8
-                && mapping
-                    .keysyms
-                    .get(start..start + per)
-                    .is_some_and(|syms| syms.contains(&NUM_LOCK))
+            // An empty slot in a modifier row is keycode 0.
+            let Some(slot) = (keycode as usize).checked_sub(8) else {
+                return false;
+            };
+            mapping
+                .keysyms
+                .get(slot * per..(slot + 1) * per)
+                .is_some_and(|syms| syms.contains(&NUM_LOCK))
         });
         if num_lock {
             mask |= 1 << index;

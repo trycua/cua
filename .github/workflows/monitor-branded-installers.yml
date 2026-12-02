@@ -210,10 +210,31 @@ jobs:
             codesign --verify --deep --strict --verbose=2 "$APP"
             # Gatekeeper is what blocks a user's first launch; require the
             # notarized Developer ID assessment, not just a valid signature.
-            ASSESSMENT=$(spctl -a -vvv -t exec "$APP" 2>&1)
-            echo "$ASSESSMENT"
-            grep -Fqx "source=Notarized Developer ID" <<< "$ASSESSMENT"
-            grep -Eq '^origin=Developer ID Application: .+ \(YCK386LBJ7\)$' <<< "$ASSESSMENT"
+            # The stapled ticket is the offline proof of notarization: if it is
+            # invalid, the release really is broken, so fail without retrying.
+            xcrun stapler validate "$APP"
+            # spctl exits 3 when it denies an assessment. On fresh hosted
+            # runners syspolicyd sometimes denies an app whose stapled ticket
+            # is valid, and later runs on the same release pass. Capture the
+            # status instead of letting `set -e` exit before the output is
+            # printed, and retry so only a persistent denial fails the canary.
+            for attempt in 1 2 3 4; do
+              SPCTL_RC=0
+              ASSESSMENT=$(spctl -a -vvv -t exec "$APP" 2>&1) || SPCTL_RC=$?
+              echo "spctl attempt $attempt (exit $SPCTL_RC):"
+              echo "$ASSESSMENT"
+              if [[ "$SPCTL_RC" == "0" ]] \
+                && grep -Fqx "source=Notarized Developer ID" <<< "$ASSESSMENT" \
+                && grep -Eq '^origin=Developer ID Application: .+ \(YCK386LBJ7\)$' <<< "$ASSESSMENT"; then
+                break
+              fi
+              if [[ "$attempt" == "4" ]]; then
+                echo "::error::Gatekeeper did not accept $APP as a notarized Developer ID app after $attempt attempts (spctl exit $SPCTL_RC)"
+                exit 1
+              fi
+              echo "::warning::spctl attempt $attempt did not accept $APP (exit $SPCTL_RC); retrying"
+              sleep $((attempt * 15))
+            done
           fi
 
       - name: Run the canonical Windows installer with default resolution

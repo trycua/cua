@@ -919,7 +919,7 @@ impl Tool for TypeTextTool {
             .await;
             return match result {
                 Ok(Ok(("background_unavailable", _))) => background_keyboard_refusal(atspi_up()),
-                Ok(Ok((_, Some(report)))) => type_text_mpx_result(text_len, *report),
+                Ok(Ok((_, Some(report)))) => type_text_mpx_result(text_len, report),
                 Ok(Ok((path, None))) => ToolResult::text(format!(
                     "Typed {text_len} character(s) (terminal emulator: pty/XTest key events)."
                 ))
@@ -1209,7 +1209,7 @@ impl Tool for TypeTextTool {
                 &format!("via X11, delivery_mode={mode_label}"),
             ),
             Ok(Ok(("background_unavailable", _))) => background_keyboard_refusal(atspi_up()),
-            Ok(Ok((_, Some(report)))) => type_text_mpx_result(text_len, *report),
+            Ok(Ok((_, Some(report)))) => type_text_mpx_result(text_len, report),
             Ok(Ok((path, None))) => ToolResult::text(format!(
                 "Typed {text_len} character(s) (via X11, delivery_mode={mode_label})."
             ))

@@ -176,18 +176,13 @@ impl Tool for LaunchAppTool {
             return err;
         }
 
-        // Launch flags reach only a fresh process, so remember which pids
-        // were already running: a launch that resolves to one of them handed
-        // the request to an existing browser that keeps its original argv.
-        let running_before_launch: Vec<i32> = if chromium_background_flags {
+        // Launch flags reach only a fresh process, so note when the launch
+        // began: a launch that resolves to a process started before it handed
+        // the request to a running app that keeps its original argv.
+        let launch_started = chromium_background_flags.then(|| {
             add_chromium_background_flags(&mut additional_arguments);
-            crate::apps::list_running_apps()
-                .into_iter()
-                .map(|app| app.pid)
-                .collect()
-        } else {
-            Vec::new()
-        };
+            now_stamp()
+        });
 
         // Build env dict for webkit inspector.
         let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -502,8 +497,12 @@ impl Tool for LaunchAppTool {
 
                 let mut summary =
                     format!("Launched {app_name} (pid {pid}) in background.{port_summary}");
-                let chromium_flags = chromium_background_flags
-                    .then(|| chromium_background_flags_outcome(pid, &running_before_launch));
+                let chromium_flags = launch_started.map(|started| {
+                    chromium_background_flags_outcome(
+                        crate::ax::enablement::process_start_stamp(pid),
+                        started,
+                    )
+                });
                 if let Some(outcome) = &chromium_flags {
                     if outcome["applied"] == Value::Bool(false) {
                         summary.push_str(&format!(
@@ -590,11 +589,23 @@ fn add_chromium_background_flags(arguments: &mut Vec<String>) {
     arguments.splice(0..0, missing);
 }
 
+/// Wall-clock time in the `(seconds, microseconds)` form of a process start
+/// stamp.
+fn now_stamp() -> crate::ax::enablement::ProcessStartStamp {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (now.as_secs(), u64::from(now.subsec_micros()))
+}
+
 /// Whether the requested Chromium background flags reached the launched
-/// process: they did not when the launch resolved to a process that was
-/// already running before it.
-fn chromium_background_flags_outcome(pid: i32, running_before_launch: &[i32]) -> Value {
-    if running_before_launch.contains(&pid) {
+/// process: they did not when that process started before the launch began,
+/// because the launch was handed to an app that was already running.
+fn chromium_background_flags_outcome(
+    process_started: Option<crate::ax::enablement::ProcessStartStamp>,
+    launch_started: crate::ax::enablement::ProcessStartStamp,
+) -> Value {
+    if process_started.is_some_and(|started| started < launch_started) {
         serde_json::json!({
             "requested": true,
             "applied": false,
@@ -604,7 +615,6 @@ fn chromium_background_flags_outcome(pid: i32, running_before_launch: &[i32]) ->
         serde_json::json!({
             "requested": true,
             "applied": true,
-            "flags": CHROMIUM_BACKGROUND_FLAGS,
         })
     }
 }
@@ -839,9 +849,9 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_cua_driver_bundle_id, local_file_target, name_miss_refusal, normalize_launch_url,
-        preflight_file_urls, rank_launch_windows, response_identity, structured_launch_failure,
-        LaunchAppTool,
+        add_chromium_background_flags, chromium_background_flags_outcome, is_cua_driver_bundle_id,
+        local_file_target, name_miss_refusal, normalize_launch_url, preflight_file_urls,
+        rank_launch_windows, response_identity, structured_launch_failure, LaunchAppTool,
     };
     use cua_driver_core::app_names::NameMiss;
     use cua_driver_core::tool::Tool;
@@ -1036,9 +1046,9 @@ mod tests {
     }
 
     #[test]
-    fn chromium_background_flags_report_a_running_browser_as_not_applied() {
+    fn chromium_background_flags_report_a_process_started_before_launch_as_not_applied() {
         assert_eq!(
-            chromium_background_flags_outcome(42, &[7, 42]),
+            chromium_background_flags_outcome(Some((100, 5)), (100, 6)),
             serde_json::json!({
                 "requested": true,
                 "applied": false,
@@ -1046,15 +1056,12 @@ mod tests {
             })
         );
         assert_eq!(
-            chromium_background_flags_outcome(43, &[7, 42]),
-            serde_json::json!({
-                "requested": true,
-                "applied": true,
-                "flags": [
-                    "--force-renderer-accessibility",
-                    "--disable-backgrounding-occluded-windows",
-                ],
-            })
+            chromium_background_flags_outcome(Some((100, 6)), (100, 6)),
+            serde_json::json!({ "requested": true, "applied": true })
+        );
+        assert_eq!(
+            chromium_background_flags_outcome(None, (100, 6)),
+            serde_json::json!({ "requested": true, "applied": true })
         );
     }
 

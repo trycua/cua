@@ -165,6 +165,18 @@ fn unique_actionable(
     }
 }
 
+/// The window's native text fields that accept `AXPress`. A localized Chrome
+/// names its address field in the UI language ("地址和搜索栏"), so when it is
+/// the only one of these, it is the address field. Page fields are web content.
+fn native_pressable_fields(nodes: &[AXNode]) -> Vec<(usize, &AXNode)> {
+    distinct_elements(
+        nodes.iter().enumerate().filter(|(_, node)| {
+            node.role == "AXTextField" && !node.in_web_content && has_action(node, "AXPress")
+        }),
+        is_same_element,
+    )
+}
+
 /// The address fields holding the exact setup URL. Chrome names the field
 /// "Address and search bar", but a localized Chrome names it in the UI
 /// language ("地址和搜索栏"), so an unlabelled field counts only when it is the
@@ -175,15 +187,7 @@ fn setup_url_omniboxes<'a>(
     nodes: &'a [AXNode],
     descriptor: &BrowserSetupDescriptor,
 ) -> Vec<(usize, &'a AXNode)> {
-    let native_field = |node: &AXNode| node.role == "AXTextField" && !node.in_web_content;
-    let pressable = distinct_elements(
-        nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| native_field(node) && has_action(node, "AXPress")),
-        is_same_element,
-    );
-    let sole_field = match pressable.as_slice() {
+    let sole_field = match native_pressable_fields(nodes).as_slice() {
         [(index, _)] => Some(*index),
         _ => None,
     };
@@ -191,7 +195,7 @@ fn setup_url_omniboxes<'a>(
         nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| native_field(node)),
+            .filter(|(_, node)| node.role == "AXTextField" && !node.in_web_content),
         is_same_element,
     )
     .into_iter()
@@ -311,16 +315,7 @@ fn unique_omnibox(
     {
         return Ok(element);
     }
-    // A localized Chrome names the field in the UI language ("地址和搜索栏"):
-    // fall back to the window's one native pressable text field. Page fields
-    // are web content; any other count refuses.
-    let native_fields = distinct_elements(
-        nodes.iter().enumerate().filter(|(_, node)| {
-            node.role == "AXTextField" && !node.in_web_content && has_action(node, "AXPress")
-        }),
-        is_same_element,
-    );
-    match native_fields.as_slice() {
+    match native_pressable_fields(nodes).as_slice() {
         [(_, node)] => Ok(node.element_ptr),
         [] => Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,

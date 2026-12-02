@@ -334,14 +334,14 @@ unsafe fn menu_beside(element: AXUIElementRef, deadline: std::time::Instant) -> 
     found
 }
 
-/// Whether an AXPress on an element would be a silent no-op that a routed
+/// Whether an element-token AXPress would be a silent no-op that a routed
 /// pixel click should replace. AX returns success for a press the element
-/// never advertised; that press is hollow on a toolkit that drops routed mouse
-/// events (LibreOffice's VCL) and on web content, where Chromium advertises and
-/// performs AXPress only in screen-reader mode, which an embedder such as Dia
-/// never enters. `hollow_surface` is only evaluated for an unadvertised press.
-fn press_is_hollow(advertised: &[String], hollow_surface: impl FnOnce() -> bool) -> bool {
-    !advertised.iter().any(|action| action == "AXPress") && hollow_surface()
+/// never advertised; on web content that press is hollow, because Chromium
+/// advertises and performs AXPress only in screen-reader mode, which an
+/// embedder such as Dia never enters. `in_web_content` is only evaluated for
+/// an unadvertised press.
+fn press_is_hollow(advertised: &[String], in_web_content: impl FnOnce() -> bool) -> bool {
+    !advertised.iter().any(|action| action == "AXPress") && in_web_content()
 }
 
 /// AXPress on a radio button or checkbox that advertises it: a press whose
@@ -2773,7 +2773,7 @@ mod hollow_press_tests {
     fn only_an_unadvertised_press_on_a_hollow_surface_is_replaced() {
         let unadvertised = vec!["AXShowMenu".to_owned(), "AXScrollToVisible".to_owned()];
         let advertised = vec!["AXPress".to_owned(), "AXShowMenu".to_owned()];
-        // Web content (or VCL) without AXPress: the press would be a no-op.
+        // Web content without AXPress: the press would be a no-op.
         assert!(press_is_hollow(&unadvertised, || true));
         // A native element without AXPress keeps the AX press it may still honor.
         assert!(!press_is_hollow(&unadvertised, || false));

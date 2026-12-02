@@ -282,7 +282,7 @@ fn try_type_focused_document_append_unbounded(
                 let units = search_caret_units(&caret_text, |units| {
                     let range = range_from_start(units)?;
                     unsafe { range.GetText(-1) }
-                        .map(|text| text.to_string())
+                        .map(|text| text.to_vec())
                         .map_err(|_| "TextPattern caret read-back failed after dispatch")
                 })?
                 .ok_or("TextPattern caret did not land after the typed text")?;
@@ -430,26 +430,29 @@ fn is_plain_text_document_class(class: &str) -> bool {
 /// the end of `expected`. Providers differ in what one unit covers (UTF-16
 /// units, scalar values, graphemes, a CRLF pair), so the count is searched
 /// rather than computed: a read shorter than `expected` is a prefix of it,
-/// and a longer one runs past it.
+/// and a longer one runs past it. Reads stay UTF-16 so a read that ends
+/// inside a surrogate pair still compares as a prefix.
 fn search_caret_units<E>(
     expected: &str,
-    mut read: impl FnMut(i32) -> Result<String, E>,
+    mut read: impl FnMut(i32) -> Result<Vec<u16>, E>,
 ) -> Result<Option<i32>, E> {
-    let expected = normalize_document_line_endings(expected);
-    let newlines = expected.matches('\n').count();
+    const CR: u16 = b'\r' as u16;
+    const LF: u16 = b'\n' as u16;
+    let expected = normalize_line_ending_units(&expected.encode_utf16().collect::<Vec<_>>());
+    let newlines = expected.iter().filter(|&&unit| unit == LF).count();
     let mut low = 0i32;
-    let mut high = (expected.encode_utf16().count() + newlines) as i32;
+    let mut high = (expected.len() + newlines) as i32;
     while low <= high {
         let units = low + (high - low) / 2;
         let raw = read(units)?;
-        let reached = normalize_document_line_endings(&raw);
+        let reached = normalize_line_ending_units(&raw);
         if reached == expected {
             // A provider that stores CRLF as two units would otherwise leave
             // the caret between them.
-            if raw.ends_with('\r')
+            if raw.last() == Some(&CR)
                 && read(units + 1)?
-                    .strip_prefix(raw.as_str())
-                    .is_some_and(|next| next.starts_with('\n'))
+                    .strip_prefix(raw.as_slice())
+                    .is_some_and(|next| next.first() == Some(&LF))
             {
                 return Ok(Some(units + 1));
             }
@@ -462,6 +465,24 @@ fn search_caret_units<E>(
         }
     }
     Ok(None)
+}
+
+fn normalize_line_ending_units(units: &[u16]) -> Vec<u16> {
+    const CR: u16 = b'\r' as u16;
+    const LF: u16 = b'\n' as u16;
+    let mut normalized = Vec::with_capacity(units.len());
+    let mut iter = units.iter().copied().peekable();
+    while let Some(unit) = iter.next() {
+        if unit == CR {
+            if iter.peek() == Some(&LF) {
+                iter.next();
+            }
+            normalized.push(LF);
+        } else {
+            normalized.push(unit);
+        }
+    }
+    normalized
 }
 
 fn within_size_cap(probed_units: usize) -> bool {
@@ -562,29 +583,53 @@ mod tests {
         assert!(!same_selection(None, None));
     }
 
-    fn provider(units: Vec<&'static str>) -> impl FnMut(i32) -> Result<String, ()> {
-        move |count| Ok(units.iter().take(count.max(0) as usize).copied().collect())
+    fn provider(units: Vec<Vec<u16>>) -> impl FnMut(i32) -> Result<Vec<u16>, ()> {
+        move |count| {
+            Ok(units
+                .iter()
+                .take(count.max(0) as usize)
+                .flatten()
+                .copied()
+                .collect())
+        }
+    }
+
+    fn units(parts: &[&str]) -> Vec<Vec<u16>> {
+        parts
+            .iter()
+            .map(|part| part.encode_utf16().collect())
+            .collect()
     }
 
     #[test]
     fn the_caret_search_lands_after_the_text_whatever_a_provider_unit_covers() {
-        let graphemes = vec!["a", "e\u{301}", "\r", "b", "t", "a", "i", "l"];
+        let graphemes = units(&["a", "e\u{301}", "\r", "b", "t", "a", "i", "l"]);
         assert_eq!(
             search_caret_units("ae\u{301}\nb", provider(graphemes)),
             Ok(Some(4))
         );
-        let utf16 = vec!["x", "\u{1f642}", "", "y", "z"];
+        let scalars = units(&["x", "\u{1f642}", "y", "z"]);
         assert_eq!(
-            search_caret_units("x\u{1f642}y", provider(utf16)),
-            Ok(Some(4))
+            search_caret_units("x\u{1f642}y", provider(scalars)),
+            Ok(Some(3))
         );
-        let crlf_pair = vec!["a", "\r\n", "b", "c"];
+        let utf16 = vec![
+            vec![u16::from(b'a')],
+            vec![0xD83D],
+            vec![0xDE42],
+            vec![u16::from(b'b')],
+        ];
+        assert_eq!(
+            search_caret_units("a\u{1f642}", provider(utf16)),
+            Ok(Some(3))
+        );
+        let crlf_pair = units(&["a", "\r\n", "b", "c"]);
         assert_eq!(search_caret_units("a\nb", provider(crlf_pair)), Ok(Some(3)));
-        let crlf_units = vec!["a", "\r", "\n", "b"];
+        let crlf_units = units(&["a", "\r", "\n", "b"]);
         assert_eq!(search_caret_units("a\n", provider(crlf_units)), Ok(Some(3)));
-        let lone_cr = vec!["a", "\r", "b"];
+        let lone_cr = units(&["a", "\r", "b"]);
         assert_eq!(search_caret_units("a\n", provider(lone_cr)), Ok(Some(2)));
-        let other = vec!["a", "x", "c"];
+        let other = units(&["a", "x", "c"]);
         assert_eq!(search_caret_units("ab", provider(other)), Ok(None));
     }
 

@@ -908,6 +908,30 @@ fn await_value(element: AXUIElementRef, expected: &str) -> bool {
     }
 }
 
+/// The first typed key never showed in the field, which still reads as it
+/// did before typing: nothing went in. A field hosted out of the app's process
+/// (an NSSavePanel's name field) never sees keys posted to the app's pid.
+#[derive(Debug)]
+struct NoKeyLanded;
+
+impl std::fmt::Display for NoKeyLanded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "typed keys did not reach the field, so its value was written through AXValue alone",
+        )
+    }
+}
+
+impl std::error::Error for NoKeyLanded {}
+
+/// Whether a first key that did not show left the field as it was before
+/// typing, read again after one more confirmation window so a late key is
+/// not mistaken for none.
+fn first_key_never_landed(element: AXUIElementRef, baseline: &str) -> bool {
+    std::thread::sleep(KEY_CONFIRM_TIMEOUT);
+    unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(baseline)
+}
+
 /// Type `value` into the focused, empty field one character at a time. Each
 /// character goes out only while the field still takes the keys (checked
 /// without refocusing) and only after the field shows everything typed before
@@ -921,6 +945,7 @@ fn type_confirmed(
     element_ptr: usize,
     window_id: u32,
     value: &str,
+    baseline: &str,
 ) -> anyhow::Result<(bool, Option<usize>)> {
     let total = value.chars().count();
     let mut typed = String::with_capacity(value.len());
@@ -935,6 +960,9 @@ fn type_confirmed(
         crate::input::keyboard::type_text_with_delay(pid, ch.encode_utf8(&mut key), 0)?;
         typed.push(ch);
         if !await_value(element, &typed) {
+            if sent == 0 && first_key_never_landed(element, baseline) {
+                return Err(NoKeyLanded.into());
+            }
             anyhow::bail!(
                 "the field did not show character {} of {total} in time, so typing stopped; it \
                  may hold part of the text",
@@ -1138,7 +1166,7 @@ fn set_value_blocking(
             delivered: None,
         })
     } else if let WritePlan::Retype(end) = plan {
-        retype_blocking(
+        match retype_blocking(
             element,
             element_ptr,
             element_index,
@@ -1147,7 +1175,19 @@ fn set_value_blocking(
             value,
             end,
             &role,
-        )
+        ) {
+            // Nothing was typed: write AXValue as for any other field.
+            Err(error) if error.is::<NoKeyLanded>() => set_value_blocking(
+                element_ptr,
+                element_index,
+                pid,
+                window_id,
+                value,
+                WritePlan::Unprovable(error.to_string()),
+                webkit_field,
+            ),
+            result => result,
+        }
     } else {
         // Default path: write AXValue directly. Numeric controls (AXSlider /
         // AXStepper) reject a CFString with -25201 and need a CFNumber; text
@@ -1486,6 +1526,7 @@ fn retype_blocking(
              selected, so no key could be confirmed; nothing was typed"
         );
     };
+    let mut baseline = current.as_str();
     if needs_clear_first(&current, value) {
         if !keys_reach(pid, element_ptr, window_id) {
             anyhow::bail!(
@@ -1500,12 +1541,13 @@ fn retype_blocking(
                  was typed"
             );
         }
+        baseline = "";
     }
 
     let (delivered_all, delivered) = if value.is_empty() {
         (true, Some(0))
     } else {
-        type_confirmed(pid, element, element_ptr, window_id, value)?
+        type_confirmed(pid, element, element_ptr, window_id, value, baseline)?
     };
 
     // A field that auto-advanced or lost focus while typing would pass the

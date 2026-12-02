@@ -382,7 +382,6 @@ impl Drop for ScratchDir {
 mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
-    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::{UnixListener, UnixStream};
 
     #[test]

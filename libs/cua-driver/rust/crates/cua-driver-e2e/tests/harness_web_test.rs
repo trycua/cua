@@ -206,6 +206,7 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
     )
     .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
     let token = RefCell::new(None);
+    let fence = RefCell::new(None);
     let payload = RefCell::new(String::new());
     run_web_case_with_preparation(
         case,
@@ -239,6 +240,9 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
             let index = ax::element_index_by_id(state.tree_text(), "txt-input")
                 .expect("text input missing from fresh WebView2 snapshot");
             token.replace(Some(state.element_token(index).to_owned()));
+            let index = ax::element_index_by_id(state.tree_text(), "keyboard-input")
+                .expect("fence input missing from fresh WebView2 snapshot");
+            fence.replace(Some(state.element_token(index).to_owned()));
         },
         |pid, wid, driver, journal| {
             let response = driver.call(
@@ -255,9 +259,24 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
                 response.text()
             );
             assert_eq!(response.structured()["code"], "background_unavailable");
-            wait_for_journal_text(journal, "lbl-input-mirror", "mirror=");
-            wait_for_journal_text(journal, "lbl-input-payload", &payload.borrow());
-            assert_eq!(journal.snapshot()["txt-input"]["value"], "");
+            // A later write to another field forces a fresh fixture sample, so
+            // a write the refused call made cannot hide behind a stale one.
+            let fenced = driver.call(
+                "set_value",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid,
+                    "element_token": fence.borrow().as_ref().unwrap(),
+                    "value": "after-refusal",
+                }),
+            );
+            assert!(!fenced.is_error(), "fence write failed: {}", fenced.text());
+            let state = wait_for_journal_value(journal, "keyboard-input", "after-refusal");
+            assert_eq!(state["txt-input"]["value"], "");
+            assert_eq!(state["lbl-input-mirror"]["text"], "mirror=");
+            assert_eq!(
+                state["lbl-input-payload"]["text"],
+                payload.borrow().as_str()
+            );
             response.text().to_owned()
         },
         |message, mut passed| {
@@ -272,6 +291,21 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
             )
         },
     );
+}
+
+fn wait_for_journal_value(journal: &FixtureJournal, id: &str, expected: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let state = journal.snapshot();
+        if state[id]["value"] == expected {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "WebView2 fixture journal {id:?} value did not reach {expected:?}: {state}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 // ── element geometry from the accessibility tree ───────────────────────────

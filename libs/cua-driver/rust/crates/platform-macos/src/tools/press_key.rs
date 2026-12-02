@@ -6,8 +6,8 @@ use core_foundation::base::CFRelease;
 use cua_driver_contract::PressKeyInput;
 use cua_driver_core::{
     action_record::{
-        ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
-        EvidenceKind, RequestedDelivery,
+        ActionEffect, ActionEscalation, ActionEvidence, ActionExecutionRecord, ActionTransport,
+        ActualDelivery, EscalationKind, EvidenceKind, RequestedDelivery,
     },
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -159,7 +159,29 @@ fn ax_state_changed(before: &AxKeyState, after: &AxKeyState) -> bool {
         || matches!((before.selected, after.selected), (Some(before), Some(after)) if before != after)
 }
 
-fn action_record(confirmed: bool, foreground: bool) -> ActionExecutionRecord {
+/// The legacy payload of a delivered key, with the foreground escalation when an
+/// unverifiable background key went to a Chromium or Electron app.
+fn delivered_structured(confirmed: bool, foreground: bool, chromium_embedder: bool) -> Value {
+    let mut structured = serde_json::json!({
+        "path": if foreground { "key_events_fg" } else { "key_events" },
+        "verified": confirmed,
+        "effect": if confirmed { "confirmed" } else { "unverifiable" },
+    });
+    if !confirmed {
+        if let Some(escalation) =
+            super::chromium_background_key_escalation(foreground, chromium_embedder)
+        {
+            structured["escalation"] = escalation;
+        }
+    }
+    structured
+}
+
+fn action_record(
+    confirmed: bool,
+    foreground: bool,
+    chromium_embedder: bool,
+) -> ActionExecutionRecord {
     let effect = if confirmed {
         ActionEffect::Confirmed
     } else {
@@ -197,6 +219,12 @@ fn action_record(confirmed: bool, foreground: bool) -> ActionExecutionRecord {
                 "the key events were constructed and the PID-routed post was attempted".into()
             },
         });
+        if super::chromium_background_key_escalation(foreground, chromium_embedder).is_some() {
+            record = record.escalation(ActionEscalation {
+                kind: EscalationKind::RetryWithForegroundDelivery,
+                detail: Some(super::CHROMIUM_BACKGROUND_KEY_NOTE.into()),
+            });
+        }
     }
     record.build().expect("press_key record is valid")
 }
@@ -241,7 +269,8 @@ fn def() -> &'static ToolDef {
                 "x": { "type": "number", "description": "Screenshot-pixel X: pixel-click to focus, then send the key. With y, no element_token." },
                 "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id sends to the frontmost app." },
-                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land.")
+                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land."),
+                "locked_input": super::locked_input_schema()
             },
             "additionalProperties": false
         }),
@@ -353,34 +382,41 @@ impl Tool for PressKeyTool {
         // destination, proven element ancestry) BEFORE anything is sent —
         // including the px focus click. delivery_mode:"foreground" stays the
         // caller's explicit last resort and is not gated here.
-        let _mutation_lease = if !fg {
+        let locked_input = args.get("locked_input").and_then(Value::as_bool) == Some(true);
+        let (_mutation_lease, under_lock) = if !fg {
             if let Some(wid) = window_id {
-                match super::gate_background_window_action(
+                match super::gate_background_keys(
                     pid,
                     wid,
                     pre_focus_ptr,
                     super::window_keyboard_action(
                         cua_driver_core::background_input::BackgroundAction::GenericKey,
                     ),
+                    locked_input,
                 )
                 .await
                 {
-                    Ok(lease) => Some(lease),
+                    Ok((lease, under_lock)) => (Some(lease), under_lock),
                     Err(refusal_result) => return refusal_result,
                 }
             } else {
-                None
+                (None, false)
             }
         } else {
-            None
+            (None, false)
         };
 
         // The addressed window must be the app's confirmed key window before
         // any key (or focus click) goes out; otherwise refuse (window_not_key).
-        let _key_scope = match super::acquire_key_scope(pid, window_id, fg).await {
+        // Under a lock it cannot be confirmed, and the caller accepted that.
+        let _key_scope = match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
             Ok(scope) => scope,
             Err(refusal) => return refusal,
         };
+
+        if let (true, Some(wid), Some(_), Some(_)) = (under_lock, window_id, px, py) {
+            return super::locked_pixel_refusal(pid, wid);
+        }
 
         // px form: pixel-click to focus, then the key goes to the focused element.
         // Reuses click's translation + delivery_mode; after it, deliver via the
@@ -493,6 +529,16 @@ impl Tool for PressKeyTool {
                             )
                         });
                     }
+                    // locked_input under a lock: the key alone, only while the
+                    // gate still holds, with nothing read back.
+                    if let Some(wid) = window_id.filter(|_| under_lock) {
+                        if !crate::input::keyboard::press_key_while(pid, &key, &m, || {
+                            super::locked_keys_may_send(pid, wid)
+                        })? {
+                            anyhow::bail!("{}", super::LOCKED_KEYS_STOPPED);
+                        }
+                        return Ok(false);
+                    }
                     // background (default): auth-envelope post, no raise.
                     dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
                         crate::input::ax_actions::with_confirmed_key_focus(
@@ -528,18 +574,34 @@ impl Tool for PressKeyTool {
                 } else {
                     ""
                 };
-                let mut structured = serde_json::json!({
-                    "path": if fg { "key_events_fg" } else { "key_events" },
-                    "verified": confirmed,
-                    "effect": if confirmed { "confirmed" } else { "unverifiable" },
-                });
+                let chromium_embedder = !fg
+                    && !confirmed
+                    && !under_lock
+                    && tokio::task::spawn_blocking(move || {
+                        super::type_text::is_chromium_embedder(pid)
+                    })
+                    .await
+                    .unwrap_or(false);
+                let mut structured = delivered_structured(confirmed, fg, chromium_embedder);
                 changes.add_window_identity(&mut structured);
+                let note = if under_lock {
+                    structured["locked_input"] = true.into();
+                    super::UNDER_LOCK_NOTE.to_owned()
+                } else if structured.get("escalation").is_some() {
+                    format!(" {}", super::CHROMIUM_BACKGROUND_KEY_NOTE)
+                } else {
+                    String::new()
+                };
                 ToolResult::text(format!(
-                    "✅ Pressed {display_key} on pid {pid}{label}.{}",
+                    "✅ Pressed {display_key} on pid {pid}{label}.{note}{}",
                     changes.result_suffix()
                 ))
                 .with_structured(structured)
-                .with_action_record(action_record(confirmed, fg))
+                .with_action_record(action_record(
+                    confirmed,
+                    fg,
+                    chromium_embedder,
+                ))
             }
             PressKeyDeliveryOutcome::Failed(error) => delivery_failed(error),
         }
@@ -569,6 +631,14 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(!poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || false));
         assert!(started.elapsed() >= AX_ORACLE_WAIT);
+    }
+
+    #[test]
+    fn locked_input_is_an_advertised_boolean() {
+        assert_eq!(
+            def().input_schema["properties"]["locked_input"]["type"],
+            "boolean"
+        );
     }
 
     #[test]
@@ -689,7 +759,7 @@ mod tests {
 
     #[test]
     fn accepted_without_oracle_has_no_escalation_but_ax_change_confirms() {
-        let unverifiable = action_record(false, false).public_result().unwrap();
+        let unverifiable = action_record(false, false, false).public_result().unwrap();
         assert_eq!(
             unverifiable.effect,
             cua_driver_contract::ActionEffect::Unverifiable
@@ -700,13 +770,72 @@ mod tests {
         );
         assert!(unverifiable.escalation.is_none());
 
-        let confirmed = action_record(true, false).public_result().unwrap();
+        let confirmed = action_record(true, false, false).public_result().unwrap();
         assert_eq!(
             confirmed.effect,
             cua_driver_contract::ActionEffect::Confirmed
         );
         assert_eq!(confirmed.evidence.unwrap().len(), 1);
         assert!(confirmed.escalation.is_none());
+    }
+
+    #[test]
+    fn a_background_key_to_a_chromium_app_recommends_foreground() {
+        assert_eq!(
+            delivered_structured(false, false, true),
+            serde_json::json!({
+                "path": "key_events",
+                "verified": false,
+                "effect": "unverifiable",
+                "escalation": {
+                    "recommended": "foreground",
+                    "reason": super::super::CHROMIUM_BACKGROUND_KEY_NOTE,
+                    "requires": ["window_id"]
+                }
+            })
+        );
+        let public = action_record(false, false, true).public_result().unwrap();
+        assert_eq!(
+            public.effect,
+            cua_driver_contract::ActionEffect::Unverifiable
+        );
+        assert_eq!(
+            public.escalation.unwrap().target,
+            cua_driver_contract::ActionEscalationTarget::Foreground
+        );
+    }
+
+    #[test]
+    fn other_key_results_carry_no_escalation() {
+        for (confirmed, foreground, chromium_embedder, expected) in [
+            (
+                false,
+                false,
+                false,
+                serde_json::json!({"path": "key_events", "verified": false, "effect": "unverifiable"}),
+            ),
+            (
+                false,
+                true,
+                true,
+                serde_json::json!({"path": "key_events_fg", "verified": false, "effect": "unverifiable"}),
+            ),
+            (
+                true,
+                false,
+                true,
+                serde_json::json!({"path": "key_events", "verified": true, "effect": "confirmed"}),
+            ),
+        ] {
+            assert_eq!(
+                delivered_structured(confirmed, foreground, chromium_embedder),
+                expected
+            );
+            let public = action_record(confirmed, foreground, chromium_embedder)
+                .public_result()
+                .unwrap();
+            assert!(public.escalation.is_none());
+        }
     }
 
     #[test]

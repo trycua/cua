@@ -1,0 +1,72 @@
+{
+ "schema": "cua.jev_use_drex_request_golden_v1",
+ "model": "drex-max",
+ "requests": {
+  "v1": {
+   "fixture": "jev-choice-request-v1.json",
+   "screenshot": null,
+   "body": {
+    "model": "drex-max",
+    "state": {
+     "observation": "{\"capture_id\":\"capture-fixture-1\",\"regions\":[{\"id\":\"submit-text\",\"kind\":\"text\",\"bounds\":{\"x\":300,\"y\":240,\"width\":100,\"height\":40},\"text\":\"Submit\",\"label\":null,\"confidence\":0.96,\"interactive\":true}],\"history\":[]}"
+    },
+    "questions": {
+     "candidate": {
+      "type": "choice",
+      "instructions": "Submit the verified form.",
+      "criteria": {
+       "submit-form": "Submit using the unique validated visual region.",
+       "reobserve": "Discard this decision set and obtain a fresh observation.",
+       "abstain": "Stop without acting if no supplied action is safe."
+      }
+     }
+    }
+   }
+  },
+  "v2": {
+   "fixture": "jev-choice-request-v2.json",
+   "screenshot": null,
+   "body": {
+    "model": "drex-max",
+    "state": {
+     "observation": "{\"capture_id\":\"capture-native-1\",\"regions\":[],\"history\":[{\"selected_id\":\"ax:button:increment\",\"outcome\":\"pressed the button \\\"Increment\\\"\"}],\"snapshot_id\":\"s0000002a\",\"elements\":[{\"role_class\":\"button\",\"label\":\"Increment\",\"state\":\"enabled\"},{\"role_class\":\"checkbox\",\"label\":\"I agree\",\"state\":\"unchecked\"},{\"role_class\":\"text_input\",\"label\":\"Note\",\"state\":\"empty\"}],\"candidate_sources\":{\"ax:button:increment\":\"ax\"}}"
+    },
+    "questions": {
+     "candidate": {
+      "type": "choice",
+      "instructions": "Set the counter to 3 by pressing Increment.",
+      "criteria": {
+       "ax:button:increment": "Press the button labeled \"Increment\".",
+       "reobserve": "Take no action and obtain a fresh observation.",
+       "abstain": "Stop without acting if no supplied action is safe."
+      }
+     }
+    }
+   }
+  },
+  "v1_with_screenshot": {
+   "fixture": "jev-choice-request-v1.json",
+   "screenshot": "jev-choice-request-v1.png",
+   "body": {
+    "model": "drex-max",
+    "state": {
+     "observation": "{\"capture_id\":\"capture-fixture-1\",\"regions\":[{\"id\":\"submit-text\",\"kind\":\"text\",\"bounds\":{\"x\":300,\"y\":240,\"width\":100,\"height\":40},\"text\":\"Submit\",\"label\":null,\"confidence\":0.96,\"interactive\":true}],\"history\":[]}"
+    },
+    "questions": {
+     "candidate": {
+      "type": "choice",
+      "instructions": "Submit the verified form.",
+      "criteria": {
+       "submit-form": "Submit using the unique validated visual region.",
+       "reobserve": "Discard this decision set and obtain a fresh observation.",
+       "abstain": "Stop without acting if no supplied action is safe."
+      }
+     }
+    },
+    "images": [
+     "sha256:382a72b4ddcb170a1ae57b536e2c7d336f62797df772e3ce24ec610f838287fa"
+    ]
+   }
+  }
+ }
+}

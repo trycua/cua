@@ -4001,6 +4001,30 @@ pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
     )
 }
 
+/// Role name of the accessible holding the widget focus in `pid`, and
+/// whether it implements `EditableText`, from the focus-event log only (no
+/// walk). `None` when the log has nothing current for the app.
+pub fn focused_input(pid: u32) -> Option<(String, bool)> {
+    bounded_for(
+        Duration::from_millis(400),
+        async {
+            let conn = shared_connection().await?;
+            let Some((acc, _)) = focused_accessible_via_events(conn, pid).await else {
+                return Ok(None);
+            };
+            let (role, ifaces) =
+                tokio::join!(call(acc.get_role_name()), call(acc.get_interfaces()));
+            let (Some(Ok(role)), Some(Ok(ifaces))) = (role, ifaces) else {
+                return Ok(None);
+            };
+            Ok(Some((role, ifaces.contains(Interface::EditableText))))
+        },
+        || Ok(None),
+    )
+    .ok()
+    .flatten()
+}
+
 /// Role and name of the accessible holding the widget focus in `pid`, from
 /// the focus-event log only (no walk): cheap enough to run after every
 /// pointer press, so a grid click can name the cell it landed on

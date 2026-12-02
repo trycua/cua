@@ -992,14 +992,6 @@ class Raw:
         lowered = [k.lower() for k in combo]
         if lint.combo(lowered) in lint.FOCUS_COMBOS:
             STATE.check("MB9", "keys " + "+".join(lowered))
-        focused = _ax_get(self.ax.app(pid), "AXFocusedUIElement")
-        role = _ax_get(focused, "AXRole") if focused is not None else None
-        rule = lint.popup_key_rule(lowered, role)
-        if rule:
-            STATE.check(
-                rule,
-                f"posted {'+'.join(lowered)} to {app_name(pid)}'s focused {role} (opens its menu)",
-            )
         flags = 0
         for k in lowered[:-1]:
             if k not in FLAGS:
@@ -1008,6 +1000,16 @@ class Raw:
         key = lowered[-1]
         if key not in KEYCODES:
             raise ValueError(f"unknown key {key!r}; for text use raw.post_text or set AXValue")
+        if key in lint.POPUP_OPEN_KEYS:
+            # read-only lookup: self.ax.app would also opt a Chromium app into its web tree and wait for it
+            focused = _ax_get(AX.AXUIElementCreateApplication(pid), "AXFocusedUIElement")
+            role = _ax_get(focused, "AXRole") if focused is not None else None
+            rule = lint.popup_key_rule(lowered, role)
+            if rule:
+                STATE.check(
+                    rule,
+                    f"posted {'+'.join(lowered)} to {app_name(pid)}'s focused {role} (opens its menu)",
+                )
         for down in (True, False):
             ev = Quartz.CGEventCreateKeyboardEvent(None, KEYCODES[key], down)
             Quartz.CGEventSetFlags(ev, flags)

@@ -208,8 +208,10 @@ fn unload_closed(owner: String) -> anyhow::Result<()> {
                     let raw: String = helper.call("CloseInput", &()).await?;
                     parse_close(&raw)?;
                     clear_autostart();
+                    // The helper shares KWin's bus connection, so its owner is
+                    // the KWin that granted the close, not a replacement.
                     let effects =
-                        zbus::Proxy::new(&connection, KWIN_DEST, EFFECTS_PATH, EFFECTS_IFACE)
+                        zbus::Proxy::new(&connection, owner.as_str(), EFFECTS_PATH, EFFECTS_IFACE)
                             .await?;
                     effects.call::<_, _, ()>("unloadEffect", &(EFFECT,)).await?;
                     anyhow::Ok(())

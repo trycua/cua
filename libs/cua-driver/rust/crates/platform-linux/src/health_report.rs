@@ -310,7 +310,7 @@ fn wayland_x11_fallback_entry(root: X11RootRead) -> Option<CheckEntry> {
             NAME_SCREEN_CAPTURE_CAPABILITY,
             format!(
                 "{NO_ROUTE}; each frame has {}.",
-                crate::capture::X11_WINDOWS_ONLY_NOTE
+                crate::capture_action_frame::X11_WINDOWS_ONLY_NOTE
             ),
         )),
         X11RootRead::Unreachable => None,

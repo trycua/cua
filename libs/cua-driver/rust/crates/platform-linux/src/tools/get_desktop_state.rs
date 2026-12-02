@@ -310,7 +310,7 @@ fn report_coverage(
         return;
     }
     frame_note.push_str("; this frame has ");
-    frame_note.push_str(crate::capture::X11_WINDOWS_ONLY_NOTE);
+    frame_note.push_str(crate::capture_action_frame::X11_WINDOWS_ONLY_NOTE);
     structured["capture_coverage"] = json!(coverage.wire_name());
 }
 

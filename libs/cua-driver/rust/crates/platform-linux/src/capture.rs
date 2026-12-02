@@ -999,13 +999,6 @@ impl DisplayCoverage {
     }
 }
 
-/// What the agent and `cua-driver doctor` are told when a desktop capture
-/// holds the X11 windows only, after "this frame has" or "each frame has".
-pub const X11_WINDOWS_ONLY_NOTE: &str = "X11 windows only: the X \
-     server cannot read its root window (rootless Xwayland) and no compositor capture \
-     route answered, so native Wayland windows are missing from it and X11 windows \
-     under them show through";
-
 thread_local! {
     /// The coverage of the last X11 root capture on this thread.
     static X11_ROOT_COVERAGE: std::cell::Cell<DisplayCoverage> =

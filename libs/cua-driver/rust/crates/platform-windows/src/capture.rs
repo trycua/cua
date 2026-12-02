@@ -661,8 +661,8 @@ pub fn screenshot_window(hwnd: u64) -> Result<(String, u32, u32)> {
 /// the real display image.
 ///
 /// The monitor image is cropped to the same DWM frame the other paths return,
-/// so `bitmap_to_screen` maps its pixels. Returns `None` unless no other
-/// window covers that frame before and after the capture, the window covers
+/// so `bitmap_to_screen` maps its pixels. Returns `None` unless the target is
+/// shown, unmoved and uncovered both before and after the capture, it covers
 /// exactly one monitor, and duplication succeeds, so the caller keeps the
 /// PrintWindow / WGC / BitBlt ladder for every other case.
 unsafe fn screenshot_via_dxgi_duplication(
@@ -673,18 +673,22 @@ unsafe fn screenshot_via_dxgi_duplication(
 
     let (window, dwm) = window_geometry(hwnd).ok()?;
     let frame = window.cropped(dwm);
-    if window_is_covered(hwnd, frame) {
-        return None;
-    }
     let window_rect = RECT {
         left: window.left,
         top: window.top,
         right: window.left + window.width,
         bottom: window.top + window.height,
     };
-    let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
-        crate::dxgi_duplication::capture_output_covered_by(window_rect)
-            .map(|captured| (captured, ResidualCheck::Clean))
+    let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |overlay| {
+        let overlay = overlay.map(|hwnd| HWND(*hwnd as *mut _));
+        if !duplication_shows_target(hwnd, frame, overlay) {
+            anyhow::bail!("the window is hidden, moved or covered");
+        }
+        let captured = crate::dxgi_duplication::capture_output_covered_by(window_rect)?;
+        if !duplication_shows_target(hwnd, frame, overlay) {
+            anyhow::bail!("the window was hidden, moved or covered during the capture");
+        }
+        Ok((captured, ResidualCheck::Clean))
     });
     let captured = match captured {
         Ok((captured, _)) => captured,
@@ -696,9 +700,6 @@ unsafe fn screenshot_via_dxgi_duplication(
             return None;
         }
     };
-    if window_is_covered(hwnd, frame) {
-        return None;
-    }
     let monitor = FrameGeometry::from_bounds((
         captured.desktop_rect.left,
         captured.desktop_rect.top,
@@ -753,49 +754,62 @@ fn crop_bgra(
     Some(cropped)
 }
 
-/// True when a visible window above `target` in z-order overlaps `frame`, so
-/// a display image of `frame` would show that window's pixels. Click-through
-/// layered windows (the Driver's cursor overlay among them) are not counted,
-/// matching `target_is_obscured`.
-unsafe fn window_is_covered(target: HWND, frame: FrameGeometry) -> bool {
+/// True when a display image of `frame` shows `target`: the target is
+/// visible, not minimized or cloaked, still has `frame` as its DWM frame, and
+/// no shown window above it in z-order overlaps `frame`. Only `overlay`, the
+/// Driver's cursor overlay while it is excluded from capture, is not counted.
+unsafe fn duplication_shows_target(
+    target: HWND,
+    frame: FrameGeometry,
+    overlay: Option<HWND>,
+) -> bool {
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
-        GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        GetAncestor, GetWindow, GetWindowRect, GA_ROOT, GW_HWNDPREV,
     };
 
-    let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
-    let mut above = GetWindow(GetAncestor(target, GA_ROOT), GW_HWNDPREV).ok();
+    let root = GetAncestor(target, GA_ROOT);
+    if !window_is_shown(root)
+        || window_geometry(target)
+            .map(|(window, dwm)| window.cropped(dwm))
+            .ok()
+            != Some(frame)
+    {
+        return false;
+    }
+    let mut above = GetWindow(root, GW_HWNDPREV).ok();
     while let Some(window) = above.filter(|window| !window.is_invalid()) {
         above = GetWindow(window, GW_HWNDPREV).ok();
-        if !IsWindowVisible(window).as_bool()
-            || IsIconic(window).as_bool()
-            || GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & click_through == click_through
-        {
+        if Some(window) == overlay || !window_is_shown(window) {
             continue;
         }
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_err()
+            || (rect.left.max(frame.left) < rect.right.min(frame.left + frame.width)
+                && rect.top.max(frame.top) < rect.bottom.min(frame.top + frame.height))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when `window` is visible, not minimized and not cloaked by DWM.
+unsafe fn window_is_shown(window: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+
+    let mut cloaked = 0u32;
+    IsWindowVisible(window).as_bool()
+        && !IsIconic(window).as_bool()
+        && DwmGetWindowAttribute(
             window,
             DWMWA_CLOAKED,
             &mut cloaked as *mut u32 as *mut _,
             std::mem::size_of::<u32>() as u32,
         )
         .is_ok()
-            && cloaked != 0
-        {
-            continue;
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(window, &mut rect).is_ok()
-            && rect.left.max(frame.left) < rect.right.min(frame.left + frame.width)
-            && rect.top.max(frame.top) < rect.bottom.min(frame.top + frame.height)
-        {
-            return true;
-        }
-    }
-    false
+        && cloaked == 0
 }
 
 unsafe fn screenshot_window_bytes_with_occlusion_unsafe(

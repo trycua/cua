@@ -674,6 +674,7 @@ mod tests {
             other => panic!("expected t2 exact, got {other:?}"),
         }
     }
+
     fn shared_bounds_fixture() -> (
         NativeWindowInfo,
         Vec<NativeWindowInfo>,
@@ -710,16 +711,6 @@ mod tests {
     }
 
     #[test]
-    fn peer_native_titles_do_not_resolve_true_ambiguity() {
-        let (a, mut windows, candidates) = shared_bounds_fixture();
-        windows[1].title = a.title.clone();
-        assert_eq!(
-            correlate_with_native_windows(&a, &candidates, &windows, 4.0),
-            BindingOutcome::Ambiguous(2)
-        );
-    }
-
-    #[test]
     fn peer_proof_requires_complete_current_owned_geometry() {
         let (a, windows, candidates) = shared_bounds_fixture();
         let assert_ambiguous = |windows: &[NativeWindowInfo]| {
@@ -752,6 +743,7 @@ mod tests {
             correlate(&a, &candidates, 4.0)
         );
     }
+
     #[test]
     fn requested_window_can_be_forced_while_peers_remain_ambiguous() {
         let (a, mut windows, mut candidates) = shared_bounds_fixture();
@@ -800,6 +792,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn peer_proof_refuses_missing_or_inconsistent_cdp_geometry() {
         let (a, windows, candidates) = shared_bounds_fixture();

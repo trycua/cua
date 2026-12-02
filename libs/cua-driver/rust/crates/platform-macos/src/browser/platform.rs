@@ -2599,6 +2599,7 @@ mod tests {
         );
         assert_eq!(ids, vec![7, 8]);
     }
+
     #[test]
     fn native_browser_metadata_keeps_windowserver_identity_and_geometry() {
         let window = window(7, 42, "Page X - Chrome");

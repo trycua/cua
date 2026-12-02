@@ -226,11 +226,18 @@ async fn check_screen_capture_capability() -> CheckEntry {
                  through the portal (one consent prompt per session).",
             );
         }
+        // The cascade ends in the X11 root, as on WSLg's Weston (#7582).
+        let root = tokio::task::spawn_blocking(probe_x11_root_read)
+            .await
+            .unwrap_or(X11RootRead::Unreachable);
+        if let Some(entry) = wayland_x11_fallback_entry(root) {
+            return entry;
+        }
         return CheckEntry::fail(
             NAME_SCREEN_CAPTURE_CAPABILITY,
-            "Wayland session: no native screencopy globals, and \
-             xdg-desktop-portal is not reachable on the session bus; \
-             screen capture will fail.",
+            "Wayland session: no native screencopy globals, \
+             xdg-desktop-portal is not reachable on the session bus, and X11 \
+             is not reachable; screen capture will fail.",
             "Use a wlroots-based compositor (sway, labwc, hyprland, kwin 5.27+) \
              or install xdg-desktop-portal-gnome / xdg-desktop-portal-kde / \
              xdg-desktop-portal-wlr.",
@@ -283,6 +290,28 @@ fn x11_capture_entry(root: X11RootRead) -> Option<CheckEntry> {
              are missing from it, and X11 windows under them show through; set \
              CUA_DRIVER_RS_ENABLE_WAYLAND=1 for compositor capture where the \
              compositor offers it.",
+        )),
+        X11RootRead::Unreachable => None,
+    }
+}
+
+/// The verdict for a Wayland session whose compositor offers no capture
+/// route, so desktop capture ends in the X11 root; `None` without X11.
+fn wayland_x11_fallback_entry(root: X11RootRead) -> Option<CheckEntry> {
+    const NO_ROUTE: &str = "Wayland session: the compositor offers no wlroots \
+         screencopy, ext-image-copy-capture-v1 or xdg-desktop-portal Screenshot \
+         (WSLg's Weston offers none), so desktop capture falls back to X11";
+    match root {
+        X11RootRead::Readable => Some(CheckEntry::pass(
+            NAME_SCREEN_CAPTURE_CAPABILITY,
+            format!("{NO_ROUTE}, and the X11 root window is readable."),
+        )),
+        X11RootRead::Unreadable => Some(CheckEntry::pass(
+            NAME_SCREEN_CAPTURE_CAPABILITY,
+            format!(
+                "{NO_ROUTE}; each frame has {}.",
+                crate::capture::X11_WINDOWS_ONLY_NOTE
+            ),
         )),
         X11RootRead::Unreachable => None,
     }
@@ -819,6 +848,34 @@ mod tests {
         );
 
         assert!(x11_capture_entry(X11RootRead::Unreachable).is_none());
+    }
+
+    #[test]
+    fn a_wayland_session_without_compositor_capture_names_the_x11_fallback() {
+        let readable = wayland_x11_fallback_entry(X11RootRead::Readable).unwrap();
+        assert_eq!(readable.status, CheckStatus::Pass);
+        assert!(
+            readable.message.contains("falls back to X11")
+                && readable.message.contains("root window is readable"),
+            "{}",
+            readable.message
+        );
+
+        let unreadable = wayland_x11_fallback_entry(X11RootRead::Unreadable).unwrap();
+        assert_eq!(unreadable.status, CheckStatus::Pass);
+        assert!(
+            unreadable.message.contains("WSLg")
+                && unreadable
+                    .message
+                    .contains("each frame has X11 windows only")
+                && unreadable
+                    .message
+                    .contains("native Wayland windows are missing"),
+            "{}",
+            unreadable.message
+        );
+
+        assert!(wayland_x11_fallback_entry(X11RootRead::Unreachable).is_none());
     }
 
     #[test]

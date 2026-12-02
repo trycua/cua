@@ -15,7 +15,7 @@
 //! `perform_action`, `set_value`, and `get_element_bounds` index into that same
 //! ordered set.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -72,6 +72,16 @@ fn deadline_passed() -> bool {
 /// walking rather than blocking forever.
 async fn call<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
     let budget = remaining_budget().min(CALL_TIMEOUT);
+    if budget.is_zero() {
+        return None;
+    }
+    tokio::time::timeout(budget, fut).await.ok()
+}
+
+/// [`call`] capped at half the remaining budget, for a step that another walk
+/// may own: waiting on it must leave this walk time to walk.
+async fn within_half_budget<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
+    let budget = remaining_budget().min(CALL_TIMEOUT) / 2;
     if budget.is_zero() {
         return None;
     }
@@ -1036,13 +1046,18 @@ fn frame_geometry_distance(
 /// Server-side decorations offset a frame's reported origin from the native
 /// window's outer geometry, so an exact match is not required. The correlation
 /// must still be unambiguous: the best candidate has to be within this budget
-/// AND beat the runner-up by [`FRAME_MATCH_MARGIN_PX`].
+/// AND either beat every other frame by [`FRAME_MATCH_MARGIN_PX`] or be the
+/// only exact match while every close frame has the window's size.
 const FRAME_MATCH_TOLERANCE_PX: u64 = 160;
 
-/// How decisively the best frame must beat the second-best. Two windows of
-/// genuinely similar geometry are not disambiguated by this heuristic, and a
-/// caller that needs proof of window identity must get a refusal instead of a
-/// coin flip.
+/// How decisively the best frame must beat every other frame, unless it alone
+/// matches the window exactly and every frame within this margin is the
+/// window's size too, only moved, as a cascaded sibling is. A close frame of
+/// another size may be the window's own frame reporting decorated bounds,
+/// while a sibling's frame happens to equal the window's client rectangle.
+/// Two windows of genuinely similar geometry are not disambiguated by this
+/// heuristic, and a caller that needs proof of window identity must get a
+/// refusal instead of a coin flip.
 const FRAME_MATCH_MARGIN_PX: u64 = 24;
 
 /// Pick the unique application top-level that corresponds to native window
@@ -1061,23 +1076,70 @@ fn correlate_frame_to_window(
     candidates: &[FrameExtents],
     window: &crate::x11::WindowInfo,
 ) -> Option<usize> {
-    let mut scored: Vec<(u64, usize)> = candidates
+    let mut scored: Vec<(u64, usize, (i32, i32))> = candidates
         .iter()
-        .filter_map(|(ordinal, extents)| {
-            frame_geometry_distance(*extents, window).map(|distance| (distance, *ordinal))
+        .filter_map(|(ordinal, (x, y, width, height))| {
+            frame_geometry_distance((*x, *y, *width, *height), window)
+                .map(|distance| (distance, *ordinal, (*width, *height)))
         })
         .collect();
-    scored.sort_by_key(|(distance, ordinal)| (*distance, *ordinal));
-    let (best_distance, best_ordinal) = *scored.first()?;
+    scored.sort_by_key(|(distance, ordinal, _)| (*distance, *ordinal));
+    let (best_distance, best_ordinal, _) = *scored.first()?;
     if best_distance > FRAME_MATCH_TOLERANCE_PX {
         return None;
     }
-    if let Some((runner_up, _)) = scored.get(1) {
-        if runner_up.saturating_sub(best_distance) < FRAME_MATCH_MARGIN_PX {
+    let mut contenders = scored[1..]
+        .iter()
+        .filter(|(distance, ..)| distance.saturating_sub(best_distance) < FRAME_MATCH_MARGIN_PX)
+        .peekable();
+    if contenders.peek().is_some() {
+        let exact = best_distance == 0
+            && contenders.all(|&(distance, _, (width, height))| {
+                distance > 0
+                    && i64::from(width) == i64::from(window.width)
+                    && i64::from(height) == i64::from(window.height)
+            });
+        if !exact {
             return None;
         }
     }
     Some(best_ordinal)
+}
+
+/// [`correlate_frame_to_window`], with an exact match confirmed before it
+/// skips [`FRAME_MATCH_MARGIN_PX`]. A frame on the window's exact bounds is
+/// another window's when one of the process's other native windows (`others`)
+/// has the same bounds, or when the window moved while the extents were read
+/// (`reread` reports its bounds afterwards): AT-SPI extents can lag a move,
+/// leaving a sibling's frame on the window's bounds and the window's own frame
+/// a few pixels away.
+fn settled_frame_match(
+    candidates: &[FrameExtents],
+    window: &crate::x11::WindowInfo,
+    others: &[crate::x11::WindowInfo],
+    reread: impl FnOnce() -> Option<crate::x11::WindowInfo>,
+) -> Option<usize> {
+    let ordinal = correlate_frame_to_window(candidates, window)?;
+    let exact = candidates.iter().any(|&(candidate, extents)| {
+        candidate == ordinal && frame_geometry_distance(extents, window) == Some(0)
+    });
+    if !exact {
+        return Some(ordinal);
+    }
+    let bounds = |w: &crate::x11::WindowInfo| (w.x, w.y, w.width, w.height);
+    let shared = others
+        .iter()
+        .any(|other| other.xid != window.xid && bounds(other) == bounds(window));
+    if !shared && reread().as_ref().map(bounds) == Some(bounds(window)) {
+        Some(ordinal)
+    } else {
+        dlog!(
+            "xid {} shares its bounds or moved while its frames were read; \
+             refusing the exact match",
+            window.xid
+        );
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -1101,16 +1163,47 @@ fn chromium_title_matches(accessible: &str, native: &str) -> bool {
             })
 }
 
+/// An installed web app's native title is `<app name> - <page title>`, while
+/// its BrowserRootView exposes only `<page title>`.
+fn web_app_title_matches(accessible: &str, native: &str) -> bool {
+    !accessible.is_empty()
+        && native
+            .strip_suffix(accessible)
+            .and_then(|prefix| prefix.strip_suffix(" - "))
+            .is_some_and(|app| !app.trim().is_empty() && !app.chars().any(char::is_control))
+}
+
+/// Chromium-family root view classes: Chromium's own and Brave's subclass.
+fn is_browser_root_class(class: &str) -> bool {
+    matches!(class, "BrowserRootView" | "BraveBrowserRootView")
+}
+
+/// Whether a native app id names a Chromium installed web app, which the
+/// browser derives from the 32-letter (`a`-`p`) app id, for example
+/// `brave-agimnkijcaahngcdmfeangaknmldooml-Default` or `chrome-<id>-Profile_1`.
+fn is_chromium_web_app_id(app_id: &str) -> bool {
+    let mut tokens = app_id.split('-');
+    tokens
+        .next()
+        .is_some_and(crate::browser_platform::is_chromium_identity)
+        && tokens
+            .any(|token| token.len() == 32 && token.bytes().all(|b| (b'a'..=b'p').contains(&b)))
+}
+
+/// A native window as a correlation client: title, width, height, and whether
+/// its app id marks a Chromium installed web app.
+type FrameClient<'a> = (&'a str, u32, u32, bool);
+
 fn correlate_hyprland_frame(
     frames: &[HyprlandFrame],
-    clients: &[(&str, u32, u32)],
+    clients: &[FrameClient<'_>],
     target: usize,
 ) -> Option<usize> {
-    let &(title, _, _) = clients.get(target)?;
+    let &(title, _, _, _) = clients.get(target)?;
     if title.is_empty() || clients.iter().filter(|client| client.0 == title).count() != 1 {
         return None;
     }
-    let matches = |frame: &HyprlandFrame, client: &(&str, u32, u32)| {
+    let matches = |frame: &HyprlandFrame, client: &FrameClient<'_>| {
         frame.title == client.0
             || (frame.browser_root
                 && frame.size.is_some_and(|(width, height)| {
@@ -1119,7 +1212,8 @@ fn correlate_hyprland_frame(
                         && i64::from(width) == i64::from(client.1)
                         && i64::from(height) == i64::from(client.2)
                 })
-                && chromium_title_matches(&frame.title, client.0))
+                && (chromium_title_matches(&frame.title, client.0)
+                    || (client.3 && web_app_title_matches(&frame.title, client.0))))
     };
     let mut candidates = frames
         .iter()
@@ -1139,9 +1233,14 @@ fn correlate_hyprland_frame(
 
 /// A niri window as a correlation client: its title and size. Tiled windows
 /// have a size but no placement; an unknown size (0x0) never matches.
-fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32) {
+fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32, bool) {
     let (width, height) = window.size.unwrap_or((0, 0));
-    (window.title.clone(), width, height)
+    (
+        window.title.clone(),
+        width,
+        height,
+        is_chromium_web_app_id(&window.app_id),
+    )
 }
 
 /// [`correlate_hyprland_frame`] for niri, which also keeps the single-root
@@ -1149,7 +1248,7 @@ fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32) {
 /// requested one.
 fn correlate_niri_frame(
     frames: &[HyprlandFrame],
-    clients: &[(&str, u32, u32)],
+    clients: &[FrameClient<'_>],
     target: usize,
     roots: usize,
 ) -> Option<usize> {
@@ -1187,7 +1286,10 @@ mod hyprland_frame_tests {
         assert_eq!(
             correlate_hyprland_frame(
                 &[frame("Page - Google Chrome - Cua Test")],
-                &[("Page - Google Chrome", 800, 600), ("Other", 800, 600)],
+                &[
+                    ("Page - Google Chrome", 800, 600, false),
+                    ("Other", 800, 600, false)
+                ],
                 0,
             ),
             Some(7)
@@ -1201,13 +1303,17 @@ mod hyprland_frame_tests {
         let mut candidate = frame("Page - Google Chrome - Cua Test");
         candidate.browser_root = false;
         assert_eq!(
-            correlate_hyprland_frame(&[candidate], &[("Page - Google Chrome", 800, 600)], 0),
+            correlate_hyprland_frame(
+                &[candidate],
+                &[("Page - Google Chrome", 800, 600, false)],
+                0
+            ),
             None
         );
         assert_eq!(
             correlate_hyprland_frame(
                 &[frame("Page - Google Chrome - Cua Test")],
-                &[("Page - Google Chrome", 801, 600)],
+                &[("Page - Google Chrome", 801, 600, false)],
                 0,
             ),
             None
@@ -1220,8 +1326,8 @@ mod hyprland_frame_tests {
             correlate_hyprland_frame(
                 &[frame("Page - Google Chrome - Cua Test")],
                 &[
-                    ("Page - Google Chrome", 800, 600),
-                    ("Page - Google Chrome - Cua Test", 800, 600),
+                    ("Page - Google Chrome", 800, 600, false),
+                    ("Page - Google Chrome - Cua Test", 800, 600, false),
                 ],
                 0,
             ),
@@ -1233,7 +1339,7 @@ mod hyprland_frame_tests {
                     frame("Page - Google Chrome"),
                     frame("Page - Google Chrome - Cua Test"),
                 ],
-                &[("Page - Google Chrome", 800, 600)],
+                &[("Page - Google Chrome", 800, 600, false)],
                 0,
             ),
             None
@@ -1246,7 +1352,7 @@ mod hyprland_frame_tests {
         let mut b = frame("B");
         b.browser_root = false;
         b.size = None;
-        let clients = [("A", 800, 600), ("B", 800, 600)];
+        let clients = [("A", 800, 600, false), ("B", 800, 600, false)];
         assert_eq!(correlate_niri_frame(&[b], &clients, 0, 1), None);
         let mut b = frame("B");
         b.browser_root = false;
@@ -1254,7 +1360,7 @@ mod hyprland_frame_tests {
         // With one window for the process, its lone root is that window's,
         // whatever the toolkit names it.
         assert_eq!(
-            correlate_niri_frame(&[frame("untitled")], &[("A", 800, 600)], 0, 1),
+            correlate_niri_frame(&[frame("untitled")], &[("A", 800, 600, false)], 0, 1),
             Some(0)
         );
     }
@@ -1297,7 +1403,7 @@ mod hyprland_frame_tests {
         ];
         let clients = owned
             .iter()
-            .map(|(title, width, height)| (title.as_str(), *width, *height))
+            .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
             .collect::<Vec<_>>();
         let mut other = frame("Other - Google Chrome - Cua Test");
         other.ordinal = 8;
@@ -1307,17 +1413,97 @@ mod hyprland_frame_tests {
         assert_eq!(correlate_niri_frame(&frames, &clients, 1, 2), Some(8));
     }
 
+    const BRAVE_APP: &str = "brave-agimnkijcaahngcdmfeangaknmldooml-Default";
+
+    #[test]
+    fn recognizes_brave_root_and_web_app_ids_only() {
+        assert!(is_browser_root_class("BrowserRootView"));
+        assert!(is_browser_root_class("BraveBrowserRootView"));
+        assert!(!is_browser_root_class("RootView"));
+        assert!(!is_browser_root_class("FakeBrowserRootView"));
+        assert!(is_chromium_web_app_id(BRAVE_APP));
+        assert!(is_chromium_web_app_id(
+            "chrome-agimnkijcaahngcdmfeangaknmldooml-Profile_1"
+        ));
+        assert!(!is_chromium_web_app_id("brave-browser"));
+        assert!(!is_chromium_web_app_id("chromium"));
+        // A 32-letter token outside Chromium's a-p alphabet, or from a
+        // non-Chromium product, is not an installed web app.
+        assert!(!is_chromium_web_app_id(
+            "brave-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-Default"
+        ));
+        assert!(!is_chromium_web_app_id(
+            "firefox-agimnkijcaahngcdmfeangaknmldooml-Default"
+        ));
+    }
+
+    #[test]
+    fn binds_brave_web_app_with_app_name_prefix() {
+        // #4239: Brave's native title is `X - <page>`, its root exposes `<page>`.
+        assert!(is_chromium_web_app_id(BRAVE_APP));
+        assert_eq!(
+            correlate_hyprland_frame(
+                &[frame("Home")],
+                &[("X - Home", 800, 600, true), ("Other", 800, 600, false)],
+                0,
+            ),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn refuses_web_app_prefix_without_proof() {
+        // Not an installed web app: the prefix form is not accepted.
+        assert_eq!(
+            correlate_hyprland_frame(&[frame("Home")], &[("X - Home", 800, 600, false)], 0),
+            None
+        );
+        // Not a browser root.
+        let mut candidate = frame("Home");
+        candidate.browser_root = false;
+        assert_eq!(
+            correlate_hyprland_frame(&[candidate], &[("X - Home", 800, 600, true)], 0),
+            None
+        );
+        // Mismatched geometry.
+        assert_eq!(
+            correlate_hyprland_frame(&[frame("Home")], &[("X - Home", 801, 600, true)], 0),
+            None
+        );
+        // Unrelated prefixes: no separator, empty app name, or partial title.
+        assert!(!web_app_title_matches("Home", "XHome"));
+        assert!(!web_app_title_matches("Home", " - Home"));
+        assert!(!web_app_title_matches("Home", "X - MyHome"));
+        assert!(!web_app_title_matches("", "X - "));
+        // Two web-app windows whose titles both end in the frame's title.
+        assert_eq!(
+            correlate_hyprland_frame(
+                &[frame("Home")],
+                &[("X - Home", 800, 600, true), ("Y - Home", 800, 600, true)],
+                0,
+            ),
+            None
+        );
+        // Two roots that both fit the one window.
+        let mut other = frame("X - Home");
+        other.ordinal = 8;
+        assert_eq!(
+            correlate_hyprland_frame(&[frame("Home"), other], &[("X - Home", 800, 600, true)], 0,),
+            None
+        );
+    }
+
     #[test]
     fn preserves_exact_non_chromium_matching() {
         let mut candidate = frame("Editor");
         candidate.browser_root = false;
         candidate.size = None;
         assert_eq!(
-            correlate_hyprland_frame(&[candidate], &[("Editor", 800, 600)], 0),
+            correlate_hyprland_frame(&[candidate], &[("Editor", 800, 600, false)], 0),
             Some(7)
         );
         assert_eq!(
-            correlate_hyprland_frame(&[frame("")], &[("", 800, 600)], 0),
+            correlate_hyprland_frame(&[frame("")], &[("", 800, 600, false)], 0),
             None
         );
     }
@@ -1338,13 +1524,20 @@ async fn resolve_window_frame(
     // not exported yet, and the one root then belongs to another window.
     let niri = !hyprland && crate::wayland::is_wayland() && crate::wayland::niri::is_session();
     if hyprland || niri {
-        let (owned, target): (Vec<(String, u32, u32)>, usize) = if hyprland {
+        let (owned, target): (Vec<(String, u32, u32, bool)>, usize) = if hyprland {
             let windows = crate::wayland::hyprland::list_windows().ok()?;
             let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
             let target = owned.iter().position(|window| window.address == xid)?;
             let owned = owned
                 .iter()
-                .map(|window| (window.title.clone(), window.width, window.height))
+                .map(|window| {
+                    (
+                        window.title.clone(),
+                        window.width,
+                        window.height,
+                        is_chromium_web_app_id(&window.app_id),
+                    )
+                })
                 .collect();
             (owned, target)
         } else {
@@ -1382,7 +1575,7 @@ async fn resolve_window_frame(
                     .await?
                     .ok()?
                     .get("class")
-                    .is_some_and(|class| class == "BrowserRootView")
+                    .is_some_and(|class| is_browser_root_class(class))
             } else {
                 false
             };
@@ -1404,7 +1597,7 @@ async fn resolve_window_frame(
         }
         let clients = owned
             .iter()
-            .map(|(title, width, height)| (title.as_str(), *width, *height))
+            .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
             .collect::<Vec<_>>();
         return if niri {
             correlate_niri_frame(&frames, &clients, target, seeds.len())
@@ -1430,11 +1623,9 @@ async fn resolve_window_frame(
     // list never carries: describe it from the server directly, and let it
     // correlate with the toolkit's popup toplevels (role `window` for GTK
     // menus, `menu` / `popup menu` elsewhere).
-    let (window, popup) = match crate::x11::list_windows(Some(pid))
-        .into_iter()
-        .find(|candidate| candidate.xid == xid)
-    {
-        Some(window) => (window, false),
+    let natives = crate::x11::list_windows(Some(pid));
+    let (window, popup) = match natives.iter().find(|candidate| candidate.xid == xid) {
+        Some(window) => (window.clone(), false),
         None => (
             crate::x11::window_info(xid).filter(|w| w.is_on_screen)?,
             true,
@@ -1469,7 +1660,9 @@ async fn resolve_window_frame(
             candidates.push((ordinal, extents));
         }
     }
-    let resolved = correlate_frame_to_window(&candidates, &window);
+    let resolved = settled_frame_match(&candidates, &window, &natives, || {
+        crate::x11::window_info(xid)
+    });
     if resolved.is_none() {
         dlog!(
             "could not correlate xid {xid} to one of pid {pid}'s {} top-level frame(s); \
@@ -1494,13 +1687,17 @@ async fn collect_visited_bounded<'a>(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<Collected<'a>>> {
-    collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false).await
+    collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, None).await
 }
 
 /// [`collect_visited_bounded`] with `walk_closed_menus`: a targeted walk
 /// (invoke_menu resolving a path segment by segment) descends into menus
 /// the snapshot walk keeps collapsed, since a toolkit that never marks its
 /// entries SHOWING (gail) cannot show the walk that a `doAction` opened one.
+///
+/// With a `query`, `max_elements` counts the rendered rows that match it
+/// instead of indexed nodes, so a match past a long run of other rows is
+/// still reached within the deadline (#6270).
 async fn collect_visited_bounded_opts<'a>(
     conn: &'a AccessibilityConnection,
     pid: u32,
@@ -1508,6 +1705,7 @@ async fn collect_visited_bounded_opts<'a>(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     walk_closed_menus: bool,
+    query: Option<&cua_driver_core::element_query::Query>,
 ) -> Result<Option<Collected<'a>>> {
     if still_unresponsive(pid) {
         return Ok(Some(unresponsive_collected()));
@@ -1527,15 +1725,14 @@ async fn collect_visited_bounded_opts<'a>(
             return Ok(None);
         }
     };
-    if first_application_walk(pid) {
-        let _ = call(app.get_attributes()).await;
-    }
     let zconn = conn.connection();
     // Mapped popups of this pid, read once and only when a menubar menu's
     // open state cannot be told from AT-SPI states alone (gail, focus elsewhere).
     let mut pid_popups: Option<Vec<crate::input::PopupWindow>> = None;
 
-    // Stack of (object ref, depth, in_web_doc, frame_ordinal). Seed with the
+    // Stack of (object ref, depth, logical depth, in_web_doc, frame_ordinal).
+    // The logical depth is what `max_depth` bounds: an anonymous wrapper
+    // passes its own to its children (see `is_anonymous_wrapper`). Seed with the
     // app's windows; push children reversed so siblings pop left-to-right and
     // each subtree completes before the next sibling (pre-order). `in_web_doc`
     // is inherited from ancestors so editables in page content can be told from
@@ -1596,6 +1793,45 @@ async fn collect_visited_bounded_opts<'a>(
     } else {
         resolve_window_frame(conn, pid, xid, &seeds).await
     };
+    // Wake the application once, then settle each window once. A concurrent
+    // walk of the same pid or window waits for these, within half its own
+    // budget, instead of walking a tree that is still empty.
+    let app_ref = RawObjectRef {
+        name: app.inner().destination().to_string(),
+        path: app.inner().path().to_string(),
+    };
+    let mut woken = wake_once(pid, || {
+        let (zconn, app_ref) = (zconn.clone(), app_ref.clone());
+        async move {
+            let _ = tokio::time::timeout(
+                CALL_TIMEOUT,
+                zconn.call_method(
+                    Some(app_ref.name.as_str()),
+                    app_ref.path.as_str(),
+                    Some("org.a11y.atspi.Accessible"),
+                    "GetAttributes",
+                    &(),
+                ),
+            )
+            .await;
+        }
+    });
+    // A walk that gave up waiting on the wake skips the settle: it would
+    // poll a tree that is not on yet.
+    if within_half_budget(woken.wait_for(|done| *done))
+        .await
+        .is_some()
+    {
+        let root = match scoped_frame {
+            Some(ordinal) => seeds[ordinal].clone(),
+            None => app_ref,
+        };
+        // A settle the budget cut short is not cached, so a later walk retries it.
+        let _ = within_half_budget(
+            once_per(pid, &root).get_or_try_init(|| settle_woken_chromium_tree(conn, &app, &root)),
+        )
+        .await;
+    }
 
     // Walk the caller's window FIRST when it was resolved: under a short
     // budget an application-wide pre-order (main window, then dialogs) could
@@ -1603,28 +1839,34 @@ async fn collect_visited_bounded_opts<'a>(
     // about. Ordinals stay the application's own, so `render` still scopes
     // by the same identity; only the visiting order (and thus the index
     // space of this snapshot) changes.
-    let mut ordered: Vec<(RawObjectRef, usize, bool, usize)> = seeds
+    let mut ordered: Vec<(RawObjectRef, usize, usize, bool, usize)> = seeds
         .iter()
         .cloned()
         .enumerate()
-        .map(|(ordinal, r)| (r, 0usize, false, ordinal))
+        .map(|(ordinal, r)| (r, 0usize, 0usize, false, ordinal))
         .collect();
     if let Some(scope) = scoped_frame {
         if let Some(position) = ordered
             .iter()
-            .position(|(_, _, _, ordinal)| *ordinal == scope)
+            .position(|(_, _, _, _, ordinal)| *ordinal == scope)
         {
             let scoped = ordered.remove(position);
             ordered.insert(0, scoped);
         }
     }
-    let mut stack: Vec<(RawObjectRef, usize, bool, usize)> = ordered.into_iter().rev().collect();
+    let mut stack: Vec<(RawObjectRef, usize, usize, bool, usize)> =
+        ordered.into_iter().rev().collect();
     // Direct children of a `menu bar`: a top-level menu whose popup is not
     // open keeps its child count but is not descended into.
     let mut menubar_children: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
 
     let mut visited: Vec<Visited<'a>> = Vec::new();
+    // For a query walk: each visited node's parent and how many indexed
+    // nodes precede it, so it can be rendered as `render` will.
+    let mut parent_chain = ParentChain::default();
+    let mut walk_parents: Vec<Option<usize>> = Vec::new();
+    let mut indexed_so_far = 0usize;
     let mut identity_owners = std::collections::HashMap::new();
     // Guard against pathological/looping trees. Defaults to 5 000 (the
     // historical hard-coded budget); callers can override via max_elements.
@@ -1657,17 +1899,17 @@ async fn collect_visited_bounded_opts<'a>(
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
 
-    while let Some((oref, depth, inherited_web_doc, frame_ordinal)) = stack.pop() {
+    while let Some((oref, depth, logical_depth, inherited_web_doc, frame_ordinal)) = stack.pop() {
         if budget == 0 {
             dlog!("node budget exhausted; truncating walk");
             truncation = Some("node_budget");
-            stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+            stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
             break;
         }
         if tokio::time::Instant::now() >= deadline {
             dlog!("collect_visited time budget exhausted; returning partial walk");
             truncation = Some("timeout");
-            stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+            stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
             break;
         }
         // WebKitGTK publishes its embedded page on a distinct WebProcess
@@ -1698,7 +1940,7 @@ async fn collect_visited_bounded_opts<'a>(
             None => {
                 if tokio::time::Instant::now() >= deadline {
                     truncation = Some("timeout");
-                    stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
                     break;
                 }
                 consecutive_timeouts += 1;
@@ -1708,7 +1950,7 @@ async fn collect_visited_bounded_opts<'a>(
                         consecutive_timeouts
                     );
                     truncation = Some("app_unresponsive");
-                    stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
                     break;
                 }
                 continue;
@@ -1732,7 +1974,7 @@ async fn collect_visited_bounded_opts<'a>(
             None => {
                 if tokio::time::Instant::now() >= deadline {
                     truncation = Some("timeout");
-                    stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
                     break;
                 }
                 consecutive_timeouts += 1;
@@ -1742,7 +1984,7 @@ async fn collect_visited_bounded_opts<'a>(
                         consecutive_timeouts
                     );
                     truncation = Some("app_unresponsive");
-                    stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
                     break;
                 }
                 continue;
@@ -1953,10 +2195,32 @@ async fn collect_visited_bounded_opts<'a>(
         // Children inherit web-document context, plus this node's own role.
         let child_in_web_doc = in_web_doc || is_document_role(&role);
 
+        let indexable = showing
+            && is_indexable_capabilities(
+                &role,
+                !actions.is_empty(),
+                has_editable,
+                has_value,
+                selectable,
+                has_component,
+                enabled,
+            );
+
         // Enqueue children (fetched above) before moving `acc` into `visited`.
-        // Honor max_depth: skip enqueueing descendants whose depth
-        // would exceed the cap.
-        let descend = max_depth.map(|d| depth < d).unwrap_or(true);
+        // Honor max_depth: skip enqueueing descendants whose logical depth
+        // would exceed the cap. An anonymous wrapper spends none.
+        let (descend, child_logical_depth) = descend_into_children(
+            max_depth,
+            logical_depth,
+            is_anonymous_wrapper(
+                &role_lower,
+                &name,
+                &description,
+                value.as_deref(),
+                !actions.is_empty() || has_editable,
+                indexable,
+            ),
+        );
         // A menu that is not open (a menubar entry that is not expanded, or
         // any menu that is not showing) keeps its child count and is not
         // walked: its items are hidden, never indexed, and cost a round-trip
@@ -2050,7 +2314,13 @@ async fn collect_visited_bounded_opts<'a>(
                         }
                     }
                     for c in children.into_iter().rev() {
-                        stack.push((c, depth + 1, child_in_web_doc, frame_ordinal));
+                        stack.push((
+                            c,
+                            depth + 1,
+                            child_logical_depth,
+                            child_in_web_doc,
+                            frame_ordinal,
+                        ));
                     }
                 }
                 Some(Err(error)) => dlog!("  get_children failed: {error:#}"),
@@ -2060,17 +2330,9 @@ async fn collect_visited_bounded_opts<'a>(
 
         // Only nodes the caller can act on count against `max_elements`, so
         // a budget of N returns N elements rather than N visited containers.
-        if showing
-            && is_indexable_capabilities(
-                &role,
-                !actions.is_empty(),
-                has_editable,
-                has_value,
-                selectable,
-                has_component,
-                enabled,
-            )
-        {
+        // A query read counts the rows of this window that match it instead,
+        // once the node is in `visited` (below).
+        if query.is_none() && indexable {
             budget -= 1;
         }
         visited.push(Visited {
@@ -2109,6 +2371,27 @@ async fn collect_visited_bounded_opts<'a>(
                 }),
             acc,
         });
+        let pos = visited.len() - 1;
+        let parent = parent_chain.next(pos, depth, frame_ordinal);
+        if let Some(query) = query {
+            walk_parents.push(parent);
+            let v = &visited[pos];
+            let row = if indexable {
+                Some(indexed_row(&visited, &walk_parents, pos, indexed_so_far, false).line)
+            } else if v.showing && !v.name.is_empty() {
+                Some(display_row(&v.role, &v.name))
+            } else {
+                None
+            };
+            if scoped_frame.is_none_or(|frame| frame == frame_ordinal)
+                && row.is_some_and(|row| query.matches_row(&row))
+            {
+                budget -= 1;
+            }
+        }
+        if indexable {
+            indexed_so_far += 1;
+        }
     }
 
     if truncation.is_none() && !huge_containers.is_empty() {
@@ -2212,19 +2495,33 @@ fn ordinal_word(n: usize) -> String {
 /// from the pre-order depth sequence: a node at depth `d` ends every open
 /// subtree at depth >= `d`. Ancestry never spans two top-levels.
 fn true_parents(visited: &[Visited<'_>]) -> Vec<Option<usize>> {
-    let mut parents = Vec::with_capacity(visited.len());
-    let mut chain: Vec<usize> = Vec::new();
-    let mut current_frame: Option<usize> = None;
-    for (pos, v) in visited.iter().enumerate() {
-        if current_frame != Some(v.frame_ordinal) {
-            current_frame = Some(v.frame_ordinal);
-            chain.clear();
+    let mut chain = ParentChain::default();
+    visited
+        .iter()
+        .enumerate()
+        .map(|(pos, v)| chain.next(pos, v.depth, v.frame_ordinal))
+        .collect()
+}
+
+/// [`true_parents`] one node at a time, in walk order, so the walk can tell
+/// each node's parent as soon as it is visited.
+#[derive(Default)]
+struct ParentChain {
+    chain: Vec<usize>,
+    frame: Option<usize>,
+}
+
+impl ParentChain {
+    fn next(&mut self, pos: usize, depth: usize, frame_ordinal: usize) -> Option<usize> {
+        if self.frame != Some(frame_ordinal) {
+            self.frame = Some(frame_ordinal);
+            self.chain.clear();
         }
-        chain.truncate(v.depth);
-        parents.push(chain.last().copied());
-        chain.push(pos);
+        self.chain.truncate(depth);
+        let parent = self.chain.last().copied();
+        self.chain.push(pos);
+        parent
     }
-    parents
 }
 
 /// For an unnamed value control at `pos`: the nearest preceding sibling
@@ -2259,7 +2556,15 @@ fn preceding_sibling_label(
 /// "3rd of 4 spin buttons in this window": the control's place among the
 /// showing same-role controls of its top-level, in walk (= visual) order —
 /// what a screenshot shows, so the model can map the rows it sees.
-fn sibling_ordinal(visited: &[Visited<'_>], _parents: &[Option<usize>], pos: usize) -> String {
+///
+/// `with_total: false` gives the ordinal alone ("3rd"), for a walk that has
+/// not yet seen the later siblings.
+fn sibling_ordinal(
+    visited: &[Visited<'_>],
+    _parents: &[Option<usize>],
+    pos: usize,
+    with_total: bool,
+) -> String {
     let role = visited[pos].role.to_ascii_lowercase();
     let same_role = |q: usize| {
         visited[q].frame_ordinal == visited[pos].frame_ordinal
@@ -2268,6 +2573,9 @@ fn sibling_ordinal(visited: &[Visited<'_>], _parents: &[Option<usize>], pos: usi
     };
     let total = (0..visited.len()).filter(|q| same_role(*q)).count();
     let nth = (0..=pos).filter(|q| same_role(*q)).count();
+    if !with_total {
+        return ordinal_word(nth);
+    }
     let plural = if total == 1 {
         role.clone()
     } else {
@@ -2294,12 +2602,15 @@ fn sibling_ordinal(visited: &[Visited<'_>], _parents: &[Option<usize>], pos: usi
 /// the display-only rows the tree shows without an index.
 struct Rendered {
     markdown: String,
+    /// The emitted rows, `(depth, row)`, that `markdown` renders.
+    rows: Vec<(usize, String)>,
     nodes: Vec<AtspiNode>,
     observations: Vec<cua_driver_contract::WindowObservation>,
 }
 
 fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
     let mut md = String::new();
+    let mut rows: Vec<(usize, String)> = Vec::new();
     let mut nodes = Vec::new();
     let mut observations = Vec::new();
     let mut idx = 0usize;
@@ -2333,49 +2644,13 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 idx += 1;
                 continue;
             }
-            let role_lower = v.role.to_ascii_lowercase();
-            // An unnamed value control: name it from the sibling label of its
-            // row when there is one; otherwise say it is unlabelled and where
-            // it sits among its same-role siblings, and never repeat its value
-            // as its name.
-            let mut name = v.name.clone();
-            let mut unlabelled_note = None;
-            if name.trim().is_empty() && is_value_control_role(&role_lower) {
-                if !v.description.trim().is_empty() {
-                    // GIMP's spin scales draw their label inside the widget
-                    // and publish it as the description.
-                    name = v.description.trim().to_owned();
-                } else if let Some(label) = preceding_sibling_label(visited, &parents, pos) {
-                    name = label;
-                } else {
-                    unlabelled_note = Some(format!(
-                        "{UNLABELLED_NOTE_PREFIX} {}; {}",
-                        role_lower,
-                        sibling_ordinal(visited, &parents, pos)
-                    ));
-                }
-            }
-            let attrs = indexed_row_attrs(v.enabled, &v.actions);
-            let val_part = match &v.value {
-                Some(val) if !val.is_empty() => format!(" value=\"{val}\""),
-                _ => String::new(),
-            };
-            let description_shown = (!v.description.is_empty() && v.description != name)
-                .then(|| format!(" (description \"{}\")", v.description));
-            let collapsed_note = v
-                .collapsed_children
-                .map(|n| format!(" (closed menu, {n} items; click it to open)"))
-                .unwrap_or_default();
-            let unlabelled_shown = unlabelled_note
-                .as_ref()
-                .map(|note| format!(" ({note})"))
-                .unwrap_or_default();
-            md.push_str(&format!(
-                "{indent}- [{idx}] {role} \"{name}\"{desc}{val_part} [{attrs}]{collapsed_note}{unlabelled_shown}
-",
-                role = v.role,
-                desc = description_shown.as_deref().unwrap_or(""),
-            ));
+            let IndexedRow {
+                line,
+                name,
+                unlabelled_note,
+            } = indexed_row(visited, &parents, pos, idx, true);
+            md.push_str(&format!("{indent}{line}\n"));
+            rows.push((v.depth, line));
             let mut description_parts: Vec<String> = Vec::new();
             if !v.description.is_empty() {
                 description_parts.push(v.description.clone());
@@ -2416,12 +2691,9 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             });
             idx += 1;
         } else if emit && !v.name.is_empty() && v.showing {
-            md.push_str(&format!(
-                "{indent}- {role} = \"{name}\"
-",
-                role = v.role,
-                name = v.name,
-            ));
+            let line = display_row(&v.role, &v.name);
+            md.push_str(&format!("{indent}{line}\n"));
+            rows.push((v.depth, line));
             observations.push(cua_driver_contract::WindowObservation {
                 role: v.role.clone(),
                 depth: v.depth as u32,
@@ -2436,9 +2708,161 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
 
     Rendered {
         markdown: md,
+        rows,
         nodes,
         observations,
     }
+}
+
+/// An indexed row after its `[N]`: role, name, description, value and
+/// attributes. Shared by [`render`] and the walk's query count, so both see
+/// the same text.
+fn indexed_row_body(
+    role: &str,
+    name: &str,
+    description: &str,
+    value: Option<&str>,
+    enabled: Option<bool>,
+    actions: &[String],
+) -> String {
+    let attrs = indexed_row_attrs(enabled, actions);
+    let val_part = match value {
+        Some(val) if !val.is_empty() => format!(" value=\"{val}\""),
+        _ => String::new(),
+    };
+    let desc = if !description.is_empty() && description != name {
+        format!(" (description \"{description}\")")
+    } else {
+        String::new()
+    };
+    format!("{role} \"{name}\"{desc}{val_part} [{attrs}]")
+}
+
+/// A display-only row as [`render`] prints it, without its indent.
+fn display_row(role: &str, name: &str) -> String {
+    format!("- {role} = \"{name}\"")
+}
+
+/// An indexed row as [`render`] prints it, without its indent.
+struct IndexedRow {
+    line: String,
+    /// The name the row shows (borrowed from a label when it has none).
+    name: String,
+    unlabelled_note: Option<String>,
+}
+
+/// The row of the indexed node at `pos`, numbered `idx`. `parents` covers
+/// `visited` (see [`true_parents`]). [`render`] prints it with `complete`,
+/// and a query walk counts it without: the walk has not yet seen the later
+/// siblings, so an unlabelled control's row stops after its ordinal ("3rd")
+/// rather than guess the "of M" total. The walk then never charges a row the response
+/// does not match; a row it misses is cut by the capped query filter
+/// ([`super::AtspiTreeResult`]).
+fn indexed_row(
+    visited: &[Visited<'_>],
+    parents: &[Option<usize>],
+    pos: usize,
+    idx: usize,
+    complete: bool,
+) -> IndexedRow {
+    let v = &visited[pos];
+    let role_lower = v.role.to_ascii_lowercase();
+    // An unnamed value control: name it from the sibling label of its row
+    // when there is one; otherwise say it is unlabelled and where it sits
+    // among its same-role siblings, and never repeat its value as its name.
+    let mut name = v.name.clone();
+    let mut unlabelled_note = None;
+    if name.trim().is_empty() && is_value_control_role(&role_lower) {
+        if !v.description.trim().is_empty() {
+            // GIMP's spin scales draw their label inside the widget and
+            // publish it as the description.
+            name = v.description.trim().to_owned();
+        } else if let Some(label) = preceding_sibling_label(visited, parents, pos) {
+            name = label;
+        } else {
+            unlabelled_note = Some(format!(
+                "{UNLABELLED_NOTE_PREFIX} {}; {}",
+                role_lower,
+                sibling_ordinal(visited, parents, pos, complete)
+            ));
+        }
+    }
+    let body = indexed_row_body(
+        &v.role,
+        &name,
+        &v.description,
+        v.value.as_deref(),
+        v.enabled,
+        &v.actions,
+    );
+    let mut line = indexed_row_line(idx, &body, v.collapsed_children, unlabelled_note.as_deref());
+    if !complete && unlabelled_note.is_some() {
+        // End at the ordinal: the walk's row is then a prefix of the one
+        // `render` prints, so any text it matches the response matches too.
+        line.pop();
+    }
+    IndexedRow {
+        line,
+        name,
+        unlabelled_note,
+    }
+}
+
+/// `- [idx] body` plus the closed-menu and unlabelled notes.
+fn indexed_row_line(
+    idx: usize,
+    body: &str,
+    collapsed_children: Option<usize>,
+    unlabelled_note: Option<&str>,
+) -> String {
+    let collapsed_note = collapsed_children
+        .map(|n| format!(" (closed menu, {n} items; click it to open)"))
+        .unwrap_or_default();
+    let unlabelled_shown = unlabelled_note
+        .map(|note| format!(" ({note})"))
+        .unwrap_or_default();
+    format!("- [{idx}] {body}{collapsed_note}{unlabelled_shown}")
+}
+
+/// A generic container AT-SPI reports with nothing of its own: no name,
+/// description, value, text entry or action, and no index. Chromium and
+/// Electron expose every nested `<div>` as a `section`, and GTK nests
+/// `panel`/`filler` boxes, so counting each one against `max_depth` spent the
+/// depth budget before the walk reached the panes and toolbars inside
+/// (#6270). Such a node spends no `max_depth`; its row and indent are
+/// unchanged. The macOS walker collapses unnamed `AXGroup`/`AXScrollArea` the
+/// same way.
+fn is_anonymous_wrapper(
+    role_lower: &str,
+    name: &str,
+    description: &str,
+    value: Option<&str>,
+    actionable: bool,
+    indexable: bool,
+) -> bool {
+    matches!(
+        role_lower,
+        "panel" | "section" | "filler" | "grouping" | "scroll pane"
+    ) && name.trim().is_empty()
+        && description.trim().is_empty()
+        && value.is_none_or(|value| value.trim().is_empty())
+        && !actionable
+        && !indexable
+}
+
+/// Whether the walk descends into a node's children under `max_depth`, and
+/// the logical depth they get: an anonymous wrapper passes its own on.
+fn descend_into_children(
+    max_depth: Option<usize>,
+    logical_depth: usize,
+    anonymous_wrapper: bool,
+) -> (bool, usize) {
+    let child = if anonymous_wrapper {
+        logical_depth
+    } else {
+        logical_depth + 1
+    };
+    (max_depth.is_none_or(|max| child <= max), child)
 }
 
 /// The bracketed attributes of an indexed row: `enabled=false` for a disabled
@@ -2573,6 +2997,93 @@ fn is_indexable_capabilities(
 
 // ── Public (sync) entry points ───────────────────────────────────────────────
 
+/// Longest wait for a woken Chromium tree to publish its page. A tab without
+/// content (about:blank) never does, and costs this once per process.
+const CHROMIUM_TREE_SETTLE: Duration = Duration::from_millis(500);
+const CHROMIUM_TREE_POLL: Duration = Duration::from_millis(25);
+
+/// Wait, bounded, for a Chromium tree that this walk just turned on to
+/// publish the page under `root` (the caller's window, else the application).
+///
+/// Chromium, and so every Chromium browser and Electron app, keeps its tree
+/// off on Linux until a client reads an object's attributes or relations, as
+/// Orca does, so no `--force-renderer-accessibility` flag is needed. It then
+/// builds the tree asynchronously: for a few tens of milliseconds the web
+/// document exists with no children, and a walk started then returns only
+/// the window chrome. Every probe shares the settle deadline, so a slow
+/// accessibility service costs at most that, never the walk's budget.
+///
+/// `Err` when the wait proved nothing because it got less than its full
+/// window or no answer; the caller retries it on its next walk. A page that
+/// stays empty for the full window (about:blank) is final.
+async fn settle_woken_chromium_tree(
+    conn: &AccessibilityConnection,
+    app: &AccessibleProxy<'_>,
+    root: &RawObjectRef,
+) -> std::result::Result<(), ()> {
+    let window = CHROMIUM_TREE_SETTLE.min(remaining_budget() / 2);
+    let until = tokio::time::Instant::now() + window;
+    OP_DEADLINE
+        .scope(until, async {
+            match toolkit_of(app).await {
+                Some(toolkit) if toolkit.trim().eq_ignore_ascii_case("chromium") => {}
+                Some(_) => return Ok(()),
+                None => return Err(()),
+            }
+            loop {
+                match web_document_populated(conn, root).await {
+                    Some(true) => return Ok(()),
+                    Some(false) => {}
+                    None => return Err(()),
+                }
+                if tokio::time::Instant::now() + CHROMIUM_TREE_POLL >= until {
+                    dlog!("woken Chromium tree published no web content in time; walking it as is");
+                    return if window < CHROMIUM_TREE_SETTLE {
+                        Err(())
+                    } else {
+                        Ok(())
+                    };
+                }
+                tokio::time::sleep(CHROMIUM_TREE_POLL).await;
+            }
+        })
+        .await
+}
+
+/// Whether any web document under `root` has children, found with one
+/// `Collection.GetMatches` instead of a walk. `None` when `root` cannot
+/// answer in time.
+async fn web_document_populated(
+    conn: &AccessibilityConnection,
+    root: &RawObjectRef,
+) -> Option<bool> {
+    let collection = atspi::proxy::collection::CollectionProxy::builder(conn.connection())
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .destination(root.name.clone())
+        .ok()?
+        .path(root.path.clone())
+        .ok()?
+        .build()
+        .await
+        .ok()?;
+    let rule = atspi::ObjectMatchRule::builder()
+        .roles(&[atspi::Role::DocumentWeb], atspi::MatchType::Any)
+        .build();
+    let documents = call(collection.get_matches(rule, atspi::SortOrder::Canonical, 0, true))
+        .await?
+        .ok()?;
+    for document in documents.iter().filter_map(RawObjectRef::from_atspi) {
+        if call(raw_child_count(conn.connection(), &document))
+            .await?
+            .ok()?
+            > 0
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn unresponsive_pids() -> &'static Mutex<HashSet<u32>> {
     static PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
     PIDS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -2610,12 +3121,46 @@ fn still_unresponsive(pid: u32) -> bool {
     unresponsive_pids().lock().unwrap().contains(&pid)
 }
 
-fn first_application_walk(pid: u32) -> bool {
-    static PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
-    PIDS.get_or_init(|| Mutex::new(HashSet::new()))
+/// Send `pid`'s accessibility wake once per process, on its own task, and
+/// return a flag that turns true once it is answered or timed out. A walk
+/// whose budget runs out first leaves the wake in flight for the next walk
+/// instead of sending it again.
+fn wake_once<F>(pid: u32, wake: impl FnOnce() -> F) -> tokio::sync::watch::Receiver<bool>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    static WAKES: OnceLock<Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>>>> =
+        OnceLock::new();
+    WAKES
+        .get_or_init(Default::default)
         .lock()
         .unwrap()
-        .insert(pid)
+        .entry(pid)
+        .or_insert_with(|| {
+            let (done, woken) = tokio::sync::watch::channel(false);
+            let wake = wake();
+            tokio::spawn(async move {
+                wake.await;
+                let _ = done.send(true);
+            });
+            woken
+        })
+        .clone()
+}
+
+/// The settle of one window or application root of a process, run once.
+type OnceKey = (u32, String, String);
+
+fn once_per(pid: u32, root: &RawObjectRef) -> std::sync::Arc<tokio::sync::OnceCell<()>> {
+    static ONCE: OnceLock<Mutex<HashMap<OnceKey, std::sync::Arc<tokio::sync::OnceCell<()>>>>> =
+        OnceLock::new();
+    let key = (pid, root.name.clone(), root.path.clone());
+    ONCE.get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_default()
+        .clone()
 }
 
 pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
@@ -2627,6 +3172,8 @@ pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
 /// caller's window.
 pub struct WalkedTree {
     pub markdown: String,
+    /// The rows `markdown` renders, `(depth, row)`, for a `query` filter.
+    pub rows: Vec<(usize, String)>,
     pub nodes: Vec<AtspiNode>,
     /// Display-only rows of the walk (shown in `markdown` without an index).
     pub observations: Vec<cua_driver_contract::WindowObservation>,
@@ -2653,16 +3200,23 @@ pub fn walk_tree_bounded(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<WalkedTree>> {
-    walk_tree_bounded_with_timeout(pid, xid, max_elements, max_depth, OP_TIMEOUT)
+    walk_tree_bounded_with_timeout(pid, xid, None, max_elements, max_depth, OP_TIMEOUT)
 }
 
+/// With a `query`, `max_elements` counts the rows that match it rather than
+/// indexed nodes (see [`collect_visited_bounded_opts`]). The tree itself is
+/// not filtered here.
 pub(super) fn walk_tree_bounded_with_timeout(
     pid: u32,
     xid: u64,
+    query: Option<&str>,
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     timeout: Duration,
 ) -> Result<Option<WalkedTree>> {
+    let query = query
+        .filter(|query| !query.trim().is_empty())
+        .map(cua_driver_core::element_query::Query::parse);
     runtime().block_on(async {
         // Tree traversal and bounds collection form one snapshot. Keep one
         // deadline for both phases so a dead AT-SPI peer cannot outlive the
@@ -2677,7 +3231,16 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let backstop = deadline + Duration::from_millis(500);
         let walk = OP_DEADLINE.scope(deadline, async {
             let conn = shared_connection().await?;
-            collect_visited_bounded(conn, pid, xid, max_elements, max_depth).await
+            collect_visited_bounded_opts(
+                conn,
+                pid,
+                xid,
+                max_elements,
+                max_depth,
+                false,
+                query.as_ref(),
+            )
+            .await
         });
         let walked = match before_snapshot_deadline(backstop, walk).await {
             Ok(Ok(result)) => result,
@@ -2685,6 +3248,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                 dlog!("walk_tree: application lookup timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
                     markdown: String::new(),
+                    rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
                     bounds: Vec::new(),
@@ -2703,6 +3267,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                 dlog!("walk_tree timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
                     markdown: String::new(),
+                    rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
                     bounds: Vec::new(),
@@ -2728,6 +3293,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let walk_elapsed = walk_started.elapsed();
         let Rendered {
             markdown,
+            rows,
             nodes,
             observations,
         } = render(&visited, scoped_frame);
@@ -2776,6 +3342,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
         };
         Ok(Some(WalkedTree {
             markdown,
+            rows,
             nodes,
             observations,
             bounds,
@@ -3923,7 +4490,7 @@ pub fn invoke_menu_path_in(
     bounded(
         async {
             let conn = shared_connection().await?;
-            let collected = collect_visited_bounded_opts(conn, pid, xid, None, None, true)
+            let collected = collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
             let last = path.len() - 1;
@@ -3973,9 +4540,10 @@ pub fn invoke_menu_path_in(
             }
             drop(collected);
             for depth in 0..path.len() {
-                let collected = collect_visited_bounded_opts(conn, pid, xid, None, None, true)
-                    .await?
-                    .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+                let collected =
+                    collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
+                        .await?
+                        .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
                 let index = resolve_menu_segment(
                     &collected.visited,
                     collected.scoped_frame,
@@ -7176,7 +7744,7 @@ pub(crate) fn x11_window_origin(xid: u64) -> Option<(i32, i32)> {
     x11_window_geometry(xid).map(|(x, y, _, _)| (x, y))
 }
 
-fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
 
@@ -8335,7 +8903,7 @@ mod stacking_z_index_tests {
 
 #[cfg(test)]
 mod frame_correlation_tests {
-    use super::{correlate_frame_to_window, FRAME_MATCH_TOLERANCE_PX};
+    use super::{correlate_frame_to_window, settled_frame_match, FRAME_MATCH_TOLERANCE_PX};
     use crate::x11::WindowInfo;
 
     fn window(x: i32, y: i32, width: u32, height: u32) -> WindowInfo {
@@ -8395,6 +8963,100 @@ mod frame_correlation_tests {
     }
 
     #[test]
+    fn an_exact_match_resolves_among_cascaded_windows_of_one_size() {
+        let candidates = [(0usize, (10, 37, 1050, 753)), (1, (20, 47, 1050, 753))];
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(10, 37, 1050, 753)),
+            Some(0)
+        );
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(20, 47, 1050, 753)),
+            Some(1)
+        );
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(15, 42, 1050, 753)),
+            None
+        );
+    }
+
+    /// GTK3 under a WM with 1 px borders reports each frame's decorated
+    /// bounds, so the second window's frame equals the first window's client
+    /// rectangle while the first window's own frame is 2 px larger.
+    #[test]
+    fn refuses_an_exact_match_when_the_runner_up_may_be_the_decorated_window() {
+        let candidates = [(0usize, (100, 100, 602, 402)), (1, (101, 101, 600, 400))];
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(101, 101, 600, 400)),
+            None
+        );
+    }
+
+    /// A same-size sibling closer than the decorated frame must not hide it.
+    #[test]
+    fn refuses_an_exact_match_when_any_close_frame_may_be_the_decorated_window() {
+        let candidates = [
+            (0usize, (100, 100, 602, 402)),
+            (1, (101, 101, 600, 400)),
+            (2, (103, 103, 600, 400)),
+        ];
+        assert_eq!(
+            correlate_frame_to_window(&candidates, &window(101, 101, 600, 400)),
+            None
+        );
+    }
+
+    /// Two stacked same-size windows: the target moved 2 px after its bounds
+    /// were read, so the stationary sibling's frame sits exactly on the stale
+    /// bounds. The exact match must not stand.
+    #[test]
+    fn refuses_an_exact_match_when_the_window_moved_while_frames_were_read() {
+        let candidates = [(0usize, (100, 100, 600, 400)), (1, (102, 102, 600, 400))];
+        let stale = window(100, 100, 600, 400);
+        assert_eq!(
+            settled_frame_match(&candidates, &stale, &[], || Some(window(
+                102, 102, 600, 400
+            ))),
+            None
+        );
+        assert_eq!(
+            settled_frame_match(&candidates, &stale, &[], || Some(window(
+                100, 100, 600, 400
+            ))),
+            Some(0)
+        );
+        assert_eq!(settled_frame_match(&candidates, &stale, &[], || None), None);
+    }
+
+    /// The target moved onto a same-size sibling and AT-SPI still reports the
+    /// target's old position: the sibling's frame is the exact match. Both
+    /// native reads agree, so only the shared native bounds give it away.
+    #[test]
+    fn refuses_an_exact_match_when_another_native_window_shares_the_bounds() {
+        let candidates = [(0usize, (100, 100, 600, 400)), (1, (110, 110, 600, 400))];
+        let target = window(100, 100, 600, 400);
+        let sibling = WindowInfo {
+            xid: 7,
+            ..window(100, 100, 600, 400)
+        };
+        let elsewhere = WindowInfo {
+            xid: 7,
+            ..window(300, 300, 600, 400)
+        };
+        assert_eq!(
+            settled_frame_match(&candidates, &target, &[target.clone(), sibling], || {
+                Some(target.clone())
+            }),
+            None
+        );
+        assert_eq!(
+            settled_frame_match(&candidates, &target, &[target.clone(), elsewhere], || {
+                Some(target.clone())
+            }),
+            Some(0)
+        );
+    }
+
+    #[test]
     fn refuses_when_no_frame_is_close_enough() {
         let candidates = [(0usize, (0, 0, 200, 200))];
         assert_eq!(
@@ -8442,12 +9104,13 @@ mod coord_tests {
     use super::OP_DEADLINE;
     use super::{
         activation_index, before_snapshot_deadline, bounded_blocking,
-        combine_wayland_content_offsets, counts_as_showing, hyprland_document_top_inset,
-        indexed_row_attrs, is_activation_action, is_enabled_state, is_indexable_capabilities,
+        combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
+        hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
+        is_activation_action, is_anonymous_wrapper, is_enabled_state, is_indexable_capabilities,
         is_passive_role, is_showing_state, is_web_process_bus, listing_state,
         prefer_authoritative_wayland_origin, project_screen_extents, rebase_renderer_window_offset,
         scoped_component_nodes, screen_extent_rebase, select_click_target, select_web_document,
-        wayland_window_origin, ApplicationSelection,
+        wayland_window_origin, ApplicationSelection, ParentChain,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -8693,6 +9356,109 @@ mod coord_tests {
         );
         assert_eq!(indexed_row_attrs(Some(true), &click), "actions=[click]");
         assert_eq!(indexed_row_attrs(None, &[]), "actions=[]");
+    }
+
+    /// A query walk counts the row `render` prints, index and notes
+    /// included, so a query for any part of it spends the budget (#6270).
+    #[test]
+    fn a_query_walk_counts_the_rendered_row() {
+        let click = vec!["click".to_owned()];
+        let body = indexed_row_body(
+            "menu",
+            "File",
+            "Apply the changes",
+            None,
+            Some(true),
+            &click,
+        );
+        let row = indexed_row_line(4, &body, Some(7), None);
+        assert_eq!(
+            row,
+            "- [4] menu \"File\" (description \"Apply the changes\") [actions=[click]] \
+             (closed menu, 7 items; click it to open)"
+        );
+        for query in ["closed menu", "[4]", "menu \"file"] {
+            let query = cua_driver_core::element_query::Query::parse(query);
+            assert!(query.matches(&row));
+        }
+        assert_eq!(display_row("label", "Status"), "- label = \"Status\"");
+    }
+
+    /// The walk's parents, one node at a time, are `true_parents`'.
+    #[test]
+    fn the_walk_tracks_each_nodes_true_parent() {
+        let mut chain = ParentChain::default();
+        let nodes = [(0, 0), (1, 0), (2, 0), (1, 0), (0, 1), (1, 1)];
+        let parents: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(pos, (depth, frame))| chain.next(pos, *depth, *frame))
+            .collect();
+        assert_eq!(
+            parents,
+            vec![None, Some(0), Some(1), Some(0), None, Some(4)]
+        );
+    }
+
+    /// Nested anonymous wrappers (Electron's divs) spend no `max_depth`, so
+    /// a shallow read reaches the pane inside them (#6270).
+    #[test]
+    fn anonymous_wrappers_spend_no_max_depth() {
+        assert_eq!(descend_into_children(Some(2), 1, false), (true, 2));
+        assert_eq!(descend_into_children(Some(2), 2, false), (false, 3));
+        assert_eq!(descend_into_children(Some(2), 2, true), (true, 2));
+        assert_eq!(descend_into_children(None, 40, false), (true, 41));
+        // window(0) > three wrappers > pane: the pane stays at logical depth 1.
+        let mut logical = 0;
+        for wrapper in [false, true, true, true] {
+            let (descend, child) = descend_into_children(Some(1), logical, wrapper);
+            assert!(descend);
+            logical = child;
+        }
+        assert_eq!(logical, 1);
+    }
+
+    #[test]
+    fn only_generic_containers_with_nothing_of_their_own_are_wrappers() {
+        for role in ["panel", "section", "filler", "grouping", "scroll pane"] {
+            assert!(
+                is_anonymous_wrapper(role, "", "", None, false, false),
+                "{role}"
+            );
+        }
+        assert!(is_anonymous_wrapper(
+            "section",
+            " ",
+            "",
+            Some(""),
+            false,
+            false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "panel", "Sidebar", "", None, false, false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "panel", "", "tip", None, false, false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "panel",
+            "",
+            "",
+            Some("3"),
+            false,
+            false
+        ));
+        assert!(!is_anonymous_wrapper("section", "", "", None, true, false));
+        assert!(!is_anonymous_wrapper("section", "", "", None, false, true));
+        assert!(!is_anonymous_wrapper("list", "", "", None, false, false));
+        assert!(!is_anonymous_wrapper(
+            "document web",
+            "",
+            "",
+            None,
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -9210,12 +9976,97 @@ mod coord_tests {
 mod budget_tests {
     use super::*;
 
-    #[test]
-    fn application_attributes_wake_once_per_pid() {
-        assert!(first_application_walk(u32::MAX));
-        assert!(!first_application_walk(u32::MAX));
-        assert!(first_application_walk(u32::MAX - 1));
-        assert!(!first_application_walk(u32::MAX - 1));
+    #[tokio::test(start_paused = true)]
+    async fn a_walk_that_gives_up_on_the_wake_leaves_it_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENT: AtomicUsize = AtomicUsize::new(0);
+        let slow_wake = || async {
+            SENT.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        let walk = move |budget: Duration| {
+            OP_DEADLINE.scope(tokio::time::Instant::now() + budget, async move {
+                let mut woken = wake_once(u32::MAX, slow_wake);
+                let in_time = within_half_budget(woken.wait_for(|done| *done))
+                    .await
+                    .is_some();
+                in_time
+            })
+        };
+        assert!(
+            !walk(Duration::from_millis(200)).await,
+            "the first walk outlasted its half budget"
+        );
+        assert!(
+            walk(Duration::from_secs(2)).await,
+            "the next walk did not see the in-flight wake finish"
+        );
+        assert_eq!(SENT.load(Ordering::SeqCst), 1, "the wake was sent again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_walk_waiting_on_another_walks_settle_keeps_half_its_budget() {
+        let root = RawObjectRef {
+            name: ":1.9".to_owned(),
+            path: "/frame/1".to_owned(),
+        };
+        let pid = u32::MAX - 4;
+        let owner = once_per(pid, &root);
+        let settling = owner.get_or_try_init(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<(), ()>(())
+        });
+        let joiner = once_per(pid, &root);
+        let waiter = OP_DEADLINE.scope(
+            tokio::time::Instant::now() + Duration::from_millis(400),
+            async {
+                let joined =
+                    within_half_budget(joiner.get_or_try_init(|| async { Ok::<(), ()>(()) })).await;
+                (joined.is_none(), remaining_budget())
+            },
+        );
+        tokio::select! {
+            biased;
+            _ = settling => panic!("the owner's settle finished before the waiter gave up"),
+            (gave_up, left) = waiter => {
+                assert!(gave_up, "the waiter ran its own settle instead of joining the owner's");
+                assert_eq!(left, Duration::from_millis(200));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_window_of_a_pid_settles_once() {
+        let window = |path: &str| RawObjectRef {
+            name: ":1.7".to_owned(),
+            path: path.to_owned(),
+        };
+        let pid = u32::MAX - 2;
+        once_per(pid, &window("/frame/1"))
+            .get_or_init(|| async {})
+            .await;
+        assert!(once_per(pid, &window("/frame/1")).initialized());
+        assert!(
+            !once_per(pid, &window("/frame/2")).initialized(),
+            "a second window of a woken pid must still get its own settle"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_settle_cut_short_is_retried_by_the_next_walk() {
+        let root = RawObjectRef {
+            name: ":1.8".to_owned(),
+            path: "/frame/1".to_owned(),
+        };
+        let pid = u32::MAX - 3;
+        let _ = once_per(pid, &root)
+            .get_or_try_init(|| async { Err::<(), ()>(()) })
+            .await;
+        assert!(!once_per(pid, &root).initialized());
+        let _ = once_per(pid, &root)
+            .get_or_try_init(|| async { Ok::<(), ()>(()) })
+            .await;
+        assert!(once_per(pid, &root).initialized());
     }
 
     #[test]

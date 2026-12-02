@@ -250,7 +250,9 @@ Python uses `snake_case`, TypeScript `camelCase`. Desktop methods mirror the
 [MCP tools](/cua-driver/reference/mcp-tools) (`get_window_state`, `click`,
 `type_text`, …); `list_tools_json()` and `call_tool()` reach the full generic
 tool surface. Results are `ToolResult` (`text`, `images`, `structured_json`,
-`is_error`, `error_code`, `verified`, `degraded`). On macOS, a direct runtime
+`is_error`, `error_code`, `action`, `verification`, `degraded`, `raw_json`);
+for an action tool, `action.effect` says whether the change was confirmed.
+On macOS, a direct runtime
 cannot draw the agent cursor unless the host provides an AppKit main-thread
 adapter; it returns `facility_unavailable`. Use a private worker when you need
 the overlay.
@@ -296,6 +298,15 @@ Python exposes the same objects:
   endpoint: discard old clients and MCP proxies. `start()` coalesces callers,
   `stop()` is idempotent, and `waitForExit(generation)` reports an unexpected
   exit.
+- **Turn off the agent cursor.** Build the host with
+  `EmbeddedCuaDriverHost.withOptions()` (`with_options()` in Python) and set
+  `noOverlay` (`no_overlay`) to pass `--no-overlay` to the daemon. It is off
+  by default.
+- **Read why a start failed.** Set `captureStderr` (`capture_stderr`) in the
+  same options. After a failed start, `lastDiagnostics()`
+  (`last_diagnostics()`) returns up to the last 65,536 bytes of daemon stderr,
+  the exit code when there is one, and whether the tail was truncated. The text
+  is raw stderr, so keep it out of telemetry.
 - **Check it.** Call `check_permissions`; on macOS embedded mode returns
   `source.attribution: "host"` and never raises its own prompts. Call
   `health_report` with `{"include":["bundle_identity"]}` to confirm the parent
@@ -324,6 +335,16 @@ Python exposes the same objects:
   launch environment to change it; `EmbeddedCuaDriverHost` admits it. Only
   macOS reads it. Some targets drop key events that arrive too close together,
   so read the field back before relying on a low value.
+
+- **Choose whether the driver may start `screencapture` (macOS).** When
+  ScreenCaptureKit cannot capture a window, the driver can fall back to
+  `/usr/sbin/screencapture`. That tool is a separate process whose privacy
+  checks macOS attributes to your host app, so it can raise prompts such as
+  Microphone. An embedded driver keeps it off by default; set
+  `CUA_DRIVER_DISABLE_SCREENCAPTURE=0` in the launch environment to allow it,
+  or `1` to keep a standalone driver from starting it. With it off, window
+  captures use only ScreenCaptureKit and the SkyLight route, and display
+  captures only ScreenCaptureKit. `EmbeddedCuaDriverHost` admits it.
 
 Without the SDK, the equivalent low-level launch is:
 

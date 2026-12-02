@@ -341,7 +341,8 @@ unsafe fn target_is_obscured(target: HWND) -> bool {
 }
 
 fn monitor_bounds() -> Vec<Bounds> {
-    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 
     unsafe extern "system" fn collect(
@@ -360,7 +361,7 @@ fn monitor_bounds() -> Vec<Bounds> {
     let mut bounds = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(collect),
             LPARAM(&mut bounds as *mut Vec<Bounds> as isize),
@@ -434,26 +435,26 @@ unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32,
         );
     }
 
-    let screen_dc = GetDC(HWND(std::ptr::null_mut())); // NULL HWND → desktop DC
+    let screen_dc = GetDC(Some(HWND(std::ptr::null_mut()))); // NULL HWND → desktop DC
     if screen_dc.is_invalid() {
         bail!("screen-region fallback: GetDC(NULL) returned an invalid desktop DC");
     }
-    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mem_dc = CreateCompatibleDC(Some(screen_dc));
     if mem_dc.is_invalid() {
-        ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+        ReleaseDC(Some(HWND(std::ptr::null_mut())), screen_dc);
         bail!("screen-region fallback: CreateCompatibleDC returned an invalid memory DC");
     }
     let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
     if bitmap.is_invalid() {
         let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+        ReleaseDC(Some(HWND(std::ptr::null_mut())), screen_dc);
         bail!("screen-region fallback: CreateCompatibleBitmap returned an invalid bitmap");
     }
-    let old_bitmap = SelectObject(mem_dc, bitmap);
+    let old_bitmap = SelectObject(mem_dc, bitmap.into());
     if old_bitmap.is_invalid() {
-        let _ = DeleteObject(bitmap);
+        let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+        ReleaseDC(Some(HWND(std::ptr::null_mut())), screen_dc);
         bail!("screen-region fallback: SelectObject failed to select the capture bitmap");
     }
 
@@ -464,7 +465,7 @@ unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32,
         0,
         w,
         h,
-        screen_dc,
+        Some(screen_dc),
         physical_left,
         physical_top,
         SRCCOPY,
@@ -497,9 +498,9 @@ unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32,
         DIB_RGB_COLORS,
     );
 
-    let _ = DeleteObject(bitmap);
+    let _ = DeleteObject(bitmap.into());
     let _ = DeleteDC(mem_dc);
-    ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+    ReleaseDC(Some(HWND(std::ptr::null_mut())), screen_dc);
 
     if blt_ok.is_err() {
         bail!("screen-region fallback: BitBlt failed: {:?}", blt_ok);
@@ -550,43 +551,71 @@ pub(crate) fn screenshot_window_click_target(
 }
 
 fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {
-    match unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) } {
-        Ok(capture) => Ok(capture),
-        Err(primary_error) => {
-            if primary_error.to_string().contains("minimized window") {
+    // Issue #5783: `WS_EX_LAYERED` windows (the Wails floating ball is one)
+    // are not drawn through the ordinary GDI window surface. Calling
+    // PrintWindow on them drives the compositor into a path that kills the
+    // whole process, so an Err-based fallback below cannot help after the
+    // fact. Skip the PrintWindow attempt entirely for those windows and read
+    // the composited pixels instead — that is the only truthful image of a
+    // layered surface anyway.
+    let layered: bool = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED,
+        };
+        let target = HWND(hwnd as *mut _);
+        (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0) != 0
+    };
+
+    let primary_error = if layered {
+        None
+    } else {
+        match unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) } {
+            Ok(capture) => return Ok(capture),
+            Err(primary_error) if primary_error.to_string().contains("minimized window") => {
                 return Err(primary_error);
             }
-            // A freshly restored DirectComposition window can temporarily have
-            // no usable GDI surface even though DWM is already rendering it.
-            // WGC reads the compositor-owned frame and is therefore the right
-            // first fallback for this class of capture failure.
-            match screenshot_window_via_wgc_checked(hwnd) {
-                Ok((pixels, width, height, geometry)) => Ok((
-                    cua_driver_core::image_utils::encode_bgra_to_png(&pixels, width, height)?,
-                    false,
-                    Some(geometry),
-                )),
-                Err(wgc_error) => {
-                    // Headless/virtualized Windows sessions can expose DWM but
-                    // no WGC-compatible hardware device. Once a window is
-                    // visible, a desktop-region crop remains a truthful final
-                    // fallback; report whether another window covered it.
-                    let target = HWND(hwnd as *mut _);
-                    let occluded = unsafe { target_is_obscured(target) };
-                    match unsafe { screenshot_via_screen_region(target) } {
-                        Ok((pixels, width, height, geometry)) => Ok((
-                            cua_driver_core::image_utils::encode_bgra_to_png(
-                                &pixels,
-                                width as u32,
-                                height as u32,
-                            )?,
-                            occluded,
-                            Some(geometry),
-                        )),
-                        Err(screen_error) => Err(primary_error.context(format!(
+            Err(primary_error) => Some(primary_error),
+        }
+    };
+
+    {
+        // A freshly restored DirectComposition window can temporarily have
+        // no usable GDI surface even though DWM is already rendering it.
+        // WGC reads the compositor-owned frame and is therefore the right
+        // first fallback for this class of capture failure (and the primary
+        // path for layered overlays).
+        match screenshot_window_via_wgc_checked(hwnd) {
+            Ok((pixels, width, height, geometry)) => Ok((
+                cua_driver_core::image_utils::encode_bgra_to_png(&pixels, width, height)?,
+                false,
+                Some(geometry),
+            )),
+            Err(wgc_error) => {
+                // Headless/virtualized Windows sessions can expose DWM but
+                // no WGC-compatible hardware device. Once a window is
+                // visible, a desktop-region crop remains a truthful final
+                // fallback; report whether another window covered it.
+                let target = HWND(hwnd as *mut _);
+                let occluded = unsafe { target_is_obscured(target) };
+                match unsafe { screenshot_via_screen_region(target) } {
+                    Ok((pixels, width, height, geometry)) => Ok((
+                        cua_driver_core::image_utils::encode_bgra_to_png(
+                            &pixels,
+                            width as u32,
+                            height as u32,
+                        )?,
+                        occluded,
+                        Some(geometry),
+                    )),
+                    Err(screen_error) => {
+                        let detail = format!(
                             "Windows.Graphics.Capture fallback failed: {wgc_error}; \
                              desktop-region fallback failed: {screen_error}"
-                        ))),
+                        );
+                        match primary_error {
+                            Some(primary_error) => Err(primary_error.context(detail)),
+                            None => Err(anyhow::anyhow!(detail)),
+                        }
                     }
                 }
             }
@@ -714,14 +743,14 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
     let w = geometry.width;
     let h = geometry.height;
 
-    let screen_dc = GetWindowDC(hwnd);
-    let mem_dc = CreateCompatibleDC(screen_dc);
+    let screen_dc = GetWindowDC(Some(hwnd));
+    let mem_dc = CreateCompatibleDC(Some(screen_dc));
     let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-    let old_bitmap = SelectObject(mem_dc, bitmap);
+    let old_bitmap = SelectObject(mem_dc, bitmap.into());
 
     let pw_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
     if !pw_ok.as_bool() {
-        BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY)?;
+        BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY)?;
     }
 
     // Compute the DWM-extended-frame bounds. On Win10+ the OS draws an
@@ -775,9 +804,9 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
         DIB_RGB_COLORS,
     );
 
-    let _ = DeleteObject(bitmap);
+    let _ = DeleteObject(bitmap.into());
     let _ = DeleteDC(mem_dc);
-    ReleaseDC(hwnd, screen_dc);
+    ReleaseDC(Some(hwnd), screen_dc);
 
     if ok != h {
         bail!("window capture: GetDIBits copied {ok} of {h} scanlines");
@@ -906,29 +935,29 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
         if w <= 0 || h <= 0 {
             bail!("Could not get screen metrics");
         }
-        let screen_dc = GetDC(HWND::default());
+        let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
             bail!("GetDC(NULL) returned an invalid desktop DC");
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         if mem_dc.is_invalid() {
-            ReleaseDC(HWND::default(), screen_dc);
+            ReleaseDC(None, screen_dc);
             bail!("CreateCompatibleDC returned an invalid memory DC");
         }
         let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
         if bitmap.is_invalid() {
             let _ = DeleteDC(mem_dc);
-            ReleaseDC(HWND::default(), screen_dc);
+            ReleaseDC(None, screen_dc);
             bail!("CreateCompatibleBitmap returned an invalid bitmap");
         }
-        let old_bitmap = SelectObject(mem_dc, bitmap);
+        let old_bitmap = SelectObject(mem_dc, bitmap.into());
         if old_bitmap.is_invalid() {
-            let _ = DeleteObject(bitmap);
+            let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(mem_dc);
-            ReleaseDC(HWND::default(), screen_dc);
+            ReleaseDC(None, screen_dc);
             bail!("SelectObject failed to select the capture bitmap");
         }
-        let blt_result = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
+        let blt_result = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY);
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -953,9 +982,9 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
             &mut bmi,
             DIB_RGB_COLORS,
         );
-        let _ = DeleteObject(bitmap);
+        let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND::default(), screen_dc);
+        ReleaseDC(None, screen_dc);
         if let Err(error) = blt_result {
             // A locked PC or a disconnected Remote Desktop session: say which.
             if let Some(why) = crate::diagnostics::desktop_unavailable() {

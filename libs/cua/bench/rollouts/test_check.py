@@ -37,3 +37,12 @@ def test_guard_runs_with_no_background_warmers():
     assert exported.get("CUA_POOL_AUTO") == "off"
     assert exported.get("CUA_GVISOR_WARM") == "0"
     assert exported.get("CUA_WARM_START") == "0"
+
+
+def test_committed_baselines_meet_the_invariants():
+    # A baseline that breaks an invariant would make the guard red on a
+    # run that matches it exactly.
+    import json, pathlib
+    for f in sorted((pathlib.Path(__file__).parent / "baseline").glob("*.json")):
+        base = json.load(open(f))
+        assert check(base, base) == [], f.name

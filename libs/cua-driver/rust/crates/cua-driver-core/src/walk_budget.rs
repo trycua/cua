@@ -9,6 +9,7 @@
 //! the tool returns the PARTIAL tree it has, and the response says so with the
 //! same structured fields and the same note on every platform.
 
+use crate::element_query::Query;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,10 @@ impl WalkStop {
 /// Budget for one walk. Call [`WalkBudget::admit`] before visiting each node;
 /// a refused node is counted as discovered but not visited.
 ///
+/// A `query` read bounds the rows that match instead of the nodes walked (see
+/// [`WalkBudget::count_matches`]): rows that do not match cost no budget, so
+/// a match far down a dense window is still reached within `timeout_ms`.
+///
 /// The clock starts at the first admitted node, so `timeout_ms` bounds the
 /// walk itself rather than the backend's setup (resolving the application and
 /// the target window, which on a freshly launched app can take most of a
@@ -57,6 +62,10 @@ pub struct WalkBudget {
     reserved: usize,
     pending: usize,
     stop: Option<WalkStop>,
+    /// Set by [`WalkBudget::count_matches`]: `max_elements` then bounds the
+    /// rows matching this query, counted by [`WalkBudget::observe_row`].
+    query: Option<Query>,
+    matched: usize,
 }
 
 impl WalkBudget {
@@ -73,6 +82,8 @@ impl WalkBudget {
             reserved: 0,
             pending: 0,
             stop: None,
+            query: None,
+            matched: 0,
         }
     }
 
@@ -108,7 +119,7 @@ impl WalkBudget {
         } else if started.elapsed() >= self.timeout {
             self.stop = Some(WalkStop::Timeout);
             true
-        } else if self.visited + self.reserved >= self.max_elements {
+        } else if self.node_budget_spent() {
             self.stop.get_or_insert(WalkStop::NodeBudget);
             true
         } else {
@@ -128,6 +139,10 @@ impl WalkBudget {
     /// walking it, so a deep early sibling cannot use up the nodes the later
     /// siblings need to be listed at all.
     pub fn reserve(&mut self, count: usize) -> usize {
+        if self.query.is_some() {
+            // Visits cost nothing under a query, so there is nothing to hold.
+            return 0;
+        }
         let free = self
             .max_elements
             .saturating_sub(self.visited + self.reserved);
@@ -139,6 +154,77 @@ impl WalkBudget {
     /// Return `count` nodes held by [`WalkBudget::reserve`] to the budget.
     pub fn release(&mut self, count: usize) {
         self.reserved = self.reserved.saturating_sub(count);
+    }
+
+    /// Make `max_elements` bound the rows that match `query` rather than the
+    /// nodes walked. The walker reports each row it emits through
+    /// [`WalkBudget::observe_row`]; once `max_elements` rows have matched,
+    /// [`WalkBudget::admit`] refuses further nodes with
+    /// [`WalkStop::NodeBudget`]. Visits stay bounded by `timeout_ms`.
+    ///
+    /// A blank query, or a [`WalkBudget::nodes_only`] budget, keeps counting
+    /// nodes: with no clock, nothing else would bound the walk.
+    pub fn count_matches(&mut self, query: &str) {
+        if self.time_bounded && !query.trim().is_empty() {
+            self.query = Some(Query::parse(query));
+        }
+    }
+
+    /// Whether `max_elements` bounds matching rows (see
+    /// [`WalkBudget::count_matches`]).
+    pub fn counts_matches(&self) -> bool {
+        self.query.is_some()
+    }
+
+    /// Report one row the walk emitted, as the tree renders it. Under
+    /// [`WalkBudget::count_matches`] a row that matches the query
+    /// ([`Query::matches_row`]) spends one of `max_elements`, the rows
+    /// [`WalkBudget::filter_query_rows`] caps; otherwise this does nothing.
+    pub fn observe_row(&mut self, row: &str) {
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|query| query.matches_row(row))
+        {
+            self.matched += 1;
+        }
+    }
+
+    /// Forget the matches counted so far, for a walker that replaces the
+    /// rows it has with another candidate tree (the Windows CoreWindow
+    /// fallback). The clock and visit counts carry on.
+    pub fn restart_matches(&mut self) {
+        if self.query.is_some() {
+            self.matched = 0;
+            if self.stop == Some(WalkStop::NodeBudget) {
+                self.stop = None;
+            }
+        }
+    }
+
+    /// Filter the walk's rows, each `(depth, row)` as emitted, to `query`
+    /// (see [`crate::element_query::filter_rows`]) and render them. Under
+    /// [`WalkBudget::count_matches`] it keeps at most `max_elements`
+    /// matching rows, and a cut stops the walk with [`WalkStop::NodeBudget`].
+    /// A walker counts a row it cannot yet render exactly as not matching,
+    /// so this cap is what keeps such rows within `max_elements`.
+    pub fn filter_query_rows(&mut self, rows: &[(usize, String)], query: &str) -> String {
+        let (tree, cut) = match self.query.as_ref() {
+            Some(parsed) => crate::element_query::filter_rows(rows, parsed, self.max_elements),
+            None => crate::element_query::filter_rows(rows, &Query::parse(query), usize::MAX),
+        };
+        if cut {
+            self.stop.get_or_insert(WalkStop::NodeBudget);
+        }
+        tree
+    }
+
+    fn node_budget_spent(&self) -> bool {
+        if self.query.is_some() {
+            self.matched >= self.max_elements
+        } else {
+            self.visited + self.reserved >= self.max_elements
+        }
     }
 
     /// Whether the wall-clock budget has run out (for phases that cannot be
@@ -331,6 +417,108 @@ mod tests {
             assert!(!budget.admit(), "the deadline has passed");
             assert_eq!(budget.outcome().reason(), Some("timeout"));
         }
+    }
+
+    /// A query read spends `max_elements` on matching rows only, so a match
+    /// past `max_elements` non-matching nodes is still reached (#6270).
+    #[test]
+    fn a_query_budget_counts_matching_rows_not_nodes() {
+        let mut budget = WalkBudget::new(60_000, 2);
+        budget.count_matches("apply|ok");
+        assert!(budget.counts_matches());
+        assert_eq!(budget.reserve(8), 0, "nothing to hold for siblings");
+        for n in 0..50 {
+            assert!(budget.admit(), "non-matching node {n}");
+            budget.observe_row(&format!("- [{n}] AXStaticText \"row {n}\""));
+        }
+        assert!(budget.admit());
+        budget.observe_row("- [50] AXButton \"Apply\"");
+        assert!(budget.admit());
+        budget.observe_row("- [51] AXButton \"OK\"");
+        assert!(!budget.admit(), "max_elements matches found");
+        let outcome = budget.outcome();
+        assert_eq!(outcome.reason(), Some("node_budget"));
+        assert_eq!((outcome.nodes_visited, outcome.nodes_pending), (52, 1));
+    }
+
+    /// A multi-line row the filter would drop spends nothing, so the later
+    /// match is still reached (#6270).
+    #[test]
+    fn a_query_budget_charges_rows_as_the_filter_matches_them() {
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("Alpha\nBeta|Save");
+        assert!(budget.admit());
+        budget.observe_row("- AXStaticText = \"Alpha\nBeta\"");
+        assert!(budget.admit(), "no single line matched");
+        budget.observe_row("- [0] AXButton \"Save\"");
+        assert!(!budget.admit());
+    }
+
+    #[test]
+    fn a_query_budget_still_stops_at_the_timeout() {
+        let mut budget = WalkBudget::new(30, 1);
+        budget.count_matches("Apply");
+        assert!(budget.admit());
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!budget.admit());
+        assert_eq!(budget.outcome().reason(), Some("timeout"));
+    }
+
+    /// Rows a walker could not count exactly are cut at the filter, and the
+    /// walk says it was cut (#6270).
+    #[test]
+    fn the_query_filter_caps_matches_at_max_elements() {
+        let rows: Vec<(usize, String)> = [
+            (0, "- [0] Window \"W\""),
+            (1, "- [1] Button \"Apply\""),
+            (1, "- [2] Button \"Apply all\""),
+        ]
+        .into_iter()
+        .map(|(d, r)| (d, r.to_owned()))
+        .collect();
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("apply");
+        assert_eq!(
+            budget.filter_query_rows(&rows, "apply"),
+            "- [0] Window \"W\"\n  - [1] Button \"Apply\"\n"
+        );
+        assert_eq!(budget.outcome().reason(), Some("node_budget"));
+
+        let mut uncapped = WalkBudget::nodes_only(1);
+        assert_eq!(
+            uncapped.filter_query_rows(&rows, "apply").lines().count(),
+            3
+        );
+        assert!(!uncapped.outcome().truncated());
+    }
+
+    /// A replaced candidate tree's matches do not count against the next.
+    #[test]
+    fn restarting_matches_frees_the_match_budget() {
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("Apply");
+        assert!(budget.admit());
+        budget.observe_row("- Group \"Apply\"");
+        assert!(!budget.admit());
+        budget.restart_matches();
+        assert!(
+            budget.admit(),
+            "the fallback tree starts with the full budget"
+        );
+        assert!(!budget.outcome().truncated());
+    }
+
+    #[test]
+    fn only_a_clocked_budget_with_a_real_query_counts_matches() {
+        let mut blank = WalkBudget::new(60_000, 1);
+        blank.count_matches("  ");
+        assert!(!blank.counts_matches());
+        let mut unclocked = WalkBudget::nodes_only(1);
+        unclocked.count_matches("Apply");
+        assert!(!unclocked.counts_matches());
+        assert!(unclocked.admit());
+        unclocked.observe_row("- [0] AXButton \"Cancel\"");
+        assert!(!unclocked.admit(), "still a node budget");
     }
 
     #[test]

@@ -1635,13 +1635,17 @@ async fn collect_visited_bounded<'a>(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<Collected<'a>>> {
-    collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false).await
+    collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, None).await
 }
 
 /// [`collect_visited_bounded`] with `walk_closed_menus`: a targeted walk
 /// (invoke_menu resolving a path segment by segment) descends into menus
 /// the snapshot walk keeps collapsed, since a toolkit that never marks its
 /// entries SHOWING (gail) cannot show the walk that a `doAction` opened one.
+///
+/// With a `query`, `max_elements` counts the rendered rows that match it
+/// instead of indexed nodes, so a match past a long run of other rows is
+/// still reached within the deadline (#6270).
 async fn collect_visited_bounded_opts<'a>(
     conn: &'a AccessibilityConnection,
     pid: u32,
@@ -1649,6 +1653,7 @@ async fn collect_visited_bounded_opts<'a>(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     walk_closed_menus: bool,
+    query: Option<&cua_driver_core::element_query::Query>,
 ) -> Result<Option<Collected<'a>>> {
     if still_unresponsive(pid) {
         return Ok(Some(unresponsive_collected()));
@@ -1673,7 +1678,9 @@ async fn collect_visited_bounded_opts<'a>(
     // open state cannot be told from AT-SPI states alone (gail, focus elsewhere).
     let mut pid_popups: Option<Vec<crate::input::PopupWindow>> = None;
 
-    // Stack of (object ref, depth, in_web_doc, frame_ordinal). Seed with the
+    // Stack of (object ref, depth, logical depth, in_web_doc, frame_ordinal).
+    // The logical depth is what `max_depth` bounds: an anonymous wrapper
+    // passes its own to its children (see `is_anonymous_wrapper`). Seed with the
     // app's windows; push children reversed so siblings pop left-to-right and
     // each subtree completes before the next sibling (pre-order). `in_web_doc`
     // is inherited from ancestors so editables in page content can be told from
@@ -1780,28 +1787,34 @@ async fn collect_visited_bounded_opts<'a>(
     // about. Ordinals stay the application's own, so `render` still scopes
     // by the same identity; only the visiting order (and thus the index
     // space of this snapshot) changes.
-    let mut ordered: Vec<(RawObjectRef, usize, bool, usize)> = seeds
+    let mut ordered: Vec<(RawObjectRef, usize, usize, bool, usize)> = seeds
         .iter()
         .cloned()
         .enumerate()
-        .map(|(ordinal, r)| (r, 0usize, false, ordinal))
+        .map(|(ordinal, r)| (r, 0usize, 0usize, false, ordinal))
         .collect();
     if let Some(scope) = scoped_frame {
         if let Some(position) = ordered
             .iter()
-            .position(|(_, _, _, ordinal)| *ordinal == scope)
+            .position(|(_, _, _, _, ordinal)| *ordinal == scope)
         {
             let scoped = ordered.remove(position);
             ordered.insert(0, scoped);
         }
     }
-    let mut stack: Vec<(RawObjectRef, usize, bool, usize)> = ordered.into_iter().rev().collect();
+    let mut stack: Vec<(RawObjectRef, usize, usize, bool, usize)> =
+        ordered.into_iter().rev().collect();
     // Direct children of a `menu bar`: a top-level menu whose popup is not
     // open keeps its child count but is not descended into.
     let mut menubar_children: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
 
     let mut visited: Vec<Visited<'a>> = Vec::new();
+    // For a query walk: each visited node's parent and how many indexed
+    // nodes precede it, so it can be rendered as `render` will.
+    let mut parent_chain = ParentChain::default();
+    let mut walk_parents: Vec<Option<usize>> = Vec::new();
+    let mut indexed_so_far = 0usize;
     let mut identity_owners = std::collections::HashMap::new();
     // Guard against pathological/looping trees. Defaults to 5 000 (the
     // historical hard-coded budget); callers can override via max_elements.
@@ -1834,17 +1847,17 @@ async fn collect_visited_bounded_opts<'a>(
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
 
-    while let Some((oref, depth, inherited_web_doc, frame_ordinal)) = stack.pop() {
+    while let Some((oref, depth, logical_depth, inherited_web_doc, frame_ordinal)) = stack.pop() {
         if budget == 0 {
             dlog!("node budget exhausted; truncating walk");
             truncation = Some("node_budget");
-            stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+            stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
             break;
         }
         if tokio::time::Instant::now() >= deadline {
             dlog!("collect_visited time budget exhausted; returning partial walk");
             truncation = Some("timeout");
-            stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+            stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
             break;
         }
         // WebKitGTK publishes its embedded page on a distinct WebProcess
@@ -1875,7 +1888,7 @@ async fn collect_visited_bounded_opts<'a>(
             None => {
                 if tokio::time::Instant::now() >= deadline {
                     truncation = Some("timeout");
-                    stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
                     break;
                 }
                 consecutive_timeouts += 1;
@@ -1885,7 +1898,7 @@ async fn collect_visited_bounded_opts<'a>(
                         consecutive_timeouts
                     );
                     truncation = Some("app_unresponsive");
-                    stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
                     break;
                 }
                 continue;
@@ -1909,7 +1922,7 @@ async fn collect_visited_bounded_opts<'a>(
             None => {
                 if tokio::time::Instant::now() >= deadline {
                     truncation = Some("timeout");
-                    stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
                     break;
                 }
                 consecutive_timeouts += 1;
@@ -1919,7 +1932,7 @@ async fn collect_visited_bounded_opts<'a>(
                         consecutive_timeouts
                     );
                     truncation = Some("app_unresponsive");
-                    stack.push((oref, depth, inherited_web_doc, frame_ordinal));
+                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
                     break;
                 }
                 continue;
@@ -2130,10 +2143,32 @@ async fn collect_visited_bounded_opts<'a>(
         // Children inherit web-document context, plus this node's own role.
         let child_in_web_doc = in_web_doc || is_document_role(&role);
 
+        let indexable = showing
+            && is_indexable_capabilities(
+                &role,
+                !actions.is_empty(),
+                has_editable,
+                has_value,
+                selectable,
+                has_component,
+                enabled,
+            );
+
         // Enqueue children (fetched above) before moving `acc` into `visited`.
-        // Honor max_depth: skip enqueueing descendants whose depth
-        // would exceed the cap.
-        let descend = max_depth.map(|d| depth < d).unwrap_or(true);
+        // Honor max_depth: skip enqueueing descendants whose logical depth
+        // would exceed the cap. An anonymous wrapper spends none.
+        let (descend, child_logical_depth) = descend_into_children(
+            max_depth,
+            logical_depth,
+            is_anonymous_wrapper(
+                &role_lower,
+                &name,
+                &description,
+                value.as_deref(),
+                !actions.is_empty() || has_editable,
+                indexable,
+            ),
+        );
         // A menu that is not open (a menubar entry that is not expanded, or
         // any menu that is not showing) keeps its child count and is not
         // walked: its items are hidden, never indexed, and cost a round-trip
@@ -2227,7 +2262,13 @@ async fn collect_visited_bounded_opts<'a>(
                         }
                     }
                     for c in children.into_iter().rev() {
-                        stack.push((c, depth + 1, child_in_web_doc, frame_ordinal));
+                        stack.push((
+                            c,
+                            depth + 1,
+                            child_logical_depth,
+                            child_in_web_doc,
+                            frame_ordinal,
+                        ));
                     }
                 }
                 Some(Err(error)) => dlog!("  get_children failed: {error:#}"),
@@ -2237,17 +2278,9 @@ async fn collect_visited_bounded_opts<'a>(
 
         // Only nodes the caller can act on count against `max_elements`, so
         // a budget of N returns N elements rather than N visited containers.
-        if showing
-            && is_indexable_capabilities(
-                &role,
-                !actions.is_empty(),
-                has_editable,
-                has_value,
-                selectable,
-                has_component,
-                enabled,
-            )
-        {
+        // A query read counts the rows of this window that match it instead,
+        // once the node is in `visited` (below).
+        if query.is_none() && indexable {
             budget -= 1;
         }
         visited.push(Visited {
@@ -2286,6 +2319,27 @@ async fn collect_visited_bounded_opts<'a>(
                 }),
             acc,
         });
+        let pos = visited.len() - 1;
+        let parent = parent_chain.next(pos, depth, frame_ordinal);
+        if let Some(query) = query {
+            walk_parents.push(parent);
+            let v = &visited[pos];
+            let row = if indexable {
+                Some(indexed_row(&visited, &walk_parents, pos, indexed_so_far, false).line)
+            } else if v.showing && !v.name.is_empty() {
+                Some(display_row(&v.role, &v.name))
+            } else {
+                None
+            };
+            if scoped_frame.is_none_or(|frame| frame == frame_ordinal)
+                && row.is_some_and(|row| query.matches_row(&row))
+            {
+                budget -= 1;
+            }
+        }
+        if indexable {
+            indexed_so_far += 1;
+        }
     }
 
     if truncation.is_none() && !huge_containers.is_empty() {
@@ -2389,19 +2443,33 @@ fn ordinal_word(n: usize) -> String {
 /// from the pre-order depth sequence: a node at depth `d` ends every open
 /// subtree at depth >= `d`. Ancestry never spans two top-levels.
 fn true_parents(visited: &[Visited<'_>]) -> Vec<Option<usize>> {
-    let mut parents = Vec::with_capacity(visited.len());
-    let mut chain: Vec<usize> = Vec::new();
-    let mut current_frame: Option<usize> = None;
-    for (pos, v) in visited.iter().enumerate() {
-        if current_frame != Some(v.frame_ordinal) {
-            current_frame = Some(v.frame_ordinal);
-            chain.clear();
+    let mut chain = ParentChain::default();
+    visited
+        .iter()
+        .enumerate()
+        .map(|(pos, v)| chain.next(pos, v.depth, v.frame_ordinal))
+        .collect()
+}
+
+/// [`true_parents`] one node at a time, in walk order, so the walk can tell
+/// each node's parent as soon as it is visited.
+#[derive(Default)]
+struct ParentChain {
+    chain: Vec<usize>,
+    frame: Option<usize>,
+}
+
+impl ParentChain {
+    fn next(&mut self, pos: usize, depth: usize, frame_ordinal: usize) -> Option<usize> {
+        if self.frame != Some(frame_ordinal) {
+            self.frame = Some(frame_ordinal);
+            self.chain.clear();
         }
-        chain.truncate(v.depth);
-        parents.push(chain.last().copied());
-        chain.push(pos);
+        self.chain.truncate(depth);
+        let parent = self.chain.last().copied();
+        self.chain.push(pos);
+        parent
     }
-    parents
 }
 
 /// For an unnamed value control at `pos`: the nearest preceding sibling
@@ -2436,7 +2504,15 @@ fn preceding_sibling_label(
 /// "3rd of 4 spin buttons in this window": the control's place among the
 /// showing same-role controls of its top-level, in walk (= visual) order —
 /// what a screenshot shows, so the model can map the rows it sees.
-fn sibling_ordinal(visited: &[Visited<'_>], _parents: &[Option<usize>], pos: usize) -> String {
+///
+/// `with_total: false` gives the ordinal alone ("3rd"), for a walk that has
+/// not yet seen the later siblings.
+fn sibling_ordinal(
+    visited: &[Visited<'_>],
+    _parents: &[Option<usize>],
+    pos: usize,
+    with_total: bool,
+) -> String {
     let role = visited[pos].role.to_ascii_lowercase();
     let same_role = |q: usize| {
         visited[q].frame_ordinal == visited[pos].frame_ordinal
@@ -2445,6 +2521,9 @@ fn sibling_ordinal(visited: &[Visited<'_>], _parents: &[Option<usize>], pos: usi
     };
     let total = (0..visited.len()).filter(|q| same_role(*q)).count();
     let nth = (0..=pos).filter(|q| same_role(*q)).count();
+    if !with_total {
+        return ordinal_word(nth);
+    }
     let plural = if total == 1 {
         role.clone()
     } else {
@@ -2471,12 +2550,15 @@ fn sibling_ordinal(visited: &[Visited<'_>], _parents: &[Option<usize>], pos: usi
 /// the display-only rows the tree shows without an index.
 struct Rendered {
     markdown: String,
+    /// The emitted rows, `(depth, row)`, that `markdown` renders.
+    rows: Vec<(usize, String)>,
     nodes: Vec<AtspiNode>,
     observations: Vec<cua_driver_contract::WindowObservation>,
 }
 
 fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
     let mut md = String::new();
+    let mut rows: Vec<(usize, String)> = Vec::new();
     let mut nodes = Vec::new();
     let mut observations = Vec::new();
     let mut idx = 0usize;
@@ -2510,49 +2592,13 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 idx += 1;
                 continue;
             }
-            let role_lower = v.role.to_ascii_lowercase();
-            // An unnamed value control: name it from the sibling label of its
-            // row when there is one; otherwise say it is unlabelled and where
-            // it sits among its same-role siblings, and never repeat its value
-            // as its name.
-            let mut name = v.name.clone();
-            let mut unlabelled_note = None;
-            if name.trim().is_empty() && is_value_control_role(&role_lower) {
-                if !v.description.trim().is_empty() {
-                    // GIMP's spin scales draw their label inside the widget
-                    // and publish it as the description.
-                    name = v.description.trim().to_owned();
-                } else if let Some(label) = preceding_sibling_label(visited, &parents, pos) {
-                    name = label;
-                } else {
-                    unlabelled_note = Some(format!(
-                        "{UNLABELLED_NOTE_PREFIX} {}; {}",
-                        role_lower,
-                        sibling_ordinal(visited, &parents, pos)
-                    ));
-                }
-            }
-            let attrs = indexed_row_attrs(v.enabled, &v.actions);
-            let val_part = match &v.value {
-                Some(val) if !val.is_empty() => format!(" value=\"{val}\""),
-                _ => String::new(),
-            };
-            let description_shown = (!v.description.is_empty() && v.description != name)
-                .then(|| format!(" (description \"{}\")", v.description));
-            let collapsed_note = v
-                .collapsed_children
-                .map(|n| format!(" (closed menu, {n} items; click it to open)"))
-                .unwrap_or_default();
-            let unlabelled_shown = unlabelled_note
-                .as_ref()
-                .map(|note| format!(" ({note})"))
-                .unwrap_or_default();
-            md.push_str(&format!(
-                "{indent}- [{idx}] {role} \"{name}\"{desc}{val_part} [{attrs}]{collapsed_note}{unlabelled_shown}
-",
-                role = v.role,
-                desc = description_shown.as_deref().unwrap_or(""),
-            ));
+            let IndexedRow {
+                line,
+                name,
+                unlabelled_note,
+            } = indexed_row(visited, &parents, pos, idx, true);
+            md.push_str(&format!("{indent}{line}\n"));
+            rows.push((v.depth, line));
             let mut description_parts: Vec<String> = Vec::new();
             if !v.description.is_empty() {
                 description_parts.push(v.description.clone());
@@ -2593,12 +2639,9 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             });
             idx += 1;
         } else if emit && !v.name.is_empty() && v.showing {
-            md.push_str(&format!(
-                "{indent}- {role} = \"{name}\"
-",
-                role = v.role,
-                name = v.name,
-            ));
+            let line = display_row(&v.role, &v.name);
+            md.push_str(&format!("{indent}{line}\n"));
+            rows.push((v.depth, line));
             observations.push(cua_driver_contract::WindowObservation {
                 role: v.role.clone(),
                 depth: v.depth as u32,
@@ -2613,9 +2656,161 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
 
     Rendered {
         markdown: md,
+        rows,
         nodes,
         observations,
     }
+}
+
+/// An indexed row after its `[N]`: role, name, description, value and
+/// attributes. Shared by [`render`] and the walk's query count, so both see
+/// the same text.
+fn indexed_row_body(
+    role: &str,
+    name: &str,
+    description: &str,
+    value: Option<&str>,
+    enabled: Option<bool>,
+    actions: &[String],
+) -> String {
+    let attrs = indexed_row_attrs(enabled, actions);
+    let val_part = match value {
+        Some(val) if !val.is_empty() => format!(" value=\"{val}\""),
+        _ => String::new(),
+    };
+    let desc = if !description.is_empty() && description != name {
+        format!(" (description \"{description}\")")
+    } else {
+        String::new()
+    };
+    format!("{role} \"{name}\"{desc}{val_part} [{attrs}]")
+}
+
+/// A display-only row as [`render`] prints it, without its indent.
+fn display_row(role: &str, name: &str) -> String {
+    format!("- {role} = \"{name}\"")
+}
+
+/// An indexed row as [`render`] prints it, without its indent.
+struct IndexedRow {
+    line: String,
+    /// The name the row shows (borrowed from a label when it has none).
+    name: String,
+    unlabelled_note: Option<String>,
+}
+
+/// The row of the indexed node at `pos`, numbered `idx`. `parents` covers
+/// `visited` (see [`true_parents`]). [`render`] prints it with `complete`,
+/// and a query walk counts it without: the walk has not yet seen the later
+/// siblings, so an unlabelled control's row stops after its ordinal ("3rd")
+/// rather than guess the "of M" total. The walk then never charges a row the response
+/// does not match; a row it misses is cut by the capped query filter
+/// ([`super::AtspiTreeResult`]).
+fn indexed_row(
+    visited: &[Visited<'_>],
+    parents: &[Option<usize>],
+    pos: usize,
+    idx: usize,
+    complete: bool,
+) -> IndexedRow {
+    let v = &visited[pos];
+    let role_lower = v.role.to_ascii_lowercase();
+    // An unnamed value control: name it from the sibling label of its row
+    // when there is one; otherwise say it is unlabelled and where it sits
+    // among its same-role siblings, and never repeat its value as its name.
+    let mut name = v.name.clone();
+    let mut unlabelled_note = None;
+    if name.trim().is_empty() && is_value_control_role(&role_lower) {
+        if !v.description.trim().is_empty() {
+            // GIMP's spin scales draw their label inside the widget and
+            // publish it as the description.
+            name = v.description.trim().to_owned();
+        } else if let Some(label) = preceding_sibling_label(visited, parents, pos) {
+            name = label;
+        } else {
+            unlabelled_note = Some(format!(
+                "{UNLABELLED_NOTE_PREFIX} {}; {}",
+                role_lower,
+                sibling_ordinal(visited, parents, pos, complete)
+            ));
+        }
+    }
+    let body = indexed_row_body(
+        &v.role,
+        &name,
+        &v.description,
+        v.value.as_deref(),
+        v.enabled,
+        &v.actions,
+    );
+    let mut line = indexed_row_line(idx, &body, v.collapsed_children, unlabelled_note.as_deref());
+    if !complete && unlabelled_note.is_some() {
+        // End at the ordinal: the walk's row is then a prefix of the one
+        // `render` prints, so any text it matches the response matches too.
+        line.pop();
+    }
+    IndexedRow {
+        line,
+        name,
+        unlabelled_note,
+    }
+}
+
+/// `- [idx] body` plus the closed-menu and unlabelled notes.
+fn indexed_row_line(
+    idx: usize,
+    body: &str,
+    collapsed_children: Option<usize>,
+    unlabelled_note: Option<&str>,
+) -> String {
+    let collapsed_note = collapsed_children
+        .map(|n| format!(" (closed menu, {n} items; click it to open)"))
+        .unwrap_or_default();
+    let unlabelled_shown = unlabelled_note
+        .map(|note| format!(" ({note})"))
+        .unwrap_or_default();
+    format!("- [{idx}] {body}{collapsed_note}{unlabelled_shown}")
+}
+
+/// A generic container AT-SPI reports with nothing of its own: no name,
+/// description, value, text entry or action, and no index. Chromium and
+/// Electron expose every nested `<div>` as a `section`, and GTK nests
+/// `panel`/`filler` boxes, so counting each one against `max_depth` spent the
+/// depth budget before the walk reached the panes and toolbars inside
+/// (#6270). Such a node spends no `max_depth`; its row and indent are
+/// unchanged. The macOS walker collapses unnamed `AXGroup`/`AXScrollArea` the
+/// same way.
+fn is_anonymous_wrapper(
+    role_lower: &str,
+    name: &str,
+    description: &str,
+    value: Option<&str>,
+    actionable: bool,
+    indexable: bool,
+) -> bool {
+    matches!(
+        role_lower,
+        "panel" | "section" | "filler" | "grouping" | "scroll pane"
+    ) && name.trim().is_empty()
+        && description.trim().is_empty()
+        && value.is_none_or(|value| value.trim().is_empty())
+        && !actionable
+        && !indexable
+}
+
+/// Whether the walk descends into a node's children under `max_depth`, and
+/// the logical depth they get: an anonymous wrapper passes its own on.
+fn descend_into_children(
+    max_depth: Option<usize>,
+    logical_depth: usize,
+    anonymous_wrapper: bool,
+) -> (bool, usize) {
+    let child = if anonymous_wrapper {
+        logical_depth
+    } else {
+        logical_depth + 1
+    };
+    (max_depth.is_none_or(|max| child <= max), child)
 }
 
 /// The bracketed attributes of an indexed row: `enabled=false` for a disabled
@@ -2925,6 +3120,8 @@ pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
 /// caller's window.
 pub struct WalkedTree {
     pub markdown: String,
+    /// The rows `markdown` renders, `(depth, row)`, for a `query` filter.
+    pub rows: Vec<(usize, String)>,
     pub nodes: Vec<AtspiNode>,
     /// Display-only rows of the walk (shown in `markdown` without an index).
     pub observations: Vec<cua_driver_contract::WindowObservation>,
@@ -2951,16 +3148,23 @@ pub fn walk_tree_bounded(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<WalkedTree>> {
-    walk_tree_bounded_with_timeout(pid, xid, max_elements, max_depth, OP_TIMEOUT)
+    walk_tree_bounded_with_timeout(pid, xid, None, max_elements, max_depth, OP_TIMEOUT)
 }
 
+/// With a `query`, `max_elements` counts the rows that match it rather than
+/// indexed nodes (see [`collect_visited_bounded_opts`]). The tree itself is
+/// not filtered here.
 pub(super) fn walk_tree_bounded_with_timeout(
     pid: u32,
     xid: u64,
+    query: Option<&str>,
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     timeout: Duration,
 ) -> Result<Option<WalkedTree>> {
+    let query = query
+        .filter(|query| !query.trim().is_empty())
+        .map(cua_driver_core::element_query::Query::parse);
     runtime().block_on(async {
         // Tree traversal and bounds collection form one snapshot. Keep one
         // deadline for both phases so a dead AT-SPI peer cannot outlive the
@@ -2975,7 +3179,16 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let backstop = deadline + Duration::from_millis(500);
         let walk = OP_DEADLINE.scope(deadline, async {
             let conn = shared_connection().await?;
-            collect_visited_bounded(conn, pid, xid, max_elements, max_depth).await
+            collect_visited_bounded_opts(
+                conn,
+                pid,
+                xid,
+                max_elements,
+                max_depth,
+                false,
+                query.as_ref(),
+            )
+            .await
         });
         let walked = match before_snapshot_deadline(backstop, walk).await {
             Ok(Ok(result)) => result,
@@ -2983,6 +3196,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                 dlog!("walk_tree: application lookup timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
                     markdown: String::new(),
+                    rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
                     bounds: Vec::new(),
@@ -3001,6 +3215,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                 dlog!("walk_tree timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
                     markdown: String::new(),
+                    rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
                     bounds: Vec::new(),
@@ -3026,6 +3241,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let walk_elapsed = walk_started.elapsed();
         let Rendered {
             markdown,
+            rows,
             nodes,
             observations,
         } = render(&visited, scoped_frame);
@@ -3074,6 +3290,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
         };
         Ok(Some(WalkedTree {
             markdown,
+            rows,
             nodes,
             observations,
             bounds,
@@ -4221,7 +4438,7 @@ pub fn invoke_menu_path_in(
     bounded(
         async {
             let conn = shared_connection().await?;
-            let collected = collect_visited_bounded_opts(conn, pid, xid, None, None, true)
+            let collected = collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
             let last = path.len() - 1;
@@ -4271,9 +4488,10 @@ pub fn invoke_menu_path_in(
             }
             drop(collected);
             for depth in 0..path.len() {
-                let collected = collect_visited_bounded_opts(conn, pid, xid, None, None, true)
-                    .await?
-                    .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+                let collected =
+                    collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
+                        .await?
+                        .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
                 let index = resolve_menu_segment(
                     &collected.visited,
                     collected.scoped_frame,
@@ -8740,12 +8958,13 @@ mod coord_tests {
     use super::OP_DEADLINE;
     use super::{
         activation_index, before_snapshot_deadline, bounded_blocking,
-        combine_wayland_content_offsets, counts_as_showing, hyprland_document_top_inset,
-        indexed_row_attrs, is_activation_action, is_enabled_state, is_indexable_capabilities,
+        combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
+        hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
+        is_activation_action, is_anonymous_wrapper, is_enabled_state, is_indexable_capabilities,
         is_passive_role, is_showing_state, is_web_process_bus, listing_state,
         prefer_authoritative_wayland_origin, project_screen_extents, rebase_renderer_window_offset,
         scoped_component_nodes, screen_extent_rebase, select_click_target, select_web_document,
-        wayland_window_origin, ApplicationSelection,
+        wayland_window_origin, ApplicationSelection, ParentChain,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -8991,6 +9210,109 @@ mod coord_tests {
         );
         assert_eq!(indexed_row_attrs(Some(true), &click), "actions=[click]");
         assert_eq!(indexed_row_attrs(None, &[]), "actions=[]");
+    }
+
+    /// A query walk counts the row `render` prints, index and notes
+    /// included, so a query for any part of it spends the budget (#6270).
+    #[test]
+    fn a_query_walk_counts_the_rendered_row() {
+        let click = vec!["click".to_owned()];
+        let body = indexed_row_body(
+            "menu",
+            "File",
+            "Apply the changes",
+            None,
+            Some(true),
+            &click,
+        );
+        let row = indexed_row_line(4, &body, Some(7), None);
+        assert_eq!(
+            row,
+            "- [4] menu \"File\" (description \"Apply the changes\") [actions=[click]] \
+             (closed menu, 7 items; click it to open)"
+        );
+        for query in ["closed menu", "[4]", "menu \"file"] {
+            let query = cua_driver_core::element_query::Query::parse(query);
+            assert!(query.matches(&row));
+        }
+        assert_eq!(display_row("label", "Status"), "- label = \"Status\"");
+    }
+
+    /// The walk's parents, one node at a time, are `true_parents`'.
+    #[test]
+    fn the_walk_tracks_each_nodes_true_parent() {
+        let mut chain = ParentChain::default();
+        let nodes = [(0, 0), (1, 0), (2, 0), (1, 0), (0, 1), (1, 1)];
+        let parents: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(pos, (depth, frame))| chain.next(pos, *depth, *frame))
+            .collect();
+        assert_eq!(
+            parents,
+            vec![None, Some(0), Some(1), Some(0), None, Some(4)]
+        );
+    }
+
+    /// Nested anonymous wrappers (Electron's divs) spend no `max_depth`, so
+    /// a shallow read reaches the pane inside them (#6270).
+    #[test]
+    fn anonymous_wrappers_spend_no_max_depth() {
+        assert_eq!(descend_into_children(Some(2), 1, false), (true, 2));
+        assert_eq!(descend_into_children(Some(2), 2, false), (false, 3));
+        assert_eq!(descend_into_children(Some(2), 2, true), (true, 2));
+        assert_eq!(descend_into_children(None, 40, false), (true, 41));
+        // window(0) > three wrappers > pane: the pane stays at logical depth 1.
+        let mut logical = 0;
+        for wrapper in [false, true, true, true] {
+            let (descend, child) = descend_into_children(Some(1), logical, wrapper);
+            assert!(descend);
+            logical = child;
+        }
+        assert_eq!(logical, 1);
+    }
+
+    #[test]
+    fn only_generic_containers_with_nothing_of_their_own_are_wrappers() {
+        for role in ["panel", "section", "filler", "grouping", "scroll pane"] {
+            assert!(
+                is_anonymous_wrapper(role, "", "", None, false, false),
+                "{role}"
+            );
+        }
+        assert!(is_anonymous_wrapper(
+            "section",
+            " ",
+            "",
+            Some(""),
+            false,
+            false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "panel", "Sidebar", "", None, false, false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "panel", "", "tip", None, false, false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "panel",
+            "",
+            "",
+            Some("3"),
+            false,
+            false
+        ));
+        assert!(!is_anonymous_wrapper("section", "", "", None, true, false));
+        assert!(!is_anonymous_wrapper("section", "", "", None, false, true));
+        assert!(!is_anonymous_wrapper("list", "", "", None, false, false));
+        assert!(!is_anonymous_wrapper(
+            "document web",
+            "",
+            "",
+            None,
+            false,
+            false
+        ));
     }
 
     #[test]

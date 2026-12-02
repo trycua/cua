@@ -129,8 +129,15 @@ impl<'a> WalkState<'a> {
     /// Admit one node to the walk. Reaching a bound exactly is not itself
     /// truncation; completeness changes only when a node beyond that bound is
     /// actually encountered and skipped.
-    fn enter(&mut self, depth: usize) -> bool {
-        if depth > self.max_depth || !self.budget.admit() {
+    ///
+    /// `max_depth` bounds `logical_depth`, which anonymous wrappers do not
+    /// spend (see [`child_depths`]); the raw `depth` stays bounded by the
+    /// platform cap, or by `max_depth` when the caller asked for more.
+    fn enter(&mut self, depth: usize, logical_depth: usize) -> bool {
+        if logical_depth > self.max_depth
+            || depth > self.max_depth.max(DEFAULT_MAX_DEPTH)
+            || !self.budget.admit()
+        {
             self.complete = false;
             return false;
         }
@@ -140,6 +147,45 @@ impl<'a> WalkState<'a> {
     fn mark_incomplete(&mut self) {
         self.complete = false;
     }
+}
+
+/// A generic container UIA reports with nothing of its own: no name, value,
+/// automation id, help text or action. Chromium and Electron expose every
+/// nested `<div>` this way, so counting each one against `max_depth` spent
+/// the depth budget before the walk reached the panes and toolbars inside
+/// (#6270). Such a node has no row, as before; it also spends no `max_depth`.
+/// The macOS walker collapses unnamed `AXGroup`/`AXScrollArea` the same way.
+pub(crate) fn is_anonymous_wrapper(
+    control_type: &str,
+    name: Option<&str>,
+    value: Option<&str>,
+    automation_id: Option<&str>,
+    help_text: Option<&str>,
+    has_actions: bool,
+) -> bool {
+    let blank = |text: Option<&str>| text.is_none_or(|text| text.trim().is_empty());
+    matches!(control_type, "Group" | "Pane" | "Custom")
+        && !has_actions
+        && blank(name)
+        && blank(value)
+        && blank(automation_id)
+        && blank(help_text)
+}
+
+/// Raw and logical depth of a node's children. The rendered indent follows
+/// the raw depth; `max_depth` bounds the logical depth, which an anonymous
+/// wrapper passes through unchanged.
+pub(crate) fn child_depths(
+    depth: usize,
+    logical_depth: usize,
+    anonymous_wrapper: bool,
+) -> (usize, usize) {
+    let logical = if anonymous_wrapper {
+        logical_depth
+    } else {
+        logical_depth + 1
+    };
+    (depth + 1, logical)
 }
 
 /// Walk the UIA tree for the window with the given HWND.
@@ -336,7 +382,7 @@ unsafe fn walk_tree_unsafe(
         let style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) as u32;
         let mask = WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
         if style & mask == mask {
-            return crate::msaa::walk_msaa_tree_budgeted(hwnd, budget);
+            return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
         }
     }
 
@@ -409,7 +455,7 @@ unsafe fn walk_tree_unsafe(
         n > 0 && String::from_utf16_lossy(&buf[..n as usize]).starts_with("SAL")
     };
     if sal_class {
-        return crate::msaa::walk_msaa_tree_budgeted(hwnd, budget);
+        return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
     }
 
     // Two-call sequence (ElementFromHandle + BuildUpdatedCache) instead of
@@ -461,12 +507,18 @@ unsafe fn walk_tree_unsafe(
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut counter = 0usize;
     let mut walk_state = WalkState::new(budget, max_depth);
+    // A query read spends `max_elements` on matching rows only, so a match
+    // past a long run of other rows is still reached within `timeout_ms`.
+    if let Some(q) = query {
+        walk_state.budget.count_matches(q);
+    }
     if !cache_request_complete {
         walk_state.mark_incomplete();
     }
 
     walk_cached_bounded(
         &root_elem,
+        0,
         0,
         None,
         false,
@@ -502,6 +554,9 @@ unsafe fn walk_tree_unsafe(
                 let mut fallback_nodes: Vec<UiaNode> = Vec::new();
                 let mut fallback_lines: Vec<(usize, String)> = Vec::new();
                 let mut fallback_counter = 0usize;
+                // The fallback's rows replace the primary walk's, so its
+                // matches start from a full `max_elements`.
+                walk_state.budget.restart_matches();
 
                 tracing::debug!(
                     target: "uia",
@@ -528,11 +583,10 @@ unsafe fn walk_tree_unsafe(
         }
     }
 
-    let raw_md = render_lines(&lines);
     let tree_markdown = if let Some(q) = query {
-        cua_driver_core::element_query::filter_tree(&raw_md, q)
+        walk_state.budget.filter_query_rows(&lines, q)
     } else {
-        raw_md
+        render_lines(&lines)
     };
 
     UiaTreeResult {
@@ -647,7 +701,9 @@ unsafe fn walk_root_by_pid(
                 continue;
             }
         };
-        walk_cached_bounded(&cached, 0, None, false, nodes, lines, counter, walk_state);
+        walk_cached_bounded(
+            &cached, 0, 0, None, false, nodes, lines, counter, walk_state,
+        );
     }
 }
 
@@ -655,6 +711,7 @@ unsafe fn walk_root_by_pid(
 unsafe fn walk_cached_bounded(
     element: &IUIAutomationElement,
     depth: usize,
+    logical_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
     nodes: &mut Vec<UiaNode>,
@@ -662,11 +719,12 @@ unsafe fn walk_cached_bounded(
     counter: &mut usize,
     walk_state: &mut WalkState<'_>,
 ) {
-    if !walk_state.enter(depth) {
+    if !walk_state.enter(depth, logical_depth) {
         return;
     }
 
-    let (control_type, emitted_parent) = emit_cached_node(
+    let rows_before = lines.len();
+    let emitted = emit_cached_node(
         element,
         depth,
         parent_index,
@@ -675,6 +733,14 @@ unsafe fn walk_cached_bounded(
         lines,
         counter,
     );
+    if lines.len() > rows_before {
+        if let Some((_, row)) = lines.last() {
+            walk_state.budget.observe_row(row);
+        }
+    }
+    let control_type = emitted.control_type;
+    let (child_depth, child_logical_depth) =
+        child_depths(depth, logical_depth, emitted.anonymous_wrapper);
 
     let children = match cached_children(element) {
         Ok(Some(children)) => children,
@@ -695,8 +761,9 @@ unsafe fn walk_cached_bounded(
         match children.GetElement(i) {
             Ok(child) => walk_cached_bounded(
                 &child,
-                depth + 1,
-                emitted_parent,
+                child_depth,
+                child_logical_depth,
+                emitted.parent,
                 in_web_content || control_type.eq_ignore_ascii_case("Document"),
                 nodes,
                 lines,
@@ -830,8 +897,11 @@ unsafe fn walk_native_level(
     if !budget.admit() {
         return Err("the native UIA tree exceeded the element budget".to_owned());
     }
-    let (control_type, emitted_parent) =
-        emit_cached_node(element, depth, parent_index, false, nodes, lines, counter);
+    let Emitted {
+        control_type,
+        parent: emitted_parent,
+        ..
+    } = emit_cached_node(element, depth, parent_index, false, nodes, lines, counter);
     if control_type.eq_ignore_ascii_case("Document") {
         return Ok(());
     }
@@ -857,8 +927,16 @@ unsafe fn walk_native_level(
     Ok(())
 }
 
-/// Project one cached element into `nodes`/`lines`. Returns its control type
-/// and the parent index its descendants should inherit.
+/// What [`emit_cached_node`] tells the walker about one element.
+struct Emitted {
+    control_type: String,
+    /// The parent index its descendants inherit.
+    parent: Option<usize>,
+    /// See [`is_anonymous_wrapper`].
+    anonymous_wrapper: bool,
+}
+
+/// Project one cached element into `nodes`/`lines`.
 fn emit_cached_node(
     element: &IUIAutomationElement,
     depth: usize,
@@ -867,7 +945,7 @@ fn emit_cached_node(
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
-) -> (String, Option<usize>) {
+) -> Emitted {
     let control_type = read_cached_control_type(element);
     let name = read_cached_bstr_name(element);
     let value = read_cached_bstr_value(element);
@@ -885,6 +963,14 @@ fn emit_cached_node(
     // says it is a password field.
     let value = redact_password_value(value, is_password);
     let is_actionable = !actions.is_empty();
+    let anonymous_wrapper = is_anonymous_wrapper(
+        &control_type,
+        name.as_deref(),
+        value.as_deref(),
+        automation_id.as_deref(),
+        help_text.as_deref(),
+        is_actionable,
+    );
     let has_content = name
         .as_deref()
         .map(|s| !s.trim().is_empty())
@@ -951,7 +1037,11 @@ fn emit_cached_node(
         lines.push((depth, format_node_line(&node)));
         nodes.push(node);
     }
-    (control_type, emitted_parent)
+    Emitted {
+        control_type,
+        parent: emitted_parent,
+        anonymous_wrapper,
+    }
 }
 
 /// Keep `IsPassword` where it carries information: always when it is true,
@@ -1415,12 +1505,119 @@ mod tests {
         depth: usize,
         state: &mut WalkState<'_>,
     ) {
-        if !state.enter(depth) {
-            return;
+        walk_synthetic_wrappers(children, &[], node, depth, depth, state);
+    }
+
+    /// Walk a synthetic tree whose `wrappers` are anonymous wrappers, with
+    /// the walker's own depth rule. Returns the nodes visited, in order.
+    fn walk_synthetic_wrappers(
+        children: &[Vec<usize>],
+        wrappers: &[usize],
+        node: usize,
+        depth: usize,
+        logical_depth: usize,
+        state: &mut WalkState<'_>,
+    ) -> Vec<usize> {
+        if !state.enter(depth, logical_depth) {
+            return Vec::new();
         }
+        let (child_depth, child_logical) =
+            child_depths(depth, logical_depth, wrappers.contains(&node));
+        let mut seen = vec![node];
         for child in &children[node] {
-            walk_synthetic_tree(children, *child, depth + 1, state);
+            seen.extend(walk_synthetic_wrappers(
+                children,
+                wrappers,
+                *child,
+                child_depth,
+                child_logical,
+                state,
+            ));
         }
+        seen
+    }
+
+    #[test]
+    fn only_generic_containers_with_nothing_of_their_own_are_wrappers() {
+        assert!(is_anonymous_wrapper("Group", None, None, None, None, false));
+        assert!(is_anonymous_wrapper(
+            "Pane",
+            Some(" "),
+            None,
+            Some(""),
+            None,
+            false
+        ));
+        assert!(is_anonymous_wrapper(
+            "Custom", None, None, None, None, false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "Group",
+            Some("Toolbar"),
+            None,
+            None,
+            None,
+            false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "Group",
+            None,
+            Some("3"),
+            None,
+            None,
+            false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "Pane",
+            None,
+            None,
+            Some("sidebar"),
+            None,
+            false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "Group",
+            None,
+            None,
+            None,
+            Some("tip"),
+            false
+        ));
+        assert!(!is_anonymous_wrapper("Group", None, None, None, None, true));
+        assert!(!is_anonymous_wrapper("List", None, None, None, None, false));
+        assert!(!is_anonymous_wrapper(
+            "Document", None, None, None, None, false
+        ));
+    }
+
+    /// Nested anonymous `<div>` wrappers (Electron, Chromium) spend no
+    /// `max_depth`, so a shallow read reaches the pane inside them (#6270);
+    /// the platform cap still bounds the raw depth.
+    #[test]
+    fn anonymous_wrappers_spend_no_max_depth() {
+        // window(0) > wrapper(1) > wrapper(2) > wrapper(3) > pane(4) > button(5)
+        let tree = chain(6);
+        let mut budget = WalkBudget::nodes_only(100);
+        let mut state = WalkState::new(&mut budget, 2);
+        let seen = walk_synthetic_wrappers(&tree, &[1, 2, 3], 0, 0, 0, &mut state);
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
+        assert!(state.complete);
+
+        // The same chain without wrappers stops at max_depth.
+        let mut budget = WalkBudget::nodes_only(100);
+        let mut state = WalkState::new(&mut budget, 2);
+        let seen = walk_synthetic_wrappers(&tree, &[], 0, 0, 0, &mut state);
+        assert_eq!(seen, vec![0, 1, 2]);
+        assert!(!state.complete);
+
+        // A chain of wrappers deeper than the platform cap stops there.
+        let deep = chain(DEFAULT_MAX_DEPTH + 3);
+        let wrappers: Vec<usize> = (0..deep.len()).collect();
+        let mut budget = WalkBudget::nodes_only(100);
+        let mut state = WalkState::new(&mut budget, 2);
+        let seen = walk_synthetic_wrappers(&deep, &wrappers, 0, 0, 0, &mut state);
+        assert_eq!(seen.len(), DEFAULT_MAX_DEPTH + 1);
+        assert!(!state.complete);
     }
 
     #[test]

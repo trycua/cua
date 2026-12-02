@@ -13,8 +13,10 @@
 // Privacy & Security > Accessibility). The script starts a fresh Calc
 // document, finds the input line, and repeats two writes through the public
 // AX API: a plain insert, then a replace of the selected text. It never posts
-// a key or mouse event. It exits 0 when soffice survived every iteration and
-// 1 when soffice died, printing the newest soffice crash report.
+// a key or mouse event. It exits 1 when soffice died, printing the newest
+// soffice crash report; 0 when soffice survived every iteration with every
+// focus, insert, selection and replace applied; and 2 when a step was rejected
+// or did not apply, so the abort was not exercised.
 
 import ApplicationServices
 import Foundation
@@ -138,31 +140,56 @@ func died(_ step: String, started: Date) -> Never {
     exit(1)
 }
 
+/// The AX request did not do what the repro needs, and soffice is still
+/// running: the run proves nothing, so it is a setup failure, not a pass.
+func setupFailed(_ step: String) -> Never {
+    say("Setup failed: \(step). The abort was not exercised.")
+    soffice.terminate()
+    exit(2)
+}
+
+/// Check death first: a write that kills soffice often also returns an error.
+func check(_ err: AXError, _ step: String, started: Date) {
+    Thread.sleep(forTimeInterval: 0.3)
+    if !soffice.isRunning { died(step, started: started) }
+    if err != .success { setupFailed("\(step) returned AXError \(err.rawValue)") }
+}
+
 let started = Date()
 for i in 1...iterations {
-    AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    let focus = AXUIElementSetAttributeValue(
+        field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    check(focus, "focusing the input line in iteration \(i)", started: started)
 
     // 1. Plain insert at the caret.
     let insert = AXUIElementSetAttributeValue(
         field, kAXSelectedTextAttribute as CFString, "repro\(i)" as CFString)
-    Thread.sleep(forTimeInterval: 0.3)
-    say("[\(i)] insert -> \(insert.rawValue), value \"\(string(field, kAXValueAttribute))\"")
-    if !soffice.isRunning { died("the plain insert of iteration \(i)", started: started) }
+    check(insert, "the plain insert of iteration \(i)", started: started)
+    let value = string(field, kAXValueAttribute)
+    say("[\(i)] insert done, value \"\(value)\"")
+    if !value.contains("repro\(i)") {
+        setupFailed("the plain insert of iteration \(i) did not show in the input line")
+    }
 
     // 2. Select everything in the line, then replace the selection.
-    let length = (string(field, kAXValueAttribute) as NSString).length
+    let length = (value as NSString).length
     var range = CFRange(location: 0, length: length)
-    if let rangeValue = AXValueCreate(.cfRange, &range) {
-        AXUIElementSetAttributeValue(
-            field, kAXSelectedTextRangeAttribute as CFString, rangeValue)
+    guard let rangeValue = AXValueCreate(.cfRange, &range) else {
+        setupFailed("could not build the selection range")
+    }
+    let select = AXUIElementSetAttributeValue(
+        field, kAXSelectedTextRangeAttribute as CFString, rangeValue)
+    check(select, "selecting the line in iteration \(i)", started: started)
+    let selected = string(field, kAXSelectedTextAttribute)
+    if selected.isEmpty {
+        setupFailed("the selection in iteration \(i) is empty, so no replace would run")
     }
     let replace = AXUIElementSetAttributeValue(
         field, kAXSelectedTextAttribute as CFString, "replaced\(i)" as CFString)
-    Thread.sleep(forTimeInterval: 0.3)
-    say("[\(i)] replace \(length) chars -> \(replace.rawValue)")
-    if !soffice.isRunning { died("the replace of iteration \(i)", started: started) }
+    check(replace, "the replace of iteration \(i)", started: started)
+    say("[\(i)] replaced \((selected as NSString).length) selected chars")
 }
 
-say("soffice survived \(iterations) iterations; the abort did not reproduce.")
+say("soffice survived \(iterations) iterations of insert and replace; the abort did not reproduce.")
 soffice.terminate()
 exit(0)

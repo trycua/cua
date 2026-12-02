@@ -31,10 +31,12 @@ swift repro.swift --label "Eingabezeile"  # input line name in a German UI
 
 The script starts Calc on a fresh document with a temporary user profile, finds
 the input line by its accessible name (`Input line` by default), and repeats a
-plain insert and then a replace of the whole line. It exits `0` if soffice
-survives every iteration, or `1` when soffice dies, printing the crash report
-from `~/Library/Logs/DiagnosticReports`. Exit `2` means setup failed: no
-permission, no LibreOffice, or no input line found.
+plain insert and then a replace of the whole line. It exits `1` when soffice
+dies, printing the crash report from `~/Library/Logs/DiagnosticReports`, and
+`0` only when soffice survives every iteration with each focus, insert,
+selection and replace applied. Exit `2` means the abort was not exercised: no
+permission, no LibreOffice, no input line found, or an AX step was rejected or
+did not apply (an insert that does not show, an empty selection).
 
 ## Upstream report
 

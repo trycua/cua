@@ -1106,6 +1106,35 @@ fn correlate_frame_to_window(
     Some(best_ordinal)
 }
 
+/// [`correlate_frame_to_window`], with an exact match confirmed against the
+/// window's bounds as `reread` reports them after the extents were read. An
+/// exact match can skip [`FRAME_MATCH_MARGIN_PX`], so it holds only for bounds
+/// that stood meanwhile: a window that moved can leave a stacked sibling's
+/// frame exactly where the window used to be.
+fn settled_frame_match(
+    candidates: &[FrameExtents],
+    window: &crate::x11::WindowInfo,
+    reread: impl FnOnce() -> Option<crate::x11::WindowInfo>,
+) -> Option<usize> {
+    let ordinal = correlate_frame_to_window(candidates, window)?;
+    let exact = candidates.iter().any(|&(candidate, extents)| {
+        candidate == ordinal && frame_geometry_distance(extents, window) == Some(0)
+    });
+    if !exact {
+        return Some(ordinal);
+    }
+    let bounds = |w: &crate::x11::WindowInfo| (w.x, w.y, w.width, w.height);
+    if reread().as_ref().map(bounds) == Some(bounds(window)) {
+        Some(ordinal)
+    } else {
+        dlog!(
+            "xid {} moved while its frames were read; refusing the exact match",
+            window.xid
+        );
+        None
+    }
+}
+
 #[derive(Debug)]
 struct HyprlandFrame {
     ordinal: usize,
@@ -1626,7 +1655,7 @@ async fn resolve_window_frame(
             candidates.push((ordinal, extents));
         }
     }
-    let resolved = correlate_frame_to_window(&candidates, &window);
+    let resolved = settled_frame_match(&candidates, &window, || crate::x11::window_info(xid));
     if resolved.is_none() {
         dlog!(
             "could not correlate xid {xid} to one of pid {pid}'s {} top-level frame(s); \
@@ -8867,7 +8896,7 @@ mod stacking_z_index_tests {
 
 #[cfg(test)]
 mod frame_correlation_tests {
-    use super::{correlate_frame_to_window, FRAME_MATCH_TOLERANCE_PX};
+    use super::{correlate_frame_to_window, settled_frame_match, FRAME_MATCH_TOLERANCE_PX};
     use crate::x11::WindowInfo;
 
     fn window(x: i32, y: i32, width: u32, height: u32) -> WindowInfo {
@@ -8967,6 +8996,24 @@ mod frame_correlation_tests {
             correlate_frame_to_window(&candidates, &window(101, 101, 600, 400)),
             None
         );
+    }
+
+    /// Two stacked same-size windows: the target moved 2 px after its bounds
+    /// were read, so the stationary sibling's frame sits exactly on the stale
+    /// bounds. The exact match must not stand.
+    #[test]
+    fn refuses_an_exact_match_when_the_window_moved_while_frames_were_read() {
+        let candidates = [(0usize, (100, 100, 600, 400)), (1, (102, 102, 600, 400))];
+        let stale = window(100, 100, 600, 400);
+        assert_eq!(
+            settled_frame_match(&candidates, &stale, || Some(window(102, 102, 600, 400))),
+            None
+        );
+        assert_eq!(
+            settled_frame_match(&candidates, &stale, || Some(window(100, 100, 600, 400))),
+            Some(0)
+        );
+        assert_eq!(settled_frame_match(&candidates, &stale, || None), None);
     }
 
     #[test]

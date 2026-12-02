@@ -30,8 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextW,
-    GetWindowThreadProcessId, IsChild, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetWindowThreadProcessId, IsChild, IsWindow, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN,
+    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
@@ -243,7 +243,7 @@ pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
 
 const KEY_DELAY_MS: u64 = 4;
 
-const POST_TARGET_ANSWER_MS: u32 = 2000;
+pub(crate) const POST_TARGET_ANSWER_MS: u32 = 2000;
 
 /// If any UI thread under the target has a focused child window that's a
 /// descendant of `parent`, return that child. Otherwise `None`. Used to retarget
@@ -538,11 +538,13 @@ fn wait_for_target_pump(h: HWND) {
     }
 }
 
-pub fn post_target_answers(hwnd: u64) -> bool {
-    if crate::input::post_message_blocked_by_uipi(hwnd).is_some() {
+pub(crate) fn post_target_answers(hwnd: u64) -> bool {
+    let h = HWND(hwnd as *mut _);
+    if !unsafe { IsWindow(Some(h)) }.as_bool()
+        || crate::input::post_message_blocked_by_uipi(hwnd).is_some()
+    {
         return true;
     }
-    let h = HWND(hwnd as *mut _);
     crate::input::inject::answers_within(focused_descendant(h).unwrap_or(h), POST_TARGET_ANSWER_MS)
 }
 

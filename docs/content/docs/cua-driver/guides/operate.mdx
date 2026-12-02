@@ -50,6 +50,12 @@ launchctl load ~/Library/LaunchAgents/com.trycua.cua-driver.plist
 The LaunchAgent daemon is attributed to `com.trycua.driver`, so its grants
 persist across reboots.
 
+When the daemon is down, `cua-driver mcp` and `cua-driver permissions grant`
+start this LaunchAgent rather than a second daemon, so the daemon keeps the
+agent's `serve` arguments. While the plist is installed but unloaded, they stop
+and print the `launchctl load` command instead, so an agent you unloaded stays
+off.
+
   </Tab>
   <Tab value="Windows">
 
@@ -331,6 +337,35 @@ its full `nightly-cua-driver-rs-v…` tag from the GitHub release before running
 the installer. The pin does not change the saved channel and never falls back
 to another release.
 
+### Download from a mirror
+
+The installers download release assets from GitHub Releases. Where GitHub is
+slow or unreachable, set `CUA_DRIVER_RS_DOWNLOAD_BASE_URL` to a mirror that
+serves the same files at `<url>/<tag>/<asset>`, including `SHA256SUMS` and the
+`.sigstore.json` bundles. The installer runs the same checksum and signature
+checks on what it downloads.
+
+<Tabs items={['macOS and Linux', 'Windows']}>
+  <Tab value="macOS and Linux">
+
+```bash skip="host-install"
+curl -fsSL https://cua.ai/driver/install.sh | CUA_DRIVER_RS_DOWNLOAD_BASE_URL=https://mirror.example/trycua/cua/releases/download bash
+```
+
+  </Tab>
+  <Tab value="Windows">
+
+```powershell skip="host-install"
+$env:CUA_DRIVER_RS_DOWNLOAD_BASE_URL = "https://mirror.example/trycua/cua/releases/download"
+irm https://cua.ai/driver/install.ps1 | iex
+```
+
+  </Tab>
+</Tabs>
+
+`cua-driver update --apply` runs the same installer, so keep the variable set
+for updates too.
+
 ## Personalize the cursor
 
 The agent's cursor is an overlay, not the real pointer: a plain
@@ -479,7 +514,10 @@ cua-driver recording render \
 ```
 
 The renderer zooms around each recorded action; `--scale` sets the strength
-and `--no-zoom` gives a plain render. All options:
+and `--no-zoom` gives a plain render. `--fast-forward` keeps each action and
+the 1.5 s after it at real speed and squeezes each idle stretch between
+actions into 0.6 s, labelled with how long it really took (`+18 s`). The
+labels need an ffmpeg built with the `drawtext` filter. All options:
 [`cua-driver recording`](/cua-driver/reference/cli) and the
 [recording tools](/cua-driver/reference/mcp-tools).
 

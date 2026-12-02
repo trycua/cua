@@ -392,6 +392,12 @@ impl SpacesdClient {
         &self.inner.options.endpoint
     }
 
+    /// The TCP/TLS connect timeout, which also bounds a WebSocket's TCP
+    /// and proxy CONNECT setup ([`crate::connect_websocket`]).
+    pub fn connect_timeout(&self) -> Duration {
+        self.inner.options.connect_timeout
+    }
+
     /// The negotiated transport.
     pub fn transport(&self) -> Transport {
         self.inner.transport

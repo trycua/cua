@@ -11,9 +11,8 @@ use std::collections::HashSet;
 #[cfg(feature = "yaml")]
 use std::path::Component;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "yaml")]
 use serde::Deserialize;
@@ -53,11 +52,11 @@ pub struct SessionManifest {
     writable_paths: HashSet<String>,
     readable_roots: Vec<PathGrant>,
     writable_roots: Vec<PathGrant>,
+    denied_roots: Vec<PathBuf>,
+    clipboard_content_kinds: HashSet<String>,
     terminable_pids: HashSet<i64>,
     configuration_changes: Vec<(String, serde_json::Value)>,
     computer_history_operations: HashSet<String>,
-    last_authorized_dispatch: Arc<Mutex<Instant>>,
-    idle_expired: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +98,18 @@ impl SessionManifest {
 
     pub fn idle_timeout(&self) -> Option<Duration> {
         self.idle_timeout
+    }
+
+    /// Whether `resources.files.deny` names any path.
+    pub fn has_denied_paths(&self) -> bool {
+        !self.denied_roots.is_empty()
+    }
+
+    /// Whether `path` lies inside a `files.deny` root or contains one.
+    pub fn path_touches_denied(&self, path: &Path) -> bool {
+        self.denied_roots
+            .iter()
+            .any(|root| path_within(path, root) || path_within(root, path))
     }
 
     pub fn counts(&self) -> (usize, usize, usize) {
@@ -282,14 +293,6 @@ impl SessionManifest {
                 "browser_target" | "authenticated_browser_tab" => {
                     self.authorize_resource_origin(resource)
                 }
-                // `escalate_session` always expands a browser-scoped session
-                // to desktop scope; it has no caller-selectable capture_scope
-                // argument. Require the immutable manifest's display grant
-                // directly instead of keying enforcement on a field the tool
-                // can never send.
-                "session_capture_scope" => self.desktop_display.then_some(()).ok_or_else(|| {
-                    "desktop capture escalation is outside the capability manifest".to_owned()
-                }),
                 "session_trajectory_recording" => Ok(()),
                 _ => refused(),
             },
@@ -301,7 +304,21 @@ impl SessionManifest {
                 }),
                 _ => refused(),
             },
-            "file_transfer_and_output" => self.authorize_file_resource(kind, resource),
+            "file_transfer_and_output" => {
+                // Stopping a live recording is never refused by files.deny:
+                // its directory was checked at start, and a refused stop would
+                // leave capture running and writing there.
+                if kind != "recording_finalize" {
+                    self.refuse_denied_paths(resource)?;
+                }
+                self.authorize_file_resource(kind, resource)
+            }
+            "clipboard" => {
+                if kind != "system_clipboard" {
+                    return refused();
+                }
+                self.authorize_clipboard(resource)
+            }
             "browser_bound_input" | "browser_consequential_action" => {
                 self.authorize_resource_origin(resource)
             }
@@ -415,16 +432,15 @@ impl SessionManifest {
             .get("bundle_id")
             .and_then(serde_json::Value::as_str);
         // The process path the platform adapter read from the OS for this
-        // exact pid. Unlike `bundle_id` and `launch_path`, which come from
-        // `list_apps` (and on Windows are matched to a running process by file
-        // name only), this cannot be influenced by naming a program.
+        // exact pid. It is the only identity an `executable` grant accepts.
+        // `bundle_id` and `launch_path` come from `list_apps`, which on Windows
+        // and Linux pairs a running process with an installed app by file name
+        // only, and `launch_path` is a launcher command line, not the running
+        // image. When the OS image path cannot be read, an executable grant
+        // fails closed; `launch_path` is honoured only by `launch_app`, before
+        // any process exists.
         let attested_executable = resource
             .pointer("/fingerprint/executable")
-            .and_then(serde_json::Value::as_str);
-        let executable = resource
-            .pointer("/fingerprint/executable")
-            .or_else(|| resource.get("executable"))
-            .or_else(|| resource.get("launch_path"))
             .and_then(serde_json::Value::as_str);
         self.applications.iter().any(|application| {
             (!require_all_windows || application.all_windows)
@@ -433,7 +449,7 @@ impl SessionManifest {
                 }) || application
                     .executable
                     .as_deref()
-                    .zip(executable)
+                    .zip(attested_executable)
                     .is_some_and(|(allowed, actual)| allowed == actual))
         })
     }
@@ -447,6 +463,91 @@ impl SessionManifest {
             Ok(())
         } else {
             Err("the live browser origin is outside the capability manifest".to_owned())
+        }
+    }
+
+    /// Apply `resources.files.deny` before any allow grant. Every canonical
+    /// path a file adapter attests (any `canonical_*` field, string or list)
+    /// is checked, so a new path-carrying resource kind cannot skip the fence.
+    /// A directory the tool then reads or writes inside (`*_directory`,
+    /// `*_root`), and any link target found in it, is also refused when a
+    /// denied path lies within it, because the files it touches there are not
+    /// attested one by one.
+    fn refuse_denied_paths(&self, resource: &serde_json::Value) -> Result<(), String> {
+        if self.denied_roots.is_empty() {
+            return Ok(());
+        }
+        let Some(fields) = resource.as_object() else {
+            return Ok(());
+        };
+        for (key, value) in fields {
+            if !key.starts_with("canonical_") {
+                continue;
+            }
+            let paths: Vec<&serde_json::Value> = match value {
+                serde_json::Value::Array(values) => values.iter().collect(),
+                other => vec![other],
+            };
+            for path in paths {
+                let Some(path) = path.as_str() else {
+                    return Err(format!(
+                        "file resource attested a non-string {key} under files.deny"
+                    ));
+                };
+                if self
+                    .denied_roots
+                    .iter()
+                    .any(|root| path_within(Path::new(path), root))
+                {
+                    return Err(format!(
+                        "the path '{path}' is denied by the capability manifest files.deny"
+                    ));
+                }
+                if key.ends_with("_directory")
+                    || key.ends_with("_root")
+                    || key == "canonical_link_targets"
+                {
+                    if let Some(root) = self
+                        .denied_roots
+                        .iter()
+                        .find(|root| path_within(root, Path::new(path)))
+                    {
+                        return Err(format!(
+                            "the directory '{path}' contains '{}', which the capability manifest files.deny denies",
+                            root.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Match a clipboard operation against `resources.clipboard`. Reading
+    /// text also reports the clipboard's types, so `text` covers a
+    /// types-only read.
+    fn authorize_clipboard(&self, resource: &serde_json::Value) -> Result<(), String> {
+        let operation = resource
+            .get("operation")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "clipboard did not attest an operation".to_owned())?;
+        let content_kind = resource
+            .get("content_kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "clipboard did not attest a content kind".to_owned())?;
+        let declared = |kind: &str| self.clipboard_content_kinds.contains(kind);
+        let allowed = match (operation, content_kind) {
+            ("read", "types") => declared("types") || declared("text"),
+            ("read", "text_and_types") => declared("text"),
+            ("write", "text" | "image" | "file_url") => declared(content_kind),
+            _ => false,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(format!(
+                "clipboard {operation} of {content_kind} is outside the capability manifest"
+            ))
         }
     }
 
@@ -502,6 +603,12 @@ impl SessionManifest {
                 &self.writable_paths,
                 &self.writable_roots,
             ),
+            "clipboard_local_file" => self.authorize_exact_path(
+                resource,
+                "canonical_source_path",
+                &self.readable_paths,
+                &self.readable_roots,
+            ),
             // The exact dependency and confirmation bit are fixed by the
             // typed install_ffmpeg route; the manifest's tool allow is the
             // reviewed bounded decision.
@@ -535,52 +642,6 @@ impl SessionManifest {
             .is_some_and(|expires_unix_ms| expires_unix_ms < now_unix_ms())
     }
 
-    pub fn is_idle_expired(&self) -> bool {
-        self.idle_expired.load(Ordering::Acquire)
-    }
-
-    /// Check the optional idle lease without refreshing it.
-    pub fn check_lifetime(&self) -> Result<(), String> {
-        if self.is_expired() {
-            return Err("capability manifest expired".to_owned());
-        }
-        let Some(idle_timeout) = self.idle_timeout else {
-            return Ok(());
-        };
-        if self.is_idle_expired() {
-            return Err("capability manifest idle timeout exceeded".to_owned());
-        }
-        let last = self.last_authorized_dispatch.lock().unwrap();
-        if Instant::now().duration_since(*last) > idle_timeout {
-            self.idle_expired.store(true, Ordering::Release);
-            return Err("capability manifest idle timeout exceeded".to_owned());
-        }
-        Ok(())
-    }
-
-    /// Refresh the capability-manifest idle lease only after a call passed every
-    /// manifest decision and resource check. Once the idle lease expires it is
-    /// terminal for this daemon instance; a tool call cannot revive it.
-    pub fn commit_authorized_dispatch(&self) -> Result<(), String> {
-        self.check_lifetime()?;
-        let Some(idle_timeout) = self.idle_timeout else {
-            return Ok(());
-        };
-        let now = Instant::now();
-        let mut last = self.last_authorized_dispatch.lock().unwrap();
-        if now.duration_since(*last) > idle_timeout {
-            self.idle_expired.store(true, Ordering::Release);
-            return Err("capability manifest idle timeout exceeded".to_owned());
-        }
-        *last = now;
-        Ok(())
-    }
-
-    /// Compatibility alias retained for downstream callers during migration.
-    pub fn authorize_dispatch(&self) -> Result<(), String> {
-        self.commit_authorized_dispatch()
-    }
-
     pub fn validate_for_mode(
         &self,
         mode: crate::authorization::PermissionMode,
@@ -593,7 +654,10 @@ impl SessionManifest {
                     .to_owned(),
             );
         }
-        self.check_lifetime()
+        if self.is_expired() {
+            return Err("capability manifest expired".to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -636,6 +700,23 @@ struct RawResources {
     driver_configuration: RawDriverConfigurationResources,
     #[serde(default)]
     computer_history: RawComputerHistoryResources,
+    #[serde(default)]
+    clipboard: RawClipboardResources,
+}
+
+#[cfg(feature = "yaml")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClipboardResources {
+    #[serde(default)]
+    system_clipboard: Option<RawSystemClipboard>,
+}
+
+#[cfg(feature = "yaml")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSystemClipboard {
+    content_kind: Vec<String>,
 }
 
 #[cfg(feature = "yaml")]
@@ -709,6 +790,8 @@ struct RawFileResources {
     read: Vec<RawPathResource>,
     #[serde(default)]
     write: Vec<RawPathResource>,
+    #[serde(default)]
+    deny: Vec<String>,
 }
 
 #[cfg(feature = "yaml")]
@@ -853,6 +936,7 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             processes,
             driver_configuration,
             computer_history,
+            clipboard,
         } = resources;
         let RawBrowserResources {
             existing_profiles: raw_existing_profiles,
@@ -867,6 +951,7 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         let RawFileResources {
             read: raw_readable_paths,
             write: raw_writable_paths,
+            deny: raw_denied_paths,
         } = files;
         let RawProcessResources {
             terminate: raw_terminable_pids,
@@ -1014,6 +1099,27 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             validate_manifest_path_resources("files.read", raw_readable_paths, version)?;
         let (writable_paths, writable_roots) =
             validate_manifest_path_resources("files.write", raw_writable_paths, version)?;
+        let denied_roots = validate_manifest_paths("files.deny", raw_denied_paths)?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let mut clipboard_content_kinds = HashSet::new();
+        if let Some(system_clipboard) = clipboard.system_clipboard {
+            if system_clipboard.content_kind.is_empty() {
+                return Err("clipboard system_clipboard content_kind must not be empty".to_owned());
+            }
+            for kind in system_clipboard.content_kind {
+                let kind = kind.trim();
+                if !matches!(kind, "types" | "text" | "image" | "file_url") {
+                    return Err(format!(
+                        "unsupported clipboard content_kind '{kind}'; expected types, text, image, or file_url"
+                    ));
+                }
+                if !clipboard_content_kinds.insert(kind.to_owned()) {
+                    return Err(format!("clipboard content_kind repeats '{kind}'"));
+                }
+            }
+        }
         let terminable_pids = validate_positive_pids("processes.terminate", raw_terminable_pids)?;
         let mut configuration_changes = Vec::new();
         for change in raw_configuration_changes {
@@ -1112,11 +1218,11 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             writable_paths,
             readable_roots,
             writable_roots,
+            denied_roots,
+            clipboard_content_kinds,
             terminable_pids,
             configuration_changes,
             computer_history_operations,
-            last_authorized_dispatch: Arc::new(Mutex::new(Instant::now())),
-            idle_expired: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -1396,9 +1502,11 @@ fn normalize_windows_executable_path(path: &str) -> Option<String> {
 ///   names and AUMIDs) are compared with the claimed identity, as before.
 /// - A grant that is a Windows file path is compared with the attested
 ///   executable path only. The claimed identity is ignored because Windows
-///   `list_apps` pairs a running process with an installed app by file name,
-///   so any program named like the granted one would otherwise inherit the
-///   grant. A missing or unusable path never matches.
+///   `list_apps` pairs a running unpackaged process with an installed app by
+///   file name, so any program named like the granted one would otherwise
+///   inherit the grant. A missing or unusable path never matches. A packaged
+///   process is paired by the package identity Windows reports for it, so its
+///   claimed package family name is trustworthy.
 fn bundle_grant_matches(
     granted_bundle_id: &str,
     claimed_bundle_id: Option<&str>,
@@ -1429,6 +1537,20 @@ fn path_allowed(path: &str, exact: &HashSet<String>, roots: &[PathGrant]) -> boo
                 candidate.parent() == Some(grant.root.as_path())
             }
     })
+}
+
+/// Whether `candidate` is `root` or inside it, by path component. Windows
+/// and default macOS volumes fold case, and a path that does not exist yet
+/// keeps the spelling it was given, so the comparison folds case there: a
+/// deny prefix must not miss a differently cased spelling of the same tree.
+/// On a case-sensitive macOS volume this can only deny more, never less.
+fn path_within(candidate: &Path, root: &Path) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+        lower(candidate).starts_with(lower(root))
+    } else {
+        candidate.starts_with(root)
+    }
 }
 
 #[cfg(feature = "yaml")]
@@ -1940,56 +2062,6 @@ allow:
             .unwrap();
     }
 
-    #[cfg(feature = "yaml")]
-    #[test]
-    fn desktop_escalation_requires_the_manifest_display_grant() {
-        let without_display = manifest(
-            r#"
-version: 1
-mode: bounded
-expires_after: 8h
-idle_timeout: 30m
-resources: {}
-allow:
-  tools: [escalate_session]
-"#,
-        )
-        .unwrap();
-        assert!(without_display
-            .authorize_protected_resource(
-                "private_observation",
-                &serde_json::json!({
-                    "kind": "session_capture_scope",
-                    "capture_scope": "desktop"
-                }),
-            )
-            .is_err());
-
-        let with_display = manifest(
-            r#"
-version: 1
-mode: bounded
-expires_after: 8h
-idle_timeout: 30m
-resources:
-  desktop:
-    display: true
-allow:
-  tools: [escalate_session]
-"#,
-        )
-        .unwrap();
-        with_display
-            .authorize_protected_resource(
-                "private_observation",
-                &serde_json::json!({
-                    "kind": "session_capture_scope",
-                    "capture_scope": "desktop"
-                }),
-            )
-            .unwrap();
-    }
-
     #[cfg(all(feature = "yaml", unix))]
     #[test]
     fn manifest_paths_resolve_a_symlinked_deepest_ancestor() {
@@ -2157,6 +2229,222 @@ allow:
             .is_err());
     }
 
+    #[test]
+    fn deny_prefix_folds_case_where_the_file_system_does() {
+        let root = Path::new("/Users/agent/Secrets");
+        let not_yet_created = Path::new("/Users/agent/secrets/new.txt");
+        assert_eq!(
+            path_within(not_yet_created, root),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        assert!(path_within(Path::new("/Users/agent/Secrets/key.pem"), root));
+        assert!(!path_within(Path::new("/Users/agent/Secrets-public"), root));
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn files_deny_wins_over_allow_for_every_path_taking_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        let secrets = root.join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        let root_yaml = serde_json::to_string(&root.to_string_lossy()).unwrap();
+        let secrets_yaml = serde_json::to_string(&secrets.to_string_lossy()).unwrap();
+        let loaded = manifest(&format!(
+            r#"
+version: 3
+resources:
+  files:
+    read:
+      - dir: {root_yaml}
+        recursive: true
+    write:
+      - dir: {root_yaml}
+        recursive: true
+    deny: [{secrets_yaml}]
+allow:
+  tools: [browser_set_input_files]
+"#
+        ))
+        .unwrap();
+        let canonical_root = canonical_manifest_path(&root).unwrap();
+        let canonical_secrets = canonical_manifest_path(&secrets).unwrap();
+        let inside = |path: &str| format!("{canonical_root}{}{path}", std::path::MAIN_SEPARATOR);
+        let denied = |path: &str| format!("{canonical_secrets}{}{path}", std::path::MAIN_SEPARATOR);
+
+        // Every operation routed through the file adapter must have a row
+        // here. A new path-taking operation fails this test until its
+        // attested resource is shown to be fenced by files.deny.
+        let resource_for = |operation: &str, path: &str| -> Option<serde_json::Value> {
+            Some(match operation {
+                "browser_set_input_files" => serde_json::json!({
+                    "kind": "browser_upload",
+                    "canonical_paths": [inside("ok.txt"), path],
+                }),
+                "browser_download" => serde_json::json!({
+                    "kind": "browser_download",
+                    "canonical_destination_root": path,
+                }),
+                "get_desktop_state[with_file_output]" | "get_window_state[with_file_output]" => {
+                    serde_json::json!({
+                        "kind": "screenshot_output",
+                        "canonical_output_path": path,
+                    })
+                }
+                "start_recording" => serde_json::json!({
+                    "kind": "recording_output",
+                    "canonical_output_directory": path,
+                }),
+                "stop_recording" => serde_json::json!({
+                    "kind": "recording_finalize",
+                    "canonical_output_directory": path,
+                }),
+                "replay_trajectory" => serde_json::json!({
+                    "kind": "trajectory_replay",
+                    "canonical_source_directory": path,
+                }),
+                "clipboard_write" => serde_json::json!({
+                    "kind": "clipboard_local_file",
+                    "content_kind": "file_url",
+                    "canonical_source_path": path,
+                }),
+                // These attest no local path.
+                "install_ffmpeg" | "install_extension" => return None,
+                other => panic!("file operation '{other}' has no files.deny coverage row; add one"),
+            })
+        };
+        let operations = crate::authorization::FILE_TRANSFER_OPERATIONS
+            .iter()
+            .copied()
+            .chain(["clipboard_write"]);
+        for operation in operations {
+            let Some(allowed) = resource_for(operation, &inside("ok.bin")) else {
+                continue;
+            };
+            loaded
+                .authorize_protected_resource("file_transfer_and_output", &allowed)
+                .unwrap_or_else(|error| panic!("{operation} outside the deny: {error}"));
+            for path in [denied("key.pem"), canonical_secrets.clone()] {
+                if operation == "stop_recording" {
+                    // A live recording always stops; see refuse_denied_paths.
+                    loaded
+                        .authorize_protected_resource(
+                            "file_transfer_and_output",
+                            &resource_for(operation, &path).unwrap(),
+                        )
+                        .unwrap_or_else(|error| panic!("stop_recording {path}: {error}"));
+                    continue;
+                }
+                let error = loaded
+                    .authorize_protected_resource(
+                        "file_transfer_and_output",
+                        &resource_for(operation, &path).unwrap(),
+                    )
+                    .unwrap_err();
+                assert!(
+                    error.contains("denied by the capability manifest files.deny"),
+                    "{operation} {path}: {error}"
+                );
+            }
+        }
+
+        // A directory the tool works inside is refused when it contains a
+        // denied path, since its files are not attested one by one.
+        for operation in ["browser_download", "start_recording", "replay_trajectory"] {
+            let error = loaded
+                .authorize_protected_resource(
+                    "file_transfer_and_output",
+                    &resource_for(operation, &canonical_root).unwrap(),
+                )
+                .unwrap_err();
+            assert!(
+                error.contains("which the capability manifest files.deny denies"),
+                "{operation}: {error}"
+            );
+        }
+
+        // A sibling sharing the denied name as a string prefix is not inside it.
+        let sibling = format!("{canonical_secrets}-public");
+        loaded
+            .authorize_protected_resource(
+                "file_transfer_and_output",
+                &serde_json::json!({
+                    "kind": "screenshot_output",
+                    "canonical_output_path": sibling,
+                }),
+            )
+            .unwrap();
+
+        assert!(manifest(
+            "version: 3\nresources:\n  files:\n    deny: [relative/path]\nallow:\n  tools: [get_config]\n"
+        )
+        .unwrap_err()
+        .contains("files.deny path 'relative/path' must be absolute"));
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn clipboard_resource_is_content_kind_scoped() {
+        let clipboard = |operation: &str, content_kind: &str| {
+            serde_json::json!({
+                "kind": "system_clipboard",
+                "operation": operation,
+                "content_kind": content_kind,
+            })
+        };
+        let undeclared =
+            manifest("version: 3\nallow:\n  tools: [clipboard_read, clipboard_write]\n").unwrap();
+        assert_eq!(
+            undeclared
+                .authorize_protected_resource("clipboard", &clipboard("write", "text"))
+                .unwrap_err(),
+            "clipboard write of text is outside the capability manifest"
+        );
+
+        let loaded = manifest(
+            r#"
+version: 3
+resources:
+  clipboard:
+    system_clipboard:
+      content_kind: [text]
+allow:
+  tools: [clipboard_read, clipboard_write]
+"#,
+        )
+        .unwrap();
+        for (operation, content_kind) in [
+            ("read", "types"),
+            ("read", "text_and_types"),
+            ("write", "text"),
+        ] {
+            loaded
+                .authorize_protected_resource("clipboard", &clipboard(operation, content_kind))
+                .unwrap();
+        }
+        for content_kind in ["image", "file_url"] {
+            assert_eq!(
+                loaded
+                    .authorize_protected_resource("clipboard", &clipboard("write", content_kind))
+                    .unwrap_err(),
+                format!("clipboard write of {content_kind} is outside the capability manifest")
+            );
+        }
+        assert!(loaded
+            .authorize_protected_resource(
+                "clipboard",
+                &serde_json::json!({"kind": "display", "operation": "read", "content_kind": "text"}),
+            )
+            .unwrap_err()
+            .contains("resource kind 'display' is outside the capability manifest"));
+
+        assert!(manifest(
+            "version: 3\nresources:\n  clipboard:\n    system_clipboard:\n      content_kind: [html]\nallow:\n  tools: [clipboard_read]\n"
+        )
+        .unwrap_err()
+        .contains("unsupported clipboard content_kind 'html'"));
+    }
+
     #[cfg(feature = "yaml")]
     #[test]
     fn computer_history_resources_are_operation_scoped() {
@@ -2222,35 +2510,7 @@ allow:
 
     #[cfg(feature = "yaml")]
     #[test]
-    fn idle_timeout_is_terminal_and_origin_bypass_tools_are_rejected() {
-        let loaded = manifest(
-            r#"
-version: 1
-mode: bounded
-expires_after: 1h
-idle_timeout: 1s
-resources: {}
-allow:
-  tools: [get_config]
-"#,
-        )
-        .unwrap();
-        *loaded.last_authorized_dispatch.lock().unwrap() =
-            Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
-        for mode in [
-            crate::authorization::PermissionMode::Standard,
-            crate::authorization::PermissionMode::Bounded,
-            crate::authorization::PermissionMode::Unrestricted,
-        ] {
-            assert!(
-                loaded.validate_for_mode(mode).is_err(),
-                "declared idle timeout must be enforced in {mode:?}"
-            );
-        }
-        assert!(loaded.commit_authorized_dispatch().is_err());
-        assert!(loaded.is_idle_expired());
-        assert!(loaded.commit_authorized_dispatch().is_err());
-
+    fn origin_scoped_manifests_reject_origin_bypass_tools() {
         for bypass_tool in ["page", "verify_state"] {
             let policy = format!(
                 r#"
@@ -2480,6 +2740,79 @@ allow:
             assert!(
                 outcome(serde_json::Value::Null).is_err(),
                 "{adapter}/{kind}"
+            );
+        }
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn executable_grant_requires_the_attested_process_image() {
+        // Regression for trycua/cua#8565: a running process must be matched by
+        // the image path the OS reports for its pid, never by the `list_apps`
+        // launch command or an unattested `executable` field.
+        let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let executable = executable.to_string_lossy().into_owned();
+        let loaded = manifest(&format!(
+            r#"
+version: 3
+allow:
+  tools: [list_windows, click]
+resources:
+  apps:
+    - executable: {executable:?}
+      windows: all
+"#
+        ))
+        .unwrap();
+        let resource = |kind: &str, extra: serde_json::Value| {
+            let mut value = serde_json::json!({"kind": kind, "pid": 4321, "window_id": 7});
+            for (key, field) in extra.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            value
+        };
+        let attested = |path: Option<&str>| serde_json::json!({"pid": 4321, "start_time": 1, "executable": path});
+
+        for (adapter, kind) in [
+            ("private_observation", "window"),
+            ("private_observation", "application"),
+            ("desktop_input", "window_input"),
+            ("desktop_input", "application_input"),
+        ] {
+            let outcome =
+                |extra| loaded.authorize_protected_resource(adapter, &resource(kind, extra));
+            // The granted image, attested by the OS.
+            outcome(serde_json::json!({
+                "fingerprint": attested(Some(&executable)),
+                "launch_path": "/usr/bin/env",
+            }))
+            .unwrap();
+            // A launch command equal to the grant, with no attested image.
+            assert!(
+                outcome(serde_json::json!({"launch_path": executable})).is_err(),
+                "{adapter}/{kind}: launch_path alone"
+            );
+            assert!(
+                outcome(serde_json::json!({
+                    "fingerprint": attested(None),
+                    "launch_path": executable,
+                }))
+                .is_err(),
+                "{adapter}/{kind}: unreadable image path"
+            );
+            // An unattested top-level executable claim.
+            assert!(
+                outcome(serde_json::json!({"executable": executable})).is_err(),
+                "{adapter}/{kind}: unattested executable"
+            );
+            // A different attested image with a matching launch command.
+            assert!(
+                outcome(serde_json::json!({
+                    "fingerprint": attested(Some("/usr/bin/id")),
+                    "launch_path": executable,
+                }))
+                .is_err(),
+                "{adapter}/{kind}: different image"
             );
         }
     }

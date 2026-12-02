@@ -489,13 +489,60 @@ mod listener_startup_tests {
     }
 }
 
-/// A node discovered during the pre-order walk, with its proxy retained so the
-/// per-index operations can act on it without re-walking the tree.
+/// Most characters of Text content one walked node reads.
+const TEXT_READ_CAP: i32 = 4096;
+
+/// A terminal widget (VTE's `terminal` role) publishes its buffer through the
+/// Text interface only: no EditableText, no Value. Its buffer is its value.
+fn is_terminal_role(role_lower: &str) -> bool {
+    role_lower == "terminal"
+}
+
+/// The `[start, end)` character range of a `count`-character Text the walk
+/// reads: the first [`TEXT_READ_CAP`] characters, or for a terminal the last
+/// ones, where its newest output is.
+fn text_read_range(count: i32, terminal: bool) -> (i32, i32) {
+    let count = count.max(0);
+    if terminal {
+        ((count - TEXT_READ_CAP).max(0), count)
+    } else {
+        (0, count.min(TEXT_READ_CAP))
+    }
+}
+
+#[cfg(test)]
+mod text_read_range_tests {
+    use super::{is_terminal_role, text_read_range, TEXT_READ_CAP};
+
+    #[test]
+    fn terminal_reads_the_tail_of_a_long_buffer() {
+        assert_eq!(
+            text_read_range(10_000, true),
+            (10_000 - TEXT_READ_CAP, 10_000)
+        );
+        assert_eq!(text_read_range(100, true), (0, 100));
+    }
+
+    #[test]
+    fn other_text_reads_the_head() {
+        assert_eq!(text_read_range(10_000, false), (0, TEXT_READ_CAP));
+        assert_eq!(text_read_range(100, false), (0, 100));
+    }
+
+    #[test]
+    fn only_the_terminal_role_is_a_terminal() {
+        assert!(is_terminal_role("terminal"));
+        assert!(!is_terminal_role("text"));
+        assert!(!is_terminal_role("label"));
+    }
+}
+
 /// The `value` of one walked node: its Value-interface value, else, for an
-/// editable text widget without a Value interface, its non-empty Text
-/// content (the typed string). A SpinButton implements Text and Value, so it
-/// keeps its numeric value. Callers pass `has_editable: false` for password
-/// fields.
+/// editable text widget or a terminal without a Value interface, its
+/// non-empty Text content (the typed string, or the terminal buffer). A
+/// SpinButton implements Text and Value, so it keeps its numeric value.
+/// Callers pass `has_editable: false` for password fields and `true` for a
+/// terminal.
 fn editable_text_value(
     has_editable: bool,
     has_value: bool,
@@ -530,6 +577,16 @@ mod editable_text_value_tests {
     }
 
     #[test]
+    fn terminal_buffer_reports_its_content_as_value() {
+        // The walk passes a terminal (Text only, no EditableText) as editable.
+        let terminal = super::is_terminal_role("terminal");
+        assert_eq!(
+            editable_text_value(terminal, false, None, "$ echo hi\nhi\n$ ").as_deref(),
+            Some("$ echo hi\nhi\n$ ")
+        );
+    }
+
+    #[test]
     fn value_interface_wins() {
         assert_eq!(
             editable_text_value(true, true, Some("3".into()), "3.0").as_deref(),
@@ -539,6 +596,8 @@ mod editable_text_value_tests {
     }
 }
 
+/// A node discovered during the pre-order walk, with its proxy retained so the
+/// per-index operations can act on it without re-walking the tree.
 struct Visited<'a> {
     depth: usize,
     role: String,
@@ -2134,8 +2193,9 @@ async fn collect_visited_bounded_opts<'a>(
                             .and_then(|r| r.ok())
                             .unwrap_or(0);
                         if count > 0 {
-                            let end = count.min(4096);
-                            if let Some(Ok(t)) = call(tp.get_text(0, end)).await {
+                            let (start, end) =
+                                text_read_range(count, is_terminal_role(&role_lower));
+                            if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
                                 text_content = t;
                             }
                         }
@@ -2160,14 +2220,18 @@ async fn collect_visited_bounded_opts<'a>(
         // ValuePattern). Without it a named entry ("Note") hides what it holds
         // from `elements[].value` and `verify_state`.
         // A password field's content is never surfaced.
-        let editable_text = has_editable && !role_lower.contains("password");
+        // A terminal's buffer is likewise its value: VTE publishes it through
+        // Text alone (#7568).
+        let terminal = is_terminal_role(&role_lower);
+        let editable_text = (has_editable || terminal) && !role_lower.contains("password");
         value = editable_text_value(editable_text, has_value, value, &text_content);
 
         // Surface Text content as the display name when the widget has no
         // name — for text widgets. A value control (GtkSpinButton implements
         // AtkText with its formatted number) would otherwise be named after
-        // its own value, and four spin buttons then all read "0.0".
-        if name.trim().is_empty() && !text_content.trim().is_empty() && !has_value {
+        // its own value, and four spin buttons then all read "0.0". A
+        // terminal's buffer is already its value; the row does not repeat it.
+        if name.trim().is_empty() && !text_content.trim().is_empty() && !has_value && !terminal {
             name = text_content;
         }
 
@@ -7482,7 +7546,13 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                         .await
                         .and_then(|r| r.ok())
                         .unwrap_or(0);
-                    if let Some(Ok(t)) = call(tp.get_text(0, count.min(4096))).await {
+                    let role = call(acc.get_role_name())
+                        .await
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let (start, end) = text_read_range(count, is_terminal_role(&role));
+                    if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
                         return Ok(Some(t));
                     }
                 }

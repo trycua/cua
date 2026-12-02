@@ -172,25 +172,50 @@ pub(crate) fn turn_on() {
     }
 }
 
-/// Unload the helper and stop KWin from starting it. Refused while an input
-/// gate is armed: unloading removes the gate's filter, and the rest of that
-/// action's input would reach whatever window has focus.
+/// Unload the helper and stop KWin from starting it. Refused, with nothing
+/// changed, while an input gate is armed: unloading removes the gate's filter,
+/// and the rest of that action's input would reach whatever window has focus.
 pub(crate) fn turn_off() -> anyhow::Result<()> {
+    match loaded() {
+        Some((owner, version)) if version >= GATE_PROTOCOL_VERSION => unload_closed(owner),
+        loaded => {
+            clear_autostart();
+            if loaded.is_some() {
+                effects_call("unloadEffect");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn clear_autostart() {
     if autostarts() {
         write_autostart(false);
     }
-    let Some((owner, version)) = loaded() else {
-        return Ok(());
-    };
-    let gated = version >= GATE_PROTOCOL_VERSION;
-    if gated {
-        parse_close(&call_once(&owner, "CloseInput", ())?)?;
-    }
-    effects_call("unloadEffect");
-    if gated && loaded().is_some() {
-        call_once(&owner, "OpenInput", ())?;
-    }
-    Ok(())
+}
+
+/// [`turn_off`] for a helper with the input gate. `CloseInput` holds new gates
+/// off on this connection until the unload, and lifts when it closes.
+fn unload_closed(owner: String) -> anyhow::Result<()> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(tokio::time::timeout(CALL_TIMEOUT * 2, async move {
+                let connection = zbus::Connection::session().await?;
+                let helper = zbus::Proxy::new(&connection, owner.as_str(), PATH, IFACE).await?;
+                let raw: String = helper.call("CloseInput", &()).await?;
+                parse_close(&raw)?;
+                clear_autostart();
+                let effects =
+                    zbus::Proxy::new(&connection, KWIN_DEST, EFFECTS_PATH, EFFECTS_IFACE).await?;
+                effects.call::<_, _, ()>("unloadEffect", &(EFFECT,)).await?;
+                anyhow::Ok(())
+            }))
+            .map_err(|_| anyhow::anyhow!("KWin did not answer while unloading the helper"))?
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("KWin helper unload thread panicked"))?
 }
 
 /// The helper's line in `cua-driver kwin-capture status`, or `None` when KWin

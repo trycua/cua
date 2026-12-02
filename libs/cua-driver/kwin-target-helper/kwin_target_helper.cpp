@@ -307,7 +307,7 @@ public slots:
             reply["error"] = QStringLiteral("no live window has this id");
             return toJson(reply);
         }
-        if (m_closed) {
+        if (m_closer) {
             reply["error"] = QStringLiteral("the helper is being unloaded");
             return toJson(reply);
         }
@@ -354,25 +354,31 @@ public slots:
         return armState(arm, true);
     }
 
-    // Refuse new gates until the helper is unloaded, so an unload never
-    // removes the filter from under an armed gate. Refused while one is armed.
+    // Refuse new gates while the caller unloads the helper, so an unload
+    // never removes the filter from under an armed gate. Refused while a gate
+    // is armed or another caller holds the close. The close lasts until the
+    // caller's D-Bus connection closes, so an unload that never happens
+    // leaves input open again.
     Q_SCRIPTABLE QString CloseInput()
     {
         QJsonObject reply;
-        if (gate.arm) {
+        if (!calledFromDBus()) {
+            reply["error"] = QStringLiteral("input is closed only over D-Bus");
+        } else if (gate.arm) {
             reply["error"] = QStringLiteral("an input gate is armed");
+        } else if (m_closer) {
+            reply["error"] = QStringLiteral("another caller is unloading the helper");
         } else {
-            m_closed = true;
+            m_closer = std::make_unique<QDBusServiceWatcher>(
+                message().service(), connection(), QDBusServiceWatcher::WatchForUnregistration);
+            connect(m_closer.get(), &QDBusServiceWatcher::serviceUnregistered, this, [this] {
+                if (m_closer) {
+                    m_closer.release()->deleteLater();
+                }
+            });
             reply["closed"] = true;
         }
         return toJson(reply);
-    }
-
-    // Undo CloseInput, for an unload that did not happen.
-    Q_SCRIPTABLE QString OpenInput()
-    {
-        m_closed = false;
-        return toJson(QJsonObject());
     }
 
 private:
@@ -432,7 +438,8 @@ private:
     QHash<QUuid, quint64> m_tokens;
     quint64 m_nextToken = 1;
     quint64 m_nextArm = 1;
-    bool m_closed = false;
+    // Watches the D-Bus connection that closed input to unload the helper.
+    std::unique_ptr<QDBusServiceWatcher> m_closer;
     // Watches the D-Bus connection that armed the gate.
     std::unique_ptr<QDBusServiceWatcher> m_owner;
 };

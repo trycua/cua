@@ -128,7 +128,11 @@ fn denies(permissions: &HashMap<String, Vec<String>>) -> bool {
 pub fn save(setting: Setting) -> anyhow::Result<()> {
     let entry = desktop_entry_path().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
     let saved = setting_path().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+    let kwin = super::kwin_capture::may_be_session();
     if setting == Setting::Off {
+        if kwin {
+            super::kwin_helper::turn_off()?;
+        }
         replace(&saved, setting.as_str())?;
         match std::fs::remove_file(&entry) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
@@ -139,13 +143,9 @@ pub fn save(setting: Setting) -> anyhow::Result<()> {
         replace(&saved, setting.as_str())?;
     }
     refresh_service_cache();
-    if super::kwin_capture::may_be_session() {
-        if setting == Setting::Off {
-            super::kwin_helper::turn_off()?;
-        } else {
-            wait_until_kwin_lists_windows();
-            super::kwin_helper::turn_on();
-        }
+    if kwin && setting != Setting::Off {
+        wait_until_kwin_lists_windows();
+        super::kwin_helper::turn_on();
     }
     Ok(())
 }

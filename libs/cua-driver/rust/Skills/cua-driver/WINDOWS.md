@@ -142,7 +142,9 @@ frontmost state:
   helps but does not block activation for apps that call
   `SetForegroundWindow` themselves on startup (Edge, most browsers,
   Office, most installers). **Never use `Start-Process` to launch a
-  visible app.** Use `launch_app`: it goes through
+  visible app**, except for a program that needs administrator rights
+  (see [Programs that need administrator rights](#programs-that-need-administrator-rights)).
+  Use `launch_app`: it goes through
   `SW_SHOWNOACTIVATE` and wraps an internal `VK_NONAME keybd_event`
   trick that the OS treats as "user activity from another window," so
   the target's own `SetForegroundWindow` call is denied per Windows
@@ -341,6 +343,7 @@ gone wrong: re-read "The no-foreground contract" above.
 | Intent                             | Use                                                                                             | Don't use                                                                            |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | Open / launch a Win32 app          | `launch_app({path: "C:\\Program Files\\…\\foo.exe"})` or `{name: "foo"}`                        | `Start-Process`, `cmd /c start`, `& "C:\\path\\foo.exe"`                             |
+| Start an app that needs admin rights | ask the user, then `Start-Process <exe> -Verb RunAs` ([details](#programs-that-need-administrator-rights)) | `launch_app` (never elevates)                                                        |
 | Open / launch a UWP / packaged app | `launch_app({aumid: "Microsoft.Foo_8wekyb3d8bbwe!App"})`                                        | `explorer.exe shell:AppsFolder\\<AUMID>`, Start Menu typing                          |
 | Open a URL in the default browser  | `launch_app({urls: ["https://example.com"]})`                                                   | `Start-Process "https://…"`, `explorer.exe ms-edge:…`, `cmd /c start "" "https://…"` |
 | Find a pid                         | `list_apps` or `launch_app`'s return                                                            | `Get-Process`, `tasklist`, Win+S typing                                              |
@@ -357,7 +360,9 @@ gone wrong: re-read "The no-foreground contract" above.
 The **only** legitimate use of `SetForegroundWindow` or
 `Start-Process` with a foreground app is when the user **explicitly**
 asked for frontmost state ("bring Edge to the front", "make
-Calculator visible", "I want to see it"). Reaching for it because a
+Calculator visible", "I want to see it"). The other exception is starting a
+program that needs administrator rights, after the user agreed (see
+[Programs that need administrator rights](#programs-that-need-administrator-rights)). Reaching for it because a
 tool call returned something confusing is wrong: diagnose first.
 
 When a cua-driver surprises you, diagnose cua-driver first:
@@ -476,6 +481,38 @@ your prior tool calls earned.
    - SmartScreen: on a fresh install, Windows Defender SmartScreen
      may flag the unsigned binary on first run. Click "More info →
      Run anyway" once.
+
+### Programs that need administrator rights
+
+`launch_app` never requests administrator rights, and has no option to.
+When the Driver itself is elevated, it launches with a standard-user token
+so the app does not inherit administrator rights (#3607). A program that
+checks for them itself, such as the uninstaller of a per-machine install,
+then starts and refuses to continue (for example: "This installation can
+only be uninstalled by a user with administrative privileges.").
+
+The Driver cannot start such a program for you. The route is:
+
+1. Ask the user first. Starting a program with administrator rights is
+   their decision, and Windows asks them to approve it in a UAC prompt on
+   the secure desktop, which the Driver can neither see nor click.
+2. Once they agree, start it outside the Driver, or have the user start it
+   (right-click → **Run as administrator**). From PowerShell:
+   ```powershell
+   Start-Process "C:\path\to\program.exe" -Verb RunAs
+   ```
+   This is an allowed `Start-Process` launch of a visible app: it
+   brings the program to the front, and the user has to approve the UAC
+   prompt anyway.
+3. Drive its windows with the Driver as usual (`list_windows`,
+   `get_window_state`, `click`). Windows blocks a lower-integrity process
+   from sending input to a higher-integrity window (UIPI), so this works
+   only when the Driver runs at the same or a higher integrity level than
+   the program. Check `check_permissions`: `elevated: true` with
+   `integrity_level: "High"` can drive an elevated program. A Driver at
+   Medium integrity cannot send it input (background actions return
+   `background_uipi_blocked`) and may not be able to read it either. Tell
+   the user instead of retrying.
 
 ## Using cua-driver from the shell
 

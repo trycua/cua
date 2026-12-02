@@ -240,6 +240,39 @@ class RunnerPolicyTest(unittest.TestCase):
         out = runner.run("raw.x11.XGrabServer(raw.dpy)", Path("/nonexistent"))
         self.assertIn("BG4", out["lint_text"])
 
+    def test_runner_bounds_the_atspi_timeouts_before_the_script_runs(self):
+        # a fresh runner sees every app as just started, so one hung app would stall each script's first walk
+        # for libatspi's 15 s startup wait (#7529)
+        from types import SimpleNamespace
+
+        atspi = mock.Mock()
+        seen: list[bool] = []
+
+        def windows() -> list:
+            seen.append(atspi.set_timeout.called)
+            return []
+
+        state = SimpleNamespace(
+            image_dir=None,
+            runtime_blocked=[],
+            runtime_warned=[],
+            driver_calls=[],
+            raw_actions={},
+            images=[],
+        )
+        fake = SimpleNamespace(
+            Atspi=atspi,
+            STATE=state,
+            Blocked=RuntimeError,
+            make=lambda: SimpleNamespace(windows=windows),
+            Watch=lambda: SimpleNamespace(start=lambda: SimpleNamespace(finish=lambda: {})),
+        )
+        with mock.patch.dict(sys.modules, {"raw": fake}):
+            out = runner.run("return raw.windows()", Path("/nonexistent"))
+        self.assertTrue(out["ok"], out)
+        atspi.set_timeout.assert_called_once_with(800, 800)
+        self.assertEqual(seen, [True])
+
 
 class TrialSettingsTest(unittest.TestCase):
     """raw_mcp reads the harness's per-trial file; a missing file is the safe default."""

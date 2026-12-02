@@ -348,6 +348,8 @@ fi
         self.assertIn('index("no-release") != null', workflow)
         self.assertIn('"$HEAD_REF" == release-please--branches--*', workflow)
         self.assertIn("labeled, unlabeled", workflow)
+        self.assertIn('--head-ref "$HEAD_REF"', workflow)
+        self.assertIn('--changed-path "$CHANGED_PATH"', workflow)
 
     def test_agent_and_human_guidance_explain_the_release_title_contract(self) -> None:
         """The release-title contract must be documented, and reachable from AGENTS.md.
@@ -1234,8 +1236,10 @@ fi
         telemetry = self.read("libs/cua-driver/rust/crates/cua-driver/src/telemetry.rs")
 
         self.assertNotIn("telemetry::ensure_first_run_registration();", main)
-        self.assertGreaterEqual(main.count("telemetry::run_lifecycle_worker_if_requested()"), 2)
-        self.assertGreaterEqual(main.count("telemetry::spawn_first_run_registration_worker()"), 3)
+        # One shared main: the lifecycle worker check, and registration in
+        # both the finite-command wrapper and the command dispatch.
+        self.assertGreaterEqual(main.count("telemetry::run_lifecycle_worker_if_requested()"), 1)
+        self.assertGreaterEqual(main.count("telemetry::spawn_first_run_registration_worker()"), 2)
         self.assertIn("CUA_DRIVER_LIFECYCLE_TELEMETRY_WORKER", telemetry)
         self.assertIn(".stdin(Stdio::null())", telemetry)
         self.assertIn(".stdout(Stdio::null())", telemetry)

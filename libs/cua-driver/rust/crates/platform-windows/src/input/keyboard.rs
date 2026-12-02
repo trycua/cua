@@ -22,7 +22,7 @@ use anyhow::{bail, Result};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, TRUE, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -41,17 +41,21 @@ use cua_driver_core::type_pacing;
 
 // ── XAML / UWP host detection ────────────────────────────────────────────────
 //
-// Two routing signals, OR'd:
+// Three routing signals, OR'd:
 //   1. Top-level window class name matches a known XAML host class.
-//   2. Owning process .exe basename matches a known XAML-hosted .exe.
+//   2. Owning process .exe basename matches an unambiguous XAML-hosted .exe.
+//   3. An ambiguous basename (see `AMBIGUOUS_XAML_HOST_EXES`) matches AND
+//      independent evidence supports XAML (packaged image path, or a descendant
+//      XAML host class).
 //
-// The EXE-basename signal is the more reliable of the two: cross-session
-// `GetClassNameW` can return nothing, and modern apps like Win 11 Notepad
-// keep the legacy `"Notepad"` window class even though they render XAML
-// underneath. Diagnostic data captured by `tools::DebugWindowInfoTool`
-// (see CUA-543) confirms `notepad.exe` is the reliable signal for modern
-// Notepad; class name is not.
+// Cross-session `GetClassNameW` can return nothing, and both Notepads keep the
+// legacy `Notepad` class, so the class check alone misses modern Notepad. The
+// basename alone is wrong too: Windows 10's `C:\Windows\System32\notepad.exe`
+// is classic Win32, while Windows 11 runs a XAML Notepad of the same name from
+// `...\WindowsApps\`.
 
+/// Window classes that identify a XAML / WinUI3 / UWP host. Matched against the
+/// top-level class first, then (for ambiguous basenames) against descendants.
 const XAML_HOST_CLASSES: &[&str] = &[
     "ApplicationFrameWindow",
     "WinUIDesktopWin32WindowClass",
@@ -59,13 +63,21 @@ const XAML_HOST_CLASSES: &[&str] = &[
     "Microsoft.UI.Content.DesktopChildSiteBridge",
 ];
 
+/// Exe basenames that are XAML hosts on their own: only a UWP/packaged host
+/// process ever owns a window under these names.
 const XAML_HOST_EXES: &[&str] = &[
-    "notepad.exe",              // Win 11 modern Notepad (UWP-packaged)
     "calculatorapp.exe",        // UWP Calculator
     "calc.exe",                 // some Win 11 builds expose the stub directly
     "applicationframehost.exe", // generic UWP frame host
     "photos.exe",               // UWP Photos
     "systemsettings.exe",       // modern Settings
+];
+
+/// Exe basenames that exist BOTH as a classic Win32 app and as a XAML host
+/// depending on the OS version / packaging, so the basename alone must never
+/// decide the routing. Corroborated by `exe_path_routes_as_xaml`.
+const AMBIGUOUS_XAML_HOST_EXES: &[&str] = &[
+    "notepad.exe", // Win 10 classic Win32 Notepad vs Win 11 WinUI3 Notepad (MSIX)
 ];
 
 fn class_name(hwnd: HWND) -> Option<String> {
@@ -78,7 +90,9 @@ fn class_name(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn owning_exe_basename(hwnd: HWND) -> Option<String> {
+/// Full image path of the process owning `hwnd`. `None` when the process can't
+/// be queried (protected process, dead window, cross-session refusal).
+fn owning_exe_path(hwnd: HWND) -> Option<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
@@ -105,13 +119,88 @@ fn owning_exe_basename(hwnd: HWND) -> Option<String> {
     if result.is_err() || len == 0 {
         return None;
     }
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    let name = path
-        .rsplit(['\\', '/'])
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Lowercased basename of an image path (`C:\Windows\System32\Notepad.EXE` ->
+/// `notepad.exe`).
+fn exe_basename_of(path: &str) -> String {
+    path.rsplit(['\\', '/'])
         .next()
-        .unwrap_or(&path)
-        .to_ascii_lowercase();
-    Some(name)
+        .unwrap_or(path)
+        .to_ascii_lowercase()
+}
+
+fn owning_exe_basename(hwnd: HWND) -> Option<String> {
+    owning_exe_path(hwnd).map(|p| exe_basename_of(&p))
+}
+
+/// `true` when `path` is a packaged (MSIX / Store) payload. Windows 11's modern
+/// Notepad, Calculator, Photos and Settings all run from `...\WindowsApps\...`,
+/// while the classic Win32 apps with the same names live in `C:\Windows\System32`.
+pub fn is_packaged_exe_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("\\windowsapps\\") || lower.contains("/windowsapps/")
+}
+
+/// `true` when `cls` is one of the XAML host window classes.
+pub fn is_xaml_host_class(cls: &str) -> bool {
+    XAML_HOST_CLASSES.contains(&cls)
+}
+
+/// `true` when this exe basename identifies a XAML host on its own. Comparison
+/// is case-insensitive so callers can pass a raw image name.
+fn exe_basename_is_xaml_host(basename: &str) -> bool {
+    XAML_HOST_EXES.contains(&basename.to_ascii_lowercase().as_str())
+}
+
+/// `true` when this exe basename is XAML-hosted only on some installs and
+/// therefore needs corroboration (`exe_path_routes_as_xaml`).
+fn exe_basename_is_ambiguous_xaml_host(basename: &str) -> bool {
+    AMBIGUOUS_XAML_HOST_EXES.contains(&basename.to_ascii_lowercase().as_str())
+}
+
+/// `true` when a descendant window of `hwnd` carries a XAML host class. WinUI3
+/// desktop apps keep a plain Win32 top-level frame and host their XAML tree in a
+/// child HWND (`Microsoft.UI.Content.DesktopChildSiteBridge`), so the top-level
+/// class check alone cannot see them.
+pub fn has_xaml_descendant_window(hwnd: u64) -> bool {
+    let parent = HWND(hwnd as *mut _);
+    if parent.0.is_null() {
+        return false;
+    }
+
+    unsafe extern "system" fn find_xaml_class(child: HWND, lparam: LPARAM) -> BOOL {
+        let found = &mut *(lparam.0 as *mut bool);
+        if let Some(cls) = class_name(child) {
+            if is_xaml_host_class(&cls) {
+                *found = true;
+                return FALSE; // stop the walk: one hit is enough
+            }
+        }
+        TRUE
+    }
+
+    let mut found = false;
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(parent),
+            Some(find_xaml_class),
+            LPARAM(&mut found as *mut bool as isize),
+        );
+    }
+    found
+}
+
+/// `true` when a process with image `path` should take the XAML route. An
+/// unambiguous basename decides alone; an ambiguous one also needs a packaged
+/// (MSIX) image path or a XAML host class below the window, which
+/// `has_xaml_descendant` reports and is only asked for when needed.
+pub fn exe_path_routes_as_xaml(path: &str, has_xaml_descendant: impl FnOnce() -> bool) -> bool {
+    let exe = exe_basename_of(path);
+    exe_basename_is_xaml_host(&exe)
+        || (exe_basename_is_ambiguous_xaml_host(&exe)
+            && (is_packaged_exe_path(path) || has_xaml_descendant()))
 }
 
 /// Names a window as `<title> (<process>)` so a refusal says which foreign
@@ -140,17 +229,16 @@ fn foreign_foreground_error(actual: HWND, detail: &str) -> anyhow::Error {
 /// mechanism). See module docs + CUA-543 for the routing rationale.
 pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
     let h = HWND(hwnd as *mut _);
-    if let Some(cls) = class_name(h) {
-        if XAML_HOST_CLASSES.iter().any(|known| cls == *known) {
-            return true;
-        }
+    if class_name(h)
+        .as_deref()
+        .map(is_xaml_host_class)
+        .unwrap_or(false)
+    {
+        return true;
     }
-    if let Some(exe) = owning_exe_basename(h) {
-        if XAML_HOST_EXES.iter().any(|known| exe == *known) {
-            return true;
-        }
-    }
-    false
+    owning_exe_path(h)
+        .map(|path| exe_path_routes_as_xaml(&path, || has_xaml_descendant_window(hwnd)))
+        .unwrap_or(false)
 }
 
 const KEY_DELAY_MS: u64 = 4;
@@ -335,7 +423,10 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     // Resolve focused-child once at entry — re-querying per-character would
     // race with text-insertion side effects on the focus.
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
+    post_text_messages(h, text, inter_char_ms)
+}
 
+fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
     let units = text_units(text);
     let batched = type_pacing::is_batched(inter_char_ms);
     // Batched: up to BATCH_UNITS posts, then one pump barrier, so the target
@@ -456,9 +547,23 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
     // the renderer; mirror the WM_CHAR path and retarget to that child when
     // the target thread exposes one.
     let target = focused_descendant(hwnd_win).unwrap_or(hwnd_win);
+    post_key_messages(target, key, modifiers)
+}
+
+/// Post to an already admitted native control, without retargeting to a
+/// focused descendant. Element-addressed background keys must not fall back
+/// to the frame's previously focused (possibly different) control.
+pub fn post_key_to_hwnd(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        anyhow::bail!(msg);
+    }
+    post_key_messages(HWND(hwnd as *mut _), key, modifiers)
+}
+
+fn post_key_messages(target: HWND, key: &str, modifiers: &[&str]) -> Result<()> {
     let (vk, scan) = match resolve_press(target, key, modifiers)? {
         Press::Key { vk, scan } => (vk, scan),
-        Press::Text(ch) => return post_type_text(hwnd, &ch.to_string()),
+        Press::Text(ch) => return post_text_messages(target, &ch.to_string(), 0),
     };
     let has_alt = modifiers.iter().any(|m| *m == "alt" || *m == "menu");
 
@@ -1618,6 +1723,108 @@ fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
         }
     };
     Ok(vk)
+}
+
+#[cfg(test)]
+mod xaml_host_detection_tests {
+    use super::*;
+
+    #[test]
+    fn notepad_basename_is_ambiguous_not_sufficient() {
+        // Windows 10's System32 notepad.exe is a classic Win32 app; Windows 11's
+        // packaged notepad.exe is WinUI3. Same basename, so it must never be a
+        // sufficient signal on its own.
+        assert!(exe_basename_is_ambiguous_xaml_host("notepad.exe"));
+        assert!(exe_basename_is_ambiguous_xaml_host("NOTEPAD.EXE"));
+        assert!(!exe_basename_is_xaml_host("notepad.exe"));
+    }
+
+    #[test]
+    fn unambiguous_uwp_basenames_still_decide_alone() {
+        for exe in [
+            "calculatorapp.exe",
+            "calc.exe",
+            "applicationframehost.exe",
+            "photos.exe",
+            "systemsettings.exe",
+        ] {
+            assert!(exe_basename_is_xaml_host(exe), "{exe}");
+            assert!(!exe_basename_is_ambiguous_xaml_host(exe), "{exe}");
+        }
+        assert!(!exe_basename_is_xaml_host("mspaint.exe"));
+        assert!(!exe_basename_is_ambiguous_xaml_host("mspaint.exe"));
+    }
+
+    #[test]
+    fn packaged_paths_are_detected_case_insensitively() {
+        assert!(is_packaged_exe_path(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\notepad.exe"
+        ));
+        assert!(is_packaged_exe_path(
+            r"c:\program files\windowsapps\microsoft.windowscalculator_11.0_x64__8wekyb3d8bbwe\calculatorapp.exe"
+        ));
+        assert!(!is_packaged_exe_path(r"C:\Windows\System32\notepad.exe"));
+        assert!(!is_packaged_exe_path(
+            r"C:\Program Files\Notepad++\notepad++.exe"
+        ));
+    }
+
+    #[test]
+    fn basename_extraction_handles_both_separators_and_case() {
+        assert_eq!(
+            exe_basename_of(r"C:\Windows\System32\Notepad.EXE"),
+            "notepad.exe"
+        );
+        assert_eq!(
+            exe_basename_of("C:/Windows/System32/notepad.exe"),
+            "notepad.exe"
+        );
+        assert_eq!(exe_basename_of("notepad.exe"), "notepad.exe");
+    }
+
+    #[test]
+    fn xaml_host_classes_match_the_documented_set() {
+        for cls in [
+            "ApplicationFrameWindow",
+            "WinUIDesktopWin32WindowClass",
+            "Windows.UI.Core.CoreWindow",
+            "Microsoft.UI.Content.DesktopChildSiteBridge",
+        ] {
+            assert!(is_xaml_host_class(cls), "{cls}");
+        }
+        // Classic Win32 top-level classes / child controls must NOT match.
+        for cls in [
+            "Notepad",
+            "Edit",
+            "msctls_statusbar32",
+            "MSPaintApp",
+            "Shell_TrayWnd",
+        ] {
+            assert!(!is_xaml_host_class(cls), "{cls}");
+        }
+    }
+
+    #[test]
+    fn notepad_routes_as_xaml_only_with_corroboration() {
+        let classic = r"C:\Windows\System32\notepad.exe";
+        let packaged = r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe";
+        assert!(!exe_path_routes_as_xaml(classic, || false));
+        assert!(exe_path_routes_as_xaml(classic, || true));
+        assert!(exe_path_routes_as_xaml(packaged, || false));
+        assert!(exe_path_routes_as_xaml(
+            r"C:\Windows\SystemApps\SystemSettings.exe",
+            || false
+        ));
+        assert!(!exe_path_routes_as_xaml(
+            r"C:\Windows\System32\mspaint.exe",
+            || true
+        ));
+    }
+
+    #[test]
+    fn null_hwnd_has_no_xaml_descendant() {
+        assert!(!has_xaml_descendant_window(0));
+    }
 }
 
 #[cfg(test)]

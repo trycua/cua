@@ -756,6 +756,16 @@ pub fn gather_background_facts(
         target.is_some() && focused_window_id.is_some_and(|focused| focused.is(window_id)),
     );
 
+    let screen_locked = crate::session::screen_locked();
+    let locked_on_screen_siblings = if screen_locked {
+        locked_on_screen_siblings(
+            window_id,
+            crate::windows::pid_on_screen_windows_any_layer(pid),
+        )
+    } else {
+        None
+    };
+
     BackgroundTargetFacts {
         window_server,
         ax_window_present: target.is_some(),
@@ -763,8 +773,30 @@ pub fn gather_background_facts(
         app_hidden,
         competing_keyboard_destinations,
         element: element.unwrap_or(ElementAncestry::NotAddressed),
-        screen_locked: crate::session::screen_locked(),
+        screen_locked,
+        locked_on_screen_siblings,
     }
+}
+
+/// The pid's on-screen windows other than the target, on every layer and of
+/// any size, from
+/// WindowServer alone; `None` when the target itself is not among them. A
+/// floating panel or other raised surface can be the key window, and under a
+/// lock nothing tells which surfaces can take keys, so each one counts.
+pub(crate) fn locked_on_screen_siblings(
+    window_id: u32,
+    on_screen: impl IntoIterator<Item = crate::windows::WindowInfo>,
+) -> Option<usize> {
+    let mut target_on_screen = false;
+    let mut siblings = 0;
+    for window in on_screen {
+        if window.window_id == window_id {
+            target_on_screen = true;
+        } else {
+            siblings += 1;
+        }
+    }
+    target_on_screen.then_some(siblings)
 }
 
 #[cfg(test)]
@@ -789,6 +821,41 @@ mod tests {
 
     fn resolve(tree: &[FakeNode], start: usize) -> Option<u32> {
         ids(tree, start).map(|window| window.root)
+    }
+
+    #[test]
+    fn locked_siblings_count_every_window_beside_an_on_screen_target() {
+        use crate::windows::{WindowBounds, WindowInfo};
+        let window = |window_id, layer, size| WindowInfo {
+            window_id,
+            pid: 42,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: size,
+                height: size,
+            },
+            layer,
+            z_index: None,
+            is_on_screen: true,
+            current_space_id: None,
+            on_current_space: None,
+            space_ids: None,
+        };
+        let sole = [window(7, 0, 400.0)];
+        assert_eq!(super::locked_on_screen_siblings(7, sole.clone()), Some(0));
+        let mut tiny = sole.to_vec();
+        tiny.push(window(9, 0, 1.0));
+        assert_eq!(super::locked_on_screen_siblings(7, tiny), Some(1));
+        let mut panel = sole.to_vec();
+        panel.push(window(8, 3, 400.0));
+        assert_eq!(super::locked_on_screen_siblings(7, panel), Some(1));
+        let mut two = sole.to_vec();
+        two.push(window(10, 0, 400.0));
+        assert_eq!(super::locked_on_screen_siblings(7, two), Some(1));
+        assert_eq!(super::locked_on_screen_siblings(11, sole), None);
     }
 
     #[test]

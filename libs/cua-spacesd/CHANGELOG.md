@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.18.0...cua-spacesd-v0.18.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **relay:** retry Spaces API connect errors, keep warm connections (CUA-4952) ([#9050](https://github.com/trycua/cua/issues/9050)) ([0775213](https://github.com/trycua/cua/commit/0775213ef22aa0d6bed3d01e5bbaeaa814cf1239))
+
 ## [0.18.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.17.7...cua-spacesd-v0.18.0) (2026-11-26)
 
 

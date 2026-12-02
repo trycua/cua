@@ -106,8 +106,14 @@ pub fn conforming_error_envelope(structured: Value) -> Value {
 /// The success variant is kept exactly as generated — still closed, so success
 /// payloads stay strictly checked — and the refusal envelope joins it as a
 /// sibling variant.
+///
+/// Integer window-id properties also accept the decimal string the MCP
+/// boundary emits for ids a JSON double cannot hold; see [`crate::window_id`].
 pub fn advertised_output_schema(success: Value) -> Value {
-    serde_json::json!({ "type": "object", "anyOf": [success, refusal_envelope_schema()] })
+    let mut schema =
+        serde_json::json!({ "type": "object", "anyOf": [success, refusal_envelope_schema()] });
+    crate::window_id::accept_decimal_window_ids(&mut schema);
+    schema
 }
 
 pub(crate) fn output_schema_with_additional_properties<T: JsonSchema>(

@@ -243,10 +243,10 @@ jobs:
         run: |
           cargo test -p platform-linux --lib spare_keycode_restore_tests \
             --locked -- --ignored --nocapture
-      - name: Run X11 Caps Lock typing regressions
+      - name: Run X11 typing modifier-state regressions
         working-directory: libs/cua-driver/rust
         run: |
-          cargo test -p platform-linux --lib caps_lock_tests \
+          cargo test -p platform-linux --lib xtest_typing_modifier_tests \
             --locked -- --ignored --nocapture
       - name: Run X11 overlay click-through regression
         working-directory: libs/cua-driver/rust

@@ -229,9 +229,20 @@ Chrome and every session for that Chrome shares it: a second session, or a new
 session after the previous one ended, attaches without another prompt. Each
 session still needs its own `browser_prepare` approval from the driver, and
 only sees the targets it bound. The shared connection closes after 30 minutes
-without a session, 8 hours after the prompt that opened it, when the daemon
-restarts, on `cua-driver revoke --all`, or when the driver turns remote
-debugging back off; the next session after that prompts once again.
+without a session (default), 8 hours after the prompt that opened it
+(default), when the daemon restarts, on `cua-driver revoke --all`, or when the
+driver turns remote debugging back off; the next session after that prompts
+once again.
+
+Both bounds are configurable per host for long-lived approved sessions: set
+`CUA_DRIVER_BROWSER_GRANT_IDLE_TTL_SECS` / `CUA_DRIVER_BROWSER_GRANT_ABSOLUTE_TTL_SECS`
+(whole seconds, `0` and unparsable values keep the default), or put
+`browser_grant_idle_ttl_secs` / `browser_grant_absolute_ttl_secs` in
+`~/.cua-driver/config.json`. The environment variable wins over the config
+file, and a grant keeps the bounds in force when the driver approved it.
+Raising them does not stop Chrome from prompting again after the browser
+restarting or remote debugging being turned off, and it keeps the debugging
+port open longer.
 
 Chrome approves one connection per prompt and holds that connection until the
 prompt is answered. The driver presses the exact **Allow** itself when it can

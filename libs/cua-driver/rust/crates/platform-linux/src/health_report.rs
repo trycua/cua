@@ -247,7 +247,8 @@ async fn check_screen_capture_capability() -> CheckEntry {
     let root = tokio::task::spawn_blocking(probe_x11_root_read)
         .await
         .unwrap_or(X11RootRead::Unreachable);
-    if let Some(entry) = x11_capture_entry(root, gamescope_session()) {
+    let gamescope = gamescope_route_applies(gamescope_session(), crate::desktop::desktop());
+    if let Some(entry) = x11_capture_entry(root, gamescope) {
         return entry;
     }
     let hint = if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
@@ -292,10 +293,15 @@ fn wayland_first_tier(
     desktop: crate::desktop::Desktop,
     kwin: &KwinSwitch,
 ) -> Option<CheckEntry> {
-    // The nested cua-compositor may inherit gamescope's variable; its
-    // display routes skip gamescope.
-    let injected = desktop.compositor() == Some(crate::desktop::Compositor::Injected);
-    gamescope_wayland_entry(gamescope && !injected).or_else(|| kwin_capture_first(kwin))
+    gamescope_wayland_entry(gamescope_route_applies(gamescope, desktop))
+        .or_else(|| kwin_capture_first(kwin))
+}
+
+/// Whether the display routes try gamescope's capture: under gamescope, on
+/// any desktop but the nested cua-compositor, which may inherit gamescope's
+/// variable but captures its own desktop.
+fn gamescope_route_applies(gamescope: bool, desktop: crate::desktop::Desktop) -> bool {
+    gamescope && desktop.compositor() != Some(crate::desktop::Compositor::Injected)
 }
 
 /// The native Wayland verdict under gamescope, whose socket offers no
@@ -892,6 +898,30 @@ mod tests {
             entry.message
         );
         assert!(gamescope_wayland_entry(false).is_none());
+    }
+
+    #[test]
+    fn the_doctor_names_gamescope_exactly_where_the_display_routes_try_it() {
+        use crate::desktop::{Compositor, Desktop};
+        let mut desktops = vec![Desktop::X11];
+        for compositor in [
+            Compositor::Injected,
+            Compositor::Hyprland,
+            Compositor::Niri,
+            Compositor::Other,
+        ] {
+            desktops.extend([Desktop::XWayland(compositor), Desktop::Wayland(compositor)]);
+        }
+        for desktop in desktops {
+            let routed = crate::routes::display_routes(desktop)
+                .contains(&crate::routes::DisplayRoute::Gamescope);
+            assert_eq!(
+                gamescope_route_applies(true, desktop),
+                routed,
+                "{desktop:?}"
+            );
+            assert!(!gamescope_route_applies(false, desktop), "{desktop:?}");
+        }
     }
 
     #[test]

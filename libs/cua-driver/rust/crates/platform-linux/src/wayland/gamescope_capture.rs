@@ -267,6 +267,11 @@ fn connect_by(socket: &Path, deadline: Instant) -> Result<std::os::unix::net::Un
     // SAFETY: `fd` is a new socket this function owns.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     loop {
+        // Every attempt, the first and each retry, starts before the deadline.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("gamescope accepted no connection in time");
+        }
         // SAFETY: `address` is a filled sockaddr_un of the size passed.
         let connected = unsafe {
             libc::connect(
@@ -283,10 +288,9 @@ fn connect_by(socket: &Path, deadline: Instant) -> Result<std::os::unix::net::Un
             Some(libc::EINTR) => {}
             // A full backlog: Linux answers a non-blocking AF_UNIX connect
             // with EAGAIN and nothing to poll for, so try again shortly.
-            Some(libc::EAGAIN) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+            Some(libc::EAGAIN) => {
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
             }
-            Some(libc::EAGAIN) => bail!("gamescope accepted no connection in time"),
             _ => return Err(error).context("connect"),
         }
     }
@@ -619,32 +623,42 @@ mod tests {
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
 
-    #[test]
-    fn a_full_backlog_fails_by_the_deadline() {
-        use std::os::unix::ffi::OsStrExt as _;
+    /// A listener that admits one pending connection (`listen(fd, 0)`).
+    fn backlog_of_one() -> (tempfile::TempDir, PathBuf, UnixListener) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("gamescope-0");
         let listener = UnixListener::bind(&socket).unwrap();
         // SAFETY: listen(2) on the bound listener's own descriptor.
         assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        listener.set_nonblocking(true).unwrap();
+        (dir, socket, listener)
+    }
+
+    /// `connect_by(socket, deadline)` on another thread, failing the test
+    /// instead of hanging it if the connect blocks.
+    fn connect_bounded(socket: &Path, deadline: Instant) -> Result<std::os::unix::net::UnixStream> {
+        let socket = socket.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(connect_by(&socket, deadline));
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("connect_by blocked past its deadline")
+    }
+
+    #[test]
+    fn a_full_backlog_fails_by_the_deadline() {
+        let (_dir, socket, _listener) = backlog_of_one();
         // Fill the backlog with connections nobody accepts.
         let mut pending = Vec::new();
-        loop {
-            match connect_by(&socket, Instant::now()) {
-                Ok(stream) => pending.push(stream),
-                Err(error) => {
-                    assert_eq!(
-                        error.to_string(),
-                        "gamescope accepted no connection in time"
-                    );
-                    break;
-                }
-            }
+        while let Ok(stream) = connect_bounded(&socket, Instant::now() + Duration::from_millis(50))
+        {
+            pending.push(stream);
             assert!(pending.len() < 1024, "the backlog never filled");
         }
-        assert!(socket.as_os_str().as_bytes().len() < 108);
+        assert!(!pending.is_empty());
         let started = Instant::now();
-        let error = connect_by(&socket, started + Duration::from_millis(200)).unwrap_err();
+        let error = connect_bounded(&socket, started + Duration::from_millis(200)).unwrap_err();
         let elapsed = started.elapsed();
         assert_eq!(
             error.to_string(),
@@ -653,6 +667,20 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(1),
             "{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn no_connection_is_made_once_the_deadline_has_passed() {
+        let (_dir, socket, listener) = backlog_of_one();
+        let error = connect_bounded(&socket, Instant::now()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "gamescope accepted no connection in time"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 

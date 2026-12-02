@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.49](https://github.com/trycua/cua/compare/cua-spaces-v0.41.48...cua-spaces-v0.41.49) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** patch node-tar and ws CVEs ([#9094](https://github.com/trycua/cua/issues/9094)) ([6dbad6a](https://github.com/trycua/cua/commit/6dbad6affa498d9408eceb1a33bb56f99742a7b2))
+
 ## [0.41.48](https://github.com/trycua/cua/compare/cua-spaces-v0.41.47...cua-spaces-v0.41.48) (2026-12-02)
 
 

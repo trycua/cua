@@ -56,7 +56,7 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "set_value".into(),
-        description: "Set an element's value by `element_token`. A popup button / select dropdown: selects the menu item whose title or value matches `value` (case-insensitive). Safari `<select>` is set through the DOM; AppKit and Chromium popups list items only while open, so the menu is opened, the item pressed and the menu closed again (in the background the user's front window keeps key focus). An unknown value lists the options. Native non-secure single-line text fields: select the whole value, type its replacement and end editing. Other elements: write AXValue (sliders, steppers, date pickers, search and secure fields). `committed` distinguishes an ended typed edit with the value in place from `not_committed` or an AX-only `unproven` readback. Committed does not mean saved to disk.\n\
+        description: "Set an element's value by `element_token`. A popup button / select dropdown: selects the menu item whose title or value matches `value` (case-insensitive). Safari `<select>` is set through the DOM; AppKit and Chromium popups list items only while open, so the menu is opened, the item pressed and the menu closed again (in the background the user's front window keeps key focus). An unknown value lists the options. A native app's own non-secure single-line text fields: select the whole value, type its replacement and end editing. Other elements: write AXValue (sliders, steppers, date pickers, search and secure fields, and any browser or web field, sent no keys). `committed` distinguishes an ended typed edit with the value in place from `not_committed` or an AX-only `unproven` readback. Committed does not mean saved to disk.\n\
             \n\
             A LibreOffice Calc cell ignores AXValue writes, so set_value on a cell goes to it through the Name Box with keys posted to its window (Cmd+Shift+F5, the address, Return), types the value and Return (an empty value clears the cell), and reads the cell back into cell_value; the app stays in the background. On the Name Box itself the value is a cell address to go to. A value with Tab or Return is refused: one cell takes one entry.\n\
             \n\
@@ -242,11 +242,13 @@ impl Tool for SetValueTool {
         // the renderer never observes it. Reuse type_text's bounded ancestor
         // check so native browser chrome stays trusted but rendered content is
         // always reported as unverified.
-        let ax_echo_surface = super::type_text::target_in_web_area(
+        let web_area = super::type_text::classify_target_web_area(
             pid,
             Some((element_ptr, Some(element_index))),
             Some(window_id),
         );
+        let ax_echo_surface = super::type_text::web_readback_is_untrusted(web_area);
+        let host = text_field_host(super::type_text::is_browser_pid(pid), web_area);
         // WebKit (not Chromium or Electron) web content: a field that ignores
         // the write may take it once focused.
         let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
@@ -257,6 +259,7 @@ impl Tool for SetValueTool {
             element_guard.clone(),
             &value,
             ax_echo_surface,
+            host,
         )
         .await
         {
@@ -666,7 +669,7 @@ fn file_name_needs_rename(pid: i32, window_id: u32, reason: &str) -> ToolResult 
     }))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum WritePlan {
     ValueOnly,
     ValueThenConfirm,
@@ -674,6 +677,57 @@ enum WritePlan {
     Retype(&'static str),
     Blocked(String),
     Unprovable(String),
+}
+
+/// Where a field lives, for the keystroke commit plans. Only a native app's
+/// own field (AppKit, including SwiftUI's AppKit-backed fields) is retyped or
+/// sent an end-of-edit key; this is the one commit path for text fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextFieldHost {
+    /// Proven outside any web content: the ancestor walk reached the window
+    /// without passing an `AXWebArea`.
+    NativeApp,
+    /// Any field of a web browser, its address bar included. The address bar
+    /// sits outside the web area, so the walk alone would call it native, and
+    /// typing there opens the suggestion list that Tab or Return can accept.
+    Browser,
+    /// Web content, or a field whose walk did not prove it is outside it.
+    NotProvenNative,
+}
+
+fn text_field_host(
+    browser: bool,
+    web_area: super::type_text::WebAreaClassification,
+) -> TextFieldHost {
+    if browser {
+        TextFieldHost::Browser
+    } else if web_area == super::type_text::WebAreaClassification::NonWebContent {
+        TextFieldHost::NativeApp
+    } else {
+        TextFieldHost::NotProvenNative
+    }
+}
+
+/// Keep keystroke plans to a native app's own fields. Anywhere else the
+/// value is written through `AXValue` alone, no key is sent, and the commit
+/// is reported unproven.
+fn keystrokes_for_host(plan: WritePlan, host: TextFieldHost) -> WritePlan {
+    if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
+        return plan;
+    }
+    match host {
+        TextFieldHost::NativeApp => plan,
+        TextFieldHost::Browser => WritePlan::Unprovable(
+            "a browser's own field is written through AXValue alone, because typed keys or an \
+             end-of-edit key there can open and accept a suggestion"
+                .to_owned(),
+        ),
+        TextFieldHost::NotProvenNative => WritePlan::Unprovable(
+            "the field was not proven to sit outside web content, so it is written through \
+             AXValue alone"
+                .to_owned(),
+        ),
+    }
 }
 
 const COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -721,6 +775,7 @@ async fn resolve_write_plan(
     element_guard: crate::ax::snapshot::RetainedElement,
     value: &str,
     ax_echo_surface: bool,
+    host: TextFieldHost,
 ) -> Result<WritePlan, ToolResult> {
     let element_ptr = element_guard.as_ptr();
     if ax_echo_surface {
@@ -744,7 +799,7 @@ async fn resolve_write_plan(
             "the element stopped answering AX reads before the write".to_owned(),
         ));
     };
-    let plan = write_plan(&role, &subrole, &advertised, value);
+    let plan = keystrokes_for_host(write_plan(&role, &subrole, &advertised, value), host);
     if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
         return Ok(plan);
     }
@@ -2160,9 +2215,10 @@ mod tests {
     use super::{
         apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record,
         classify_write, commit_written_value, file_name_needs_rename, honest_verdict,
-        is_file_name_cell, is_get_info_name_field, judge_commit, needs_clear_first,
-        not_applied_result, refused_keystroke_plan, write_not_applied, write_plan, FieldSettle,
-        SetValueOutcome, WritePlan, FIELD_QUIET, GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
+        is_file_name_cell, is_get_info_name_field, judge_commit, keystrokes_for_host,
+        needs_clear_first, not_applied_result, refused_keystroke_plan, text_field_host,
+        write_not_applied, write_plan, FieldSettle, SetValueOutcome, TextFieldHost, WritePlan,
+        FIELD_QUIET, GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
     };
     use cua_driver_contract::ActionCommit;
     use std::time::Duration;
@@ -2487,6 +2543,55 @@ mod tests {
             commit_written_value(std::ptr::null_mut(), 0, 0, "value", false, plan);
         assert_eq!(committed, Some(ActionCommit::NotCommitted));
         assert!(detail.contains("Not committed"), "{detail}");
+    }
+
+    #[test]
+    fn only_a_native_app_field_gets_keystroke_plans() {
+        use super::super::type_text::WebAreaClassification as Area;
+        assert_eq!(
+            text_field_host(false, Area::NonWebContent),
+            TextFieldHost::NativeApp
+        );
+        assert_eq!(
+            text_field_host(true, Area::NonWebContent),
+            TextFieldHost::Browser,
+            "a browser's address bar sits outside its web area"
+        );
+        for area in [
+            Area::WebContent,
+            Area::Incomplete,
+            Area::WindowFocusUnavailable,
+        ] {
+            assert_eq!(
+                text_field_host(false, area),
+                TextFieldHost::NotProvenNative,
+                "{area:?}"
+            );
+        }
+
+        for plan in [WritePlan::Retype("tab"), WritePlan::ValueThenKey("return")] {
+            assert_eq!(
+                keystrokes_for_host(plan.clone(), TextFieldHost::NativeApp),
+                plan
+            );
+            for host in [TextFieldHost::Browser, TextFieldHost::NotProvenNative] {
+                let kept = keystrokes_for_host(plan.clone(), host);
+                assert!(
+                    matches!(kept, WritePlan::Unprovable(_)),
+                    "{host:?} must not be sent keys: {kept:?}"
+                );
+            }
+        }
+        for host in [TextFieldHost::Browser, TextFieldHost::NotProvenNative] {
+            assert_eq!(
+                keystrokes_for_host(WritePlan::ValueThenConfirm, host),
+                WritePlan::ValueThenConfirm
+            );
+            assert_eq!(
+                keystrokes_for_host(WritePlan::ValueOnly, host),
+                WritePlan::ValueOnly
+            );
+        }
     }
 
     #[test]

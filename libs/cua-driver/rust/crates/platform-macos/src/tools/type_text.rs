@@ -1204,14 +1204,14 @@ pub(super) fn target_in_web_area(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WebAreaClassification {
+pub(super) enum WebAreaClassification {
     WebContent,
     NonWebContent,
     Incomplete,
     WindowFocusUnavailable,
 }
 
-fn web_readback_is_untrusted(classification: WebAreaClassification) -> bool {
+pub(super) fn web_readback_is_untrusted(classification: WebAreaClassification) -> bool {
     matches!(
         classification,
         WebAreaClassification::WebContent | WebAreaClassification::WindowFocusUnavailable
@@ -1222,7 +1222,7 @@ fn electron_background_ax_ancestry_is_unsafe(classification: WebAreaClassificati
     !matches!(classification, WebAreaClassification::NonWebContent)
 }
 
-fn classify_target_web_area(
+pub(super) fn classify_target_web_area(
     pid: i32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
     window_id: Option<u32>,

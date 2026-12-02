@@ -679,6 +679,9 @@ unsafe fn screenshot_via_dxgi_duplication(
         right: window.left + window.width,
         bottom: window.top + window.height,
     };
+    if !covers_its_monitor(hwnd, window_rect) {
+        return None;
+    }
     let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |overlay| {
         let overlay = overlay.map(|hwnd| HWND(*hwnd as *mut _));
         if !duplication_shows_target(hwnd, frame, overlay) {
@@ -770,6 +773,7 @@ unsafe fn duplication_shows_target(
 
     let root = GetAncestor(target, GA_ROOT);
     if !window_is_shown(root)
+        || !window_is_opaque(root)
         || window_geometry(target)
             .map(|(window, dwm)| window.cropped(dwm))
             .ok()
@@ -792,6 +796,36 @@ unsafe fn duplication_shows_target(
         }
     }
     true
+}
+
+/// True when `window_rect` covers the whole monitor nearest `hwnd`, the only
+/// shape duplication can serve, so other windows skip the overlay exclusion.
+unsafe fn covers_its_monitor(hwnd: HWND, window_rect: windows::Win32::Foundation::RECT) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+        && crate::dxgi_duplication::rect_covers(window_rect, info.rcMonitor)
+}
+
+/// False for a layered or region-shaped window: the display shows whatever
+/// lies beneath its transparent or cut-away parts.
+unsafe fn window_is_opaque(window: HWND) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, COMPLEXREGION, SIMPLEREGION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED};
+
+    let mut region = RECT::default();
+    let shaped = matches!(
+        GetWindowRgnBox(window, &mut region),
+        SIMPLEREGION | COMPLEXREGION
+    );
+    GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0 && !shaped
 }
 
 /// True when `window` is visible, not minimized and not cloaked by DWM.

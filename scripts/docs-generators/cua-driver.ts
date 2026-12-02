@@ -176,8 +176,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'screen',
     title: 'Screen tools',
-    summary: 'The desktop, screen size, cursor position and zoomed crops',
-    tools: ['get_desktop_state', 'get_screen_size', 'get_cursor_position', 'zoom'],
+    summary: 'The desktop, screen size, cursor position, zoomed crops and agent displays',
+    tools: ['get_desktop_state', 'get_screen_size', 'get_cursor_position', 'zoom', 'agent_display'],
   },
   {
     slug: 'click',
@@ -238,7 +238,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'page',
     title: 'Page tools',
     summary: 'Read and act on web pages, and prepare and navigate browsers',
-    tools: ['page', 'get_browser_state', 'browser_prepare', 'browser_navigate'],
+    tools: ['page', 'get_browser_state', 'browser_prepare', 'browser_navigate', 'browser_motion_policy'],
   },
   {
     slug: 'browser-input',
@@ -249,14 +249,14 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'sessions',
     title: 'Session tools',
-    summary: 'Start, escalate, inspect and end lifecycle sessions',
-    tools: ['start_session', 'escalate_session', 'get_session', 'list_sessions', 'get_session_state', 'end_session'],
+    summary: 'Start, inspect and end lifecycle sessions',
+    tools: ['start_session', 'get_session', 'list_sessions', 'end_session'],
   },
   {
     slug: 'agent-cursor',
     title: 'Agent cursor tools',
     summary: 'Show, animate and style the agent cursor',
-    tools: ['set_agent_cursor_enabled', 'set_agent_cursor_motion', 'set_agent_cursor_theme', 'get_agent_cursor_state'],
+    tools: ['set_agent_cursor_enabled', 'set_agent_cursor_motion', 'set_agent_cursor_theme', 'set_agent_cursor_badge', 'get_agent_cursor_state'],
   },
   {
     slug: 'recording',

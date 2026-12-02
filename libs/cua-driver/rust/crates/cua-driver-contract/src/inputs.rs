@@ -90,7 +90,7 @@ fn element_token_schema(_: &mut SchemaGenerator) -> Schema {
 
 pub const MULTI_CALL_SESSION_DESCRIPTION: &str =
     "For multi-call work, prefer a short public session label and repeat it on every call that \
-     accepts it. Omit it to use the authenticated transport's implicit lifecycle session.";
+     accepts it.";
 
 fn string_list_schema(generator: &mut SchemaGenerator) -> Schema {
     Vec::<String>::json_schema(generator)
@@ -159,10 +159,6 @@ fn cursor_theme_id_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "string", "minLength": 1, "maxLength": 200 })
 }
 
-fn escalation_detail_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({ "type": "string", "maxLength": 200 })
-}
-
 fn capture_scope_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "type": "string",
@@ -206,39 +202,6 @@ impl std::fmt::Display for CaptureScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
-#[serde(rename_all = "snake_case")]
-pub enum EscalationReason {
-    AxTreePixelMismatch,
-    BackgroundDeliveryFailed,
-    ForegroundIneffective,
-    NoWindowTarget,
-    Other,
-}
-
-impl EscalationReason {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "ax_tree_pixel_mismatch" => Some(Self::AxTreePixelMismatch),
-            "background_delivery_failed" => Some(Self::BackgroundDeliveryFailed),
-            "foreground_ineffective" => Some(Self::ForegroundIneffective),
-            "no_window_target" => Some(Self::NoWindowTarget),
-            "other" => Some(Self::Other),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::AxTreePixelMismatch => "ax_tree_pixel_mismatch",
-            Self::BackgroundDeliveryFailed => "background_delivery_failed",
-            Self::ForegroundIneffective => "foreground_ineffective",
-            Self::NoWindowTarget => "no_window_target",
-            Self::Other => "other",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 pub enum DesktopScope {
     #[serde(rename = "desktop")]
@@ -272,10 +235,10 @@ impl JsonSchema for ActionTarget {
             "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). \"primary\" is the portable desktop target.",
             "required": ["kind"],
             "properties": {
-                "kind": {"type": "string", "enum": ["window", "desktop"], "description": "window requires pid and window_id; desktop requires display_id."},
-                "pid": {"type": "integer", "minimum": 0, "description": "Process id. Required when kind is window."},
-                "window_id": {"type": "integer", "minimum": 0, "description": "Window id from list_windows. Required when kind is window."},
-                "display_id": {"type": "string", "description": "Display id. Required when kind is desktop; use \"primary\"."}
+                "kind": {"type": "string", "enum": ["window", "desktop"]},
+                "pid": {"type": "integer", "minimum": 0},
+                "window_id": {"type": "integer", "minimum": 0},
+                "display_id": {"type": "string"}
             }
         })
     }
@@ -368,39 +331,15 @@ pub struct StartSessionInput {
     /// built-in `signature_arc`. Reduced motion always wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_motion: Option<CursorMotionSelection>,
+    /// Optional initial cursor badge settings. The host applies them before the cursor is
+    /// first made visible. Omitted fields keep the session's current value; a new session
+    /// shows its label. A later `set_agent_cursor_badge` call wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_badge: Option<CursorBadgeSelection>,
 }
 
 impl ToolInput for StartSessionInput {
     const TOOL_NAME: &'static str = "start_session";
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-pub struct EscalateSessionInput {
-    /// Public label of the legacy capture-scope session to escalate.
-    pub session: String,
-    /// Why the window-scoped attempt failed and desktop capture is needed.
-    pub reason: EscalationReason,
-    /// Optional bounded diagnostic detail. Never use secrets or page content.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "escalation_detail_schema")]
-    pub detail: Option<String>,
-}
-
-impl ToolInput for EscalateSessionInput {
-    const TOOL_NAME: &'static str = "escalate_session";
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-pub struct GetSessionStateInput {
-    /// Optional public label. When omitted, inspect the caller's attached
-    /// implicit session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "string_schema")]
-    pub session: Option<String>,
-}
-
-impl ToolInput for GetSessionStateInput {
-    const TOOL_NAME: &'static str = "get_session_state";
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -602,6 +541,33 @@ impl ToolInput for SetAgentCursorThemeInput {
     const TOOL_NAME: &'static str = "set_agent_cursor_theme";
 }
 
+/// Cursor badge settings for a session, with the fields of `set_agent_cursor_badge` minus
+/// `session`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct CursorBadgeSelection {
+    /// `false` hides the session label text beneath the cursor, including its initial and
+    /// hover reveals. The cursor and its delivery and target chips still show. Omit to keep
+    /// the current value (`true` for a new session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_session_label: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct SetAgentCursorBadgeInput {
+    /// Public label of the session that owns the cursor.
+    pub session: String,
+    /// `false` hides the session label text beneath the cursor, including its initial and
+    /// hover reveals; `true` shows it again with a fresh reveal. The cursor and its delivery
+    /// and target chips still show. The session's name is unchanged.
+    pub show_session_label: bool,
+}
+
+impl ToolInput for SetAgentCursorBadgeInput {
+    const TOOL_NAME: &'static str = "set_agent_cursor_badge";
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct GetAgentCursorStateInput {
@@ -621,7 +587,7 @@ impl ToolInput for EndSessionInput {
 #[serde(deny_unknown_fields)]
 pub struct GetDesktopStateInput {
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -650,7 +616,7 @@ impl ToolInput for GetDesktopStateInput {
 #[serde(deny_unknown_fields)]
 pub struct GetScreenSizeInput {
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -664,7 +630,7 @@ impl ToolInput for GetScreenSizeInput {
 #[serde(deny_unknown_fields)]
 pub struct GetCursorPositionInput {
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -693,7 +659,7 @@ pub struct MoveCursorInput {
     #[schemars(schema_with = "desktop_scope_schema")]
     pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -721,7 +687,7 @@ pub struct SetWindowFrameInput {
     #[schemars(schema_with = "positive_number_schema")]
     pub height: f64,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -757,7 +723,7 @@ pub struct InvokeMenuInput {
     #[schemars(schema_with = "input_delivery_mode_schema")]
     pub delivery_mode: Option<InputDeliveryMode>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -787,7 +753,7 @@ pub struct LegacyClickInput {
     #[schemars(schema_with = "desktop_scope_schema")]
     pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -858,7 +824,7 @@ struct ClickWireInput {
     #[schemars(schema_with = "nonempty_string_schema")]
     capture_id: Option<String>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default)]
     #[schemars(schema_with = "string_schema")]
     session: Option<String>,
@@ -966,7 +932,7 @@ pub struct DragInput {
     #[schemars(schema_with = "desktop_scope_schema")]
     pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -1005,7 +971,7 @@ pub struct ScrollInput {
     #[schemars(schema_with = "desktop_scope_schema")]
     pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -1015,6 +981,18 @@ pub struct ScrollInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "scroll_amount_schema")]
     pub amount: Option<u64>,
+    /// `background` keeps the user's pointer and focus; `foreground` may use the real pointer.
+    /// A desktop target scrolls with the real pointer, so it refuses `background` with
+    /// `background_unavailable`; pass `foreground` there, as for a desktop click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "input_delivery_mode_schema")]
+    #[uniffi(default = None)]
+    pub delivery_mode: Option<InputDeliveryMode>,
+}
+
+impl ScrollInput {
+    pub const DESKTOP_BACKGROUND_MESSAGE: &'static str =
+        "desktop scrolls require delivery_mode:\"foreground\"; background delivery is unavailable for desktop targets";
 }
 
 impl ToolInput for ScrollInput {
@@ -1034,7 +1012,7 @@ pub struct TypeTextInput {
     #[schemars(schema_with = "desktop_scope_schema")]
     pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -1052,7 +1030,7 @@ pub struct ClipboardReadInput {
     #[serde(default)]
     pub include_text: bool,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -1078,7 +1056,7 @@ pub struct ClipboardWriteInput {
     #[schemars(schema_with = "string_schema")]
     pub file_path: Option<String>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -1101,7 +1079,7 @@ pub struct PressKeyInput {
     #[schemars(schema_with = "desktop_scope_schema")]
     pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
@@ -1133,7 +1111,7 @@ pub struct HotkeyInput {
     #[schemars(schema_with = "desktop_scope_schema")]
     pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it. Omit it to use the authenticated transport's implicit lifecycle session.
+    /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,

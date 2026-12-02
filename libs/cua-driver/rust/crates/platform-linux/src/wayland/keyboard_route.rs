@@ -8,7 +8,7 @@ use std::cell::Cell;
 
 /// A route Wayland keyboard input can go out on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyboardRoute {
+pub enum KeyboardVia {
     /// niri's own keymap, over its IPC.
     Niri,
     /// The wlroots virtual keyboard (`zwp_virtual_keyboard_v1`), directly or
@@ -20,7 +20,7 @@ pub enum KeyboardRoute {
     Compositor,
 }
 
-impl KeyboardRoute {
+impl KeyboardVia {
     /// The route as a reply names it.
     pub fn label(self) -> &'static str {
         match self {
@@ -33,11 +33,11 @@ impl KeyboardRoute {
 }
 
 std::thread_local! {
-    static LAST: Cell<Option<KeyboardRoute>> = const { Cell::new(None) };
+    static LAST: Cell<Option<KeyboardVia>> = const { Cell::new(None) };
 }
 
 /// Record that keyboard input on this thread just went out on `route`.
-pub(crate) fn note(route: KeyboardRoute) {
+pub(crate) fn note(route: KeyboardVia) {
     LAST.with(|last| last.set(Some(route)));
 }
 
@@ -46,14 +46,14 @@ pub(crate) fn note(route: KeyboardRoute) {
 /// the input.
 pub fn tracked<T>(
     body: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<(T, Option<KeyboardRoute>)> {
+) -> anyhow::Result<(T, Option<KeyboardVia>)> {
     LAST.with(|last| last.set(None));
     let value = body()?;
     Ok((value, LAST.with(Cell::take)))
 }
 
 /// The reply suffix for keys sent on `route`, e.g. `" (via libei)"`.
-pub fn via(route: Option<KeyboardRoute>) -> String {
+pub fn via(route: Option<KeyboardVia>) -> String {
     route.map_or_else(String::new, |route| format!(" (via {})", route.label()))
 }
 
@@ -64,18 +64,18 @@ mod tests {
     #[test]
     fn the_reply_names_the_last_route_the_body_used() {
         let (value, route) = tracked(|| {
-            note(KeyboardRoute::VirtualKeyboard);
-            note(KeyboardRoute::Libei);
+            note(KeyboardVia::VirtualKeyboard);
+            note(KeyboardVia::Libei);
             Ok(5)
         })
         .unwrap();
-        assert_eq!((value, route), (5, Some(KeyboardRoute::Libei)));
+        assert_eq!((value, route), (5, Some(KeyboardVia::Libei)));
         assert_eq!(via(route), " (via libei)");
     }
 
     #[test]
     fn a_route_from_an_earlier_call_is_not_reported() {
-        note(KeyboardRoute::Niri);
+        note(KeyboardVia::Niri);
         let ((), route) = tracked(|| Ok(())).unwrap();
         assert_eq!(route, None);
         assert_eq!(via(route), "");

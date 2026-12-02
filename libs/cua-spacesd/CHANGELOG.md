@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.18.1...cua-spacesd-v0.18.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **cua-driver:** declare libxkbcommon ourselves so no linker adds a 1.0 requirement ([#9139](https://github.com/trycua/cua/issues/9139)) ([ec1f848](https://github.com/trycua/cua/commit/ec1f848c85207e44ccca271a2d4394b29e54a7be))
+
 ## [0.18.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.18.0...cua-spacesd-v0.18.1) (2026-12-02)
 
 

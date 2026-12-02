@@ -90,6 +90,9 @@ impl ExistingProfileGrant {
                 pid: self.pid,
                 window_id: self.window_id,
                 browser: self.browser_product,
+                fingerprint: self.fingerprint.clone(),
+                session: self.public_session.clone(),
+                transport_session: Some(self.transport_session.clone()),
             })
     }
 

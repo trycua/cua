@@ -660,24 +660,34 @@ pub fn screenshot_window(hwnd: u64) -> Result<(String, u32, u32)> {
 /// a stale frame while the display keeps updating. Desktop Duplication reads
 /// the real display image.
 ///
-/// Returns `None` unless the window is unoccluded, covers a whole monitor, and
-/// duplication succeeds, so the caller keeps the PrintWindow / WGC / BitBlt
-/// ladder as the fallback for every other case.
+/// The monitor image is cropped to the same DWM frame the other paths return,
+/// so `bitmap_to_screen` maps its pixels. Returns `None` unless no other
+/// window covers that frame before and after the capture, the window covers
+/// exactly one monitor, and duplication succeeds, so the caller keeps the
+/// PrintWindow / WGC / BitBlt ladder for every other case.
 unsafe fn screenshot_via_dxgi_duplication(
     hwnd: HWND,
 ) -> Option<(Vec<u8>, i32, i32, FrameGeometry)> {
+    use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-    if target_is_obscured(hwnd) {
+    let (window, dwm) = window_geometry(hwnd).ok()?;
+    let frame = window.cropped(dwm);
+    if window_is_covered(hwnd, frame) {
         return None;
     }
-    let mut win_rect = RECT::default();
-    if GetWindowRect(hwnd, &mut win_rect).is_err() {
-        return None;
-    }
-    let captured = match crate::dxgi_duplication::capture_output_covered_by(win_rect) {
-        Ok(captured) => captured,
+    let window_rect = RECT {
+        left: window.left,
+        top: window.top,
+        right: window.left + window.width,
+        bottom: window.top + window.height,
+    };
+    let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
+        crate::dxgi_duplication::capture_output_covered_by(window_rect)
+            .map(|captured| (captured, ResidualCheck::Clean))
+    });
+    let captured = match captured {
+        Ok((captured, _)) => captured,
         Err(error) => {
             tracing::debug!(
                 target: "cua-driver",
@@ -686,24 +696,106 @@ unsafe fn screenshot_via_dxgi_duplication(
             return None;
         }
     };
-    let geometry = FrameGeometry::from_bounds((
+    if window_is_covered(hwnd, frame) {
+        return None;
+    }
+    let monitor = FrameGeometry::from_bounds((
         captured.desktop_rect.left,
         captured.desktop_rect.top,
         captured.desktop_rect.right,
         captured.desktop_rect.bottom,
     ))?;
+    let pixels = crop_bgra(
+        &captured.bgra,
+        captured.width,
+        captured.height,
+        monitor,
+        frame,
+    )?;
     tracing::debug!(
         target: "cua-driver",
         "screenshot: captured window via DXGI Desktop Duplication ({}x{})",
-        captured.width,
-        captured.height
+        frame.width,
+        frame.height
     );
-    Some((
-        captured.bgra,
-        captured.width as i32,
-        captured.height as i32,
-        geometry,
-    ))
+    Some((pixels, frame.width, frame.height, frame))
+}
+
+/// Cut `frame` (screen coordinates) out of a tightly packed BGRA image of
+/// `source`. `None` when the image is not `source`-sized or `frame` is not
+/// inside it.
+fn crop_bgra(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    source: FrameGeometry,
+    frame: FrameGeometry,
+) -> Option<Vec<u8>> {
+    if source.width as u32 != width
+        || source.height as u32 != height
+        || pixels.len() != width as usize * height as usize * 4
+    {
+        return None;
+    }
+    let x = usize::try_from(frame.left.checked_sub(source.left)?).ok()?;
+    let y = usize::try_from(frame.top.checked_sub(source.top)?).ok()?;
+    let frame_width = frame.width as usize;
+    let frame_height = frame.height as usize;
+    if x + frame_width > width as usize || y + frame_height > height as usize {
+        return None;
+    }
+    let stride = width as usize * 4;
+    let mut cropped = Vec::with_capacity(frame_width * frame_height * 4);
+    for row in y..y + frame_height {
+        let start = row * stride + x * 4;
+        cropped.extend_from_slice(&pixels[start..start + frame_width * 4]);
+    }
+    Some(cropped)
+}
+
+/// True when a visible window above `target` in z-order overlaps `frame`, so
+/// a display image of `frame` would show that window's pixels. Click-through
+/// layered windows (the Driver's cursor overlay among them) are not counted,
+/// matching `target_is_obscured`.
+unsafe fn window_is_covered(target: HWND, frame: FrameGeometry) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+        GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+
+    let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+    let mut above = GetWindow(GetAncestor(target, GA_ROOT), GW_HWNDPREV).ok();
+    while let Some(window) = above.filter(|window| !window.is_invalid()) {
+        above = GetWindow(window, GW_HWNDPREV).ok();
+        if !IsWindowVisible(window).as_bool()
+            || IsIconic(window).as_bool()
+            || GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & click_through == click_through
+        {
+            continue;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_ok()
+            && rect.left.max(frame.left) < rect.right.min(frame.left + frame.width)
+            && rect.top.max(frame.top) < rect.bottom.min(frame.top + frame.height)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
@@ -1160,6 +1252,43 @@ pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>
 /// the `_pub` export; the public alias is what callers use today.
 pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
     cua_driver_core::image_utils::png_dimensions(data)
+}
+
+#[cfg(test)]
+mod duplication_crop_tests {
+    use super::{crop_bgra, FrameGeometry};
+
+    fn geometry(left: i32, top: i32, right: i32, bottom: i32) -> FrameGeometry {
+        FrameGeometry::from_bounds((left, top, right, bottom)).unwrap()
+    }
+
+    #[test]
+    fn crop_keeps_the_dwm_frame_of_a_monitor_on_the_left() {
+        // A 4x3 monitor at x = -4 whose pixel bytes are its index; the frame
+        // is the 1 px inset DWM crop that bitmap_to_screen maps from.
+        let monitor = geometry(-4, 0, 0, 3);
+        let pixels: Vec<u8> = (0..12u8).flat_map(|i| [i; 4]).collect();
+        let cropped = crop_bgra(&pixels, 4, 3, monitor, geometry(-3, 1, -1, 2)).unwrap();
+        assert_eq!(cropped, [[5u8; 4], [6u8; 4]].concat());
+    }
+
+    #[test]
+    fn crop_rejects_a_frame_outside_the_monitor_or_a_mismatched_image() {
+        let monitor = geometry(0, 0, 4, 3);
+        let pixels = vec![0u8; 4 * 3 * 4];
+        assert_eq!(
+            crop_bgra(&pixels, 4, 3, monitor, geometry(-1, 0, 4, 3)),
+            None
+        );
+        assert_eq!(
+            crop_bgra(&pixels, 4, 3, monitor, geometry(0, 0, 5, 3)),
+            None
+        );
+        assert_eq!(
+            crop_bgra(&pixels, 5, 3, monitor, geometry(0, 0, 4, 3)),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

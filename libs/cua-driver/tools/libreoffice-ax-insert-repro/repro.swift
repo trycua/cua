@@ -36,6 +36,11 @@ func say(_ line: String) {
     fflush(stdout)
 }
 
+guard iterations > 0 else {
+    say("--iterations must be a positive number.")
+    exit(2)
+}
+
 guard AXIsProcessTrusted() else {
     say("This terminal has no Accessibility permission; grant it and run again.")
     exit(2)

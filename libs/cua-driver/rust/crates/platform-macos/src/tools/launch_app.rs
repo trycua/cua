@@ -504,7 +504,12 @@ impl Tool for LaunchAppTool {
                     )
                 });
                 if let Some(outcome) = &chromium_flags {
-                    if outcome["applied"] == Value::Bool(false) {
+                    if outcome["applied"].is_null() {
+                        summary.push_str(
+                            "\nCould not confirm that the Chromium background flags were \
+                             applied: the launched process's start time is unreadable.",
+                        );
+                    } else if outcome["applied"] == Value::Bool(false) {
                         summary.push_str(&format!(
                             "\nChromium background flags were not applied: {app_name} was \
                              already running (pid {pid}), and launch flags reach only a fresh \
@@ -600,22 +605,29 @@ fn now_stamp() -> crate::ax::enablement::ProcessStartStamp {
 
 /// Whether the requested Chromium background flags reached the launched
 /// process: they did not when that process started before the launch began,
-/// because the launch was handed to an app that was already running.
+/// because the launch was handed to an app that was already running, and it
+/// is unknown when that process's start time cannot be read.
 fn chromium_background_flags_outcome(
     process_started: Option<crate::ax::enablement::ProcessStartStamp>,
     launch_started: crate::ax::enablement::ProcessStartStamp,
 ) -> Value {
-    if process_started.is_some_and(|started| started < launch_started) {
-        serde_json::json!({
+    match process_started {
+        Some(started) if started < launch_started => serde_json::json!({
             "requested": true,
             "applied": false,
             "reason": "already_running",
-        })
-    } else {
-        serde_json::json!({
+        }),
+        Some(_) => serde_json::json!({
             "requested": true,
             "applied": true,
-        })
+        }),
+        // A process whose start time cannot be read gives no evidence either
+        // way, so the outcome stays unknown rather than claimed.
+        None => serde_json::json!({
+            "requested": true,
+            "applied": null,
+            "reason": "start_time_unavailable",
+        }),
     }
 }
 
@@ -1061,7 +1073,11 @@ mod tests {
         );
         assert_eq!(
             chromium_background_flags_outcome(None, (100, 6)),
-            serde_json::json!({ "requested": true, "applied": true })
+            serde_json::json!({
+                "requested": true,
+                "applied": null,
+                "reason": "start_time_unavailable",
+            })
         );
     }
 

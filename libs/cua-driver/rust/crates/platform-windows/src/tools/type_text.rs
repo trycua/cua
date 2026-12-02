@@ -816,10 +816,11 @@ fn normalize_newlines(s: &str) -> String {
     s.chars().filter(|c| *c != '\r').collect()
 }
 
-/// Decide whether a typing diff can be repaired by retyping a tail. Only a
-/// non-empty strict prefix of the requested text counts: an empty insert means
-/// the target ignores WM_CHAR (retrying cannot help), and a non-prefix insert
-/// is reordered or garbled (retyping would make it worse).
+/// Decide whether a typing diff can be repaired by retyping a tail. A field
+/// that the whole text was typed into, at the caret or over a selection, is
+/// done. Otherwise only a non-empty strict prefix of the requested text counts:
+/// an empty insert means the target ignores WM_CHAR (retrying cannot help), and
+/// a non-prefix insert is reordered or garbled (retyping would make it worse).
 fn plan_tail_retry(before: &str, after: &str, requested: &str) -> TailPlan {
     let w: Vec<char> = normalize_newlines(requested).chars().collect();
     let b: Vec<char> = normalize_newlines(before).chars().collect();
@@ -841,6 +842,11 @@ fn plan_tail_retry(before: &str, after: &str, requested: &str) -> TailPlan {
     TailPlan::Retype(w[got.len()..].iter().collect())
 }
 
+/// True when `after` is a prefix of `before`, then all of `typed`, then a
+/// suffix of `before`, with the prefix and suffix not overlapping in `before`:
+/// the text was typed at a caret or over a selection. A drop whose missing tail
+/// happens to equal the text after the caret reads the same way; it is left
+/// alone, because retyping a real selection replacement duplicates text.
 fn typed_over(before: &[char], after: &[char], typed: &[char]) -> bool {
     let p = before
         .iter()

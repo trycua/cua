@@ -106,8 +106,14 @@ pub fn conforming_error_envelope(structured: Value) -> Value {
 /// The success variant is kept exactly as generated — still closed, so success
 /// payloads stay strictly checked — and the refusal envelope joins it as a
 /// sibling variant.
+///
+/// Integer window-id properties also accept the decimal string the MCP
+/// boundary emits for ids a JSON double cannot hold; see [`crate::window_id`].
 pub fn advertised_output_schema(success: Value) -> Value {
-    serde_json::json!({ "type": "object", "anyOf": [success, refusal_envelope_schema()] })
+    let mut schema =
+        serde_json::json!({ "type": "object", "anyOf": [success, refusal_envelope_schema()] });
+    crate::window_id::accept_decimal_window_ids(&mut schema);
+    schema
 }
 
 pub(crate) fn output_schema_with_additional_properties<T: JsonSchema>(
@@ -258,6 +264,9 @@ pub struct StartSessionOutput {
     /// The `cursor_motion` this call applied, echoed as sent. Absent when the call did not set one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_motion: Option<crate::CursorMotionSelection>,
+    /// The `cursor_badge` this call applied, echoed as sent. Absent when the call did not set one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_badge: Option<crate::CursorBadgeSelection>,
 }
 
 impl ToolOutput for StartSessionOutput {}
@@ -339,6 +348,12 @@ pub struct CursorVisualOutput {
     pub preempted_count: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct CursorBadgeOutput {
+    /// Whether the badge may show the session label text.
+    pub show_session_label: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct CursorPointOutput {
     pub x: f64,
@@ -369,6 +384,14 @@ pub struct SetAgentCursorThemeOutput {
 
 impl ToolOutput for SetAgentCursorThemeOutput {}
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct SetAgentCursorBadgeOutput {
+    pub session: String,
+    pub badge: CursorBadgeOutput,
+}
+
+impl ToolOutput for SetAgentCursorBadgeOutput {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct GetAgentCursorStateOutput {
     pub session: String,
@@ -380,6 +403,9 @@ pub struct GetAgentCursorStateOutput {
     pub theme: CursorThemeOutput,
     pub visual_state: CursorVisualOutput,
     pub motion: CursorMotionOutput,
+    /// Badge settings. Absent from daemons that predate badge settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<CursorBadgeOutput>,
 }
 
 impl ToolOutput for GetAgentCursorStateOutput {}

@@ -1,4 +1,4 @@
-"""Choose one bounded candidate with mock, TypeSafe Jev, or local S1."""
+"""Choose one bounded candidate with mock, TypeSafe Jev, OpenJev, nace.ai Drex, or local S1."""
 
 from __future__ import annotations
 
@@ -103,6 +103,25 @@ def local_s1_model(
     )
 
 
+def drex_model(
+    screenshot: Path | None = None, screenshot_capture_id: str | None = None
+) -> Any:
+    """Build the Drex model; a screenshot is sent only when both flags are given."""
+    from drex_model import DrexDecisionModel, read_drex_config, validate_drex_config
+
+    config = read_drex_config()
+    validate_drex_config(config)
+    if screenshot is not None or screenshot_capture_id is not None:
+        if screenshot is None or not screenshot_capture_id:
+            raise ValueError("--screenshot and --screenshot-capture-id must be given together")
+        screenshot = screenshot.expanduser()
+        if not screenshot.is_file():
+            raise ValueError("--screenshot must be an existing local image file")
+    return DrexDecisionModel(
+        config, screenshot_path=screenshot, screenshot_capture_id=screenshot_capture_id
+    )
+
+
 def choose_request(value: Any, model: Any) -> dict[str, Any]:
     request = DecisionRequest.from_validated(validate_request(value))
     return choose(model, request).to_wire()
@@ -110,7 +129,7 @@ def choose_request(value: Any, model: Any) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=("mock", "jev", "openjev", "s1"), default="mock")
+    parser.add_argument("--model", choices=("mock", "jev", "openjev", "drex", "s1"), default="mock")
     parser.add_argument(
         "--s1-modality",
         choices=S1_MODALITIES,
@@ -119,17 +138,22 @@ def main() -> None:
     parser.add_argument(
         "--screenshot",
         type=Path,
-        help="multimodal S1 only: local image from the request's capture",
+        help=(
+            "multimodal S1, or drex: local image from the request's capture "
+            "(drex sends it to the remote provider)"
+        ),
     )
     parser.add_argument(
         "--screenshot-capture-id",
-        help="multimodal S1 only: capture ID of --screenshot; must equal the request capture_id",
+        help="capture ID of --screenshot; must equal the request capture_id",
     )
     args = parser.parse_args()
-    if args.model != "s1" and (
-        args.s1_modality or args.screenshot is not None or args.screenshot_capture_id is not None
+    if args.model != "s1" and args.s1_modality:
+        parser.error("--s1-modality requires --model s1")
+    if args.model not in {"s1", "drex"} and (
+        args.screenshot is not None or args.screenshot_capture_id is not None
     ):
-        parser.error("--s1-modality, --screenshot, and --screenshot-capture-id require --model s1")
+        parser.error("--screenshot and --screenshot-capture-id require --model s1 or drex")
     raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
     if len(raw) > MAX_INPUT_BYTES:
         raise SystemExit("request exceeds input limit")
@@ -153,6 +177,11 @@ def main() -> None:
             model = OpenJevDecisionModel(config)
         except (ImportError, ValueError, RuntimeError) as error:
             raise SystemExit(f"OpenJev setup failed: {error}") from None
+    elif args.model == "drex":
+        try:
+            model = drex_model(args.screenshot, args.screenshot_capture_id)
+        except (ValueError, RuntimeError) as error:
+            raise SystemExit(f"Drex setup failed: {error}") from None
     elif args.model == "s1":
         try:
             model = local_s1_model(

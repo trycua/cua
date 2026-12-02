@@ -83,5 +83,11 @@
       "node_modules/(?!((jest-)?react-native|@react-native(-community)?|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|@shopify/flash-list|react-native-keyboard-controller|@noble/.*|@connectrpc/.*|@bufbuild/.*|zustand|expo-router|react-native-reanimated|react-native-worklets|react-native-gesture-handler))"
     ],
     "forceExit": true
+  },
+  "pnpm": {
+    "overrides": {
+      "ws@>=8.0.0 <8.23.0": "8.23.1",
+      "ws@>=7.0.0 <7.5.14": "7.5.14"
+    }
   }
 }

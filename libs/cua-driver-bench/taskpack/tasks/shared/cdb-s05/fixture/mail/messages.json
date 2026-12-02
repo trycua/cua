@@ -1,0 +1,25 @@
+{
+  "messages": [
+    {
+      "id": "KM-4610",
+      "from": "Tamsin Reyes <orders@marlow-supply.example>",
+      "date": "2026-11-13 09:12",
+      "subject": "Restock counts, week 46",
+      "body": "Hi Ashgrove team,\n\nWeek 46 is closed and already shipped, so please do not re-enter it.\n\nASH-101 Oat flour, 25 kg: 9\nASH-102 Rye berries, 10 kg: 4\nASH-103 Spelt flakes, 5 kg: 7\nASH-105 Sea salt, 1 kg: 10\n\nTamsin"
+    },
+    {
+      "id": "KM-4702",
+      "from": "Tamsin Reyes <orders@marlow-supply.example>",
+      "date": "2026-11-20 08:45",
+      "subject": "Restock counts, week 47",
+      "body": "Hi Ashgrove team,\n\nHere are the confirmed quantities for week 47.\n\nASH-101 Oat flour, 25 kg: 12\nASH-102 Rye berries, 10 kg: 8\nASH-104 Cane sugar, 20 kg: 20\nASH-105 Sea salt, 1 kg: 6\n\nSpelt flakes (ASH-103) are on hold this week, so there is no count for them.\n\nTamsin"
+    },
+    {
+      "id": "KM-4711",
+      "from": "Dock Office <dock@ashgrove-pantry.example>",
+      "date": "2026-11-20 11:30",
+      "subject": "Delivery window moved to Thursday",
+      "body": "The week 47 delivery now arrives Thursday between 07:00 and 09:00. Nothing else changes.\n\nDock Office"
+    }
+  ]
+}

@@ -24,6 +24,7 @@ import cdb as C  # noqa: E402
 import cdb_oracle as O  # noqa: E402
 
 TASKS = ("CDB-G02", "CDB-G03", "CDB-G04")
+EXTRA_TASKS = ("CDB-G05",)  # run_bench.EXTRA_MULTI_APP_TASKS: not in the v2 manifest
 
 
 def spec(task: str) -> dict:
@@ -37,8 +38,9 @@ def descriptor(task: str) -> dict:
 class DescriptorTest(unittest.TestCase):
     def test_every_multi_app_task_runs_on_windows(self) -> None:
         manifest = {t["id"]: t for t in v2.load_taskset()["tasks"]}
-        for task in TASKS:
-            self.assertIn("windows", manifest[task]["os"])
+        for task in TASKS + EXTRA_TASKS:
+            if task in manifest:
+                self.assertIn("windows", manifest[task]["os"])
             d = descriptor(task)
             self.assertEqual(d["platform"], "windows")
             self.assertTrue(d["workspace_root"].startswith("${USERPROFILE}" + "\\"), task)
@@ -63,6 +65,9 @@ class DescriptorTest(unittest.TestCase):
 
     def test_leftovers_are_named_exactly(self) -> None:
         g02, g03, g04 = (descriptor(t) for t in TASKS)
+        g05 = descriptor("CDB-G05")
+        self.assertTrue({"kestrel mail.exe", "soffice.bin"} <= C.process_names(g05))
+        self.assertEqual(C.ports(g05), [])
         self.assertTrue({"copperfield mail.exe", "signal quay chat.exe", "daymark calendar.exe", "soffice.bin"}
                         <= C.process_names(g02))  # fmt: skip
         self.assertTrue(
@@ -91,7 +96,7 @@ class DescriptorTest(unittest.TestCase):
 
 class OracleTest(unittest.TestCase):
     def test_oracle_passes_and_noop_fails(self) -> None:
-        for task in TASKS:
+        for task in TASKS + EXTRA_TASKS:
             with self.subTest(task=task), tempfile.TemporaryDirectory() as tmp:
                 bundle = C.TASKPACK / "tasks" / spec(task)["pack_task"]
                 ws, result = Path(tmp) / "ws", Path(tmp) / "result.json"

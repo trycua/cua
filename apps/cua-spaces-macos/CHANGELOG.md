@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.48](https://github.com/trycua/cua/compare/cua-spaces-v0.41.47...cua-spaces-v0.41.48) (2026-12-02)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.71.1 in Cua Spaces ([#9067](https://github.com/trycua/cua/issues/9067)) ([52b3e07](https://github.com/trycua/cua/commit/52b3e07842df5c92ccdd48adee21cde167c368b7))
+
 ## [0.41.47](https://github.com/trycua/cua/compare/cua-spaces-v0.41.46...cua-spaces-v0.41.47) (2026-12-02)
 
 

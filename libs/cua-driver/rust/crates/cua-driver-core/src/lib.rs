@@ -65,6 +65,7 @@ pub mod authorization;
 pub mod background_input;
 pub mod batch_nudge;
 pub mod batch_tools;
+pub mod blocking;
 pub mod browser;
 pub mod build_info;
 pub mod capture_mode;

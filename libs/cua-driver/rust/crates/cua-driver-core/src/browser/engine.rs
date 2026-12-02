@@ -949,11 +949,12 @@ impl BrowserEngine {
     /// for its session end to retry.
     async fn release_ended_grant(&self, grant: ExistingProfileGrant) {
         if let Some(request) = grant.setup_cleanup() {
-            if self
-                .platform
-                .cleanup_existing_profile_setup(request)
-                .is_err()
-            {
+            // The cleanup drives the browser's own UI synchronously for
+            // seconds; keep the runtime's other sockets and timers going.
+            let cleaned = crate::blocking::run_blocking_section(|| {
+                self.platform.cleanup_existing_profile_setup(request)
+            });
+            if cleaned.is_err() {
                 self.existing_profile_grants.owe_cleanup(grant.clone());
             }
         }

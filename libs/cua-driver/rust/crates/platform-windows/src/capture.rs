@@ -757,9 +757,10 @@ fn crop_bgra(
     Some(cropped)
 }
 
-/// True when a display image of `frame` shows `target`: the target is
-/// visible, not minimized or cloaked, still has `frame` as its DWM frame, and
-/// no shown window above it in z-order overlaps `frame`. Only `overlay`, the
+/// True when a display image of `frame` shows `target`: the target is an
+/// opaque top-level window that is visible, not minimized or cloaked, still
+/// has `frame` as its DWM frame, and no shown window above it in z-order
+/// overlaps `frame`. Only `overlay`, the
 /// Driver's cursor overlay while it is excluded from capture, is not counted.
 unsafe fn duplication_shows_target(
     target: HWND,
@@ -771,8 +772,11 @@ unsafe fn duplication_shows_target(
         GetAncestor, GetWindow, GetWindowRect, GA_ROOT, GW_HWNDPREV,
     };
 
+    // A child window can be clipped by its parent or covered by a sibling,
+    // which the z-order walk below does not see; only top-level windows.
     let root = GetAncestor(target, GA_ROOT);
-    if !window_is_shown(root)
+    if root != target
+        || !window_is_shown(root)
         || !window_is_opaque(root)
         || window_geometry(target)
             .map(|(window, dwm)| window.cropped(dwm))
@@ -813,19 +817,18 @@ unsafe fn covers_its_monitor(hwnd: HWND, window_rect: windows::Win32::Foundation
         && crate::dxgi_duplication::rect_covers(window_rect, info.rcMonitor)
 }
 
-/// False for a layered or region-shaped window: the display shows whatever
-/// lies beneath its transparent or cut-away parts.
+/// False for a layered window or one with a window region: the display shows
+/// whatever lies beneath its transparent or cut-away parts.
 unsafe fn window_is_opaque(window: HWND) -> bool {
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, COMPLEXREGION, SIMPLEREGION};
+    use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED};
 
+    // RGN_ERROR is the only result for a window with no region set; an
+    // empty region (NULLREGION) shows nothing of the window at all.
     let mut region = RECT::default();
-    let shaped = matches!(
-        GetWindowRgnBox(window, &mut region),
-        SIMPLEREGION | COMPLEXREGION
-    );
-    GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0 && !shaped
+    GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0
+        && GetWindowRgnBox(window, &mut region) == RGN_ERROR
 }
 
 /// True when `window` is visible, not minimized and not cloaked by DWM.

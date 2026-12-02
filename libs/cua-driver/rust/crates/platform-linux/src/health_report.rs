@@ -244,7 +244,7 @@ async fn check_screen_capture_capability() -> CheckEntry {
     let root = tokio::task::spawn_blocking(probe_x11_root_read)
         .await
         .unwrap_or(X11RootRead::Unreachable);
-    if let Some(entry) = x11_capture_entry(root) {
+    if let Some(entry) = x11_capture_entry(root, gamescope_session()) {
         return entry;
     }
     let hint = if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
@@ -269,12 +269,31 @@ enum X11RootRead {
     Unreachable,
 }
 
+/// Whether this process was started under gamescope, whose
+/// `gamescope_control` capture is tried before the X11 root.
+#[cfg(target_os = "linux")]
+fn gamescope_session() -> bool {
+    crate::wayland::gamescope_session()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gamescope_session() -> bool {
+    false
+}
+
 /// The X11 capture verdict, or `None` when X11 is not reachable.
-fn x11_capture_entry(root: X11RootRead) -> Option<CheckEntry> {
+fn x11_capture_entry(root: X11RootRead, gamescope: bool) -> Option<CheckEntry> {
     match root {
         X11RootRead::Readable => Some(CheckEntry::pass(
             NAME_SCREEN_CAPTURE_CAPABILITY,
             "X11 reachable and the root window is readable; screen capture path is functional.",
+        )),
+        X11RootRead::Unreadable if gamescope => Some(CheckEntry::pass(
+            NAME_SCREEN_CAPTURE_CAPABILITY,
+            "X11 reachable, but the root window cannot be read (rootless Xwayland); \
+             desktop capture asks gamescope for its composited frame through \
+             gamescope_control, and composes the X11 windows only when gamescope \
+             does not answer or its frame is not the X11 root's size.",
         )),
         X11RootRead::Unreadable => Some(CheckEntry::pass(
             NAME_SCREEN_CAPTURE_CAPABILITY,
@@ -801,7 +820,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_x11_root_is_named_instead_of_reported_as_plain_functional() {
-        let readable = x11_capture_entry(X11RootRead::Readable).unwrap();
+        let readable = x11_capture_entry(X11RootRead::Readable, false).unwrap();
         assert_eq!(readable.status, CheckStatus::Pass);
         assert!(
             readable.message.contains("root window is readable"),
@@ -809,7 +828,7 @@ mod tests {
             readable.message
         );
 
-        let unreadable = x11_capture_entry(X11RootRead::Unreadable).unwrap();
+        let unreadable = x11_capture_entry(X11RootRead::Unreadable, false).unwrap();
         assert_eq!(unreadable.status, CheckStatus::Pass);
         assert!(
             unreadable.message.contains("root window cannot be read")
@@ -818,7 +837,19 @@ mod tests {
             unreadable.message
         );
 
-        assert!(x11_capture_entry(X11RootRead::Unreachable).is_none());
+        assert!(x11_capture_entry(X11RootRead::Unreachable, false).is_none());
+
+        let gamescope = x11_capture_entry(X11RootRead::Unreadable, true).unwrap();
+        assert_eq!(gamescope.status, CheckStatus::Pass);
+        assert!(
+            gamescope.message.contains("gamescope_control")
+                && !gamescope
+                    .message
+                    .contains("Native Wayland windows are missing"),
+            "{}",
+            gamescope.message
+        );
+        assert!(x11_capture_entry(X11RootRead::Unreachable, true).is_none());
     }
 
     #[test]

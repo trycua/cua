@@ -97,6 +97,10 @@ pub(crate) enum CursorReadout {
 /// A display capture route. The bodies are in `wayland/mod.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DisplayRoute {
+    /// gamescope's `gamescope_control` screenshot, which holds native
+    /// Wayland surfaces too. Applies under `GAMESCOPE_WAYLAND_DISPLAY`; a
+    /// failure passes on.
+    Gamescope,
     /// niri's attested wlroots screencopy. Applies once niri is attested;
     /// then terminal.
     Niri,
@@ -185,10 +189,17 @@ pub(crate) enum CursorReadoutRoute {
 /// The display capture routes for `desktop`, in the order they are tried.
 pub(crate) fn display_routes(desktop: Desktop) -> Vec<DisplayRoute> {
     use DisplayRoute::*;
-    let Desktop::Wayland(compositor) = desktop else {
-        return vec![X11Root];
-    };
+    // The nested cua-compositor may inherit a gamescope's variable, but its
+    // desktop is its own.
+    let gamescope = desktop.compositor() != Some(Compositor::Injected);
     let mut routes = Vec::new();
+    if gamescope {
+        routes.push(Gamescope);
+    }
+    let Desktop::Wayland(compositor) = desktop else {
+        routes.push(X11Root);
+        return routes;
+    };
     // niri is attested over IPC, which may name a niri started from another
     // compositor's session, so any compositor but the injected one tries it.
     if compositor != Compositor::Injected {
@@ -490,15 +501,17 @@ mod tests {
     ];
 
     #[test]
-    fn x11_and_xwayland_capture_through_x11_only() {
+    fn x11_and_xwayland_capture_through_gamescope_then_x11() {
+        use DisplayRoute::*;
         let mut desktops = vec![Desktop::X11];
         desktops.extend(COMPOSITORS.map(Desktop::XWayland));
         for desktop in desktops {
-            assert_eq!(
-                display_routes(desktop),
-                [DisplayRoute::X11Root],
-                "{desktop:?}"
-            );
+            let expected: &[DisplayRoute] = if desktop == Desktop::XWayland(Compositor::Injected) {
+                &[X11Root]
+            } else {
+                &[Gamescope, X11Root]
+            };
+            assert_eq!(display_routes(desktop), expected, "{desktop:?}");
             assert_eq!(window_routes(desktop), [WindowRoute::X11], "{desktop:?}");
         }
     }
@@ -518,15 +531,15 @@ mod tests {
         assert_eq!(display_routes(Desktop::Wayland(Compositor::Injected)), tail);
         assert_eq!(
             display_routes(Desktop::Wayland(Compositor::Hyprland)),
-            with(&[Niri, HyprlandOutputs])
+            with(&[Gamescope, Niri, HyprlandOutputs])
         );
         assert_eq!(
             display_routes(Desktop::Wayland(Compositor::Niri)),
-            with(&[Niri])
+            with(&[Gamescope, Niri])
         );
         assert_eq!(
             display_routes(Desktop::Wayland(Compositor::Other)),
-            with(&[Niri])
+            with(&[Gamescope, Niri])
         );
     }
 

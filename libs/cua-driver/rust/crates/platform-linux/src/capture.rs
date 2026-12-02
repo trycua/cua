@@ -1022,6 +1022,16 @@ pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
     cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)
 }
 
+/// The X11 root window's size: the desktop frame pointer input uses.
+pub(crate) fn x11_root_size() -> Result<(u32, u32)> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None)
+        .map_err(|e| anyhow!("{e}{}", crate::no_display_hint()))?;
+    let root = conn.setup().roots[screen_num].root;
+    let geom = conn.get_geometry(root)?.reply()?;
+    Ok((u32::from(geom.width), u32::from(geom.height)))
+}
+
 /// Whether the X server refuses pixel reads of the root window. A rootless
 /// Xwayland (Hyprland, KWin, WSLg, gamescope) keeps no root framebuffer, so
 /// a core `GetImage` on the root fails with BadMatch while the mapped

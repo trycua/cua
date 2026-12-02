@@ -135,15 +135,21 @@ pub fn desktop_frame_for_window_supported() -> bool {
 
 /// Reject the delivery combination that cannot preserve background posture.
 /// Call this only after delivery aliases and typed targets have been normalized.
+/// A desktop-target click or scroll posts through the user's real pointer on
+/// every platform, so an explicit background request is refused before any
+/// event instead of moving the pointer and reporting success.
 pub fn enforce_delivery_target(tool_name: &str, args: &Value) -> Result<(), ToolResult> {
-    if tool_name != "click"
-        || args.get("scope").and_then(Value::as_str) != Some("desktop")
+    let message = match tool_name {
+        "click" => cua_driver_contract::ClickInput::DESKTOP_BACKGROUND_MESSAGE,
+        "scroll" => cua_driver_contract::ScrollInput::DESKTOP_BACKGROUND_MESSAGE,
+        _ => return Ok(()),
+    };
+    if args.get("scope").and_then(Value::as_str) != Some("desktop")
         || args.get("delivery_mode").and_then(Value::as_str) != Some("background")
     {
         return Ok(());
     }
 
-    let message = cua_driver_contract::ClickInput::DESKTOP_BACKGROUND_MESSAGE;
     Err(crate::delivery::background_unavailable_result(
         message,
         "background_unavailable",
@@ -236,27 +242,15 @@ mod tests {
         }
     }
 
+    /// The refusal itself is owned by the registry test
+    /// `desktop_background_pointer_input_refuses_before_platform_invocation`;
+    /// this one pins the combinations the guard must let through.
     #[test]
-    fn desktop_background_guard_is_click_specific() {
+    fn desktop_background_guard_passes_other_combinations() {
         let desktop_background = json!({
             "scope": "desktop",
             "delivery_mode": "background"
         });
-        let refusal = enforce_delivery_target("click", &desktop_background).unwrap_err();
-        assert_eq!(refusal.is_error, Some(true));
-        assert_eq!(
-            refusal.structured_content,
-            Some(json!({
-                "code": "background_unavailable",
-                "effect": "refused",
-                "suggestion": "Retry this action with delivery_mode:\"foreground\".",
-                "escalation": {
-                    "recommended": "foreground",
-                    "reason": cua_driver_contract::ClickInput::DESKTOP_BACKGROUND_MESSAGE,
-                },
-            }))
-        );
-
         for (tool, args) in [
             (
                 "click",
@@ -266,6 +260,16 @@ mod tests {
                 "click",
                 json!({"scope": "window", "delivery_mode": "background"}),
             ),
+            (
+                "scroll",
+                json!({"scope": "desktop", "delivery_mode": "foreground"}),
+            ),
+            (
+                "scroll",
+                json!({"scope": "window", "delivery_mode": "background"}),
+            ),
+            // An absent delivery_mode keeps the legacy desktop route.
+            ("scroll", json!({"scope": "desktop"})),
             ("drag", desktop_background),
         ] {
             assert!(

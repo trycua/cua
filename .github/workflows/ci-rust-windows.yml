@@ -14,11 +14,11 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver-e2e/**"
       - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
       - "libs/cua-driver/rust/crates/cursor-overlay/**"
-      - "libs/cua-driver/rust/crates/pip-preview/**"
       - "libs/cua-driver/rust/crates/platform-windows/**"
       - "libs/cua-driver/rust/crates/cua-driver-uia/**"
       - "libs/cua-driver/tests/fixtures/**"
       - ".github/workflows/ci-rust-windows.yml"
+  merge_group:
   push:
     branches: [main]
     paths:
@@ -32,7 +32,6 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver-e2e/**"
       - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
       - "libs/cua-driver/rust/crates/cursor-overlay/**"
-      - "libs/cua-driver/rust/crates/pip-preview/**"
       - "libs/cua-driver/rust/crates/platform-windows/**"
       - "libs/cua-driver/rust/crates/cua-driver-uia/**"
       - "libs/cua-driver/tests/fixtures/**"
@@ -64,12 +63,12 @@ jobs:
   # and runs a third of the test steps; `unit` below keeps the check name.
   quick:
     name: quick
-    if: github.event_name == 'pull_request'
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     uses: ./.github/workflows/ci-quick.yml
 
   shard:
     needs: quick
-    if: ${{ !failure() && !cancelled() && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--'))) }}
+    if: ${{ !failure() && !cancelled() && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--'))) && needs.quick.outputs.skip != 'true' }}
     name: Rust Windows shard ${{ matrix.shard }}/3
     runs-on: windows-latest
     strategy:
@@ -111,7 +110,7 @@ jobs:
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
         run: cargo test -p cua-driver-core --lib --test recording_shutdown_errors --locked
-      - name: Run driver state isolation regressions
+      - name: Run driver state isolation and startup authorization regressions
         if: matrix.shard == 2
         working-directory: libs/cua-driver/rust
         env:
@@ -119,6 +118,8 @@ jobs:
         run: |
           cargo test -p cua-driver --test testkit_host_state_isolation_test --locked
           if ($LASTEXITCODE -ne 0) { throw "driver state isolation tests failed with exit $LASTEXITCODE" }
+          cargo test -p cua-driver --test permission_policy_startup_test --locked
+          if ($LASTEXITCODE -ne 0) { throw "startup authorization contract tests failed with exit $LASTEXITCODE" }
       - name: Run extension manager security regressions
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
@@ -148,10 +149,27 @@ jobs:
           # clipboard round trip that would clobber a developer's clipboard.
           CUA_TEST_ALLOW_CLIPBOARD: "1"
         run: cargo test --locked -p platform-windows --lib
+      - name: Prove list_windows does not wait on a hung window
+        if: matrix.shard == 1 && steps.runner-session.outputs.session_id != '0'
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked -p platform-windows --lib win32::windows::hung_window_tests::list_windows_does_not_wait_on_a_hung_window -- --ignored --exact --nocapture
+      - name: Prove foreground text reaches a target that was busy when activated
+        if: matrix.shard == 1 && steps.runner-session.outputs.session_id != '0'
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked -p platform-windows --lib input::keyboard::busy_target_activation_tests -- --ignored --nocapture --test-threads=1
       - name: Run MCP proxy lifecycle regressions
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
         run: "cargo test -p cua-driver --bin cua-driver proxy::tests:: --locked"
+      # The whole binary suite, so a new test module there is never left out.
+      - name: Run cua-driver binary unit tests
+        if: matrix.shard == 1
+        working-directory: libs/cua-driver/rust
+        run: cargo test -p cua-driver --bin cua-driver --locked
+      - name: Run app path parity
+        if: matrix.shard == 1
+        working-directory: libs/cua-driver/rust
+        run: cargo test -p cua-driver --test app_paths_parity_test --locked
       - name: Run real MCP proxy recovery regression
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
@@ -206,6 +224,14 @@ jobs:
         env:
           CUA_TEST_REQUIRE_DRIVER_BIN: "1"
         run: cargo test -p cua-driver --test launch_app_standard_user_test --locked -- --ignored --nocapture
+      - name: Run cua-driver unit tests
+        if: matrix.shard == 3
+        working-directory: libs/cua-driver/rust
+        shell: pwsh
+        run: |
+          cargo test -p cua-driver --bin cua-driver --locked | Tee-Object -Variable unitLog
+          if ($LASTEXITCODE -ne 0) { throw "cua-driver unit tests failed with exit $LASTEXITCODE" }
+          if (-not ($unitLog -match 'pipe_shutdown_tests::shutdown_drains_open_connections_and_releases_proxy_sessions \.\.\. ok')) { throw "cua-driver unit tests did not run the pipe shutdown drain test" }
       - name: Run transport-independent authorization and SDK tests
         if: matrix.shard == 3
         working-directory: libs/cua-driver/rust
@@ -256,7 +282,7 @@ jobs:
   # 1.97.1 toolchain. Runs beside the shards so it adds no wall-clock time.
   clippy:
     needs: quick
-    if: ${{ !failure() && !cancelled() && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--'))) }}
+    if: ${{ !failure() && !cancelled() && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--'))) && needs.quick.outputs.skip != 'true' }}
     name: Rust Windows clippy
     runs-on: windows-latest
     timeout-minutes: 45
@@ -276,10 +302,10 @@ jobs:
 
   # The one check that stood for the whole suite before it was sharded.
   unit:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--')) && needs.quick.outputs.skip != 'true' }}
     name: Rust Windows unit and compile
     runs-on: ubuntu-latest
-    needs: [shard, clippy]
+    needs: [quick, shard, clippy]
     timeout-minutes: 5
     steps:
       - name: All shards and clippy passed

@@ -4179,12 +4179,17 @@ impl<'a> ModifiersOff<'a> {
         if latched | locked == 0 {
             return Ok(None);
         }
-        admitted(|| latch_lock_modifiers(conn, locked, 0, latched, 0))?;
-        Ok(Some(Self {
+        let cleared = admitted(|| latch_lock_modifiers(conn, locked, 0, latched, 0))?;
+        // Armed before the reply: a call abandoned while it waits has had
+        // its modifiers cleared all the same, and dropping this restores them.
+        let guard = Self {
             conn,
             latched,
             locked,
-        }))
+        };
+        // A server that refuses the change stops the text before any key.
+        cleared.check()?;
+        Ok(Some(guard))
     }
 }
 
@@ -4193,7 +4198,8 @@ fn restore_modifiers(conn: &RustConnection, latched: u8, locked: u8) -> Result<(
     if !use_xkb(conn)? {
         bail!("the X server no longer offers XKB");
     }
-    latch_lock_modifiers(conn, locked, locked, latched, latched)
+    latch_lock_modifiers(conn, locked, locked, latched, latched)?.check()?;
+    Ok(())
 }
 
 impl Drop for ModifiersOff<'_> {
@@ -4257,7 +4263,7 @@ fn latch_lock_modifiers(
     locks: u8,
     affect_latches: u8,
     latches: u8,
-) -> Result<()> {
+) -> Result<x11rb::cookie::VoidCookie<'_, RustConnection>> {
     use x11rb::connection::RequestConnection as _;
     use x11rb::protocol::xkb;
     let opcode = conn
@@ -4279,10 +4285,7 @@ fn latch_lock_modifiers(
     // modLatches: deviceSpec at 4..6, then affectModLocks, modLocks,
     // lockGroup, groupLock, affectModLatches, and modLatches at 11.
     bytes[11] = latches;
-    // Checked, so a server that refuses the change stops typing before any key.
-    conn.send_request_without_reply(&[std::io::IoSlice::new(&bytes)], fds)?
-        .check()?;
-    Ok(())
+    Ok(conn.send_request_without_reply(&[std::io::IoSlice::new(&bytes)], fds)?)
 }
 
 struct CapsLockOff<'a> {
@@ -5508,7 +5511,10 @@ mod xtest_typing_modifier_tests {
         let (_server, conn, _root) = focused_window();
         let control = u16::from(ModMask::CONTROL) as u8;
         let alt = u16::from(ModMask::M1) as u8;
-        latch_lock_modifiers(&conn, alt, alt, control, control).unwrap();
+        latch_lock_modifiers(&conn, alt, alt, control, control)
+            .unwrap()
+            .check()
+            .unwrap();
         let before = xkb_state(&conn);
         assert_eq!(u16::from(before.latched_mods) as u8, control);
         assert_eq!(u16::from(before.locked_mods) as u8, alt);

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.31.13](https://github.com/trycua/cua/compare/cua-sdk-v0.31.12...cua-sdk-v0.31.13) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cua-cli:** read a Space's console log from the engine it runs on ([#9160](https://github.com/trycua/cua/issues/9160)) ([cf2a865](https://github.com/trycua/cua/commit/cf2a865102f89b26aef0674fea1065edbf4b8a91)), closes [#8554](https://github.com/trycua/cua/issues/8554)
+* **cua-daemon:** keep a stored Space's sharing and durable name in ListSpaces and GetSpace ([#9156](https://github.com/trycua/cua/issues/9156)) ([a90b656](https://github.com/trycua/cua/commit/a90b65685d5fa200336cc1334374ebe1060f718d)), closes [#8689](https://github.com/trycua/cua/issues/8689)
+* **cua-spaces-cluster:** do not dial idle draining direct hosts before the first discovery ([#9158](https://github.com/trycua/cua/issues/9158)) ([ef1df82](https://github.com/trycua/cua/commit/ef1df827417965e6b19930898eb71ba7730f9afa)), closes [#8811](https://github.com/trycua/cua/issues/8811)
+* **cua-spaces:** register a relay /m/&lt;id&gt; URL as its own Space ([#9157](https://github.com/trycua/cua/issues/9157)) ([cf2eaa9](https://github.com/trycua/cua/commit/cf2eaa92d6820a087efed0135af007a92ddb791b)), closes [#8688](https://github.com/trycua/cua/issues/8688)
+* **cua-vmm:** let the localhost preset reach a host alias inside another tree's subnet ([#9159](https://github.com/trycua/cua/issues/9159)) ([1bef6dc](https://github.com/trycua/cua/commit/1bef6dc9548e9320a938b2a7ca9d4d221b87ede3)), closes [#8551](https://github.com/trycua/cua/issues/8551)
+
 ## [0.31.12](https://github.com/trycua/cua/compare/cua-sdk-v0.31.11...cua-sdk-v0.31.12) (2026-12-02)
 
 

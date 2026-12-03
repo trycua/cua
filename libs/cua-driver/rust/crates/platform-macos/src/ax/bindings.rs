@@ -999,7 +999,8 @@ pub enum AccessibilityOptIn {
     /// `AXManualAccessibility` is unsupported and the app is neither Chromium
     /// nor Electron: nothing was written, and nothing needs enabling.
     NotNeeded,
-    /// The app rejected the `AXEnhancedUserInterface` write, yet reads it back as set.
+    /// The app rejected the `AXEnhancedUserInterface` write with a non-structural
+    /// error, yet reads it back as set.
     Deferred,
     /// The app rejected both attributes.
     Refused,
@@ -1049,8 +1050,14 @@ fn choose_accessibility_opt_in(
     if !is_chromium_family() {
         return AccessibilityOptIn::NotNeeded;
     }
-    if set_true("AXEnhancedUserInterface") == kAXErrorSuccess {
+    let enhanced = set_true("AXEnhancedUserInterface");
+    if enhanced == kAXErrorSuccess {
         AccessibilityOptIn::EnhancedUserInterface
+    } else if matches!(
+        enhanced,
+        kAXErrorNotImplemented | kAXErrorAttributeUnsupported
+    ) {
+        AccessibilityOptIn::Refused
     } else if reads_true("AXEnhancedUserInterface") {
         AccessibilityOptIn::Deferred
     } else {
@@ -1551,6 +1558,58 @@ mod tests {
             run(kAXErrorFailure, true),
             (AccessibilityOptIn::NotAccepted, manual_only)
         );
+    }
+
+    #[test]
+    fn enhanced_user_interface_not_implemented_or_unsupported_is_refused_even_if_reads_true() {
+        for err in [kAXErrorNotImplemented, kAXErrorAttributeUnsupported] {
+            let mut read_back_called = false;
+            let opt_in = choose_accessibility_opt_in(
+                |attr| {
+                    if attr == "AXManualAccessibility" {
+                        kAXErrorAttributeUnsupported
+                    } else {
+                        err
+                    }
+                },
+                || true,
+                |_| {
+                    read_back_called = true;
+                    true
+                },
+            );
+            assert_eq!(
+                opt_in,
+                AccessibilityOptIn::Refused,
+                "structural write error {err} must not enter Deferred even if getter reads true"
+            );
+            assert!(
+                !read_back_called,
+                "structural write error {err} must short-circuit without consulting read-back"
+            );
+        }
+
+        for transient_err in [kAXErrorCannotComplete, kAXErrorFailure] {
+            let run_with_readback = |read_back: bool| {
+                choose_accessibility_opt_in(
+                    |attr| {
+                        if attr == "AXManualAccessibility" {
+                            kAXErrorAttributeUnsupported
+                        } else {
+                            transient_err
+                        }
+                    },
+                    || true,
+                    |_| read_back,
+                )
+            };
+            assert_eq!(
+                run_with_readback(true),
+                AccessibilityOptIn::Deferred,
+                "non-structural error {transient_err} with true read-back preserves Deferred"
+            );
+            assert_eq!(run_with_readback(false), AccessibilityOptIn::Refused);
+        }
     }
 
     #[test]

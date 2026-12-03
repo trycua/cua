@@ -1323,10 +1323,12 @@ pub(super) fn is_browser_pid(pid: i32) -> bool {
 }
 
 /// Whether `pid` runs a Chromium renderer: a Chrome-family browser or an
-/// Electron app.
+/// Electron / CEF app.
 pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    is_chromium_identity(&bundle_id) || crate::browser::electron_js::ElectronJs::is_electron(pid)
+    is_chromium_identity(&bundle_id)
+        || crate::browser::electron_js::ElectronJs::is_electron(pid)
+        || apps::bundles_cef(pid)
 }
 
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {

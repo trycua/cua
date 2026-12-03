@@ -926,9 +926,8 @@ pub(crate) async fn focus_by_pixel(
             return Ok(());
         }
     } else if !foreground {
-        return Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "focus pixel-click at ({x:.0},{y:.0}) failed."
-        )));
+        // Keep ClickTool's refusal code, reason, and recovery guidance.
+        return Err(focus);
     }
 
     // Some renderer surfaces do not expose a usable AX focus action. The
@@ -954,13 +953,62 @@ pub(crate) async fn focus_by_pixel(
         .invoke(click_args)
         .await;
     if focus.is_error == Some(true) {
-        return Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "focus pixel-click at ({x:.0},{y:.0}) failed."
-        )));
+        // Keep ClickTool's refusal code, reason, and recovery guidance.
+        return Err(focus);
     }
     // Let the renderer register focus before the keystrokes.
     await_pixel_focus(pid, window_id, x, y).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod pixel_focus_refusal_tests {
+    use super::*;
+    use cua_driver_core::tool::Tool;
+
+    #[tokio::test]
+    async fn keyboard_pixel_focus_preserves_the_click_refusal_in_both_delivery_modes() {
+        // No real window, snapshot, or input: both click rungs must refuse
+        // screenshot coordinates before attempting any native delivery.
+        let state = Arc::new(ToolState::new(false, true, None));
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+        for foreground in [false, true] {
+            let expected = click::ClickTool::new(state.clone())
+                .invoke(serde_json::json!({
+                    "pid": pid, "window_id": wid, "x": 12, "y": 34,
+                    "delivery_mode": if foreground { "foreground" } else { "background" },
+                    "action": if foreground { "press" } else { "focus" },
+                    "session": "pixel-focus-refusal",
+                }))
+                .await;
+            let structured = expected
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "screenshot_context_missing");
+            assert_eq!(structured["reason"], "window_never_read");
+            let actual = focus_by_pixel(
+                &state,
+                pid,
+                Some(wid),
+                12.0,
+                34.0,
+                foreground,
+                Some("pixel-focus-refusal".into()),
+                None,
+                false,
+                None,
+            )
+            .await
+            .expect_err("unread screenshot coordinates must not reach keyboard delivery");
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "foreground={foreground}: preserve the entire refusal, including recovery guidance",
+            );
+        }
+    }
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its

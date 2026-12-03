@@ -127,7 +127,6 @@ def test_spaces_add_bash_send_file_stream_remove_through_the_daemon(cua_binary, 
             HOME=str(home),
             CUA_HOME=str(home),
             CUA_SPACES_TELEPORT_HOME=str(home / "host-home"),
-            CUA_SPACES_AGENT_CREDENTIALS_HOME="none",
         )
         daemon = subprocess.Popen(
             [

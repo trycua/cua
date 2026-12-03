@@ -11,6 +11,8 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::routes::LinuxPointer as _;
+
 use super::impl_::{
     apply_foreground_report, atspi_click_outcome_unknown, atspi_outcome_unknown,
     attach_focus_guard, capture_admission_error, checked_element_local_coords,
@@ -1109,24 +1111,14 @@ impl Tool for ClickTool {
                 return ToolResult::error(error.to_string());
             }
             let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move || {
-                if crate::wayland::is_wayland() {
-                    if !modifiers.is_empty() {
-                        anyhow::bail!(
-                            "modified desktop clicks are unavailable on native Wayland: \
-                             the virtual-pointer route cannot carry keyboard modifier state"
-                        );
-                    }
-                    crate::wayland::click_desktop(&space, sx, sy, n as u32, button)
-                } else {
-                    let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    crate::input::send_click_xtest_desktop_with_modifiers(
-                        sx,
-                        sy,
-                        button,
-                        n,
-                        &modifier_refs,
-                    )
+                if crate::wayland::is_wayland() && !modifiers.is_empty() {
+                    anyhow::bail!(
+                        "modified desktop clicks are unavailable on native Wayland: \
+                         the virtual-pointer route cannot carry keyboard modifier state"
+                    );
                 }
+                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                crate::routes::routes().click_desktop(&space, (sx, sy), n, button, &modifier_refs)
             })
             .await;
             if matches!(&r, Ok(Ok(()))) {
@@ -1499,18 +1491,21 @@ impl Tool for ClickTool {
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
             }
-            // A KWin handle is not an X11 id, and KWin has no input route bound
-            // to one window, so it gets no pointer fallback.
+            // A KWin handle is not an X11 id, so the pointer fallback below
+            // can't address it. KWin input goes only through the foreground
+            // pixel click, under the KWin input gate.
             if let Some(xid) = xid_hint {
-                let kwin =
-                    tokio::task::spawn_blocking(move || crate::wayland::refuse_kwin_input(xid));
-                if let Ok(Err(error)) = kwin.await {
+                let kwin = tokio::task::spawn_blocking(move || crate::wayland::is_kwin_window(xid));
+                if let Ok(true) = kwin.await {
                     if !delivery.is_foreground() {
                         return crate::input::delivery::background_unavailable_error(
                             crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                         );
                     }
-                    return input_error_result(error);
+                    return input_error_result(anyhow::anyhow!(
+                        "foreground_unavailable: an element click on KWin window {xid} has no \
+                         pointer fallback; click the element's pixel with x and y instead"
+                    ));
                 }
             }
 

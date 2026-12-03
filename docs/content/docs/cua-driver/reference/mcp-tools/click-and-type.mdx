@@ -308,9 +308,10 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.
+Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron) or unsafe (LibreOffice), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.
 
-Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:"unverifiable"` and Electron web content refuses background delivery. For a browser tab use the `page` tool. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:"foreground"` only if background still drops the text. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:"unverifiable"` and Electron web content refuses background delivery. For a browser tab use the `page` tool. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:"foreground"` only if background still drops the text.
+When key events are needed, an `element_token` target whose keyboard focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect "refused", and no key sent. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
 
 **macOS parameters**
 
@@ -319,6 +320,7 @@ Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the
 | <span id="type_text--macos--delay_ms"></span>`delay_ms` | `integer` |  | Ms between characters in the CGEvent fallback. Default 0: characters go in batched key events, fast. Set a positive value for one paced key per character (debounced search boxes). Range: 0 to 200. |
 | <span id="type_text--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Default "background": AX insert, then CGEvent keys, no focus steal. "foreground": front the window, type, restore; last resort for surfaces (WhatsApp/Catalyst) where background keys do not land. |
 | <span id="type_text--macos--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
+| <span id="type_text--macos--locked_input"></span>`locked_input` | `boolean` |  | Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses. |
 | <span id="type_text--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
 | <span id="type_text--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result. |
 | <span id="type_text--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "desktop" with no pid/window_id types into the frontmost app. |
@@ -379,6 +381,7 @@ Special keys (Return, Escape, arrows, Tab) go through `press_key` / `hotkey`: th
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="type_text--literal"></span>`literal` | `boolean` |  | Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped. |
 | <span id="type_text--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="type_text--target"></span>`target` | `object` |  | Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the primary desktop (`kind="desktop"`, `display_id="primary"`). |
 | <span id="type_text--target-display_id"></span>`target.display_id` | `string` |  |  |
@@ -417,6 +420,7 @@ Confirmed only when a native AX value/selection read-back changes; otherwise `ef
 | --- | --- | --- | --- |
 | <span id="press_key--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Default "background": no fronting or focus steal. "foreground": briefly front the window, act, restore the prior app; last resort when background did not land. |
 | <span id="press_key--macos--key"></span>`key` | `string` | required | Key name. |
+| <span id="press_key--macos--locked_input"></span>`locked_input` | `boolean` |  | Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses. |
 | <span id="press_key--macos--modifiers"></span>`modifiers` | `string[]` |  | cmd, shift, option/alt, ctrl, fn. |
 | <span id="press_key--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
 | <span id="press_key--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result. |
@@ -447,13 +451,13 @@ Press a key via XSendEvent to a window. No focus steal. Several known actions: o
 </Tab>
 <Tab value="Windows">
 
-Press and release a single key, delivered directly to the target pid's top-level window via PostMessage(WM_KEYDOWN/WM_KEYUP). The target does NOT need to be frontmost: no focus steal.
+Press and release a single key. Background delivery uses PostMessage(WM_KEYDOWN/WM_KEYUP) without fronting the target; explicit foreground delivery uses SendInput.
 
 Optional `window_id` selects a specific HWND when the pid owns more than one; without it the first visible top-level window for the pid is used.
 
 Key vocabulary: return, tab, escape, up/down/left/right, space, delete, home, end, pageup, pagedown, f1-f12, plus any letter or digit. Optional `modifiers` array takes ctrl/shift/alt/win. For true combinations (ctrl+c), `hotkey` is a cleaner surface.
 
-`element_token` focuses the cached UIA element before sending the key; the top-level window remains backgrounded when delivery_mode is background. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+`element_token` addresses the cached UIA control. Foreground delivery focuses it before sending the key. Background native-control delivery posts to its exact HWND without focus preparation, or returns background_unavailable when no safe exact target exists. Embedded WebView elements retain their background focus-click route; do not rely on a native background key establishing focus for later keys without an element_token. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
 
 **Windows parameters**
 
@@ -540,7 +544,7 @@ Press a combination of keys simultaneously, e.g. ["ctrl","c"] for Copy. Delivere
 
 Press a combination of keys simultaneously: e.g. `["ctrl", "c"]` for Copy, `["ctrl", "shift", "t"]` for reopen-closed-tab. Dispatch is target-aware:
 
-- **Modern XAML / WinUI / UWP targets** route through UI Automation: the driver walks the target's accessibility subtree, finds a descendant whose AcceleratorKey matches the combo, and invokes it. No focus steal, no system-queue input.
+- **Modern XAML / WinUI / UWP targets** in background delivery route through UI Automation: the driver walks the target's accessibility subtree, finds a descendant whose AcceleratorKey (or `(Ctrl+X)`-style name hint) matches the combo, and invokes it. No focus steal, no system-queue input. When no element advertises the combo (e.g. Save behind a closed File menu), the call returns a structured `background_unavailable` refusal; retry with `delivery_mode:"foreground"` to send the chord through `SendInput`.
 
 - **Legacy Win32 targets with modifiers** (Ctrl+S, Alt+Tab, etc.) route through `SendInput` against the system input queue, with a brief `SetForegroundWindow` swap so the events land on the target. This path is necessary because PostMessage(WM_KEYDOWN, VK_CONTROL) does NOT update the OS-wide modifier state visible to `GetKeyState` / `TranslateAccelerator`, so Win32 apps that bind accelerators via `TranslateAccelerator` (LibreOffice, FAR, classic Notepad, etc.) never see the combo as a real accelerator on the PostMessage-only path. Trade-off: brief foreground swap (mitigated by restoring the previous foreground after the keystrokes flush). Requires the daemon to have UIAccess integrity so `SetForegroundWindow` is permitted: the MCP proxy auto-prefers the `cua-driver-uia.exe` worker pipe when both daemons are running.
 
@@ -597,7 +601,7 @@ Effect: destructive, idempotent. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Set an element's value by `element_token`. A popup button / select dropdown: selects the menu item whose title or value matches `value` (case-insensitive). Safari `<select>` is set through the DOM; AppKit and Chromium popups list items only while open, so the menu is opened, the item pressed and the menu closed again (in the background the user's front window keeps key focus). An unknown value lists the options. Any other element: writes AXValue (sliders, steppers, date pickers, native text fields).
+Set an element's value by `element_token`. A popup button / select dropdown: selects the menu item whose title or value matches `value` (case-insensitive). Safari `<select>` is set through the DOM; AppKit and Chromium popups list items only while open, so the menu is opened, the item pressed and the menu closed again (in the background the user's front window keeps key focus). An unknown value lists the options. A native app's own non-secure single-line text fields: select the whole value, type its replacement and end editing. Other elements: write AXValue (sliders, steppers, date pickers, search and secure fields, and any browser or web field, sent no keys). `committed` distinguishes an ended typed edit with the value in place from `not_committed` or an AX-only `unproven` readback. Committed does not mean saved to disk.
 
 A LibreOffice Calc cell ignores AXValue writes, so set_value on a cell goes to it through the Name Box with keys posted to its window (Cmd+Shift+F5, the address, Return), types the value and Return (an empty value clears the cell), and reads the cell back into cell_value; the app stays in the background. On the Name Box itself the value is a cell address to go to. A value with Tab or Return is refused: one cell takes one entry.
 

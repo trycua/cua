@@ -63,34 +63,39 @@ export function readOpenJevConfig(
   });
 }
 
-export function validateOpenJevBaseUrl(baseUrl: string, hasApiKey: boolean): string {
+export function validateOpenJevBaseUrl(
+  baseUrl: string,
+  hasApiKey: boolean,
+  urlName = 'OPENJEV_BASE_URL',
+  keyName = 'OPENJEV_API_KEY'
+): string {
   const value = baseUrl.trim().replace(/\/+$/, '');
-  if (!value) throw new OpenJevError('missing_base_url', 'OPENJEV_BASE_URL is not set');
+  if (!value) throw new OpenJevError('missing_base_url', `${urlName} is not set`);
   let parsed: URL;
   try {
     parsed = new URL(value);
   } catch {
-    throw new OpenJevError('invalid_url', 'OPENJEV_BASE_URL is not a valid URL');
+    throw new OpenJevError('invalid_url', `${urlName} is not a valid URL`);
   }
   if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) {
     throw new OpenJevError(
       'invalid_url',
-      'OPENJEV_BASE_URL must use http:// or https:// and include a host'
+      `${urlName} must use http:// or https:// and include a host`
     );
   }
   if (parsed.username || parsed.password) {
-    throw new OpenJevError('invalid_url', 'OPENJEV_BASE_URL must not embed credentials');
+    throw new OpenJevError('invalid_url', `${urlName} must not embed credentials`);
   }
   if (parsed.search || parsed.hash) {
     throw new OpenJevError(
       'invalid_url',
-      'OPENJEV_BASE_URL must not contain a query or fragment'
+      `${urlName} must not contain a query or fragment`
     );
   }
   if (hasApiKey && parsed.protocol !== 'https:') {
     throw new OpenJevError(
       'insecure_credentials',
-      'OPENJEV_API_KEY may only be sent to an https:// endpoint'
+      `${keyName} may only be sent to an https:// endpoint`
     );
   }
   return value;
@@ -116,7 +121,7 @@ function transportError(error: unknown, timedOut: boolean): OpenJevError {
   );
 }
 
-async function defaultTransport(
+export async function defaultOpenJevTransport(
   url: string,
   payload: Readonly<Record<string, unknown>>,
   headers: Readonly<Record<string, string>>,
@@ -200,7 +205,7 @@ export class OpenJevDecisionModel {
 
   constructor(
     readonly config: OpenJevConfig = readOpenJevConfig(),
-    private readonly transport: OpenJevTransport = defaultTransport,
+    private readonly transport: OpenJevTransport = defaultOpenJevTransport,
   ) {}
 
   async score(request: unknown): Promise<OpenJevScores> {

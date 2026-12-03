@@ -233,7 +233,7 @@ jobs:
           scope_jq='(env.IGNORE_RE // "") == "" or ((.path | sub("@.*"; "") | split("/") | last) | test(env.IGNORE_RE) | not)'
           list_runs() {
             api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$1&per_page=100" \
-              --jq ".workflow_runs[] | select(.workflow_id != $GITHUB_WORKFLOW_ID and ($2) and (.path | test(\"claude-auto-fix|ci-release-reminder|review-cua-perception-candidates|/cla[.]yml($|@)\") | not) and ($scope_jq)) | [.workflow_id, .id, .name, .conclusion // \"\", .status] | @tsv"
+              --jq ".workflow_runs[] | select(.workflow_id != $GITHUB_WORKFLOW_ID and ($2) and (.path | test(\"claude-auto-fix|ci-release-reminder|review-cua-perception-candidates|/cla[.]yml($|@)\") | not) and ($scope_jq)) | [.workflow_id, .id, .name, .conclusion // \"\", .status, .created_at // \"\"] | @tsv"
           }
           runs() {
             local pr queue
@@ -298,7 +298,7 @@ jobs:
             local open failed s rows run name jobs result
             (( SECONDS - early_checked >= 60 )) || return 1
             early_checked=$SECONDS
-            open=$(sort -t$'\t' -k1,1 -k2,2nr <<<"$current" | awk -F'\t' '$1 != "" && !seen[$1]++ && $NF != "completed" {print $2 "\t" $3}')
+            open=$(sort -t$'\t' -k1,1 -k2,2nr <<<"$current" | awk -F'\t' '$1 != "" && !seen[$1]++ && $5 != "completed" {print $2 "\t" $3}')
             [[ -n "$open" ]] || return 1
             failed=
             for s in "$sha" ${queue_sha:+"$queue_sha"}; do
@@ -324,7 +324,7 @@ jobs:
           previous=
           while :; do
             current=$(runs) || exit 1
-            if [[ -n "$current" && "$current" == "$previous" ]] && awk -F'\t' '$NF != "completed" { exit 1 }' <<<"$current"; then
+            if [[ -n "$current" && "$current" == "$previous" ]] && awk -F'\t' '$5 != "completed" { exit 1 }' <<<"$current"; then
               break
             fi
             previous=$current
@@ -332,7 +332,7 @@ jobs:
             # Everything finished: the next listing only has to confirm the same set, so look again
             # in 10 s instead of after a full poll interval (up to 60 s). That wait, twice, was most
             # of the gate's median 1.9 min after the last check (CUA-3558).
-            if [[ -n "$current" ]] && awk -F'\t' '$NF != "completed" { exit 1 }' <<<"$current"; then
+            if [[ -n "$current" ]] && awk -F'\t' '$5 != "completed" { exit 1 }' <<<"$current"; then
               sleep 10
             else
               sleep "$(poll_interval)"
@@ -344,8 +344,20 @@ jobs:
             verdict=skipped
             name=$(awk -F'\t' -v w="$workflow" '$1 == w {print $3; exit}' <<<"$current")
             newest=1
-            for run in $(awk -F'\t' -v w="$workflow" '$1 == w {print $2}' <<<"$current" | sort -rn); do
+            # Newest first by creation time (then id); a row without a time sorts by id.
+            for run in $(awk -F'\t' -v w="$workflow" '$1 == w {print $6 "\t" $2}' <<<"$current" | sort -t$'\t' -k1,1r -k2,2nr | cut -f2); do
               conclusion=$(awk -F'\t' -v r="$run" '$2 == r {print $4}' <<<"$current")
+              # A cancelled run that GitHub cancelled at creation through concurrency has a sibling run of the
+              # same workflow on the same head created at the same moment or later (a labeled event right after
+              # an opened one, #8869). That sibling is the run the concurrency group kept, and it is judged
+              # instead. The sibling must not itself be cancelled and both creation times must be known, so a
+              # lone cancelled run, one with only an older sibling, or two cancelled runs still fail the gate.
+              if [[ "$conclusion" == cancelled ]] && awk -F'\t' -v w="$workflow" -v r="$run" '
+                  $1 == w && $2 == r { c = $6 }
+                  $1 == w && $2 != r && $4 != "cancelled" && $6 != "" { s[$2] = $6 }
+                  END { if (c == "") exit 1; for (i in s) if (s[i] >= c) exit 0; exit 1 }' <<<"$current"; then
+                continue
+              fi
               (( newest )) || [[ "$conclusion" != cancelled ]] || continue
               newest=0
               jobs=$(api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100" \

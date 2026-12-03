@@ -54,7 +54,7 @@ List, launch, quit, front and arrange apps and windows. [Reference](/cua-driver/
 | Tool | Description | Platforms |
 | --- | --- | --- |
 | <span id="list_apps"></span>[`list_apps`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#list_apps) | List macOS apps, both currently running and installed-but-not-running, with per-app state flags: - running: is a process for this app live? | macOS, Linux, Windows |
-| <span id="list_windows"></span>[`list_windows`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#list_windows) | List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): layer-0 only without `pid`, every layer with `pid`. | macOS, Linux, Windows |
+| <span id="list_windows"></span>[`list_windows`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#list_windows) | List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. | macOS, Linux, Windows |
 | <span id="launch_app"></span>[`launch_app`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#launch_app) | Launch a macOS app in the background: the target does NOT come to the foreground. | macOS, Linux, Windows |
 | <span id="kill_app"></span>[`kill_app`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#kill_app) | Force-terminate a process by pid (kill -9 equivalent on macOS / Linux; taskkill /F equivalent on Windows). | macOS, Linux, Windows |
 | <span id="bring_to_front"></span>[`bring_to_front`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#bring_to_front) | Persistently activate an app and leave it in the foreground. | macOS, Linux, Windows |
@@ -198,7 +198,8 @@ Show, animate and style the agent cursor. [Reference](/cua-driver/reference/mcp-
 | <span id="set_agent_cursor_enabled"></span>[`set_agent_cursor_enabled`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#set_agent_cursor_enabled) | Show or hide the agent cursor owned by a session. | macOS, Linux, Windows |
 | <span id="set_agent_cursor_motion"></span>[`set_agent_cursor_motion`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#set_agent_cursor_motion) | Configure the movement style, timing, effects and visibility timing for a session cursor. | macOS, Linux, Windows |
 | <span id="set_agent_cursor_theme"></span>[`set_agent_cursor_theme`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#set_agent_cursor_theme) | Select an already-installed cursor theme for a session. | macOS, Linux, Windows |
-| <span id="get_agent_cursor_state"></span>[`get_agent_cursor_state`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#get_agent_cursor_state) | Return the session cursor's theme, semantic playback, position, visibility, and motion. | macOS, Linux, Windows |
+| <span id="set_agent_cursor_badge"></span>[`set_agent_cursor_badge`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#set_agent_cursor_badge) | Show or hide the session label text beneath a session's cursor. | macOS, Linux, Windows |
+| <span id="get_agent_cursor_state"></span>[`get_agent_cursor_state`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#get_agent_cursor_state) | Return the session cursor's theme, semantic playback, position, visibility, motion, and badge settings. | macOS, Linux, Windows |
 
 ## Recording tools
 

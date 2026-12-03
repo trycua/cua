@@ -869,14 +869,11 @@ pub(crate) async fn focus_by_pixel(
     session: Option<String>,
     session_id: Option<String>,
     from_zoom: bool,
+    native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
 ) -> Result<(), cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::tool::Tool;
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "background",
-        "action": "focus",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "background", "focus", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
         if let Some(lease) = mutation_lease {
@@ -933,11 +930,7 @@ pub(crate) async fn focus_by_pixel(
 
     // Some renderer surfaces do not expose a usable AX focus action. The
     // explicit foreground rung retains its real-click fallback for them.
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "foreground",
-        "action": "press",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "foreground", "press", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
     }
@@ -961,6 +954,29 @@ pub(crate) async fn focus_by_pixel(
     // Let the renderer register focus before the keystrokes.
     await_pixel_focus(pid, window_id, x, y).await;
     Ok(())
+}
+
+/// The ClickTool arguments for one rung of [`focus_by_pixel`]. A point that is
+/// already in native window pixels (a web element's AX centre) is marked so
+/// ClickTool does not rescale it by the last screenshot's ratio (#9155);
+/// caller pixels stay in screenshot space.
+fn focus_click_args(
+    pid: i32,
+    x: f64,
+    y: f64,
+    delivery_mode: &str,
+    action: &str,
+    native_pixels: bool,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({
+        "pid": pid, "x": x, "y": y,
+        "delivery_mode": delivery_mode,
+        "action": action,
+    });
+    if native_pixels {
+        args[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
+    }
+    args
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
@@ -1926,6 +1942,28 @@ mod cursor_overlay_facility_tests {
             .invoke(serde_json::json!({"x": 10, "y": 20, "session": "test"}))
             .await;
         assert_facility_unavailable(result);
+    }
+}
+
+#[cfg(test)]
+mod focus_click_args_tests {
+    use super::focus_click_args;
+    use cua_driver_core::snapshot_store::{SnapshotStore, NATIVE_WINDOW_PIXELS_ARG};
+
+    #[test]
+    fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
+        // #9155: web_ax_focus_point returns native window pixels. Without the
+        // marker, ClickTool multiplied them by the last screenshot's downscale
+        // ratio (a miss), or refused when the latest read had no screenshot.
+        let store = SnapshotStore::<crate::ax::snapshot::AxSnapshot>::new();
+        for (delivery, action) in [("background", "focus"), ("foreground", "press")] {
+            let native = focus_click_args(1, 280.0, 510.0, delivery, action, true);
+            assert_eq!(native[NATIVE_WINDOW_PIXELS_ARG], serde_json::json!(true));
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            let caller = focus_click_args(1, 280.0, 510.0, delivery, action, false);
+            assert!(caller.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
+            assert!(store.screenshot_scale(1, Some(2), &caller).is_err());
+        }
     }
 }
 

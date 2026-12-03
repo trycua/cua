@@ -150,8 +150,8 @@ fn focus_hotkey_element(pid: i32, element_ptr: usize) -> anyhow::Result<()> {
     }
 }
 
-/// The screenshot-pixel centre of a snapshot element in web content, so the
-/// pixel focus click can move the page's focus to it. `None` for an element
+/// The native-window-pixel centre of a snapshot element in web content, so
+/// the pixel focus click can move the page's focus to it. `None` for an element
 /// outside a web area.
 async fn web_ax_focus_point(
     pid: i32,
@@ -382,13 +382,15 @@ impl Tool for HotkeyTool {
                     // can be acknowledged without moving the page's focus),
                     // is focused with the pixel focus click (#5355).
                     let focus_xy = match (px, py) {
-                        (Some(x), Some(y)) => Some((x, y)),
+                        (Some(x), Some(y)) => Some((x, y, false)),
                         (None, None) => {
-                            web_ax_focus_point(pid, wid, element_guard.clone(), element_index).await
+                            web_ax_focus_point(pid, wid, element_guard.clone(), element_index)
+                                .await
+                                .map(|(x, y)| (x, y, true))
                         }
                         _ => None,
                     };
-                    if let Some((x, y)) = focus_xy {
+                    if let Some((x, y, native_pixels)) = focus_xy {
                         let lease = match super::gate_background_window_action(
                             pid,
                             wid,
@@ -414,6 +416,7 @@ impl Tool for HotkeyTool {
                             args.get("from_zoom")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false),
+                            native_pixels,
                             Some(&lease),
                         )
                         .await
@@ -533,11 +536,11 @@ impl Tool for HotkeyTool {
         // the previous app before returning.
         let coordinate_focus = {
             let focus_xy = match ((px, py), web_ax_focus_xy) {
-                ((Some(cx), Some(cy)), _) => Some((cx, cy)),
-                ((None, None), Some(center)) => Some(center),
+                ((Some(cx), Some(cy)), _) => Some((cx, cy, false)),
+                ((None, None), Some((cx, cy))) => Some((cx, cy, true)),
                 _ => None,
             };
-            if let Some((cx, cy)) = focus_xy {
+            if let Some((cx, cy, native_pixels)) = focus_xy {
                 let from_zoom = args
                     .get("from_zoom")
                     .and_then(|v| v.as_bool())
@@ -552,6 +555,7 @@ impl Tool for HotkeyTool {
                     args.opt_str("session"),
                     args.opt_str("_session_id"),
                     from_zoom,
+                    native_pixels,
                     _mutation_lease.as_ref(),
                 )
                 .await

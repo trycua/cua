@@ -310,6 +310,25 @@ For focused native development, the maintainer runner also accepts an exact
 AppKit cell in single-cell mode. See [the runner instructions](../tests/runners/macos-lume/README.md#focused-appkit-development).
 This keeps native preflights and evidence checks but does not certify the full matrix.
 
+For the manual `agent_display` layout regressions (#9185), use a disposable
+logged-in desktop. These tests create virtual monitors and deliberately configure
+a temporary mirror set; do not run them on a shared desktop runner. Run each in
+its own process:
+
+```sh
+cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --lib virtual_display::tests::native_layout_repairs_an_unwanted_mirror_set -- --ignored --exact --test-threads=1
+cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --lib virtual_display::tests::native_layout_multiple_displays_preserve_the_primary_and_cleanup -- --ignored --exact --test-threads=1
+```
+
+The first fixture deliberately mirrors a temporary display, then verifies repair
+of the topology and preservation of the physical screen. The second checks two
+simultaneous displays and cancellation of an invalid configuration. Both restore
+the captured layout on exit. Check the physical display's primary status, bounds,
+and resolution independently after the test process exits. On the macOS 15.7
+validation host, running both fixtures in one process failed to register the third
+virtual display; separate processes passed. This is focused native evidence, not
+certification of the full desktop matrix or a reproduction on macOS 27.2.
+
 Canonical Actions wrapper: manually dispatch
 `.github/workflows/e2e-rust-macos.yml` in `lume` mode at the exact source SHA. It runs the
 logged-in Lume wrapper, including its standalone browser matrix, and emits the certification

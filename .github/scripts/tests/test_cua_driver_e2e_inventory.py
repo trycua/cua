@@ -23,6 +23,7 @@ CRATES_ROOT = REPO_ROOT / "libs/cua-driver/rust/crates"
 TEST_PACKAGES = ("cua-driver", "cua-driver-e2e")
 UNIT_TEST_SOURCES = {
     "cua-driver-sdk": [CRATES_ROOT / "cua-driver-sdk/src/lib.rs"],
+    "platform-macos": [CRATES_ROOT / "platform-macos/src/virtual_display.rs"],
 }
 ALLOWLIST = REPO_ROOT / "libs/cua-driver/tests/manual-e2e-allowlist.txt"
 

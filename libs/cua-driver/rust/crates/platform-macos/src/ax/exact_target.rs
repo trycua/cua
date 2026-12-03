@@ -17,8 +17,9 @@ use cua_driver_core::background_input::{
 
 use super::bindings::{
     attr_is_absent, ax_get_window_id, copy_ax_windows, copy_ax_windows_including, copy_bool_attr,
-    copy_children, copy_children_limited, copy_element_attr, copy_string_attr,
-    focused_element_of_pid, AXUIElementCreateApplication, AXUIElementRef,
+    copy_bool_attr_or_error, copy_children, copy_children_limited, copy_element_attr,
+    copy_string_attr, focused_element_of_pid, kAXErrorAttributeUnsupported, AXError,
+    AXUIElementCreateApplication, AXUIElementRef,
 };
 use super::snapshot::RetainedElement;
 use crate::windows::{describe_window, resolve_window_owner, WindowOwner};
@@ -571,6 +572,18 @@ struct AxWindowRecord {
     minimized: Option<bool>,
 }
 
+/// Interpret a window's `AXMinimized` read. Some borderless and CEF windows do
+/// not expose `AXMinimized` (`kAXErrorAttributeUnsupported`) because they
+/// cannot be minimized; treat that structural absence as not minimized while
+/// failing closed (`None`) on IPC, invalid-element, or missing-value errors.
+fn resolve_window_minimized(raw: Result<Option<bool>, AXError>) -> Option<bool> {
+    match raw {
+        Ok(value) => value,
+        Err(err) if err == kAXErrorAttributeUnsupported => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// Map the application's fresh `AXWindows` — plus the requested window when it
 /// is on another Space — through `_AXUIElementGetWindow`. Windows whose id the
 /// SPI cannot resolve are omitted: an unmappable window can never satisfy an
@@ -581,7 +594,7 @@ unsafe fn ax_window_records(app: AXUIElementRef, pid: i32, window_id: u32) -> Ve
         .filter_map(|window| {
             let record = ax_get_window_id(window).map(|window_id| AxWindowRecord {
                 window_id,
-                minimized: copy_bool_attr(window, "AXMinimized"),
+                minimized: resolve_window_minimized(copy_bool_attr_or_error(window, "AXMinimized")),
             });
             CFRelease(window as CFTypeRef);
             record
@@ -1280,5 +1293,28 @@ mod tests {
             count_competing_keyboard_destinations(42, 10, rows, &records, true),
             0
         );
+    }
+
+    #[test]
+    fn resolve_window_minimized_treats_unsupported_as_not_minimized_and_fails_closed_otherwise() {
+        use super::super::bindings::{
+            kAXErrorAPIDisabled, kAXErrorCannotComplete, kAXErrorInvalidUIElement, kAXErrorNoValue,
+        };
+        use super::{kAXErrorAttributeUnsupported, resolve_window_minimized};
+
+        assert_eq!(resolve_window_minimized(Ok(Some(true))), Some(true));
+        assert_eq!(resolve_window_minimized(Ok(Some(false))), Some(false));
+        assert_eq!(
+            resolve_window_minimized(Err(kAXErrorAttributeUnsupported)),
+            Some(false)
+        );
+        assert_eq!(resolve_window_minimized(Ok(None)), None);
+        assert_eq!(resolve_window_minimized(Err(kAXErrorCannotComplete)), None);
+        assert_eq!(
+            resolve_window_minimized(Err(kAXErrorInvalidUIElement)),
+            None
+        );
+        assert_eq!(resolve_window_minimized(Err(kAXErrorNoValue)), None);
+        assert_eq!(resolve_window_minimized(Err(kAXErrorAPIDisabled)), None);
     }
 }

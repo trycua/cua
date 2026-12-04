@@ -2520,6 +2520,84 @@
    ]
   },
   {
+   "abstract": "Validate YAML or Rego permission policies and dry-run tool calls offline.",
+   "arguments": [],
+   "discussion": "Runs completely offline without contacting a daemon. Validates syntax and rule constraints, and optionally evaluates a tool call against a single policy file or intersected managed and user policy layers.",
+   "examples": [
+    {
+     "command": "cua-driver policy check policy.yaml",
+     "description": "Validate a YAML or Rego policy file offline"
+    },
+    {
+     "command": "cua-driver policy check policy.yaml --tool browser_navigate --args '{\"url\":\"https://example.com\"}'",
+     "description": "Dry-run a tool call against a policy file"
+    }
+   ],
+   "flags": [],
+   "name": "policy",
+   "options": [],
+   "subcommands": [
+    {
+     "abstract": "Validate a policy file or dry-run a tool call against one or two policy layers.",
+     "arguments": [
+      {
+       "help": "Path to a YAML policy file, Rego file, or Rego directory.",
+       "is_optional": false,
+       "name": "policy-file",
+       "type": "Path"
+      }
+     ],
+     "discussion": "Without --tool, validates policy syntax and prints format, sha256, and rule counts. With --tool, evaluates the tool call against the policy layer(s) and exits 0 on ALLOW or 1 on DENY.",
+     "examples": [
+      {
+       "command": "cua-driver policy check policy.yaml",
+       "description": "Validate policy syntax and print its sha256 and rule counts"
+      },
+      {
+       "command": "cua-driver policy check user.yaml --managed managed.yaml --tool browser_navigate --args '{\"url\":\"file:///etc/passwd\"}' --json",
+       "description": "Evaluate intersected managed and user policies as JSON"
+      }
+     ],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable validation or evaluation JSON.",
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "name": "check",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Optional administrator-owned managed policy path to intersect.",
+       "is_optional": true,
+       "name": "managed",
+       "short_name": null,
+       "type": "Path"
+      },
+      {
+       "default_value": null,
+       "help": "Tool name to evaluate against the policy layer(s).",
+       "is_optional": true,
+       "name": "tool",
+       "short_name": null,
+       "type": "String"
+      },
+      {
+       "default_value": null,
+       "help": "JSON object of tool arguments for --tool evaluation (defaults to {}).",
+       "is_optional": true,
+       "name": "args",
+       "short_name": null,
+       "type": "String"
+      }
+     ],
+     "subcommands": []
+    }
+   ]
+  },
+  {
    "abstract": "Output machine-readable CLI and MCP documentation JSON.",
    "arguments": [],
    "discussion": "Used by the docs generator to keep reference pages in sync with the live binary.",

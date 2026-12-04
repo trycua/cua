@@ -18,8 +18,8 @@ pub mod sidebar;
 pub mod stream;
 
 use crate::model::{
-    PowerControl, Space, SpaceOs, SpacePower, SpaceProvider, SpaceRow, SpaceSdkRef, SpaceStatus,
-    ThumbnailScene, normalize_arch,
+    PowerControl, Space, SpaceKind, SpaceOs, SpacePower, SpaceProvider, SpaceRow, SpaceSdkRef,
+    SpaceStatus, ThumbnailScene, normalize_arch,
 };
 use crate::util::{collate, parse_rfc3339_ms};
 use serde::{Deserialize, Serialize};
@@ -320,10 +320,13 @@ pub fn off_msg(power: &SpacePower) -> crate::message::Msg {
 }
 
 /// How a stopped Space is off, for the Status fact's tooltip.
-pub fn off_hint(control: PowerControl) -> &'static str {
+pub fn off_hint(control: PowerControl, kind: Option<SpaceKind>) -> &'static str {
     match control {
         PowerControl::Suspend => {
             "Suspended in memory: it picks up where it left off when you start it."
+        }
+        PowerControl::Stop if kind == Some(SpaceKind::Container) => {
+            "Stopped: files in the container may not survive a restart. Keep important files on a mounted Cua Volume."
         }
         PowerControl::Stop => "Shut down: its disk is kept, anything unsaved was lost.",
     }

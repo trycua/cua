@@ -837,8 +837,8 @@
     {
       "name": "stop_space",
       "category": "lifecycle",
-      "description": "Turn a Space off: stop it (disk kept, memory freed) or, with suspend, suspend it (memory kept).",
-      "instructions": "Turns a Space off the way its provider can. By default it stops: a local VM (QEMU or Lume) shuts down with its disk kept and gives its memory back to the machine, a local container stops or is suspended as its runtime can, a Space one of your computers provides is stopped by that computer, and a Space in your own cloud (on=\"aws\", \"gcp\") is stopped there: compute billing stops, its disk stays (storage is still billed); a Hetzner server (on=\"hetzner\") is stopped too, but Hetzner keeps billing a stopped server, so delete it to stop the charge. suspend=true suspends a local container or QEMU VM instead: its memory is kept (so it still uses it) and it resumes where it was. Anything streaming from the Space and any hotspot on it end first. A Modal sandbox, a Space added by address and your own computers on the relay cannot be turned off (wrong_provider); delete_space deletes a Space instead. start_space turns it on again.",
+      "description": "Turn a Space off: stop it (memory freed, file persistence depends on the runtime) or suspend it (memory kept).",
+      "instructions": "Turns a Space off the way its provider can. By default it stops: a local VM (QEMU or Lume) shuts down with its disk kept and gives its memory back to the machine, a local container stops or is suspended as its runtime can (root files may be lost on stop, so keep important files on a mounted Cua Volume), a Space one of your computers provides is stopped by that computer, and a Space in your own cloud (on=\"aws\", \"gcp\") is stopped there: compute billing stops, its disk stays (storage is still billed); a Hetzner server (on=\"hetzner\") is stopped too, but Hetzner keeps billing a stopped server, so delete it to stop the charge. suspend=true suspends a local container or QEMU VM instead: its memory is kept (so it still uses it) and it resumes where it was. Anything streaming from the Space and any hotspot on it end first. A Modal sandbox, a Space added by address and your own computers on the relay cannot be turned off (wrong_provider); delete_space deletes a Space instead. start_space turns it on again.",
       "platforms": [
         "macos",
         "windows",
@@ -882,7 +882,7 @@
             "type": "string"
           },
           "suspend": {
-            "description": "Suspend it instead: keep its memory so it resumes where it was (a\nlocal container or QEMU VM). Default false: stop it, keeping its\ndisk and giving its memory back to the machine.",
+            "description": "Suspend it instead: keep its memory so it resumes where it was (a\nlocal container or QEMU VM). Default false: use the runtime's normal stop\nbehavior. Local container files may not survive a stop.",
             "type": "boolean"
           }
         },

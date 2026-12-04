@@ -305,8 +305,8 @@ pub struct StopSpace {
     /// Space id or name.
     pub space: SpaceArg,
     /// Suspend it instead: keep its memory so it resumes where it was (a
-    /// local container or QEMU VM). Default false: stop it, keeping its
-    /// disk and giving its memory back to the machine.
+    /// local container or QEMU VM). Default false: use the runtime's normal stop
+    /// behavior. Local container files may not survive a stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend: Option<bool>,
 }

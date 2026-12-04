@@ -920,11 +920,22 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
     // Read WM_CLASS.
     let wm_class = get_x11_wm_class(&conn, window).unwrap_or_default();
 
+    x11_property_tree(xid, title, wm_class, query)
+}
+
+fn x11_property_tree(
+    xid: u64,
+    title: String,
+    wm_class: String,
+    query: Option<&str>,
+) -> AtspiTreeResult {
     let mut md = String::new();
     let mut nodes = vec![];
 
     let root_node = AtspiNode {
-        element_index: Some(0),
+        // X11 properties identify a window, not an actionable AT-SPI object.
+        // Keep this discovery row out of the token projection and snapshot.
+        element_index: None,
         role: "window".into(),
         name: if title.is_empty() {
             None
@@ -942,7 +953,7 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
             Some(wm_class.clone())
         },
         document_uri: None,
-        actions: vec!["activate".into()],
+        actions: vec![],
         element_key: xid,
         identity: None,
         depth: 0,
@@ -950,10 +961,7 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
         in_web_content: false,
         object_ref: None,
     };
-    md.push_str(&format!(
-        "- [0] window \"{}\" [actions=[activate]]\n",
-        title
-    ));
+    md.push_str(&format!("- window \"{}\"\n", title));
     nodes.push(root_node);
 
     let raw_md = md;
@@ -1135,6 +1143,37 @@ mod budget_tests {
         assert!(result.tree_markdown.contains("frame \"Untitled\""));
         // Nodes are the unfiltered prefix: indices stay valid for actuation.
         assert_eq!(result.nodes.len(), 2);
+    }
+
+    #[test]
+    fn x11_property_metadata_does_not_advertise_snapshot_rows_or_actions() {
+        use cua_driver_core::snapshot_store::SnapshotPayload;
+
+        let result = x11_property_tree(42, "Fallback window".into(), "fixture".into(), None);
+        assert_eq!(result.tree_markdown, "- window \"Fallback window\"\n");
+        assert_eq!(result.nodes.len(), 1);
+        let node = &result.nodes[0];
+        assert_eq!(node.name.as_deref(), Some("Fallback window"));
+        assert_eq!(node.description.as_deref(), Some("fixture"));
+        assert_eq!(node.element_key, 42);
+        assert_eq!(node.element_index, None);
+        assert!(node.actions.is_empty());
+        assert!(node.identity.is_none());
+        assert!(node.object_ref.is_none());
+        assert_eq!(snapshot::AtspiSnapshot::from_nodes(&result.nodes).len(), 0);
+        assert!(!result.trusted);
+        assert!(result.window_scoped);
+    }
+
+    #[test]
+    fn x11_discovery_metadata_remains_queryable() {
+        let make = |query| x11_property_tree(42, "Fallback window".into(), "fixture".into(), query);
+        assert_eq!(
+            make(Some("Fallback")).tree_markdown,
+            "- window \"Fallback window\"\n"
+        );
+        assert!(make(Some("absent")).tree_markdown.is_empty());
+        assert_eq!(make(None).nodes.len(), 1);
     }
 
     #[test]

@@ -581,7 +581,15 @@ pub(crate) struct ManagedBrowser {
     profile: PathBuf,
     delete_profile: bool,
     marker: ProfileMarker,
-    owner_sessions: Vec<String>,
+    // Only the preparing session controls the lifetime of this browser.
+    owner_session: String,
+    transport_session: Option<String>,
+}
+
+impl ManagedBrowser {
+    fn access_sessions(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.owner_session.as_str()).chain(self.transport_session.as_deref())
+    }
 }
 
 impl Drop for ManagedBrowser {
@@ -1266,8 +1274,7 @@ impl BrowserEngine {
             .unwrap()
             .iter()
             .find(|browser| {
-                browser.owned_pid == pid
-                    && browser.owner_sessions.iter().any(|owner| owner == session)
+                browser.owned_pid == pid && browser.access_sessions().any(|owner| owner == session)
             })
             .and_then(|browser| browser.fingerprint.clone());
         let Some(launched) = launched else {
@@ -1301,7 +1308,8 @@ impl BrowserEngine {
                 mode: PrepareProfileMode::IsolatedNew,
                 name: None,
             },
-            owner_sessions: vec![session.to_owned()],
+            owner_session: session.to_owned(),
+            transport_session: None,
         });
     }
 
@@ -1313,9 +1321,7 @@ impl BrowserEngine {
             let mut browsers = self.managed_browsers.lock().unwrap();
             let (reaped, kept) = std::mem::take(&mut *browsers)
                 .into_iter()
-                .partition::<Vec<_>, _>(|browser| {
-                    browser.owner_sessions.iter().any(|owner| owner == session)
-                });
+                .partition::<Vec<_>, _>(|browser| browser.owner_session == session);
             *browsers = kept;
             reaped
         };
@@ -1323,7 +1329,7 @@ impl BrowserEngine {
             let Some(fingerprint) = &browser.fingerprint else {
                 continue;
             };
-            for owner in &browser.owner_sessions {
+            for owner in browser.access_sessions() {
                 self.protected_resource_ownership
                     .remove_process(owner, fingerprint);
             }
@@ -1487,28 +1493,25 @@ impl BrowserEngine {
             }
         };
         let prepared_pid = endpoint.ownership.owner_pid;
-        let mut owner_sessions = vec![request.session];
-        if let Some(transport_session) = request.transport_session {
-            if !owner_sessions.contains(&transport_session) {
-                owner_sessions.push(transport_session);
-            }
-        }
-        let fingerprint = self.platform.process_fingerprint(prepared_pid).await.ok();
-        if let Some(fingerprint) = &fingerprint {
-            for owner in &owner_sessions {
+        let browser = ManagedBrowser {
+            child,
+            owned_pid: prepared_pid,
+            fingerprint: self.platform.process_fingerprint(prepared_pid).await.ok(),
+            profile: prepared_profile.path,
+            delete_profile: prepared_profile.delete_on_cleanup,
+            marker: prepared_profile.marker,
+            transport_session: request
+                .transport_session
+                .filter(|id| id != &request.session),
+            owner_session: request.session,
+        };
+        if let Some(fingerprint) = &browser.fingerprint {
+            for owner in browser.access_sessions() {
                 self.protected_resource_ownership
                     .mark_driver_owned_process(owner, fingerprint.clone());
             }
         }
-        self.managed_browsers.lock().unwrap().push(ManagedBrowser {
-            child,
-            owned_pid: prepared_pid,
-            fingerprint,
-            profile: prepared_profile.path,
-            delete_profile: prepared_profile.delete_on_cleanup,
-            marker: prepared_profile.marker,
-            owner_sessions,
-        });
+        self.managed_browsers.lock().unwrap().push(browser);
         Ok(PrepareOutcome {
             action: PrepareAction::LaunchedIsolatedBrowser,
             endpoint: Some(endpoint),

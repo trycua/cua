@@ -721,7 +721,9 @@ fn after_unlanded_ax_write(
         Some(TypedProgress::Unchanged) => UnlandedAxWrite::TypeKeys(AxAttempt::Unchanged),
         Some(TypedProgress::Unverifiable) => UnlandedAxWrite::TypeKeys(AxAttempt::Unverifiable),
         None => UnlandedAxWrite::TypeKeys(AxAttempt::Rejected),
-        Some(TypedProgress::Complete | TypedProgress::Partial(_)) => unreachable!(),
+        Some(TypedProgress::Complete | TypedProgress::Partial(_) | TypedProgress::Changed) => {
+            unreachable!()
+        }
     }
 }
 
@@ -947,8 +949,8 @@ const DEFAULT_DELAY_MS: u64 = 0;
 /// Pace used to retype the undelivered tail when a batched send did not land.
 const RETYPE_TAIL_DELAY_MS: u64 = 30;
 
-/// A readable field that has not changed at all after this long is not going
-/// to (an app ignoring synthesized keys, or web content echoing a stale
+/// A readable field that has not grown and has not moved for this long is not
+/// going to (an app ignoring synthesized keys, or web content echoing a stale
 /// AXValue). Stop polling instead of burning the whole drain timeout.
 const UNCHANGED_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -1072,6 +1074,7 @@ enum TypedProgress {
     Complete,
     Partial(usize),
     Unchanged,
+    Changed,
     Unverifiable,
 }
 
@@ -1129,15 +1132,12 @@ fn typed_progress(
     let Some(before) = before else {
         return TypedProgress::Unverifiable;
     };
-    let delivered = after
-        .chars()
-        .count()
-        .saturating_sub(before.chars().count())
-        .min(text.chars().count());
-    if delivered == 0 {
-        TypedProgress::Unchanged
-    } else {
-        TypedProgress::Partial(delivered)
+    if after == before {
+        return TypedProgress::Unchanged;
+    }
+    match after.chars().count().saturating_sub(before.chars().count()) {
+        0 => TypedProgress::Changed,
+        delivered => TypedProgress::Partial(delivered.min(text.chars().count())),
     }
 }
 
@@ -1573,33 +1573,65 @@ fn await_typed_delivery(
     text: &str,
     terminal: bool,
     deadline: std::time::Instant,
+    read_value: impl FnMut() -> Option<String>,
+    is_web: impl FnOnce() -> bool,
+) -> (bool, Option<usize>) {
+    await_typed_delivery_on(
+        before,
+        text,
+        terminal,
+        deadline,
+        read_value,
+        is_web,
+        std::time::Instant::now,
+    )
+}
+
+fn await_typed_delivery_on(
+    before: Option<&str>,
+    text: &str,
+    terminal: bool,
+    deadline: std::time::Instant,
     mut read_value: impl FnMut() -> Option<String>,
     is_web: impl FnOnce() -> bool,
+    mut now: impl FnMut() -> std::time::Instant,
 ) -> (bool, Option<usize>) {
     let terminal_copies =
         terminal.then(|| before.map_or(usize::MAX, |before| before.matches(text).count()));
     let mut best_partial = None;
-    let started = std::time::Instant::now();
+    let mut last_value = None;
+    let mut still_since = now();
     let mut deadline = deadline;
     loop {
         let after = read_value();
-        match typed_progress(before, after.as_deref(), text, terminal_copies) {
+        let progress = typed_progress(before, after.as_deref(), text, terminal_copies);
+        if last_value.is_some() && after != last_value {
+            still_since = now();
+        }
+        last_value = after;
+        let growing = match progress {
             TypedProgress::Complete => return (true, Some(text.chars().count())),
             TypedProgress::Partial(delivered) => {
                 best_partial =
                     Some(best_partial.map_or(delivered, |best: usize| best.max(delivered)));
+                true
             }
             TypedProgress::Unverifiable => return (false, None),
+            TypedProgress::Changed => {
+                best_partial = None;
+                false
+            }
             TypedProgress::Unchanged => {
                 // A readable unchanged value is an observed zero-character
                 // delivery, not an unverifiable success.
                 best_partial.get_or_insert(0);
-                if best_partial == Some(0) && started.elapsed() >= UNCHANGED_GIVE_UP {
-                    deadline = std::time::Instant::now();
-                }
+                false
             }
+        };
+        if !growing && now().duration_since(still_since) >= UNCHANGED_GIVE_UP {
+            deadline = now();
         }
-        if std::time::Instant::now() >= deadline {
+        if now() >= deadline {
             if best_partial == Some(0) && is_web() {
                 best_partial = None;
             }
@@ -2179,20 +2211,16 @@ fn type_text_in_key_window(
                 delivered_chars: None,
             }));
         }
-        if let Some(TypedProgress::Partial(delivered_chars)) = ax_progress {
-            let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
-            return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
-                detail: format!(" via partial AX write into{idx_str} {role} \"{title}\""),
-                path: PATH_AX,
-                verified: false,
-                delivered_chars: Some(delivered_chars),
-            }));
+        let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
+        if let Some(outcome) =
+            unconfirmed_ax_write(ax_progress, &format!("{idx_str} {role} \"{title}\""))
+        {
+            return Ok(TypeTextDelivery::Typed(outcome));
         }
         ax_attempt = match after_unlanded_ax_write(ax_progress, write_applies_late) {
             UnlandedAxWrite::TypeKeys(attempt) => attempt,
             // Firefox accepts the write but updates AXValue later (#5383).
             UnlandedAxWrite::MayHaveLanded => {
-                let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
                 let return_note = if submit_body.is_some() {
                     "; Return was not sent"
                 } else {
@@ -2257,6 +2285,22 @@ fn type_text_in_key_window(
         verified,
         delivered_chars,
     }))
+}
+
+fn unconfirmed_ax_write(progress: Option<TypedProgress>, target: &str) -> Option<TypeTextOutcome> {
+    let (via, delivered_chars) = match progress? {
+        TypedProgress::Partial(delivered) => ("partial AX write", Some(delivered)),
+        TypedProgress::Changed => ("AX write", None),
+        TypedProgress::Complete | TypedProgress::Unchanged | TypedProgress::Unverifiable => {
+            return None
+        }
+    };
+    Some(TypeTextOutcome {
+        detail: format!(" via {via} into{target}"),
+        path: PATH_AX,
+        verified: false,
+        delivered_chars,
+    })
 }
 
 /// The text view an `AXValue` insert writes to.
@@ -2620,6 +2664,10 @@ fn no_focused_text_input_refusal(
 
 #[cfg(test)]
 mod tests {
+    const CLOCK_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+    const GIVE_UP_READS: u32 =
+        (super::UNCHANGED_GIVE_UP.as_millis() / CLOCK_STEP.as_millis()) as u32;
+
     /// A kitty text view whose `AXValue` writes return `err`. It reads
     /// `before` (blank, as an unfocused kitty reads) until written to, then
     /// `after`.
@@ -3205,17 +3253,109 @@ mod tests {
 
     #[test]
     fn zero_progress_stops_polling_after_the_give_up_window() {
-        let started = std::time::Instant::now();
+        assert_eq!(
+            reads_until_settled(Some("abc"), &["abc"], "xyz"),
+            ((false, Some(0)), GIVE_UP_READS)
+        );
+    }
+
+    #[test]
+    fn a_changed_read_back_that_did_not_grow_is_not_a_zero_delivery() {
+        let text = "abcdefghijklmnopq";
+        assert_eq!(
+            typed_progress(Some("xx"), Some("aq"), text, None),
+            TypedProgress::Changed
+        );
+        assert_eq!(
+            typed_progress(Some("xxx"), Some("a"), text, None),
+            TypedProgress::Changed
+        );
+        assert_eq!(
+            typed_progress(
+                Some("say hello world"),
+                Some("say \u{201c}hi\u{201d}"),
+                "\"hi\"",
+                None
+            ),
+            TypedProgress::Changed
+        );
+        assert_eq!(
+            typed_progress(Some("$ "), Some("$ "), text, None),
+            TypedProgress::Unchanged
+        );
+        assert_eq!(
+            typed_progress(Some(""), Some("ab"), text, None),
+            TypedProgress::Partial(2)
+        );
+    }
+
+    #[test]
+    fn a_shrinking_read_back_keeps_polling_until_the_text_shows() {
+        let mut values = std::collections::VecDeque::from(["h", "hi"]);
+        let mut reads = 0;
         let outcome = await_typed_delivery(
-            Some("abc"),
-            "xyz",
+            Some("xx"),
+            "hi",
             false,
-            started + DELIVERY_DRAIN_TIMEOUT,
-            || Some("abc".to_string()),
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            || {
+                reads += 1;
+                values.pop_front().map(str::to_owned)
+            },
             || false,
         );
-        assert_eq!(outcome, (false, Some(0)));
-        assert!(started.elapsed() < DELIVERY_DRAIN_TIMEOUT / 2);
+        assert_eq!(outcome, (true, Some(2)));
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn a_still_changed_read_back_stops_polling_after_the_give_up_window() {
+        assert_eq!(
+            reads_until_settled(Some("xx"), &["aq"], "abcdefghijklmnopq"),
+            ((false, None), GIVE_UP_READS)
+        );
+    }
+
+    #[test]
+    fn a_moving_changed_read_back_keeps_polling_until_the_text_shows() {
+        let values = ["d", "dr", "dra", "draf", "draft", "draft ", "final"];
+        assert!(values.len() as u32 > GIVE_UP_READS);
+        assert_eq!(
+            reads_until_settled(Some("draft one"), &values, "final"),
+            ((true, Some(5)), values.len() as u32)
+        );
+    }
+
+    #[test]
+    fn an_ax_write_that_changed_the_field_is_not_typed_again() {
+        let target = " [3] AXTextField \"Name\"";
+        let changed = unconfirmed_ax_write(Some(TypedProgress::Changed), target)
+            .expect("a changed field took the write");
+        assert_eq!(changed.path, PATH_AX);
+        assert!(!changed.verified);
+        assert_eq!(changed.delivered_chars, None);
+        assert_eq!(
+            changed.detail,
+            " via AX write into [3] AXTextField \"Name\""
+        );
+        let partial = unconfirmed_ax_write(Some(TypedProgress::Partial(2)), target)
+            .expect("a partial write is reported");
+        assert_eq!(partial.delivered_chars, Some(2));
+        assert_eq!(
+            partial.detail,
+            " via partial AX write into [3] AXTextField \"Name\""
+        );
+        for progress in [
+            None,
+            Some(TypedProgress::Complete),
+            Some(TypedProgress::Unchanged),
+            Some(TypedProgress::Unverifiable),
+        ] {
+            assert!(
+                unconfirmed_ax_write(progress, target).is_none(),
+                "{progress:?}"
+            );
+        }
     }
 
     #[test]
@@ -3313,7 +3453,7 @@ mod tests {
             (ran, "$ git push\nok\n$ git pu", true, Partial(6)),
             ("$ ", "$ git push", true, Complete),
             (ran, "$ git push\nok\n$ git push", true, Complete),
-            ("$ git push\nok\n$ clear", "$ git push", true, Unchanged),
+            ("$ git push\nok\n$ clear", "$ git push", true, Changed),
             (ran, ran, true, Unchanged),
             ("git push", "git push", false, Complete),
             (ran, "$ git push\nok\n$ git pu", false, Complete),
@@ -3601,5 +3741,28 @@ mod tests {
             assert!(key_forwarder_delivery_error(Some(forwarder), true, Some(7)).is_none());
         }
         assert!(key_forwarder_delivery_error(None, false, None).is_none());
+    }
+
+    fn reads_until_settled(
+        before: Option<&str>,
+        values: &[&str],
+        text: &str,
+    ) -> ((bool, Option<usize>), u32) {
+        let start = std::time::Instant::now();
+        let reads = std::cell::Cell::new(0);
+        let outcome = await_typed_delivery_on(
+            before,
+            text,
+            false,
+            start + DELIVERY_DRAIN_TIMEOUT,
+            || {
+                let index = (reads.get() as usize).min(values.len() - 1);
+                reads.set(reads.get() + 1);
+                Some(values[index].to_owned())
+            },
+            || false,
+            || start + CLOCK_STEP * reads.get(),
+        );
+        (outcome, reads.get())
     }
 }

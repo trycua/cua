@@ -1252,6 +1252,80 @@ pub fn send_wheel_synthesized(sx: i32, sy: i32, ticks: i32, horizontal: bool) ->
     Ok(())
 }
 
+/// Window-scoped `scroll` with `delivery_mode:"foreground"` (#6337): front
+/// `target`, send the wheel at screen `(sx, sy)`, let it settle, then give
+/// the previous foreground window back, by the rule in
+/// [`crate::scroll_turn::plan`]. A refused fronting sends nothing. Once the
+/// wheel is inserted the call succeeds and reports how the restore ended, so
+/// a failed restore never hides a scroll that happened.
+pub(crate) fn send_wheel_foreground_turn(
+    target: u64,
+    sx: i32,
+    sy: i32,
+    ticks: i32,
+    horizontal: bool,
+) -> Result<crate::scroll_turn::ForegroundOutcome> {
+    use crate::scroll_turn::{plan, ForegroundOutcome, RestorePlan};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let target = HWND(target as *mut _);
+    if target.0.is_null() {
+        bail!("invalid target hwnd");
+    }
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target.0 as u64) {
+        bail!(msg);
+    }
+    let root = |hwnd: HWND| -> usize {
+        if hwnd.0.is_null() {
+            return 0;
+        }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        if root.0.is_null() {
+            hwnd.0 as usize
+        } else {
+            root.0 as usize
+        }
+    };
+    let previous = unsafe { GetForegroundWindow() };
+    let previous_root = root(previous);
+    let target_root = root(target);
+    if previous_root != target_root && !unsafe { crate::input::force_foreground_assisted(target) }.0
+    {
+        let actual = unsafe { GetForegroundWindow() };
+        bail!(
+            "foreground_unavailable: Windows did not activate exact target HWND {:?} \
+             (actual foreground HWND {:?}); no wheel input was sent",
+            target.0,
+            actual.0
+        );
+    }
+
+    let sent = send_wheel_synthesized(sx, sy, ticks, horizontal);
+    // The wheel is assigned to the target's queue when the system reads it;
+    // let that happen before the foreground moves back.
+    sleep(Duration::from_millis(120));
+
+    let alive = !previous.0.is_null() && unsafe { IsWindow(Some(previous)) }.as_bool();
+    let current_root = root(unsafe { GetForegroundWindow() });
+    let plan = plan(previous_root, alive, target_root, current_root);
+    let restored = plan == RestorePlan::Restore
+        && unsafe {
+            crate::input::force_foreground_attached(previous) || {
+                sleep(Duration::from_millis(12));
+                crate::input::force_foreground_attached(previous)
+            }
+        };
+    let outcome = ForegroundOutcome::from_plan(plan, restored);
+    if let Err(error) = sent {
+        // The wheel may not have been inserted, so do not say it was sent.
+        if outcome.foreground_restored() {
+            return Err(error);
+        }
+        bail!("{error} Focus was not restored: the target window stays in front.");
+    }
+    Ok(outcome)
+}
+
 /// Return the current foreground window for desktop-scope keyboard and drag
 /// operations, which intentionally target whatever the user can currently see.
 pub fn foreground_window() -> Result<u64> {

@@ -27,7 +27,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 3.1–7.4 GB initially; grows with use"
+          "Disk: 3.1–7.3 GB initially; grows with use"
         ],
         "step": 0,
         "summary": [
@@ -71,7 +71,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 3.1–7.4 GB initially; grows with use"
+          "Disk: 3.1–7.3 GB initially; grows with use"
         ],
         "step": 0,
         "summary": [
@@ -973,7 +973,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 3.1–7.4 GB initially; grows with use"
+          "Disk: 3.1–7.3 GB initially; grows with use"
         ],
         "step": 2,
         "summary": [

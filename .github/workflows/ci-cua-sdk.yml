@@ -306,9 +306,9 @@ jobs:
         with:
           name: rust-linux-tests
           path: ${{ runner.temp }}
-      - name: Test Spaces discovery and post-create directory failures
+      - name: Test Spaces discovery, post-create directory failures and the presence datagram channel choice
         if: matrix.shard == 1
-        run: cargo test --locked -p cua-spaces --test relay --test cloud_discovery -- --test-threads=4
+        run: cargo test --locked -p cua-spaces --test relay --test cloud_discovery --test presence_datagram_background --test presence_datagram_passthrough -- --test-threads=4
       - name: Test the mesh, and its scale budgets (offline or unresponsive computers never hold up the rest)
         if: matrix.shard == 1
         # The scale scenarios run one at a time: each starts 20 nodes and
@@ -466,9 +466,9 @@ jobs:
           workspaces: libs/cua
           shared-key: libs-cua-test
           save-always: "true"
-      - name: Test Spaces discovery and post-create directory failures
+      - name: Test Spaces discovery, post-create directory failures and the presence datagram channel choice
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p cua-spaces --test relay --test cloud_discovery -- --test-threads=4
+        run: cargo test --locked --no-fail-fast -p cua-spaces --test relay --test cloud_discovery --test presence_datagram_background --test presence_datagram_passthrough -- --test-threads=4
       - name: Test the mesh, and its scale budgets (offline or unresponsive computers never hold up the rest)
         if: ${{ !cancelled() }}
         # The scale scenarios run one at a time: each starts 20 nodes and

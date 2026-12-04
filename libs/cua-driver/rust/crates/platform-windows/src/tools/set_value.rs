@@ -41,8 +41,14 @@ impl Tool for SetValueTool {
                   an editable combo gets the text typed into its edit field. A drop-down list \
                   without that option is refused with the list of options. Other combo boxes get \
                   a UIA value write, which the app may not treat as a selection.\n\n\
-                For free-form text entry that the target accepts via keystrokes only, prefer \
-                `type_text` — UIA ValuePattern writes are ignored by some web inputs (same \
+                A ValuePattern write sends the app no change notification from the driver, and \
+                some controls raise none for it (a multiline WinForms TextBox on .NET \
+                Framework did not raise TextChanged), so the app's validation, dirty flags or auto-save may not run. \
+                The result says what is known: `verified:false`, `change_notified:false` (the \
+                driver sent none), and `written` from a read-back. A password field's value \
+                is never echoed. When the app has to react to the value, focus the field and \
+                use `type_text` (delivery_mode \"foreground\" if background keystrokes do \
+                not reach it). Some web inputs ignore ValuePattern writes entirely (same \
                 caveat as Swift's `AXValue`-vs-WebKit).".into(),
             input_schema: json!({
                 "type":"object","required":["value"],"properties":{
@@ -164,10 +170,23 @@ impl Tool for SetValueTool {
                                 vp.SetValue(&BSTR::from(value.as_str()))
                             });
                         if set.is_ok() {
-                            return Ok(if is_combo {
-                                SetValueRoute::ComboValuePattern
-                            } else {
-                                SetValueRoute::Pattern("ValuePattern")
+                            if is_combo {
+                                return Ok(SetValueRoute::ComboValuePattern);
+                            }
+                            // Read back by element handle: shows whether the
+                            // text was written, never whether the app saw it.
+                            let readback = unsafe { vp.CurrentValue() }
+                                .ok()
+                                .map(|value| value.to_string());
+                            // Never echo a password field's value, as the
+                            // snapshot does not (`uia::redact_password_value`).
+                            // A failed query stays unknown, which redacts.
+                            let is_password = unsafe { elem.CurrentIsPassword() }
+                                .ok()
+                                .map(|password| password.as_bool());
+                            return Ok(SetValueRoute::ValuePattern {
+                                readback,
+                                is_password,
                             });
                         }
                     }
@@ -203,6 +222,18 @@ impl Tool for SetValueTool {
         })
         .await;
         match result {
+            Ok(Ok(SetValueRoute::ValuePattern {
+                readback,
+                is_password,
+            })) => {
+                let (text, structured) = crate::value_write_result::value_pattern_set_result(
+                    idx,
+                    &value,
+                    readback.as_deref(),
+                    is_password,
+                );
+                ToolResult::text(text).with_structured(structured)
+            }
             Ok(Ok(SetValueRoute::Pattern(pattern_name))) => {
                 ToolResult::text(format!("✅ Set AXValue on [{idx}] (UIA {pattern_name})."))
             }
@@ -224,7 +255,13 @@ impl Tool for SetValueTool {
 
 /// How `set_value` wrote the value.
 enum SetValueRoute {
-    /// A UIA pattern on a non-combo element (`ValuePattern`, `RangeValuePattern`).
+    /// UIA `ValuePattern` on a non-combo element, with the value read back
+    /// after the write. The driver sends the app no change notification.
+    ValuePattern {
+        readback: Option<String>,
+        is_password: Option<bool>,
+    },
+    /// Another UIA pattern on a non-combo element (`RangeValuePattern`).
     Pattern(&'static str),
     /// UIA `ValuePattern` on a combo box that has no native Win32 window.
     ComboValuePattern,

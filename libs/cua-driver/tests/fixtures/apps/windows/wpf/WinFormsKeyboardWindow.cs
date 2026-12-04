@@ -17,6 +17,15 @@ public sealed class WinFormsKeyboardWindow : Form
         ?? throw new InvalidOperationException("keyboard fixture requires a state path");
     private readonly TextBox _target = new() { Name = "key-target", AccessibleName = "Key target", Top = 20, Left = 20, Width = 260 };
     private readonly TextBox _decoy = new() { Name = "key-decoy", AccessibleName = "Key decoy", Top = 60, Left = 20, Width = 260 };
+    // set_value targets (#7496): a multiline edit whose TextChanged the app
+    // counts, and a password edit whose value must never be echoed.
+    private readonly TextBox _value = new() { Name = "value-target", AccessibleName = "Value target", Multiline = true, Top = 140, Left = 20, Width = 260, Height = 40 };
+    private readonly TextBox _secret = new() { Name = "secret-target", AccessibleName = "Secret target", UseSystemPasswordChar = true, Top = 190, Left = 20, Width = 260 };
+    // Publishes text the app's own events did not report.
+    private readonly System.Windows.Forms.Timer _poll = new() { Interval = 100 };
+    private int _valueTextChanged;
+    private string _valuePublished = "";
+    private string _secretPublished = "";
     // A LinkLabel link is a real windowless UIA child, not a fabricated provider.
     private readonly LinkLabel _link = new() { Name = "key-link-container", AccessibleName = "Link container", Text = "Key link", Top = 100, Left = 20, Width = 260 };
     private int _linkClicks;
@@ -36,9 +45,16 @@ public sealed class WinFormsKeyboardWindow : Form
     {
         Text = "CuaTestHarness WinForms Keyboard";
         Width = 340;
-        Height = 180;
+        Height = 270;
         StartPosition = FormStartPosition.CenterScreen;
-        Controls.AddRange(new Control[] { _target, _decoy, _link });
+        Controls.AddRange(new Control[] { _target, _decoy, _link, _value, _secret });
+        _value.TextChanged += (_, _) => { _valueTextChanged++; Publish(); };
+        _secret.TextChanged += (_, _) => Publish();
+        _poll.Tick += (_, _) =>
+        {
+            if (_value.Text != _valuePublished || _secret.Text != _secretPublished) Publish();
+        };
+        _poll.Start();
         _link.LinkClicked += (_, _) => { _linkClicks++; Publish(); };
         Activated += (_, _) => { _activations++; Publish(); };
         Shown += (_, _) => { _decoy.Focus(); Publish(); };
@@ -87,7 +103,12 @@ public sealed class WinFormsKeyboardWindow : Form
             decoy_focused = _decoy.Focused,
             target_text = _target.Text,
             decoy_text = _decoy.Text,
+            value_text = _value.Text,
+            value_text_changed = _valueTextChanged,
+            secret_text = _secret.Text,
         };
+        _valuePublished = _value.Text;
+        _secretPublished = _secret.Text;
         var temporaryPath = $"{_statePath}.{Environment.ProcessId}.tmp";
         File.WriteAllText(temporaryPath, JsonSerializer.Serialize(state));
         // Windows replacement can race with the Rust state reader. Keep the

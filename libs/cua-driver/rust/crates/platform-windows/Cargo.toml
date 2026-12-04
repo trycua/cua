@@ -24,6 +24,7 @@ getrandom = { workspace = true }
 tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+cua-driver-shell-launch = { path = "../cua-driver-shell-launch" }
 clipboard-rs = "0.3.5"
 cua-driver-core = { path = "../cua-driver-core", features = ["keyring"] }
 image = { workspace = true }
@@ -34,6 +35,10 @@ windows = { version = "0.61", features = [
     "Win32_System_Threading",
     # CreatePipe: the result pipe of the standard-user shell launch helper.
     "Win32_System_Pipes",
+    # Atomically create and hold a protected directory for the embedded shell helper.
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Diagnostics_Debug",
@@ -54,6 +59,7 @@ windows = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_Graphics_OpenGL",
     "Win32_Security",
+    "Win32_Security_Authorization",
     # SaferCreateLevel / SaferComputeTokenFromLevel: derive the standard-user
     # token an elevated Driver uses to run isolated browsers.
     "Win32_Security_AppLocker",

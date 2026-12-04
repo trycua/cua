@@ -104,6 +104,37 @@ impl WalkBudget {
         self.time_bounded.then_some(self.timeout)
     }
 
+    /// Maximum total nodes admitted by this budget.
+    pub fn max_elements(&self) -> usize {
+        self.max_elements
+    }
+
+    /// Start the wall-clock timer if it has not started yet (for bulk AX calls
+    /// that run before the first node is admitted).
+    pub fn ensure_started(&mut self) {
+        self.started.get_or_insert_with(Instant::now);
+    }
+
+    /// Remaining wall-clock time, or `None` for a node-only budget.
+    pub fn remaining_time(&self) -> Option<Duration> {
+        if !self.time_bounded {
+            return None;
+        }
+        Some(match self.started {
+            Some(started) => self.timeout.saturating_sub(started.elapsed()),
+            None => self.timeout,
+        })
+    }
+
+    /// Record children omitted upstream by a bounded bulk hierarchy query.
+    pub fn record_omitted_children(&mut self, omitted: usize) {
+        if omitted == 0 {
+            return;
+        }
+        self.pending = self.pending.saturating_add(omitted);
+        self.stop.get_or_insert(WalkStop::NodeBudget);
+    }
+
     /// Admit one node for visiting. `false` means the walk must not visit it:
     /// a budget has run out, and the node is counted as pending.
     pub fn admit(&mut self) -> bool {
@@ -698,5 +729,20 @@ mod tests {
              the cut are missing. If the element you need is absent, retry with a larger \
              max_elements or narrow with query / max_depth."
         );
+    }
+
+    #[test]
+    fn recorded_omitted_children_mark_node_budget_without_blocking_admitted_nodes() {
+        let mut budget = WalkBudget::new(1000, 10);
+        assert_eq!(budget.max_elements(), 10);
+        assert!(budget.admit());
+        budget.record_omitted_children(25);
+        assert!(budget.admit(), "remaining returned siblings still admit");
+        let outcome = budget.outcome();
+        assert!(outcome.truncated());
+        assert_eq!(outcome.reason(), Some("node_budget"));
+        assert_eq!(outcome.nodes_visited, 2);
+        assert_eq!(outcome.nodes_pending, 25);
+        assert!(budget.remaining_time().is_some());
     }
 }

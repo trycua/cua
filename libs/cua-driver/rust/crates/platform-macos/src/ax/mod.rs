@@ -24,6 +24,7 @@ pub(crate) mod batch;
 pub mod bindings;
 pub mod enablement;
 pub mod exact_target;
+pub(crate) mod hierarchy;
 pub mod launch;
 pub(crate) mod main_thread;
 pub mod reveal_scroll;

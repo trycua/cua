@@ -16,9 +16,12 @@
 
 use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
+use super::hierarchy::{
+    copy_hierarchy, CopyHierarchyError, CopyHierarchyOptions, HierarchyNode, HierarchySnapshot,
+};
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
-use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
+use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef, TCFType};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
 use std::time::Instant;
 
@@ -53,6 +56,161 @@ const MAX_WEB_FLUSH_WINDOWS: usize = 4;
 
 unsafe fn set_messaging_timeout(element: AXUIElementRef) {
     let _ = AXUIElementSetMessagingTimeout(element, AX_MESSAGING_TIMEOUT_SECONDS);
+}
+
+unsafe fn set_messaging_timeout_for_budget(element: AXUIElementRef, budget: &WalkBudget) {
+    let timeout = match budget.remaining_time() {
+        Some(remaining) => remaining
+            .as_secs_f32()
+            .clamp(0.1, AX_MESSAGING_TIMEOUT_SECONDS),
+        None => AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    let _ = AXUIElementSetMessagingTimeout(element, timeout);
+}
+
+fn probe_timeout_for_budget(budget: &WalkBudget) -> f32 {
+    match budget.remaining_time() {
+        Some(remaining) => remaining.as_secs_f32().clamp(0.05, 0.5),
+        None => AX_MESSAGING_TIMEOUT_SECONDS,
+    }
+}
+
+/// Maximum consecutive `kAXErrorCannotComplete` replies while probing live
+/// actions on a prefetched hierarchy before stopping further action probes.
+const MAX_PROBE_CANNOT_COMPLETE_STREAK: u8 = 3;
+
+unsafe fn copy_action_names_checked(element: AXUIElementRef) -> (Vec<String>, AXError) {
+    let mut names: core_foundation::array::CFArrayRef = std::ptr::null_mut();
+    let err = AXUIElementCopyActionNames(element, &mut names);
+    if err != kAXErrorSuccess || names.is_null() {
+        return (Vec::new(), err);
+    }
+    let arr = core_foundation::array::CFArray::<core_foundation::string::CFString>::wrap_under_create_rule(
+        names,
+    );
+    let list = (0..arr.len())
+        .filter_map(|index| arr.get(index).map(|cf| cf.to_string()))
+        .collect();
+    (list, kAXErrorSuccess)
+}
+
+/// Minimal live-element side-queries needed while projecting a prefetched
+/// [`HierarchySnapshot`], abstracted so projection and fallback are unit-tested
+/// offline without touching any desktop window.
+trait HierarchyProbe {
+    fn action_names(
+        &self,
+        node_idx: usize,
+        element: Option<AXUIElementRef>,
+        timeout: f32,
+    ) -> Vec<String>;
+    fn is_value_settable(
+        &self,
+        node_idx: usize,
+        element: Option<AXUIElementRef>,
+        timeout: f32,
+    ) -> bool;
+    fn title_element_text(
+        &self,
+        node_idx: usize,
+        element: Option<AXUIElementRef>,
+        timeout: f32,
+    ) -> Option<String>;
+    fn retain_actionable(&self, element: Option<AXUIElementRef>);
+}
+
+#[derive(Default)]
+struct LiveHierarchyProbe {
+    cannot_complete_streak: std::cell::Cell<u8>,
+}
+
+impl HierarchyProbe for LiveHierarchyProbe {
+    fn action_names(
+        &self,
+        _node_idx: usize,
+        element: Option<AXUIElementRef>,
+        timeout: f32,
+    ) -> Vec<String> {
+        if self.cannot_complete_streak.get() >= MAX_PROBE_CANNOT_COMPLETE_STREAK {
+            return Vec::new();
+        }
+        let Some(raw) = element.filter(|ptr| !ptr.is_null()) else {
+            return Vec::new();
+        };
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(raw, timeout);
+            let (actions, err) = copy_action_names_checked(raw);
+            if err == kAXErrorCannotComplete {
+                self.cannot_complete_streak
+                    .set(self.cannot_complete_streak.get().saturating_add(1));
+            } else {
+                self.cannot_complete_streak.set(0);
+            }
+            actions
+        }
+    }
+
+    fn is_value_settable(
+        &self,
+        _node_idx: usize,
+        element: Option<AXUIElementRef>,
+        timeout: f32,
+    ) -> bool {
+        if self.cannot_complete_streak.get() >= MAX_PROBE_CANNOT_COMPLETE_STREAK {
+            return false;
+        }
+        let Some(raw) = element.filter(|ptr| !ptr.is_null()) else {
+            return false;
+        };
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(raw, timeout);
+            is_attribute_settable(raw, "AXValue")
+        }
+    }
+
+    fn title_element_text(
+        &self,
+        _node_idx: usize,
+        element: Option<AXUIElementRef>,
+        timeout: f32,
+    ) -> Option<String> {
+        if self.cannot_complete_streak.get() >= MAX_PROBE_CANNOT_COMPLETE_STREAK {
+            return None;
+        }
+        let raw = element.filter(|ptr| !ptr.is_null())?;
+        unsafe { copy_title_element_text(raw, timeout) }
+    }
+
+    fn retain_actionable(&self, element: Option<AXUIElementRef>) {
+        if let Some(raw) = element.filter(|ptr| !ptr.is_null()) {
+            unsafe { CFRetain(raw as CFTypeRef) };
+        }
+    }
+}
+
+fn walk_with_hierarchy_or_fallback<C, F, G, R>(
+    allow_bulk: bool,
+    ctx: &mut C,
+    try_bulk: F,
+    fallback: G,
+) -> (R, bool)
+where
+    F: FnOnce(&mut C) -> Result<R, CopyHierarchyError>,
+    G: FnOnce(&mut C, Option<CopyHierarchyError>) -> R,
+{
+    if allow_bulk {
+        match try_bulk(ctx) {
+            Ok(result) => return (result, true),
+            Err(err) => {
+                tracing::debug!(
+                    ?err,
+                    "AXUIElementCopyHierarchy did not produce a snapshot; falling back to per-node walk"
+                );
+                return (fallback(ctx, Some(err)), false);
+            }
+        }
+    }
+    (fallback(ctx, None), false)
 }
 
 /// A single node in the AX tree.
@@ -462,22 +620,67 @@ fn walk_tree_with_web_content(
         }
 
         // Walk each top-level child at depth 0.
+        let collapse_menus = MENUS_COLLAPSED.with(std::cell::Cell::get);
         let shares = SiblingShares::reserve(&mut budget, false, walk_these.len());
         for (position, child) in walk_these.into_iter().enumerate() {
             budget.release(shares.of(position));
-            walk_element(
-                child,
-                0,
-                0,
-                None,
-                false,
+            if budget.expired() {
+                let _ = budget.admit();
+                continue;
+            }
+            let has_time_for_bulk = budget.remaining_time().is_none_or(|rem| !rem.is_zero());
+            let skip_bulk_for_collapsed_menu =
+                collapse_menus && copy_string_attr(child, "AXRole").as_deref() == Some("AXMenuBar");
+            let allow_bulk =
+                has_time_for_bulk && !skip_bulk_for_collapsed_menu && !budget.counts_matches();
+            let mut walk_state = (
                 &mut nodes,
                 &mut lines,
                 &mut index_counter,
                 &mut budget,
                 &mut depth_truncated,
-                max_depth,
-                include_web_content,
+            );
+            let _ = walk_with_hierarchy_or_fallback(
+                allow_bulk,
+                &mut walk_state,
+                |(nodes, lines, index_counter, budget, depth_truncated)| {
+                    budget.ensure_started();
+                    let options = CopyHierarchyOptions::for_budget(
+                        budget.max_elements(),
+                        budget.remaining_time(),
+                        AX_MESSAGING_TIMEOUT_SECONDS,
+                    );
+                    let snapshot = copy_hierarchy(child, options)?;
+                    let probe = LiveHierarchyProbe::default();
+                    project_hierarchy_snapshot(
+                        &snapshot,
+                        &probe,
+                        nodes,
+                        lines,
+                        index_counter,
+                        budget,
+                        depth_truncated,
+                        max_depth,
+                        include_web_content,
+                    );
+                    Ok(())
+                },
+                |(nodes, lines, index_counter, budget, depth_truncated), _err| {
+                    walk_element(
+                        child,
+                        0,
+                        0,
+                        None,
+                        false,
+                        nodes,
+                        lines,
+                        index_counter,
+                        budget,
+                        depth_truncated,
+                        max_depth,
+                        include_web_content,
+                    );
+                },
             );
         }
 
@@ -727,7 +930,7 @@ unsafe fn walk_element(
 
     // Messaging timeouts are per AX object, not inherited from the application
     // element, so every descendant must be bounded before any attribute read.
-    set_messaging_timeout(element);
+    set_messaging_timeout_for_budget(element, budget);
 
     // One round trip for every attribute this node can need (see
     // `super::batch`); the reads below only convert the reply.
@@ -1023,6 +1226,340 @@ unsafe fn walk_element(
         );
         CFRelease(child as CFTypeRef);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_hierarchy_snapshot(
+    snapshot: &HierarchySnapshot,
+    probe: &dyn HierarchyProbe,
+    nodes: &mut Vec<AXNode>,
+    lines: &mut Vec<(usize, String)>,
+    counter: &mut usize,
+    budget: &mut WalkBudget,
+    depth_truncated: &mut bool,
+    max_depth: usize,
+    include_web_content: bool,
+) {
+    let Some(root_idx) = snapshot.root() else {
+        return;
+    };
+    project_hierarchy_node(
+        snapshot,
+        root_idx,
+        probe,
+        0,
+        0,
+        None,
+        false,
+        nodes,
+        lines,
+        counter,
+        budget,
+        depth_truncated,
+        max_depth,
+        include_web_content,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_hierarchy_children(
+    snapshot: &HierarchySnapshot,
+    node: &HierarchyNode,
+    probe: &dyn HierarchyProbe,
+    child_depth: usize,
+    child_walk_depth: usize,
+    parent_index: Option<usize>,
+    in_web_content: bool,
+    nodes: &mut Vec<AXNode>,
+    lines: &mut Vec<(usize, String)>,
+    counter: &mut usize,
+    budget: &mut WalkBudget,
+    depth_truncated: &mut bool,
+    max_depth: usize,
+    include_web_content: bool,
+) {
+    if node.omitted_children > 0 {
+        if child_walk_depth > max_depth {
+            *depth_truncated = true;
+        } else {
+            budget.record_omitted_children(node.omitted_children);
+        }
+    }
+    let shares = SiblingShares::reserve(budget, in_web_content, node.children.len());
+    for (position, &child_idx) in node.children.iter().enumerate() {
+        budget.release(shares.of(position));
+        project_hierarchy_node(
+            snapshot,
+            child_idx,
+            probe,
+            child_depth,
+            child_walk_depth,
+            parent_index,
+            in_web_content,
+            nodes,
+            lines,
+            counter,
+            budget,
+            depth_truncated,
+            max_depth,
+            include_web_content,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_hierarchy_node(
+    snapshot: &HierarchySnapshot,
+    node_idx: usize,
+    probe: &dyn HierarchyProbe,
+    depth: usize,
+    walk_depth: usize,
+    parent_index: Option<usize>,
+    in_web_content: bool,
+    nodes: &mut Vec<AXNode>,
+    lines: &mut Vec<(usize, String)>,
+    counter: &mut usize,
+    budget: &mut WalkBudget,
+    depth_truncated: &mut bool,
+    max_depth: usize,
+    include_web_content: bool,
+) {
+    if walk_depth > max_depth {
+        *depth_truncated = true;
+        return;
+    }
+    if !budget.admit() {
+        return;
+    }
+    let Some(hnode) = snapshot.nodes.get(node_idx) else {
+        return;
+    };
+    let role = hnode.role.clone();
+    let in_web_content = in_web_content || is_web_content_role(&role);
+    if in_web_content && !include_web_content {
+        return;
+    }
+
+    let title = hnode.title.clone();
+    let copied_value = hnode.value.as_ref();
+    let value = copied_value
+        .and_then(|copied| copied.string_value.clone())
+        .filter(|v| !v.trim().is_empty());
+    let description = hnode.description.clone();
+    let identifier = hnode.identifier.clone();
+    let help = hnode.help.clone().filter(|h| !h.trim().is_empty());
+
+    if collapse_layout_container(
+        &role,
+        title.as_deref(),
+        description.as_deref(),
+        value.is_some() || help.is_some(),
+    ) {
+        project_hierarchy_children(
+            snapshot,
+            hnode,
+            probe,
+            depth,
+            walk_depth,
+            parent_index,
+            in_web_content,
+            nodes,
+            lines,
+            counter,
+            budget,
+            depth_truncated,
+            max_depth,
+            include_web_content,
+        );
+        return;
+    }
+
+    let named = !title.as_deref().unwrap_or("").trim().is_empty()
+        || !description.as_deref().unwrap_or("").trim().is_empty();
+    let probe_timeout = probe_timeout_for_budget(budget);
+    let advertised = layout_group_actions(
+        &role,
+        named,
+        super::actions::split(probe.action_names(node_idx, hnode.element, probe_timeout)),
+    );
+    let value_settable = advertised.is_empty()
+        && role_supports_value_addressing(&role)
+        && probe.is_value_settable(node_idx, hnode.element, probe_timeout);
+    let enabled = if !advertised.is_empty() || value_settable {
+        hnode.enabled
+    } else {
+        None
+    };
+    let is_actionable = is_addressable(!advertised.is_empty(), value_settable);
+    let title = if is_actionable {
+        title_or_title_element(title.as_deref(), description.as_deref(), || {
+            hnode.title_element_text.clone().or_else(|| {
+                if hnode.has_unresolved_title_element {
+                    probe.title_element_text(node_idx, hnode.element, probe_timeout)
+                } else {
+                    None
+                }
+            })
+        })
+    } else {
+        title
+    };
+    let identity = read_identity_attrs(is_actionable, value.is_none(), |attr| match attr {
+        NodeAttr::PlaceholderValue => hnode.placeholder.clone(),
+        NodeAttr::Subrole => hnode.subrole.clone(),
+        _ => None,
+    });
+    let value = value.or_else(|| identity.placeholder.clone());
+
+    let visible_title = title.as_deref().unwrap_or("").trim().to_owned();
+    let visible_description = description.as_deref().unwrap_or("").trim().to_owned();
+    let visible_value = value.as_deref().unwrap_or("").trim().to_owned();
+
+    let has_content =
+        !visible_title.is_empty() || !visible_description.is_empty() || !visible_value.is_empty();
+
+    if !keeps_row(&role, is_actionable, has_content, help.is_some()) {
+        let (child_depth, child_walk_depth) = if is_layout_container(&role) {
+            (depth, walk_depth)
+        } else {
+            (depth + 1, walk_depth + 1)
+        };
+        project_hierarchy_children(
+            snapshot,
+            hnode,
+            probe,
+            child_depth,
+            child_walk_depth,
+            parent_index,
+            in_web_content,
+            nodes,
+            lines,
+            counter,
+            budget,
+            depth_truncated,
+            max_depth,
+            include_web_content,
+        );
+        return;
+    }
+
+    let element_ptr = hnode.element.map_or(0, |ptr| ptr as usize);
+    let frame = hnode.frame;
+    let control_state = read_control_state_if_actionable(is_actionable, || ControlState {
+        value_state: copied_value
+            .map(|copied| copied.state_value.clone())
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| value.clone())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty()),
+        value_description: hnode
+            .value_description
+            .clone()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty()),
+        min_value: hnode.min_value,
+        max_value: hnode.max_value,
+        enabled,
+        selected: hnode.selected,
+        url: if role_exposes_link_url(&role) {
+            hnode
+                .url
+                .clone()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        },
+    });
+    let node = if is_actionable {
+        let idx = *counter;
+        *counter += 1;
+        probe.retain_actionable(hnode.element);
+        AXNode {
+            element_index: Some(idx),
+            role: role.clone(),
+            title: (!visible_title.is_empty()).then_some(visible_title),
+            value: (!visible_value.is_empty()).then_some(visible_value),
+            description: (!visible_description.is_empty()).then_some(visible_description),
+            placeholder: identity.placeholder,
+            subrole: identity.subrole,
+            identifier,
+            help,
+            actions: advertised.standard,
+            custom_actions: advertised.custom,
+            element_ptr,
+            depth,
+            parent_element_index: parent_index,
+            frame,
+            value_state: control_state.value_state,
+            value_description: control_state.value_description,
+            min_value: control_state.min_value,
+            max_value: control_state.max_value,
+            enabled: control_state.enabled,
+            selected: control_state.selected,
+            url: control_state.url,
+            in_web_content,
+        }
+    } else {
+        AXNode {
+            element_index: None,
+            role: role.clone(),
+            title: (!visible_title.is_empty()).then_some(visible_title),
+            value: (!visible_value.is_empty()).then_some(visible_value),
+            description: (!visible_description.is_empty()).then_some(visible_description),
+            placeholder: identity.placeholder,
+            subrole: identity.subrole,
+            identifier,
+            help,
+            actions: vec![],
+            custom_actions: vec![],
+            element_ptr,
+            depth,
+            parent_element_index: parent_index,
+            frame,
+            value_state: control_state.value_state,
+            value_description: control_state.value_description,
+            min_value: control_state.min_value,
+            max_value: control_state.max_value,
+            enabled: control_state.enabled,
+            selected: control_state.selected,
+            url: control_state.url,
+            in_web_content,
+        }
+    };
+
+    let next_parent = node.element_index.or(parent_index);
+    let collapse_here = role == "AXMenuBarItem"
+        && MENUS_COLLAPSED.with(std::cell::Cell::get)
+        && hnode.selected != Some(true);
+    let line = if role == "AXMenuBar" && MENUS_COLLAPSED.with(std::cell::Cell::get) {
+        format!("{} {COLLAPSED_MENU_NOTE}", format_node_line(&node))
+    } else {
+        format_node_line(&node)
+    };
+    observe_surviving_row(budget, lines, depth, &line);
+    lines.push((depth, line));
+    nodes.push(node);
+    if collapse_here {
+        return;
+    }
+
+    project_hierarchy_children(
+        snapshot,
+        hnode,
+        probe,
+        depth + 1,
+        child_walk_depth(&role, walk_depth),
+        next_parent,
+        in_web_content,
+        nodes,
+        lines,
+        counter,
+        budget,
+        depth_truncated,
+        max_depth,
+        include_web_content,
+    );
 }
 
 /// Most children a node holds nodes for (see [`SiblingShares`]). A pane,
@@ -1832,5 +2369,456 @@ mod lean_row_tests {
         assert_eq!(lines.len(), 4);
         assert_eq!(echo_text_of("- AXStaticText = \"x\""), Some("x"));
         assert_eq!(echo_text_of("- [2] AXStaticText = \"\""), None);
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_projection_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct FakeProbe {
+        actions: HashMap<usize, Vec<String>>,
+        settable: HashMap<usize, bool>,
+        title_elements: HashMap<usize, String>,
+    }
+
+    impl FakeProbe {
+        fn new() -> Self {
+            Self {
+                actions: HashMap::new(),
+                settable: HashMap::new(),
+                title_elements: HashMap::new(),
+            }
+        }
+    }
+
+    impl HierarchyProbe for FakeProbe {
+        fn action_names(
+            &self,
+            node_idx: usize,
+            _element: Option<AXUIElementRef>,
+            _timeout: f32,
+        ) -> Vec<String> {
+            self.actions.get(&node_idx).cloned().unwrap_or_default()
+        }
+
+        fn is_value_settable(
+            &self,
+            node_idx: usize,
+            _element: Option<AXUIElementRef>,
+            _timeout: f32,
+        ) -> bool {
+            self.settable.get(&node_idx).copied().unwrap_or(false)
+        }
+
+        fn title_element_text(
+            &self,
+            node_idx: usize,
+            _element: Option<AXUIElementRef>,
+            _timeout: f32,
+        ) -> Option<String> {
+            self.title_elements.get(&node_idx).cloned()
+        }
+
+        fn retain_actionable(&self, _element: Option<AXUIElementRef>) {}
+    }
+
+    fn make_node(role: &str) -> HierarchyNode {
+        HierarchyNode {
+            element: None,
+            role: role.into(),
+            title: None,
+            value: None,
+            placeholder: None,
+            subrole: None,
+            description: None,
+            identifier: None,
+            help: None,
+            enabled: None,
+            selected: None,
+            frame: None,
+            value_description: None,
+            min_value: None,
+            max_value: None,
+            url: None,
+            title_element_text: None,
+            has_unresolved_title_element: false,
+            children: Vec::new(),
+            omitted_children: 0,
+        }
+    }
+
+    #[test]
+    fn projection_matches_walker_markdown_indexing_layout_collapse_and_control_state() {
+        let mut win = make_node("AXWindow");
+        win.title = Some("Library".into());
+        win.children = vec![1];
+
+        // Unnamed AXGroup wrapper must collapse so button stays at depth 1.
+        let mut wrapper = make_node("AXGroup");
+        wrapper.children = vec![2, 3, 4];
+
+        let mut play = make_node("AXButton");
+        play.title = Some("Play".into());
+        play.enabled = Some(true);
+        play.frame = Some([10.0, 20.0, 80.0, 28.0]);
+
+        let mut search = make_node("AXTextField");
+        search.placeholder = Some("Search tracks".into());
+        search.enabled = Some(true);
+        search.title_element_text = Some("Search".into());
+
+        let mut link = make_node("AXLink");
+        link.title = Some("Playlist".into());
+        link.url = Some("https://example.com/playlist".into());
+        link.enabled = Some(true);
+        link.children = vec![5];
+
+        // Echoing static text under addressable link is pruned from markdown.
+        let mut echo = make_node("AXStaticText");
+        echo.value = Some(StringishAttrValue {
+            string_value: Some("Playlist".into()),
+            state_value: "Playlist".into(),
+        });
+
+        let snapshot = HierarchySnapshot {
+            nodes: vec![win, wrapper, play, search, link, echo],
+            has_unhandled_children: false,
+        };
+
+        let mut probe = FakeProbe::new();
+        probe.actions.insert(0, vec!["AXRaise".into()]);
+        probe.actions.insert(2, vec!["AXPress".into()]);
+        probe.settable.insert(3, true);
+        probe.actions.insert(4, vec!["AXPress".into()]);
+
+        let mut nodes = Vec::new();
+        let mut lines = Vec::new();
+        let mut counter = 0usize;
+        let mut budget = WalkBudget::new(1000, 100);
+        let mut depth_truncated = false;
+
+        project_hierarchy_snapshot(
+            &snapshot,
+            &probe,
+            &mut nodes,
+            &mut lines,
+            &mut counter,
+            &mut budget,
+            &mut depth_truncated,
+            DEFAULT_MAX_DEPTH,
+            true,
+        );
+        prune_echo_text_rows(&mut lines);
+        let markdown = render_lines(&lines);
+
+        assert!(!depth_truncated);
+        assert!(!budget.outcome().truncated());
+        assert_eq!(counter, 4);
+        assert_eq!(nodes[0].element_index, Some(0));
+        assert_eq!(nodes[1].role, "AXButton");
+        assert_eq!(nodes[1].depth, 1);
+        assert_eq!(nodes[1].parent_element_index, Some(0));
+        assert_eq!(nodes[1].frame, Some([10.0, 20.0, 80.0, 28.0]));
+        assert_eq!(nodes[2].role, "AXTextField");
+        assert_eq!(nodes[2].element_index, Some(2));
+        assert_eq!(nodes[2].title.as_deref(), Some("Search"));
+        assert_eq!(nodes[2].value.as_deref(), Some("Search tracks"));
+        assert_eq!(nodes[3].role, "AXLink");
+        assert_eq!(
+            nodes[3].url.as_deref(),
+            Some("https://example.com/playlist")
+        );
+        assert_eq!(
+            markdown,
+            "- [0] AXWindow \"Library\" [actions=[raise]]\n  - [1] AXButton \"Play\" [actions=[press]]\n  - [2] AXTextField \"Search\" = \"Search tracks\"\n  - [3] AXLink \"Playlist\" [actions=[press]]\n"
+        );
+    }
+
+    #[test]
+    fn server_truncated_children_surface_partial_tree_note_and_pending_count() {
+        let mut win = make_node("AXWindow");
+        win.title = Some("Playlist".into());
+        win.children = vec![1];
+        win.omitted_children = 900;
+
+        let mut row = make_node("AXRow");
+        row.title = Some("Track 1".into());
+
+        let snapshot = HierarchySnapshot {
+            nodes: vec![win, row],
+            has_unhandled_children: false,
+        };
+        let mut probe = FakeProbe::new();
+        probe.actions.insert(1, vec!["AXPress".into()]);
+
+        let mut nodes = Vec::new();
+        let mut lines = Vec::new();
+        let mut counter = 0usize;
+        let mut budget = WalkBudget::new(1000, 250);
+        let mut depth_truncated = false;
+
+        project_hierarchy_snapshot(
+            &snapshot,
+            &probe,
+            &mut nodes,
+            &mut lines,
+            &mut counter,
+            &mut budget,
+            &mut depth_truncated,
+            DEFAULT_MAX_DEPTH,
+            true,
+        );
+        let outcome = budget.outcome();
+        assert!(outcome.truncated());
+        assert_eq!(outcome.reason(), Some("node_budget"));
+        assert_eq!(outcome.nodes_visited, 2);
+        assert_eq!(outcome.nodes_pending, 900);
+        let note = outcome.note().expect("partial tree note");
+        assert!(note.contains("900 discovered but not visited"), "{note}");
+    }
+
+    #[test]
+    fn busy_unavailable_empty_and_incomplete_errors_dispatch_seamless_fallback() {
+        for err in [
+            CopyHierarchyError::Busy,
+            CopyHierarchyError::Unavailable,
+            CopyHierarchyError::Empty,
+            CopyHierarchyError::Incomplete,
+            CopyHierarchyError::MissingChildHandles,
+        ] {
+            let (result, used_bulk) = walk_with_hierarchy_or_fallback(
+                true,
+                &mut (),
+                |_| Err(err),
+                |_, reason| {
+                    assert_eq!(reason, Some(err));
+                    "fallback-ok"
+                },
+            );
+            assert!(!used_bulk);
+            assert_eq!(result, "fallback-ok");
+        }
+
+        let (result, used_bulk) = walk_with_hierarchy_or_fallback(
+            true,
+            &mut (),
+            |_| Ok("bulk-ok"),
+            |_, _| unreachable!(),
+        );
+        assert!(used_bulk);
+        assert_eq!(result, "bulk-ok");
+    }
+
+    #[test]
+    fn projection_enforces_max_depth_and_web_content_gate() {
+        let mut win = make_node("AXWindow");
+        win.title = Some("Browser".into());
+        win.children = vec![1, 2];
+
+        let mut web = make_node("AXWebArea");
+        web.title = Some("Page".into());
+        web.children = vec![3];
+
+        let mut toolbar = make_node("AXToolbar");
+        toolbar.title = Some("Nav".into());
+        toolbar.children = vec![4];
+
+        let mut web_btn = make_node("AXButton");
+        web_btn.title = Some("Web Action".into());
+
+        let mut deep_btn = make_node("AXButton");
+        deep_btn.title = Some("Back".into());
+
+        let snapshot = HierarchySnapshot {
+            nodes: vec![win, web, toolbar, web_btn, deep_btn],
+            has_unhandled_children: false,
+        };
+        let mut probe = FakeProbe::new();
+        probe.actions.insert(3, vec!["AXPress".into()]);
+        probe.actions.insert(4, vec!["AXPress".into()]);
+
+        let mut nodes = Vec::new();
+        let mut lines = Vec::new();
+        let mut counter = 0usize;
+        let mut budget = WalkBudget::new(1000, 100);
+        let mut depth_truncated = false;
+
+        // Exclude web content and cap max_depth=1 (toolbar is depth 1, deep_btn is depth 2).
+        project_hierarchy_snapshot(
+            &snapshot,
+            &probe,
+            &mut nodes,
+            &mut lines,
+            &mut counter,
+            &mut budget,
+            &mut depth_truncated,
+            1,
+            false,
+        );
+
+        assert!(depth_truncated);
+        assert!(!nodes.iter().any(|n| n.in_web_content));
+        assert!(!nodes.iter().any(|n| n.title.as_deref() == Some("Back")));
+        assert!(nodes.iter().any(|n| n.role == "AXToolbar"));
+    }
+
+    #[test]
+    fn actionable_projection_balances_cf_retain_counts_with_ax_snapshot() {
+        use crate::ax::snapshot::AxSnapshot;
+        use core_foundation::base::CFGetRetainCount;
+
+        let actionable = unsafe { AXUIElementCreateApplication(2001) };
+        let display_only = unsafe { AXUIElementCreateApplication(2002) };
+        let base_actionable = unsafe { CFGetRetainCount(actionable as CFTypeRef) };
+        let base_display = unsafe { CFGetRetainCount(display_only as CFTypeRef) };
+
+        unsafe {
+            CFRetain(actionable as CFTypeRef);
+            CFRetain(display_only as CFTypeRef);
+        }
+
+        let mut win = make_node("AXWindow");
+        win.element = Some(display_only);
+        win.title = Some("Host".into());
+        win.children = vec![1];
+
+        let mut btn = make_node("AXButton");
+        btn.element = Some(actionable);
+        btn.title = Some("Go".into());
+
+        let snapshot = HierarchySnapshot {
+            nodes: vec![win, btn],
+            has_unhandled_children: false,
+        };
+
+        struct RetainOnlyProbe;
+        impl HierarchyProbe for RetainOnlyProbe {
+            fn action_names(
+                &self,
+                node_idx: usize,
+                _element: Option<AXUIElementRef>,
+                _timeout: f32,
+            ) -> Vec<String> {
+                if node_idx == 1 {
+                    vec!["AXPress".into()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn is_value_settable(&self, _: usize, _: Option<AXUIElementRef>, _: f32) -> bool {
+                false
+            }
+            fn title_element_text(
+                &self,
+                _: usize,
+                _: Option<AXUIElementRef>,
+                _: f32,
+            ) -> Option<String> {
+                None
+            }
+            fn retain_actionable(&self, element: Option<AXUIElementRef>) {
+                if let Some(raw) = element.filter(|ptr| !ptr.is_null()) {
+                    unsafe { CFRetain(raw as CFTypeRef) };
+                }
+            }
+        }
+
+        let mut nodes = Vec::new();
+        let mut lines = Vec::new();
+        let mut counter = 0usize;
+        let mut budget = WalkBudget::new(1000, 100);
+        let mut depth_truncated = false;
+
+        project_hierarchy_snapshot(
+            &snapshot,
+            &RetainOnlyProbe,
+            &mut nodes,
+            &mut lines,
+            &mut counter,
+            &mut budget,
+            &mut depth_truncated,
+            DEFAULT_MAX_DEPTH,
+            true,
+        );
+        drop(snapshot);
+
+        let ax_snapshot = AxSnapshot::from_nodes(&nodes);
+        assert_eq!(ax_snapshot.elements, vec![actionable as usize]);
+        assert_eq!(
+            unsafe { CFGetRetainCount(actionable as CFTypeRef) },
+            base_actionable + 1
+        );
+        assert_eq!(
+            unsafe { CFGetRetainCount(display_only as CFTypeRef) },
+            base_display
+        );
+        drop(ax_snapshot);
+        assert_eq!(
+            unsafe { CFGetRetainCount(actionable as CFTypeRef) },
+            base_actionable
+        );
+
+        unsafe {
+            CFRelease(actionable as CFTypeRef);
+            CFRelease(display_only as CFTypeRef);
+        }
+    }
+
+    #[test]
+    fn projection_counts_query_matches_on_surviving_rows() {
+        let mut win = make_node("AXWindow");
+        win.title = Some("Doc".into());
+        win.children = vec![1, 2, 3];
+
+        let mut save = make_node("AXButton");
+        save.title = Some("Save".into());
+        save.children = vec![4];
+
+        let mut save_as = make_node("AXButton");
+        save_as.title = Some("Save As".into());
+
+        let mut save_all = make_node("AXButton");
+        save_all.title = Some("Save All".into());
+
+        let mut echo = make_node("AXStaticText");
+        echo.value = Some(super::super::bindings::StringishAttrValue {
+            string_value: Some("Save".into()),
+            state_value: "Save".into(),
+        });
+
+        let snapshot = HierarchySnapshot {
+            nodes: vec![win, save, save_as, save_all, echo],
+            has_unhandled_children: false,
+        };
+        let mut probe = FakeProbe::new();
+        for idx in [1, 2, 3] {
+            probe.actions.insert(idx, vec!["AXPress".into()]);
+        }
+
+        let mut nodes = Vec::new();
+        let mut lines = Vec::new();
+        let mut counter = 0usize;
+        let mut budget = WalkBudget::new(60_000, 2);
+        budget.count_matches("Save");
+        let mut depth_truncated = false;
+
+        project_hierarchy_snapshot(
+            &snapshot,
+            &probe,
+            &mut nodes,
+            &mut lines,
+            &mut counter,
+            &mut budget,
+            &mut depth_truncated,
+            DEFAULT_MAX_DEPTH,
+            true,
+        );
+        assert_eq!(
+            counter, 2,
+            "two surviving matches should spend the query budget"
+        );
+        assert_eq!(budget.outcome().reason(), Some("node_budget"));
     }
 }

@@ -59,7 +59,7 @@ pub(crate) enum NodeAttr {
 }
 
 impl NodeAttr {
-    const ALL: [NodeAttr; 17] = [
+    pub(crate) const ALL: [NodeAttr; 17] = [
         NodeAttr::Role,
         NodeAttr::Title,
         NodeAttr::Value,
@@ -182,19 +182,7 @@ impl NodeAttributes {
         match *self {
             NodeAttributes::Single(element) => copy_bool_attr(element, attr.name()),
             NodeAttributes::Unanswered => None,
-            NodeAttributes::Batch(_) => {
-                let value = self.raw(attr)?;
-                let type_id = CFGetTypeID(value);
-                if type_id == CFBoolean::type_id() {
-                    return Some(CFBoolean::wrap_under_get_rule(value as _).into());
-                }
-                if type_id == CFNumber::type_id() {
-                    return CFNumber::wrap_under_get_rule(value as _)
-                        .to_f64()
-                        .map(|f| f != 0.0);
-                }
-                None
-            }
+            NodeAttributes::Batch(_) => bool_value(self.raw(attr)?),
         }
     }
 
@@ -203,13 +191,7 @@ impl NodeAttributes {
         match *self {
             NodeAttributes::Single(element) => copy_number_attr(element, attr.name()),
             NodeAttributes::Unanswered => None,
-            NodeAttributes::Batch(_) => {
-                let value = self.raw(attr)?;
-                if CFGetTypeID(value) != CFNumber::type_id() {
-                    return None;
-                }
-                CFNumber::wrap_under_get_rule(value as _).to_f64()
-            }
+            NodeAttributes::Batch(_) => number_value(self.raw(attr)?),
         }
     }
 
@@ -229,26 +211,9 @@ impl NodeAttributes {
             NodeAttributes::Single(element) => element_screen_rect(element),
             NodeAttributes::Unanswered => None,
             NodeAttributes::Batch(_) => {
-                let mut point = [0.0_f64; 2];
-                let mut size = [0.0_f64; 2];
-                if !self.ax_value(NodeAttr::Position, kAXValueCGPointType, &mut point)
-                    || !self.ax_value(NodeAttr::Size, kAXValueCGSizeType, &mut size)
-                    || size[0] < 1.0
-                    || size[1] < 1.0
-                {
-                    return None;
-                }
-                Some([point[0], point[1], size[0], size[1]])
+                screen_rect_from_values(self.raw(NodeAttr::Position), self.raw(NodeAttr::Size))
             }
         }
-    }
-
-    unsafe fn ax_value(&self, attr: NodeAttr, kind: AXValueType, out: &mut [f64; 2]) -> bool {
-        let Some(value) = self.raw(attr) else {
-            return false;
-        };
-        CFGetTypeID(value) == AXValueGetTypeID()
-            && AXValueGetValue(value as AXValueRef, kind, out.as_mut_ptr().cast())
     }
 
     /// Whether the batched read of `attr` came back as an error other than
@@ -333,14 +298,65 @@ unsafe fn copy_multiple(element: AXUIElementRef, names: &CFArray<CFString>) -> R
 
 /// [`copy_string_attr`] of one batched slot: a CFString, empty included;
 /// anything else (an AXError value, kCFNull, a number) is `None`.
-unsafe fn string_value(value: CFTypeRef) -> Option<String> {
+pub(crate) unsafe fn string_value(value: CFTypeRef) -> Option<String> {
     (CFGetTypeID(value) == CFString::type_id())
         .then(|| CFString::wrap_under_get_rule(value as _).to_string())
 }
 
+/// [`copy_bool_attr`] of one borrowed CF value: CFBoolean or non-zero CFNumber.
+pub(crate) unsafe fn bool_value(value: CFTypeRef) -> Option<bool> {
+    let type_id = CFGetTypeID(value);
+    if type_id == CFBoolean::type_id() {
+        return Some(CFBoolean::wrap_under_get_rule(value as _).into());
+    }
+    if type_id == CFNumber::type_id() {
+        return CFNumber::wrap_under_get_rule(value as _)
+            .to_f64()
+            .map(|f| f != 0.0);
+    }
+    None
+}
+
+/// [`copy_number_attr`] of one borrowed CF value.
+pub(crate) unsafe fn number_value(value: CFTypeRef) -> Option<f64> {
+    if CFGetTypeID(value) != CFNumber::type_id() {
+        return None;
+    }
+    CFNumber::wrap_under_get_rule(value as _).to_f64()
+}
+
+/// [`element_screen_rect`] from borrowed `AXPosition` and `AXSize` values.
+pub(crate) unsafe fn screen_rect_from_values(
+    position: Option<CFTypeRef>,
+    size: Option<CFTypeRef>,
+) -> Option<[f64; 4]> {
+    let mut point = [0.0_f64; 2];
+    let mut dims = [0.0_f64; 2];
+    let pos_ok = position.is_some_and(|value| {
+        CFGetTypeID(value) == AXValueGetTypeID()
+            && AXValueGetValue(
+                value as AXValueRef,
+                kAXValueCGPointType,
+                point.as_mut_ptr().cast(),
+            )
+    });
+    let size_ok = size.is_some_and(|value| {
+        CFGetTypeID(value) == AXValueGetTypeID()
+            && AXValueGetValue(
+                value as AXValueRef,
+                kAXValueCGSizeType,
+                dims.as_mut_ptr().cast(),
+            )
+    });
+    if !pos_ok || !size_ok || dims[0] < 1.0 || dims[1] < 1.0 {
+        return None;
+    }
+    Some([point[0], point[1], dims[0], dims[1]])
+}
+
 /// [`copy_url_attr`] of one batched slot: a CFURL as its absolute string;
 /// anything else (an AXError value, kCFNull, a CFString) is `None`.
-unsafe fn url_value(value: CFTypeRef) -> Option<String> {
+pub(crate) unsafe fn url_value(value: CFTypeRef) -> Option<String> {
     (CFGetTypeID(value) == CFURL::type_id()).then(|| {
         CFURL::wrap_under_get_rule(value as _)
             .absolute()

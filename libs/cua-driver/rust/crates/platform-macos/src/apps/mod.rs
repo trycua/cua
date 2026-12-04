@@ -142,6 +142,20 @@ fn bundle_root_of_executable(path: &str) -> Option<&str> {
     Some(&path[..at + ".app".len()])
 }
 
+/// Every enclosing `.app` bundle root along `path` (from outermost to innermost),
+/// so helper executables nested inside `Foo.app/Contents/Frameworks/Foo Helper.app`
+/// can also locate frameworks packaged in the outer app bundle.
+fn bundle_roots_of_executable(path: &str) -> Vec<&str> {
+    let mut roots = Vec::new();
+    let mut cursor = 0;
+    while let Some(offset) = path[cursor..].find(".app/") {
+        let end = cursor + offset + ".app".len();
+        roots.push(&path[..end]);
+        cursor = end;
+    }
+    roots
+}
+
 /// Whether `pid` runs from an app bundle that carries
 /// `Electron Framework.framework`.
 pub fn bundles_electron(pid: i32) -> bool {
@@ -153,6 +167,29 @@ fn executable_bundles_electron(path: &str) -> bool {
         std::path::Path::new(root)
             .join("Contents/Frameworks/Electron Framework.framework")
             .exists()
+    })
+}
+
+const CEF_BUNDLE_MARKERS: [&str; 5] = [
+    "Contents/Frameworks/Chromium Embedded Framework.framework",
+    "Contents/Frameworks/libcef.dylib",
+    "Contents/MacOS/Chromium Embedded Framework.framework",
+    "Contents/MacOS/libcef.dylib",
+    "Contents/Frameworks/QtWebEngineCore.framework",
+];
+
+/// Whether `pid` runs from an app bundle (or nested helper inside one) that
+/// carries an embedded Chromium / CEF runtime framework.
+pub fn bundles_cef(pid: i32) -> bool {
+    path_of_pid(pid).is_some_and(|path| executable_bundles_cef(&path))
+}
+
+fn executable_bundles_cef(path: &str) -> bool {
+    bundle_roots_of_executable(path).into_iter().any(|root| {
+        let base = std::path::Path::new(root);
+        CEF_BUNDLE_MARKERS
+            .iter()
+            .any(|marker| base.join(marker).exists())
     })
 }
 
@@ -1854,6 +1891,46 @@ mod tests {
             Some("/Applications/Blender.app")
         );
         assert_eq!(bundle_root_of_executable("/usr/bin/ssh"), None);
+    }
+
+    #[test]
+    fn executable_bundles_cef_detects_cef_frameworks_and_helpers() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let main_app = temp.path().join("SampleCEF.app");
+        let main_exe = main_app.join("Contents/MacOS/SampleCEF");
+        let helper_exe = main_app
+            .join("Contents/Frameworks/SampleCEF Helper.app/Contents/MacOS/SampleCEF Helper");
+        std::fs::create_dir_all(main_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(helper_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(
+            main_app.join("Contents/Frameworks/Chromium Embedded Framework.framework"),
+        )
+        .unwrap();
+
+        assert!(super::executable_bundles_cef(&main_exe.to_string_lossy()));
+        assert!(super::executable_bundles_cef(&helper_exe.to_string_lossy()));
+
+        let dylib_app = temp.path().join("SampleLibCef.app");
+        let dylib_exe = dylib_app.join("Contents/MacOS/SampleLibCef");
+        std::fs::create_dir_all(dylib_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dylib_app.join("Contents/Frameworks")).unwrap();
+        std::fs::write(dylib_app.join("Contents/Frameworks/libcef.dylib"), b"").unwrap();
+        assert!(super::executable_bundles_cef(&dylib_exe.to_string_lossy()));
+
+        let qt_app = temp.path().join("SampleQtWeb.app");
+        let qt_exe = qt_app.join("Contents/MacOS/SampleQtWeb");
+        std::fs::create_dir_all(qt_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(qt_app.join("Contents/Frameworks/QtWebEngineCore.framework"))
+            .unwrap();
+        assert!(super::executable_bundles_cef(&qt_exe.to_string_lossy()));
+
+        let native_app = temp.path().join("NativeApp.app");
+        let native_exe = native_app.join("Contents/MacOS/NativeApp");
+        std::fs::create_dir_all(native_exe.parent().unwrap()).unwrap();
+        assert!(!super::executable_bundles_cef(
+            &native_exe.to_string_lossy()
+        ));
+        assert!(!super::executable_bundles_cef("/usr/bin/ssh"));
     }
 
     /// Concurrent misses on a cold cache must run exactly one scan

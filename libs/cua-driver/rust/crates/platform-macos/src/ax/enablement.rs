@@ -83,13 +83,15 @@ enum Attempt {
     Run { prior_timeouts: u32 },
 }
 
-/// Chromium or Electron: a Chromium-family name or bundle id, or an app bundle
-/// that carries `Electron Framework.framework`.
+/// Chromium, Electron, or CEF: a Chromium-family name or bundle id, or an app
+/// bundle that carries `Electron Framework.framework` or an embedded Chromium
+/// runtime (`Chromium Embedded Framework.framework`, `libcef.dylib`, etc.).
 fn is_chromium_family(pid: i32) -> bool {
     crate::browser::platform::is_chromium(
         &crate::apps::get_app_name_for_pid(pid).unwrap_or_default(),
         &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
     ) || crate::apps::bundles_electron(pid)
+        || crate::apps::bundles_cef(pid)
 }
 
 /// Kernel start time of a process: `(pbi_start_tvsec, pbi_start_tvusec)`.
@@ -116,6 +118,14 @@ fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
 
 static ENABLEMENT_STATE: LazyLock<Mutex<HashMap<i32, ProcessEnablement>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn has_cached_enablement_state(pid: i32) -> bool {
+    ENABLEMENT_STATE
+        .lock()
+        .map(|state| state.contains_key(&pid))
+        .unwrap_or(false)
+}
 
 fn next_attempt(
     cached: Option<&ProcessEnablement>,

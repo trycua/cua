@@ -553,8 +553,108 @@ fn background_pixel_restore_pid(
     }
 }
 
+/// Start recording whether the user's active app (`prior_front`) loses active
+/// status during a raw background pixel action (click, drag): any other app
+/// becoming active, the target or a third app the input opened, counts. Hand
+/// the record to [`finish_background_pixel`], which reads it only once the
+/// action's window observation has finished. `None` when no app was active.
+pub(super) fn watch_user_app_deactivation(
+    prior_front: Option<i32>,
+) -> Option<crate::focus_steal::ActivationRecord> {
+    prior_front.map(crate::focus_steal::ActivationRecord::start_other_than)
+}
+
+/// The delivery a raw background pixel action reports. Background delivery
+/// means the user's active app stayed active throughout (trycua/cua#4277);
+/// when another app became the active app, even for a moment before the
+/// driver re-activated the user's app, the user's app was deactivated and
+/// keys they typed meanwhile could have missed it, so the action was not
+/// delivered in the background.
+pub(super) fn background_pixel_delivery(user_app_deactivated: bool) -> &'static str {
+    if user_app_deactivated {
+        "foreground"
+    } else {
+        "background"
+    }
+}
+
+/// Delivery note for a raw pixel action, routed to the pid without moving the
+/// pointer, during which another app became the active app. It replaces the
+/// background note so the text says what the structured delivery says.
+pub(super) const USER_APP_DEACTIVATED_NOTE: &str =
+    "routed to the pid without moving the hardware pointer, but another app became the \
+     active app during the action, so the user's active app was deactivated and keys typed \
+     meanwhile may not have reached it; this was not background delivery";
+
+/// Structured result and delivery note of a successful raw pixel click. A
+/// click that ran the focus-without-raise prologue reports the delivery its
+/// activation record supports: background only when the user's app stayed
+/// the active app. Only that click is watched, so `user_app_deactivated` is
+/// ignored on every other route and policy, whose note stays its own.
+fn pixel_click_delivery(
+    route: PixelClickRoute,
+    activation_policy: PixelActivationPolicy,
+    focus_without_raise: bool,
+    user_app_deactivated: bool,
+) -> (serde_json::Value, String) {
+    let mut structured = serde_json::json!({
+        "path": super::pixel_route::path_label(route),
+        "verified": false,
+        "effect": "unverifiable",
+        "focus_without_raise": focus_without_raise
+    });
+    let watched = activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise;
+    if watched {
+        structured["delivery_mode"] = background_pixel_delivery(user_app_deactivated).into();
+        structured["user_app_deactivated"] = user_app_deactivated.into();
+    }
+    let note = if watched && user_app_deactivated {
+        format!("{USER_APP_DEACTIVATED_NOTE}; not driver-verified — confirm via screenshot")
+    } else {
+        super::pixel_route::delivery_note(route).to_owned()
+    };
+    (structured, note)
+}
+
+/// Finish a raw background pixel action's window observation, then report
+/// whether the user's app lost active status at any point from the start of
+/// `activation` until the observation ended: seen by the activation
+/// notification of any other app (which catches one undone within
+/// milliseconds), by the restore having re-activated the user's app
+/// (`reactivated`), or by the observation itself finding a different frontmost
+/// app. Reading the record only after the observation covers a
+/// queued event that activates the target late, while the target is still
+/// exempt from focus suppression.
+///
+/// The delivery this decides covers the action from the start of `activation`
+/// to the end of the reported observation. The observation can return before
+/// its deadline and finish on a detached watcher; an activation after that
+/// cannot change a result that is already built, as for any other change in
+/// that tail.
+pub(super) async fn finish_background_pixel(
+    snapshot: crate::window_change_detector::Snapshot,
+    activation: Option<crate::focus_steal::ActivationRecord>,
+    reactivated: bool,
+) -> (crate::window_change_detector::Changes, bool) {
+    let changes = super::finish_window_observation(snapshot).await;
+    let seen = activation.is_some_and(|record| record.seen());
+    let lost = user_app_lost_active(reactivated, seen, changes.foreground_changed);
+    (changes, lost)
+}
+
+/// Whether the user's app lost active status during a watched background
+/// pixel action. Any one piece of evidence is enough: the restore
+/// re-activated it, another app's activation notification arrived, or the
+/// window observation found a different frontmost app.
+fn user_app_lost_active(reactivated: bool, activation_seen: bool, front_changed: bool) -> bool {
+    reactivated || activation_seen || front_changed
+}
+
 /// Hand the user's frontmost app and key window back after a raw background
 /// pixel action that ran the focus-without-raise prologue (click, drag).
+///
+/// Returns whether this restore re-activated the user's app, which means the
+/// target had become the active app.
 ///
 /// The no-raise record can make NSWorkspace report the target as active even
 /// though its window never moved in z-order. Once the input has been queued,
@@ -571,9 +671,9 @@ pub(super) async fn restore_user_focus_after_background_pixel(
     prior_key_wid: Option<u32>,
     window_id: Option<u32>,
     focus_without_raise: bool,
-) {
+) -> bool {
     if prior_front == Some(pid) {
-        return;
+        return false;
     }
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let reactivated = if let Some(previous_pid) = background_pixel_restore_pid(
@@ -616,6 +716,7 @@ pub(super) async fn restore_user_focus_after_background_pixel(
             .await;
         }
     }
+    reactivated
 }
 
 /// Whether the user's window needs the focus record back after a background
@@ -1897,6 +1998,16 @@ impl ClickTool {
                 _ => None,
             };
 
+            // Watch for the user's app losing active status from here on: the
+            // prologue and the click can activate the target or another app,
+            // and a result that says background delivery must not hide that.
+            let activation = if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
+            {
+                watch_user_app_deactivation(prior_front)
+            } else {
+                None
+            };
+
             // Restore the Swift background-click prologue that was left
             // disconnected in the original Rust port. It makes an opaque
             // target AppKit-active without raising/restacking its window, which
@@ -2051,7 +2162,8 @@ impl ClickTool {
             )
             .await;
 
-            if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
+            let reactivated = if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
+            {
                 restore_user_focus_after_background_pixel(
                     undo,
                     pid,
@@ -2060,10 +2172,13 @@ impl ClickTool {
                     window_id,
                     focus_without_raise,
                 )
-                .await;
-            }
+                .await
+            } else {
+                false
+            };
 
-            let changes = super::finish_window_observation(snapshot).await;
+            let finished = finish_background_pixel(snapshot, activation, reactivated);
+            let (changes, user_app_deactivated) = finished.await;
 
             let button_label = match (button_str.as_str(), count) {
                 ("right", _) => "right-click",
@@ -2078,16 +2193,15 @@ impl ClickTool {
                     } else {
                         format!("to pid {pid}")
                     };
-                    let mut structured = serde_json::json!({
-                        "path": super::pixel_route::path_label(route),
-                        "verified": false,
-                        "effect": "unverifiable",
-                        "focus_without_raise": focus_without_raise
-                    });
+                    let (mut structured, delivery_note) = pixel_click_delivery(
+                        route,
+                        activation_policy,
+                        focus_without_raise,
+                        user_app_deactivated,
+                    );
                     changes.add_window_identity(&mut structured);
                     ToolResult::text(format!(
-                        "✅ Posted {button_label} {target} ({}).{}",
-                        super::pixel_route::delivery_note(route),
+                        "✅ Posted {button_label} {target} ({delivery_note}).{}",
                         changes.result_suffix()
                     ))
                     .with_structured(structured)
@@ -3592,6 +3706,84 @@ mod tests {
             desc.contains("middle"),
             "description should mention middle button"
         );
+    }
+
+    /// trycua/cua#4277: a background pixel click during which another app
+    /// became active deactivated the user's app, so its result must not
+    /// project to background delivery, and its text must say so. One that left
+    /// the user's app active still reports background delivery.
+    #[test]
+    fn background_pixel_click_that_deactivated_the_user_app_is_not_background_delivery() {
+        use cua_driver_core::action_record::{
+            ActionExecutionRecord, ActionTransport, ActualDelivery,
+        };
+        for (user_app_deactivated, delivery) in [
+            (true, ActualDelivery::Foreground),
+            (false, ActualDelivery::Background),
+        ] {
+            let (structured, note) = pixel_click_delivery(
+                PixelClickRoute::BackgroundPid,
+                PixelActivationPolicy::AllowTargetWithoutRaise,
+                true,
+                user_app_deactivated,
+            );
+            assert_eq!(structured["user_app_deactivated"], user_app_deactivated);
+            assert_eq!(
+                note.contains("not background delivery"),
+                user_app_deactivated
+            );
+            let record = ActionExecutionRecord::from_legacy(
+                "click",
+                &serde_json::json!({
+                    "pid": 1, "window_id": 2, "x": 3, "y": 4, "delivery_mode": "background"
+                }),
+                &structured,
+            )
+            .expect("background pixel click normalizes");
+            assert_eq!(record.transport, ActionTransport::MacosCgEventPid);
+            assert_eq!(
+                record.actual_delivery,
+                Some(delivery),
+                "{user_app_deactivated}"
+            );
+            record.public_result().expect("public result");
+        }
+    }
+
+    /// A click that is not watched (the foreground HID rung, a suppressed
+    /// background click) keeps its own note and reports no deactivation flag,
+    /// even if the window observation saw the front app change.
+    #[test]
+    fn unwatched_pixel_clicks_keep_their_own_delivery_report() {
+        for (route, policy) in [
+            (
+                PixelClickRoute::ForegroundHid,
+                PixelActivationPolicy::ForegroundAssist,
+            ),
+            (
+                PixelClickRoute::BackgroundPid,
+                PixelActivationPolicy::SuppressTarget,
+            ),
+        ] {
+            let (structured, note) = pixel_click_delivery(route, policy, false, true);
+            assert!(
+                structured.get("user_app_deactivated").is_none(),
+                "{route:?}"
+            );
+            assert!(structured.get("delivery_mode").is_none(), "{route:?}");
+            assert_eq!(note, super::super::pixel_route::delivery_note(route));
+        }
+    }
+
+    /// Each piece of evidence that the user's app lost active status is enough
+    /// on its own, including the observation's frontmost change when no
+    /// notification or restore saw it (trycua/cua#4277).
+    #[test]
+    fn any_evidence_of_the_user_app_losing_active_status_counts() {
+        assert!(!user_app_lost_active(false, false, false));
+        assert!(user_app_lost_active(true, false, false));
+        assert!(user_app_lost_active(false, true, false));
+        assert!(user_app_lost_active(false, false, true));
     }
 
     /// Regression for the Swift→Rust port gap: only a raw background left

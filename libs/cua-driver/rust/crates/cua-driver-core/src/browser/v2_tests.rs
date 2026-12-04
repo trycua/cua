@@ -364,6 +364,7 @@ fn large_semantic_document(html_style: &str) -> Value {
             "nodeType": 1,
             "nodeName": "P",
             "backendNodeId": 2_002,
+            "attributes": ["title", "The attachment includes annotated figures."],
             "children": [{
                 "nodeType": 3,
                 "nodeName": "#text",
@@ -2755,6 +2756,34 @@ async fn semantic_snapshot_refreshes_bind_time_title_from_main_document() {
 
     assert_eq!(snap["status"], "ok", "{snap}");
     assert_eq!(snap["page"]["title"], "Fixture inbox", "{snap}");
+}
+
+#[tokio::test]
+async fn semantic_snapshot_includes_a_static_text_tooltip_in_the_outline() {
+    let f = fixture_with(|st| st.semantic_large_page = true).await;
+    let (target, tab) = bind(&f).await;
+    let snapshot = semantic_snapshot_with(
+        &f,
+        &target,
+        &tab,
+        json!({"query": "Please review the attached fixture report."}),
+    )
+    .await;
+
+    assert!(
+        snapshot["outline"].as_str().is_some_and(|outline| outline.contains(
+            r#"statictext "Please review the attached fixture report." [tooltip="The attachment includes annotated figures."]"#
+        )),
+        "{snapshot}"
+    );
+    let text = snapshot["content_refs"]
+        .as_array()
+        .and_then(|refs| {
+            refs.iter()
+                .find(|entry| entry["name"] == "Please review the attached fixture report.")
+        })
+        .expect("static text ref");
+    assert_eq!(text["actions"], json!([]));
 }
 
 #[tokio::test]

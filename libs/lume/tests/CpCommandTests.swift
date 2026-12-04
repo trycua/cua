@@ -23,7 +23,7 @@ func cpKeepsHostPathsLocal() {
 @Test("scp file-copy arguments target the host → guest direction")
 func scpUploadArguments() throws {
     let client = SystemSSHClient(host: "192.168.64.24")
-    let endpoint = client.remoteScpEndpoint(path: "/tmp/dest file.txt")
+    let endpoint = client.remoteScpEndpoint(path: "/tmp/dest file's [1].txt", upload: true)
     let arguments = client.fileCopyArguments(
         sources: ["/tmp/source.txt"],
         destination: endpoint,
@@ -34,8 +34,7 @@ func scpUploadArguments() throws {
     #expect(!arguments.contains("-r"))
     #expect(arguments.contains("StrictHostKeyChecking=no"))
     #expect(arguments.contains("ServerAliveInterval=15"))
-    // Remote path is shell-quoted so spaces survive the guest shell.
-    #expect(endpoint == "lume@192.168.64.24:'/tmp/dest file.txt'")
+    #expect(endpoint == "lume@192.168.64.24:/tmp/dest file's [1].txt")
     #expect(Array(arguments[(separator + 1)...]) == ["/tmp/source.txt", endpoint])
 }
 
@@ -47,7 +46,7 @@ func scpRecursiveArgumentsWithPort() throws {
         user: "lume",
         password: "secret"
     )
-    let endpoint = client.remoteScpEndpoint(path: "/tmp/out.log")
+    let endpoint = client.remoteScpEndpoint(path: #"/tmp/out [1]*?\.log"#, upload: false)
     let arguments = client.fileCopyArguments(
         sources: [endpoint],
         destination: "/tmp/local.log",
@@ -60,5 +59,5 @@ func scpRecursiveArgumentsWithPort() throws {
     #expect(arguments.contains("2222"))
     // guest → host: the remote endpoint is the source, the host path the target.
     #expect(Array(arguments[(separator + 1)...]) == [endpoint, "/tmp/local.log"])
-    #expect(endpoint == "lume@192.168.64.24:'/tmp/out.log'")
+    #expect(endpoint == #"lume@192.168.64.24:/tmp/out \[1\]\*\?\\.log"#)
 }

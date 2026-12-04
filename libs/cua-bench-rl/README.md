@@ -9,9 +9,10 @@ datasets. `cua_bench_rl.workers` and `cua_bench_rl.trainer` still import from he
 with a deprecation warning.
 
 ```bash
-pip install cua-bench-rl            # workers, client, manager
-pip install "cua-bench-rl[torch]"   # + MultiTurnDataloader / ReplayBuffer
-pip install "cua-bench-rl[tinker]"  # + the Tinker GRPO trainer
+# cua-bench-rl is not published on PyPI yet — install it from a checkout:
+pip install ./libs/cua-bench-rl            # workers, client, manager
+pip install "./libs/cua-bench-rl[torch]"   # + MultiTurnDataloader / ReplayBuffer
+pip install "./libs/cua-bench-rl[tinker]"  # + the Tinker GRPO trainer
 python -m cua_bench_rl.workers.worker_server --port 8001
 ```
 

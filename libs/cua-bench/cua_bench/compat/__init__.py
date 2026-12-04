@@ -88,7 +88,7 @@ def install_moved_modules() -> None:
     """``cua_bench.workers`` / ``cua_bench.trainer`` now live in cua-bench-rl."""
     if any(isinstance(finder, _MovedModuleFinder) for finder in sys.meta_path):
         return
-    hint = "pip install cua-bench-rl"
+    hint = "from a checkout of trycua/cua: pip install ./libs/cua-bench-rl (not on PyPI yet)"
     for old, new in (
         ("cua_bench.workers", "cua_bench_rl.workers"),
         ("cua_bench.trainer", "cua_bench_rl.trainer"),

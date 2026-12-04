@@ -2299,7 +2299,7 @@ impl ToolRegistry {
         {
             return protected_refusal(
                 "foreign_process_termination_denied",
-                "standard mode may terminate only a process proven to have been launched by this Cua runtime",
+                "standard mode may terminate only a process proven to have been launched by this Cua runtime under this call's session",
             );
         }
         if runtime_proves_driver_owned {

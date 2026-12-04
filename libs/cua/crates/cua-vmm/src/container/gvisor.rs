@@ -45,7 +45,26 @@ fi
 /// The flags `runsc` is registered with. `--allow-suid`: gVisor ignores
 /// setuid bits by default, so the Space user could not `sudo` or mount FUSE
 /// through `fusermount3`. The elevation stays inside the sandbox's kernel.
-pub const RUNSC_ARGS: &[&str] = &["--allow-suid"];
+///
+/// `--overlay2=none` keeps the root filesystem on the engine's disk (through
+/// the gofer), so a container Space's files survive `stop` and `start` as
+/// `stop_space` promises ("its disk is kept"). gVisor's default,
+/// `--overlay2=root:self`, keeps rootfs writes in a private filestore that is
+/// gone when the sandbox exits: every stop emptied `~`, `/tmp` and `/opt`.
+/// With the root on the gofer a Space can create Unix sockets in it only with
+/// `--host-uds=create` (the pool hosts register runsc the same way,
+/// `cua_byoc::hosts::RUNSC_ARGS`).
+///
+/// The `cua-runsc` wrapper ([`super::snapshot::WRAPPER_RUNTIME`]) keeps the
+/// default: its memory checkpoints, forks and warm starts store the root
+/// overlay, which a host-backed root would not carry.
+pub const RUNSC_ARGS: &[&str] = &["--allow-suid", "--overlay2=none", "--host-uds=create"];
+
+/// Whether a registered `runsc` keeps a container's root filesystem across a
+/// stop (`--overlay2=none`), from its `runtimeArgs`.
+pub fn keeps_files(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--overlay2=none")
+}
 
 /// Native Linux: install, register in /etc/docker/daemon.json, restart dockerd.
 pub fn linux_script() -> String {
@@ -280,14 +299,15 @@ mod tests {
         assert!(argv.contains(&"-n".to_string()) && argv.last().unwrap().contains("runsc install"));
     }
 
-    const RUNSC: &str = "  runtimes:\n    runsc:\n      path: /usr/bin/runsc\n      runtimeArgs:\n        - --allow-suid";
+    const RUNSC: &str = "  runtimes:\n    runsc:\n      path: /usr/bin/runsc\n      runtimeArgs:\n        - --allow-suid\n        - --overlay2=none\n        - --host-uds=create";
 
     /// gVisor ignores setuid bits unless runsc runs with `--allow-suid`, so
     /// without it the Space user cannot `sudo` or `fusermount3` (#4667).
     #[test]
     fn runsc_is_registered_with_setuid_allowed() {
         assert!(
-            linux_script().contains("runsc install -- --allow-suid\n"),
+            linux_script()
+                .contains("runsc install -- --allow-suid --overlay2=none --host-uds=create\n"),
             "{}",
             linux_script()
         );
@@ -296,6 +316,21 @@ mod tests {
             out.contains("      runtimeArgs:\n        - --allow-suid\n"),
             "{out}"
         );
+    }
+
+    /// `stop_space` promises "its disk is kept". With gVisor's default
+    /// `--overlay2=root:self` every stop emptied the Space's root filesystem.
+    #[test]
+    fn runsc_keeps_a_stopped_containers_files_and_can_still_make_sockets() {
+        assert!(RUNSC_ARGS.contains(&"--overlay2=none"));
+        assert!(RUNSC_ARGS.contains(&"--host-uds=create"));
+        assert!(keeps_files(
+            &RUNSC_ARGS.iter().map(|a| a.to_string()).collect::<Vec<_>>()
+        ));
+        assert!(!keeps_files(&["--allow-suid".to_string()]));
+        let out = colima_yaml_with_runsc("docker: {}\n", RUNSC_PATH).unwrap();
+        assert!(out.contains("        - --overlay2=none\n"), "{out}");
+        assert!(out.contains("        - --host-uds=create\n"), "{out}");
     }
 
     #[test]
@@ -325,7 +360,7 @@ mod tests {
         let out = colima_yaml_with_runsc(y, RUNSC_PATH).unwrap();
         assert_eq!(
             out,
-            "docker:\n  runtimes:\n    runsc:\n      path: /usr/bin/runsc\n      runtimeArgs:\n        - --allow-suid\n    crun:\n      path: /usr/bin/crun\nvmType: vz\n"
+            "docker:\n  runtimes:\n    runsc:\n      path: /usr/bin/runsc\n      runtimeArgs:\n        - --allow-suid\n        - --overlay2=none\n        - --host-uds=create\n    crun:\n      path: /usr/bin/crun\nvmType: vz\n"
         );
 
         let y = "docker:\n  runtimes: {}\n";

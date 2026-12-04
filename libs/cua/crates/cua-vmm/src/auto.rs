@@ -117,6 +117,10 @@ pub struct ContainerReport {
     /// and `fusermount3`, work for the Space user); `None` when unknown.
     #[serde(default)]
     pub gvisor_allow_suid: Option<bool>,
+    /// Whether runsc is registered with `--overlay2=none`, so a container
+    /// Space's files survive stop and start; `None` when unknown.
+    #[serde(default)]
+    pub gvisor_keeps_files: Option<bool>,
 }
 
 /// A host check for `cua runtime doctor`.
@@ -672,11 +676,13 @@ pub async fn doctor() -> DoctorReport {
                     container.runtimes = rt.runtimes().await.unwrap_or_default();
                     container.gvisor = container.runtimes.iter().any(|r| r == "runsc");
                     if container.gvisor {
-                        container.gvisor_allow_suid =
-                            rt.runtime_args("runsc").await.ok().flatten().map(|a| {
-                                a.iter()
-                                    .any(|x| x == "--allow-suid" || x == "--allow-suid=true")
-                            });
+                        let args = rt.runtime_args("runsc").await.ok().flatten();
+                        container.gvisor_allow_suid = args.as_ref().map(|a| {
+                            a.iter()
+                                .any(|x| x == "--allow-suid" || x == "--allow-suid=true")
+                        });
+                        container.gvisor_keeps_files =
+                            args.as_deref().map(crate::container::gvisor::keeps_files);
                     }
                     container_status.ready = true;
                     container_status.detail = if container.gvisor {

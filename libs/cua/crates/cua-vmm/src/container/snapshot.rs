@@ -76,6 +76,10 @@ pub const HELPER_IMAGE: &str = "cua-vmm/helper:1";
 pub const MAX_GOLDEN: usize = 4;
 /// Turns warm starts off (`0`).
 pub const WARM_ENV: &str = "CUA_GVISOR_WARM";
+/// `CUA_GVISOR_FILES=discard` starts gVisor Spaces under the `cua-runsc`
+/// wrapper again (warm starts, memory checkpoints), whose root filesystem is
+/// private to the sandbox and gone after a stop. Unset, a Space keeps its files.
+pub const FILES_ENV: &str = "CUA_GVISOR_FILES";
 /// The environment keys that carry a Space's spacesd token.
 pub const TOKEN_KEYS: [&str; 2] = ["CUA_ENV_TOKEN", "CUA_SPACESD_TOKEN"];
 /// cua-spacesd's port.
@@ -879,6 +883,9 @@ impl super::ContainerRuntime {
             // A checkpoint restores its own mounts, never this start's.
             || !spec.mounts.is_empty()
             || self.group_runtime(spec).await.ok()? != "runsc"
+            // A Space that keeps its files starts on plain runsc, with no
+            // golden memory to restore.
+            || self.keeps_files(spec).await
         {
             return None;
         }

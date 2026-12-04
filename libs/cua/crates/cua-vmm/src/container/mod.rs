@@ -138,6 +138,14 @@ pub struct ContainerConfig {
     /// the engine supports them ([`snapshot`]). On unless
     /// `CUA_GVISOR_WARM=0`.
     pub warm: bool,
+    /// A gVisor Space keeps its files across `stop` and `start`: a fresh start
+    /// runs on plain `runsc` registered with `--overlay2=none`, not under the
+    /// `cua-runsc` wrapper (whose root overlay is gone when the sandbox exits).
+    /// That gives up warm starts and memory checkpoints of its own. A restore
+    /// of a memory checkpoint always runs under the wrapper. On unless
+    /// `CUA_GVISOR_FILES=discard`, and only where the engine registers `runsc`
+    /// that way; otherwise Spaces run as before.
+    pub keep_files: bool,
 }
 
 /// Set to `1` (shared pool hosts do): a Space never runs on `runc` when
@@ -158,6 +166,7 @@ impl Default for ContainerConfig {
             require_gvisor: require_gvisor_from(std::env::var(REQUIRE_GVISOR_ENV).ok().as_deref()),
             stop_timeout: 10,
             warm: std::env::var(snapshot::WARM_ENV).map_or(true, |v| v != "0"),
+            keep_files: keep_files_from(std::env::var(snapshot::FILES_ENV).ok().as_deref()),
         }
     }
 }
@@ -173,6 +182,29 @@ pub struct ContainerRuntime {
     engine_cpus: Mutex<Option<i64>>,
     /// Memory checkpoints on this engine ([`snapshot`]), probed once.
     snap: tokio::sync::OnceCell<snapshot::Support>,
+    /// Whether the engine's `runsc` keeps a Space's files ([`gvisor::keeps_files`]), probed once.
+    runsc_files: tokio::sync::OnceCell<bool>,
+}
+
+/// Whether saving a container's root filesystem needs it streamed out through
+/// `exec tar`: a running gVisor container whose writes a `docker commit`
+/// cannot see (not a plain `runsc` that keeps its root on the engine's disk).
+fn stream_rootfs(gvisor: bool, running: bool, commit_sees_writes: bool) -> bool {
+    gvisor && running && !commit_sees_writes
+}
+
+/// Whether a computer keeps a container Space's files by default: unless the
+/// value of `CUA_GVISOR_FILES` is `discard`.
+pub fn keep_files_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "discard")
+}
+
+/// Whether a gVisor Space runs under the `cua-runsc` wrapper (memory
+/// checkpoints, warm starts; its root overlay is gone when the sandbox exits)
+/// rather than plain `runsc`: always to restore a memory checkpoint, else only
+/// when its files are not kept.
+fn wants_wrapper(restoring: bool, keeps_files: bool) -> bool {
+    restoring || !keeps_files
 }
 
 /// The OOM score adjustment of a Space's container (higher dies first).
@@ -317,6 +349,7 @@ impl ContainerRuntime {
             oci_runtime: Mutex::new(None),
             engine_cpus: Mutex::new(None),
             snap: tokio::sync::OnceCell::new(),
+            runsc_files: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -414,6 +447,47 @@ impl ContainerRuntime {
             .unwrap_or_default()
             .remove(name)
             .map(|r| r.runtime_args.unwrap_or_default()))
+    }
+
+    /// Whether a fresh gVisor Space starts on plain `runsc` so its files
+    /// survive a stop: wanted ([`ContainerConfig::keep_files`]) and the engine
+    /// registers `runsc` with `--overlay2=none`.
+    pub(crate) async fn keeps_files(&self, spec: &StartSpec) -> bool {
+        if !spec.keep_files.unwrap_or(self.cfg.keep_files) {
+            return false;
+        }
+        self.runsc_keeps_files().await
+    }
+
+    /// Whether the engine registers `runsc` with `--overlay2=none`.
+    async fn runsc_keeps_files(&self) -> bool {
+        *self
+            .runsc_files
+            .get_or_init(|| async {
+                self.runtime_args("runsc")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| gvisor::keeps_files(&a))
+            })
+            .await
+    }
+
+    /// Whether a running gVisor container's root filesystem has to be
+    /// streamed out through `exec tar` to be saved, because `docker commit`
+    /// cannot see its writes: under the `cua-runsc` wrapper, or `runsc` with
+    /// its default `--overlay2=root:self`, they are in a private filestore. A
+    /// plain `runsc` registered with `--overlay2=none` (a Space that keeps its
+    /// files) has its root on the engine's disk, and a commit saves it in a
+    /// fraction of the time: minutes for a desktop image otherwise.
+    async fn needs_rootfs_stream(&self, i: &bollard::models::ContainerInspectResponse) -> bool {
+        let plain_runsc =
+            i.host_config.as_ref().and_then(|h| h.runtime.as_deref()) == Some("runsc");
+        stream_rootfs(
+            Self::isolation_from(i) == Isolation::Gvisor,
+            Self::status_from(i) == Status::Running,
+            plain_runsc && self.runsc_keeps_files().await,
+        )
     }
 
     /// Decide `runsc` vs `runc`, provisioning gVisor when permitted.
@@ -870,7 +944,26 @@ impl ContainerRuntime {
         }
         // gVisor Spaces run under the cua-runsc wrapper where the engine
         // has it, so they can be checkpointed with memory and restored.
-        let engine_runtime = if runtime == "runsc" && self.support().await.ok() {
+        // A Space that keeps its files starts on plain runsc, whose root is on
+        // the engine's disk (the wrapper's overlay is gone when the sandbox
+        // exits); restoring a memory checkpoint needs the wrapper.
+        // Asking to keep the files where the engine cannot is refused, not
+        // quietly lost: a default start on such an engine runs as before.
+        if spec.keep_files == Some(true)
+            && runtime == "runsc"
+            && restore.is_none()
+            && !self.runsc_keeps_files().await
+        {
+            return Err(VmmError::invalid(
+                "files: keep needs an engine whose runsc is registered with \
+                 --overlay2=none --host-uds=create (`cua runtime doctor` shows how); \
+                 this one loses a container Space's files when it stops",
+            ));
+        }
+        let engine_runtime = if runtime == "runsc"
+            && wants_wrapper(restore.is_some(), self.keeps_files(spec).await)
+            && self.support().await.ok()
+        {
             snapshot::WRAPPER_RUNTIME.to_string()
         } else {
             runtime
@@ -1707,9 +1800,7 @@ impl Runtime for ContainerRuntime {
         let mut spec = StartSpec::new(new_name, ImageSource::Existing);
         let image = if let Some(i) = src {
             let tag = format!("fork-{new_name}");
-            if Self::isolation_from(&i) == Isolation::Gvisor
-                && Self::status_from(&i) == Status::Running
-            {
+            if self.needs_rootfs_stream(&i).await {
                 self.export_import(source, &i, &tag).await?;
             } else {
                 self.commit(source, CKPT_REPO, &tag, true).await?;
@@ -1772,9 +1863,7 @@ impl Runtime for ContainerRuntime {
                 .await?;
             rec.name = checkpoint.to_string();
             snapshot::write_record("checkpoints", &rec)?;
-        } else if Self::isolation_from(&i) == Isolation::Gvisor
-            && Self::status_from(&i) == Status::Running
-        {
+        } else if self.needs_rootfs_stream(&i).await {
             self.export_import(name, &i, checkpoint).await?;
         } else {
             self.commit(name, CKPT_REPO, checkpoint, true).await?;
@@ -1796,10 +1885,10 @@ impl Runtime for ContainerRuntime {
             .inspect(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
-        // The root filesystem as it is now. gVisor keeps its writes in its
-        // own overlay, which a commit cannot see: the rootfs is streamed out.
-        if Self::isolation_from(&i) == Isolation::Gvisor && Self::status_from(&i) == Status::Running
-        {
+        // The root filesystem as it is now. Under the wrapper gVisor keeps its
+        // writes in its own overlay, which a commit cannot see: the rootfs is
+        // streamed out ([`Self::needs_rootfs_stream`]).
+        if self.needs_rootfs_stream(&i).await {
             self.export_import_as(name, PREPARED_REPO, tag, config_changes(i.config.as_ref()))
                 .await?;
         } else {
@@ -3399,6 +3488,48 @@ fn pull_fraction(download: Option<f64>, extract: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    /// A Space that keeps its files starts on plain runsc; restoring a memory
+    /// checkpoint, or discarding files, runs under the cua-runsc wrapper.
+    #[test]
+    fn a_space_that_keeps_its_files_skips_the_wrapper_unless_it_restores() {
+        assert!(
+            !wants_wrapper(false, true),
+            "a fresh start that keeps files"
+        );
+        assert!(
+            wants_wrapper(true, true),
+            "a restore always needs the wrapper"
+        );
+        assert!(
+            wants_wrapper(false, false),
+            "files discarded: today's behavior"
+        );
+        assert!(wants_wrapper(true, false));
+    }
+
+    /// A checkpoint of a Space that keeps its files is a `docker commit`: the
+    /// stream through `exec tar` took 46 s to 6 minutes for a desktop image.
+    #[test]
+    fn only_a_gvisor_root_a_commit_cannot_see_is_streamed() {
+        assert!(
+            !stream_rootfs(true, true, true),
+            "plain runsc, files kept: commit"
+        );
+        assert!(
+            stream_rootfs(true, true, false),
+            "wrapper or root:self: stream"
+        );
+        assert!(!stream_rootfs(true, false, false), "not running: commit");
+        assert!(!stream_rootfs(false, true, false), "runc: commit");
+    }
+
+    #[test]
+    fn files_are_kept_unless_discard_is_asked_for() {
+        assert!(
+            keep_files_from(None) && keep_files_from(Some("keep")) && keep_files_from(Some(""))
+        );
+        assert!(!keep_files_from(Some("discard")) && !keep_files_from(Some(" discard ")));
+    }
 
     /// An engine that does not know the container says so (`Ok(None)`, so the
     /// caller asks the next engine); one that has it returns its console.

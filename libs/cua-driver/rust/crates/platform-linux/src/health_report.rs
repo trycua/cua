@@ -180,12 +180,15 @@ async fn check_screen_capture_capability() -> CheckEntry {
     // misleading "screen capture will fail" just because wlroots isn't
     // present.
     if is_wayland_session() {
-        // Tier order follows `routes::display_routes`: the KWin adapter,
-        // when the operator switched it on, comes before the native tiers.
+        // Tier order follows `routes::display_routes`: gamescope's own
+        // capture comes first, then the KWin adapter, when the operator
+        // switched it on, before the native tiers.
+        let gamescope = gamescope_session();
+        let desktop = crate::desktop::desktop();
         let kwin = tokio::task::spawn_blocking(kwin_switch)
             .await
             .unwrap_or(KwinSwitch::Off);
-        if let Some(entry) = kwin_capture_first(&kwin) {
+        if let Some(entry) = wayland_first_tier(gamescope, desktop, &kwin) {
             return entry;
         }
         let snap = tokio::task::spawn_blocking(probe_wayland_managers)
@@ -251,7 +254,8 @@ async fn check_screen_capture_capability() -> CheckEntry {
     let root = tokio::task::spawn_blocking(probe_x11_root_read)
         .await
         .unwrap_or(X11RootRead::Unreachable);
-    if let Some(entry) = x11_capture_entry(root) {
+    let gamescope = gamescope_route_applies(gamescope_session(), crate::desktop::desktop());
+    if let Some(entry) = x11_capture_entry(root, gamescope) {
         return entry;
     }
     let hint = if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
@@ -276,12 +280,63 @@ enum X11RootRead {
     Unreachable,
 }
 
+/// Whether this process was started under gamescope, whose
+/// `gamescope_control` capture is tried before the X11 root.
+#[cfg(target_os = "linux")]
+fn gamescope_session() -> bool {
+    crate::wayland::gamescope_session()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gamescope_session() -> bool {
+    false
+}
+
+/// The native Wayland verdict from the routes tried before the compositor
+/// probes, in `routes::display_routes` order: gamescope's own capture, then
+/// the KWin adapter. `None` leaves the verdict to the probes.
+fn wayland_first_tier(
+    gamescope: bool,
+    desktop: crate::desktop::Desktop,
+    kwin: &KwinSwitch,
+) -> Option<CheckEntry> {
+    gamescope_wayland_entry(gamescope_route_applies(gamescope, desktop))
+        .or_else(|| kwin_capture_first(kwin))
+}
+
+/// Whether the display routes try gamescope's capture: under gamescope, on
+/// any desktop but the nested cua-compositor, which may inherit gamescope's
+/// variable but captures its own desktop.
+fn gamescope_route_applies(gamescope: bool, desktop: crate::desktop::Desktop) -> bool {
+    gamescope && desktop.compositor() != Some(crate::desktop::Compositor::Injected)
+}
+
+/// The native Wayland verdict under gamescope, whose socket offers no
+/// screencopy and whose session runs no portal, or `None` elsewhere.
+fn gamescope_wayland_entry(gamescope: bool) -> Option<CheckEntry> {
+    gamescope.then(|| {
+        CheckEntry::pass(
+            NAME_SCREEN_CAPTURE_CAPABILITY,
+            "Wayland session under gamescope: desktop capture asks gamescope for \
+             its composited frame through gamescope_control, and tries the other \
+             capture routes only when gamescope does not answer.",
+        )
+    })
+}
+
 /// The X11 capture verdict, or `None` when X11 is not reachable.
-fn x11_capture_entry(root: X11RootRead) -> Option<CheckEntry> {
+fn x11_capture_entry(root: X11RootRead, gamescope: bool) -> Option<CheckEntry> {
     match root {
         X11RootRead::Readable => Some(CheckEntry::pass(
             NAME_SCREEN_CAPTURE_CAPABILITY,
             "X11 reachable and the root window is readable; screen capture path is functional.",
+        )),
+        X11RootRead::Unreadable if gamescope => Some(CheckEntry::pass(
+            NAME_SCREEN_CAPTURE_CAPABILITY,
+            "X11 reachable, but the root window cannot be read (rootless Xwayland); \
+             desktop capture asks gamescope for its composited frame through \
+             gamescope_control, and composes the X11 windows only when gamescope \
+             does not answer or its frame is not the X11 root's size.",
         )),
         X11RootRead::Unreadable => Some(CheckEntry::pass(
             NAME_SCREEN_CAPTURE_CAPABILITY,
@@ -830,7 +885,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_x11_root_is_named_instead_of_reported_as_plain_functional() {
-        let readable = x11_capture_entry(X11RootRead::Readable).unwrap();
+        let readable = x11_capture_entry(X11RootRead::Readable, false).unwrap();
         assert_eq!(readable.status, CheckStatus::Pass);
         assert!(
             readable.message.contains("root window is readable"),
@@ -838,7 +893,7 @@ mod tests {
             readable.message
         );
 
-        let unreadable = x11_capture_entry(X11RootRead::Unreadable).unwrap();
+        let unreadable = x11_capture_entry(X11RootRead::Unreadable, false).unwrap();
         assert_eq!(unreadable.status, CheckStatus::Pass);
         assert!(
             unreadable.message.contains("root window cannot be read")
@@ -847,7 +902,74 @@ mod tests {
             unreadable.message
         );
 
-        assert!(x11_capture_entry(X11RootRead::Unreachable).is_none());
+        assert!(x11_capture_entry(X11RootRead::Unreachable, false).is_none());
+
+        let gamescope = x11_capture_entry(X11RootRead::Unreadable, true).unwrap();
+        assert_eq!(gamescope.status, CheckStatus::Pass);
+        assert!(
+            gamescope.message.contains("gamescope_control")
+                && !gamescope
+                    .message
+                    .contains("Native Wayland windows are missing"),
+            "{}",
+            gamescope.message
+        );
+        assert!(x11_capture_entry(X11RootRead::Unreachable, true).is_none());
+    }
+
+    #[test]
+    fn a_wayland_session_under_gamescope_names_gamescope_capture() {
+        let entry = gamescope_wayland_entry(true).unwrap();
+        assert_eq!(entry.status, CheckStatus::Pass);
+        assert!(
+            entry.message.contains("gamescope_control"),
+            "{}",
+            entry.message
+        );
+        assert!(gamescope_wayland_entry(false).is_none());
+    }
+
+    #[test]
+    fn the_doctor_names_gamescope_exactly_where_the_display_routes_try_it() {
+        use crate::desktop::{Compositor, Desktop};
+        let mut desktops = vec![Desktop::X11];
+        for compositor in [
+            Compositor::Injected,
+            Compositor::Hyprland,
+            Compositor::Niri,
+            Compositor::Other,
+        ] {
+            desktops.extend([Desktop::XWayland(compositor), Desktop::Wayland(compositor)]);
+        }
+        for desktop in desktops {
+            let routed = crate::routes::display_routes(desktop)
+                .contains(&crate::routes::DisplayRoute::Gamescope);
+            assert_eq!(
+                gamescope_route_applies(true, desktop),
+                routed,
+                "{desktop:?}"
+            );
+            assert!(!gamescope_route_applies(false, desktop), "{desktop:?}");
+        }
+    }
+
+    #[test]
+    fn under_gamescope_native_wayland_reports_gamescope_before_kwin() {
+        use crate::desktop::{Compositor, Desktop};
+        let kwin = KwinSwitch::On(KwinEntry::Current);
+        let other = Desktop::Wayland(Compositor::Other);
+        let first = wayland_first_tier(true, other, &kwin).unwrap();
+        assert!(
+            first.message.contains("gamescope_control"),
+            "{}",
+            first.message
+        );
+
+        let injected = Desktop::Wayland(Compositor::Injected);
+        let nested = wayland_first_tier(true, injected, &kwin).unwrap();
+        assert_eq!(nested.message, kwin_capture_first(&kwin).unwrap().message);
+        assert!(wayland_first_tier(true, injected, &KwinSwitch::Off).is_none());
+        assert!(wayland_first_tier(false, other, &KwinSwitch::Off).is_none());
     }
 
     #[test]

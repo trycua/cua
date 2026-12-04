@@ -24,6 +24,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::permissions::panel::host_app_name;
+
 static REFUSE_UNGRANTED_AUTOMATION: AtomicBool = AtomicBool::new(false);
 
 pub fn refuse_ungranted_automation(refuse: bool) {
@@ -162,17 +164,19 @@ pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<Stri
         return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    Err(script_error_refusal(&stderr))
+    Err(script_error_refusal(&stderr, host_app_name))
 }
 
 /// Map an osascript error line ("... (-1743)") to a refusal.
-fn script_error_refusal(stderr: &str) -> ScriptRefusal {
+fn script_error_refusal(stderr: &str, host_app: impl FnOnce() -> String) -> ScriptRefusal {
     if stderr.contains("(-1743)") {
         ScriptRefusal {
             code: "automation_denied",
-            reason: "macOS does not allow Cua Driver to control this app (System Settings > \
-                     Privacy & Security > Automation)"
-                .into(),
+            reason: format!(
+                "macOS does not allow {} to control this app (System Settings > \
+                 Privacy & Security > Automation)",
+                host_app()
+            ),
         }
     } else {
         // osascript prints "<offset>: execution error: <message> (<code>)".
@@ -193,6 +197,7 @@ pub(crate) fn ensure_permitted(bundle_id: &str, app_name: &str) -> Result<(), Sc
         REFUSE_UNGRANTED_AUTOMATION.load(Ordering::Acquire),
         bundle_id,
         app_name,
+        host_app_name,
     )
 }
 
@@ -201,13 +206,15 @@ fn check_permission(
     refuse_ungranted: bool,
     bundle_id: &str,
     app_name: &str,
+    host_app: impl FnOnce() -> String,
 ) -> Result<(), ScriptRefusal> {
     match permission {
         AutomationPermission::Denied => Err(ScriptRefusal {
             code: "automation_denied",
             reason: format!(
-                "macOS does not allow Cua Driver to control {app_name}. The user can allow it in \
-                 System Settings > Privacy & Security > Automation"
+                "macOS does not allow {} to control {app_name}. The user can allow it in \
+                 System Settings > Privacy & Security > Automation",
+                host_app()
             ),
         }),
         AutomationPermission::NotRunning => Err(ScriptRefusal {
@@ -527,8 +534,18 @@ mod tests {
                     refuse.then_some("automation_consent_required"),
                 ),
             ] {
-                let result = check_permission(permission, refuse, "com.apple.TextEdit", "TextEdit");
+                let result =
+                    check_permission(permission, refuse, "com.apple.TextEdit", "TextEdit", || {
+                        "Example Host".into()
+                    });
                 assert_eq!(result.as_ref().err().map(|r| r.code), expected);
+                if expected == Some("automation_denied") {
+                    let reason = &result.as_ref().unwrap_err().reason;
+                    assert!(
+                        reason.contains("allow Example Host to control TextEdit"),
+                        "{reason}"
+                    );
+                }
                 if expected == Some("automation_consent_required") {
                     let reason = result.unwrap_err().reason;
                     for text in [
@@ -550,10 +567,17 @@ mod tests {
     fn script_errors_name_a_denied_permission() {
         let denied = script_error_refusal(
             "0:120: execution error: Not authorized to send Apple events to Finder. (-1743)",
+            || "Example Host".into(),
         );
         assert_eq!(denied.code, "automation_denied");
+        assert!(
+            denied.reason.contains("allow Example Host to control"),
+            "{}",
+            denied.reason
+        );
         let other = script_error_refusal(
             "0:98: execution error: Finder got an error: The name \"b.txt\" is already taken. (-48)",
+            || "Example Host".into(),
         );
         assert_eq!(other.code, "automation_failed");
         assert!(other.reason.starts_with("Finder got an error"));

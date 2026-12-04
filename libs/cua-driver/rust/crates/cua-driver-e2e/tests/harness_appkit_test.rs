@@ -133,6 +133,20 @@ impl Harness {
         .presented()
     }
 
+    /// Launch as a document window representing `document_path`; the
+    /// checkbox then sets its unsaved-changes flag.
+    fn launch_with_document(document_path: &Path) -> Self {
+        let document_path = document_path.to_str().expect("UTF-8 document path");
+        Self::spawn(
+            None,
+            None,
+            false,
+            None,
+            &[("CUA_APPKIT_DOCUMENT_PATH", document_path)],
+        )
+        .presented()
+    }
+
     /// Launch with the opt-in Save sheet button (`save_sheet` scenario).
     fn launch_with_save_sheet() -> Self {
         Self::spawn(None, None, false, None, &[("CUA_APPKIT_SAVE_SHEET", "1")]).presented()
@@ -895,6 +909,104 @@ fn harness_appkit_left_click_px_background_refuses_point_under_own_popup() {
         .expect("refusal must preserve background desktop state");
         Observation::delivered_with_fixture_state(passed)
     });
+}
+
+#[test]
+#[ignore]
+fn harness_appkit_document_state_follows_the_window() {
+    let directory = tempfile::tempdir().expect("document fixture directory");
+    let document = directory.path().join("My Notes.txt");
+    std::fs::write(&document, "harness document\n").expect("write document fixture");
+
+    run_case_with(
+        native_readonly_case(
+            "appkit",
+            "document_state",
+            Targeting::Ax,
+            DriverRoute::AxRead,
+            vec![OracleKind::AxState],
+        ),
+        || Harness::launch_with_document(&document),
+        |pid, wid, driver| {
+            let expected_path = document.to_string_lossy().into_owned();
+            let clean = snapshot_elements(driver, pid, wid);
+            assert_eq!(
+                clean.structured()["document_path"].as_str(),
+                Some(expected_path.as_str()),
+                "document_path must be the decoded filesystem path: {}",
+                clean.structured()["document_path"]
+            );
+            assert_eq!(clean.structured()["document_edited"].as_bool(), Some(false));
+
+            let dirty = set_document_edited(driver, pid, wid, true);
+            assert_eq!(
+                dirty.structured()["document_edited"].as_bool(),
+                Some(true),
+                "dirty bit did not follow the app: {}",
+                dirty.structured()
+            );
+
+            let saved = set_document_edited(driver, pid, wid, false);
+            assert_eq!(
+                saved.structured()["document_edited"].as_bool(),
+                Some(false),
+                "dirty bit did not clear: {}",
+                saved.structured()
+            );
+
+            let without_tree = driver.call(
+                "get_window_state",
+                serde_json::json!({
+                    "pid": pid as i64,
+                    "window_id": wid,
+                    "include_accessibility_tree": false
+                }),
+            );
+            assert!(
+                !without_tree.is_error(),
+                "screenshot-only snapshot failed: {}",
+                without_tree.text()
+            );
+            assert!(
+                without_tree.structured().get("document_path").is_none()
+                    && without_tree.structured().get("document_edited").is_none(),
+                "document state must come from the accessibility walk only: {}",
+                without_tree.structured()
+            );
+            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
+        },
+    );
+}
+
+/// Toggle the fixture's checkbox (which drives `isDocumentEdited`) and return
+/// the first snapshot, within two seconds, whose `document_edited` matches.
+fn set_document_edited(driver: &mut McpDriver, pid: u32, wid: u64, edited: bool) -> ToolResponse {
+    let snapshot = snapshot_elements(driver, pid, wid);
+    let index = element_index_by_id(snapshot.tree_text(), "chk-agree")
+        .expect("chk-agree element_index not found");
+    let response = driver.call(
+        "click",
+        serde_json::json!({
+            "pid": pid as i64,
+            "element_token": snapshot.element_token(index)
+        }),
+    );
+    assert!(
+        !response.is_error(),
+        "fixture document toggle failed: {}",
+        response.text()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = snapshot_elements(driver, pid, wid);
+        if snapshot.structured()["document_edited"].as_bool() == Some(edited)
+            || Instant::now() >= deadline
+        {
+            return snapshot;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]

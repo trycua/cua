@@ -45,6 +45,8 @@ fn def() -> &'static ToolDef {
             \n\
             A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
             \n\
+            DOCUMENT WINDOWS: `document_path` is the local file behind the window's `AXDocument` URL, and `document_edited` is the app's unsaved-changes flag (`AXEdited` on the window or its close button). Both come from the accessibility walk, so `include_accessibility_tree:false` omits them, and each is ABSENT when the app does not report it: absent means unknown, never clean. `document_edited:true` means unsaved changes; `false` does not prove a save, since autosave-in-place apps (TextEdit, Preview) keep it clear while holding unsaved text. Nothing reaches disk until the app saves: use its own save action (`press_key` cmd+s, or `invoke_menu` File > Save), then re-check.\n\
+            \n\
             Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
         input_schema: cua_driver_core::window_state_view::extend_input_schema(serde_json::json!({
             "type": "object",
@@ -785,6 +787,11 @@ impl Tool for GetWindowStateTool {
         }
         if let Some(r) = tree_result.as_ref() {
             r.walk.apply(&mut structured);
+            cua_driver_core::window_inspection::attach_document_state(
+                &mut structured,
+                r.document_path.as_deref(),
+                r.document_edited,
+            );
             if scope_matched {
                 cua_driver_core::element_query::publish_observations(
                     &mut structured,

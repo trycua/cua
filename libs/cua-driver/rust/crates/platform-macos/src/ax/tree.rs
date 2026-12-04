@@ -16,6 +16,7 @@
 
 use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
+use super::document_state::{collect_within, Deadline, DocumentAttributes, DOCUMENT_STATE_BUDGET};
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
@@ -247,6 +248,12 @@ pub struct TreeWalkResult {
     /// application's top level (issue #4039). Diagnostic only: the walk
     /// stays empty.
     pub ax_enumeration: Option<AXEnumerationSummary>,
+    /// The local file behind the requested window's `AXDocument`. `None`
+    /// when no window was requested or the app reports no file.
+    pub document_path: Option<String>,
+    /// The requested window's unsaved-changes flag (`AXEdited`). `None`
+    /// means unknown, never clean.
+    pub document_edited: Option<bool>,
 }
 
 /// Counts read at the application AX element by a window-scoped walk.
@@ -365,6 +372,8 @@ fn walk_tree_with_web_content(
     let mut depth_truncated = false;
     let mut window_scope: Option<WindowScope> = None;
     let mut ax_enumeration: Option<AXEnumerationSummary> = None;
+    let mut document_path: Option<String> = None;
+    let mut document_edited: Option<bool> = None;
 
     unsafe {
         let app_elem = AXUIElementCreateApplication(pid);
@@ -382,6 +391,8 @@ fn walk_tree_with_web_content(
                     ax_windows_error: None,
                 }),
                 ax_enumeration: None,
+                document_path: None,
+                document_edited: None,
             };
         }
         set_messaging_timeout(app_elem);
@@ -416,7 +427,7 @@ fn walk_tree_with_web_content(
                 let walk = top_level.clone();
                 break (top_level, walk);
             };
-            let decision =
+            let (decision, target) =
                 scope_top_level(&mut top_level, pid, wid, ax_windows_error, &mut enumeration);
             if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                 match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
@@ -439,6 +450,13 @@ fn walk_tree_with_web_content(
                 .collect();
             ax_enumeration =
                 matches!(decision.scope, WindowScope::AxUnresolved { .. }).then_some(enumeration);
+            if let Some(index) = target {
+                let window = top_level[index];
+                let state = collect_within(&AxWindowDocument { window }, DOCUMENT_STATE_BUDGET);
+                set_messaging_timeout(window);
+                document_path = state.path;
+                document_edited = state.edited;
+            }
             window_scope = Some(decision.scope);
             break (top_level, walk);
         };
@@ -510,6 +528,48 @@ fn walk_tree_with_web_content(
         walk,
         window_scope,
         ax_enumeration,
+        document_path,
+        document_edited,
+    }
+}
+
+/// The document attributes of one AX window, each read bounded by what is
+/// left of the shared deadline.
+struct AxWindowDocument {
+    window: AXUIElementRef,
+}
+
+impl AxWindowDocument {
+    unsafe fn budget(element: AXUIElementRef, deadline: &Deadline) -> Option<()> {
+        AXUIElementSetMessagingTimeout(element, deadline.messaging_timeout_seconds()?);
+        Some(())
+    }
+}
+
+impl DocumentAttributes for AxWindowDocument {
+    fn document_url(&self, deadline: &Deadline) -> Option<String> {
+        unsafe {
+            Self::budget(self.window, deadline)?;
+            copy_string_attr(self.window, "AXDocument")
+        }
+    }
+
+    fn edited_on_window(&self, deadline: &Deadline) -> Option<bool> {
+        unsafe {
+            Self::budget(self.window, deadline)?;
+            copy_bool_attr(self.window, "AXEdited")
+        }
+    }
+
+    fn edited_on_close_button(&self, deadline: &Deadline) -> Option<bool> {
+        unsafe {
+            Self::budget(self.window, deadline)?;
+            let close_button = copy_element_attr(self.window, "AXCloseButton")?;
+            let edited = Self::budget(close_button, deadline)
+                .and_then(|()| copy_bool_attr(close_button, "AXEdited"));
+            CFRelease(close_button as CFTypeRef);
+            edited
+        }
     }
 }
 
@@ -558,7 +618,8 @@ unsafe fn copy_top_level(
     (top_level, ax_windows_error, enumeration)
 }
 
-/// Decide which of `top_level` a walk scoped to `wid` covers.
+/// Decide which of `top_level` a walk scoped to `wid` covers, and which of
+/// them is the requested window.
 ///
 /// A sheet's own id is never a top-level window: the sheet hangs off the
 /// window it is attached to. When no window claims `wid`, the matching
@@ -570,7 +631,7 @@ unsafe fn scope_top_level(
     wid: u32,
     ax_windows_error: Option<AXError>,
     enumeration: &mut AXEnumerationSummary,
-) -> ScopeDecision {
+) -> (ScopeDecision, Option<usize>) {
     let mut candidates: Vec<TopLevelCandidate> = top_level
         .iter()
         .map(|&child| top_level_candidate(child))
@@ -601,9 +662,11 @@ unsafe fn scope_top_level(
             }
         }
     }
-    decide_window_scope(&candidates, wid, ax_windows_error, || {
+    let decision = decide_window_scope(&candidates, wid, ax_windows_error, || {
         crate::windows::resolve_window_owner(pid, wid)
-    })
+    });
+    let target = decision.requested_window_index(&candidates, wid);
+    (decision, target)
 }
 
 unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {

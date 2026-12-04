@@ -74,6 +74,14 @@ NAME        TYPE   STATUS   COMMAND/URL
 cua-driver  stdio  enabled  /Users/you/.local/bin/cua-driver mcp
 ```
 
+If you use the Antigravity desktop app or IDE without `agy`, print the JSON
+snippet instead, merge it under `mcpServers` in
+`~/.gemini/config/mcp_config.json`, and restart Antigravity:
+
+```bash test="cli-shape" id="gemini-antigravity-mcp-config"
+cua-driver mcp-config --client antigravity
+```
+
 To approve Cua Driver's tools once instead of on every call, add an allow rule
 to `~/.gemini/antigravity-cli/settings.json`:
 
@@ -101,6 +109,21 @@ does not cover, such as shell commands.
 ```bash skip="third-party-cli"
 agy -p "Use only the cua-driver tools. List the windows that are open right now."
 ```
+
+### Antigravity desktop and IDE tips
+
+- **Keep `tree_format: "markdown"` (default).** Antigravity presents MCP text
+  content to the model rather than `structuredContent`. Passing
+  `tree_format: "elements"` omits the tree from the text reply, so keep the
+  default Markdown output and use `since: "latest"` for incremental diff reads.
+- **Batch multi-step flows.** Prefer `run_steps` for fixed action sequences and
+  `run_script` when a task needs loops, conditions, or polling, to avoid extra
+  model round-trips.
+- **Lower multi-step latency (optional).** If pointer transitions feel slow
+  during multi-step tasks, set `cursor.motion.timing` to `"native"` with
+  `set_config` to remove the default 600 ms move floor, and optionally add
+  `"env": { "CUA_DRIVER_FAST_PATH": "on" }` to the `cua-driver` entry in
+  `mcp_config.json` for target-change guards and compact per-action deltas.
 
 ## From your own agent loop
 

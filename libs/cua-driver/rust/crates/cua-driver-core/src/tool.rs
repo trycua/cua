@@ -1189,6 +1189,21 @@ fn normalize_delivery_mode_args(tool: &ToolDef, args: &mut Value) {
         return;
     };
 
+    // A verify_hit click fronts the window (#6031): it is foreground
+    // delivery, so authorization and the action record see it as one. An
+    // explicit other mode stays as given and the click refuses it.
+    if tool.name == "click"
+        && arguments.get("verify_hit").and_then(Value::as_bool) == Some(true)
+        && !arguments.contains_key("delivery_mode")
+        && !arguments.contains_key("dispatch")
+    {
+        arguments.insert(
+            "delivery_mode".to_owned(),
+            Value::String("foreground".to_owned()),
+        );
+        return;
+    }
+
     let supplied = if arguments.contains_key("delivery_mode") {
         arguments.get("delivery_mode")
     } else {
@@ -9070,6 +9085,19 @@ mod capability_tests {
         let mut unrelated = serde_json::json!({"dispatch": "foreground"});
         super::normalize_delivery_mode_args(&without_delivery_mode, &mut unrelated);
         assert_eq!(unrelated, serde_json::json!({"dispatch": "foreground"}));
+
+        // verify_hit (#6031) fronts the window, so an unstated mode is
+        // foreground for authorization and the record. A stated background
+        // stays background, and the click refuses that combination.
+        let mut verify_hit = serde_json::json!({"verify_hit": true});
+        super::normalize_delivery_mode_args(&with_delivery_mode, &mut verify_hit);
+        assert_eq!(verify_hit["delivery_mode"], "foreground");
+        let mut stated = serde_json::json!({"verify_hit": true, "delivery_mode": "background"});
+        super::normalize_delivery_mode_args(&with_delivery_mode, &mut stated);
+        assert_eq!(stated["delivery_mode"], "background");
+        let mut off = serde_json::json!({"verify_hit": false});
+        super::normalize_delivery_mode_args(&with_delivery_mode, &mut off);
+        assert_eq!(off, serde_json::json!({"verify_hit": false}));
     }
 
     fn dummy_def(name: &str) -> ToolDef {

@@ -157,7 +157,7 @@ pub fn click_at_xy_desktop(
     count: usize,
     button: &str,
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, count, button, &[], false)
+    click_at_xy_desktop_inner(prompt, x, y, count, button, &[], false, None)
 }
 
 /// Global HID click with physical modifier transitions. The caller must guard
@@ -170,7 +170,7 @@ pub fn click_at_xy_desktop_with_modifiers(
     button: &str,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, false)
+    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, false, None)
 }
 
 /// Global HID modifier click that restores the user's hardware cursor after
@@ -183,9 +183,24 @@ pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
     button: &str,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, true)
+    click_at_xy_desktop_inner(prompt, x, y, count, button, modifiers, true, None)
 }
 
+/// Global HID left click that runs `before_down(press)` once the pointer has
+/// settled at the point, right before each press. An error from it is
+/// returned and no further button event is posted (`click` `verify_hit`,
+/// #6031: the hit test runs after the pointer move and before every press).
+pub fn click_at_xy_desktop_after_check(
+    prompt: PromptInput,
+    x: f64,
+    y: f64,
+    count: usize,
+    before_down: &mut dyn FnMut(usize) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    click_at_xy_desktop_inner(prompt, x, y, count, "left", &[], false, Some(before_down))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn click_at_xy_desktop_inner(
     prompt: PromptInput,
     x: f64,
@@ -194,6 +209,7 @@ fn click_at_xy_desktop_inner(
     button: &str,
     modifiers: &[&str],
     preserve_cursor: bool,
+    mut before_down: Option<&mut dyn FnMut(usize) -> anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, x, y)?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
@@ -253,6 +269,9 @@ fn click_at_xy_desktop_inner(
         }
 
         for pair_index in 0..count.max(1) {
+            if let Some(before_down) = before_down.as_mut() {
+                before_down(pair_index)?;
+            }
             let down = CGEvent::new_mouse_event(source.clone(), down_ty, point, btn)
                 .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(down) failed"))?;
             down.set_flags(flags);
@@ -375,7 +394,7 @@ pub fn click_at_xy_desktop_preserving_cursor(
     x: f64,
     y: f64,
 ) -> anyhow::Result<()> {
-    click_at_xy_desktop_inner(prompt, x, y, 1, "left", &[], true)
+    click_at_xy_desktop_inner(prompt, x, y, 1, "left", &[], true, None)
 }
 
 extern "C" {

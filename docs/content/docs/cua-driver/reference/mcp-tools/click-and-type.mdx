@@ -140,6 +140,7 @@ Windows-only convenience: `button: "left"|"right"|"middle"` switches the mouse b
 | <span id="click--target-pid"></span>`target.pid` | `integer` |  | Minimum: 0. |
 | <span id="click--target-window_id"></span>`target.window_id` | `integer` |  | Minimum: 0. |
 | <span id="click--ui_tree_revision"></span>`ui_tree_revision` | `integer` |  | The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads. Minimum: 0. |
+| <span id="click--verify_hit"></span>`verify_hit` | `boolean` |  | With element_token only: bring the element's window to the front, hit-test the element's centre, and post one left pixel click there only when the hit element is the target or inside it. Otherwise nothing is sent and the click is refused with hit_mismatch, hit_check_unavailable or foreground_unavailable. Valid with the default press action, the left button, no modifier and no x/y; it is foreground delivery. With count above 1 the hit test runs again before every press, and a press whose check fails is not sent; the result then names the clicks sent (effect partial). Default false. |
 
 ## Double-click and right-click tools
 

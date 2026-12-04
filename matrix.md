@@ -1,4 +1,4 @@
-# Hyprland plugin requalification, 2026-12-02T02:53:29Z
+# Hyprland plugin requalification, 2026-12-04T22:46:20Z
 
 CI requalification of the Cua Hyprland plugin per Hyprland build. Not native certification and not a package: the reviewed kit/profile process stays the release gate.
 
@@ -14,20 +14,9 @@ CI requalification of the Cua Hyprland plugin per Hyprland build. Not native cer
 | omarchy-rc | 0.57.2-12 | `e2e40c9f8daa4146` | main, cua-driver-rs-v0.71.0 (`135325af5f0d`) | pass | pass (24/24) | pass | pass | pass |
 | omarchy-rc | 0.57.2-12 | `e2e40c9f8daa4146` | cua-driver-rs-v0.47.8 (`99899b60460b`) | pass | pass (21/21) | pass | pass | pass |
 | omarchy-rc | 0.57.2-12 | `e2e40c9f8daa4146` | cua-driver-rs-v0.33.2 (`5b3d63841bb6`) | unsupported | n/a | n/a | n/a | unsupported |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main, cua-driver-rs-v0.63.1 (`135325af5f0d`) | pass | pass (24/24) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main, cua-driver-rs-v0.61.4 (`d19599242d42`) | pass | pass (24/24) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main (`4fd991010963`) | pass | pass (23/23) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main (`04c55207f12f`) | pass | pass (22/22) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main (`22f368905f32`) | pass | pass (21/21) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main, cua-driver-rs-v0.47.8 (`99899b60460b`) | pass | pass (21/21) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main (`01eadb9fc065`) | pass | pass (21/21) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | cua-driver-rs-v0.33.2 (`5b3d63841bb6`) | pass | pass (20/20) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main, cua-driver-rs-v0.47.5 (`1922be4c6d4a`) | pass | pass (21/21) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main (`480da934a4dd`) | pass | pass (20/20) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main (`440eab868c4c`) | pass | pass (20/20) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main (`aa330aebe172`) | pass | pass (20/20) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main (`b477f0617505`) | pass | pass (20/20) | pass | pass | pass |
-| omarchy-stable | 0.56.2-4 | `89cc2f58bf5a70e9` | main, cua-driver-rs-v0.34.0 (`0dec07dc8358`) | pass | pass (20/20) | pass | pass | pass |
+| omarchy-stable | 0.57.2-12 | `e2e40c9f8daa4146` | main, cua-driver-rs-v0.71.0 (`135325af5f0d`) | pass | pass (24/24) | pass | pass | pass |
+| omarchy-stable | 0.57.2-12 | `e2e40c9f8daa4146` | cua-driver-rs-v0.47.8 (`99899b60460b`) | pass | pass (21/21) | pass | pass | pass |
+| omarchy-stable | 0.57.2-12 | `e2e40c9f8daa4146` | cua-driver-rs-v0.33.2 (`5b3d63841bb6`) | unsupported | n/a | n/a | n/a | unsupported |
 
 ## Header and module hashes
 
@@ -50,4 +39,4 @@ Omarchy `cua-hyprland-plugin 0.47.8-15` on omarchy-edge: installable.
 
 Omarchy `cua-hyprland-plugin 0.47.8-15` on omarchy-rc: installable.
 
-Omarchy `cua-hyprland-plugin 0.33.2-3` on omarchy-stable: installable.
+Omarchy `cua-hyprland-plugin 0.47.8-15` on omarchy-stable: installable.

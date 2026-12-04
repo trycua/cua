@@ -277,9 +277,12 @@ async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, remote: &Refs, cap: u64
         .args(["clone", "--bare", "--quiet", "--"])
         .arg(&repo.url)
         .arg(&tmp);
-    // The cache's cap is the most one repository may take.
-    let budget = cap.saturating_sub(held_by_others(c, &repo.key));
-    let ran = run_bounded(cmd, &tmp, budget, FILL_LIMIT).await;
+    // The cache's cap is the most one repository may take; the room it
+    // has beside the mirrors that may not be evicted is the most this one
+    // may take now. Mirrors that may be evicted are dropped by `make_room`
+    // only once the clone is verified, so a failed fill costs none of them.
+    let room = cap.saturating_sub(held_by_pinned_others(c, &repo.key));
+    let ran = run_bounded(cmd, &tmp, cap, room, c.policy.poll, FILL_LIMIT).await;
     let secs = started.elapsed().as_secs_f64();
     match ran {
         Ok(true) => {}
@@ -312,6 +315,10 @@ async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, remote: &Refs, cap: u64
         }
     };
     let bytes = store::dir_size(&tmp);
+    if bytes > cap {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return skip(c, Reason::TooBig);
+    }
     if !make_room(c, bytes, &repo.key, cap) {
         let _ = std::fs::remove_dir_all(&tmp);
         return skip(c, Reason::CacheFull);
@@ -354,16 +361,43 @@ fn held_by_others(c: &RepoCache, key: &str) -> u64 {
         .sum()
 }
 
-/// Runs `cmd` (which writes `dir`) until it ends, stopping it when `dir`
-/// grows past `budget` or `limit` passes. `Ok(true)`: it succeeded.
+/// What the other mirrors hold that [`make_room`] may not evict: those used
+/// within the grace period.
+fn held_by_pinned_others(c: &RepoCache, key: &str) -> u64 {
+    let now = now_ms();
+    store::entries(&c.root)
+        .iter()
+        .filter(|e| e.key != key && is_pinned(e, now))
+        .map(|e| e.bytes)
+        .sum()
+}
+
+fn is_pinned(e: &Entry, now: u64) -> bool {
+    now.saturating_sub(e.used_ms) < EVICTION_GRACE.as_millis() as u64
+}
+
+/// Runs `cmd` (which writes `dir`) until it ends, measuring `dir` every
+/// `poll`. It is stopped with [`Reason::TooBig`] when `dir` grows past
+/// `cap`, with [`Reason::CacheFull`] when it grows past `room` (what the
+/// cache can free for it), and with [`Reason::FillFailed`] when `limit`
+/// passes. `Ok(true)`: it succeeded.
+///
+/// The reasons match what [`make_room`] decides for a run that ends between
+/// two measurements, so the outcome does not depend on how fast git is.
 async fn run_bounded(
     mut cmd: tokio::process::Command,
     dir: &Path,
-    budget: u64,
+    cap: u64,
+    room: u64,
+    poll: Duration,
     limit: Duration,
 ) -> Result<bool, Reason> {
     use std::process::Stdio;
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    // Its own process group, so that stopping it also stops the helpers it
+    // starts (`index-pack`, `upload-pack`), which write into `dir` too.
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Reason::NoGit
@@ -377,16 +411,42 @@ async fn run_bounded(
             status = child.wait() => {
                 return Ok(status.is_ok_and(|s| s.success()));
             }
-            () = tokio::time::sleep(Duration::from_millis(400)) => {
-                if store::dir_size(dir) > budget {
-                    let _ = child.kill().await;
+            () = tokio::time::sleep(poll) => {
+                let size = store::dir_size(dir);
+                if size > cap {
+                    stop(&mut child).await;
                     return Err(Reason::TooBig);
                 }
+                if size > room {
+                    stop(&mut child).await;
+                    return Err(Reason::CacheFull);
+                }
                 if Instant::now() > deadline {
-                    let _ = child.kill().await;
+                    stop(&mut child).await;
                     return Err(Reason::FillFailed);
                 }
             }
+        }
+    }
+}
+
+/// Stops `child` and every process it started, and returns once none of
+/// them is left to write into the directory it was given.
+async fn stop(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    let group = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+    #[cfg(unix)]
+    if let Some(g) = group {
+        // SAFETY: signals only the process group `run_bounded` created.
+        unsafe { libc::killpg(g, libc::SIGKILL) };
+    }
+    let _ = child.kill().await;
+    #[cfg(unix)]
+    if let Some(g) = group {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only asks whether any member is left.
+        while unsafe { libc::killpg(g, 0) } == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }
@@ -408,7 +468,7 @@ fn make_room(c: &RepoCache, needed: u64, key: &str, cap: u64) -> bool {
         if held + needed <= cap {
             break;
         }
-        if e.key == key || now.saturating_sub(e.used_ms) < EVICTION_GRACE.as_millis() as u64 {
+        if e.key == key || is_pinned(&e, now) {
             continue;
         }
         store::drop_entry(&c.root, &e.key);
@@ -470,14 +530,14 @@ async fn refresh(
         "+refs/tags/*:refs/tags/*",
     ]);
     let cap = c.cap_bytes();
-    let budget = cap.saturating_sub(held_by_others(c, &repo.key));
-    match run_bounded(cmd, &dir, budget, FILL_LIMIT).await {
+    let room = cap.saturating_sub(held_by_pinned_others(c, &repo.key));
+    match run_bounded(cmd, &dir, cap, room, c.policy.poll, FILL_LIMIT).await {
         Ok(true) => {}
         Ok(false) => return skip(c, Reason::Unreachable),
         Err(r) => {
-            // The mirror may hold a partial fetch past the cap: what is
-            // not verified is not kept.
-            if r == Reason::TooBig {
+            // The mirror may hold a partial fetch past the room it had:
+            // what is not verified is not kept.
+            if matches!(r, Reason::TooBig | Reason::CacheFull) {
                 store::drop_entry(&c.root, &repo.key);
                 let _ = shim::write_config(&c.root);
             }
@@ -506,6 +566,9 @@ async fn refresh(
             }
             if entry.bytes > cap {
                 enforce_cap(c, Some(&repo.key));
+            } else {
+                // The fetch may have used room that idle mirrors held.
+                let _ = make_room(c, entry.bytes, &repo.key, cap);
             }
             let _ = shim::write_config(&c.root);
             Outcome::Refreshed { changed: true }
@@ -657,5 +720,55 @@ mod tests {
                 ("refs/tags/v1".to_string(), oid('b')),
             ]
         );
+    }
+
+    /// A command that writes `kb` KiB into `dir` and then keeps running, so
+    /// it is still running when `run_bounded` first measures `dir`.
+    #[cfg(unix)]
+    fn writes_then_waits(dir: &Path, kb: usize) -> tokio::process::Command {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!(
+                "head -c {} /dev/zero > \"$0/f\" && sleep 30",
+                kb * 1024
+            ))
+            .arg(dir)
+            .kill_on_drop(true);
+        cmd
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_past_the_room_but_within_the_cap_is_stopped_as_cache_full() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("d");
+        let ran = run_bounded(
+            writes_then_waits(&dir, 200),
+            &dir,
+            1024 * 1024,
+            100 * 1024,
+            Duration::from_millis(50),
+            Duration::from_secs(20),
+        )
+        .await;
+        assert_eq!(ran, Err(Reason::CacheFull));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_past_the_cap_is_stopped_as_too_big() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("d");
+        let ran = run_bounded(
+            writes_then_waits(&dir, 200),
+            &dir,
+            100 * 1024,
+            100 * 1024,
+            Duration::from_millis(50),
+            Duration::from_secs(20),
+        )
+        .await;
+        assert_eq!(ran, Err(Reason::TooBig));
     }
 }

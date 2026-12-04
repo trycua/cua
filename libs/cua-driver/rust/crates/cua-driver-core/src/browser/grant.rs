@@ -20,11 +20,62 @@ use super::platform::ExistingProfileSetupRequest;
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::types::{BrowserProduct, ProcessFingerprint};
 
-/// Idle bound for a live grant, and for a parked socket after its session
-/// ended.
+/// Default idle bound for a live grant, and for a parked socket after its
+/// session ended. Overridable per host; see [`GRANT_IDLE_TTL_ENV`].
 pub(crate) const GRANT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Default absolute bound for a grant, measured from the consent prompt.
+/// Overridable per host; see [`GRANT_ABSOLUTE_TTL_ENV`].
 const GRANT_ABSOLUTE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 pub const MAX_RECONNECT_ATTEMPTS: u8 = 3;
+
+/// Environment variable that overrides the idle bound, in whole seconds.
+///
+/// An existing-profile grant is kept parked for the next session until this
+/// bound passes without a browser call. The documented default is 30 minutes;
+/// hosts that run long-lived approved sessions (a CI box, an unattended Mac)
+/// raise it instead of re-answering Chrome's remote-debugging prompt.
+pub(crate) const GRANT_IDLE_TTL_ENV: &str = "CUA_DRIVER_BROWSER_GRANT_IDLE_TTL_SECS";
+
+/// Environment variable that overrides the absolute bound, in whole seconds.
+///
+/// Measured from the consent prompt, this bound ends a grant no matter how
+/// actively it is used. The documented default is 8 hours.
+pub(crate) const GRANT_ABSOLUTE_TTL_ENV: &str = "CUA_DRIVER_BROWSER_GRANT_ABSOLUTE_TTL_SECS";
+
+/// `config.json` keys read when the matching environment variable is unset.
+const GRANT_IDLE_TTL_CONFIG_KEY: &str = "browser_grant_idle_ttl_secs";
+const GRANT_ABSOLUTE_TTL_CONFIG_KEY: &str = "browser_grant_absolute_ttl_secs";
+
+/// Resolve one bound from an explicit environment value, then the persisted
+/// config value, then the built-in default. `0` is treated as unset so a typo
+/// cannot extend a grant forever.
+fn resolve_ttl(env_value: Option<&str>, config_value: Option<u64>, default: Duration) -> Duration {
+    env_value
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .or(config_value)
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(default)
+}
+
+/// The idle and absolute bounds this process uses for new grants.
+///
+/// Read once per registry construction, so a grant keeps the bounds that were
+/// in force when the driver approved it.
+pub(crate) fn configured_grant_ttls() -> (Duration, Duration) {
+    let idle = resolve_ttl(
+        std::env::var(GRANT_IDLE_TTL_ENV).ok().as_deref(),
+        crate::config_file::read_config_value(GRANT_IDLE_TTL_CONFIG_KEY).and_then(|v| v.as_u64()),
+        GRANT_IDLE_TTL,
+    );
+    let absolute = resolve_ttl(
+        std::env::var(GRANT_ABSOLUTE_TTL_ENV).ok().as_deref(),
+        crate::config_file::read_config_value(GRANT_ABSOLUTE_TTL_CONFIG_KEY)
+            .and_then(|v| v.as_u64()),
+        GRANT_ABSOLUTE_TTL,
+    );
+    (idle, absolute)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GrantKey {
@@ -73,6 +124,9 @@ pub(crate) struct ExistingProfileGrant {
     pub attachment: Attachment,
     created_at: Instant,
     last_used_at: Instant,
+    /// Bounds captured from the registry when the grant was minted.
+    idle_ttl: Duration,
+    absolute_ttl: Duration,
 }
 
 pub(crate) enum GrantLookup {
@@ -106,8 +160,8 @@ impl ExistingProfileGrant {
     }
 
     fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.last_used_at) > GRANT_IDLE_TTL
-            || now.duration_since(self.created_at) > GRANT_ABSOLUTE_TTL
+        now.duration_since(self.last_used_at) > self.idle_ttl
+            || now.duration_since(self.created_at) > self.absolute_ttl
             || self
                 .protected_consent
                 .as_ref()
@@ -142,11 +196,13 @@ pub(crate) struct ExistingProfileGrants {
     /// release, or invalidate another session's claim and targets.
     last_generation: AtomicU64,
     parked_idle_ttl: Duration,
+    absolute_ttl: Duration,
 }
 
 impl Default for ExistingProfileGrants {
     fn default() -> Self {
-        Self::with_parked_idle_ttl(GRANT_IDLE_TTL)
+        let (idle, absolute) = configured_grant_ttls();
+        Self::with_ttls(idle, absolute)
     }
 }
 
@@ -156,10 +212,15 @@ impl ExistingProfileGrants {
     }
 
     pub(crate) fn with_parked_idle_ttl(parked_idle_ttl: Duration) -> Self {
+        Self::with_ttls(parked_idle_ttl, GRANT_ABSOLUTE_TTL)
+    }
+
+    pub(crate) fn with_ttls(parked_idle_ttl: Duration, absolute_ttl: Duration) -> Self {
         Self {
             inner: Default::default(),
             last_generation: Default::default(),
             parked_idle_ttl,
+            absolute_ttl,
         }
     }
 
@@ -178,6 +239,11 @@ impl ExistingProfileGrants {
     /// How long a parked socket outlives its session.
     pub fn parked_idle_ttl(&self) -> Duration {
         self.parked_idle_ttl
+    }
+
+    /// How long a grant may live from the consent prompt, however active.
+    pub fn absolute_ttl(&self) -> Duration {
+        self.absolute_ttl
     }
 
     // Minting deliberately captures the complete immutable browser grant in
@@ -224,6 +290,8 @@ impl ExistingProfileGrants {
             attachment: Attachment::Attached,
             created_at: now,
             last_used_at: now,
+            idle_ttl: self.parked_idle_ttl,
+            absolute_ttl: self.absolute_ttl,
         };
         let mut registry = self.inner.lock().unwrap();
         if let Some(mut replaced) = registry.live.insert(key, grant.clone()) {
@@ -934,6 +1002,70 @@ mod tests {
         assert!(
             grants.keep_in_use(&both, later),
             "an attached holder keeps it"
+        );
+    }
+    #[test]
+    fn an_explicit_bound_beats_config_and_the_default() {
+        let default = Duration::from_secs(30 * 60);
+        assert_eq!(
+            resolve_ttl(Some("7200"), Some(60), default),
+            Duration::from_secs(7200),
+            "the environment variable wins"
+        );
+        assert_eq!(
+            resolve_ttl(None, Some(60), default),
+            Duration::from_secs(60),
+            "config is read when the environment variable is absent"
+        );
+        assert_eq!(
+            resolve_ttl(Some("  90 "), None, default),
+            Duration::from_secs(90),
+            "surrounding whitespace is tolerated"
+        );
+    }
+
+    #[test]
+    fn unset_or_invalid_bounds_keep_the_default() {
+        let default = Duration::from_secs(30 * 60);
+        assert_eq!(resolve_ttl(None, None, default), default);
+        assert_eq!(resolve_ttl(Some("not-a-number"), None, default), default);
+        assert_eq!(
+            resolve_ttl(Some("0"), Some(0), default),
+            default,
+            "zero must not turn a grant into a permanent one"
+        );
+    }
+
+    #[test]
+    fn a_grant_honours_the_idle_and_absolute_bounds_it_was_minted_with() {
+        let idle = Duration::from_secs(5);
+        let absolute = Duration::from_secs(60);
+        let grants = ExistingProfileGrants::with_ttls(idle, absolute);
+        assert_eq!(grants.parked_idle_ttl(), idle);
+        assert_eq!(grants.absolute_ttl(), absolute);
+        mint(&grants, "a", false);
+        let key = ExistingProfileGrants::key("a", None, 42);
+        {
+            let mut registry = grants.inner.lock().unwrap();
+            let grant = registry.live.get_mut(&key).unwrap();
+            grant.last_used_at = Instant::now() - idle - Duration::from_secs(1);
+        }
+        assert!(
+            matches!(grants.lookup("a", None, 42), GrantLookup::Expired(_)),
+            "the configured idle bound expires the grant"
+        );
+
+        let grants = ExistingProfileGrants::with_ttls(idle, absolute);
+        mint(&grants, "b", false);
+        let key = ExistingProfileGrants::key("b", None, 42);
+        {
+            let mut registry = grants.inner.lock().unwrap();
+            let grant = registry.live.get_mut(&key).unwrap();
+            grant.created_at = Instant::now() - absolute - Duration::from_secs(1);
+        }
+        assert!(
+            matches!(grants.lookup("b", None, 42), GrantLookup::Expired(_)),
+            "the configured absolute bound expires the grant"
         );
     }
 }

@@ -585,11 +585,14 @@ pub fn type_text_global(
 /// Type ASCII text through the global HID queue as physical US-keyboard
 /// transitions.
 ///
-/// This is reserved for a caller that has guarded the exact target with
-/// `with_foreground_hid_activation`. Remote-input clients such as Screen
-/// Sharing forward virtual keycodes and modifier transitions, not the Unicode
-/// payload carried by keycode 0, so the ordinary text synthesis path cannot be
-/// used for them.
+/// Two callers use it. A Screen Sharing route guards the exact target with
+/// `with_foreground_hid_activation`, because remote-input clients forward
+/// virtual keycodes and modifier transitions, not the Unicode payload carried
+/// by keycode 0. Desktop-scope `type_text` uses it when the host sets
+/// `CUA_DRIVER_TEXT_KEY_EVENTS=physical`, because an event tap that rebuilds
+/// events from key code and flags drops that payload too. Check
+/// [`first_char_without_physical_key`] first to refuse with a structured error;
+/// this function also refuses an unsupported payload before posting.
 pub fn type_text_physical_global(
     prompt: PromptInput,
     text: &str,
@@ -606,7 +609,7 @@ pub fn type_text_physical_global(
     for events in event_groups {
         let native_events = events
             .iter()
-            .map(|event| create_bare_keyboard_event(event.key_code, event.key_down))
+            .map(physical_text_native_event)
             .collect::<anyhow::Result<Vec<_>>>()?;
         for cg_event in native_events {
             post_hid_key(&cg_event);
@@ -697,6 +700,19 @@ fn create_bare_keyboard_event(key_code: u16, key_down: bool) -> anyhow::Result<C
     }
 }
 
+/// One physical text transition with Shift set on the events that hold it.
+/// Every event of a character is created before the first is posted, so the
+/// default source cannot derive Shift for the base key from the Shift down
+/// before it: without the flag, a local target types `Z` as `z`. Remote-input
+/// clients re-derive modifiers from the keycode transitions and ignore it.
+fn physical_text_native_event(event: &PhysicalTextEvent) -> anyhow::Result<CGEvent> {
+    let native = create_bare_keyboard_event(event.key_code, event.key_down)?;
+    if event.shift {
+        native.set_flags(CGEventFlags::CGEventFlagShift);
+    }
+    Ok(native)
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventCreateKeyboardEvent(
@@ -720,6 +736,12 @@ enum PhysicalEventType {
     KeyDown,
     KeyUp,
     FlagsChanged,
+}
+
+/// The first character of `text` that has no physical US-keyboard key, if
+/// any. `type_text_physical_global` cannot type text that contains one.
+pub fn first_char_without_physical_key(text: &str) -> Option<char> {
+    text.chars().find(|&ch| physical_key_for_char(ch).is_none())
 }
 
 fn physical_text_events(ch: char) -> anyhow::Result<Vec<PhysicalTextEvent>> {
@@ -766,7 +788,7 @@ fn physical_text_events(ch: char) -> anyhow::Result<Vec<PhysicalTextEvent>> {
 }
 
 /// Map printable ASCII to the physical key that produces it on the standard US
-/// layout. The Screen Sharing path intentionally sends only the returned
+/// layout. The physical text path intentionally sends only the returned
 /// keycode and the required bare Shift transitions.
 fn physical_key_for_char(ch: char) -> Option<(u16, bool)> {
     let lower = ch.to_ascii_lowercase();
@@ -1418,6 +1440,30 @@ mod tests {
         assert_eq!(physical_key_for_char('!'), Some((18, true)));
         assert_eq!(physical_key_for_char('/'), Some((44, false)));
         assert_eq!(physical_key_for_char('?'), Some((44, true)));
+    }
+
+    #[test]
+    fn physical_text_events_carry_shift_on_the_shifted_key() {
+        let flags = |ch| {
+            physical_text_events(ch)
+                .unwrap()
+                .iter()
+                .map(|event| {
+                    let native = physical_text_native_event(event).unwrap();
+                    (
+                        native.get_integer_value_field(
+                            core_graphics::event::EventField::KEYBOARD_EVENT_KEYCODE,
+                        ),
+                        native.get_flags().contains(CGEventFlags::CGEventFlagShift),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            flags('Z'),
+            vec![(56, true), (6, true), (6, true), (56, false)]
+        );
+        assert_eq!(flags('z'), vec![(6, false), (6, false)]);
     }
 
     #[test]

@@ -16,7 +16,9 @@
 //!   * `activates = false`         (background launch — no focus steal)
 //!   * `addsToRecentItems = false` (don't pollute the Apple menu)
 //!   * `createsNewApplicationInstance = …`
-//!   * `arguments = …` / `environment = …`
+//!   * `arguments = …`
+//!   * `environment = …` — always set, from the user's account record
+//!     plus caller overrides (see `launch_env`)
 //!   * `appleEvent = oapp|rapp(<bundleId>)` — synthetic `aevt/oapp` or
 //!     `aevt/rapp` AppleEvent so LaunchServices reliably triggers window
 //!     creation on cold launch and reopens a running app's hidden window.
@@ -55,15 +57,18 @@ const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
 /// Caller-friendly launch options. Mirrors the subset of
 /// `NSWorkspaceOpenConfiguration` properties Swift `AppLauncher` sets.
 ///
-/// Always sends `activates = false` + `addsToRecentItems = false`. The
-/// optional fields are applied only when present so the builder doesn't
-/// override an inherited default.
+/// Always sends `activates = false` + `addsToRecentItems = false`, and
+/// always sets an explicit environment built from the user's account
+/// record with `environment` applied on top. `arguments` and the AppleEvent
+/// are applied only when present.
 #[derive(Default, Debug, Clone)]
 pub struct OpenConfig {
     /// `--args` for the launched process. Passed as argv entries (no shell
     /// expansion).
     pub arguments: Vec<String>,
-    /// Additional env vars merged into the current process environment.
+    /// Env vars set in the launched app, on top of the default launch
+    /// environment built from the user's account record (`HOME`, `USER`,
+    /// `LOGNAME`, `SHELL`, `PATH`, `TMPDIR`). These win over the defaults.
     pub environment: std::collections::HashMap<String, String>,
     /// Force a fresh application instance even if one is already running.
     pub creates_new_instance: bool,
@@ -238,7 +243,8 @@ pub fn open_urls_with_application(
 /// Build an `NSWorkspaceOpenConfiguration` from `cfg`.
 ///
 /// Always sets `activates = false` and `addsToRecentItems = false` to match
-/// Swift's background-launch invariant.
+/// Swift's background-launch invariant, and always sets an explicit
+/// environment for the launched app.
 fn build_configuration(
     cfg: &OpenConfig,
     application_event: ApplicationEvent,
@@ -259,26 +265,22 @@ fn build_configuration(
             config.setArguments(&arr);
         }
 
-        if !cfg.environment.is_empty() {
-            // Pass ONLY the caller's explicit overrides — never merge in
-            // `std::env::vars()`. The launching process inherits its
-            // environment from the user's shell (or systemd/launchd
-            // service), which carries secrets, tokens, API keys, SSH
-            // agent sockets, etc. Forwarding any of that to every
-            // launched app is a real security leak.
-            //
-            // If `cfg.environment` is empty we don't set the field at
-            // all (above guard) — LaunchServices then applies the
-            // default app environment, same as a Finder double-click.
-            let entries: Vec<(&String, &String)> = cfg.environment.iter().collect();
-            let keys: Vec<Retained<NSString>> =
-                entries.iter().map(|(k, _)| NSString::from_str(k)).collect();
-            let vals: Vec<Retained<NSString>> =
-                entries.iter().map(|(_, v)| NSString::from_str(v)).collect();
-            let key_refs: Vec<&NSString> = keys.iter().map(|s| s.as_ref()).collect();
-            let dict = NSDictionary::from_vec(&key_refs, vals);
-            config.setEnvironment(&dict);
-        }
+        // Always set the environment. Left unset, LaunchServices starts the
+        // app with this process's own environment, so a driver running as a
+        // daemon or with a private HOME would hand its HOME and service PATH
+        // to every app. The launch environment is built from the user's
+        // account record instead (see `launch_env`), with the caller's
+        // explicit variables applied last. The driver's environment is never
+        // merged in wholesale: it can carry tokens and API keys.
+        let environment = super::launch_env::current_user_launch_environment(&cfg.environment);
+        let entries: Vec<(&String, &String)> = environment.iter().collect();
+        let keys: Vec<Retained<NSString>> =
+            entries.iter().map(|(k, _)| NSString::from_str(k)).collect();
+        let vals: Vec<Retained<NSString>> =
+            entries.iter().map(|(_, v)| NSString::from_str(v)).collect();
+        let key_refs: Vec<&NSString> = keys.iter().map(|s| s.as_ref()).collect();
+        let dict = NSDictionary::from_vec(&key_refs, vals);
+        config.setEnvironment(&dict);
 
         if let Some(bid) = &cfg.apple_event_bundle_id {
             if !bid.is_empty() {

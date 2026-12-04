@@ -52,3 +52,8 @@ authorized_live_jev_use_demo_test::authorized_visual_only_window_demo | Needs th
 
 # Packaged Notepad reads VK_PACKET ahead of translation (#4830). Manual on the Windows Space image.
 installed_app_notepad_windows_test::foreground_type_text_round_trips_through_notepad_save | Windows Space gate: packaged Notepad VK_PACKET read-ahead (#4830); record build, Notepad version, layout and IME
+
+# Virtual display configuration changes the live user's monitor topology.
+# Run each test in a fresh process; exact commands and host limitation are in docs/test-harnesses-guide.md.
+platform-macos::native_layout_repairs_an_unwanted_mirror_set | Manual disposable macOS desktop: temporarily mirrors the physical screen to a virtual display to reproduce #9185; restores the captured layout on exit
+platform-macos::native_layout_multiple_displays_preserve_the_primary_and_cleanup | Manual disposable macOS desktop: creates two virtual displays and verifies independent placement, the unchanged primary screen, and cleanup

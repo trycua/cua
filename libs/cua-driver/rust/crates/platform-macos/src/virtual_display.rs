@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use core_graphics::display::CGDisplayBounds;
+use core_graphics::display::{CGConfigureOption, CGDisplay, CGDisplayBounds, CGDisplayMode};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{msg_send, msg_send_id, sel};
@@ -93,11 +93,25 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
     if map.len() >= MAX_DISPLAYS {
         return Err(format!("at most {MAX_DISPLAYS} virtual displays"));
     }
+    // Capture before creation: WindowServer may immediately mirror the new
+    // display and change the physical screen's mode and origin (#9185).
+    let layout = SavedLayout::capture()?;
     let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
     let handle = unsafe { build(width, height, name, serial)? };
     let display_id: u32 = unsafe { msg_send![&*handle.0, displayID] };
     if display_id == 0 {
         return Err("CGVirtualDisplay returned display id 0".into());
+    }
+    if let Err(error) = layout.extend(display_id) {
+        // Dropping the handle removes the failed display before restoring the
+        // previous layout. Never publish a mirrored or partially configured one.
+        drop(handle);
+        return match layout.apply(None) {
+            Ok(()) => Err(error),
+            Err(restore) => Err(format!(
+                "{error}; restoring display layout failed: {restore}"
+            )),
+        };
     }
     map.insert(display_id, handle);
     Ok(bounds_of(display_id))
@@ -111,6 +125,172 @@ pub fn remove(display_id: u32) -> Result<(), String> {
             "display {display_id} was not created by this driver"
         )),
     }
+}
+
+// Keep the user's existing mirror sets, display modes and positions. Only the
+// newly created display is forced into an extended layout.
+struct SavedDisplay {
+    info: DisplayInfo,
+    mirror_of: u32,
+    mode: Option<CGDisplayMode>,
+}
+
+struct SavedLayout {
+    main: u32,
+    displays: Vec<SavedDisplay>,
+}
+
+impl SavedLayout {
+    fn capture() -> Result<Self, String> {
+        let mut ids = [0; 32];
+        let mut count = 0;
+        let status = unsafe { CGGetOnlineDisplayList(32, ids.as_mut_ptr(), &mut count) };
+        if status != 0 || count == 0 || count as usize >= ids.len() {
+            return Err(format!("cannot capture existing display layout: {status}"));
+        }
+        let displays = ids[..count as usize]
+            .iter()
+            .map(|&id| {
+                let display = CGDisplay::new(id);
+                SavedDisplay {
+                    info: bounds_of(id),
+                    mirror_of: display.mirrors_display(),
+                    // CGVirtualDisplay may have bounds but no public display
+                    // mode. Preserve that display without trying to reset it.
+                    mode: display.display_mode(),
+                }
+            })
+            .collect();
+        Ok(Self {
+            main: CGDisplay::main().id,
+            displays,
+        })
+    }
+
+    fn extend(&self, id: u32) -> Result<(), String> {
+        wait_for_online(id)?;
+        self.apply(Some(id))?;
+        let actual = bounds_of(id);
+        if CGDisplay::main().id != self.main
+            || CGDisplay::new(id).is_in_mirror_set()
+            || self.displays.iter().any(|saved| {
+                bounds_of(saved.info.display_id) != saved.info
+                    || CGDisplay::new(saved.info.display_id).mirrors_display() != saved.mirror_of
+                    || overlaps(&actual, &saved.info)
+            })
+        {
+            return Err("macOS did not preserve an extended agent display layout".into());
+        }
+        Ok(())
+    }
+
+    fn apply(&self, new_id: Option<u32>) -> Result<(), String> {
+        let display = CGDisplay::new(self.main);
+        let config = display
+            .begin_configuration()
+            .map_err(|e| format!("begin display configuration failed: {e}"))?;
+        let configure = || -> Result<(), String> {
+            if let Some(id) = new_id {
+                if CGDisplay::new(id).is_in_mirror_set() {
+                    CGDisplay::new(id)
+                        .configure_display_mirror_of_display(&config, &CGDisplay::new(0))
+                        .map_err(|e| format!("unmirror display {id}: {e}"))?;
+                }
+            }
+            for saved in &self.displays {
+                let id = saved.info.display_id;
+                let screen = CGDisplay::new(id);
+                // Reapplying 'no mirror' to a mirror-set master would dissolve
+                // an intentional set. Restore only relationships changed by creation.
+                if screen.mirrors_display() != saved.mirror_of {
+                    screen
+                        .configure_display_mirror_of_display(
+                            &config,
+                            &CGDisplay::new(saved.mirror_of),
+                        )
+                        .map_err(|e| format!("restore display {id} mirroring: {e}"))?;
+                }
+                if saved.mirror_of == 0 {
+                    if let Some(mode) = &saved.mode {
+                        if !screen
+                            .display_mode()
+                            .is_some_and(|current| mode_key(&current) == mode_key(mode))
+                        {
+                            screen
+                                .configure_display_with_display_mode(&config, mode)
+                                .map_err(|e| format!("restore display {id} mode: {e}"))?;
+                        }
+                    }
+                    let current = screen.bounds();
+                    if current.origin.x != saved.info.x
+                        || current.origin.y != saved.info.y
+                        || (id == self.main && CGDisplay::main().id != self.main)
+                    {
+                        screen
+                            .configure_display_origin(
+                                &config,
+                                saved.info.x as i32,
+                                saved.info.y as i32,
+                            )
+                            .map_err(|e| format!("restore display {id} origin: {e}"))?;
+                    }
+                }
+            }
+            if let Some(id) = new_id {
+                let (x, y) = extension_origin(self.displays.iter().map(|s| &s.info));
+                CGDisplay::new(id)
+                    .configure_display_origin(&config, x, y)
+                    .map_err(|e| format!("place agent display {id}: {e}"))?;
+            }
+            Ok(())
+        };
+        if let Err(error) = configure() {
+            let _ = display.cancel_configuration(&config);
+            return Err(format!("configure extended display failed: {error}"));
+        }
+        // Session-scoped, never write the user's permanent display preferences.
+        display
+            .complete_configuration(&config, CGConfigureOption::ConfigureForSession)
+            .map_err(|e| format!("complete display configuration failed: {e}"))
+    }
+}
+
+fn mode_key(mode: &CGDisplayMode) -> (u64, u64, u64, u64, f64, u32) {
+    (
+        mode.width(),
+        mode.height(),
+        mode.pixel_width(),
+        mode.pixel_height(),
+        mode.refresh_rate(),
+        mode.io_flags(),
+    )
+}
+
+fn wait_for_online(id: u32) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !CGDisplay::new(id).is_online()
+        || bounds_of(id).width <= 0.0
+        || bounds_of(id).height <= 0.0
+    {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("agent display {id} did not come online"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn extension_origin<'a>(displays: impl Iterator<Item = &'a DisplayInfo>) -> (i32, i32) {
+    // Abut the rightmost screen at its top edge (which may be above/below
+    // the primary display). This avoids both overlaps and disconnected gaps.
+    let rightmost = displays
+        .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
+        .expect("a captured layout has at least one display");
+    ((rightmost.x + rightmost.width) as i32, rightmost.y as i32)
+}
+
+fn overlaps(a: &DisplayInfo, b: &DisplayInfo) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
 // CGVirtualDisplay* are private CoreGraphics classes. Check every class and
@@ -226,6 +406,149 @@ unsafe fn build(width: u32, height: u32, name: &str, serial: u32) -> Result<Hand
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen(id: u32, x: f64, y: f64, width: f64, height: f64) -> DisplayInfo {
+        DisplayInfo {
+            display_id: id,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn extension_abuts_the_rightmost_display_without_overlapping_existing_screens() {
+        let cases = [
+            vec![screen(1, 0.0, 0.0, 1728.0, 1117.0)],
+            vec![
+                screen(1, 0.0, 0.0, 1728.0, 1117.0),
+                screen(2, -1920.0, -200.0, 1920.0, 1080.0),
+            ],
+            vec![
+                screen(1, 0.0, 0.0, 1728.0, 1117.0),
+                screen(2, 1728.0, -1200.0, 1920.0, 1200.0),
+            ],
+            vec![
+                screen(1, 0.0, 0.0, 1728.0, 1117.0),
+                screen(2, 0.0, 0.0, 1728.0, 1117.0),
+            ],
+        ];
+        for displays in cases {
+            let (x, y) = extension_origin(displays.iter());
+            let new = screen(99, x.into(), y.into(), 1440.0, 1000.0);
+            assert_ne!((x, y), (0, 0), "must not replace the primary display");
+            assert!(displays.iter().all(|old| !overlaps(old, &new)));
+            assert!(
+                displays
+                    .iter()
+                    .any(|old| { new.x == old.x + old.width && new.y == old.y }),
+                "must touch an existing display, including vertically offset layouts"
+            );
+        }
+    }
+
+    // These tests intentionally reconfigure the live display server. Run only
+    // on a disposable macOS desktop, serially, with --ignored native_layout.
+    struct RestoreLayout {
+        layout: SavedLayout,
+        owned: Vec<u32>,
+    }
+
+    fn remove_fixture_display(id: u32) {
+        remove(id).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while CGDisplay::new(id).is_online() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    impl Drop for RestoreLayout {
+        fn drop(&mut self) {
+            for id in self.owned.drain(..).rev() {
+                remove_fixture_display(id);
+            }
+            if let Err(error) = self.layout.apply(None) {
+                eprintln!("native display fixture cleanup: {error}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "reconfigures a live macOS desktop; run serially on a disposable desktop"]
+    fn native_layout_repairs_an_unwanted_mirror_set() {
+        let mut restore = RestoreLayout {
+            layout: SavedLayout::capture().unwrap(),
+            owned: Vec::new(),
+        };
+        let info = create(1440, 1000, "Cua layout regression").unwrap();
+        let id = info.display_id;
+        restore.owned.push(id);
+        let primary = CGDisplay::new(restore.layout.main);
+        let config = primary.begin_configuration().unwrap();
+        let setup = CGDisplay::new(id).configure_display_mirror_of_display(&config, &primary);
+        if let Err(error) = setup {
+            let _ = primary.cancel_configuration(&config);
+            panic!("fixture mirror setup failed: {error}");
+        }
+        if let Err(error) =
+            primary.complete_configuration(&config, CGConfigureOption::ConfigureForSession)
+        {
+            panic!("fixture mirror commit failed: {error}");
+        }
+        assert!(
+            primary.is_in_mirror_set(),
+            "fixture must reproduce native mirroring"
+        );
+        restore.layout.extend(id).unwrap();
+        assert!(!CGDisplay::new(id).is_in_mirror_set());
+        assert_eq!(CGDisplay::main().id, restore.layout.main);
+        for saved in &restore.layout.displays {
+            assert_eq!(bounds_of(saved.info.display_id), saved.info);
+        }
+    }
+
+    #[test]
+    #[ignore = "creates live macOS displays; run serially on a disposable desktop"]
+    fn native_layout_multiple_displays_preserve_the_primary_and_cleanup() {
+        let mut restore = RestoreLayout {
+            layout: SavedLayout::capture().unwrap(),
+            owned: Vec::new(),
+        };
+        let error = restore.layout.apply(Some(u32::MAX)).unwrap_err();
+        assert!(
+            error.starts_with("configure extended display failed:"),
+            "{error}"
+        );
+        // A failed configuration must be cancelled so the next real create works.
+        for (width, height) in [(1440, 1000), (1600, 1000)] {
+            let info = create(width, height, "Cua layout regression").unwrap();
+            restore.owned.push(info.display_id);
+            assert_eq!(CGDisplay::main().id, restore.layout.main);
+            assert!(!CGDisplay::new(info.display_id).is_in_mirror_set());
+            assert!(restore
+                .layout
+                .displays
+                .iter()
+                .all(|s| !overlaps(&s.info, &info)));
+        }
+        let screens = list();
+        let a = screens
+            .iter()
+            .find(|s| s.display_id == restore.owned[0])
+            .unwrap();
+        let b = screens
+            .iter()
+            .find(|s| s.display_id == restore.owned[1])
+            .unwrap();
+        assert!(!overlaps(a, b));
+        for id in restore.owned.drain(..).rev() {
+            remove_fixture_display(id);
+        }
+        for saved in &restore.layout.displays {
+            assert_eq!(bounds_of(saved.info.display_id), saved.info);
+        }
+    }
 
     #[test]
     fn size_limits_reject_out_of_range_edges() {

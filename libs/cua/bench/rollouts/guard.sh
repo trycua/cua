@@ -16,7 +16,9 @@ CUA=${CUA:-cua}; RB=${ROLLOUT_BENCH:-rollout_bench}
 OUT=${OUT:-$PWD/guard-out}; RUNTIME=${RUNTIME:-gvisor}
 IMAGE=${IMAGE:-ghcr.io/trycua/linux:24.04-slim}; N_ROLL=${N_ROLL:-32}
 mkdir -p "$OUT"
-export DO_NOT_TRACK=1 CUA_TELEMETRY=0 CUA_POOL_AUTO=off CUA_GVISOR_WARM=0
+# Cold creates: no Space kept ready in the background while they are timed
+# (pool.auto, gVisor warm restore, Warm start's prepared Linux Space).
+export DO_NOT_TRACK=1 CUA_TELEMETRY=0 CUA_POOL_AUTO=off CUA_GVISOR_WARM=0 CUA_WARM_START=0
 export CUA_HOME=${CUA_HOME:-$(mktemp -d)}
 ulimit -n 65536 2>/dev/null || true
 # Foreground in the background: on a Mac with the Cua Spaces app installed a

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.14](https://github.com/trycua/cua/compare/cua-sdk-v0.31.13...cua-sdk-v0.31.14) (2026-12-04)
+
+
+### Bug Fixes
+
+* **spaces:** keep a container Space's files across stop and start, with files: keep | discard ([#9195](https://github.com/trycua/cua/issues/9195)) ([8d05201](https://github.com/trycua/cua/commit/8d052010372eedbc860172c87f88fbd0e81ed13e))
+
 ## [0.31.13](https://github.com/trycua/cua/compare/cua-sdk-v0.31.12...cua-sdk-v0.31.13) (2026-12-03)
 
 

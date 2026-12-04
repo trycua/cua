@@ -12,6 +12,8 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::routes::LinuxPointer as _;
+
 use super::impl_::{
     foreground_budget, input_error_result, isolated_hyprland_background, named_session_cursor_key,
     resolve_cursor_key, reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded,
@@ -65,19 +67,17 @@ impl Tool for MoveCursorTool {
             let (x, y) = (input.x, input.y);
             let xi = x.round() as i32;
             let yi = y.round() as i32;
-            let result = if crate::wayland::is_wayland() {
-                spawn_blocking_bounded("move_cursor", foreground_budget(0), move || {
-                    let space = crate::wayland::DesktopInputSpace::current()?;
-                    crate::wayland::move_cursor_desktop(&space, xi, yi)
-                })
-                .await
-            } else {
-                spawn_blocking_bounded("move_cursor", foreground_budget(0), move || {
-                    crate::input::send_move_xtest_desktop(xi, yi)
-                        .map(|()| ActionTransport::LinuxXTest)
-                })
-                .await
-            };
+            let wayland = crate::wayland::is_wayland();
+            let result = spawn_blocking_bounded("move_cursor", foreground_budget(0), move || {
+                // Only the Wayland routes read the input space.
+                let space = if wayland {
+                    crate::wayland::DesktopInputSpace::current()?
+                } else {
+                    crate::wayland::DesktopInputSpace::default()
+                };
+                crate::routes::routes().move_cursor_desktop(&space, (xi, yi))
+            })
+            .await;
             return match result {
                 Ok(Ok(transport)) => {
                     ToolResult::text(format!("Moved the real desktop pointer to ({xi}, {yi})."))
@@ -99,6 +99,7 @@ impl Tool for MoveCursorTool {
         let x = args.f64_or("x", 0.0);
         let y = args.f64_or("y", 0.0);
         let cursor_id = resolve_cursor_key(&args);
+        crate::overlay::send_command_for(cursor_id.clone(), cursor_overlay::OverlayCommand::Unpin);
         // End pointing upper-left (45°) — matches Swift's
         // `AgentCursor.animateAndWait(endAngleDegrees: 45)` convention so the
         // overlay arrow settles to the natural macOS-style pose.

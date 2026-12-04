@@ -39,7 +39,7 @@ pub use mpx_keyboard::{
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -201,6 +201,9 @@ struct MasterPointerIds {
 }
 
 static MPX_POINTERS: OnceLock<Mutex<HashMap<String, MasterPointerIds>>> = OnceLock::new();
+/// Each session's master pointer name, so a removal can check that the
+/// session's device id still names its own pair.
+static MPX_POINTER_NAMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static UINPUT_POINTERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<VirtualDevice>>>>> =
     OnceLock::new();
 static XLIB_THREADS_READY: OnceLock<Result<(), String>> = OnceLock::new();
@@ -210,16 +213,22 @@ static MPX_OP_LOCK: Mutex<()> = Mutex::new(());
 static MPX_LAST_USE: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
 static MPX_IDLE_REAPER: std::sync::Once = std::sync::Once::new();
 static MPX_CLICK_POPUPS: OnceLock<Mutex<HashMap<String, ClickPopups>>> = OnceLock::new();
-/// A session's master pair goes back to the pool after this much inactivity;
+/// A session's master pair is released after this much inactivity;
 /// `end_session` and the startup recovery cover the explicit and crash cases.
 /// Releasing unplugs the session's uinput slaves, and re-plugging them on the
 /// next action costs a hotplug (per-call churn crashes LibreOffice VCL), so
 /// the pair must outlive the inter-action idle of a live session; a long
 /// terminal-only stretch leaves the pointer unused far past a few minutes.
-/// Pairs are never removed; see [`release_master_pair`].
+/// Pairs are pooled unless [`REMOVE_MASTERS_ENV`] is `1`; see [`release_master_pair`].
 const MPX_IDLE_TTL: Duration = Duration::from_secs(1800);
 const MPX_IDLE_REAPER_PERIOD: Duration = Duration::from_secs(60);
 const MPX_POPUP_QUIET: Duration = Duration::from_millis(250);
+const REMOVE_MASTERS_ENV: &str = "CUA_DRIVER_RS_REMOVE_MPX_MASTERS";
+static MASTER_MODE: OnceLock<MasterMode> = OnceLock::new();
+thread_local! {
+    /// The display whose connection holds the server grab on this thread.
+    static GRABBED_DISPLAY: Cell<*mut x11::xlib::Display> = const { Cell::new(ptr::null_mut()) };
+}
 static MPX_NAME_COUNTER: AtomicU64 = AtomicU64::new(1);
 // evdev 0.12.2 asserts `name.len() + 1 < UINPUT_MAX_NAME_SIZE` while building
 // a device. Linux defines UINPUT_MAX_NAME_SIZE as 80, leaving 78 usable bytes.
@@ -238,6 +247,10 @@ struct UinputUnavailable {
 
 fn mpx_pointers() -> &'static Mutex<HashMap<String, MasterPointerIds>> {
     MPX_POINTERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mpx_pointer_names() -> &'static Mutex<HashMap<String, String>> {
+    MPX_POINTER_NAMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn mpx_last_use() -> &'static Mutex<HashMap<String, std::time::Instant>> {
@@ -604,74 +617,6 @@ fn real_pointer_capabilities_available(
     server_supported && !xvfb && uinput_accessible && !unsafe_hotplug_session
 }
 
-fn nonempty(value: Option<&str>) -> bool {
-    value.is_some_and(|value| !value.trim().is_empty())
-}
-
-fn desktop_value_is_kde(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        value
-            .split([':', ';', ','])
-            .map(str::trim)
-            .any(|token| token.eq_ignore_ascii_case("kde") || token.eq_ignore_ascii_case("plasma"))
-    })
-}
-
-/// KDE Plasma 6 / Qt 6.11 applications on X11 can crash session-wide when an
-/// ephemeral uinput pointer is hotplugged into Xorg. Foreground input does not
-/// need that device: the click, drag, scroll, and keyboard tools already use
-/// XTEST after activating the target window. Disable only the MPX/uinput
-/// capability here so callers retain their existing foreground escalation and
-/// XSendEvent fallback behavior.
-fn kde_x11_uinput_hotplug_is_unsafe(
-    session_type: Option<&str>,
-    current_desktop: Option<&str>,
-    session_desktop: Option<&str>,
-    desktop_session: Option<&str>,
-    kde_full_session: Option<&str>,
-    display: Option<&str>,
-    wayland_display: Option<&str>,
-) -> bool {
-    let explicit_x11 = session_type.is_some_and(|value| value.eq_ignore_ascii_case("x11"));
-    let explicit_wayland = session_type.is_some_and(|value| value.eq_ignore_ascii_case("wayland"));
-    if explicit_wayland || (!explicit_x11 && nonempty(wayland_display)) {
-        return false;
-    }
-
-    let x11 = explicit_x11 || nonempty(display);
-    let kde = desktop_value_is_kde(current_desktop)
-        || desktop_value_is_kde(session_desktop)
-        || desktop_value_is_kde(desktop_session)
-        || kde_full_session.is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
-        });
-
-    x11 && kde
-}
-
-fn kde_x11_uinput_hotplug_is_unsafe_from_env() -> bool {
-    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
-    let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    let session_desktop = std::env::var("XDG_SESSION_DESKTOP").ok();
-    let desktop_session = std::env::var("DESKTOP_SESSION").ok();
-    let kde_full_session = std::env::var("KDE_FULL_SESSION").ok();
-    let display = std::env::var("DISPLAY").ok();
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
-
-    kde_x11_uinput_hotplug_is_unsafe(
-        session_type.as_deref(),
-        current_desktop.as_deref(),
-        session_desktop.as_deref(),
-        desktop_session.as_deref(),
-        kde_full_session.as_deref(),
-        display.as_deref(),
-        wayland_display.as_deref(),
-    )
-}
-
 pub(crate) fn uinput_accessible() -> bool {
     fs::OpenOptions::new()
         .read(true)
@@ -681,10 +626,13 @@ pub(crate) fn uinput_accessible() -> bool {
 }
 
 pub fn real_pointer_input_available() -> bool {
-    // Do not even probe /dev/uinput on an affected KDE/X11 session. Creating
-    // the device is itself the dangerous operation; a later fallback is too
-    // late once Xorg has announced the hotplug to Qt clients.
-    if kde_x11_uinput_hotplug_is_unsafe_from_env() {
+    // KDE Plasma 6 / Qt 6.11 applications on X11 can crash session-wide when
+    // an ephemeral uinput pointer is hotplugged into Xorg. Foreground input
+    // does not need that device: XTEST after activation still works. Do not
+    // even probe /dev/uinput there. Creating the device is itself the
+    // dangerous operation; a later fallback is too late once Xorg has
+    // announced the hotplug to Qt clients.
+    if crate::desktop::kde_x11() {
         return false;
     }
 
@@ -710,7 +658,7 @@ pub fn real_pointer_input_available() -> bool {
 }
 
 fn ensure_master_pointer(cursor_id: &str) -> Result<MasterPointerIds> {
-    ensure_master_pointer_for_session(cursor_id, kde_x11_uinput_hotplug_is_unsafe_from_env())
+    ensure_master_pointer_for_session(cursor_id, crate::desktop::kde_x11())
 }
 
 fn ensure_master_pointer_for_session(
@@ -733,8 +681,8 @@ fn ensure_master_pointer_for_session(
     result
 }
 
-/// Plug in the session's uinput pointer, take a master pair from the pool
-/// (adding one only when none is free), and attach the pointer to it.
+/// Plug in the session's uinput pointer, take a master pair (from the pool unless
+/// [`REMOVE_MASTERS_ENV`] is `1`, else a fresh one), and attach the pointer to it.
 fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result<MasterPointerIds> {
     let mut major = 2;
     let mut minor = 3;
@@ -756,9 +704,14 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
         x11::xinput2::XISlavePointer,
         Duration::from_secs(5),
     )?;
-    let pair = claim_master_pair(display, &base)?;
+    let mode = MasterMode::current();
+    let pair = if mode.takes_from_pool() {
+        claim_master_pair(display, &base)?
+    } else {
+        add_master_pair(display, &base)?
+    };
     if let Err(error) = attach_slave_to_master(display, slave_pointer_id, pair.pointer_id) {
-        free_master_pair(display, pair.pointer_id);
+        mode.retire(display, pair.pointer_id, &pair.pointer_name);
         return Err(error);
     }
     set_flat_pointer_accel(display, slave_pointer_id);
@@ -778,6 +731,10 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
         .lock()
         .unwrap()
         .insert(cursor_id.to_owned(), ids);
+    mpx_pointer_names()
+        .lock()
+        .unwrap()
+        .insert(cursor_id.to_owned(), pair.pointer_name);
     uinput_pointers()
         .lock()
         .unwrap()
@@ -860,11 +817,11 @@ fn spawn_popup_waiter(cursor_id: String, remove_by: Instant) -> Result<()> {
     Ok(())
 }
 
-/// Hand the session's master pair back to the pool. The uinput slaves are
-/// unplugged (closing their fds removes them from the server), the pair's
-/// cursor is parked and its holder mark cleared; the pair itself stays.
+/// Release the session's master pair. The uinput slaves are unplugged (closing
+/// their fds removes them from the server), then the pair is pooled, its cursor
+/// parked and its holder mark cleared, or removed under [`REMOVE_MASTERS_ENV`].
 ///
-/// Never `XIRemoveMaster` here or anywhere else: every Qt 6.5+ client on the
+/// Unless [`REMOVE_MASTERS_ENV`] is `1`, never `XIRemoveMaster`: every Qt 6.5+ client on the
 /// display segfaults when any master device is removed (QTBUG-146876,
 /// trycua/cua#7325), and mutter 42.x crashes on the hierarchy churn. Pairs
 /// live until the X server exits, as many as sessions that ever held one at
@@ -872,6 +829,11 @@ fn spawn_popup_waiter(cursor_id: String, remove_by: Instant) -> Result<()> {
 fn release_master_pair(cursor_id: &str) {
     uinput_pointers().lock().unwrap().remove(cursor_id);
     mpx_keyboard::unplug_keyboard(cursor_id);
+    let pointer_name = mpx_pointer_names()
+        .lock()
+        .unwrap()
+        .remove(cursor_id)
+        .unwrap_or_default();
     let Some(ids) = mpx_pointers().lock().unwrap().remove(cursor_id) else {
         return;
     };
@@ -879,11 +841,11 @@ fn release_master_pair(cursor_id: &str) {
     let Ok(display) = open_display() else {
         return;
     };
-    free_master_pair(display, ids.pointer_id);
+    MasterMode::current().retire(display, ids.pointer_id, &pointer_name);
     tracing::debug!(
         cursor_id,
         pointer_id = ids.pointer_id,
-        "freed MPX master pair"
+        "released MPX master pair"
     );
     unsafe { x11::xlib::XCloseDisplay(display) };
 }
@@ -925,10 +887,11 @@ fn pair_claimable(holder: &PairHolder, gone: impl Fn(&mpx_owner::Owner) -> bool)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ClaimedPair {
     pointer_id: i32,
     keyboard_id: i32,
+    pointer_name: String,
     added: bool,
 }
 
@@ -1041,13 +1004,20 @@ fn own_holder_mark(owner: Option<&mpx_owner::Owner>) -> Vec<u8> {
 /// Run `f` under `XGrabServer`, so no other client (another driver process
 /// included) changes the hierarchy or a holder mark between our read and
 /// write. A panic under the grab would freeze the whole desktop until this
-/// process dies, so it is caught and the grab always released.
+/// process dies, so it is caught and the grab always released. A nested call
+/// on the display that already holds the grab runs `f` under that grab, since
+/// an inner `XUngrabServer` would release the outer one.
 fn with_server_grabbed<T>(
     display: *mut x11::xlib::Display,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    if GRABBED_DISPLAY.get() == display {
+        return f();
+    }
     unsafe { x11::xlib::XGrabServer(display) };
+    let outer = GRABBED_DISPLAY.replace(display);
     let result = catch_unwind(AssertUnwindSafe(f));
+    GRABBED_DISPLAY.set(outer);
     unsafe {
         x11::xlib::XUngrabServer(display);
         x11::xlib::XSync(display, 0);
@@ -1089,40 +1059,47 @@ fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Cla
                 return Ok(ClaimedPair {
                     pointer_id,
                     keyboard_id,
+                    pointer_name: name,
                     added: false,
                 });
             }
         }
 
-        let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
-        let name = CString::new(base)?;
-        unsafe {
-            let add = change.add();
-            (*add)._type = x11::xinput2::XIAddMaster;
-            (*add).name = name.as_ptr() as *mut _;
-            // Core events stay on so core-only apps (xterm, Tk, …) receive the
-            // drags too. Note this is not what makes the WM focus the dragged
-            // window — XI2-aware WMs grab buttons for XIAllMasterDevices — see
-            // the active-window save/restore in send_parallel_virtual_pointer_drags.
-            (*add).send_core = 1;
-            (*add).enable = 1;
-        }
-        let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };
-        unsafe { x11::xlib::XSync(display, 0) };
-        if rc != 0 {
-            bail!("XIChangeHierarchy(XIAddMaster) failed with status {rc}");
-        }
-        let pointer_name = master_pointer_device_name(base);
-        let (pointer_id, keyboard_id, _) = xi2_master_pointers(display)?
-            .into_iter()
-            .find(|(_, _, name)| *name == pointer_name)
-            .ok_or_else(|| anyhow!("failed to locate created master pointer '{pointer_name}'"))?;
-        write_holder_mark(display, pointer_id, atom, &mark);
-        Ok(ClaimedPair {
-            pointer_id,
-            keyboard_id,
-            added: true,
-        })
+        let pair = add_master_pair(display, base)?;
+        write_holder_mark(display, pair.pointer_id, atom, &mark);
+        Ok(pair)
+    })
+}
+
+fn add_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
+    let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
+    let name = CString::new(base)?;
+    unsafe {
+        let add = change.add();
+        (*add)._type = x11::xinput2::XIAddMaster;
+        (*add).name = name.as_ptr() as *mut _;
+        // Core events stay on so core-only apps (xterm, Tk, …) receive the
+        // drags too. Note this is not what makes the WM focus the dragged
+        // window — XI2-aware WMs grab buttons for XIAllMasterDevices — see
+        // the active-window save/restore in send_parallel_virtual_pointer_drags.
+        (*add).send_core = 1;
+        (*add).enable = 1;
+    }
+    let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };
+    unsafe { x11::xlib::XSync(display, 0) };
+    if rc != 0 {
+        bail!("XIChangeHierarchy(XIAddMaster) failed with status {rc}");
+    }
+    let pointer_name = master_pointer_device_name(base);
+    let (pointer_id, keyboard_id, _) = xi2_master_pointers(display)?
+        .into_iter()
+        .find(|(_, _, name)| *name == pointer_name)
+        .ok_or_else(|| anyhow!("failed to locate created master pointer '{pointer_name}'"))?;
+    Ok(ClaimedPair {
+        pointer_id,
+        keyboard_id,
+        pointer_name,
+        added: true,
     })
 }
 
@@ -1157,7 +1134,7 @@ fn free_master_pair(display: *mut x11::xlib::Display, pointer_id: i32) {
 }
 
 /// Startup recovery: return pairs whose holder is provably gone (a driver
-/// that was killed) to the pool, parking their cursors. Nothing is removed.
+/// that was killed) to the pool, parking their cursors, or with [`REMOVE_MASTERS_ENV`] remove them.
 /// A PID alone cannot identify a holder on a shared/remote X server or across
 /// restarts, so only versioned, same-domain holders are considered.
 pub(crate) fn release_orphaned_master_pairs() {
@@ -1174,6 +1151,7 @@ pub(crate) fn release_orphaned_master_pairs() {
         return;
     };
     let atom = holder_atom(display);
+    let mode = MasterMode::current();
     // No network or arbitrary filesystem reads occur under this grab: holder
     // checks inspect local procfs and kill(pid, 0).
     let result = with_server_grabbed(display, || {
@@ -1185,12 +1163,22 @@ pub(crate) fn release_orphaned_master_pairs() {
                 read_holder_mark(display, pointer_id, atom).as_deref(),
                 &name,
             );
-            if matches!(&holder, PairHolder::Owner(holder) if holder.stale_in(&owner)) {
-                free_master_pair(display, pointer_id);
-                tracing::info!(
-                    device_id = pointer_id,
-                    "returned orphaned Cua MPX master pair to the pool"
-                );
+            let creator_gone = || {
+                mpx_owner::Owner::from_pointer_name(&name)
+                    .is_some_and(|creator| creator.stale_in(&owner))
+            };
+            if mode.reaps(&holder, |holder| holder.stale_in(&owner), creator_gone) {
+                mode.retire(display, pointer_id, &name);
+                match mode {
+                    MasterMode::Pool => tracing::info!(
+                        device_id = pointer_id,
+                        "returned orphaned Cua MPX master pair to the pool"
+                    ),
+                    MasterMode::Remove => tracing::info!(
+                        device_id = pointer_id,
+                        "removed orphaned Cua MPX master pair"
+                    ),
+                }
             }
         }
         Ok(())
@@ -1199,6 +1187,117 @@ pub(crate) fn release_orphaned_master_pairs() {
     if let Err(error) = result {
         tracing::warn!("MPX orphan recovery incomplete: {error}");
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MasterMode {
+    Pool,
+    Remove,
+}
+
+impl MasterMode {
+    fn current() -> Self {
+        *MASTER_MODE
+            .get_or_init(|| Self::from_env(std::env::var(REMOVE_MASTERS_ENV).ok().as_deref()))
+    }
+
+    fn from_env(value: Option<&str>) -> Self {
+        if value == Some("1") {
+            Self::Remove
+        } else {
+            Self::Pool
+        }
+    }
+
+    fn takes_from_pool(self) -> bool {
+        self == Self::Pool
+    }
+
+    fn removes_on_release(self) -> bool {
+        self == Self::Remove
+    }
+
+    fn reaps(
+        self,
+        holder: &PairHolder,
+        gone: impl Fn(&mpx_owner::Owner) -> bool,
+        creator_gone: impl FnOnce() -> bool,
+    ) -> bool {
+        match (self, holder) {
+            (_, PairHolder::Owner(owner)) => gone(owner),
+            (Self::Remove, PairHolder::Free) => creator_gone(),
+            _ => false,
+        }
+    }
+
+    fn retire(self, display: *mut x11::xlib::Display, pointer_id: i32, pointer_name: &str) {
+        if self.removes_on_release() {
+            if let Err(error) = remove_master_pointer(display, pointer_id, pointer_name) {
+                tracing::warn!(pointer_id, %error, "MPX master pair not removed");
+            }
+        } else {
+            free_master_pair(display, pointer_id);
+        }
+    }
+}
+
+/// Remove master pair `pointer_id` if it is still the master pointer named
+/// `pointer_name`, so an id the server has since reused for another master is
+/// left alone. A protocol error (the pair already gone) must not reach Xlib's
+/// default handler, which exits the process, so the removal is confirmed by
+/// reading the hierarchy back instead.
+fn remove_master_pointer(
+    display: *mut x11::xlib::Display,
+    pointer_id: i32,
+    pointer_name: &str,
+) -> Result<()> {
+    with_server_grabbed(display, || {
+        let present = || -> Result<bool> {
+            Ok(xi2_master_pointers(display)?
+                .iter()
+                .any(|(id, _, name)| *id == pointer_id && name == pointer_name))
+        };
+        if !present()? {
+            bail!("master pointer {pointer_id} is no longer {pointer_name:?}");
+        }
+        let mut return_pointer = None;
+        let mut return_keyboard = None;
+        for (device_id, use_, device_name) in xi2_query_devices(display)? {
+            if device_name == "Virtual core pointer" && use_ == x11::xinput2::XIMasterPointer {
+                return_pointer = Some(device_id);
+            } else if device_name == "Virtual core keyboard"
+                && use_ == x11::xinput2::XIMasterKeyboard
+            {
+                return_keyboard = Some(device_id);
+            }
+        }
+        let (Some(return_pointer), Some(return_keyboard)) = (return_pointer, return_keyboard)
+        else {
+            bail!("cannot remove MPX master without its virtual core return devices");
+        };
+
+        let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
+        let rc = unsafe {
+            let remove = change.remove();
+            (*remove)._type = x11::xinput2::XIRemoveMaster;
+            (*remove).deviceid = pointer_id;
+            (*remove).return_mode = x11::xinput2::XIAttachToMaster;
+            (*remove).return_pointer = return_pointer;
+            (*remove).return_keyboard = return_keyboard;
+            let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+            let rc = x11::xinput2::XIChangeHierarchy(display, &mut change, 1);
+            x11::xlib::XSync(display, 0);
+            x11::xlib::XSetErrorHandler(previous_handler);
+            rc
+        };
+        if rc != 0 {
+            bail!("XIChangeHierarchy(XIRemoveMaster) failed with status {rc}");
+        }
+        if present()? {
+            bail!("XIRemoveMaster left master pointer {pointer_id} in place");
+        }
+        Ok(())
+    })
 }
 
 fn create_uinput_pointer(name: &str) -> Result<VirtualDevice> {
@@ -3703,33 +3802,40 @@ impl Drop for Delivered {
         if self.0.is_empty() {
             return;
         }
-        let presses = self
-            .0
-            .drain(..)
-            .map(|(release, detail, _)| (release, detail));
-        if let Err(error) = release_abandoned(action, presses.collect()) {
+        let presses: Vec<_> = self.0.drain(..).collect();
+        let release = move |conn: &RustConnection| -> Result<()> {
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            for &(kind, detail, _) in presses.iter().rev() {
+                conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = send_abandoned(action, release) {
             tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
         }
     }
 }
 
-fn release_abandoned(action: Arc<action::Action>, presses: Vec<(u8, u8)>) -> Result<()> {
-    use x11rb::protocol::xtest::ConnectionExt as _;
+/// Run `send` on a fresh connection for an abandoned call whose own
+/// connection is shut, holding `action` (and its desktop) until the server
+/// has taken what it sent.
+fn send_abandoned(
+    action: Arc<action::Action>,
+    send: impl FnOnce(&RustConnection) -> Result<()> + Send + 'static,
+) -> Result<()> {
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _desktop = action;
         let released = (|| -> Result<()> {
             let (conn, _) = RustConnection::connect(None)?;
-            for &(kind, detail) in presses.iter().rev() {
-                conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
-            }
+            send(&conn)?;
             conn.get_input_focus()?.reply()?;
             Ok(())
         })();
         let _ = done.send(released);
     });
     finished.recv_timeout(ABANDONED_RELEASE_WAIT).map_err(|_| {
-        anyhow!("the X server did not take the releases within {ABANDONED_RELEASE_WAIT:?}")
+        anyhow!("the X server did not take the events within {ABANDONED_RELEASE_WAIT:?}")
     })?
 }
 
@@ -4135,9 +4241,13 @@ pub fn send_type_text_xtest(text: &str) -> Result<()> {
 
 /// [`send_type_text_xtest`] with the `delay_ms` contract in `pacing`.
 pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> {
+    let (conn, _) = connect_x11_for_input()?;
+    type_text_xtest(&conn, text, pacing)
+}
+
+fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
     let sent = std::cell::Cell::new(0usize);
-    let (conn, _) = connect_x11_for_input()?;
     let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
     // Shift keycode (modifier index 0) for shifted characters.
     let modmap = conn.get_modifier_mapping()?.reply()?;
@@ -4147,7 +4257,8 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
         .get(..kpm)
         .and_then(|s| s.iter().copied().find(|&k| k != 0))
         .unwrap_or(50);
-    let client = RefCell::new(TextClient::new(&conn, None));
+    let caps_lock = CapsLockOff::engage(conn, modmap.keycodes.get(kpm..2 * kpm).unwrap_or(&[]))?;
+    let client = RefCell::new(TextClient::new(conn, None));
     type_text_in_spare_batches(
         text,
         &mapping,
@@ -4182,11 +4293,70 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
         },
         || client.borrow_mut().release(),
     )?;
+    drop(caps_lock);
     // Round-trip so the server delivers the final character's key events before
     // this short-lived connection drops (see send_key_xtest — keyboard XTEST
     // events queued on a connection that closes immediately can be lost).
     let _ = conn.get_input_focus()?.reply();
     Ok(())
+}
+
+struct CapsLockOff<'a> {
+    conn: &'a RustConnection,
+    keycode: u8,
+}
+
+impl<'a> CapsLockOff<'a> {
+    fn engage(conn: &'a RustConnection, lock_keycodes: &[u8]) -> Result<Option<Self>> {
+        let root = conn.setup().roots[0].root;
+        if !conn
+            .query_pointer(root)?
+            .reply()?
+            .mask
+            .contains(KeyButMask::LOCK)
+        {
+            return Ok(None);
+        }
+        let Some(keycode) = lock_keycodes.iter().copied().find(|&k| k != 0) else {
+            return Ok(None);
+        };
+        admitted(|| Self::tap(conn, keycode))?;
+        Ok(Some(Self { conn, keycode }))
+    }
+
+    fn tap(conn: &RustConnection, keycode: u8) -> Result<(), x11rb::errors::ConnectionError> {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            conn.xtest_fake_input(kind, keycode, 0, x11rb::NONE, 0, 0, 0)?;
+        }
+        conn.flush()
+    }
+}
+
+/// Turn Caps Lock back on with `keycode`, unless the user already did.
+fn restore_caps_lock(conn: &RustConnection, keycode: u8) -> Result<()> {
+    let root = conn.setup().roots[0].root;
+    let mask = conn.query_pointer(root)?.reply()?.mask;
+    if !mask.contains(KeyButMask::LOCK) {
+        CapsLockOff::tap(conn, keycode)?;
+    }
+    Ok(())
+}
+
+impl Drop for CapsLockOff<'_> {
+    fn drop(&mut self) {
+        if restore_caps_lock(self.conn, self.keycode).is_ok() {
+            return;
+        }
+        let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
+            return;
+        };
+        let keycode = self.keycode;
+        let restore = move |conn: &RustConnection| restore_caps_lock(conn, keycode);
+        if let Err(error) = send_abandoned(action, restore) {
+            tracing::warn!("turning Caps Lock back on after an abandoned call failed: {error:#}");
+        }
+    }
 }
 
 /// Press a named key (with optional modifiers) into whatever window holds X
@@ -5143,6 +5313,158 @@ mod own_dialog_tests {
 }
 
 #[cfg(test)]
+mod caps_lock_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::protocol::Event;
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn locked(conn: &RustConnection, root: Window) -> bool {
+        let mask = conn.query_pointer(root).unwrap().reply().unwrap().mask;
+        mask.contains(KeyButMask::LOCK)
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn xtest_typing_keeps_case_under_caps_lock() {
+        let mut server = Server(
+            Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run caps lock tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let (conn, screen) = RustConnection::connect(Some(&format!(":{}", number.trim()))).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let win = conn.generate_id().unwrap();
+        conn.create_window(
+            0,
+            win,
+            root,
+            0,
+            0,
+            50,
+            50,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS),
+        )
+        .unwrap();
+        conn.map_window(win).unwrap();
+        conn.set_input_focus(InputFocus::PARENT, win, 0u32).unwrap();
+        let modmap = conn.get_modifier_mapping().unwrap().reply().unwrap();
+        let kpm = modmap.keycodes_per_modifier() as usize;
+        let lock = modmap.keycodes[kpm..2 * kpm]
+            .iter()
+            .copied()
+            .find(|&k| k != 0)
+            .unwrap();
+        for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            conn.xtest_fake_input(kind, lock, 0, x11rb::NONE, 0, 0, 0)
+                .unwrap();
+        }
+        conn.get_input_focus().unwrap().reply().unwrap();
+        assert!(locked(&conn, root));
+
+        type_text_xtest(&conn, "Hello é", TypePacing::default()).unwrap();
+
+        let mapping = conn.get_keyboard_mapping(8, 248).unwrap().reply().unwrap();
+        let per = mapping.keysyms_per_keycode as usize;
+        let mut typed = String::new();
+        while let Some(event) = conn.poll_for_event().unwrap() {
+            let Event::KeyPress(press) = event else {
+                continue;
+            };
+            if press.detail == lock {
+                continue;
+            }
+            assert!(!press.state.contains(KeyButMask::LOCK));
+            let syms = &mapping.keysyms[(press.detail as usize - 8) * per..];
+            let alphabetic = char::from_u32(syms[0]).is_some_and(|c| c.is_ascii_lowercase());
+            let shifted = press.state.contains(KeyButMask::SHIFT)
+                ^ (alphabetic && press.state.contains(KeyButMask::LOCK));
+            if let Some(c) =
+                char::from_u32(syms[usize::from(shifted)]).filter(char::is_ascii_graphic)
+            {
+                typed.push(c);
+            }
+        }
+        assert_eq!(typed, "Hello");
+        assert!(locked(&conn, root));
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn abandoned_xtest_typing_turns_caps_lock_back_on() {
+        let mut server = Server(
+            Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run caps lock tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let display = format!(":{}", number.trim());
+        let _display = crate::test_env::x11_display(&display);
+        let (conn, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let modmap = conn.get_modifier_mapping().unwrap().reply().unwrap();
+        let kpm = modmap.keycodes_per_modifier() as usize;
+        let lock = modmap.keycodes[kpm..2 * kpm]
+            .iter()
+            .copied()
+            .find(|&k| k != 0)
+            .unwrap();
+        for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            conn.xtest_fake_input(kind, lock, 0, x11rb::NONE, 0, 0, 0)
+                .unwrap();
+        }
+        conn.get_input_focus().unwrap().reply().unwrap();
+        assert!(locked(&conn, root));
+
+        let action = action::Action::new(Duration::from_secs(60));
+        let typing = {
+            let action = action.clone();
+            std::thread::spawn(move || {
+                let _bound = action::bind(action);
+                send_type_text_xtest_paced(&"a".repeat(200), TypePacing { delay_ms: 50 })
+            })
+        };
+        let unlocked_by = std::time::Instant::now() + Duration::from_secs(2);
+        while locked(&conn, root) {
+            assert!(
+                std::time::Instant::now() < unlocked_by,
+                "the typing never turned Caps Lock off"
+            );
+            sleep(Duration::from_millis(20));
+        }
+        action.abandon();
+        typing.join().unwrap().unwrap_err();
+        assert!(
+            locked(&conn, root),
+            "the abandoned typing left Caps Lock off"
+        );
+    }
+}
+
+#[cfg(test)]
 mod key_name_alias_tests {
     use super::{
         char_to_keycode_shift, key_name_to_keysym, reserve_spare_keycode,
@@ -5824,10 +6146,10 @@ exit 0"#,
 mod path_tests {
     use super::{
         click_event_target, create_uinput_pointer, ensure_master_pointer_for_session,
-        guarded_uinput_creation, is_uinput_unavailable, kde_x11_uinput_hotplug_is_unsafe,
-        master_pointer_name, modifiers_to_state, mpx_op_guard, normalize_uinput_device_name,
-        path_cumulative, point_on_path, real_pointer_capabilities_available, sample_function,
-        slave_pointer_name, EVDEV_UINPUT_NAME_MAX_BYTES, UINPUT_POINTER_SUFFIX,
+        guarded_uinput_creation, is_uinput_unavailable, master_pointer_name, modifiers_to_state,
+        mpx_op_guard, normalize_uinput_device_name, path_cumulative, point_on_path,
+        real_pointer_capabilities_available, sample_function, slave_pointer_name,
+        EVDEV_UINPUT_NAME_MAX_BYTES, UINPUT_POINTER_SUFFIX,
     };
     use x11rb::protocol::xproto::{EventMask, KeyButMask};
 
@@ -6224,54 +6546,7 @@ mod path_tests {
     }
 
     #[test]
-    fn kde_x11_sessions_disable_uinput_pointer_hotplug() {
-        assert!(kde_x11_uinput_hotplug_is_unsafe(
-            Some("x11"),
-            Some("KDE"),
-            None,
-            None,
-            None,
-            Some(":0"),
-            None,
-        ));
-        assert!(kde_x11_uinput_hotplug_is_unsafe(
-            Some("x11"),
-            Some("KDE"),
-            None,
-            None,
-            None,
-            Some(":0"),
-            Some("wayland-0"),
-        ));
-        assert!(kde_x11_uinput_hotplug_is_unsafe(
-            None,
-            None,
-            Some("plasma"),
-            None,
-            Some("true"),
-            Some(":1"),
-            None,
-        ));
-
-        assert!(!kde_x11_uinput_hotplug_is_unsafe(
-            Some("wayland"),
-            Some("KDE"),
-            None,
-            None,
-            Some("true"),
-            Some(":0"),
-            Some("wayland-0"),
-        ));
-        assert!(!kde_x11_uinput_hotplug_is_unsafe(
-            Some("x11"),
-            Some("GNOME"),
-            None,
-            None,
-            None,
-            Some(":0"),
-            None,
-        ));
-
+    fn an_unsafe_hotplug_session_refuses_master_pointer_creation() {
         let error = ensure_master_pointer_for_session("regression-test", true)
             .expect_err("the creation choke point must refuse before opening X11 or uinput");
         assert!(is_uinput_unavailable(&error));
@@ -6406,7 +6681,7 @@ mod type_pacing_tests {
 
 #[cfg(test)]
 mod mpx_pool_tests {
-    use super::{mpx_owner::Owner, pair_claimable, pair_holder, PairHolder};
+    use super::{mpx_owner::Owner, pair_claimable, pair_holder, MasterMode, PairHolder};
 
     fn this_process() -> Owner {
         Owner::current().expect("procfs identity")
@@ -6455,9 +6730,51 @@ mod mpx_pool_tests {
         }));
     }
 
+    #[test]
+    fn only_a_remove_mpx_masters_value_of_1_turns_removal_on() {
+        assert_eq!(MasterMode::from_env(Some("1")), MasterMode::Remove);
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("yes"),
+            Some(" 1"),
+        ] {
+            assert_eq!(MasterMode::from_env(value), MasterMode::Pool, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_pool_mode_takes_from_the_pool_and_only_remove_mode_removes_on_release() {
+        assert!(MasterMode::Pool.takes_from_pool());
+        assert!(!MasterMode::Pool.removes_on_release());
+        assert!(!MasterMode::Remove.takes_from_pool());
+        assert!(MasterMode::Remove.removes_on_release());
+    }
+
+    #[test]
+    fn the_startup_reaper_pools_gone_holders_and_with_removal_also_removes_free_pairs_of_gone_creators(
+    ) {
+        let owner = this_process();
+        let held = PairHolder::Owner(owner);
+        let unread = || -> bool { panic!("only a free pair under removal reads its creator") };
+        for mode in [MasterMode::Pool, MasterMode::Remove] {
+            assert!(mode.reaps(&held, |_| true, unread), "{mode:?}");
+            assert!(!mode.reaps(&held, |_| false, unread), "{mode:?}");
+            assert!(
+                !mode.reaps(&PairHolder::Unknown, |_| true, unread),
+                "{mode:?}"
+            );
+        }
+        assert!(!MasterMode::Pool.reaps(&PairHolder::Free, |_| true, unread));
+        assert!(MasterMode::Remove.reaps(&PairHolder::Free, |_| true, || true));
+        assert!(!MasterMode::Remove.reaps(&PairHolder::Free, |_| true, || false));
+    }
+
     /// trycua/cua#7325: removing any XI2 master device segfaults every running
-    /// Qt 6.5+ client on the display (QTBUG-146876). The driver must never
-    /// issue a master removal; pairs are pooled for the X server's lifetime.
+    /// Qt 6.5+ client on the display (QTBUG-146876). Only the opt-in removal
+    /// may issue one; by default pairs are pooled for the X server's lifetime.
     #[test]
     fn no_code_path_removes_an_xi2_master_device() {
         let forbidden = ["XIRemove", "Master"].concat();
@@ -6481,6 +6798,33 @@ mod mpx_pool_tests {
                 }
             }
         }
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/input/mod.rs");
+        let text = std::fs::read_to_string(&input).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let body = |head: &str, end: &str| {
+            let start = lines
+                .iter()
+                .position(|line| line.starts_with(head))
+                .unwrap();
+            let len = lines[start..].iter().position(|line| *line == end).unwrap();
+            start + 1..start + len + 2
+        };
+        let call = ["remove_master_", "pointer("].concat();
+        let opt_in = body(&format!("fn {call}"), "}");
+        let retire = body("    fn retire(", "    }");
+        let calls: Vec<usize> = (1..=lines.len())
+            .filter(|&n| lines[n - 1].contains(&call) && !opt_in.contains(&n))
+            .collect();
+        assert!(
+            calls.len() == 1 && retire.contains(&calls[0]),
+            "the opt-in removal is called only from MasterMode::retire: {calls:?}"
+        );
+        offenders.retain(|at| {
+            at.rsplit_once(':')
+                .filter(|(file, _)| std::path::Path::new(file) == input)
+                .and_then(|(_, line)| line.parse::<usize>().ok())
+                .is_none_or(|line| !opt_in.contains(&line))
+        });
         assert!(
             offenders.is_empty(),
             "XI2 master removal crashes Qt 6.5+ apps (#7325): {offenders:?}"

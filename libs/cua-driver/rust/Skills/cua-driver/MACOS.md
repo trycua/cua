@@ -65,8 +65,14 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   activation intent and raises its window to be key. Even when
   delivered to a backgrounded pid via `hotkey`, the downstream app
   pulls focus. For an exactly bound Chromium page, use
-  `browser_navigate`; otherwise use `launch_app({bundle_id, urls})`
-  to create a separately addressable window. Do not emulate navigation
+  `browser_navigate`; otherwise, in Chrome, open a window of your own
+  with `launch_app` and `creates_new_application_instance: true`,
+  `additional_arguments: ["--new-window", url]` (plus
+  `--profile-directory=<profile>` for a specific profile), then diff
+  `list_windows` before and after to find its window ID. Use the pid and
+  window ID from that diff, not the ones `launch_app` returns. With Chrome
+  already running, `launch_app({bundle_id, urls})` opens a tab in the
+  user's frontmost window, not a separate one. Do not emulate navigation
   by writing the omnibox and pressing Return in a background window.
 - **Tab-switching shortcuts in browsers (`⌘1..⌘9`, `⌘]`, `⌘[`,
   `⌘⇧[`, `⌘⇧]`) are visibly disruptive even when delivered to a
@@ -74,7 +80,8 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   the window re-renders the new tab's content, and the user sees their
   tabs flipping. The typed browser route can inspect and mutate a returned
   `tab_id` without driving this native shortcut. For unsupported browsers,
-  prefer separately addressable windows over visible tab switching.
+  prefer a window of your own over visible tab switching; the
+  `--new-window` route above is for Chrome only.
 
 Reading frontmost state is fine (`osascript -e 'tell application
 "System Events" to get name of first application process whose
@@ -83,17 +90,28 @@ frontmost is true'`). Mutating it is not.
 **Corollary: the AXMenuBar rule.** Do not manually drive a background
 application's `AXMenuBarItem`: the visible macOS menu bar belongs to the
 frontmost app, and command items may be disabled otherwise. Use `invoke_menu`
-for a known application-menu path. With the app in the background it resolves
-the whole path without opening a menu and never activates the app. Both the
-app's focused and main window must identify the requested window before menu
-lookup and again before dispatch; a sibling or unreadable context is refused
-with `window_not_key`. A requested window ID alone does not bind the app-wide
-menu. The tool does not silently change documents to satisfy this check. If macOS
-keeps the item unavailable to a background app it refuses with
+for a known application-menu path. With the app in the background it never
+brings the app to the front. It first makes the requested window the app's key
+window inside the app (in-app key-window records, no raise), as `hotkey` does,
+and leaves it key once the command has run (a refused call hands key back).
+Both the app's focused and main window must then identify the requested window
+before menu lookup and again before dispatch;
+when that cannot be confirmed the call is refused with `window_not_key`, and
+the refusal names the app's key window, when it can be read, as
+`key_window_id`. Retry an app-wide command (View, Window, Help) in the
+background bound to that window; use the foreground only for a command about
+the requested window's own document. The tool does not silently change
+documents to satisfy this check. An enabled item is pressed without opening its
+menu. An item the app disables only because it is inactive (TextEdit's Edit >
+Paste) is pressed after the app is told the window is key and the menu levels
+above the item are opened, so AppKit re-validates it; any menu left open is
+closed (the result says if it may still be open) and the app is told it is no
+longer active. The menu is on screen for a moment. If macOS still keeps the item unavailable it refuses with
 `background_unavailable` (then, if the user allows it, `bring_to_front` first).
-One exception: a disabled Save (the ⌘S item) of a document window is saved
-through the app's scripting interface instead, still in the background, and the
-result says so; TextEdit disables Save whenever it is behind the user's window.
+One exception: a Save (the ⌘S item) of a document window that stays disabled is
+saved through the app's scripting interface instead, still in the background,
+and the result says so; TextEdit disables Save whenever it is behind the user's
+window.
 A Save is verified on disk. A background `hotkey` whose combo is a menu item's
 key equivalent (⌘S, ⌘W, ⌘C, ...) in a native app takes the same route, because
 background key events never reach an app's menus; no keys are sent. With `x`,`y`

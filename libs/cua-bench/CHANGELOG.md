@@ -1,5 +1,117 @@
 # Changelog
 
+## [0.4.34](https://github.com/trycua/cua/compare/bench-v0.4.33...bench-v0.4.34) (2026-12-02)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.73 ([#9114](https://github.com/trycua/cua/issues/9114)) ([57f6d8b](https://github.com/trycua/cua/commit/57f6d8b56a92043a2f2c4721692e6d68ad9f12d8))
+
+## [0.4.33](https://github.com/trycua/cua/compare/bench-v0.4.32...bench-v0.4.33) (2026-12-02)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.72 ([#9068](https://github.com/trycua/cua/issues/9068)) ([fcd8999](https://github.com/trycua/cua/commit/fcd899933de7ab679bd39ac312ec99feff937b16))
+
+## [0.4.32](https://github.com/trycua/cua/compare/bench-v0.4.31...bench-v0.4.32) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.71 ([#9042](https://github.com/trycua/cua/issues/9042)) ([d672da5](https://github.com/trycua/cua/commit/d672da5b549843c54102325c162ec9d599566fd3))
+
+## [0.4.31](https://github.com/trycua/cua/compare/bench-v0.4.30...bench-v0.4.31) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.70 ([#8939](https://github.com/trycua/cua/issues/8939)) ([b549615](https://github.com/trycua/cua/commit/b549615f70c13b501227d6befef3ed0e577a7dd9))
+
+## [0.4.30](https://github.com/trycua/cua/compare/bench-v0.4.29...bench-v0.4.30) (2026-11-29)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.69 ([#8868](https://github.com/trycua/cua/issues/8868)) ([55543f3](https://github.com/trycua/cua/commit/55543f3b670f19debfb9b78aa123c62bbd93e43e))
+
+## [0.4.29](https://github.com/trycua/cua/compare/bench-v0.4.28...bench-v0.4.29) (2026-11-28)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.68 ([#8847](https://github.com/trycua/cua/issues/8847)) ([d448582](https://github.com/trycua/cua/commit/d4485821966149ce0caadcd59fd3b1a161094557))
+
+## [0.4.28](https://github.com/trycua/cua/compare/bench-v0.4.27...bench-v0.4.28) (2026-11-28)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.67 ([#8841](https://github.com/trycua/cua/issues/8841)) ([1b14778](https://github.com/trycua/cua/commit/1b14778d3a2dcb94f40294ae6c6f947b4c6187e1))
+
+## [0.4.27](https://github.com/trycua/cua/compare/bench-v0.4.26...bench-v0.4.27) (2026-11-28)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.66 ([#8835](https://github.com/trycua/cua/issues/8835)) ([c8bbac2](https://github.com/trycua/cua/commit/c8bbac2ede7bc01f29c4833b5e69fea2c79fdb0c))
+
+## [0.4.26](https://github.com/trycua/cua/compare/bench-v0.4.25...bench-v0.4.26) (2026-11-28)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.65 ([#8823](https://github.com/trycua/cua/issues/8823)) ([a46bee8](https://github.com/trycua/cua/commit/a46bee83a1cbfdd0cfbe8cdaa487fc9e826ee3e1))
+
+## [0.4.25](https://github.com/trycua/cua/compare/bench-v0.4.24...bench-v0.4.25) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.64 ([#8761](https://github.com/trycua/cua/issues/8761)) ([0df567e](https://github.com/trycua/cua/commit/0df567ee4abdcac8b979d80cd92b436b5885d9f9))
+
+## [0.4.24](https://github.com/trycua/cua/compare/bench-v0.4.23...bench-v0.4.24) (2026-11-26)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.63 ([#8734](https://github.com/trycua/cua/issues/8734)) ([b333980](https://github.com/trycua/cua/commit/b333980b64003fd81d3a19e3606eb4abbdf3d17c))
+
+## [0.4.23](https://github.com/trycua/cua/compare/bench-v0.4.22...bench-v0.4.23) (2026-11-24)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.62 ([#8679](https://github.com/trycua/cua/issues/8679)) ([6feb735](https://github.com/trycua/cua/commit/6feb735385f8d9ef5e347129ce9f2d0256caedce))
+
+## [0.4.22](https://github.com/trycua/cua/compare/bench-v0.4.21...bench-v0.4.22) (2026-11-23)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.61 ([#8617](https://github.com/trycua/cua/issues/8617)) ([d475fb1](https://github.com/trycua/cua/commit/d475fb11673750f5a85d5dc5aaa4e089525fdc6d))
+
+## [0.4.21](https://github.com/trycua/cua/compare/bench-v0.4.20...bench-v0.4.21) (2026-11-23)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.60 ([#8601](https://github.com/trycua/cua/issues/8601)) ([6e4dfc0](https://github.com/trycua/cua/commit/6e4dfc0a7089eade7fe92eec8e2f495b5825c960))
+
+## [0.4.20](https://github.com/trycua/cua/compare/bench-v0.4.19...bench-v0.4.20) (2026-11-22)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.59 ([#8531](https://github.com/trycua/cua/issues/8531)) ([fc65652](https://github.com/trycua/cua/commit/fc6565225647eee294e38f40191454f39d7c81aa))
+
+## [0.4.19](https://github.com/trycua/cua/compare/bench-v0.4.18...bench-v0.4.19) (2026-11-22)
+
+
+### Bug Fixes
+
+* **cua-bench:** correct "successfully" spelling in file-removal log ([#8201](https://github.com/trycua/cua/issues/8201)) ([0887c9b](https://github.com/trycua/cua/commit/0887c9b9fad653f3a026708c035932ef7e142e93))
+
 ## [0.4.18](https://github.com/trycua/cua/compare/bench-v0.4.17...bench-v0.4.18) (2026-11-22)
 
 

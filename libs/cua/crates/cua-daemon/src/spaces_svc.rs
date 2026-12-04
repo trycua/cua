@@ -91,6 +91,16 @@ pub(crate) mod imp {
             spaces.fill_records(&mut r);
             let [mut r] = r;
             r.children = spaces.children_on(&r.id);
+            // Its sharing and durable name come from the listing (the relay
+            // directory), which a stored record does not carry.
+            if let Ok(info) = spaces.find(id).await {
+                if r.sharing.is_none() {
+                    r.sharing = info.sharing.as_ref().map(Into::into);
+                }
+                if r.durable.is_empty() {
+                    r.durable = info.durable;
+                }
+            }
             return Ok(r);
         }
         Ok(info_record(&spaces.find(id).await.map_err(Error::from)?))
@@ -451,6 +461,14 @@ pub(crate) mod imp {
                     // A Space this computer provides shows its name on the
                     // relay (renamed from another device).
                     s.display_name = info.display_name;
+                    // What only the listing knows about a stored Space: who it
+                    // is shared with, and its durable name.
+                    if s.sharing.is_none() {
+                        s.sharing = info.sharing.as_ref().map(Into::into);
+                    }
+                    if s.durable.is_empty() {
+                        s.durable = info.durable;
+                    }
                 } else if info.provider == cua_spaces::Provider::Relay {
                     spaces.push(info_record(&info));
                 }

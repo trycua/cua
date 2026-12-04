@@ -1630,6 +1630,188 @@ impl ToolRegistry {
         serde_json::from_value(scope.get("fingerprint")?.clone()).ok()
     }
 
+    /// Narrow an unscoped `list_windows` or `list_apps` result to the entries
+    /// the capability manifest authorizes one by one, using the same window
+    /// and application identity checks a pid-scoped observation passes.
+    /// Nothing about a refused entry survives: the text is rebuilt from the
+    /// kept records, and window stacking is renumbered without gaps.
+    async fn filter_listing_to_manifest(
+        &self,
+        tool_name: &str,
+        manifest: &crate::session_manifest::SessionManifest,
+        result: &mut ToolResult,
+    ) {
+        let Some(mut structured) = result.structured_content.take() else {
+            *result = ToolResult::error(format!(
+                "{tool_name} returned no structured listing to narrow to the capability manifest"
+            ));
+            return;
+        };
+        let listing_key = if tool_name == "list_apps" {
+            "apps"
+        } else {
+            "windows"
+        };
+        let Some(entries) = structured
+            .get_mut(listing_key)
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+        else {
+            *result = ToolResult::error(format!(
+                "{tool_name} returned no {listing_key} to narrow to the capability manifest"
+            ));
+            return;
+        };
+        // One `list_apps` read supplies every pid's claimed identity.
+        let apps = if tool_name == "list_apps" {
+            entries.clone()
+        } else {
+            match self.tools.get("list_apps") {
+                Some(tool) => tool
+                    .invoke(serde_json::json!({}))
+                    .await
+                    .structured_content
+                    .and_then(|value| value.get("apps").cloned())
+                    .and_then(|apps| match apps {
+                        Value::Array(apps) => Some(apps),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let mut fingerprints: HashMap<i64, Option<Value>> = HashMap::new();
+        let mut kept = Vec::new();
+        for entry in entries {
+            let Some(pid) = entry.get("pid").and_then(Value::as_i64) else {
+                continue;
+            };
+            let (mut resource, identity_pid) = if tool_name == "list_apps" {
+                (serde_json::json!({"kind": "application", "pid": pid}), pid)
+            } else {
+                let Some(window_id) = entry.get("window_id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let identity_pid = self
+                    .window_identity_resolver
+                    .as_ref()
+                    .and_then(|resolve| resolve(pid, window_id))
+                    .unwrap_or(pid);
+                (
+                    serde_json::json!({"kind": "window", "pid": pid, "window_id": window_id}),
+                    identity_pid,
+                )
+            };
+            if identity_pid > 0 {
+                let fingerprint = match fingerprints.get(&identity_pid) {
+                    Some(fingerprint) => fingerprint.clone(),
+                    None => {
+                        let fingerprint = self
+                            .attest_process_fingerprint(identity_pid)
+                            .await
+                            .and_then(|fingerprint| serde_json::to_value(fingerprint).ok());
+                        fingerprints.insert(identity_pid, fingerprint.clone());
+                        fingerprint
+                    }
+                };
+                if let Some(fingerprint) = fingerprint {
+                    resource["fingerprint"] = fingerprint;
+                }
+            }
+            // An installed app that is not running has no pid to look up, so
+            // its own record carries its claimed identity.
+            let app = if tool_name == "list_apps" {
+                Some(&entry)
+            } else {
+                apps.iter()
+                    .find(|app| app.get("pid").and_then(Value::as_i64) == Some(identity_pid))
+            };
+            if let Some(app) = app {
+                for key in ["bundle_id", "launch_path"] {
+                    if let Some(value) = app.get(key).filter(|value| !value.is_null()) {
+                        resource[key] = value.clone();
+                    }
+                }
+            }
+            if manifest
+                .authorize_protected_resource("private_observation", &resource)
+                .is_err()
+            {
+                continue;
+            }
+            let mut entry = entry;
+            // A platform that nests an app's windows in its record lists only
+            // the windows the manifest authorizes for that app.
+            if let Some(windows) = entry.get_mut("windows").and_then(Value::as_array_mut) {
+                windows.retain(|window| {
+                    let mut resource = resource.clone();
+                    resource["kind"] = Value::from("window");
+                    resource["pid"] = window.get("pid").cloned().unwrap_or(Value::Null);
+                    resource["window_id"] = window.get("window_id").cloned().unwrap_or(Value::Null);
+                    manifest
+                        .authorize_protected_resource("private_observation", &resource)
+                        .is_ok()
+                });
+                renumber_z_indices(windows);
+            }
+            kept.push(entry);
+        }
+        // Only known keys survive, each rebuilt from the kept records, so a
+        // platform's legacy alias or new field cannot carry a refused entry.
+        let mut narrowed = serde_json::Map::new();
+        let text = if tool_name == "list_apps" {
+            narrowed.insert(
+                "processes".to_owned(),
+                Value::Array(
+                    kept.iter()
+                        .filter(|app| app.get("running").and_then(Value::as_bool) == Some(true))
+                        .map(|app| {
+                            serde_json::json!({
+                                "pid": app.get("pid").cloned().unwrap_or(Value::Null),
+                                "name": app.get("name").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+            filtered_app_list_text(&kept)
+        } else {
+            renumber_z_indices(&mut kept);
+            if let Some(legacy) = structured
+                .get_mut("_legacy_windows")
+                .and_then(Value::as_array_mut)
+            {
+                let ids: HashSet<(Option<i64>, Option<u64>)> = kept
+                    .iter()
+                    .map(|window| {
+                        (
+                            window.get("pid").and_then(Value::as_i64),
+                            window.get("window_id").and_then(Value::as_u64),
+                        )
+                    })
+                    .collect();
+                legacy.retain(|window| {
+                    ids.contains(&(
+                        window.get("pid").and_then(Value::as_i64),
+                        window.get("window_id").and_then(Value::as_u64),
+                    ))
+                });
+                narrowed.insert(
+                    "_legacy_windows".to_owned(),
+                    Value::Array(std::mem::take(legacy)),
+                );
+            }
+            if let Some(space) = structured.get("current_space_id") {
+                narrowed.insert("current_space_id".to_owned(), space.clone());
+            }
+            filtered_window_list_text(&kept)
+        };
+        narrowed.insert(listing_key.to_owned(), Value::Array(kept));
+        narrowed.insert("filtered_by_manifest".to_owned(), Value::Bool(true));
+        result.content = vec![Content::text(text)];
+        result.structured_content = Some(Value::Object(narrowed));
+    }
+
     async fn enrich_application_resource(&self, resource: &mut Value, pid: i64) {
         let pid = resource
             .get("window_id")
@@ -2436,7 +2618,15 @@ impl ToolRegistry {
         // preserving the public arguments in the grant scope and the private
         // runtime session key in its revocation lifecycle.
         let history_observation = has_adapter("computer_history");
+        // A manifest without `desktop.display` cannot authorize an unscoped
+        // listing as a whole-desktop observation. It still authorizes each
+        // application and window it names, so the listing runs and its result
+        // is narrowed to exactly those entries after dispatch.
+        let manifest_filtered_listing = has_adapter("private_observation")
+            && !history_observation
+            && manifest_filters_listing(resolved_name, &public_args, context);
         if (has_adapter("private_observation") || history_observation)
+            && !manifest_filtered_listing
             && (history_observation
                 || (!runtime_proves_driver_owned
                     && tool
@@ -2753,6 +2943,12 @@ impl ToolRegistry {
                 }
             })
             .await;
+        if manifest_filtered_listing && result.is_error != Some(true) {
+            if let Some(manifest) = context.capability_manifest() {
+                self.filter_listing_to_manifest(resolved_name, manifest, &mut result)
+                    .await;
+            }
+        }
         match resolved_name {
             "get_desktop_state" if result.is_error != Some(true) => {
                 crate::desktop_capture_scale::record_desktop_state(
@@ -5359,6 +5555,216 @@ resources:
                 "resolver {resolves_host}, frame {frame}: {result:?}"
             );
             assert_eq!(hits.load(Ordering::SeqCst), usize::from(expected_allowed));
+        }
+    }
+
+    /// A `list_windows` or `list_apps` stand-in with a fixed desktop: TextEdit
+    /// (pid 100) with two windows, Preview (pid 200) with one, a window with
+    /// no owning process, and Notes installed but not running.
+    struct DesktopListingProbe {
+        def: super::ToolDef,
+    }
+
+    impl DesktopListingProbe {
+        fn new(name: &str) -> Self {
+            Self {
+                def: super::ToolDef {
+                    name: name.to_owned(),
+                    description: "test desktop listing".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    read_only: true,
+                    destructive: false,
+                    idempotent: true,
+                    open_world: false,
+                },
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::Tool for DesktopListingProbe {
+        fn def(&self) -> &super::ToolDef {
+            &self.def
+        }
+
+        async fn invoke(&self, args: serde_json::Value) -> crate::protocol::ToolResult {
+            let window = |window_id: u64, pid: Option<u32>, app: &str, title: &str, z: i64| {
+                serde_json::json!({
+                    "window_id": window_id,
+                    "pid": pid,
+                    "app_name": app,
+                    "title": title,
+                    "bounds": {"x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0},
+                    "is_on_screen": true,
+                    "z_index": z,
+                })
+            };
+            if self.def.name == "list_apps" {
+                return crate::protocol::ToolResult::text(
+                    "Found 3 app(s): TextEdit, Preview, Notes",
+                )
+                // Linux and Windows also send a legacy `processes` alias of
+                // every running app, and Linux nests each app's windows.
+                .with_structured(serde_json::json!({"apps": [
+                    {"pid": 100, "name": "TextEdit", "bundle_id": "com.apple.TextEdit",
+                     "running": true, "active": true,
+                     "windows": [window(11, Some(100), "TextEdit", "Draft", 3)]},
+                    {"pid": 200, "name": "Preview", "bundle_id": "com.apple.Preview",
+                     "running": true, "active": false,
+                     "windows": [window(21, Some(200), "Preview", "Secret.pdf", 2)]},
+                    {"pid": 0, "name": "Notes", "bundle_id": "com.apple.Notes",
+                     "running": false, "active": false},
+                ], "processes": [
+                    {"pid": 100, "name": "TextEdit"},
+                    {"pid": 200, "name": "Preview"},
+                ], "future_alias": ["Preview"]}));
+            }
+            let mut windows = vec![
+                window(11, Some(100), "TextEdit", "Draft", 3),
+                window(21, Some(200), "Preview", "Secret.pdf", 2),
+                window(12, Some(100), "TextEdit", "", 1),
+                window(31, None, "Window Server", "Hidden", 0),
+            ];
+            if let Some(pid) = args.get("pid").and_then(serde_json::Value::as_i64) {
+                windows.retain(|window| window["pid"].as_i64() == Some(pid));
+            }
+            crate::protocol::ToolResult::text(
+                "Found 4 window(s): Draft, Secret.pdf, (no title), Hidden",
+            )
+            .with_structured(serde_json::json!({"windows": windows}))
+        }
+    }
+
+    #[cfg(feature = "yaml")]
+    #[tokio::test]
+    async fn manifest_without_display_narrows_listings_to_its_applications() {
+        const APPS: &str = "resources:\n  apps:\n    - bundle_id: com.apple.TextEdit\n      launch: false\n      windows: all\n    - bundle_id: com.apple.Notes\n      launch: false\n      windows: all\n";
+        let manifest = format!(
+            "version: 3\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [list_windows, list_apps]\n{APPS}"
+        );
+        // A loaded manifest narrows every mode.
+        for mode in [
+            PermissionMode::Bounded,
+            PermissionMode::Standard,
+            PermissionMode::Unrestricted,
+        ] {
+            let mut registry = super::ToolRegistry::new();
+            registry.register(Box::new(DesktopListingProbe::new("list_windows")));
+            registry.register(Box::new(DesktopListingProbe::new("list_apps")));
+            let registry = Arc::new(registry);
+
+            let windows = registry
+                .invoke_with_context(
+                    "list_windows",
+                    serde_json::json!({"session": "review"}),
+                    manifest_context(mode, &manifest),
+                )
+                .await;
+            assert_ne!(windows.is_error, Some(true), "{mode:?}: {windows:?}");
+            let structured = windows.structured_content.clone().unwrap();
+            assert_eq!(structured["filtered_by_manifest"], true);
+            // Only TextEdit's windows survive, restacked without the gap
+            // Preview's window left.
+            let kept: Vec<_> = structured["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|window| (window["window_id"].clone(), window["z_index"].clone()))
+                .collect();
+            assert_eq!(
+                kept,
+                [
+                    (serde_json::json!(11), serde_json::json!(1)),
+                    (serde_json::json!(12), serde_json::json!(0)),
+                ],
+                "{mode:?}"
+            );
+            let text = format!("{:?}", windows.content);
+            assert!(text.contains("Found 2 window(s)"), "{mode:?}: {text}");
+            for leaked in ["Preview", "Secret.pdf", "Hidden", "Found 4"] {
+                assert!(!text.contains(leaked), "{mode:?} leaked {leaked}: {text}");
+                assert!(
+                    !structured.to_string().contains(leaked),
+                    "{mode:?} leaked {leaked}: {structured}"
+                );
+            }
+
+            let apps = registry
+                .invoke_with_context(
+                    "list_apps",
+                    serde_json::json!({"session": "review"}),
+                    manifest_context(mode, &manifest),
+                )
+                .await;
+            assert_ne!(apps.is_error, Some(true), "{mode:?}: {apps:?}");
+            let structured = apps.structured_content.clone().unwrap();
+            assert_eq!(structured["filtered_by_manifest"], true);
+            let names: Vec<_> = structured["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|app| app["name"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(names, ["TextEdit", "Notes"], "{mode:?}");
+            assert_eq!(
+                structured["processes"],
+                serde_json::json!([{"pid": 100, "name": "TextEdit"}]),
+                "{mode:?}"
+            );
+            assert_eq!(
+                structured["apps"][0]["windows"],
+                serde_json::json!([{
+                    "window_id": 11,
+                    "pid": 100,
+                    "app_name": "TextEdit",
+                    "title": "Draft",
+                    "bounds": {"x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0},
+                    "is_on_screen": true,
+                    "z_index": 0,
+                }]),
+                "{mode:?}"
+            );
+            let serialized = structured.to_string();
+            for leaked in ["Preview", "Secret.pdf", "future_alias"] {
+                assert!(
+                    !serialized.contains(leaked),
+                    "{mode:?} leaked {leaked}: {serialized}"
+                );
+            }
+            let text = format!("{:?}", apps.content);
+            assert!(text.contains("Found 2 app(s)"), "{mode:?}: {text}");
+            assert!(!text.contains("Preview"), "{mode:?}: {text}");
+
+            // A pid-scoped listing keeps its exact per-process check.
+            let scoped = registry
+                .invoke_with_context(
+                    "list_windows",
+                    serde_json::json!({"pid": 100, "session": "review"}),
+                    manifest_context(mode, &manifest),
+                )
+                .await;
+            assert_ne!(scoped.is_error, Some(true), "{mode:?}: {scoped:?}");
+            let scoped = scoped.structured_content.unwrap();
+            assert!(scoped.get("filtered_by_manifest").is_none());
+            assert_eq!(scoped["windows"].as_array().unwrap().len(), 2);
+            let refused = registry
+                .invoke_with_context(
+                    "list_windows",
+                    serde_json::json!({"pid": 200, "session": "review"}),
+                    manifest_context(mode, &manifest),
+                )
+                .await;
+            assert_eq!(refused.is_error, Some(true), "{mode:?}");
+            let refusal = refused.structured_content.unwrap();
+            assert_eq!(
+                refusal["refusal"]["code"], "bounded_resource_outside_manifest",
+                "{mode:?}"
+            );
+            assert_eq!(
+                refusal["refusal"]["message"],
+                "protected resource is outside the capability manifest: desktop application pid 200 is outside the capability manifest",
+                "{mode:?}"
+            );
         }
     }
 
@@ -8596,6 +9002,97 @@ fn authorization_phase_refusal(
             }
         })),
     )
+}
+
+/// Whether this call is an unscoped `list_windows` or `list_apps` that a
+/// capability manifest without `desktop.display` narrows instead of refusing.
+fn manifest_filters_listing(
+    tool_name: &str,
+    args: &Value,
+    context: &crate::session_authorization::EffectiveAuthorizationContext,
+) -> bool {
+    matches!(tool_name, "list_windows" | "list_apps")
+        && ["pid", "window_id", "target_id"]
+            .iter()
+            .all(|key| args.get(*key).is_none_or(Value::is_null))
+        && context
+            .capability_manifest()
+            .is_some_and(|manifest| !manifest.grants_desktop_display())
+}
+
+/// Renumber the kept windows' `z_index` values to `0..n` in their original
+/// stacking order, so the values reveal no gap a refused window left.
+/// Windows whose provider reports no stacking order keep `null`.
+fn renumber_z_indices(windows: &mut [Value]) {
+    let mut ordered: Vec<(i64, usize)> = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, window)| {
+            window
+                .get("z_index")
+                .and_then(Value::as_i64)
+                .map(|z| (z, index))
+        })
+        .collect();
+    ordered.sort();
+    for (rank, (_, index)) in ordered.into_iter().enumerate() {
+        windows[index]["z_index"] = Value::from(rank as i64);
+    }
+}
+
+fn filtered_window_list_text(windows: &[Value]) -> String {
+    let mut lines = vec![format!(
+        "Found {} window(s) of applications in the capability manifest.",
+        windows.len()
+    )];
+    for window in windows {
+        let title = window.get("title").and_then(Value::as_str).unwrap_or("");
+        let title = if title.is_empty() {
+            "(no title)".to_owned()
+        } else {
+            format!("\"{title}\"")
+        };
+        let tag = if window.get("is_on_screen").and_then(Value::as_bool) == Some(false) {
+            " [off-screen]"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "- {} (pid {}) {title} [window_id: {}]{tag}",
+            window
+                .get("app_name")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            window.get("pid").and_then(Value::as_i64).unwrap_or(0),
+            window.get("window_id").and_then(Value::as_u64).unwrap_or(0),
+        ));
+    }
+    lines.join("\n")
+}
+
+fn filtered_app_list_text(apps: &[Value]) -> String {
+    let mut lines = vec![format!(
+        "Found {} app(s) in the capability manifest.",
+        apps.len()
+    )];
+    for app in apps {
+        let name = app.get("name").and_then(Value::as_str).unwrap_or("?");
+        let identity = app
+            .get("bundle_id")
+            .and_then(Value::as_str)
+            .map(|bundle_id| format!(" [{bundle_id}]"))
+            .unwrap_or_default();
+        let state = if app.get("running").and_then(Value::as_bool) == Some(true) {
+            format!(
+                " (pid {})",
+                app.get("pid").and_then(Value::as_i64).unwrap_or(0)
+            )
+        } else {
+            " (not running)".to_owned()
+        };
+        lines.push(format!("- {name}{state}{identity}"));
+    }
+    lines.join("\n")
 }
 
 fn protected_refusal(code: &str, message: &str) -> ToolResult {

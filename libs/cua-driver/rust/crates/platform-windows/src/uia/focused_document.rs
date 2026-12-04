@@ -17,8 +17,8 @@ use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationTextPattern, SupportedTextSelection_Single,
-    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, UIA_DocumentControlTypeId,
-    UIA_TextPatternId, UIA_ValuePatternId,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+    UIA_DocumentControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, IsWindow, GA_ROOT,
@@ -33,6 +33,8 @@ pub(crate) enum FocusedDocumentTypeOutcome {
     Confirmed,
     Unknown(&'static str),
 }
+
+const MAX_TYPED_DOCUMENT_UNITS: i32 = 1 << 20;
 
 static PENDING_WRITE: AtomicBool = AtomicBool::new(false);
 
@@ -136,26 +138,62 @@ fn try_type_focused_document_append_unbounded(
         let Ok(initial_read_only) = (unsafe { value_pattern.CurrentIsReadOnly() }) else {
             return not_applicable("value_read_only_state_unavailable");
         };
-        let Ok(initial_value) = (unsafe { value_pattern.CurrentValue() }) else {
-            return not_applicable("value_unavailable");
-        };
-        let initial_value = initial_value.to_string();
-
         let Ok(text_pattern) = (unsafe { focused.GetCurrentPattern(UIA_TextPatternId) }) else {
             return not_applicable("text_pattern_unavailable");
         };
         let Ok(text_pattern) = text_pattern.cast::<IUIAutomationTextPattern>() else {
             return not_applicable("text_pattern_cast_failed");
         };
+        let probed = unsafe { text_pattern.DocumentRange() }
+            .and_then(|range| unsafe { range.GetText(MAX_TYPED_DOCUMENT_UNITS + 1) });
+        if !probed.is_ok_and(|text| within_size_cap(text.len())) {
+            return not_applicable("document_over_size_cap");
+        }
+        let Ok(initial_value) = (unsafe { value_pattern.CurrentValue() }) else {
+            return not_applicable("value_unavailable");
+        };
+        let initial_value = initial_value.to_string();
         let single_text_selection = unsafe { text_pattern.SupportedTextSelection() }
             .is_ok_and(|selection| selection == SupportedTextSelection_Single);
         let document_matches = unsafe { text_pattern.DocumentRange() }
             .and_then(|range| unsafe { range.GetText(-1) })
             .is_ok_and(|value| value == initial_value);
+        let read_selection = || -> Option<(String, String)> {
+            let selection = unsafe { text_pattern.GetSelection() }
+                .ok()
+                .filter(|selections| unsafe { selections.Length() }.ok() == Some(1))
+                .and_then(|selections| unsafe { selections.GetElement(0) }.ok())?;
+            let before = unsafe { text_pattern.DocumentRange() }
+                .and_then(|document| unsafe { document.Clone() })
+                .ok()?;
+            unsafe {
+                before.MoveEndpointByRange(
+                    TextPatternRangeEndpoint_End,
+                    &selection,
+                    TextPatternRangeEndpoint_Start,
+                )
+            }
+            .ok()?;
+            let prefix = unsafe { before.GetText(-1) }.ok()?.to_string();
+            let selected = unsafe { selection.GetText(-1) }.ok()?.to_string();
+            Some((prefix, selected))
+        };
+        // SetValue rewrites the whole document as plain text. Only a control
+        // that cannot hold formatting may have existing text rewritten.
+        if !initial_value.is_empty()
+            && !unsafe { focused.CurrentClassName() }
+                .is_ok_and(|class| is_plain_text_document_class(&class.to_string()))
+        {
+            return not_applicable("document_not_plain_text");
+        }
+        let probed_selection = read_selection();
+        let mapped = probed_selection
+            .as_ref()
+            .and_then(|(prefix, selected)| split_at_selection(&initial_value, prefix, selected));
         if !focused_document_eligible(
             exact_foreground_target(target, Some(target_pid)),
             !initial_read_only.as_bool(),
-            initial_value.is_empty(),
+            mapped.is_some(),
             single_text_selection,
             document_matches,
         ) {
@@ -187,6 +225,9 @@ fn try_type_focused_document_append_unbounded(
         {
             return not_applicable("document_changed_before_write");
         }
+        if !same_selection(probed_selection.as_ref(), read_selection().as_ref()) {
+            return not_applicable("selection_changed_before_write");
+        }
         // If the UIA deadline fired during pre-write checks, do not start a
         // write after the caller has already returned an unknown result.
         PENDING_WRITE.store(true, Ordering::Release);
@@ -198,7 +239,11 @@ fn try_type_focused_document_append_unbounded(
             return not_applicable("cancelled_before_write");
         }
 
-        let expected_value = text.to_owned();
+        let Some((prefix, rest)) = mapped else {
+            return not_applicable("selection_not_mapped");
+        };
+        let caret_text = format!("{prefix}{text}");
+        let expected_value = format!("{caret_text}{rest}");
         let write_result = (|| -> Result<(), &'static str> {
             let value = BSTR::from(expected_value.as_str());
             unsafe { value_pattern.SetValue(&value) }
@@ -211,12 +256,44 @@ fn try_type_focused_document_append_unbounded(
 
             let document_range = unsafe { text_pattern.DocumentRange() }
                 .map_err(|_| "TextPattern DocumentRange failed after dispatch")?;
-            let caret_range = unsafe { document_range.Clone() }
-                .map_err(|_| "TextPattern range clone failed after dispatch")?;
+            let range_from_start = |units: i32| {
+                let range = unsafe { document_range.Clone() }
+                    .map_err(|_| "TextPattern range clone failed after dispatch")?;
+                unsafe {
+                    range.MoveEndpointByRange(
+                        TextPatternRangeEndpoint_End,
+                        &document_range,
+                        TextPatternRangeEndpoint_Start,
+                    )
+                }
+                .map_err(|_| "TextPattern caret collapse failed after dispatch")?;
+                unsafe {
+                    range.MoveEndpointByUnit(
+                        TextPatternRangeEndpoint_End,
+                        TextUnit_Character,
+                        units,
+                    )
+                }
+                .map_err(|_| "TextPattern caret move failed after dispatch")?;
+                Ok(range)
+            };
+            let caret_range = if rest.is_empty() {
+                unsafe { document_range.Clone() }
+                    .map_err(|_| "TextPattern range clone failed after dispatch")?
+            } else {
+                let units = search_caret_units(&caret_text, |units| {
+                    let range = range_from_start(units)?;
+                    unsafe { range.GetText(-1) }
+                        .map(|text| text.to_vec())
+                        .map_err(|_| "TextPattern caret read-back failed after dispatch")
+                })?
+                .ok_or("TextPattern caret did not land after the typed text")?;
+                range_from_start(units)?
+            };
             unsafe {
                 caret_range.MoveEndpointByRange(
                     TextPatternRangeEndpoint_Start,
-                    &document_range,
+                    &caret_range,
                     TextPatternRangeEndpoint_End,
                 )
             }
@@ -224,8 +301,6 @@ fn try_type_focused_document_append_unbounded(
             unsafe { caret_range.Select() }
                 .map_err(|_| "TextPattern caret placement failed after dispatch")?;
 
-            let fresh_document_range = unsafe { text_pattern.DocumentRange() }
-                .map_err(|_| "TextPattern verification range failed after dispatch")?;
             let selections = unsafe { text_pattern.GetSelection() }
                 .map_err(|_| "TextPattern selection read-back failed after dispatch")?;
             if unsafe { selections.Length() }
@@ -236,24 +311,30 @@ fn try_type_focused_document_append_unbounded(
             }
             let selection = unsafe { selections.GetElement(0) }
                 .map_err(|_| "TextPattern caret read-back failed after dispatch")?;
-            let start_at_end = unsafe {
+            let collapsed = unsafe {
                 selection.CompareEndpoints(
                     TextPatternRangeEndpoint_Start,
-                    &fresh_document_range,
+                    &selection,
                     TextPatternRangeEndpoint_End,
                 )
             }
-            .map_err(|_| "TextPattern caret start comparison failed after dispatch")?;
-            let end_at_end = unsafe {
-                selection.CompareEndpoints(
+            .map_err(|_| "TextPattern caret comparison failed after dispatch")?;
+            let fresh_document_range = unsafe { text_pattern.DocumentRange() }
+                .map_err(|_| "TextPattern verification range failed after dispatch")?;
+            let before_caret = unsafe { fresh_document_range.Clone() }
+                .map_err(|_| "TextPattern range clone failed after dispatch")?;
+            unsafe {
+                before_caret.MoveEndpointByRange(
                     TextPatternRangeEndpoint_End,
-                    &fresh_document_range,
-                    TextPatternRangeEndpoint_End,
+                    &selection,
+                    TextPatternRangeEndpoint_Start,
                 )
             }
-            .map_err(|_| "TextPattern caret end comparison failed after dispatch")?;
-            if start_at_end != 0 || end_at_end != 0 {
-                return Err("TextPattern caret was not at the document end after dispatch");
+            .map_err(|_| "TextPattern caret range failed after dispatch")?;
+            let before_text = unsafe { before_caret.GetText(-1) }
+                .map_err(|_| "TextPattern caret text failed after dispatch")?;
+            if collapsed != 0 || !normalized_text_matches(&caret_text, &before_text.to_string()) {
+                return Err("TextPattern caret was not right after the typed text after dispatch");
             }
             let final_value = unsafe { value_pattern.CurrentValue() }
                 .map_err(|_| "Final ValuePattern read-back failed after dispatch")?;
@@ -336,11 +417,87 @@ fn exact_foreground_target(target: HWND, expected_pid: Option<u32>) -> bool {
 fn focused_document_eligible(
     exact_target: bool,
     writable_value: bool,
-    value_is_empty: bool,
+    selection_mapped: bool,
     single_text_selection: bool,
     document_matches: bool,
 ) -> bool {
-    exact_target && writable_value && single_text_selection && value_is_empty && document_matches
+    exact_target && writable_value && single_text_selection && selection_mapped && document_matches
+}
+
+fn is_plain_text_document_class(class: &str) -> bool {
+    class == "RichEditD2DPT"
+}
+
+/// Finds how many provider character units from the document start reach
+/// the end of `expected`. Providers differ in what one unit covers (UTF-16
+/// units, scalar values, graphemes, a CRLF pair), so the count is searched
+/// rather than computed: a read shorter than `expected` is a prefix of it,
+/// and a longer one runs past it. Reads stay UTF-16 so a read that ends
+/// inside a surrogate pair still compares as a prefix.
+fn search_caret_units<E>(
+    expected: &str,
+    mut read: impl FnMut(i32) -> Result<Vec<u16>, E>,
+) -> Result<Option<i32>, E> {
+    const CR: u16 = b'\r' as u16;
+    const LF: u16 = b'\n' as u16;
+    let expected = normalize_line_ending_units(&expected.encode_utf16().collect::<Vec<_>>());
+    let newlines = expected.iter().filter(|&&unit| unit == LF).count();
+    let mut low = 0i32;
+    let mut high = (expected.len() + newlines) as i32;
+    while low <= high {
+        let units = low + (high - low) / 2;
+        let raw = read(units)?;
+        let reached = normalize_line_ending_units(&raw);
+        if reached == expected {
+            // A provider that stores CRLF as two units would otherwise leave
+            // the caret between them.
+            if raw.last() == Some(&CR)
+                && read(units + 1)?
+                    .strip_prefix(raw.as_slice())
+                    .is_some_and(|next| next.first() == Some(&LF))
+            {
+                return Ok(Some(units + 1));
+            }
+            return Ok(Some(units));
+        }
+        if reached.len() < expected.len() && expected.starts_with(&reached) {
+            low = units + 1;
+        } else {
+            high = units - 1;
+        }
+    }
+    Ok(None)
+}
+
+fn normalize_line_ending_units(units: &[u16]) -> Vec<u16> {
+    const CR: u16 = b'\r' as u16;
+    const LF: u16 = b'\n' as u16;
+    let mut normalized = Vec::with_capacity(units.len());
+    let mut iter = units.iter().copied().peekable();
+    while let Some(unit) = iter.next() {
+        if unit == CR {
+            if iter.peek() == Some(&LF) {
+                iter.next();
+            }
+            normalized.push(LF);
+        } else {
+            normalized.push(unit);
+        }
+    }
+    normalized
+}
+
+fn within_size_cap(probed_units: usize) -> bool {
+    probed_units <= MAX_TYPED_DOCUMENT_UNITS as usize
+}
+
+fn same_selection(probed: Option<&(String, String)>, now: Option<&(String, String)>) -> bool {
+    probed.is_some() && probed == now
+}
+
+fn split_at_selection(value: &str, prefix: &str, selected: &str) -> Option<(String, String)> {
+    let rest = value.strip_prefix(prefix)?.strip_prefix(selected)?;
+    Some((prefix.to_owned(), rest.to_owned()))
 }
 
 fn classify_focused_document_write(
@@ -397,7 +554,9 @@ fn focused_document_worker_error(
 mod tests {
     use super::{
         classify_focused_document_write, focused_document_eligible, focused_document_worker_error,
-        normalize_document_line_endings, normalized_text_matches, FocusedDocumentTypeOutcome,
+        is_plain_text_document_class, normalize_document_line_endings, normalized_text_matches,
+        same_selection, search_caret_units, split_at_selection, within_size_cap,
+        FocusedDocumentTypeOutcome, MAX_TYPED_DOCUMENT_UNITS,
     };
     use crate::uia::windows_enum::UiaDeadlineError;
 
@@ -413,6 +572,100 @@ mod tests {
         assert!(!focused_document_eligible(true, true, false, false, true));
         assert!(!focused_document_eligible(false, true, false, true, true));
         assert!(!focused_document_eligible(true, false, false, true, true));
+    }
+
+    #[test]
+    fn the_size_probe_admits_the_cap_and_refuses_one_unit_more() {
+        let cap = MAX_TYPED_DOCUMENT_UNITS as usize;
+        assert!(within_size_cap(0));
+        assert!(within_size_cap(cap));
+        assert!(!within_size_cap(cap + 1));
+    }
+
+    #[test]
+    fn a_selection_that_moved_before_the_write_sends_the_text_by_keys() {
+        let world = ("hello ".to_owned(), "world".to_owned());
+        let caret = ("hello world".to_owned(), String::new());
+        assert!(same_selection(Some(&world), Some(&world.clone())));
+        assert!(!same_selection(Some(&world), Some(&caret)));
+        assert!(!same_selection(Some(&world), None));
+        assert!(!same_selection(None, None));
+    }
+
+    fn provider(units: Vec<Vec<u16>>) -> impl FnMut(i32) -> Result<Vec<u16>, ()> {
+        move |count| {
+            Ok(units
+                .iter()
+                .take(count.max(0) as usize)
+                .flatten()
+                .copied()
+                .collect())
+        }
+    }
+
+    fn units(parts: &[&str]) -> Vec<Vec<u16>> {
+        parts
+            .iter()
+            .map(|part| part.encode_utf16().collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_caret_search_lands_after_the_text_whatever_a_provider_unit_covers() {
+        let graphemes = units(&["a", "e\u{301}", "\r", "b", "t", "a", "i", "l"]);
+        assert_eq!(
+            search_caret_units("ae\u{301}\nb", provider(graphemes)),
+            Ok(Some(4))
+        );
+        let scalars = units(&["x", "\u{1f642}", "y", "z"]);
+        assert_eq!(
+            search_caret_units("x\u{1f642}y", provider(scalars)),
+            Ok(Some(3))
+        );
+        let utf16 = vec![
+            vec![u16::from(b'a')],
+            vec![0xD83D],
+            vec![0xDE42],
+            vec![u16::from(b'b')],
+        ];
+        assert_eq!(
+            search_caret_units("a\u{1f642}", provider(utf16)),
+            Ok(Some(3))
+        );
+        let crlf_pair = units(&["a", "\r\n", "b", "c"]);
+        assert_eq!(search_caret_units("a\nb", provider(crlf_pair)), Ok(Some(3)));
+        let crlf_units = units(&["a", "\r", "\n", "b"]);
+        assert_eq!(search_caret_units("a\n", provider(crlf_units)), Ok(Some(3)));
+        let lone_cr = units(&["a", "\r", "b"]);
+        assert_eq!(search_caret_units("a\n", provider(lone_cr)), Ok(Some(2)));
+        let other = units(&["a", "x", "c"]);
+        assert_eq!(search_caret_units("ab", provider(other)), Ok(None));
+    }
+
+    #[test]
+    fn only_a_plain_text_rich_edit_document_may_have_existing_text_rewritten() {
+        assert!(is_plain_text_document_class("RichEditD2DPT"));
+        assert!(!is_plain_text_document_class("RichEditD2D"));
+        assert!(!is_plain_text_document_class("RICHEDIT50W"));
+        assert!(!is_plain_text_document_class(""));
+    }
+
+    #[test]
+    fn a_selection_maps_onto_the_value_only_when_prefix_selection_and_rest_rebuild_it() {
+        assert_eq!(
+            split_at_selection("line1\rab", "line1\rab", ""),
+            Some(("line1\rab".to_owned(), String::new()))
+        );
+        assert_eq!(
+            split_at_selection("hello world", "hello ", ""),
+            Some(("hello ".to_owned(), "world".to_owned()))
+        );
+        assert_eq!(
+            split_at_selection("xyz tail", "", "xyz"),
+            Some((String::new(), " tail".to_owned()))
+        );
+        assert_eq!(split_at_selection("hello", "help", ""), None);
+        assert_eq!(split_at_selection("hello", "he", "x"), None);
     }
 
     #[test]

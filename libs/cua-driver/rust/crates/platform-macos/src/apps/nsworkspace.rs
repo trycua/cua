@@ -57,9 +57,10 @@ const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
 /// Caller-friendly launch options. Mirrors the subset of
 /// `NSWorkspaceOpenConfiguration` properties Swift `AppLauncher` sets.
 ///
-/// Always sends `activates = false` + `addsToRecentItems = false`. The
-/// optional fields are applied only when present so the builder doesn't
-/// override an inherited default.
+/// Always sends `activates = false` + `addsToRecentItems = false`, and
+/// always sets an explicit environment built from the user's account
+/// record with `environment` applied on top. `arguments` and the AppleEvent
+/// are applied only when present.
 #[derive(Default, Debug, Clone)]
 pub struct OpenConfig {
     /// `--args` for the launched process. Passed as argv entries (no shell

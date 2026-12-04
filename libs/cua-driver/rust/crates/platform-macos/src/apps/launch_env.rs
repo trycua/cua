@@ -33,6 +33,13 @@ const INHERITED_LOCALE_VARS: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "TZ"];
 /// hundred bytes; this only stops an endless `ERANGE` loop.
 const MAX_PASSWD_BUFFER: usize = 1 << 20;
 
+/// Upper bound for the `confstr` buffer. A temp directory path is well
+/// under `PATH_MAX`; this rejects a nonsensical size report.
+const MAX_CONFSTR_BUFFER: usize = 1 << 16;
+
+/// How many times `getpwuid_r` is retried when a signal interrupts it.
+const MAX_EINTR_RETRIES: u32 = 8;
+
 /// The fields of a passwd record the launch environment needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UserAccount {
@@ -53,7 +60,8 @@ pub(crate) struct UserAccount {
 ///   any default with the same name.
 ///
 /// Entries that cannot be represented in a process environment (an empty
-/// name, a name containing `=`, or a NUL byte anywhere) are dropped.
+/// name, a name containing `=`, or a NUL byte anywhere) are dropped before
+/// they are inserted, so an invalid override never removes a default.
 pub(crate) fn launch_environment(
     account: Option<&UserAccount>,
     temp_dir: Option<&str>,
@@ -63,37 +71,39 @@ pub(crate) fn launch_environment(
     let mut env = HashMap::new();
 
     if let Some(account) = account {
-        env.insert("HOME".to_owned(), account.home.clone());
-        env.insert("USER".to_owned(), account.name.clone());
-        env.insert("LOGNAME".to_owned(), account.name.clone());
+        insert_valid(&mut env, "HOME", &account.home);
+        insert_valid(&mut env, "USER", &account.name);
+        insert_valid(&mut env, "LOGNAME", &account.name);
         if !account.shell.is_empty() {
-            env.insert("SHELL".to_owned(), account.shell.clone());
+            insert_valid(&mut env, "SHELL", &account.shell);
         }
     }
-    env.insert("PATH".to_owned(), STANDARD_PATH.to_owned());
+    insert_valid(&mut env, "PATH", STANDARD_PATH);
     if let Some(temp_dir) = temp_dir.filter(|dir| !dir.is_empty()) {
-        env.insert("TMPDIR".to_owned(), temp_dir.to_owned());
+        insert_valid(&mut env, "TMPDIR", temp_dir);
     }
     for name in INHERITED_LOCALE_VARS {
         if let Some(value) = inherited(name).filter(|value| !value.is_empty()) {
-            env.insert((*name).to_owned(), value);
+            insert_valid(&mut env, name, &value);
         }
     }
 
     for (name, value) in overrides {
-        env.insert(name.clone(), value.clone());
+        insert_valid(&mut env, name, value);
     }
-
-    env.retain(|name, value| {
-        let valid = is_valid_name(name) && !value.contains('\0');
-        if !valid {
-            tracing::warn!(target: "platform_macos::apps::launch_env",
-                name = %name.escape_debug(),
-                "dropping a launch environment variable that a process environment cannot hold");
-        }
-        valid
-    });
     env
+}
+
+/// Insert `name=value` only if a process environment can hold it. An
+/// invalid entry is logged and skipped, leaving any earlier value in place.
+fn insert_valid(env: &mut HashMap<String, String>, name: &str, value: &str) {
+    if is_valid_name(name) && !value.contains('\0') {
+        env.insert(name.to_owned(), value.to_owned());
+    } else {
+        tracing::warn!(target: "platform_macos::apps::launch_env",
+            name = %name.escape_debug(),
+            "skipping a launch environment variable that a process environment cannot hold");
+    }
 }
 
 /// The launch environment for the current user.
@@ -134,6 +144,7 @@ pub(crate) fn user_account(uid: libc::uid_t) -> Option<UserAccount> {
         .unwrap_or(1024)
         .min(MAX_PASSWD_BUFFER);
 
+    let mut interrupted = 0;
     loop {
         let mut buf = vec![0 as libc::c_char; len];
         // SAFETY: passwd is plain old data; getpwuid_r fills it in.
@@ -143,7 +154,11 @@ pub(crate) fn user_account(uid: libc::uid_t) -> Option<UserAccount> {
         // bytes long.
         let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), len, &mut result) };
         if rc == libc::ERANGE && len < MAX_PASSWD_BUFFER {
-            len = (len * 2).min(MAX_PASSWD_BUFFER);
+            len = len.saturating_mul(2).min(MAX_PASSWD_BUFFER);
+            continue;
+        }
+        if rc == libc::EINTR && interrupted < MAX_EINTR_RETRIES {
+            interrupted += 1;
             continue;
         }
         if rc != 0 || result.is_null() {
@@ -182,7 +197,7 @@ pub(crate) fn user_temp_dir() -> Option<String> {
     // SAFETY: with a null buffer and zero length confstr only reports the
     // size it needs, including the terminating NUL.
     let needed = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
-    if needed == 0 {
+    if needed == 0 || needed > MAX_CONFSTR_BUFFER {
         return None;
     }
     let mut buf = vec![0 as libc::c_char; needed];
@@ -296,6 +311,29 @@ mod tests {
         assert!(!env.contains_key("A=B"));
         assert!(!env.contains_key("NUL\0NAME"));
         assert!(!env.contains_key("NUL_VALUE"));
+    }
+
+    #[test]
+    fn invalid_overrides_do_not_remove_safe_defaults() {
+        let overrides = HashMap::from([
+            ("HOME".to_owned(), "a\0b".to_owned()),
+            ("PATH".to_owned(), "c\0d".to_owned()),
+        ]);
+        let env = launch_environment(Some(&account()), None, |_| None, &overrides);
+        assert_eq!(env["HOME"], "/Users/alice");
+        assert_eq!(env["PATH"], STANDARD_PATH);
+    }
+
+    #[test]
+    fn invalid_inherited_locale_is_skipped() {
+        let env = launch_environment(
+            Some(&account()),
+            None,
+            |name| (name == "LANG").then(|| "en\0US".to_owned()),
+            &HashMap::new(),
+        );
+        assert!(!env.contains_key("LANG"));
+        assert_eq!(env["HOME"], "/Users/alice");
     }
 
     #[test]

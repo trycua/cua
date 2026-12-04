@@ -279,6 +279,10 @@ pub struct WindowElement {
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_token: Option<String>,
+    /// The platform's stable control id: UIA `AutomationId` on Windows,
+    /// `AXIdentifier` on macOS. Linux omits this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +327,10 @@ pub struct WindowElement {
 pub struct WindowObservation {
     pub role: String,
     pub depth: u32,
+    /// The platform's stable control id: UIA `AutomationId` on Windows,
+    /// `AXIdentifier` on macOS. Linux omits this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

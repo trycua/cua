@@ -182,6 +182,10 @@ impl Tool for PressKeyTool {
             Err(e) => return e,
         };
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(args.opt_u64("window_id"));
+        if let Some(refusal) = super::impl_::refuse_if_unanswered(pid, &admitted, "press_key").await
+        {
+            return refusal;
+        }
         let delivery = DeliveryMode::from_args(&args);
         // Swift requires window_id when element_index is supplied — ports the
         // same validation.
@@ -375,6 +379,13 @@ impl Tool for PressKeyTool {
                 Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
+        }
+        if elem_idx.is_none() && !px_focus {
+            if let Some(refusal) =
+                super::impl_::refuse_if_window_unanswered(hwnd, "press_key").await
+            {
+                return refusal;
+            }
         }
         let result = tokio::task::spawn_blocking({
             let admitted = admitted.clone();

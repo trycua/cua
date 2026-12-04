@@ -223,6 +223,9 @@ impl Tool for HotkeyTool {
             Err(error) => return error,
         };
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(args.opt_u64("window_id"));
+        if let Some(refusal) = super::impl_::refuse_if_unanswered(pid, &admitted, "hotkey").await {
+            return refusal;
+        }
         let delivery = DeliveryMode::from_args(&args);
 
         // Resolve HWND: use window_id if given, else pick first window for pid.
@@ -409,6 +412,11 @@ impl Tool for HotkeyTool {
         // global modifier state, so Chromium never observes Ctrl+Shift+H as a
         // chord even though the renderer control is focused.
         let use_send_input = delivery == DeliveryMode::Foreground;
+        if !use_send_input && elem_idx.is_none() {
+            if let Some(refusal) = super::impl_::refuse_if_window_unanswered(hwnd, "hotkey").await {
+                return refusal;
+            }
+        }
         let focus_target = elem_idx.map(|idx| {
             let point = admitted.as_ref().map(|element| element.center);
             (idx, point)

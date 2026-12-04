@@ -232,6 +232,11 @@ pub struct Report {
     /// `schema_version="1"`; absent from older drivers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::build_info::BuildInfo>,
+    /// Additive feature capabilities advertised by this driver build.
+    /// Omitted when empty and absent from older drivers so capability-gated
+    /// callers fail closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 // ── Provider trait ───────────────────────────────────────────────────────────
@@ -252,6 +257,12 @@ pub trait HealthCheckProvider: Send + Sync {
     /// Canonical check names, in the run order the consumer should see
     /// reflected back in `report.checks[]`.
     fn check_names(&self) -> &'static [&'static str];
+
+    /// Optional additive feature capability tokens advertised in
+    /// `health_report` (omitted from the payload when empty).
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[]
+    }
 
     /// Run a single check by name. The dispatcher only forwards names
     /// from `check_names()`; provider authors do not need to handle
@@ -492,6 +503,7 @@ impl Tool for HealthReportTool {
             }))
             .await;
 
+        let caps = self.provider.capabilities();
         let report = Report {
             schema_version: "1".to_owned(),
             platform: self.provider.platform().to_owned(),
@@ -499,6 +511,11 @@ impl Tool for HealthReportTool {
             overall: compute_overall(&checks),
             checks,
             build: Some(crate::build_info::current()),
+            capabilities: if caps.is_empty() {
+                None
+            } else {
+                Some(caps.iter().map(|s| (*s).to_owned()).collect())
+            },
         };
 
         let text = text_summary(&report);
@@ -947,6 +964,54 @@ mod tests {
             active.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "cancelled checks did not release the active counter"
+        );
+    }
+
+    struct CapabilityProvider(&'static [&'static str]);
+
+    #[async_trait]
+    impl HealthCheckProvider for CapabilityProvider {
+        fn platform(&self) -> &'static str {
+            "darwin"
+        }
+
+        fn check_names(&self) -> &'static [&'static str] {
+            &[NAME_BINARY_VERSION]
+        }
+
+        fn capabilities(&self) -> &'static [&'static str] {
+            self.0
+        }
+
+        async fn run_check(&self, name: &str) -> CheckEntry {
+            CheckEntry::pass(name, "ok")
+        }
+    }
+
+    #[tokio::test]
+    async fn capabilities_omitted_when_empty_and_serialized_when_present() {
+        let none_tool = HealthReportTool::new(Arc::new(CapabilityProvider(&[])));
+        let none_payload = none_tool
+            .invoke(json!({}))
+            .await
+            .structured_content
+            .expect("structured payload");
+        assert!(
+            none_payload.get("capabilities").is_none(),
+            "empty capabilities must be omitted from the wire payload"
+        );
+
+        let cap_tool = HealthReportTool::new(Arc::new(CapabilityProvider(&[
+            "background_axpress_no_prime",
+        ])));
+        let cap_payload = cap_tool
+            .invoke(json!({}))
+            .await
+            .structured_content
+            .expect("structured payload");
+        assert_eq!(
+            cap_payload["capabilities"],
+            json!(["background_axpress_no_prime"])
         );
     }
 }

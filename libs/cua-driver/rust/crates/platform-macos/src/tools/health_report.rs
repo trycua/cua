@@ -53,6 +53,10 @@ impl HealthCheckProvider for MacosHealthProvider {
         MACOS_CHECK_NAMES
     }
 
+    fn capabilities(&self) -> &'static [&'static str] {
+        &["background_axpress_no_prime"]
+    }
+
     async fn run_check(&self, name: &str) -> CheckEntry {
         match name {
             NAME_BINARY_VERSION => CheckEntry::binary_version(),
@@ -681,6 +685,16 @@ mod tests {
         // Every documented macOS check appears, in declared order.
         let expected: Vec<&str> = MACOS_CHECK_NAMES.to_vec();
         assert_eq!(names, expected);
+        let caps: Vec<&str> = structured["capabilities"]
+            .as_array()
+            .expect("macos health_report advertises capabilities")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            caps.contains(&"background_axpress_no_prime"),
+            "expected background_axpress_no_prime capability, got {caps:?}"
+        );
     }
 
     /// The in-process sysctl read must report exactly what `sw_vers`

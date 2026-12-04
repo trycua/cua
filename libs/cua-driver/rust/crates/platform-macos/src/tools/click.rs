@@ -122,6 +122,109 @@ fn identity_refusal() -> ToolResult {
     }))
 }
 
+#[derive(Debug)]
+struct AxPressOnlyIneligible(String);
+
+impl std::fmt::Display for AxPressOnlyIneligible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AxPressOnlyIneligible {}
+
+fn axpress_only_refusal(message: impl Into<String>) -> ToolResult {
+    let message = message.into();
+    ToolResult::error(&message).with_structured(serde_json::json!({
+        "status": "refused",
+        "refusal": { "code": "axpress_only_ineligible", "message": message }
+    }))
+}
+
+fn should_emit_cursor_overlay(axpress_only: bool) -> bool {
+    !axpress_only
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_axpress_only_args(
+    scope: &str,
+    foreground: bool,
+    button: &str,
+    has_modifiers: bool,
+    count: usize,
+    has_any_xy: bool,
+    has_capture_id: bool,
+    from_zoom: bool,
+    has_debug_image_out: bool,
+    has_element: bool,
+    action: &str,
+) -> Result<(), &'static str> {
+    if scope != "window" {
+        return Err("axpress_only requires scope:\"window\"");
+    }
+    if foreground {
+        return Err("axpress_only requires delivery_mode:\"background\"");
+    }
+    if (!button.is_empty() && button != "left")
+        || has_modifiers
+        || count != 1
+        || has_any_xy
+        || has_capture_id
+        || from_zoom
+        || has_debug_image_out
+    {
+        return Err(
+            "axpress_only forbids coordinates, modifiers, non-left buttons, and multi-click",
+        );
+    }
+    if !has_element || !matches!(action, "click" | "press") {
+        return Err("axpress_only requires an element_token with action:\"click\" or \"press\"");
+    }
+    Ok(())
+}
+
+fn validate_axpress_only_target(
+    ax_action: &str,
+    role: &str,
+    advertised: &[String],
+    ancestors: &[String],
+) -> Result<(), String> {
+    if ax_action != "AXPress" {
+        return Err(format!("axpress_only requires AXPress, got {ax_action}"));
+    }
+    if role != "AXButton" {
+        return Err(format!("axpress_only requires native AXButton, got {role}"));
+    }
+    if !advertised.iter().any(|a| a == "AXPress") || advertised.iter().any(|a| a == "AXShowMenu") {
+        return Err(
+            "axpress_only requires a button advertising AXPress without AXShowMenu".to_owned(),
+        );
+    }
+    if ancestors.last().map(String::as_str) != Some("AXWindow")
+        || ancestors.iter().any(|r| r.is_empty())
+    {
+        return Err(
+            "axpress_only requires a complete readable ancestor chain to AXWindow".to_owned(),
+        );
+    }
+    if ancestors.iter().any(|r| {
+        r == "AXWebArea"
+            || r == "AXRow"
+            || r == "AXCell"
+            || r == "AXListItem"
+            || r == "AXImage"
+            || r.contains("Menu")
+            || r.contains("PopUp")
+            || r.contains("ComboBox")
+    }) {
+        return Err(
+            "axpress_only refuses web, menu, popup, combobox, or collection-row ancestry"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 pub struct ClickTool {
     state: Arc<ToolState>,
 }
@@ -699,6 +802,10 @@ fn def() -> &'static ToolDef {
                     "type": "string",
                     "enum": ["window", "desktop"],
                     "description": "Default \"window\". \"desktop\": x,y with no pid/window_id are true screen pixels from get_desktop_state."
+                },
+                "axpress_only": {
+                    "type": "boolean",
+                    "description": "Per-call strict background AXPress-only press on an eligible native AXButton without focus priming, cursor overlay, selection fallback, or coordinate fallback."
                 }
             },
             "additionalProperties": false
@@ -739,9 +846,39 @@ impl ClickTool {
         // silently treating window-local pixels as screen pixels.
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
+        let has_any_xy = args.get("x").is_some_and(|v| !v.is_null())
+            || args.get("y").is_some_and(|v| !v.is_null());
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
             && args.get("y").map(|v| v.is_number()).unwrap_or(false);
         let capture_id = args.opt_str("capture_id");
+        let axpress_only = args.bool_or("axpress_only", false);
+        if axpress_only {
+            let early_scope = args.str_or("scope", "window");
+            let early_delivery =
+                super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
+            let early_button = args.str_or("button", "left").to_lowercase();
+            let early_modifiers: Vec<String> = args.str_array("modifier");
+            let early_count = args.u64_or("count", 1) as usize;
+            let early_from_zoom = args.bool_or("from_zoom", false);
+            let early_debug_out = args.opt_str("debug_image_out");
+            let early_action = args.str_or("action", "press");
+            let has_token = args.opt_str("element_token").is_some();
+            if let Err(msg) = validate_axpress_only_args(
+                &early_scope,
+                early_delivery.is_foreground(),
+                &early_button,
+                !early_modifiers.is_empty(),
+                early_count,
+                has_any_xy,
+                capture_id.is_some(),
+                early_from_zoom,
+                early_debug_out.is_some(),
+                has_token,
+                &early_action,
+            ) {
+                return axpress_only_refusal(msg);
+            }
+        }
         if capture_id.is_some() && !has_xy {
             return ToolResult::error("click.capture_id requires pixel coordinates x and y.")
                 .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
@@ -934,6 +1071,25 @@ impl ClickTool {
         let from_zoom = args.bool_or("from_zoom", false);
         let debug_image_out = args.opt_str("debug_image_out");
         let modifiers: Vec<String> = args.str_array("modifier");
+
+        if axpress_only {
+            let scope = args.str_or("scope", "window");
+            if let Err(msg) = validate_axpress_only_args(
+                &scope,
+                delivery_mode.is_foreground(),
+                &button_str,
+                !modifiers.is_empty(),
+                count,
+                has_any_xy,
+                capture_id.is_some(),
+                from_zoom,
+                debug_image_out.is_some(),
+                element_guard.is_some(),
+                &action,
+            ) {
+                return axpress_only_refusal(msg);
+            }
+        }
 
         // PID-routed key transitions can look correct for one AX poll and then
         // collapse to a plain click once AppKit resolves the gesture. Refuse
@@ -1195,26 +1351,28 @@ impl ClickTool {
                 };
             }
 
-            if let Some((cx, cy)) = center {
-                // Pin overlay above target window first.
-                crate::cursor::overlay::send_command(
-                    cursor_key.clone(),
-                    cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-                );
-                crate::cursor::overlay::animate_cursor_to_target(
-                    cursor_key.clone(),
-                    cx,
-                    cy,
-                    target_rect,
-                )
-                .await;
-                // Keep the registry in sync with the overlay so
-                // get_agent_cursor_state reports a truthful position even when
-                // the click was dispatched via the AX path (no pixel coords).
-                self.state
-                    .cursor_registry
-                    .update_position(&cursor_key, cx, cy);
-                self.state.cursor_registry.note_press(&cursor_key, cx, cy);
+            if should_emit_cursor_overlay(axpress_only) {
+                if let Some((cx, cy)) = center {
+                    // Pin overlay above target window first.
+                    crate::cursor::overlay::send_command(
+                        cursor_key.clone(),
+                        cursor_overlay::OverlayCommand::PinAbove(wid as u64),
+                    );
+                    crate::cursor::overlay::animate_cursor_to_target(
+                        cursor_key.clone(),
+                        cx,
+                        cy,
+                        target_rect,
+                    )
+                    .await;
+                    // Keep the registry in sync with the overlay so
+                    // get_agent_cursor_state reports a truthful position even when
+                    // the click was dispatched via the AX path (no pixel coords).
+                    self.state
+                        .cursor_registry
+                        .update_position(&cursor_key, cx, cy);
+                    self.state.cursor_registry.note_press(&cursor_key, cx, cy);
+                }
             }
 
             // Finder icon/list items can expose a readable AXSelected state
@@ -1224,7 +1382,7 @@ impl ClickTool {
             // container, else the text control itself) so perform_ax_click
             // can cross that one failed semantic rung internally and confirm
             // the result by AX read-back.
-            let pixel_center = if effective_action == "press" {
+            let pixel_center = if !axpress_only && effective_action == "press" {
                 let selection_guard = element_guard.clone();
                 tokio::task::spawn_blocking(move || {
                     let ptr = selection_guard.as_ptr();
@@ -1272,7 +1430,7 @@ impl ClickTool {
             // A hollow web-content press is replaced by a routed pixel click at
             // the element's center, behind the same WindowPointer gate.
             let mut web_pixel = None;
-            if effective_action == "press" && modifiers.is_empty() {
+            if !axpress_only && effective_action == "press" && modifiers.is_empty() {
                 if let Some(screen_center) = center {
                     let web_guard = element_guard.clone();
                     let hollow = tokio::task::spawn_blocking(move || {
@@ -1365,6 +1523,7 @@ impl ClickTool {
                                         prompt,
                                         watch_page: false,
                                         wait_for_menu: watch_page,
+                                        axpress_only: false,
                                     },
                                 )?);
                                 std::thread::sleep(std::time::Duration::from_millis(150));
@@ -1402,8 +1561,9 @@ impl ClickTool {
                                 AxDelivery {
                                     foreground: false,
                                     prompt,
-                                    watch_page,
-                                    wait_for_menu: watch_page,
+                                    watch_page: !axpress_only && watch_page,
+                                    wait_for_menu: !axpress_only && watch_page,
+                                    axpress_only,
                                 },
                             )
                             .map(|outcome| (outcome, false))
@@ -1473,6 +1633,9 @@ impl ClickTool {
                 Ok(Err(e)) if e.downcast_ref::<SheetBlockedTarget>().is_some() => sheet_refusal(),
                 Ok(Err(e)) if e.downcast_ref::<ObservedIdentityChanged>().is_some() => {
                     identity_refusal()
+                }
+                Ok(Err(e)) if e.downcast_ref::<AxPressOnlyIneligible>().is_some() => {
+                    axpress_only_refusal(e.to_string())
                 }
                 Ok(Err(e)) => match e.downcast_ref::<crate::input::ax_actions::ElementDisabled>() {
                     Some(disabled) => {
@@ -2136,6 +2299,9 @@ struct AxDelivery {
     /// Wait for the menu a menu-opening press opens; off with
     /// `post_action_wait:"none"`.
     wait_for_menu: bool,
+    /// Strict per-call AXPress-only native button mode: skips focus priming,
+    /// selection/coordinate fallback, and refuses non-native/non-button targets.
+    axpress_only: bool,
 }
 
 /// What a dispatched AX click did, as far as the driver can tell.
@@ -2457,6 +2623,7 @@ fn perform_ax_click(
         prompt,
         watch_page,
         wait_for_menu,
+        axpress_only,
     } = delivery;
     let element = element_ptr as AXUIElementRef;
 
@@ -2482,11 +2649,21 @@ fn perform_ax_click(
     let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
     let title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
 
+    if axpress_only {
+        let ancestors = unsafe { ancestor_roles(element) };
+        if let Err(msg) = validate_axpress_only_target(ax_action, &role, &advertised, &ancestors) {
+            return Err(AxPressOnlyIneligible(msg).into());
+        }
+    }
+
     // A click on an AppKit collection item is frequently represented by a
     // label child or row that does not advertise AXPress. Prefer a bounded,
     // read-back-verified AXSelected write over dispatching a known hollow press
     // or forcing the caller onto a less stable pixel coordinate.
-    if ax_action == "AXPress" && !advertised.iter().any(|action| action == ax_action) {
+    if !axpress_only
+        && ax_action == "AXPress"
+        && !advertised.iter().any(|action| action == ax_action)
+    {
         if modifiers.is_empty() {
             if let Some(selected_role) =
                 crate::input::ax_actions::select_nearest_container(element_ptr)
@@ -2669,7 +2846,7 @@ fn perform_ax_click(
     let window_before = (ax_action == "AXOpen" && advertised.iter().any(|a| a == "AXOpen"))
         .then(|| unsafe { window_before_open(element) })
         .flatten();
-    if !foreground {
+    if !foreground && !axpress_only {
         prime_key_window_for_background_press(pid, window_id, ax_action);
     }
     let page = (watch_page && !foreground && ax_action == "AXPress")
@@ -2727,7 +2904,7 @@ fn perform_ax_click(
         // Some collection rows claim a click-like action but Finder returns
         // kAXErrorCannotComplete. Use the same verified selection fallback
         // before surfacing the dispatch error.
-        if ax_action == "AXPress" && modifiers.is_empty() {
+        if !axpress_only && ax_action == "AXPress" && modifiers.is_empty() {
             if let Some(selected_role) =
                 crate::input::ax_actions::select_nearest_container(element_ptr)
             {
@@ -2848,17 +3025,19 @@ fn perform_ax_click(
         needs_web_focus_settle(ax_action, &role, || unsafe { ancestor_roles(element) });
 
     // Move the cursor to the element center so the glide animation plays.
-    if let Some(rect) = unsafe { element_screen_rect(element) } {
-        // Drive THIS session's cursor (threaded in via `cursor_key`), matching
-        // the keyed glide already played in the invoke body above. The keyed
-        // glide already played on the session's cursor in the invoke body.
-        // Animate cursor to element center.
-        let cx = rect[0] + rect[2] / 2.0;
-        let cy = rect[1] + rect[3] / 2.0;
-        crate::cursor::overlay::send_command(
-            cursor_key.to_owned(),
-            cursor_overlay::OverlayCommand::ClickPulse { x: cx, y: cy },
-        );
+    if should_emit_cursor_overlay(axpress_only) {
+        if let Some(rect) = unsafe { element_screen_rect(element) } {
+            // Drive THIS session's cursor (threaded in via `cursor_key`), matching
+            // the keyed glide already played in the invoke body above. The keyed
+            // glide already played on the session's cursor in the invoke body.
+            // Animate cursor to element center.
+            let cx = rect[0] + rect[2] / 2.0;
+            let cy = rect[1] + rect[3] / 2.0;
+            crate::cursor::overlay::send_command(
+                cursor_key.to_owned(),
+                cursor_overlay::OverlayCommand::ClickPulse { x: cx, y: cy },
+            );
+        }
     }
     Ok(AxClickOutcome {
         summary,
@@ -3669,5 +3848,162 @@ mod tests {
             None,
             "strict-suppression paths retain their existing ownership"
         );
+    }
+
+    #[test]
+    fn schema_advertises_axpress_only_boolean() {
+        let d = def();
+        let props = d.input_schema.get("properties").expect("properties");
+        assert_eq!(props["axpress_only"]["type"], "boolean");
+    }
+
+    #[test]
+    fn axpress_only_args_enforce_strict_background_element_press() {
+        assert!(validate_axpress_only_args(
+            "window", false, "left", false, 1, false, false, false, false, true, "click"
+        )
+        .is_ok());
+        assert!(validate_axpress_only_args(
+            "window", false, "left", false, 1, false, false, false, false, true, "press"
+        )
+        .is_ok());
+        assert!(validate_axpress_only_args(
+            "desktop", false, "left", false, 1, false, false, false, false, true, "click"
+        )
+        .is_err());
+        assert!(validate_axpress_only_args(
+            "window", true, "left", false, 1, false, false, false, false, true, "click"
+        )
+        .is_err());
+        assert!(validate_axpress_only_args(
+            "window", false, "right", false, 1, false, false, false, false, true, "click"
+        )
+        .is_err());
+        assert!(validate_axpress_only_args(
+            "window", false, "left", true, 1, false, false, false, false, true, "click"
+        )
+        .is_err());
+        assert!(validate_axpress_only_args(
+            "window", false, "left", false, 2, false, false, false, false, true, "click"
+        )
+        .is_err());
+        assert!(validate_axpress_only_args(
+            "window", false, "left", false, 1, true, false, false, false, true, "click"
+        )
+        .is_err());
+        assert!(validate_axpress_only_args(
+            "window", false, "left", false, 1, false, false, false, false, false, "click"
+        )
+        .is_err());
+        assert!(validate_axpress_only_args(
+            "window",
+            false,
+            "left",
+            false,
+            1,
+            false,
+            false,
+            false,
+            false,
+            true,
+            "show_menu"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn axpress_only_suppresses_cursor_overlay() {
+        assert!(!should_emit_cursor_overlay(true));
+        assert!(should_emit_cursor_overlay(false));
+    }
+
+    #[tokio::test]
+    async fn axpress_only_refuses_desktop_scope_and_single_coordinates_before_routing() {
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = ClickTool::new(state);
+        for args in [
+            serde_json::json!({ "scope": "desktop", "x": 100, "y": 100, "axpress_only": true }),
+            serde_json::json!({ "pid": 1, "element_token": "tok", "x": 10, "axpress_only": true }),
+            serde_json::json!({ "pid": 1, "element_token": "tok", "y": 20, "axpress_only": true }),
+            serde_json::json!({ "pid": 1, "element_token": "tok", "delivery_mode": "foreground", "axpress_only": true }),
+            serde_json::json!({ "pid": 1, "axpress_only": true }),
+        ] {
+            let mut fast_path = None;
+            let result = tool.invoke_guarded(args.clone(), &mut fast_path).await;
+            let structured = result
+                .structured_content
+                .expect("axpress_only refusal carries structured content");
+            assert_eq!(
+                structured["refusal"]["code"], "axpress_only_ineligible",
+                "expected axpress_only_ineligible for {args}, got {structured}"
+            );
+        }
+    }
+
+    #[test]
+    fn axpress_only_target_allows_only_native_axbutton_with_axpress() {
+        let press_only = vec!["AXPress".to_owned()];
+        let window_ancestor = vec!["AXGroup".to_owned(), "AXWindow".to_owned()];
+        assert!(
+            validate_axpress_only_target("AXPress", "AXButton", &press_only, &window_ancestor)
+                .is_ok()
+        );
+
+        // Incomplete or unreadable ancestor chains fail closed.
+        assert!(validate_axpress_only_target("AXPress", "AXButton", &press_only, &[]).is_err());
+        assert!(validate_axpress_only_target(
+            "AXPress",
+            "AXButton",
+            &press_only,
+            &["AXGroup".to_owned()]
+        )
+        .is_err());
+        assert!(validate_axpress_only_target(
+            "AXPress",
+            "AXButton",
+            &press_only,
+            &[String::new(), "AXWindow".to_owned()]
+        )
+        .is_err());
+
+        assert!(validate_axpress_only_target(
+            "AXShowMenu",
+            "AXButton",
+            &press_only,
+            &window_ancestor
+        )
+        .is_err());
+        assert!(validate_axpress_only_target(
+            "AXPress",
+            "AXTextField",
+            &press_only,
+            &window_ancestor
+        )
+        .is_err());
+        assert!(
+            validate_axpress_only_target("AXPress", "AXButton", &[], &window_ancestor).is_err()
+        );
+        let with_menu = vec!["AXPress".to_owned(), "AXShowMenu".to_owned()];
+        assert!(
+            validate_axpress_only_target("AXPress", "AXButton", &with_menu, &window_ancestor)
+                .is_err()
+        );
+        for bad in [
+            "AXWebArea",
+            "AXMenu",
+            "AXPopUpButton",
+            "AXComboBox",
+            "AXRow",
+            "AXCell",
+            "AXListItem",
+            "AXImage",
+        ] {
+            let ancestors = vec![bad.to_owned(), "AXWindow".to_owned()];
+            assert!(
+                validate_axpress_only_target("AXPress", "AXButton", &press_only, &ancestors)
+                    .is_err(),
+                "expected refusal for ancestor {bad}"
+            );
+        }
     }
 }

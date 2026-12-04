@@ -16,10 +16,9 @@ import { CheckIcon, XIcon } from "lucide-react";
 
 import type { LiveChild, SpaceOs, ThreadItem } from "@/bridge";
 import { OsIcon } from "@/components/os-icon";
+import { useT } from "@/i18n";
 
 import { WorkingFor, elapsedText } from "./live-row";
-
-const stepsText = (n: number) => (n === 1 ? "1 step" : `${n} steps`);
 
 /** The state's mark: a pulsing dot while it runs, a check when done, a cross when it failed. */
 export function ChildMark({ state }: { state: "running" | "done" | "failed" }) {
@@ -28,22 +27,23 @@ export function ChildMark({ state }: { state: "running" | "done" | "failed" }) {
   return <span aria-hidden className="live-dot size-1.5 rounded-full bg-brand" />;
 }
 
-const STATE_WORD = { running: "Running", done: "Done", failed: "Failed" } as const;
-
 /** One subagent, from its folded notes. */
 export function SubagentRow({ item }: { item: Extract<ThreadItem, { type: "subagent" }> }) {
+  const t = useT();
   const { sub } = item;
-  const took = sub.startedMs != null && sub.endedMs != null ? elapsedText(sub.endedMs - sub.startedMs) : null;
+  const took = sub.startedMs != null && sub.endedMs != null ? elapsedText(sub.endedMs - sub.startedMs, t) : null;
+  const stateWord =
+    sub.state === "running" ? t("thread.child.state_running") : sub.state === "done" ? t("thread.child.state_done") : t("thread.child.state_failed");
   const facts = (
     <span className="flex flex-wrap items-center gap-x-3 text-[12px] text-muted-foreground">
       {sub.state === "running" && sub.startedMs != null ? (
         <span data-subagent-state={sub.state}>
-          <WorkingFor label="Running" sinceMs={sub.startedMs} />
+          <WorkingFor label={t("thread.child.state_running")} sinceMs={sub.startedMs} />
         </span>
       ) : (
-        <span data-subagent-state={sub.state}>{STATE_WORD[sub.state]}</span>
+        <span data-subagent-state={sub.state}>{stateWord}</span>
       )}
-      {sub.steps > 0 ? <span>{stepsText(sub.steps)}</span> : null}
+      {sub.steps > 0 ? <span>{t("thread.child.steps", { count: sub.steps })}</span> : null}
       {took ? <span className="tabular-nums">{took}</span> : null}
     </span>
   );
@@ -86,26 +86,25 @@ export function childPageId(space: { space: string; key?: string; state?: string
 }
 
 export function ChildSpaceRow({ item }: { item: Extract<ThreadItem, { type: "child_space" }> }) {
+  const t = useT();
   const { space } = item;
   const state = space.state ?? "ready";
   const mark = state === "creating" ? "running" : state === "failed" ? "failed" : "done";
-  const took = space.startedMs != null && space.endedMs != null ? elapsedText(space.endedMs - space.startedMs) : null;
+  const took = space.startedMs != null && space.endedMs != null ? elapsedText(space.endedMs - space.startedMs, t) : null;
+  const phase = space.phase || t("thread.child.starting");
   const facts =
     state === "creating" ? (
       <span className="flex flex-wrap items-center gap-x-3 text-[12px] text-muted-foreground">
-        <span data-child-space-phase>
-          {space.phase || "Starting"}
-          {space.percent != null ? `, ${space.percent}%` : ""}
-        </span>
+        <span data-child-space-phase>{space.percent != null ? t("thread.child.phase_percent", { phase, percent: space.percent }) : phase}</span>
         {space.startedMs != null ? <WorkingFor label="" sinceMs={space.startedMs} /> : null}
       </span>
     ) : state === "failed" ? (
       <span data-child-space-phase className="block text-[12px] text-muted-foreground">
-        Couldn't make it: {space.error || "something went wrong"}
+        {t("thread.child.create_failed", { error: space.error || t("thread.child.something_went_wrong") })}
       </span>
     ) : (
       <span data-child-space-phase className="block text-[12px] text-muted-foreground">
-        Ready{took ? ` in ${took}` : ""}
+        {took ? t("thread.child.ready_in", { elapsed: took }) : t("thread.child.ready")}
       </span>
     );
   return (
@@ -114,7 +113,7 @@ export function ChildSpaceRow({ item }: { item: Extract<ThreadItem, { type: "chi
         to="/spaces/$spaceId"
         params={{ spaceId: childPageId(space) }}
         className="flex min-w-0 items-start gap-2.5 rounded-lg hover:bg-muted/40"
-        aria-label={`Open ${space.name}`}
+        aria-label={t("thread.child.open_space", { name: space.name })}
       >
         <span className="mt-[5px] flex size-3.5 shrink-0 items-center justify-center">
           <ChildMark state={mark} />
@@ -133,29 +132,33 @@ export function ChildSpaceRow({ item }: { item: Extract<ThreadItem, { type: "chi
 
 /** The subagents an agent has running now, under its working line. */
 export function LiveChildren({ children }: { children: readonly LiveChild[] }) {
+  const t = useT();
   if (!children.length) return null;
   return (
     <ul data-live-children="" className="mt-1 ml-10 space-y-0.5">
-      {children.map((c) => (
-        <li key={c.id} data-live-child={c.id} className="flex min-w-0 items-start gap-2.5">
-          <span className="mt-[5px] flex size-3.5 shrink-0 items-center justify-center">
-            <ChildMark state="running" />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-[13px]">{c.title}</span>
-            <span className="block truncate text-[12px] text-muted-foreground">
-              {c.step ?? "Starting"}
-              {c.steps > 0 ? `, ${stepsText(c.steps)}` : ""}
-              {c.sinceMs ? (
-                <>
-                  {", "}
-                  <WorkingFor label="Running" sinceMs={c.sinceMs} />
-                </>
-              ) : null}
+      {children.map((c) => {
+        const step = c.step ?? t("thread.child.starting");
+        const prefix = c.steps > 0 ? t("thread.child.step_with_count", { step, steps: t("thread.child.steps", { count: c.steps }) }) : step;
+        return (
+          <li key={c.id} data-live-child={c.id} className="flex min-w-0 items-start gap-2.5">
+            <span className="mt-[5px] flex size-3.5 shrink-0 items-center justify-center">
+              <ChildMark state="running" />
             </span>
-          </span>
-        </li>
-      ))}
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[13px]">{c.title}</span>
+              <span className="block truncate text-[12px] text-muted-foreground">
+                {prefix}
+                {c.sinceMs ? (
+                  <>
+                    {t("thread.child.comma_sep")}
+                    <WorkingFor label={t("thread.child.state_running")} sinceMs={c.sinceMs} />
+                  </>
+                ) : null}
+              </span>
+            </span>
+          </li>
+        );
+      })}
     </ul>
   );
 }

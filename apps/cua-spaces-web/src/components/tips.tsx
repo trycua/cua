@@ -37,6 +37,7 @@ import {
 } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { useChildren } from "@/components/children/use-children";
+import { useT } from "@/i18n";
 import { useHiddenSpaceIds } from "@/lib/prepare/store";
 import { realSpaces, spaceState } from "@/lib/spaces";
 import { cn } from "@/lib/utils";
@@ -245,6 +246,7 @@ export function PageTip({ place, space, onShare, className }: { place: "spaces" 
 /** The sidebar's tip, where "Get started" was: a tip that belongs to no
  * page, only while no page shows one. */
 export function SidebarTip() {
+  const t = useT();
   const tip = useTip("sidebar");
   const { send } = useTips();
   if (!tip) return null;
@@ -271,7 +273,12 @@ export function SidebarTip() {
             {tip.code}
           </code>
           {tip.action.value ? (
-            <CopyButton iconOnly text={tip.action.value} label={tip.action.label || "Copy"} doneLabel={tip.action.doneLabel ?? "Copied"} />
+            <CopyButton
+              iconOnly
+              text={tip.action.value}
+              label={tip.action.label || t("common.tips.copy")}
+              doneLabel={tip.action.doneLabel ?? t("common.tips.copied")}
+            />
           ) : null}
         </div>
       ) : null}

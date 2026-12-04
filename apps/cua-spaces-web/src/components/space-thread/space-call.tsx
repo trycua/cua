@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Minimize2Icon } from "lucide-react";
 
 import { Tooltip } from "@/components/ui/tooltip";
+import { useT } from "@/i18n";
 import { isMacPlatform } from "@/lib/utils";
 
 import { markAsked, usePreparedQueue, usePrepare } from "@/lib/prepare/store";
@@ -42,7 +43,6 @@ import { panelFacts } from "./rail";
 import { useAutoOpenFirstStream } from "./auto-open-stream";
 import { hasStreamChoice, useStreamHidden, type SpaceLayout } from "./layout-mode";
 import { MiniPlayer } from "./mini-player";
-import { GUEST_COMPOSER } from "./rights";
 import { buildRoster } from "./roster";
 import { dismissWakeNote, OnlyYou, useSummon, useWakeNotes, WakeNoteView } from "./summon";
 import { ProfileScopeProvider } from "./profile-card";
@@ -51,9 +51,6 @@ import { ThreadView } from "./thread-view";
 
 /** This Mac's own desktop (`this-mac-desktop.tsx`): its agents use the sign-in this Mac already has. */
 const THIS_MAC_SPACE = "this-mac";
-
-/** Why `@everyone` is off for someone who can't give tasks. */
-const EVERYONE_REASON = "Only people who can give tasks can message everyone";
 
 /**
  * A Space as a call (the call storyboard): the header, the desktop on top
@@ -87,7 +84,7 @@ export function SpaceCall({
   onLayout,
   smallStage,
   aspect = 16 / 10,
-  stageLabel = "Desktop",
+  stageLabel,
   creating = false,
 }: {
   /** Call mode (the desktop is the main area) or thread mode (the thread is, and the desktop shrinks). */
@@ -137,6 +134,8 @@ export function SpaceCall({
   /** The Space is still being made: the composer queues, nothing joins yet (`thread` is `creatingThread`). */
   creating?: boolean;
 }) {
+  const t = useT();
+  const resolvedStageLabel = stageLabel ?? t("thread.members.desktop");
   const { core, data } = useBridge();
   const [folded, setFolded] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -157,8 +156,9 @@ export function SpaceCall({
         role: thread.role,
         owner,
         harnessName: (h) => harnessName(core, h),
+        t,
       }),
-    [thread.members, thread.shares, thread.entries, thread.me, thread.role, identity, owner, core],
+    [thread.members, thread.shares, thread.entries, thread.me, thread.role, identity, owner, core, t],
   );
   // Anyone who can post can add an agent; a guest only reads.
   const canAdd = !creating && thread.status === "ready" && thread.role !== "guest";
@@ -252,18 +252,20 @@ export function SpaceCall({
   const inSpace = useMemo(() => roster.agents.map((a) => a.handle.toLowerCase()), [roster.agents]);
   const mayTask = thread.role !== "guest" && roster.agents.some((a) => a.youCan.task);
   const everyoneOffered = !creating && roster.agents.length > 1;
+  const everyoneLabel = t("thread.call.everyone");
+  const everyoneDetail = mayTask ? t("thread.call.everyone_detail") : t("thread.call.everyone_disabled_reason");
   const candidates = useMemo<MentionCandidate[]>(() => {
     if (!everyoneOffered) return summon.candidates;
     const all: MentionCandidate = {
       handle: EVERYONE,
-      label: "Everyone",
+      label: everyoneLabel,
       kind: "agent",
-      detail: mayTask ? "All agents you can give tasks" : EVERYONE_REASON,
+      detail: everyoneDetail,
       disabled: !mayTask,
     };
     const lastAgent = summon.candidates.map((c) => c.kind).lastIndexOf("agent");
     return [...summon.candidates.slice(0, lastAgent + 1), all, ...summon.candidates.slice(lastAgent + 1)];
-  }, [summon.candidates, everyoneOffered, mayTask]);
+  }, [summon.candidates, everyoneOffered, mayTask, everyoneLabel, everyoneDetail]);
   const known = useMemo(
     () => (everyoneOffered && mayTask ? new Set([...summon.handles, EVERYONE]) : summon.handles),
     [summon.handles, everyoneOffered, mayTask],
@@ -276,12 +278,15 @@ export function SpaceCall({
     () => defaultAddressee({ agents: inSpace, canEveryone: everyoneOffered && mayTask, state: address }),
     [inSpace, everyoneOffered, mayTask, address],
   );
-  const nameOf = (h: string) => (h === EVERYONE ? "Everyone" : (roster.agents.find((a) => a.handle.toLowerCase() === h)?.label ?? h));
+  const nameOf = (h: string) => (h === EVERYONE ? everyoneLabel : (roster.agents.find((a) => a.handle.toLowerCase() === h)?.label ?? h));
   const problemOf = (h: string): string | null => {
     const a = roster.agents.find((x) => x.handle.toLowerCase() === h);
     if (!a) return null;
-    if (a.status === "failed") return a.failure?.class === "needs_connect" ? `${a.label} needs to be connected` : `${a.label} couldn't start`;
-    if (a.identity?.state === "pending") return `${a.label} isn't connected yet`;
+    if (a.status === "failed")
+      return a.failure?.class === "needs_connect"
+        ? t("thread.call.agent_needs_connect", { name: a.label })
+        : t("thread.call.agent_couldnt_start", { name: a.label });
+    if (a.identity?.state === "pending") return t("thread.call.agent_not_connected_yet", { name: a.label });
     return null;
   };
   // Reply on an agent's message: its @handle goes in the box; the message is posted as a reply to it.
@@ -327,7 +332,7 @@ export function SpaceCall({
     // The first time a message is addressed for you, say so quietly.
     const told = address.told || r.auto;
     setAddress(spaceId, { ...r.next, told });
-    if (r.auto && !address.told) toast(`Sending to ${r.addressee.handles.map(nameOf).join(" and ")}`);
+    if (r.auto && !address.told) toast(t("thread.call.sending_to", { names: r.addressee.handles.map(nameOf).join(t("thread.call.and_sep")) }));
   };
   const harnessOf = (handle: string) =>
     roster.agents.find((a) => a.name === handle)?.harness ?? summon.candidates.find((c) => c.handle === handle)?.harness ?? "";
@@ -336,7 +341,9 @@ export function SpaceCall({
     if (!data) return;
     data
       .call("volume.reveal", { path: a.path })
-      .catch((e: unknown) => toast(`Couldn't show ${a.name}`, { description: e instanceof Error ? e.message : String(e), type: "error" }));
+      .catch((e: unknown) =>
+        toast(t("thread.call.show_attachment_failed", { name: a.name }), { description: e instanceof Error ? e.message : String(e), type: "error" }),
+      );
   };
   const threadView = (endInset: number) => (
     <ThreadView
@@ -361,9 +368,7 @@ export function SpaceCall({
       empty={
         thread.status === "loading" ? null : (
           <p className="text-[13px] text-muted-foreground" data-thread-empty="">
-            {thread.error
-              ? `Couldn't read the thread: ${thread.error}`
-              : `Nothing here yet. Write to everyone in ${spaceName}, or @mention an agent to give it a task.`}
+            {thread.error ? t("thread.call.read_error", { error: thread.error }) : t("thread.call.empty", { space: spaceName })}
           </p>
         )
       }
@@ -371,10 +376,14 @@ export function SpaceCall({
   );
   const composer = (
     <>
-      {thread.error && thread.items.length ? <p className="px-6 pb-1 text-xs text-muted-foreground">Reconnecting to the thread…</p> : null}
+      {thread.error && thread.items.length ? <p className="px-6 pb-1 text-xs text-muted-foreground">{t("thread.call.reconnecting")}</p> : null}
       <div className="px-5 pb-4">
         <Composer
-          placeholder={!creating && addressee.handles.length ? `Message ${addressee.handles.map(nameOf).join(" and ")}` : `Message ${spaceName}`}
+          placeholder={
+            !creating && addressee.handles.length
+              ? t("thread.call.message_target", { target: addressee.handles.map(nameOf).join(t("thread.call.and_sep")) })
+              : t("thread.call.message_target", { target: spaceName })
+          }
           candidates={candidates}
           handles={known}
           agentHarness={harnessOf}
@@ -386,7 +395,7 @@ export function SpaceCall({
           }
           onSend={(text) => (creating ? thread.post(text).then(() => undefined) : (markAsked(spaceId), sendResolved(text)))}
           disabled={thread.status !== "ready"}
-          disabledReason={thread.role === "guest" ? GUEST_COMPOSER : null}
+          disabledReason={thread.role === "guest" ? t("thread.rights.guest_composer") : null}
         />
       </div>
     </>
@@ -404,7 +413,7 @@ export function SpaceCall({
               <div className="relative flex min-h-0 flex-1 flex-col">
                 {threadView(reserve)}
                 {streamHidden ? null : (
-                  <MiniPlayer spaceId={spaceId} label={stageLabel} aspect={aspect} onExpand={() => onLayout?.("call")} onReserve={setReserve}>
+                  <MiniPlayer spaceId={spaceId} label={resolvedStageLabel} aspect={aspect} onExpand={() => onLayout?.("call")} onReserve={setReserve}>
                     {smallStage}
                   </MiniPlayer>
                 )}
@@ -421,10 +430,10 @@ export function SpaceCall({
             <CallSplit
               leading={
                 onLayout && smallStage ? (
-                  <Tooltip content={`Thread view (${isMacPlatform() ? "⌘⇧T" : "Ctrl+Shift+T"})`}>
+                  <Tooltip content={t("thread.call.thread_view_shortcut", { shortcut: isMacPlatform() ? "⌘⇧T" : "Ctrl+Shift+T" })}>
                     <button
                       type="button"
-                      aria-label="Thread view"
+                      aria-label={t("thread.call.thread_view")}
                       data-layout-toggle="thread"
                       onClick={() => onLayout("thread")}
                       className="inline-flex size-5 cursor-default items-center justify-center rounded-lg text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
@@ -492,7 +501,7 @@ export function SpaceCall({
               <DialogTitle className="text-[13px] font-semibold">{spaceName}</DialogTitle>
               <button
                 type="button"
-                aria-label="Close"
+                aria-label={t("thread.call.close")}
                 data-call-more-close=""
                 onClick={() => setMoreOpen(false)}
                 className="inline-flex size-7 cursor-default items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"

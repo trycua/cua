@@ -5,6 +5,7 @@ import { Maximize2Icon } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 
 import { Tooltip } from "@/components/ui/tooltip";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 export type Corner = "tl" | "tr" | "bl" | "br";
@@ -84,6 +85,7 @@ export function MiniPlayer({
   /** Room to keep clear at the thread's end (px; 0 at the top corners). */
   onReserve?: (px: number) => void;
 }) {
+  const t = useT();
   const area = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [place, setPlace] = useState<Placement>(() => saved(spaceId));
@@ -168,7 +170,7 @@ export function MiniPlayer({
         <div
           role="button"
           tabIndex={0}
-          aria-label={`${label}: click to go back to the call view, drag to move`}
+          aria-label={t("thread.mini_player.surface_label", { label })}
           onPointerDown={onDown}
           onPointerMove={onMove}
           onPointerUp={onUp}
@@ -183,7 +185,7 @@ export function MiniPlayer({
         <div className={cn("relative flex h-7 shrink-0 items-center justify-between px-2 text-xs text-muted-foreground", inward > 0 && "flex-row-reverse")}>
           <button
             type="button"
-            aria-label="Resize"
+            aria-label={t("thread.mini_player.resize")}
             data-mini-player-grip=""
             onPointerDown={onGripDown}
             onPointerMove={onGripMove}
@@ -198,10 +200,10 @@ export function MiniPlayer({
           <span data-mini-player-label="" className="pointer-events-none absolute inset-x-8 truncate text-center">
             {label}
           </span>
-          <Tooltip content="Call view">
+          <Tooltip content={t("thread.mini_player.call_view")}>
             <button
               type="button"
-              aria-label="Call view"
+              aria-label={t("thread.mini_player.call_view")}
               data-mini-player-expand=""
               onPointerDown={(e) => e.stopPropagation()}
               onClick={onExpand}

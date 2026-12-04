@@ -7,6 +7,7 @@ import { useCiRunners } from "@/bridge";
 import { EmptyState, Page, PageHeader } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { GroupedRow, GroupedSection } from "@/components/ui/grouped";
+import { useT } from "@/i18n";
 import { Autopilot } from "./autopilot";
 import { ConnectSheet } from "./connect-sheet";
 import { Help } from "./help";
@@ -23,15 +24,16 @@ import { StatsLine } from "./stats-line";
  * says (`ciRunners.view`).
  */
 export function CiPage() {
+  const t = useT();
   const ci = useCiRunners();
   const { view } = ci;
 
   if (ci.unsupported || ci.noCore) {
     return (
       <Page className="max-w-3xl">
-        <PageHeader title="CI Runners" />
-        <EmptyState icon={<ServerIcon />} title="Not available here">
-          This window can't reach Cua CI. Open it from the Cua Spaces app.
+        <PageHeader title={t("ci.page.title")} />
+        <EmptyState icon={<ServerIcon />} title={t("ci.unavailable.title")}>
+          {t("ci.unavailable.body")}
         </EmptyState>
       </Page>
     );
@@ -39,9 +41,9 @@ export function CiPage() {
   if (!view) {
     return (
       <Page className="max-w-3xl">
-        <PageHeader title="CI Runners" />
+        <PageHeader title={t("ci.page.title")} />
         {ci.error ? (
-          <EmptyState icon={<ServerIcon />} title="Could not read CI Runners">
+          <EmptyState icon={<ServerIcon />} title={t("ci.error.read_title")}>
             {ci.error}
           </EmptyState>
         ) : (

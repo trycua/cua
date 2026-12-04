@@ -6,6 +6,7 @@ import { PictureInPicture2Icon, SearchIcon } from "lucide-react";
 import type { SpaceOs, StreamRow, StreamSection as StreamSectionView } from "@/bridge";
 import { OsIcon } from "@/components/os-icon";
 import { Tooltip } from "@/components/ui/tooltip";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 /** The core's OS mark ids (`os-ubuntu`, `os-macos`, ..., `computer` for an
@@ -39,6 +40,7 @@ export function StreamSection({
   /** The host can't list windows: no loading or empty line. */
   hideStatus?: boolean;
 }) {
+  const t = useT();
   return (
     <section data-section="stream" className="mb-7">
       <div className="mb-2 flex items-center justify-between gap-3 px-1">
@@ -49,8 +51,8 @@ export function StreamSection({
             data-stream-filter
             value={query}
             onChange={(e) => onQuery(e.target.value)}
-            placeholder="Filter windows"
-            aria-label="Filter windows"
+            placeholder={t("space_detail.stream.filter_windows")}
+            aria-label={t("space_detail.stream.filter_windows")}
             className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-muted-foreground"
           />
         </label>

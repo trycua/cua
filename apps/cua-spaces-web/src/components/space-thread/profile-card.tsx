@@ -19,12 +19,13 @@ import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { toast } from "@/components/ui/toast";
 import { useConnectors } from "@/hooks/use-connectors";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import { AgentTile, PersonDot } from "./avatar";
 import { holdersName, identityKey, joinedHow, reportedHarness } from "./identity";
 import { RightsEditor } from "./members-panel";
-import { canEditRights, RIGHT_ROWS, rightsAreDefault } from "./rights";
+import { canEditRights, rightRows, rightsAreDefault } from "./rights";
 import { personLabel, type Roster, type RosterAgent, type RosterPerson } from "./roster";
 
 /** What a Space's cards read: who it's shared with, your role, its agents, and what you may change. */
@@ -99,6 +100,7 @@ const Line = ({ children, muted, data }: { children: ReactNode; muted?: boolean;
 /* ---- People ------------------------------------------------------------------ */
 
 export function PersonCard({ person, onDone }: { person: RosterPerson; onDone?: () => void }) {
+  const t = useT();
   const { core, data } = useBridge();
   const scope = useProfileScope();
   const share = scope?.shares.find((s) => !s.who.startsWith("team:") && personLabel(s.who).toLowerCase() === person.label.toLowerCase());
@@ -150,7 +152,9 @@ export function PersonCard({ person, onDone }: { person: RosterPerson; onDone?: 
                 className="text-destructive hover:text-destructive"
                 disabled={busy}
                 data-card-remove=""
-                onClick={() => act(() => data.call("sharing.unshare", { spaceId: scope.spaceId, who: share.who }), `Couldn't remove ${v.name}`)}
+                onClick={() =>
+                  act(() => data.call("sharing.unshare", { spaceId: scope.spaceId, who: share.who }), t("thread.profile.remove_failed", { name: v.name }))
+                }
               >
                 {v.removeLabel}
               </Button>
@@ -161,7 +165,7 @@ export function PersonCard({ person, onDone }: { person: RosterPerson; onDone?: 
     >
       {v.access ? (
         <div className="flex min-h-7 items-center justify-between gap-3" data-card-access="">
-          <span className="text-muted-foreground">Access</span>
+          <span className="text-muted-foreground">{t("thread.profile.access")}</span>
           {v.changeAccessLabel && share && scope && data ? (
             <Select<string>
               aria-label={v.changeAccessLabel}
@@ -169,7 +173,10 @@ export function PersonCard({ person, onDone }: { person: RosterPerson; onDone?: 
               disabled={busy}
               options={v.accessChoices}
               onValueChange={(role) =>
-                act(() => data.call("sharing.share", { spaceId: scope.spaceId, who: share.who, role }), `Couldn't change ${v.name}'s access`)
+                act(
+                  () => data.call("sharing.share", { spaceId: scope.spaceId, who: share.who, role }),
+                  t("thread.profile.change_access_failed", { name: v.name }),
+                )
               }
               className="h-7 min-w-0 border-0 bg-muted px-2 text-[12.5px] shadow-none dark:bg-muted"
             />
@@ -204,6 +211,7 @@ export function AgentCard({
   onRemove?: () => Promise<void>;
   onDone?: () => void;
 }) {
+  const t = useT();
   const { core } = useBridge();
   const scope = useProfileScope();
   const c = useConnectors();
@@ -219,6 +227,12 @@ export function AgentCard({
   const canEdit = Boolean(agent && scope?.onSetRights && canEditRights(scope.role, mine));
   const rightsDefault = agent ? rightsAreDefault(agent.rights) : false;
   const harness = reportedHarness(i);
+  const rightWords: Record<string, string> = {
+    task: t("thread.profile.right_task"),
+    control: t("thread.profile.right_control"),
+    approve: t("thread.profile.right_approve"),
+  };
+  const rightLabels = new Set(Object.values(rightWords));
   const v = agentCard(core, {
     displayName: i.displayName,
     handle: i.handle,
@@ -235,8 +249,8 @@ export function AgentCard({
     joinedAtMs: i.joined.atMs,
     nowMs: Date.now(),
     rights: agent
-      ? RIGHT_ROWS.map(({ right, label }) => ({
-          label: RIGHT_WORDS[right] ?? label,
+      ? rightRows(t).map(({ right, label }) => ({
+          label: rightWords[right] ?? label,
           holders: holdersName(agent.rights[right], i, roster),
         }))
       : [],
@@ -254,7 +268,7 @@ export function AgentCard({
       () => (setBusy(false), onDone?.()),
       (e: unknown) => (
         setBusy(false),
-        toast(`Couldn't remove ${v.name}`, {
+        toast(t("thread.profile.remove_failed", { name: v.name }), {
           description: e instanceof Error ? e.message : String(e),
           type: "error",
         })
@@ -308,7 +322,7 @@ export function AgentCard({
           <span className="flex-1" />
           {v.removeLabel ? (
             <Button size="sm" variant="ghost" className="text-destructive hover:text-destructive" disabled={busy} data-remove-agent={i.handle} onClick={remove}>
-              {busy ? "Removing…" : v.removeLabel}
+              {busy ? t("thread.profile.removing") : v.removeLabel}
             </Button>
           ) : null}
         </>
@@ -353,7 +367,7 @@ export function AgentCard({
               </div>
             ) : null}
             {v.details
-              .filter((d) => !(canEdit && RIGHT_LABELS.has(d.label)))
+              .filter((d) => !(canEdit && rightLabels.has(d.label)))
               .map((d) => (
                 <div key={d.label} className="flex min-h-6 items-center justify-between gap-3 text-xs">
                   <dt className="shrink-0 text-muted-foreground">{d.label}</dt>
@@ -386,7 +400,7 @@ export function AgentCard({
               <RightsEditor
                 agent={agent}
                 onSetRights={scope.onSetRights}
-                labels={RIGHT_WORDS}
+                labels={rightWords}
                 people={roster.people.filter((p) => !p.id.startsWith("share:"))}
               />
             ) : null}
@@ -401,7 +415,7 @@ export function AgentCard({
                 void navigate({ to: "/agents", search: { agent: identityKey(i) } });
               }}
             >
-              Activity
+              {t("thread.profile.activity")}
             </Button>
           </dl>
         ) : null}
@@ -410,20 +424,13 @@ export function AgentCard({
   );
 }
 
-/** The rights, in the plain words the card's Details uses. */
-const RIGHT_WORDS: Record<string, string> = {
-  task: "Can give it tasks",
-  control: "Can stop it",
-  approve: "Can approve its steps",
-};
-const RIGHT_LABELS = new Set(Object.values(RIGHT_WORDS));
-
 function IdCopy({ value }: { value: string }) {
+  const t = useT();
   const [done, setDone] = useState(false);
   return (
     <button
       type="button"
-      aria-label={done ? "Copied" : `Copy ${value}`}
+      aria-label={done ? t("thread.profile.copied") : t("thread.profile.copy_value", { value })}
       data-card-id-copy=""
       onClick={() => {
         void navigator.clipboard?.writeText(value.replace(/^@/, "")).catch(() => undefined);

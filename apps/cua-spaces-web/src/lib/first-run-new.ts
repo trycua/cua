@@ -34,6 +34,7 @@
 
 import type { Machine, SignInPhase } from "@/bridge";
 import type { ConnectPart, ConnectResult } from "@/bridge/contracts/agents";
+import { t } from "@/i18n";
 
 /**
  * `next`: an older run's last screen, saved before the rest moved to Home; such a run finishes on Home. `where`: an
@@ -58,10 +59,34 @@ export interface RunStep {
  * sign-in screen is the wait after its button, and an older run saved on the removed `where` step counts as it too.
  */
 export const RUN_STEPS: readonly RunStep[] = [
-  { id: "computer", screens: ["welcome", "signin", "where"], name: "Add this computer" },
-  { id: "permissions", screens: ["permissions"], name: "Let Cua Spaces use apps" },
-  { id: "agents", screens: ["agent"], name: "Which agents do you use?" },
-  { id: "ready", screens: ["ready"], name: "Try your first job" },
+  {
+    id: "computer",
+    screens: ["welcome", "signin", "where"],
+    get name() {
+      return t("onboarding.steps.computer");
+    },
+  },
+  {
+    id: "permissions",
+    screens: ["permissions"],
+    get name() {
+      return t("onboarding.steps.permissions");
+    },
+  },
+  {
+    id: "agents",
+    screens: ["agent"],
+    get name() {
+      return t("onboarding.steps.agents");
+    },
+  },
+  {
+    id: "ready",
+    screens: ["ready"],
+    get name() {
+      return t("onboarding.steps.ready");
+    },
+  },
 ];
 
 /**
@@ -114,13 +139,18 @@ export interface NewRunSaved {
 export const NEW_RUN_EMPTY: NewRunSaved = { screen: "welcome", agent: null };
 
 /** "this Mac", "this PC", "this computer" (the app's THIS_MACHINE). */
-export function placeName(os: string): string {
-  return os === "macos" ? "this Mac" : os === "windows" ? "this PC" : "this computer";
+export function placeName(os: string, translate: typeof t = t): string {
+  return os === "macos" ? translate("onboarding.place.mac") : os === "windows" ? translate("onboarding.place.pc") : translate("onboarding.place.computer");
+}
+
+function placeTitle(os: string): string {
+  return os === "macos" ? t("onboarding.place.mac_title") : os === "windows" ? t("onboarding.place.pc_title") : t("onboarding.place.computer_title");
 }
 
 /** "Mac mini", "Mac mini and Build server", "Mac mini, Gaming PC and Build server". */
 export function listNames(names: string[]): string {
-  return names.length < 2 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  if (names.length < 2) return names[0] ?? "";
+  return t("onboarding.list.and", { list: names.slice(0, -1).join(t("onboarding.list.separator")), last: names[names.length - 1]! });
 }
 
 /* ---- 1 ---------------------------------------------------------------------------------- */
@@ -161,13 +191,21 @@ export function welcomeUsage(
   };
 }
 
-export const WELCOME = {
-  title: "Combine all your computers into one supercomputer.",
+export const WELCOME: { readonly title: string; readonly line: string; readonly primary: string; readonly skip: string } = {
+  get title() {
+    return t("onboarding.welcome.title");
+  },
   // The headline picked on 7 Nov 2026 (CUA-3753), then the one-liner and what to do here (CUA-3150).
-  line: "Your computers, shared by your team and its agents. Sign in on each one to use them all from here.",
-  primary: "Add this computer",
-  skip: "Skip for now",
-} as const;
+  get line() {
+    return t("onboarding.welcome.line");
+  },
+  get primary() {
+    return t("onboarding.welcome.primary");
+  },
+  get skip() {
+    return t("onboarding.welcome.skip");
+  },
+};
 
 /* ---- 1b --------------------------------------------------------------------------------- */
 
@@ -196,9 +234,9 @@ export function addingView(input: { os: string; state: "adding" | "failed"; erro
   if (input.state === "adding")
     return {
       state: "adding",
-      title: `Adding ${place} to your account`,
-      line: "You're signed in. This takes a few seconds.",
-      waiting: `Adding ${place}`,
+      title: t("onboarding.signin.adding_title", { place }),
+      line: t("onboarding.signin.adding_line"),
+      waiting: t("onboarding.signin.adding_waiting", { place }),
       code: null,
       tryAgainPrimary: false,
       tryAgain: null,
@@ -206,33 +244,33 @@ export function addingView(input: { os: string; state: "adding" | "failed"; erro
     };
   return {
     state: "add-failed",
-    title: `Couldn't add ${place} to your account`,
-    line: input.needsProof && input.error ? `Confirm it's you. ${input.error}` : (input.error ?? "Something went wrong. Try again."),
+    title: t("onboarding.signin.add_failed_title", { place }),
+    line:
+      input.needsProof && input.error
+        ? t("onboarding.signin.add_failed_proof", { error: input.error })
+        : (input.error ?? t("onboarding.signin.add_failed_default")),
     waiting: null,
     code: null,
     tryAgainPrimary: true,
-    tryAgain: "Try again",
-    useCode: input.needsProof ? "Use a code from another computer" : null,
+    tryAgain: t("onboarding.signin.try_again"),
+    useCode: input.needsProof ? t("onboarding.signin.use_code_other_computer") : null,
   };
 }
 
 /** Why a sign-in didn't finish, in the words of #6408 for a browser that never confirmed; the core's own line otherwise. */
 export function signInView(phase: SignInPhase, url: string | null): SignInView {
-  const base = { tryAgain: "Try again", useCode: "Use a code instead" as string | null };
+  const base = { tryAgain: t("onboarding.signin.try_again"), useCode: t("onboarding.signin.use_code_instead") as string | null };
   if (phase.kind === "failed") {
-    const line =
-      !phase.reason || phase.reason === "notConfirmed"
-        ? "The browser didn't confirm in time. Try again, or use a code if your browser is on another device."
-        : phase.message;
-    return { ...base, state: "failed", title: "Sign-in didn't finish", line, waiting: null, code: null, tryAgainPrimary: true };
+    const line = !phase.reason || phase.reason === "notConfirmed" ? t("onboarding.signin.failed_timeout") : phase.message;
+    return { ...base, state: "failed", title: t("onboarding.signin.failed_title"), line, waiting: null, code: null, tryAgainPrimary: true };
   }
   if (phase.kind === "waiting" && phase.userCode) {
     return {
       ...base,
       state: "code",
-      title: "Finish signing in in your browser",
-      line: "Enter this code on the sign-in page, on any device.",
-      waiting: "Waiting for the code",
+      title: t("onboarding.signin.title"),
+      line: t("onboarding.signin.code_line"),
+      waiting: t("onboarding.signin.code_waiting"),
       code: { code: phase.userCode, url },
       tryAgainPrimary: false,
       useCode: null,
@@ -241,9 +279,9 @@ export function signInView(phase: SignInPhase, url: string | null): SignInView {
   return {
     ...base,
     state: "waiting",
-    title: "Finish signing in in your browser",
-    line: "Create your account or sign in there. This window moves on when you're done.",
-    waiting: "Waiting for your browser",
+    title: t("onboarding.signin.title"),
+    line: t("onboarding.signin.waiting_line"),
+    waiting: t("onboarding.signin.waiting"),
     code: null,
     tryAgainPrimary: false,
   };
@@ -264,12 +302,54 @@ export function readyComputers(machines: readonly Pick<Machine, "name" | "online
 
 /** The coding agents the first run looks for, in this order, with who makes them. */
 export const CODING_AGENTS: { id: string; name: string; maker: string; command: string | null }[] = [
-  { id: "claude-code", name: "Claude Code", maker: "By Anthropic", command: "claude" },
-  { id: "codex", name: "Codex", maker: "By OpenAI", command: "codex" },
-  { id: "gemini-cli", name: "Gemini CLI", maker: "By Google", command: "gemini" },
-  { id: "opencode", name: "OpenCode", maker: "By SST", command: "opencode" },
-  { id: "goose", name: "Goose", maker: "By Block", command: "goose" },
-  { id: "hermes", name: "Hermes", maker: "By Nous Research", command: null },
+  {
+    id: "claude-code",
+    name: "Claude Code",
+    get maker() {
+      return t("onboarding.agents.maker", { maker: "Anthropic" });
+    },
+    command: "claude",
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    get maker() {
+      return t("onboarding.agents.maker", { maker: "OpenAI" });
+    },
+    command: "codex",
+  },
+  {
+    id: "gemini-cli",
+    name: "Gemini CLI",
+    get maker() {
+      return t("onboarding.agents.maker", { maker: "Google" });
+    },
+    command: "gemini",
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    get maker() {
+      return t("onboarding.agents.maker", { maker: "SST" });
+    },
+    command: "opencode",
+  },
+  {
+    id: "goose",
+    name: "Goose",
+    get maker() {
+      return t("onboarding.agents.maker", { maker: "Block" });
+    },
+    command: "goose",
+  },
+  {
+    id: "hermes",
+    name: "Hermes",
+    get maker() {
+      return t("onboarding.agents.maker", { maker: "Nous Research" });
+    },
+    command: null,
+  },
 ];
 
 export const agentInfo = (id: string) => CODING_AGENTS.find((a) => a.id === id) ?? { id, name: id, maker: "", command: null };
@@ -293,11 +373,13 @@ export interface AgentView {
 }
 
 /** Why setup asks for a coding agent at all, said in every state of screen 3. */
-export const NO_AI_OF_ITS_OWN = "Cua has no AI of its own.";
+export function noAiOfItsOwn(translate: typeof t = t): string {
+  return translate("onboarding.agents.no_ai");
+}
 
 /** "On this Mac", "On this Mac and Mac mini": this computer first, then the account's other computers that have it. */
 export function installedWhere(os: string, elsewhere: readonly string[] = []): string {
-  return `On ${listNames([placeName(os), ...elsewhere])}`;
+  return t("onboarding.agents.installed_where", { places: listNames([placeName(os), ...elsewhere]) });
 }
 
 /**
@@ -317,7 +399,7 @@ export function agentView(input: {
   if (input.found === null)
     return {
       state: "looking",
-      title: "Looking for your coding agents…",
+      title: t("onboarding.agents.looking_title"),
       line: "",
       agents: [],
       note: null,
@@ -330,13 +412,17 @@ export function agentView(input: {
   if (found.length === 0) {
     return {
       state: "none",
-      title: "Install a coding agent",
-      line: `${NO_AI_OF_ITS_OWN} We didn't find a coding agent on ${place}. Install Claude Code, then sign in to it once.`,
+      title: t("onboarding.agents.none_title"),
+      line: t("onboarding.agents.none_line", { place }),
       agents: [],
       note: null,
       continueEnabled: false,
-      later: "Install later",
-      install: { primary: "Install Claude Code", secondary: "Install Codex instead", note: "Opens claude.com. Come back when it's installed." },
+      later: t("onboarding.agents.install_later"),
+      install: {
+        primary: t("onboarding.agents.install_claude"),
+        secondary: t("onboarding.agents.install_codex"),
+        note: t("onboarding.agents.install_note"),
+      },
       error: null,
     };
   }
@@ -344,14 +430,14 @@ export function agentView(input: {
   const one = found.length === 1 ? found[0]! : null;
   return {
     state: "found",
-    title: "Which agents do you use?",
+    title: t("onboarding.agents.found_title"),
     line: one
-      ? `${NO_AI_OF_ITS_OWN} ${one.name} does the work, on your own plan.`
-      : `${NO_AI_OF_ITS_OWN} ${listNames(found.map((a) => a.name))} do the work, each on your own plan.`,
+      ? t("onboarding.agents.found_line_one", { agent: one.name })
+      : t("onboarding.agents.found_line_many", { agents: listNames(found.map((a) => a.name)) }),
     agents: found.map((a) => ({ id: a.id, name: a.name, where: installedWhere(input.os, input.elsewhere?.[a.id]), picked: !off.includes(a.id) })),
-    note: "You choose the agent each time you start a job. You can change this later in Settings.",
+    note: t("onboarding.agents.found_note"),
     continueEnabled: true,
-    later: "Choose later",
+    later: t("onboarding.agents.choose_later"),
     install: null,
     error: input.error,
   };
@@ -440,7 +526,7 @@ export function connectArgs(agent: string, part: ConnectPart): { agents: string[
 
 /** A row's state from what `agents.connect` answered for it; null: the answer has no such part (a host without it). */
 export function checklistFromResult(part: ConnectPart, result: ConnectResult | undefined): ChecklistState | null {
-  if (!result) return { status: "failed", where: null, line: "Cua Spaces didn't answer. Try again." };
+  if (!result) return { status: "failed", where: null, line: t("onboarding.checklist.no_answer") };
   const r = result.parts?.find((x) => x.part === part);
   if (r) {
     // Codex makes a sign-in for Cua with a code instead of sharing its own.
@@ -469,35 +555,39 @@ export interface ChecklistRowView {
   action: { id: "retry" | "allow" | "code" | "open"; label: string } | null;
 }
 
-const inBrackets = (where: string | null) => (where ? ` (${where})` : "");
-
 /** One row's words, from the part, the agent's name and where it stands. */
 export function checklistRowView(item: ChecklistItem, state: ChecklistState, os: string): ChecklistRowView {
   const name = item.agent ? agentInfo(item.agent).name : "";
   const place = placeName(os);
   const done = state.status === "done";
   const failed = state.status === "failed";
-  const retry = failed ? ({ id: "retry", label: "Retry" } as const) : null;
-  const why = failed ? (state.line ?? "Something went wrong.") : null;
+  const retry = failed ? ({ id: "retry", label: t("onboarding.checklist.retry") } as const) : null;
+  const why = failed ? (state.line ?? t("onboarding.checklist.failed_default")) : null;
   const base = { key: item.key, status: state.status };
   switch (item.part) {
-    case "this-computer": {
-      const Place = place.charAt(0).toUpperCase() + place.slice(1);
+    case "this-computer":
       return {
         ...base,
-        text: done ? `${Place} can run your agents' jobs` : failed ? `Couldn't set up ${place} to run jobs` : `Setting up ${place} to run your agents' jobs`,
-        sub: why ?? `Shares ${place}'s desktop with Cua so jobs can run on it. You can turn this off in Settings.`,
+        text: done
+          ? t("onboarding.checklist.this_computer_done", { place: placeTitle(os) })
+          : failed
+            ? t("onboarding.checklist.this_computer_failed", { place })
+            : t("onboarding.checklist.this_computer_setting_up", { place }),
+        sub: why ?? t("onboarding.checklist.this_computer_sub", { place }),
         action: retry,
       };
-    }
     case "mcp":
       return {
         ...base,
         text: done
-          ? `Added Cua's tools to ${name}${inBrackets(state.where)}`
+          ? state.where
+            ? t("onboarding.checklist.mcp_done_where", { agent: name, where: state.where })
+            : t("onboarding.checklist.mcp_done", { agent: name })
           : failed
-            ? `Couldn't add Cua's tools to ${name}`
-            : `Adding Cua's tools to ${name}${inBrackets(state.where)}`,
+            ? t("onboarding.checklist.mcp_failed", { agent: name })
+            : state.where
+              ? t("onboarding.checklist.mcp_running_where", { agent: name, where: state.where })
+              : t("onboarding.checklist.mcp_running", { agent: name }),
         sub: why,
         action: retry,
       };
@@ -505,10 +595,12 @@ export function checklistRowView(item: ChecklistItem, state: ChecklistState, os:
       return {
         ...base,
         text: done
-          ? `Installed Cua's skills for ${name}${inBrackets(state.where)}`
+          ? state.where
+            ? t("onboarding.checklist.skills_done_where", { agent: name, where: state.where })
+            : t("onboarding.checklist.skills_done", { agent: name })
           : failed
-            ? `Couldn't install Cua's skills for ${name}`
-            : `Installing Cua's skills for ${name}`,
+            ? t("onboarding.checklist.skills_failed", { agent: name })
+            : t("onboarding.checklist.skills_running", { agent: name }),
         sub: why,
         action: retry,
       };
@@ -516,38 +608,37 @@ export function checklistRowView(item: ChecklistItem, state: ChecklistState, os:
       if (state.status === "needs_permission")
         return {
           ...base,
-          text: `${name} needs your permission to use apps on ${place}`,
-          sub: state.line ?? "Allow Screen Recording and Accessibility so agents can see and use apps.",
-          action: { id: "allow", label: "Allow" },
+          text: t("onboarding.checklist.driver_needs_permission", { agent: name, place }),
+          sub: state.line ?? t("onboarding.checklist.driver_needs_permission_sub"),
+          action: { id: "allow", label: t("onboarding.permissions.allow") },
         };
       return {
         ...base,
         text: done
-          ? `Let ${name} use apps on ${place} (Cua Driver)`
+          ? t("onboarding.checklist.driver_done", { agent: name, place })
           : failed
-            ? `Couldn't let ${name} use apps on ${place}`
-            : `Letting ${name} use apps on ${place} (Cua Driver)`,
+            ? t("onboarding.checklist.driver_failed", { agent: name, place })
+            : t("onboarding.checklist.driver_running", { agent: name, place }),
         sub: why,
         action: retry,
       };
     case "sign_in": {
-      const purpose = "so jobs on your other computers can use it";
       if (state.status === "needs_code")
         return {
           ...base,
-          text: `Sign ${name} in for your other computers`,
+          text: t("onboarding.checklist.sign_in_needs_code", { agent: name }),
           sub: state.code
-            ? `Enter ${state.code.code} on the sign-in page. This row moves on when you're done.`
-            : `${name} signs in with a code made for Cua. Your own sign-in stays as it is.`,
-          action: state.code ? { id: "open", label: "Open the sign-in page" } : { id: "code", label: "Get a code" },
+            ? t("onboarding.checklist.sign_in_code_enter", { code: state.code.code })
+            : t("onboarding.checklist.sign_in_code_explain", { agent: name }),
+          action: state.code ? { id: "open", label: t("onboarding.signin.open_page") } : { id: "code", label: t("onboarding.checklist.get_code") },
         };
       return {
         ...base,
         text: done
-          ? `Saved your ${name} sign-in to Keyvault ${purpose}`
+          ? t("onboarding.checklist.sign_in_done", { agent: name })
           : failed
-            ? `Couldn't save your ${name} sign-in to Keyvault`
-            : `Saving your ${name} sign-in to Keyvault ${purpose}`,
+            ? t("onboarding.checklist.sign_in_failed", { agent: name })
+            : t("onboarding.checklist.sign_in_running", { agent: name }),
         sub: why,
         action: retry,
       };
@@ -570,12 +661,12 @@ export function connectedAgents(agents: readonly string[], states: Readonly<Reco
 
 /** The checklist's heading and line, from where its rows stand. */
 export function checklistView(states: readonly ChecklistState[]): { title: string; line: string } {
-  if (!checklistSettled(states)) return { title: "Connecting your agents", line: "Each step shows here as it happens." };
+  if (!checklistSettled(states)) return { title: t("onboarding.checklist.connecting_title"), line: t("onboarding.checklist.connecting_line") };
   const stuck = states.filter((s) => s.status === "failed" || s.status === "needs_permission" || s.status === "needs_code").length;
-  if (stuck === 0) return { title: "Your agents are connected", line: "Everything below is done." };
+  if (stuck === 0) return { title: t("onboarding.checklist.connected_title"), line: t("onboarding.checklist.connected_line") };
   return {
-    title: "Almost there",
-    line: stuck === 1 ? "One step needs you. You can also do it later in Settings." : `${stuck} steps need you. You can also do them later in Settings.`,
+    title: t("onboarding.checklist.almost_title"),
+    line: t("onboarding.checklist.almost_line", { count: stuck }),
   };
 }
 
@@ -602,20 +693,20 @@ export function readyView(input: { os: string; agent: string; agents?: string[];
   // Every agent connected is named; the line to try uses `agent`.
   const connected = input.agents?.length ? input.agents : [input.agent];
   const all = input.computers.map((c) => (c === "this" ? place : c));
-  const names = all.length > READY_NAMES_AT_MOST ? [all[0]!, `${all.length - 1} other computers`] : all;
+  const names = all.length > READY_NAMES_AT_MOST ? [all[0]!, t("onboarding.ready.other_computers", { count: all.length - 1 })] : all;
   const elsewhere = input.computers.find((c) => c !== "this");
   const task = elsewhere
-    ? `Build this branch on ${elsewhere}`
+    ? t("onboarding.ready.task_elsewhere", { computer: elsewhere })
     : input.canMakeSeparate === false
-      ? `Run this repo's tests on ${place} and tell me what fails`
-      : `Make a separate Linux computer on ${place} and run this repo's tests in it`;
+      ? t("onboarding.ready.task_local", { place })
+      : t("onboarding.ready.task_separate", { place });
   const command = a.command ? `${a.command} "${task}"` : task;
   return {
-    title: `${listNames(connected.map((id) => agentInfo(id).name))} can now use ${listNames(names)}`,
-    line: a.command ? "Try it from your own terminal. Nothing runs until you do." : `Paste this into ${a.name}. Nothing runs until you do.`,
+    title: t("onboarding.ready.title", { agents: listNames(connected.map((id) => agentInfo(id).name)), computers: listNames(names) }),
+    line: a.command ? t("onboarding.ready.line_terminal") : t("onboarding.ready.line_paste", { agent: a.name }),
     command,
-    copy: "Copy",
-    done: "Done",
+    copy: t("onboarding.ready.copy"),
+    done: t("onboarding.ready.done"),
   };
 }
 
@@ -635,16 +726,16 @@ export interface BringRestView {
  * on this computer is not a row: setup's agents step connects Cua Driver (CUA-4067), and a permission still off
  * shows in Home's apps card (`AppsOnThisMac`).
  */
-export function bringRestView(input: { os: string; cli?: boolean }): BringRestView {
+export function bringRestView(input: { os: string; cli?: boolean }, translate: typeof t = t): BringRestView {
   return {
-    title: "Now bring the rest in",
-    line: "Your first job is done.",
+    title: translate("onboarding.bring_rest.title"),
+    line: translate("onboarding.bring_rest.line"),
     rows: [
-      { id: "invite", title: "Invite a teammate", sub: "They can use these computers and agents too." },
-      { id: "add-computer", title: "Add another computer", sub: "Install Cua Spaces on it and sign in." },
-      ...(input.cli ? [{ id: "cli" as const, title: "Use Cua from Terminal", sub: "Adds the cua command." }] : []),
+      { id: "invite", title: translate("onboarding.bring_rest.invite_title"), sub: translate("onboarding.bring_rest.invite_sub") },
+      { id: "add-computer", title: translate("onboarding.bring_rest.add_computer_title"), sub: translate("onboarding.bring_rest.add_computer_sub") },
+      ...(input.cli ? [{ id: "cli" as const, title: translate("onboarding.bring_rest.cli_title"), sub: translate("onboarding.bring_rest.cli_sub") }] : []),
     ],
-    dismiss: "Not now",
+    dismiss: translate("onboarding.bring_rest.dismiss"),
   };
 }
 
@@ -700,7 +791,7 @@ export function stepDots(facts: RunFacts, screen: NewRunScreen, reached?: RunSte
   return steps.map((step, i) => {
     const to = step.screens[0]!;
     const open = to !== screen && (i <= at || stepIndex(step.id) <= far);
-    return { label: `Step ${i + 1} of ${steps.length}: ${step.name}`, current: i === at, to: open ? to : null };
+    return { label: t("onboarding.steps.dot_label", { current: i + 1, total: steps.length, name: step.name }), current: i === at, to: open ? to : null };
   });
 }
 

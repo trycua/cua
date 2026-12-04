@@ -27,6 +27,7 @@ import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { useConnectors } from "@/hooks/use-connectors";
+import { t as tr, useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import { useJoinCode, type JoinSettings } from "./use-join-code";
@@ -57,14 +58,14 @@ export function freeHandle(base: string, taken: readonly string[]): string {
   for (let n = 2; ; n++) if (!set.has(`${base}-${n}`)) return `${base}-${n}`;
 }
 
-const EXPIRES = [
-  { value: 900, label: "In 15 minutes" },
-  { value: 3600, label: "In 1 hour" },
-  { value: 86_400, label: "In 1 day" },
+const expiresOptions = (t: typeof tr) => [
+  { value: 900, label: t("agents.add.expires_15m") },
+  { value: 3600, label: t("agents.add.expires_1h") },
+  { value: 86_400, label: t("agents.add.expires_1d") },
 ];
-const TASKS: { value: JoinSettings["canTask"]; label: string }[] = [
-  { value: "members", label: "Members" },
-  { value: "owner", label: "Only me" },
+const taskOptions = (t: typeof tr): { value: JoinSettings["canTask"]; label: string }[] => [
+  { value: "members", label: t("agents.add.tasks_members") },
+  { value: "owner", label: t("agents.add.tasks_owner") },
 ];
 
 export function AddAgentSheet({
@@ -94,6 +95,7 @@ export function AddAgentSheet({
   /** Share the Space with a person or your team instead (this sheet gives way to Share). */
   onShare?: () => void;
 }) {
+  const t = useT();
   const { data } = useBridge();
   const [stage, setStage] = useState<Stage>("pick");
   useEffect(() => {
@@ -108,7 +110,7 @@ export function AddAgentSheet({
       {back ? (
         <button
           type="button"
-          aria-label="Back"
+          aria-label={t("agents.add.back")}
           data-add-agent-back=""
           onClick={() => setStage("pick")}
           className="-ml-1.5 inline-flex size-6 cursor-default items-center justify-center rounded-lg text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
@@ -127,28 +129,30 @@ export function AddAgentSheet({
           {stage === "pick" ? (
             <>
               <DialogTitle className="flex items-center gap-1.5 text-[15px] font-semibold">
-                Add an agent to{" "}
                 {spaces && onSpaceChange ? (
-                  <Select<string>
-                    aria-label="Space"
-                    value={space?.id ?? ""}
-                    options={spaces.map((s) => ({ value: s.id, label: s.name }))}
-                    onValueChange={onSpaceChange}
-                    className="h-7 min-w-0 border-0 bg-muted px-2 text-[15px] font-semibold shadow-none dark:bg-muted"
-                  />
+                  <>
+                    {t("agents.add.title_prefix")}{" "}
+                    <Select<string>
+                      aria-label={t("agents.add.space_label")}
+                      value={space?.id ?? ""}
+                      options={spaces.map((s) => ({ value: s.id, label: s.name }))}
+                      onValueChange={onSpaceChange}
+                      className="h-7 min-w-0 border-0 bg-muted px-2 text-[15px] font-semibold shadow-none dark:bg-muted"
+                    />
+                  </>
                 ) : (
-                  <span>{space?.name}</span>
+                  t("agents.add.title", { space: space?.name ?? "" })
                 )}
               </DialogTitle>
-              <DialogDescription className="mt-1 text-[13px] text-muted-foreground">It joins the thread, reads @mentions and takes tasks.</DialogDescription>
+              <DialogDescription className="mt-1 text-[13px] text-muted-foreground">{t("agents.add.description")}</DialogDescription>
               <div className="mt-3">
                 {/* Only what this build can do: an option that hasn't shipped isn't shown at all. */}
                 {canStart ? (
                   <Row
                     data="start"
                     icon={<PlayIcon className="size-3.5" />}
-                    title="Start an agent here"
-                    detail="Runs inside this Space"
+                    title={t("agents.add.start_title")}
+                    detail={t("agents.add.start_detail")}
                     disabled={!space}
                     onClick={() => setStage("start")}
                   />
@@ -157,14 +161,20 @@ export function AddAgentSheet({
                   <Row
                     data="connect"
                     icon={<LinkIcon className="size-3.5" />}
-                    title="Connect your own agent"
-                    detail="From your computer, with a prompt"
+                    title={t("agents.add.connect_title")}
+                    detail={t("agents.add.connect_detail")}
                     disabled={!space}
                     onClick={() => setStage("connect")}
                   />
                 ) : null}
                 {onShare ? (
-                  <Row data="share" icon={<UserPlusIcon className="size-3.5" />} title="Share with a person" detail="Or with your team" onClick={onShare} />
+                  <Row
+                    data="share"
+                    icon={<UserPlusIcon className="size-3.5" />}
+                    title={t("agents.add.share_title")}
+                    detail={t("agents.add.share_detail")}
+                    onClick={onShare}
+                  />
                 ) : null}
               </div>
               <div className="mt-4 flex items-center justify-between gap-4">
@@ -175,13 +185,13 @@ export function AddAgentSheet({
                     </span>
                   ))}
                 </span>
-                <span className="text-xs text-muted-foreground">Any agent that can run a command</span>
+                <span className="text-xs text-muted-foreground">{t("agents.add.any_agent_note")}</span>
               </div>
             </>
           ) : stage === "start" && space ? (
-            <StartAgent space={space} taken={taken} title={title("Start an agent here", true)} onDone={close} />
+            <StartAgent space={space} taken={taken} title={title(t("agents.add.start_title"), true)} onDone={close} />
           ) : stage === "connect" && space ? (
-            <ConnectAgent space={space} role={role} open={open} title={title("Connect your own agent", true)} onDone={close} />
+            <ConnectAgent space={space} role={role} open={open} title={title(t("agents.add.connect_title"), true)} onDone={close} />
           ) : null}
         </div>
       </DialogPopup>
@@ -235,6 +245,7 @@ const PICK = "h-7 min-w-0 border-0 bg-muted px-2.5 text-[12.5px] shadow-none dar
 
 /** Start an agent here: today's agent_add, in the Space on your keys. */
 function StartAgent({ space, taken, title, onDone }: { space: AddAgentSpace; taken: readonly string[]; title: ReactNode; onDone: () => void }) {
+  const t = useT();
   const { core, data } = useBridge();
   const connectors = useConnectors();
   const [harness, setHarness] = useState<string>(START_HARNESSES[0]);
@@ -259,7 +270,9 @@ function StartAgent({ space, taken, title, onDone }: { space: AddAgentSpace; tak
     data.call("thread.agentAdd", { spaceId: space.id, name: name.trim().toLowerCase(), harness }).then(
       () => {
         setBusy(false);
-        toast(`${SHORT[harness]} is in ${space.name}`, { description: `@mention @${name.trim().toLowerCase()} to give it a task.` });
+        toast(t("agents.add.started_toast", { agent: SHORT[harness], space: space.name }), {
+          description: t("agents.add.started_toast_description", { handle: name.trim().toLowerCase() }),
+        });
         onDone();
       },
       (e: unknown) => {
@@ -271,10 +284,8 @@ function StartAgent({ space, taken, title, onDone }: { space: AddAgentSpace; tak
   return (
     <>
       {title}
-      <DialogDescription className="mt-1 text-[13px] text-muted-foreground">
-        It runs inside {space.name} on your keys, and sleeps until someone @mentions it.
-      </DialogDescription>
-      <div className="mt-3" role="radiogroup" aria-label="Agent">
+      <DialogDescription className="mt-1 text-[13px] text-muted-foreground">{t("agents.add.start_description", { space: space.name })}</DialogDescription>
+      <div className="mt-3" role="radiogroup" aria-label={t("agents.add.agent_group_label")}>
         {START_HARNESSES.map((h) => (
           <button
             key={h}
@@ -297,7 +308,7 @@ function StartAgent({ space, taken, title, onDone }: { space: AddAgentSpace; tak
           </button>
         ))}
       </div>
-      <Setting label="Name" htmlFor="add-agent-name">
+      <Setting label={t("agents.add.name_label")} htmlFor="add-agent-name">
         <Input
           id="add-agent-name"
           data-start-name=""
@@ -323,10 +334,10 @@ function StartAgent({ space, taken, title, onDone }: { space: AddAgentSpace; tak
       ) : null}
       <div className="mt-4 flex justify-end gap-2">
         <Button variant="secondary" onClick={onDone}>
-          Cancel
+          {t("agents.add.cancel")}
         </Button>
         <Button data-start-agent="" disabled={busy || !name.trim()} onClick={start}>
-          {busy ? "Starting…" : `Start ${SHORT[harness]}`}
+          {busy ? t("agents.add.starting") : t("agents.add.start_button", { agent: SHORT[harness] })}
         </Button>
       </div>
     </>
@@ -347,6 +358,7 @@ function ConnectAgent({
   title: ReactNode;
   onDone: () => void;
 }) {
+  const t = useT();
   const { data } = useBridge();
   const own = role === null || role === "owner";
   // Your own agent in your own Space joins without asking; in someone else's, the owner lets it in.
@@ -360,27 +372,27 @@ function ConnectAgent({
   useEffect(() => {
     if (watch.kind !== "joined" || finished.current) return;
     finished.current = true;
-    if (watch.state === "pending_approval") toast("Your agent is asking to join", { description: "The owner or an admin lets it in from the thread." });
+    if (watch.state === "pending_approval") toast(t("agents.add.asking_to_join"), { description: t("agents.add.asking_to_join_description") });
     onDone();
-  }, [watch, onDone]);
+  }, [watch, onDone, t]);
 
   const waiting = watch.kind === "waiting";
   const set = (patch: Partial<JoinSettings>) => setSettings((s) => ({ ...s, ...patch }));
   return (
     <>
       {title}
-      <DialogDescription className="mt-1 text-[13px] text-muted-foreground">Paste this into your agent.</DialogDescription>
+      <DialogDescription className="mt-1 text-[13px] text-muted-foreground">{t("agents.add.connect_description")}</DialogDescription>
       <PromptBox
         className="mt-4"
-        aria-label="Line to paste into your agent"
+        aria-label={t("agents.add.join_line_label")}
         data-join-line={code?.code ?? ""}
-        value={code ? code.line : watch.kind === "failed" ? "" : "Making a code…"}
+        value={code ? code.line : watch.kind === "failed" ? "" : t("agents.add.making_code")}
         disabled={!code || watch.kind === "expired"}
         copied={waiting}
         onCopy={copied}
       />
       <p className="mt-1.5 text-xs text-muted-foreground">
-        Works once, for this Space only.{" "}
+        {t("agents.add.works_once")}{" "}
         {code ? (
           <button
             type="button"
@@ -388,53 +400,59 @@ function ConnectAgent({
             onClick={() => void data?.call("session.openExternal", { url: code.url })}
             className="cursor-default text-brand-strong outline-none hover:underline focus-visible:underline"
           >
-            What the agent reads
+            {t("agents.add.what_agent_reads")}
           </button>
         ) : null}
       </p>
       <div className="mt-3">
-        <Setting label="Code expires">
-          <Select<number> aria-label="Code expires" value={settings.ttlS} options={EXPIRES} onValueChange={(v) => set({ ttlS: v })} className={PICK} />
+        <Setting label={t("agents.add.code_expires")}>
+          <Select<number>
+            aria-label={t("agents.add.code_expires")}
+            value={settings.ttlS}
+            options={expiresOptions(t)}
+            onValueChange={(v) => set({ ttlS: v })}
+            className={PICK}
+          />
         </Setting>
-        <Setting label="It can take tasks from">
+        <Setting label={t("agents.add.can_task_from")}>
           <Select<JoinSettings["canTask"]>
-            aria-label="It can take tasks from"
+            aria-label={t("agents.add.can_task_from")}
             value={settings.canTask}
-            options={TASKS}
+            options={taskOptions(t)}
             onValueChange={(v) => set({ canTask: v })}
             className={PICK}
           />
         </Setting>
-        <Setting label="Ask me before it joins" htmlFor="add-agent-ask">
+        <Setting label={t("agents.add.ask_before_join")} htmlFor="add-agent-ask">
           <Switch id="add-agent-ask" data-join-ask="" checked={settings.askBeforeJoin} onCheckedChange={(v) => set({ askBeforeJoin: v })} />
         </Setting>
       </div>
       {waiting ? (
         <p data-join-waiting="" className="mt-3 flex items-center gap-2 text-[13px] text-muted-foreground">
           <Loader2Icon className="size-3.5 animate-spin" />
-          Waiting for your agent to run the code…
+          {t("agents.add.waiting_for_agent")}
         </p>
       ) : watch.kind === "expired" ? (
         <p data-join-expired="" className="mt-3 flex items-center gap-3 text-[13px] text-muted-foreground">
-          This code expired before an agent used it.
+          {t("agents.add.code_expired")}
           <Button size="sm" variant="secondary" data-join-renew="" onClick={renew}>
-            New code
+            {t("agents.add.new_code")}
           </Button>
         </p>
       ) : watch.kind === "failed" ? (
         <p data-join-failed="" className="mt-3 flex items-center gap-3 text-[13px] text-destructive">
-          Couldn't make a code: {watch.error}
+          {t("agents.add.make_code_failed", { error: watch.error })}
           <Button size="sm" variant="secondary" onClick={renew}>
-            Try again
+            {t("agents.add.try_again")}
           </Button>
         </p>
       ) : null}
       <div className="mt-4 flex items-center gap-2">
-        <span className="text-xs text-muted-foreground">Only this Space. You can remove it any time.</span>
+        <span className="text-xs text-muted-foreground">{t("agents.add.only_this_space")}</span>
         <span className="flex-1" />
         {waiting ? (
           <Button variant="secondary" data-join-done="" onClick={onDone}>
-            Done
+            {t("agents.add.done")}
           </Button>
         ) : (
           <Button
@@ -445,7 +463,7 @@ function ConnectAgent({
               onDone();
             }}
           >
-            Cancel
+            {t("agents.add.cancel")}
           </Button>
         )}
       </div>

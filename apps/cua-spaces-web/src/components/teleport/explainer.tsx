@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+import { Trans } from "react-i18next";
+
+import { useT } from "@/i18n";
 import { hostOs } from "@/lib/host-labels";
 
 export const EXPLAINED_KEY = "cua.teleport.explained";
@@ -25,17 +28,16 @@ export function markExplained() {
 
 /** What teleport does and why the Mac asks, in plain words, before the prompt. */
 export function TeleportExplainer() {
+  const t = useT();
   return (
     <div className="space-y-4 px-5 pb-4 text-[13px] leading-relaxed" data-teleport-explainer>
       <p>
-        <strong className="font-semibold">Teleport copies an app from your Mac to the Space, so you don't have to sign in again there.</strong> An agent working in the
-        Space can then use the app as you.
+        <Trans i18nKey="teleport.explainer.what_it_does" ns="teleport" components={{ lead: <strong className="font-semibold" /> }} />
       </p>
       <p>
-        <strong className="font-semibold">Your Mac will ask for permission next.</strong> It may say an app wants to use confidential information stored in your Keychain.
-        That is where your Mac keeps your saved sign-ins. Choose Allow so Cua can read the ones you picked.
+        <Trans i18nKey="teleport.explainer.permission" ns="teleport" components={{ lead: <strong className="font-semibold" /> }} />
       </p>
-      <p className="text-muted-foreground">Only what you ticked on the last screen is copied. If you say no, the app still arrives, but signed out.</p>
+      <p className="text-muted-foreground">{t("teleport.explainer.only_selected")}</p>
     </div>
   );
 }

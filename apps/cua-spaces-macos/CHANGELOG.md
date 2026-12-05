@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.55](https://github.com/trycua/cua/compare/cua-spaces-v0.41.54...cua-spaces-v0.41.55) (2026-12-05)
+
+
+### Bug Fixes
+
+* **cua-vmm:** a fork of a memory checkpoint keeps the source's mounts ([#9202](https://github.com/trycua/cua/issues/9202)) ([faddc0f](https://github.com/trycua/cua/commit/faddc0f018c69153da0f01eb3f339f2d3f70fd0d))
+
 ## [0.41.54](https://github.com/trycua/cua/compare/cua-spaces-v0.41.53...cua-spaces-v0.41.54) (2026-12-04)
 
 

@@ -188,8 +188,38 @@ pub struct SnapRecord {
     pub ports: Vec<u16>,
     pub cpus: u32,
     pub memory_mb: u64,
+    /// The source's bind mounts (the repo cache, a Space's own `mounts`).
+    /// gVisor refuses a restore into a container whose mounts differ from the
+    /// checkpoint's, so a fork has to be created with the same ones. Records
+    /// from before this field have none.
+    #[serde(default)]
+    pub mounts: Vec<crate::Mount>,
     /// Unix seconds.
     pub created: u64,
+}
+
+/// The mounts a container was started with ([`StartSpec::mounts`]), read back
+/// from its `HostConfig.binds` (`host:guest[:ro]`). The Space's own
+/// `resolv.conf` is bound at create and is not one.
+pub fn mounts_of_binds(binds: &[String]) -> Vec<crate::Mount> {
+    binds
+        .iter()
+        .filter_map(|b| {
+            let mut parts = b.splitn(3, ':');
+            let (host, guest) = (parts.next()?, parts.next()?);
+            if host.is_empty() || !guest.starts_with('/') || guest == "/etc/resolv.conf" {
+                return None;
+            }
+            let read_only = parts
+                .next()
+                .is_some_and(|o| o.split(',').any(|f| f == "ro"));
+            Some(crate::Mount {
+                host: std::path::PathBuf::from(host),
+                guest: guest.to_string(),
+                read_only,
+            })
+        })
+        .collect()
 }
 
 impl SnapRecord {
@@ -731,6 +761,7 @@ impl SnapRecord {
         argv.extend(self.cmd.clone().unwrap_or_default());
         spec.command = (!argv.is_empty()).then_some(argv);
         spec.ports = self.ports.clone();
+        spec.mounts = self.mounts.clone();
         spec
     }
 }
@@ -849,6 +880,7 @@ impl super::ContainerRuntime {
             ports: Self::published(i),
             cpus: (hc.nano_cpus.unwrap_or(0) / 1_000_000_000).max(1) as u32,
             memory_mb: (hc.memory.unwrap_or(0) / (1024 * 1024)).max(256) as u64,
+            mounts: mounts_of_binds(hc.binds.as_deref().unwrap_or_default()),
             created: host::now_secs(),
         })
     }
@@ -1139,6 +1171,12 @@ impl GoldenJob {
         Helper::new(self.docker.clone())
             .checkpoint(&id, &self.dir)
             .await?;
+        let mounts = mounts_of_binds(
+            i.host_config
+                .as_ref()
+                .and_then(|h| h.binds.as_deref())
+                .unwrap_or_default(),
+        );
         let cfg = i.config.unwrap_or_default();
         Ok(SnapRecord {
             name: format!("golden-{}", self.plan.key),
@@ -1153,6 +1191,7 @@ impl GoldenJob {
             ports: self.spec.ports.clone(),
             cpus: self.spec.cpus,
             memory_mb: self.spec.memory_mb,
+            mounts,
             created: host::now_secs(),
         })
     }
@@ -1161,6 +1200,64 @@ impl GoldenJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gVisor refuses to restore into a container whose mounts differ from the
+    /// checkpoint's, so a fork must be created with the source's (the repo
+    /// cache every Space gets, a Space's own mounts), and never the Space's
+    /// own resolv.conf, which each container binds for itself.
+    #[test]
+    fn a_checkpoint_remembers_the_sources_mounts_and_a_fork_gets_them() {
+        let binds = vec![
+            "/home/u/.cua/job-cache/repos:/cua/repo-cache:ro".to_string(),
+            "/var/lib/cua/resolv/src.conf:/etc/resolv.conf".to_string(),
+            "/data/in:/mnt/in".to_string(),
+            "/data/out:/mnt/out:rw".to_string(),
+            "not-a-bind".to_string(),
+        ];
+        let mounts = mounts_of_binds(&binds);
+        assert_eq!(
+            mounts,
+            vec![
+                crate::Mount {
+                    host: "/home/u/.cua/job-cache/repos".into(),
+                    guest: "/cua/repo-cache".into(),
+                    read_only: true
+                },
+                crate::Mount {
+                    host: "/data/in".into(),
+                    guest: "/mnt/in".into(),
+                    read_only: false
+                },
+                crate::Mount {
+                    host: "/data/out".into(),
+                    guest: "/mnt/out".into(),
+                    read_only: false
+                },
+            ]
+        );
+        let rec = SnapRecord {
+            name: "ck".into(),
+            dir: "/d".into(),
+            engine: "unix:///x".into(),
+            image_id: "sha256:1".into(),
+            env: vec![],
+            entrypoint: None,
+            cmd: None,
+            working_dir: None,
+            user: None,
+            ports: vec![],
+            cpus: 2,
+            memory_mb: 2048,
+            mounts: mounts.clone(),
+            created: 0,
+        };
+        assert_eq!(rec.start_spec("fork").mounts, mounts);
+        // A record from before the field has none, and still reads.
+        let mut v = serde_json::to_value(&rec).unwrap();
+        v.as_object_mut().unwrap().remove("mounts");
+        let old: SnapRecord = serde_json::from_value(v).unwrap();
+        assert!(old.mounts.is_empty());
+    }
 
     #[test]
     fn info_parses_and_refuses_pac() {

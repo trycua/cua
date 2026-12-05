@@ -29,7 +29,7 @@ CODE_COMMIT = "f0d805ee0e9e0b3ea70911e45e5264b72968f3dc"
 HF_REPO = "osunlp/Online-Mind2Web"
 HF_REVISION = "eacad896a84dc5b65e29b0b06e4699ab0544d701"
 HF_FILE = "Online_Mind2Web.json"
-JUDGE_MODEL = "o4-mini"
+JUDGE_MODEL = "gpt-5.6-terra"
 
 
 def load_rows(path: Optional[str] = None) -> list[dict]:

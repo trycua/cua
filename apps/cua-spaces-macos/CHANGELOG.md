@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.58](https://github.com/trycua/cua/compare/cua-spaces-v0.41.57...cua-spaces-v0.41.58) (2026-12-05)
+
+
+### Performance Improvements
+
+* **cua-vmm:** ask the engine host what nftables supports once, not on every create ([#9216](https://github.com/trycua/cua/issues/9216)) ([3f3a48a](https://github.com/trycua/cua/commit/3f3a48aa6c7252713f456f7c69c16786ed3bf434))
+
 ## [0.41.57](https://github.com/trycua/cua/compare/cua-spaces-v0.41.56...cua-spaces-v0.41.57) (2026-12-05)
 
 

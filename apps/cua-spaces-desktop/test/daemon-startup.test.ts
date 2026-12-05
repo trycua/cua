@@ -17,9 +17,11 @@ import {
   comparablePath,
   cuaHome,
   DAEMON_KEEP_ENV,
+  daemonEnv,
   DaemonSupervisor,
   daemonPids,
   executablePath,
+  KEYCHAIN_NONINTERACTIVE_ENV,
   yieldNotice,
   type SuperviseOptions,
 } from "../src/model/daemon";
@@ -453,5 +455,93 @@ describe("the launch", () => {
     s.act("allowAccess");
     s.act("tryAgain");
     expect(s.isReady).toBe(true);
+  });
+});
+
+describe("daemonEnv", () => {
+  it("strips Linux AppImage mount vars and segments while keeping non-mount paths", () => {
+    const out = daemonEnv(
+      {
+        APPDIR: "/tmp/.mount_cua-sp123/",
+        APPIMAGE: "/home/user/.local/bin/cua-spaces",
+        ARGV0: "/home/user/.local/bin/cua-spaces",
+        OWD: "/home/user",
+        LD_LIBRARY_PATH: "/tmp/.mount_cua-sp123/usr/lib:/tmp/.mount_cua-sp123/",
+        PATH: "/tmp/.mount_cua-sp123:/tmp/.mount_cua-sp123/usr/sbin:/tmp/.mount_cua-sp1234/bin:/usr/bin",
+        XDG_DATA_DIRS: "/tmp/.mount_cua-sp123/usr/share/:/usr/local/share:/usr/share",
+        GSETTINGS_SCHEMA_DIR: "/tmp/.mount_cua-sp123/usr/share/glib-2.0/schemas",
+        HOME: "/home/user",
+      },
+      "linux",
+    );
+
+    expect(out.CUA_DAEMON_STARTED_BY).toBe("app");
+    expect(out[KEYCHAIN_NONINTERACTIVE_ENV]).toBe("1");
+    expect(out.APPDIR).toBeUndefined();
+    expect(out.APPIMAGE).toBeUndefined();
+    expect(out.ARGV0).toBeUndefined();
+    expect(out.OWD).toBeUndefined();
+    expect(out.LD_LIBRARY_PATH).toBeUndefined();
+    expect(out.GSETTINGS_SCHEMA_DIR).toBeUndefined();
+    expect(out.PATH).toBe("/tmp/.mount_cua-sp1234/bin:/usr/bin");
+    expect(out.XDG_DATA_DIRS).toBe("/usr/local/share:/usr/share");
+    expect(out.HOME).toBe("/home/user");
+  });
+
+  it("leaves environment unstripped off Linux or without APPDIR", () => {
+    const base = {
+      APPDIR: "/tmp/.mount_cua-sp123",
+      APPIMAGE: "/tmp/app",
+      LD_LIBRARY_PATH: "/tmp/.mount_cua-sp123/usr/lib:/usr/lib",
+    };
+    const mac = daemonEnv(base, "darwin");
+    expect(mac.APPDIR).toBe("/tmp/.mount_cua-sp123");
+    expect(mac.APPIMAGE).toBe("/tmp/app");
+    expect(mac.LD_LIBRARY_PATH).toBe("/tmp/.mount_cua-sp123/usr/lib:/usr/lib");
+    expect(mac.CUA_DAEMON_STARTED_BY).toBe("app");
+    expect(mac[KEYCHAIN_NONINTERACTIVE_ENV]).toBe("1");
+
+    const win = daemonEnv(base, "win32");
+    expect(win.APPDIR).toBe("/tmp/.mount_cua-sp123");
+    expect(win.LD_LIBRARY_PATH).toBe("/tmp/.mount_cua-sp123/usr/lib:/usr/lib");
+
+    const plainLinux = daemonEnv({ LD_LIBRARY_PATH: "/usr/local/lib" }, "linux");
+    expect(plainLinux.LD_LIBRARY_PATH).toBe("/usr/local/lib");
+  });
+
+  it.skipIf(!posix)("passes the sanitized environment when DaemonSupervisor spawns cua on linux", async () => {
+    const bin = path.join(scratch, "cua-env-check");
+    const outFile = `${bin}.env.json`;
+    writeFileSync(bin, `#!/usr/bin/env node\nconst fs = require("node:fs");\nfs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(process.env));\n`);
+    chmodSync(bin, 0o755);
+
+    const s = new DaemonSupervisor(
+      bin,
+      scratch,
+      () => false,
+      {
+        PATH: `/tmp/.mount_cua-sp999:${process.env.PATH ?? "/usr/bin"}`,
+        APPDIR: "/tmp/.mount_cua-sp999",
+        APPIMAGE: "/tmp/cua-spaces",
+        ARGV0: "/tmp/cua-spaces",
+        OWD: "/tmp",
+        LD_LIBRARY_PATH: "/tmp/.mount_cua-sp999/usr/lib",
+        XDG_DATA_DIRS: "/tmp/.mount_cua-sp999/usr/share:/usr/share",
+        GSETTINGS_SCHEMA_DIR: "/tmp/.mount_cua-sp999/usr/share/glib-2.0/schemas",
+      },
+      "linux",
+    );
+    expect(await s.start()).toBeNull();
+    const seen = JSON.parse(readFileSync(outFile, "utf8")) as Record<string, string | undefined>;
+    expect(seen.CUA_DAEMON_STARTED_BY).toBe("app");
+    expect(seen[KEYCHAIN_NONINTERACTIVE_ENV]).toBe("1");
+    expect(seen.APPDIR).toBeUndefined();
+    expect(seen.APPIMAGE).toBeUndefined();
+    expect(seen.ARGV0).toBeUndefined();
+    expect(seen.OWD).toBeUndefined();
+    expect(seen.LD_LIBRARY_PATH).toBeUndefined();
+    expect(seen.GSETTINGS_SCHEMA_DIR).toBeUndefined();
+    expect(seen.XDG_DATA_DIRS).toBe("/usr/share");
+    expect(seen.PATH?.split(":")).not.toContain("/tmp/.mount_cua-sp999");
   });
 });

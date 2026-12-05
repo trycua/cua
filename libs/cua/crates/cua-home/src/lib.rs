@@ -46,7 +46,8 @@ pub const CUA_TEST_ENV: &str = "CUA_TEST";
 /// - the SwiftUI Mac app: `<Name>.app/Contents/MacOS/cua`;
 /// - the Electron app on macOS: `<Name>.app/Contents/Resources/native/cua`;
 /// - the Electron app on Windows and Linux: `resources/native/cua[.exe]`
-///   beside the app's executable.
+///   beside the app's executable;
+/// - the Linux AppImage's daemon copy: `<data>/cua-spaces/daemon/<build>/cua`.
 pub fn bundled_cua() -> Option<PathBuf> {
     bundled_cua_of(&std::env::current_exe().ok()?)
 }
@@ -82,7 +83,18 @@ pub fn bundled_cua_of(exe: &Path) -> Option<PathBuf> {
     if named(Some(dir), "native") && named(dir.parent(), "resources") {
         return file(dir.join(CUA_FILE));
     }
-    file(dir.join("resources/native").join(CUA_FILE))
+    if let Some(bundled) = file(dir.join("resources/native").join(CUA_FILE)) {
+        return Some(bundled);
+    }
+    // Linux AppImage daemon copy (`$XDG_DATA_HOME/cua-spaces/daemon/<build>/cua`):
+    // Electron copies `cua` here so the daemon does not pin the AppImage mount.
+    if named(Some(&exe), CUA_FILE)
+        && named(dir.parent(), "daemon")
+        && named(dir.parent().and_then(Path::parent), "cua-spaces")
+    {
+        return file(exe);
+    }
+    None
 }
 
 /// The cua home: `$CUA_HOME`, else the channel's home for the environment
@@ -422,5 +434,41 @@ mod tests {
         // A sibling that merely shares the prefix is not inside it.
         let sibling = real.with_file_name(".cua-other").join("x");
         guard_write_for(&sibling, true).unwrap();
+    }
+
+    #[test]
+    fn bundled_cua_of_recognizes_appimage_daemon_copy_and_electron_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let touch = |p: &Path| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+        };
+
+        let daemon_cua = dir
+            .path()
+            .join("cua-spaces/daemon/0.41.59-123-456")
+            .join(CUA_FILE);
+        touch(&daemon_cua);
+        assert_eq!(
+            bundled_cua_of(&daemon_cua),
+            Some(daemon_cua.canonicalize().unwrap())
+        );
+
+        let other = dir.path().join("cua-spaces/daemon/0.41.59-123-456/other");
+        touch(&other);
+        assert_eq!(bundled_cua_of(&other), None);
+
+        let standalone = dir.path().join(".local/bin").join(CUA_FILE);
+        touch(&standalone);
+        assert_eq!(bundled_cua_of(&standalone), None);
+
+        let electron = dir.path().join("app/cua-spaces");
+        let electron_cua = dir.path().join("app/resources/native").join(CUA_FILE);
+        touch(&electron);
+        touch(&electron_cua);
+        assert_eq!(
+            bundled_cua_of(&electron),
+            Some(electron_cua.canonicalize().unwrap())
+        );
     }
 }

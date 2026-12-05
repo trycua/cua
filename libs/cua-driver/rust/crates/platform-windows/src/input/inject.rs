@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Universal background mouse actuator: coordinate-routed pointer/touch
 //! injection that delivers a click to whatever window sits under a screen
 //! point **without** `SetForegroundWindow` and **without** moving the user's
@@ -17,72 +20,107 @@
 //! (`NtUserInjectMouseInput`/`NtUserInjectTouchInput`) gates only on a
 //! per-process injection-enable, NOT on the target being foreground. The one
 //! residual is that a tap on an *inactive* top-level window can still trigger
-//! click-activation; we contain that with [`ZorderGuard`], which DWM-cloaks the
-//! (background) target for the duration of the tap so any transient raise is
-//! invisible, then restores the user's foreground window and uncloaks.
+//! click-activation; we contain that with `NoActivateGuard` (WS_EX_NOACTIVATE)
+//! plus a `force_foreground_attached(prev_fg)` re-assertion of the USER's
+//! foreground afterward. Per the macOS-aligned contract a background actuation
+//! never raises/restacks the target: when coordinate-routed input can't reach
+//! it (occluded at the point), the caller returns `background_unavailable`
+//! rather than raising it (see `target_visible_at_point`).
 //!
 //! Scope: left-button taps (single/double/triple). Right/middle have no clean
 //! touch mapping; callers fall back to their existing routing for those.
 
 use anyhow::{bail, Result};
 use core::ffi::c_void;
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::Mutex;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// Serializes the cloaked-foreground SendInput operations (`inject_key_cloaked`,
-/// `inject_text_cloaked`). Concurrent sessions must not interleave foreground
-/// swaps + SendInput on the single shared system input queue, or keystrokes get
-/// garbled and foreground restores race. Acquired with a hard 1s ceiling so a
-/// stuck holder can never deadlock the others — after 1s, callers proceed
-/// unserialized (degraded, but never hung).
-static FG_SERIAL: Mutex<()> = Mutex::new(());
-
-fn fg_serialize() -> Option<MutexGuard<'static, ()>> {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        match FG_SERIAL.try_lock() {
-            Ok(g) => return Some(g),
-            Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
-            Err(TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return None; // auto-expire: proceed without the lock
-                }
-                sleep(Duration::from_millis(20));
-            }
-        }
-    }
-}
-
-use windows::Win32::Foundation::{BOOL, FALSE, HANDLE, HWND, POINT, RECT, TRUE};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+use windows::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
     POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
     POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    VIRTUAL_KEY,
-};
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsWindow, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, PT_PEN,
-    PT_TOUCH, SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_NOACTIVATE,
+    IsWindow, LockSetForegroundWindow, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW,
+    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, LSFW_LOCK, LSFW_UNLOCK, PT_PEN, PT_TOUCH,
+    WS_EX_NOACTIVATE,
 };
+
+#[derive(Default)]
+struct ForegroundLockState {
+    holders: usize,
+    locked: bool,
+}
+
+static FOREGROUND_LOCK_STATE: Mutex<ForegroundLockState> = Mutex::new(ForegroundLockState {
+    holders: 0,
+    locked: false,
+});
+
+/// Prevent other processes from taking the foreground during a background
+/// launch. Windows automatically clears this lock on genuine user input; Drop
+/// still balances the documented unlock call and overlapping driver launches.
+pub struct ForegroundLockGuard {
+    held: bool,
+}
+
+impl ForegroundLockGuard {
+    pub fn acquire() -> Self {
+        let mut state = FOREGROUND_LOCK_STATE.lock().unwrap();
+        if state.holders == 0 {
+            state.locked = unsafe { LockSetForegroundWindow(LSFW_LOCK) }.is_ok();
+            if state.locked {
+                tracing::debug!(target: "launch_app.focus_lock", "locked foreground changes during background launch");
+            } else {
+                tracing::warn!(target: "launch_app.focus_lock", "could not lock foreground changes during background launch");
+            }
+        }
+        if state.locked {
+            state.holders += 1;
+        }
+        Self { held: state.locked }
+    }
+
+    pub fn acquired(&self) -> bool {
+        self.held
+    }
+}
+
+impl Drop for ForegroundLockGuard {
+    fn drop(&mut self) {
+        if !self.held {
+            return;
+        }
+        let mut state = FOREGROUND_LOCK_STATE.lock().unwrap();
+        state.holders = state.holders.saturating_sub(1);
+        if state.holders == 0 {
+            let _ = unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
+            state.locked = false;
+            tracing::debug!(target: "launch_app.focus_lock", "unlocked foreground changes after background launch");
+        }
+    }
+}
 
 /// Bring `target` to the foreground using the AttachThreadInput trick, which
 /// inherits the current foreground thread's FG-lock token so the swap is
 /// honored even on a foreground-locked session without UIAccess (mirrors the
 /// `bring_to_front` tool). Single attach, no retry loop — bounded. Returns
 /// whether `target` actually became foreground.
-unsafe fn force_foreground_attached(target: HWND) -> bool {
+pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
     let cur = GetForegroundWindow();
     if cur == target {
         return true;
@@ -101,96 +139,26 @@ unsafe fn force_foreground_attached(target: HWND) -> bool {
     GetForegroundWindow() == target
 }
 
-/// RAII guard that momentarily drops the system foreground-lock timeout so a
-/// non-UIAccess process can `SetForegroundWindow`, then restores the user's
-/// original value on drop. The change is **in-memory only** — `fWinIni` is 0,
-/// so it is NOT written to the user profile (no `SPIF_UPDATEINIFILE`) and never
-/// persists past this guard. Required on machines whose foreground-lock is
-/// maxed (`SPI_GETFOREGROUNDLOCKTIMEOUT` large), which otherwise denies the
-/// raise an occluded WPF window needs.
-struct ForegroundLockGuard {
-    prev: u32,
-    active: bool,
-}
+/// Retry an explicit visible foreground transition after a reserved no-name
+/// key grants this process the most-recent-input token. The key has no
+/// application meaning; the retry count keeps the transition bounded.
+pub(crate) unsafe fn force_foreground_assisted(target: HWND) -> (bool, bool) {
+    if unsafe { force_foreground_attached(target) } {
+        return (true, false);
+    }
 
-impl ForegroundLockGuard {
-    unsafe fn disable() -> Self {
-        let flags = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
-        let mut prev: u32 = 0;
-        let got = SystemParametersInfoW(
-            SPI_GETFOREGROUNDLOCKTIMEOUT, 0,
-            Some(&mut prev as *mut _ as *mut c_void), flags,
-        )
-        .is_ok();
-        if got && prev != 0 {
-            // value goes in pvParam for this action; 0 = no lock.
-            let _ = SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, None, flags);
+    const VK_NONAME: u8 = 0xFC;
+    unsafe {
+        keybd_event(VK_NONAME, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(VK_NONAME, 0, KEYEVENTF_KEYUP, 0);
+    }
+    for _ in 0..3 {
+        if unsafe { force_foreground_attached(target) } {
+            return (true, true);
         }
-        Self { prev, active: got && prev != 0 }
+        sleep(Duration::from_millis(25));
     }
-}
-
-impl Drop for ForegroundLockGuard {
-    fn drop(&mut self) {
-        if self.active {
-            unsafe {
-                let _ = SystemParametersInfoW(
-                    SPI_SETFOREGROUNDLOCKTIMEOUT, 0,
-                    Some(self.prev as usize as *mut c_void),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                );
-            }
-        }
-    }
-}
-
-/// Make this process the "last input event" provider so Windows' foreground
-/// lock permits our `SetForegroundWindow`. A non-UIAccess process can normally
-/// only set the foreground if it (or the current foreground) sent the last
-/// input; injecting a synthetic, side-effect-free keystroke (a lone Ctrl tap —
-/// no menu activation like Alt, no cursor movement like a mouse event) makes
-/// us that provider for the moment that follows.
-unsafe fn foreground_unlock_keypoke() {
-    let mk = |up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0x11), // VK_CONTROL
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let ev = [mk(false), mk(true)];
-    SendInput(&ev, std::mem::size_of::<INPUT>() as i32);
-}
-
-/// Forcefully bring `target` to the foreground — beating the foreground lock
-/// even from a non-UIAccess process — by combining the AttachThreadInput trick
-/// with the synthetic-input unlock above. Used for WPF, which only processes
-/// injected stylus while it is the active foreground window (so an occluded WPF
-/// must be genuinely raised). Returns whether `target` became foreground.
-unsafe fn force_foreground_hard(target: HWND) -> bool {
-    if GetForegroundWindow() == target {
-        return true;
-    }
-    let my_tid = GetCurrentThreadId();
-    let cur = GetForegroundWindow();
-    let mut pid = 0u32;
-    let cur_tid = GetWindowThreadProcessId(cur, Some(&mut pid));
-    let attached = cur_tid != 0 && cur_tid != my_tid;
-    if attached {
-        let _ = AttachThreadInput(my_tid, cur_tid, true);
-    }
-    foreground_unlock_keypoke();
-    let _ = SetForegroundWindow(target);
-    let _ = SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-    if attached {
-        let _ = AttachThreadInput(my_tid, cur_tid, false);
-    }
-    GetForegroundWindow() == target
+    (false, true)
 }
 
 /// RAII guard that makes a specific target window **unable to become the
@@ -205,11 +173,15 @@ unsafe fn force_foreground_hard(target: HWND) -> bool {
 /// while the window still RECEIVES the click/key. It is per-window (no session
 /// side effects) and reversed on drop. Covers the self-activation that the
 /// EnableWindow/UWP bypass cannot (WPF `UIElement.Focus()`→SetForegroundWindow).
+///
+/// Not armed on a window parked on another Task View desktop (Win+Ctrl+D):
+/// toggling the style re-registers its taskbar button, and the shell files it
+/// under the desktop the user is viewing, so it lands there still cloaked
+/// (#5711).
 pub struct NoActivateGuard {
     // Store the handle as an integer so the guard is `Send` and can be held
     // across `.await` in the async tools.
     root_addr: isize,
-    prev_exstyle: isize,
     applied: bool,
 }
 
@@ -219,19 +191,26 @@ impl NoActivateGuard {
         unsafe {
             let root = {
                 let r = GetAncestor(hwnd, GA_ROOT);
-                if r.0.is_null() { hwnd } else { r }
+                if r.0.is_null() {
+                    hwnd
+                } else {
+                    r
+                }
             };
             let prev = GetWindowLongPtrW(root, GWL_EXSTYLE);
             let want = WS_EX_NOACTIVATE.0 as isize;
             // Apply WS_EX_NOACTIVATE if not already set (prev can be 0, so don't
             // gate on it — we just need to check the bit and set it if absent).
-            let applied = (prev & want) == 0 && {
+            let applied = (prev & want) == 0 && on_current_task_view_desktop(root) && {
                 SetWindowLongPtrW(root, GWL_EXSTYLE, prev | want);
                 // Confirm it took (cross-process SetWindowLongPtr can be denied
                 // by UIPI on higher-integrity targets).
                 (GetWindowLongPtrW(root, GWL_EXSTYLE) & want) != 0
             };
-            Self { root_addr: root.0 as isize, prev_exstyle: prev, applied }
+            Self {
+                root_addr: root.0 as isize,
+                applied,
+            }
         }
     }
 }
@@ -240,9 +219,32 @@ impl Drop for NoActivateGuard {
     fn drop(&mut self) {
         if self.applied {
             unsafe {
-                let _ = SetWindowLongPtrW(HWND(self.root_addr as *mut _), GWL_EXSTYLE, self.prev_exstyle);
+                let root = HWND(self.root_addr as *mut _);
+                let current = GetWindowLongPtrW(root, GWL_EXSTYLE);
+                let noactivate = WS_EX_NOACTIVATE.0 as isize;
+                // Clear only the bit this guard added. Restoring the full
+                // captured value can clobber unrelated style changes the app
+                // made while the background action was in flight.
+                SetWindowLongPtrW(root, GWL_EXSTYLE, current & !noactivate);
             }
         }
+    }
+}
+
+/// True when top-level `root` belongs to the Task View desktop the user is
+/// viewing. Fails open (`true`) when the shell can't answer, e.g. no Explorer
+/// in the session, so `NoActivateGuard` keeps its usual behavior there.
+fn on_current_task_view_desktop(root: HWND) -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let manager: IVirtualDesktopManager =
+            match CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) {
+                Ok(manager) => manager,
+                Err(_) => return true,
+            };
+        manager
+            .IsWindowOnCurrentVirtualDesktop(root)
+            .map_or(true, |on| on.as_bool())
     }
 }
 
@@ -250,88 +252,51 @@ impl Drop for NoActivateGuard {
 /// button. `penFlags` is a raw u32 in the bindings, so use the literal.
 const PEN_FLAG_BARREL: u32 = 0x00000001;
 
-const CLOAK_SIZE: u32 = std::mem::size_of::<BOOL>() as u32;
+// (Removed ZorderGuard.) The macOS-aligned contract forbids a `background`
+// actuation from raising/restacking the target: coordinate-routed pen/touch
+// only lands on the topmost VISIBLE window, so an occluded target is reported
+// as `background_unavailable` (see `target_visible_at_point`) and the agent
+// escalates to `delivery_mode:"foreground"` instead of the driver raising it.
 
-/// Restore the user's window to the top of the visible z-order WITHOUT
-/// activating it. `SWP_NOACTIVATE` sends no `WM_ACTIVATE`/`WM_MOUSEACTIVATE`
-/// to either window, so this can never block on a busy target's activation
-/// handler (the deadlock that `AttachThreadInput` + `SetForegroundWindow`
-/// risks against a webview that's mid-click). It is also not gated by the
-/// foreground-lock. Best-effort, instant, hang-free.
-unsafe fn restore_z_top(user_win: HWND) {
-    let _ = SetWindowPos(
-        user_win,
-        HWND_TOP,
-        0,
-        0,
-        0,
-        0,
-        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-    );
-}
+/// An `InjectSyntheticPointerInput` call failed partway through a stroke, so
+/// part of the stroke may already have reached the target. A refusal built
+/// from it reports the effect as `unverifiable` rather than `refused`.
+#[derive(Debug)]
+pub struct StrokeInterrupted(pub(crate) String);
 
-/// Put `win` into / out of the always-on-top (topmost) band WITHOUT activating
-/// it. `SWP_NOACTIVATE` means no focus/foreground change. The topmost band sits
-/// above ALL normal windows — including an *active* occluder — which `HWND_TOP`
-/// alone does not guarantee for a non-activated (esp. `WS_EX_NOACTIVATE`)
-/// window. Used to make a blocked injection target win the coordinate hit-test.
-unsafe fn set_topmost(win: HWND, on: bool) {
-    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
-    let _ = SetWindowPos(win, after, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-}
-
-unsafe fn set_cloak(h: HWND, on: bool) -> bool {
-    let v: BOOL = if on { TRUE } else { FALSE };
-    DwmSetWindowAttribute(h, DWMWA_CLOAK, &v as *const _ as *const c_void, CLOAK_SIZE).is_ok()
-}
-
-/// RAII guard that lands coordinate-routed injection on an occluded background
-/// target without stealing focus.
-///
-/// Coordinate injection (pen/touch) is delivered to the TOP-MOST **visible**
-/// window at the screen point — and a DWM-cloaked window is *excluded* from
-/// hit-testing (verified: injection over a cloaked target lands on the occluder
-/// instead). So we cannot hide the target; to drive it when it's blocked we
-/// briefly raise it to the top of the z-order on `arm` — with `SWP_NOACTIVATE`,
-/// so the user's window keeps focus/foreground (no activation, no input-queue
-/// attach) — and on `Drop` restore the user's window to the top. The target is
-/// visible on top only for the few milliseconds of the actuation.
-struct ZorderGuard {
-    prev_fg: HWND,
-    target: HWND,
-    raised: bool,
-}
-
-impl ZorderGuard {
-    unsafe fn arm(target: HWND) -> Self {
-        let prev_fg = GetForegroundWindow();
-        // TODO: Check if target is actually occluded (WindowFromPoint over its
-        // client rect) before raising, and preserve its original topmost state
-        // (via GetWindowLongPtr/WS_EX_TOPMOST) so drop() can restore it instead
-        // of unconditionally demoting. Current behavior: raise any non-foreground
-        // target into topmost band (works for common case, but loses original z
-        // and raises even when not occluded).
-        let raised = !target.0.is_null() && target != prev_fg;
-        if raised {
-            set_topmost(target, true);
-        }
-        Self { prev_fg, target, raised }
+impl std::fmt::Display for StrokeInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
-impl Drop for ZorderGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if self.raised {
-                // Drop the target back out of the topmost band, then re-stack the
-                // user's window on top (hang-free, no activation messages).
-                set_topmost(self.target, false);
-                if !self.prev_fg.0.is_null() && self.prev_fg != self.target {
-                    restore_z_top(self.prev_fg);
-                }
-            }
-        }
-    }
+impl std::error::Error for StrokeInterrupted {}
+
+/// `InjectSyntheticPointerInput` measures `ptPixelLocation` from the top-left
+/// corner of the virtual desktop, not from the primary monitor's origin like
+/// every other screen coordinate. On a layout with a monitor left of (or above)
+/// the primary, passing screen coordinates through unchanged lands the input
+/// `SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN` pixels away, on another monitor.
+/// See #1981.
+fn screen_to_injection_point(sx: i32, sy: i32, virtual_left: i32, virtual_top: i32) -> (i32, i32) {
+    (
+        sx.saturating_sub(virtual_left),
+        sy.saturating_sub(virtual_top),
+    )
+}
+
+/// [`screen_to_injection_point`] against the live virtual-desktop origin.
+fn injection_point(sx: i32, sy: i32) -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    let (left, top) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        )
+    };
+    screen_to_injection_point(sx, sy, left, top)
 }
 
 /// One down→up **pen** tap at screen `(sx, sy)`. When `barrel` is set the pen's
@@ -339,7 +304,8 @@ impl Drop for ZorderGuard {
 /// (right) click — both for `WM_POINTER`-aware apps (Chromium/WPF/UWP) and via
 /// pen→mouse promotion for legacy Win32. A fresh synthetic pen device is
 /// created and destroyed per tap (right/middle clicks are rare).
-fn pen_tap(sx: i32, sy: i32, barrel: bool) -> Result<()> {
+fn pen_taps(sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
+    let (sx, sy) = injection_point(sx, sy);
     unsafe {
         let dev = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)
             .map_err(|e| anyhow::anyhow!("CreateSyntheticPointerDevice(PEN): {e}"))?;
@@ -367,12 +333,29 @@ fn pen_tap(sx: i32, sy: i32, barrel: bool) -> Result<()> {
             },
         };
         let down = mk(POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
-        let r1 = InjectSyntheticPointerInput(dev, &[down]);
-        sleep(Duration::from_millis(25));
         let up = mk(POINTER_FLAG_UP);
-        let r2 = InjectSyntheticPointerInput(dev, &[up]);
-        let _ = DestroySyntheticPointerDevice(dev);
-        r1.and(r2).map_err(|e| anyhow::anyhow!("InjectSyntheticPointerInput(pen): {e}"))?;
+        // Reuse the SAME synthetic device for every tap. A double/triple click
+        // is two/three down-up cycles from one digitizer; creating a fresh
+        // device per tap (the old loop) fails the next
+        // CreateSyntheticPointerDevice in quick succession — which is exactly
+        // why background double_click on Chromium errored. See #1984.
+        let mut result: Result<()> = Ok(());
+        let n = count.max(1);
+        for i in 0..n {
+            let r1 = InjectSyntheticPointerInput(dev, &[down]);
+            sleep(Duration::from_millis(25));
+            let r2 = InjectSyntheticPointerInput(dev, &[up]);
+            if let Err(e) = r1.and(r2) {
+                result =
+                    Err(StrokeInterrupted(format!("InjectSyntheticPointerInput(pen): {e}")).into());
+                break;
+            }
+            if i + 1 < n {
+                sleep(Duration::from_millis(70));
+            }
+        }
+        DestroySyntheticPointerDevice(dev);
+        result?;
     }
     Ok(())
 }
@@ -393,13 +376,19 @@ fn pen_tap(sx: i32, sy: i32, barrel: bool) -> Result<()> {
 /// path for both buttons — `InjectTouchInput` proved unreliable for left-clicks
 /// on Chromium content (returned errors), whereas synthetic-pen injection lands
 /// reliably and routes by coordinate with no foreground dependency.
-pub fn inject_click_screen(target: u64, sx: i32, sy: i32, count: usize, button: &str) -> Result<()> {
+pub fn inject_click_screen(
+    target: u64,
+    sx: i32,
+    sy: i32,
+    count: usize,
+    button: &str,
+) -> Result<()> {
     if target == 0 {
         bail!("inject_click_screen: null target window");
     }
     let target_h = HWND(target as *mut _);
     unsafe {
-        if !IsWindow(target_h).as_bool() {
+        if !IsWindow(Some(target_h)).as_bool() {
             bail!("inject_click_screen: invalid or stale target HWND");
         }
     }
@@ -414,20 +403,303 @@ pub fn inject_click_screen(target: u64, sx: i32, sy: i32, count: usize, button: 
         other => bail!("background injection supports left/right buttons only (got {other:?})"),
     };
 
-    // Make the target categorically non-activatable for the click (so neither
-    // click-activation nor a self-SetForegroundWindow can steal foreground),
-    // and hide/restore any residual z-order via the cloak/SWP guard.
-    let _noact = NoActivateGuard::arm(target_h);
-    let _guard = unsafe { ZorderGuard::arm(target_h) };
-    let count = count.max(1);
-    for i in 0..count {
-        pen_tap(sx, sy, barrel)?;
-        if i + 1 < count {
-            sleep(Duration::from_millis(70));
+    // macOS-aligned contract: a `background` actuation NEVER fronts or raises
+    // (mirrors macOS CGEvent-to-pid, which never touches z-order/focus). Synthetic
+    // pen/touch is coordinate-routed to the TOP-MOST VISIBLE window at the point,
+    // so if the target is occluded there we'd silently click the occluder. We do
+    // NOT raise to win the hit-test (that's the foreground rung's job, which the
+    // agent opts into). Instead bail — the caller surfaces `background_unavailable`
+    // and the agent escalates to `delivery_mode:"foreground"`.
+    if unsafe { !target_visible_at_point(target_h, sx, sy) } {
+        bail!(
+            "background coordinate injection cannot reach this target at ({sx},{sy}) \
+             — it is occluded by another window (raising it would break the \
+             no-foreground contract). Escalate to delivery_mode:\"foreground\"."
+        );
+    }
+    // Remember who the user had in front so we can re-assert it below.
+    let prev_fg = unsafe { GetForegroundWindow() };
+    // Make the target non-activatable for the click so click-activation can't
+    // steal foreground. No z-order raise.
+    let result = {
+        let _noact = NoActivateGuard::arm(target_h);
+        // One synthetic device does all `count` taps (single/double/triple click).
+        pen_taps(sx, sy, barrel, count)
+    };
+    // `WS_EX_NOACTIVATE` is NOT categorical against a Chromium/Electron content
+    // window that calls `SetForegroundWindow(self)` from its (async) click
+    // handler. Re-assert the USER's foreground (this restores focus where the
+    // user left it — it never raises the target). Short settle + repeat to win
+    // the race against the async self-activation.
+    unsafe {
+        if result.is_ok() && !prev_fg.0.is_null() && prev_fg != target_h {
+            force_foreground_attached(prev_fg);
+            sleep(Duration::from_millis(12));
+            force_foreground_attached(prev_fg);
         }
     }
-    // _guard drops here: restore the user's foreground + uncloak target.
-    Ok(())
+    result
+}
+
+/// True when `target`'s top-level root is the window actually visible at screen
+/// point `(sx, sy)` — i.e. coordinate-routed pen/touch there would land on it
+/// rather than an occluder. Used to enforce the macOS-aligned rule that a
+/// `background` actuation never raises: when this is false the injection bails
+/// and the tool returns `background_unavailable` (escalate to foreground).
+/// The foreground SendInput drag uses the same check before its button-down.
+pub(crate) unsafe fn target_visible_at_point(target: HWND, sx: i32, sy: i32) -> bool {
+    let top = WindowFromPoint(POINT { x: sx, y: sy });
+    if top.0.is_null() {
+        return false;
+    }
+    let top_root = GetAncestor(top, GA_ROOT);
+    let target_root = GetAncestor(target, GA_ROOT);
+    !top_root.0.is_null() && top_root == target_root
+}
+
+/// True when screen point `(x, y)` lies within `hwnd`'s window rectangle.
+///
+/// Guards **element_index** clicks: an element's cached center can fall outside
+/// its own window when the element is scrolled out of a ScrollViewer or pushed
+/// off-screen (e.g. a tall form on a small display). Tapping the raw coordinate
+/// then lands on whatever is actually there — the taskbar, the desktop, another
+/// window — instead of the intended element. The click tool turns a `false`
+/// here into a clear error rather than clicking the wrong target. Returns `true`
+/// (fail-open) when the rect can't be read, so legitimate clicks are never
+/// blocked by a transient query failure.
+pub fn point_in_window_bounds(hwnd: u64, x: i32, y: i32) -> bool {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    if hwnd == 0 {
+        return true;
+    }
+    let mut r = RECT::default();
+    let ok = unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r).is_ok() };
+    if !ok {
+        return true;
+    }
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn point_in_rect(x: i32, y: i32, left: i32, top: i32, width: i32, height: i32) -> bool {
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let (x, y, left, top, width, height) = (
+        i64::from(x),
+        i64::from(y),
+        i64::from(left),
+        i64::from(top),
+        i64::from(width),
+        i64::from(height),
+    );
+    x >= left && x < left + width && y >= top && y < top + height
+}
+
+/// True when `(x, y)` belongs to the live Windows virtual desktop.
+///
+/// Unlike a fixed negative-coordinate threshold, this admits every layout the
+/// OS actually reports. It also rejects the iconic `(-32000, -32000)` region
+/// when a transient `IsIconic` query races with UIA/GetWindowRect state.
+pub fn point_on_virtual_desktop(x: i32, y: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        point_in_rect(
+            x,
+            y,
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+/// True when `hwnd` is minimized (iconic).
+///
+/// Authoritative counterpart to [`is_iconic_sentinel_point`]: the capture path
+/// already refuses iconic windows outright (see `capture.rs`), and the input
+/// path needs the same signal so an element action can fail loudly instead of
+/// posting into the off-screen iconic region.
+pub fn window_is_iconic(hwnd: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsIconic(HWND(hwnd as *mut _)).as_bool() }
+}
+
+#[cfg(test)]
+mod task_view_desktop_tests {
+    use super::*;
+    use std::time::Instant;
+    use windows::core::{w, GUID};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+        RegisterClassW, ShowWindow, UnregisterClassW, MSG, PM_REMOVE, SW_SHOWNOACTIVATE,
+        WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    /// How long Explorer gets to act on a style change before we look.
+    const SETTLE: Duration = Duration::from_millis(1500);
+    /// Roughly how long a posted click burst keeps the guard armed.
+    const HOLD: Duration = Duration::from_millis(100);
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// Pump this thread's messages until `done` holds or `timeout` passes.
+    fn pump_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            if done() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Task View desktop ids as Explorer persists them (16-byte GUIDs).
+    fn task_view_desktop_ids() -> Vec<GUID> {
+        let mut bytes = vec![0u8; 16 * 64];
+        let mut len = bytes.len() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops"),
+                w!("VirtualDesktopIDs"),
+                RRF_RT_REG_BINARY,
+                None,
+                Some(bytes.as_mut_ptr().cast()),
+                Some(&mut len),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        bytes[..len as usize]
+            .chunks_exact(16)
+            .map(|b| {
+                GUID::from_values(
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    u16::from_le_bytes([b[4], b[5]]),
+                    u16::from_le_bytes([b[6], b[7]]),
+                    [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+                )
+            })
+            .collect()
+    }
+
+    /// #5711. No public API creates a Task View desktop, so make a second one
+    /// first (Win+Ctrl+D, then Win+Ctrl+Left to return):
+    /// `cargo test -p platform-windows --lib task_view_desktop -- --ignored`
+    #[test]
+    #[ignore = "needs an interactive session with a second Task View desktop; shows a window"]
+    fn guard_leaves_a_window_on_another_task_view_desktop_where_it_is() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let manager: IVirtualDesktopManager =
+                CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)
+                    .expect("virtual desktop manager");
+            let desktop_of = |hwnd: HWND| manager.GetWindowDesktopId(hwnd).unwrap_or_default();
+            let instance = GetModuleHandleW(None).expect("module handle");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("CuaNoActivateTaskViewDesktop"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0, "register window class");
+            // A plain unowned top-level window has a taskbar button that
+            // WS_EX_NOACTIVATE takes away. WS_EX_APPWINDOW would pin it and hide
+            // the bug.
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("cua NoActivateGuard Task View desktop test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                200,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create window");
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let registered = pump_until(Duration::from_secs(3), || {
+                desktop_of(hwnd) != GUID::zeroed()
+            });
+            assert!(
+                registered,
+                "the shell assigned the window a Task View desktop"
+            );
+            let current = desktop_of(hwnd);
+            let other = task_view_desktop_ids()
+                .into_iter()
+                .find(|id| *id != current)
+                .expect("a second Task View desktop (Win+Ctrl+D, then Win+Ctrl+Left)");
+
+            manager
+                .MoveWindowToDesktop(hwnd, &other)
+                .expect("move the test's own window to the other desktop");
+            assert!(
+                pump_until(Duration::from_secs(3), || desktop_of(hwnd) == other),
+                "the window reached the other desktop"
+            );
+            // Explorer reports the new desktop before it finishes the move; a
+            // style change in that window doesn't reproduce the bug.
+            pump_until(SETTLE, || false);
+            // Hold the guard across a pumped interval, as an actuation does, so
+            // Explorer observes the style while it is set.
+            let guard = NoActivateGuard::arm(hwnd);
+            pump_until(HOLD, || false);
+            drop(guard);
+            pump_until(SETTLE, || false);
+            let landed = desktop_of(hwnd);
+
+            // Back on the user's desktop, the guard still applies.
+            manager
+                .MoveWindowToDesktop(hwnd, &current)
+                .expect("move the window back to the user's desktop");
+            assert!(
+                pump_until(Duration::from_secs(3), || desktop_of(hwnd) == current),
+                "the window returned to the user's desktop"
+            );
+            let guard = NoActivateGuard::arm(hwnd);
+            let armed = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize;
+            drop(guard);
+
+            DestroyWindow(hwnd).expect("destroy window");
+            UnregisterClassW(class.lpszClassName, Some(instance.into())).expect("unregister class");
+            assert_eq!(landed, other, "the guard took the window off its desktop");
+            assert_ne!(armed, 0, "on the user's desktop the guard still applies");
+        }
+    }
 }
 
 /// One pen press-drag-release from screen `(sx0,sy0)` to `(sx1,sy1)`, with
@@ -435,6 +707,8 @@ pub fn inject_click_screen(target: u64, sx: i32, sy: i32, count: usize, button: 
 /// A single synthetic pen device is created for the whole stroke. The barrel
 /// button is held when `barrel` is set (secondary-button drag).
 fn pen_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize, barrel: bool) -> Result<()> {
+    let (sx0, sy0) = injection_point(sx0, sy0);
+    let (sx1, sy1) = injection_point(sx1, sy1);
     unsafe {
         let dev = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)
             .map_err(|e| anyhow::anyhow!("CreateSyntheticPointerDevice(PEN): {e}"))?;
@@ -462,7 +736,11 @@ fn pen_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize, barrel: bool) 
             },
         };
         // Press at the start.
-        let down = mk(POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, sx0, sy0);
+        let down = mk(
+            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            sx0,
+            sy0,
+        );
         let mut res = InjectSyntheticPointerInput(dev, &[down]);
         // Interpolated in-contact moves so frameworks that gate drag-tracking on
         // motion (rather than a single down→up) see a continuous stroke.
@@ -472,15 +750,19 @@ fn pen_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize, barrel: bool) 
             let t = i as f64 / steps as f64;
             let x = sx0 + ((sx1 - sx0) as f64 * t).round() as i32;
             let y = sy0 + ((sy1 - sy0) as f64 * t).round() as i32;
-            let mv = mk(POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, x, y);
+            let mv = mk(
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                x,
+                y,
+            );
             res = res.and(InjectSyntheticPointerInput(dev, &[mv]));
         }
         // Release at the end.
         sleep(Duration::from_millis(8));
         let up = mk(POINTER_FLAG_UP, sx1, sy1);
         res = res.and(InjectSyntheticPointerInput(dev, &[up]));
-        let _ = DestroySyntheticPointerDevice(dev);
-        res.map_err(|e| anyhow::anyhow!("InjectSyntheticPointerInput(pen drag): {e}"))?;
+        DestroySyntheticPointerDevice(dev);
+        res.map_err(|e| StrokeInterrupted(format!("InjectSyntheticPointerInput(pen drag): {e}")))?;
     }
     Ok(())
 }
@@ -501,6 +783,8 @@ static TOUCH_DEV: Mutex<isize> = Mutex::new(0);
 /// as touch/stylus and does NOT move the user's cursor. Serialized on the
 /// single shared device (one stroke at a time across all sessions).
 fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()> {
+    let (sx0, sy0) = injection_point(sx0, sy0);
+    let (sx1, sy1) = injection_point(sx1, sy1);
     let mut dev_guard = TOUCH_DEV.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         // A non-pointer-aware window (WPF) makes the OS promote the PRIMARY touch
@@ -538,8 +822,18 @@ fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()
                     },
                     touchFlags: 0,
                     touchMask: 0,
-                    rcContact: RECT { left: x - 2, top: y - 2, right: x + 2, bottom: y + 2 },
-                    rcContactRaw: RECT { left: x - 2, top: y - 2, right: x + 2, bottom: y + 2 },
+                    rcContact: RECT {
+                        left: x - 2,
+                        top: y - 2,
+                        right: x + 2,
+                        bottom: y + 2,
+                    },
+                    rcContactRaw: RECT {
+                        left: x - 2,
+                        top: y - 2,
+                        right: x + 2,
+                        bottom: y + 2,
+                    },
                     orientation: 0,
                     pressure: 512,
                 },
@@ -549,7 +843,11 @@ fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()
         // straight line between them), so a few in-contact frames with a tiny
         // dwell is plenty — and the shorter the stroke, the briefer the cursor
         // excursion before we snap it back.
-        let down = mk(POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, sx0, sy0);
+        let down = mk(
+            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            sx0,
+            sy0,
+        );
         let mut res = InjectSyntheticPointerInput(dev, &[down]);
         let steps = steps.clamp(1, 3);
         for i in 1..=steps {
@@ -557,7 +855,11 @@ fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()
             let t = i as f64 / steps as f64;
             let x = sx0 + ((sx1 - sx0) as f64 * t).round() as i32;
             let y = sy0 + ((sy1 - sy0) as f64 * t).round() as i32;
-            let mv = mk(POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, x, y);
+            let mv = mk(
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                x,
+                y,
+            );
             res = res.and(InjectSyntheticPointerInput(dev, &[mv]));
         }
         sleep(Duration::from_millis(2));
@@ -574,7 +876,9 @@ fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()
             let _ = SetCursorPos(cpos.x, cpos.y);
         }
         // device intentionally NOT destroyed — see TOUCH_DEV.
-        res.map_err(|e| anyhow::anyhow!("InjectSyntheticPointerInput(touch drag): {e}"))?;
+        res.map_err(|e| {
+            StrokeInterrupted(format!("InjectSyntheticPointerInput(touch drag): {e}"))
+        })?;
     }
     Ok(())
 }
@@ -601,7 +905,7 @@ pub fn inject_drag_screen(
     }
     let target_h = HWND(target as *mut _);
     unsafe {
-        if !IsWindow(target_h).as_bool() {
+        if !IsWindow(Some(target_h)).as_bool() {
             bail!("inject_drag_screen: invalid or stale target HWND");
         }
     }
@@ -613,42 +917,40 @@ pub fn inject_drag_screen(
         "right" => true,
         other => bail!("background injection supports left/right buttons only (got {other:?})"),
     };
+    // macOS-aligned contract: a `background` drag NEVER fronts/raises. WPF's
+    // Wisp stylus stack only PROCESSES injected input while the window is the
+    // ACTIVE foreground (verified by RE) — and background is not allowed to
+    // force that — so a WPF drag is simply undeliverable in background. Bail so
+    // the tool returns background_unavailable (escalate to foreground).
+    if crate::input::delivery::is_wpf_target_window(target) {
+        bail!(
+            "background drag is not deliverable to a WPF target — its Wisp stylus \
+             stack only processes injected input while the window is foreground, \
+             which background must not force. Escalate to delivery_mode:\"foreground\"."
+        );
+    }
+    // Coordinate-routed touch/pen lands on the topmost VISIBLE window at the
+    // start point. If the target is occluded there, bail rather than raise it.
+    if unsafe { !target_visible_at_point(target_h, sx0, sy0) } {
+        bail!(
+            "background drag cannot reach this target at the start point ({sx0},{sy0}) \
+             — it is occluded by another window. Escalate to delivery_mode:\"foreground\"."
+        );
+    }
     let prev_fg = unsafe { GetForegroundWindow() };
     // Left drag → touch contact (coordinate-routed). Right/barrel drag has no
     // touch equivalent, so fall back to a pen (rare).
-    let stroke = |()| if barrel { pen_drag(sx0, sy0, sx1, sy1, steps, true) } else { touch_drag(sx0, sy0, sx1, sy1, steps) };
-
-    // WPF (Wisp input) only PROCESSES injected stylus while it is the ACTIVE
-    // foreground window — raising it in z while it stays inactive is not enough
-    // (verified by RE). So for WPF we must briefly activate it (a visible raise
-    // + focus, which active⇒foreground⇒topmost also un-occludes), inject, then
-    // restore the user's foreground. Other coordinate-injection targets
-    // (Chromium/GTK) are pointer-aware and process injection in the background,
-    // so we hold them non-activatable and only raise them into the topmost band
-    // to win the hit-test when occluded — no focus steal.
-    let needs_active = crate::input::dispatch::is_wpf_target_window(target);
-    if needs_active {
-        // Break the no-raise contract for WPF: fully raise+activate it for the
-        // brief moment of the stroke so its Wisp input stack processes the
-        // injected stylus, then restore the user's window. The machine's
-        // foreground-lock is dropped (in-memory only) for this window so the
-        // raise is permitted, and restored immediately afterwards.
-        let _lock = unsafe { ForegroundLockGuard::disable() };
-        unsafe { force_foreground_hard(target_h); }
-        let r = stroke(());
-        unsafe {
-            if !prev_fg.0.is_null() && prev_fg != target_h {
-                force_foreground_hard(prev_fg);
-            }
+    let stroke = |()| {
+        if barrel {
+            pen_drag(sx0, sy0, sx1, sy1, steps, true)
+        } else {
+            touch_drag(sx0, sy0, sx1, sy1, steps)
         }
-        return r;
-    }
+    };
     // Chromium/GTK: pointer-aware, process injection in the background — hold
-    // non-activatable + raise into the topmost band to win the hit-test when
-    // occluded, no focus steal.
+    // non-activatable (no raise), inject, then re-assert the user's foreground.
     let r = {
         let _noact = NoActivateGuard::arm(target_h);
-        let _guard = unsafe { ZorderGuard::arm(target_h) };
         stroke(())
     };
     unsafe {
@@ -659,134 +961,92 @@ pub fn inject_drag_screen(
     r
 }
 
-/// Send `key` (+ optional `modifiers`) to a **background** target via the
-/// system input queue, with the target cloaked so the brief focus it needs
-/// never shows as a visible raise.
-///
-/// Keyboard input — unlike mouse — has no coordinate routing: synthesized keys
-/// go to the *focused* window of the foreground queue, so the target must hold
-/// focus to receive a SendInput accelerator (Ctrl+S, Ctrl+A) that frameworks
-/// detect via `GetKeyState`/`TranslateAccelerator`.
-///
-/// Capability-first contract: the keystroke MUST be delivered. We make a
-/// best-effort to preserve the background UX (cloak the target so its brief
-/// foreground stint is hidden, restore the user's foreground after), but we do
-/// NOT abandon the action to keep the UX:
-///   1. Cloak the target (DWM) so any raise is invisible.
-///   2. Bring it foreground via the AttachThreadInput trick (beats the
-///      foreground-lock even without UIAccess) and SendInput the combo, so
-///      `GetKeyState` updates and the accelerator actually fires.
-///   3. If focus genuinely can't be obtained, fall back to PostMessage so the
-///      key still reaches the window (best-effort; may miss GetKeyState-gated
-///      accelerators, but never silently drops the action).
-///   4. Restore the user's foreground and uncloak.
-pub fn inject_key_cloaked(target: u64, key: &str, modifiers: &[&str]) -> Result<()> {
-    let target_h = HWND(target as *mut _);
-    if target_h.0.is_null() {
-        bail!("invalid target hwnd");
-    }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target) {
-        bail!(msg);
+#[cfg(test)]
+mod iconic_sentinel_tests {
+    use super::*;
+
+    /// The exact rect Win32 hands back for a minimized window, as documented on
+    /// the capture-path guard in `capture.rs`.
+    const ICONIC_RECT: (i32, i32, i32, i32) = (-32000, -32000, -31840, -31972);
+
+    #[test]
+    fn virtual_desktop_membership_has_no_magic_negative_ceiling() {
+        assert!(point_in_rect(-31920, 50, -40000, 0, 50000, 2000));
     }
 
-    let _serial = fg_serialize(); // one cloaked-foreground op at a time (1s ceiling)
-    let prev_fg = unsafe { GetForegroundWindow() };
-    let cloaked = unsafe { target_h != prev_fg && set_cloak(target_h, true) };
-    let got_fg = unsafe { force_foreground_attached(target_h) };
+    #[test]
+    fn iconic_center_is_outside_an_ordinary_virtual_desktop() {
+        let (left, top, right, bottom) = ICONIC_RECT;
+        let (cx, cy) = ((left + right) / 2, (top + bottom) / 2);
+        assert!(!point_in_rect(cx, cy, -2560, -1080, 6400, 3240));
+    }
 
-    let result = if got_fg {
-        // Target is foreground (cloaked): send_key_synthesized's own
-        // SetForegroundWindow is a no-op success; SendInput updates GetKeyState
-        // so the accelerator fires.
-        crate::input::send_key_synthesized(target, key, modifiers)
-    } else {
-        // Couldn't focus the target even with the attach trick — deliver
-        // best-effort via PostMessage rather than dropping the action.
-        crate::input::post_key(target, key, modifiers)
-    };
+    #[test]
+    fn iconic_value_on_either_axis_is_outside_the_desktop() {
+        assert!(!point_in_rect(640, -32000, -2560, -1080, 6400, 3240));
+        assert!(!point_in_rect(-32000, 480, -2560, -1080, 6400, 3240));
+    }
 
-    unsafe {
-        if !prev_fg.0.is_null() && prev_fg != target_h {
-            force_foreground_attached(prev_fg);
-        }
-        if cloaked {
-            let _ = set_cloak(target_h, false);
+    #[test]
+    fn real_negative_origin_monitor_points_remain_valid() {
+        for (x, y) in [
+            (-1920, 0),
+            (-1795, 383),
+            (-2560, 0),
+            (0, -1080),
+            (-1920, -1080),
+            (0, 0),
+            (1920, 1080),
+        ] {
+            assert!(point_in_rect(x, y, -2560, -1080, 6400, 3240));
         }
     }
-    result
-}
 
-/// Type `text` into a **background** target via real SendInput Unicode
-/// keystrokes, cloaked so the brief focus is hidden, then restore foreground.
-///
-/// For targets that ignore a posted `WM_CHAR` (WPF, whose TextBox only consumes
-/// real keyboard input routed through its own input manager), `post_type_text`
-/// silently does nothing. This delivers genuine `KEYEVENTF_UNICODE` keystrokes
-/// to the focused control while the target briefly (and invisibly) holds focus.
-/// Capability-first: the text is delivered; the focus flicker is hidden and the
-/// user's foreground restored. Caller should focus the field first (a prior
-/// background click on it) so the keystrokes land in the right control.
-pub fn inject_text_cloaked(target: u64, text: &str) -> Result<()> {
-    let target_h = HWND(target as *mut _);
-    if target_h.0.is_null() {
-        bail!("invalid target hwnd");
-    }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target) {
-        bail!(msg);
-    }
-    let _serial = fg_serialize(); // one cloaked-foreground op at a time (1s ceiling)
-    let prev_fg = unsafe { GetForegroundWindow() };
-    let cloaked = unsafe { target_h != prev_fg && set_cloak(target_h, true) };
-    let got_fg = unsafe { force_foreground_attached(target_h) };
-
-    let result = if got_fg {
-        unsafe { send_unicode(text) }
-    } else {
-        crate::input::post_type_text(target, text)
-    };
-
-    unsafe {
-        if !prev_fg.0.is_null() && prev_fg != target_h {
-            force_foreground_attached(prev_fg);
-        }
-        if cloaked {
-            let _ = set_cloak(target_h, false);
-        }
-    }
-    result
-}
-
-fn key_unicode(unit: u16, up: bool) -> INPUT {
-    let mut flags = KEYEVENTF_UNICODE;
-    if up {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0),
-                wScan: unit,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
+    #[test]
+    fn virtual_desktop_edges_and_invalid_extents_fail_closed() {
+        assert!(point_in_rect(-1795, 383, -2560, -1080, 6400, 3240));
+        assert!(!point_in_rect(-2561, 383, -2560, -1080, 6400, 3240));
+        assert!(!point_in_rect(3840, 0, -2560, -1080, 6400, 3240));
+        assert!(!point_in_rect(0, 0, 0, 0, 0, 1080));
+        assert!(!point_in_rect(0, 0, 0, 0, 1920, -1));
     }
 }
 
-unsafe fn send_unicode(text: &str) -> Result<()> {
-    let mut ev: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
-    for u in text.encode_utf16() {
-        ev.push(key_unicode(u, false));
-        ev.push(key_unicode(u, true));
+// (Removed inject_key_cloaked / inject_text_cloaked.) The macOS-aligned
+// contract forbids a `background` actuation from grabbing focus — even a
+// *cloaked* (hidden) one. Keyboard/text that the target's input stack would
+// drop in the background (VCL/classic-Win32 accelerators, Chromium key-combos,
+// WPF/terminal text) is now reported as `background_unavailable`; the agent
+// escalates to `delivery_mode:"foreground"`, which uses the explicit
+// SetForegroundWindow path (send_key_synthesized / send_text_synthesized).
+
+#[cfg(test)]
+mod injection_point_tests {
+    use super::screen_to_injection_point;
+
+    #[test]
+    fn primary_at_origin_is_unchanged() {
+        assert_eq!(screen_to_injection_point(1000, 700, 0, 0), (1000, 700));
     }
-    if ev.is_empty() {
-        return Ok(());
+
+    #[test]
+    fn monitor_left_of_primary_shifts_by_its_width() {
+        // Primary 3360x1440 at x 0, second monitor 1760x1440 at x -1760.
+        assert_eq!(screen_to_injection_point(1000, 700, -1760, 0), (2760, 700));
+        assert_eq!(screen_to_injection_point(-1000, 700, -1760, 0), (760, 700));
+        assert_eq!(screen_to_injection_point(-1760, 0, -1760, 0), (0, 0));
     }
-    let sent = SendInput(&ev, std::mem::size_of::<INPUT>() as i32);
-    if sent as usize != ev.len() {
-        bail!("SendInput typed only {sent} of {} key events", ev.len());
+
+    #[test]
+    fn monitor_above_primary_shifts_y() {
+        assert_eq!(
+            screen_to_injection_point(-5, -10, -1920, -1080),
+            (1915, 1070)
+        );
     }
-    Ok(())
+
+    #[test]
+    fn extreme_values_saturate() {
+        assert_eq!(screen_to_injection_point(i32::MAX, 0, -1, 0), (i32::MAX, 0));
+    }
 }

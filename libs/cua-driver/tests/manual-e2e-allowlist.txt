@@ -52,3 +52,8 @@ authorized_live_jev_use_demo_test::authorized_visual_only_window_demo | Needs th
 
 # Packaged Notepad reads VK_PACKET ahead of translation (#4830). Manual on the Windows Space image.
 installed_app_notepad_windows_test::foreground_type_text_round_trips_through_notepad_save | Windows Space gate: packaged Notepad VK_PACKET read-ahead (#4830); record build, Notepad version, layout and IME
+
+# Focus arbitration: real session event taps require Accessibility and a quiet desktop.
+focus_activity_native_test::external_modifier_notice | Helper process for manual native focus tests; posts only an unchanged modifier notification, never a character or mouse click
+focus_activity_native_test::native_watch_distinguishes_driver_input_and_retains_delayed_external_input | Manual macOS event-tap provenance gate: requires Accessibility and a quiet desktop
+focus_activity_native_test::native_restoration_preserves_user_selected_app | Manual AppKit foreground gate: builds two disposable apps and verifies external input prevents immediate and delayed restoration; run tests/fixtures/apps/macos/focus-switch/run.py

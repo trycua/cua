@@ -184,6 +184,9 @@ pub struct ContainerRuntime {
     snap: tokio::sync::OnceCell<snapshot::Support>,
     /// Whether the engine's `runsc` keeps a Space's files ([`gvisor::keeps_files`]), probed once.
     runsc_files: tokio::sync::OnceCell<bool>,
+    /// What the engine host's nftables supports, with when it was asked
+    /// ([`egress::EngineCaps`]).
+    engine_caps: tokio::sync::Mutex<Option<(std::time::Instant, egress::EngineCaps)>>,
 }
 
 /// Whether saving a container's root filesystem needs it streamed out through
@@ -349,6 +352,7 @@ impl ContainerRuntime {
             oci_runtime: Mutex::new(None),
             engine_cpus: Mutex::new(None),
             snap: tokio::sync::OnceCell::new(),
+            engine_caps: tokio::sync::Mutex::new(None),
             runsc_files: tokio::sync::OnceCell::new(),
         })
     }

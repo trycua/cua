@@ -407,24 +407,34 @@ fn watch_self_activation(
     use std::time::Instant;
     // Read before anything happens: after a key loss the user's app may
     // report no focused window.
-    let user_key_window = crate::input::skylight::key_window_of_pid(front);
+    let mut user_key_window = crate::input::skylight::key_window_of_pid(front);
     // A Chrome window the user had placed above their own stays there.
-    let above_before = crate::key_focus_guard::target_window_above_front(pid, front);
-    let rekey =
-        || user_key_window.is_some_and(|wid| crate::input::skylight::return_key_to(front, wid));
+    let mut above_before = crate::key_focus_guard::target_window_above_front(pid, front);
+    let rekey = |front, window: Option<u32>| {
+        window.is_some_and(|wid| crate::input::skylight::return_key_to(front, wid))
+    };
     let mut last_rekey = Instant::now();
     let mut last_order_check = Instant::now();
     // With `rearm`, the watch outlives single driver activations and user
     // switches: once the driver or the user has put Chrome in front, it
     // leaves Chrome alone until Chrome is no longer in front, then holds off
     // briefly and re-arms. Without it, the first of those ends the watch.
+    let mut front = front;
     let mut quiet_until = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         if !undo.is_armed() {
             if !rearm {
                 return;
             }
-            if crate::input::skylight::front_process_pid() != Some(pid) {
+            if Instant::now() < quiet_until {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            if let Some(current) = crate::input::skylight::front_process_pid().filter(|p| *p != pid)
+            {
+                front = current;
+                user_key_window = crate::input::skylight::key_window_of_pid(front);
+                above_before = crate::key_focus_guard::target_window_above_front(pid, front);
                 undo = UndoWatch::arm();
                 quiet_until = Instant::now() + Duration::from_millis(400);
             }
@@ -438,7 +448,7 @@ fn watch_self_activation(
                 // Not when the user switched to Chrome themselves.
                 if undo.decide() == Decision::Undo {
                     came_forward.store(true, Ordering::SeqCst);
-                    if !rekey() {
+                    if !rekey(front, user_key_window) {
                         crate::key_focus_guard::revert_now(pid, front, &undo);
                     }
                 }
@@ -455,7 +465,7 @@ fn watch_self_activation(
                     // Chrome orders its window front a few ms after it
                     // activates itself.
                     came_forward.store(true, Ordering::SeqCst);
-                    rekey();
+                    rekey(front, user_key_window);
                     if crate::key_focus_guard::target_window_above_front(pid, front) {
                         crate::key_focus_guard::restore_order_now(pid, front, &undo);
                     }
@@ -464,7 +474,7 @@ fn watch_self_activation(
                     && undo.is_armed()
                 {
                     // In front again, but key status stayed with Chrome.
-                    rekey();
+                    rekey(front, user_key_window);
                     last_rekey = Instant::now();
                 }
             }
@@ -1019,7 +1029,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         if let (Some(prior), Ok(child_pid)) = (prior_front, i32::try_from(child.id())) {
             let front_moved = crate::input::skylight::front_process_pid()
                 .is_some_and(|front| front != prior && front != child_pid);
-            if prior != child_pid && watch.epoch().is_current() && !front_moved {
+            if prior != child_pid && watch.is_armed() && !front_moved {
                 let lease = crate::focus_steal::FocusStealPreventer::begin_suppression_for(
                     Some(child_pid),
                     prior,

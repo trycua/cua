@@ -9,8 +9,9 @@
 //! and the browser attach watcher. Each action arms one [`UndoWatch`] and
 //! asks [`UndoWatch::decide`] before it undoes anything. It must leave the change
 //! alone when the driver itself has made an app frontmost since then
-//! ([`note_intentional`]), or when the user just pressed a mouse button or
-//! a modifier key and may have switched apps themselves. A watch that left a
+//! ([`note_intentional`]), or when the user pressed a mouse button or
+//! a modifier key since the action was armed. An input generation retains
+//! that evidence even when the first activation notice is delayed. A watch that left a
 //! change alone stays that way, so a later check does not undo the user's
 //! switch once the input is a second old.
 //!
@@ -28,6 +29,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::focus_steal::SuppressionLease;
+
+#[path = "focus_activity.rs"]
+mod activity;
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -116,6 +120,7 @@ pub struct UndoWatch(Arc<WatchState>);
 #[derive(Debug)]
 struct WatchState {
     armed: Epoch,
+    input: activity::Stamp,
     /// Set by the first Leave. A lock, so two watchers of one action that
     /// decide at once cannot see Undo after the other saw Leave.
     left: Mutex<bool>,
@@ -123,12 +128,20 @@ struct WatchState {
 
 impl UndoWatch {
     pub fn arm() -> Self {
-        Self::armed_at(Epoch::now())
+        activity::start();
+        let watch = Self::armed_at(Epoch::now());
+        // Preserve the conservative pre-action grace period. Later decisions
+        // use the retained generation, not the age of the last event (#9192).
+        if activity::recent() || user_switched_recently() {
+            watch.leave();
+        }
+        watch
     }
 
-    fn armed_at(armed: Epoch) -> Self {
+    pub(crate) fn armed_at(armed: Epoch) -> Self {
         Self(Arc::new(WatchState {
             armed,
+            input: activity::snapshot(),
             left: Mutex::new(false),
         }))
     }
@@ -137,10 +150,10 @@ impl UndoWatch {
         self.0.armed
     }
 
-    /// Whether this watch may still undo: it has left nothing alone and the
-    /// driver activated no app since it was armed.
+    /// Recheck the same decision before every order/key-focus restoration.
+    /// User activity and monitoring loss permanently disarm all action clones.
     pub fn is_armed(&self) -> bool {
-        !self.has_left() && self.0.armed.is_current()
+        self.decide() == Decision::Undo
     }
 
     /// Leave every change alone from now on, as after a `Leave`.
@@ -163,7 +176,9 @@ impl UndoWatch {
     /// Whether the activation just observed may be undone. Call it only when
     /// there is one to undo: a `Leave` is final for this watch.
     pub fn decide(&self) -> Decision {
-        self.decide_with(Epoch::now, user_switched_recently)
+        self.decide_with(Epoch::now, || {
+            activity::snapshot().invalidates(self.0.input)
+        })
     }
 
     fn decide_with(

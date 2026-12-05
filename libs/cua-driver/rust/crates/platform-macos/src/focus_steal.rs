@@ -298,7 +298,13 @@ impl Dispatcher {
         restore_to: i32,
         origin: &'static str,
     ) -> SuppressionHandle {
-        self.add_entry(target_pid, None, restore_to, origin, UndoWatch::arm())
+        self.add_entry(
+            target_pid,
+            None,
+            restore_to,
+            origin,
+            UndoWatch::armed_at(crate::focus_arbiter::Epoch::now()),
+        )
     }
 
     /// Add a wildcard entry that ignores one intentional target activation.
@@ -314,7 +320,7 @@ impl Dispatcher {
             Some(allowed_pid),
             restore_to,
             origin,
-            UndoWatch::arm(),
+            UndoWatch::armed_at(crate::focus_arbiter::Epoch::now()),
         )
     }
 
@@ -362,13 +368,9 @@ impl Dispatcher {
 
     /// Snapshot the entries (cloned to a small Vec) — used by tests
     /// and the activation handler to evaluate matches without holding
-    /// the lock across the restore call. A matching entry restores only when
-    /// `may_undo` allows it for the entry's watch.
-    fn snapshot_matches(
-        &self,
-        activated_pid: i32,
-        may_undo: impl Fn(&UndoWatch) -> bool,
-    ) -> Vec<i32> {
+    /// the lock across the restore call. The caller rechecks the cloned watch
+    /// directly before restoring; input can arrive after this snapshot.
+    fn snapshot_watches(&self, activated_pid: i32) -> Vec<(i32, UndoWatch)> {
         let mut guard = self.entries.lock().unwrap();
         // Reap expired entries first — keeps the dispatcher honest even
         // if the janitor hasn't ticked yet.
@@ -380,16 +382,24 @@ impl Dispatcher {
                 if e.allowed_pid == Some(activated_pid) {
                     return false;
                 }
-                let matched = match e.target_pid {
+                match e.target_pid {
                     Some(p) => p == activated_pid,
                     // Wildcard: match any activation except the restore_to
                     // pid (don't fight ourselves when we re-activate the
                     // prior frontmost).
                     None => activated_pid != e.restore_to,
-                };
-                matched && may_undo(&e.watch)
+                }
             })
-            .map(|e| e.restore_to)
+            .map(|e| (e.restore_to, e.watch.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn snapshot_matches(&self, pid: i32, may_undo: impl Fn(&UndoWatch) -> bool) -> Vec<i32> {
+        self.snapshot_watches(pid)
+            .into_iter()
+            .filter(|(_, watch)| may_undo(watch))
+            .map(|(pid, _)| pid)
             .collect()
     }
 
@@ -558,10 +568,10 @@ fn handle_activation(dispatcher: &Arc<Dispatcher>, note: &objc2_foundation::NSNo
     };
 
     note_activation(activated_pid);
-    let restore_pids =
-        dispatcher.snapshot_matches(activated_pid, |watch| watch.decide() == Decision::Undo);
-    for pid in restore_pids {
-        restore_focus(pid);
+    for (pid, watch) in dispatcher.snapshot_watches(activated_pid) {
+        if watch.decide() == Decision::Undo {
+            restore_focus(pid);
+        }
     }
 }
 
@@ -765,7 +775,7 @@ mod tests {
                     allowed_pid: None,
                     restore_to: 7,
                     deadline: Instant::now() - Duration::from_secs(1),
-                    watch: UndoWatch::arm(),
+                    watch: UndoWatch::armed_at(crate::focus_arbiter::Epoch::now()),
                     origin: "test.leak",
                 },
             );

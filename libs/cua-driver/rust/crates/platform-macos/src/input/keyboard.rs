@@ -103,7 +103,7 @@ pub fn press_key_while(
         key_event(up.0, up.1, up.2)?,
     );
     let submit_down = prepare_keyboard_event(pid, &down);
-    if !may_send() {
+    if super::shutting_down() || !may_send() {
         return Ok(false);
     }
     submit_down();
@@ -272,7 +272,7 @@ pub fn type_text_while(
                 }
             };
             let submit_down = prepare_keyboard_event(pid, &down);
-            if !may_send() {
+            if super::shutting_down() || !may_send() {
                 return Ok(sent);
             }
             submit_down();
@@ -287,7 +287,7 @@ pub fn type_text_while(
     for ch in text.chars() {
         let (down, up) = char_key_events(&source, ch)?;
         let submit_down = prepare_keyboard_event(pid, &down);
-        if !may_send() {
+        if super::shutting_down() || !may_send() {
             return Ok(sent);
         }
         submit_down();

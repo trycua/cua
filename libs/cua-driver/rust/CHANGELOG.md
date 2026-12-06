@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.73.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.2...cua-driver-rs-v0.73.3) (2026-12-06)
+
+
+### Bug Fixes
+
+* **cua-driver:** bound the macOS capture consent read so get_window_state cannot hang ([#9143](https://github.com/trycua/cua/issues/9143)) ([043f13c](https://github.com/trycua/cua/commit/043f13c29d1dd501f59e678696ab408d76ecd3e3))
+
 ## [0.73.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.1...cua-driver-rs-v0.73.2) (2026-12-06)
 
 

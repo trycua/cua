@@ -59,6 +59,7 @@ type Gateway struct {
 	rules   *policy.Store
 	events  *events.Sink
 	network policy.Network
+	gwIP    netip.Addr
 	conns   *registry
 	dns     *resolver
 	// The names the resolver answered for each address ([bindings]).
@@ -159,6 +160,7 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 			HostIP:    hostIP,
 			HostAddrs: hostAddrs(),
 		},
+		gwIP:         netip.MustParseAddr(cfg.GatewayIP),
 		conns:        newRegistry(),
 		bound:        newBindings(),
 		pool:         pool,
@@ -259,9 +261,22 @@ func (g *Gateway) AcceptQemu(ctx context.Context, conn net.Conn) error {
 	return g.sw.Accept(ctx, conn, types.QemuProtocol)
 }
 
+// verdictFor evaluates f for proto/dst:port. On vfkit (macOS Lume) VMs, the
+// macOS guest NECP Local Network Privacy blocks Cua Spacesd / sandboxed apps
+// from dialing non-gateway on-subnet peers like HostIP (10.0.3.2), while
+// exempting the default gateway (10.0.3.1). Alias non-DNS traffic to GatewayIP
+// onto HostIP's rules so http://host:<port> works without widening any policy.
+func (g *Gateway) verdictFor(f *policy.File, proto policy.Proto, dst netip.Addr, port uint16) policy.Verdict {
+	effectiveDst := dst
+	if g.cfg.Listen.Vfkit != "" && port != 53 && g.network.HostIP.IsValid() && dst == g.gwIP && dst != g.network.HostIP {
+		effectiveDst = g.network.HostIP
+	}
+	return f.DecideNamed(&g.network, proto, effectiveDst, port, g.bound.names(dst))
+}
+
 // decide is the rules' answer, with an event when they refuse.
 func (g *Gateway) decide(proto policy.Proto, dst netip.Addr, port uint16) policy.Verdict {
-	v := g.rules.Current().DecideNamed(&g.network, proto, dst, port, g.bound.names(dst))
+	v := g.verdictFor(g.rules.Current(), proto, dst, port)
 	if !v.Accept {
 		g.events.Emit(events.Blocked, v.Reason, string(proto), netip.AddrPortFrom(dst, port))
 		log.Debugf("refused %s %s: %s", proto, netip.AddrPortFrom(dst, port), v.Reason)
@@ -272,7 +287,7 @@ func (g *Gateway) decide(proto policy.Proto, dst netip.Addr, port uint16) policy
 // recheck closes the open connections the new rules refuse.
 func (g *Gateway) recheck(f *policy.File) {
 	for _, c := range g.conns.snapshot() {
-		v := f.DecideNamed(&g.network, c.proto, c.dst, c.port, g.bound.names(c.dst))
+		v := g.verdictFor(f, c.proto, c.dst, c.port)
 		if !v.Accept {
 			g.events.Emit(events.Blocked, v.Reason, string(c.proto), netip.AddrPortFrom(c.dst, c.port))
 			c.close()

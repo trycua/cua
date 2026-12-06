@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.73.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.1...cua-driver-rs-v0.73.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* **cua-driver/macos:** read capture approvals from the account home, not HOME ([#9238](https://github.com/trycua/cua/issues/9238)) ([a2be24d](https://github.com/trycua/cua/commit/a2be24d913387fe247ff3230a53889346831f185))
+
 ## [0.73.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.0...cua-driver-rs-v0.73.1) (2026-12-04)
 
 

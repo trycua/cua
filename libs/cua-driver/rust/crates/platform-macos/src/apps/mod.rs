@@ -3,6 +3,7 @@
 
 //! macOS app enumeration via NSWorkspace and NSRunningApplication.
 
+pub(crate) mod launch_env;
 mod names;
 pub mod nsworkspace;
 

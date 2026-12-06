@@ -661,12 +661,26 @@ pub(crate) async fn acquire_key_scope(
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || key_scope(pid, Some(wid))).await {
-        Ok(Ok(scope)) => Ok(scope),
-        Ok(Err(_)) if crate::input::skylight::windowserver_connection_invalid() => {
+    match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {
+        Ok(scope) => scope,
+        Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
+            "Could not prepare the key window for pid {pid}: {error}"
+        ))),
+    }
+}
+
+/// Blocking [`acquire_key_scope`] for a background window, for callers that
+/// already run off the runtime.
+pub(crate) fn key_scope_or_refusal(
+    pid: i32,
+    wid: u32,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    match key_scope(pid, Some(wid)) {
+        Ok(scope) => Ok(scope),
+        Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))
         }
-        Ok(Err(reason)) => Err(background_refusal_result(
+        Err(reason) => Err(background_refusal_result(
             pid,
             wid,
             &cua_driver_core::background_input::BackgroundRefusal {
@@ -675,9 +689,6 @@ pub(crate) async fn acquire_key_scope(
                 advice: Some("foreground"),
             },
         )),
-        Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "Could not prepare the key window for pid {pid}: {error}"
-        ))),
     }
 }
 

@@ -276,6 +276,13 @@ pub fn retire_runtime(service: &CaptureService) {
     service.retire_runtime();
 }
 
+/// What the agent and `cua-driver doctor` are told when a desktop capture
+/// holds the X11 windows only, after "this frame has" or "each frame has".
+pub(crate) const X11_WINDOWS_ONLY_NOTE: &str = "X11 windows only: the X \
+     server cannot read its root window (rootless Xwayland) and no compositor capture \
+     route answered, so native Wayland windows are missing from it and X11 windows \
+     under them show through";
+
 #[cfg(test)]
 mod tests {
     use super::*;

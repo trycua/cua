@@ -1,5 +1,72 @@
 # Changelog
 
+## [0.41.59](https://github.com/trycua/cua/compare/cua-spaces-v0.41.58...cua-spaces-v0.41.59) (2026-12-05)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.16 in Cua Spaces ([#9220](https://github.com/trycua/cua/issues/9220)) ([87591f2](https://github.com/trycua/cua/commit/87591f22d0ca7b1aaa12e388effc103d9bb589ce))
+
+## [0.41.58](https://github.com/trycua/cua/compare/cua-spaces-v0.41.57...cua-spaces-v0.41.58) (2026-12-05)
+
+
+### Performance Improvements
+
+* **cua-vmm:** ask the engine host what nftables supports once, not on every create ([#9216](https://github.com/trycua/cua/issues/9216)) ([3f3a48a](https://github.com/trycua/cua/commit/3f3a48aa6c7252713f456f7c69c16786ed3bf434))
+
+## [0.41.57](https://github.com/trycua/cua/compare/cua-spaces-v0.41.56...cua-spaces-v0.41.57) (2026-12-05)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.73.1 in Cua Spaces ([#9207](https://github.com/trycua/cua/issues/9207)) ([425ad52](https://github.com/trycua/cua/commit/425ad526dd812ea49e3447dcb2b2136f379aa4d5))
+
+## [0.41.56](https://github.com/trycua/cua/compare/cua-spaces-v0.41.55...cua-spaces-v0.41.56) (2026-12-05)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.15 in Cua Spaces ([#9212](https://github.com/trycua/cua/issues/9212)) ([8137e8d](https://github.com/trycua/cua/commit/8137e8d358ce883ea53c9faf15d8617be4def874))
+
+## [0.41.55](https://github.com/trycua/cua/compare/cua-spaces-v0.41.54...cua-spaces-v0.41.55) (2026-12-05)
+
+
+### Bug Fixes
+
+* **cua-vmm:** a fork of a memory checkpoint keeps the source's mounts ([#9202](https://github.com/trycua/cua/issues/9202)) ([faddc0f](https://github.com/trycua/cua/commit/faddc0f018c69153da0f01eb3f339f2d3f70fd0d))
+
+## [0.41.54](https://github.com/trycua/cua/compare/cua-spaces-v0.41.53...cua-spaces-v0.41.54) (2026-12-04)
+
+
+### Bug Fixes
+
+* **spaces:** keep a container Space's files across stop and start, with files: keep | discard ([#9195](https://github.com/trycua/cua/issues/9195)) ([8d05201](https://github.com/trycua/cua/commit/8d052010372eedbc860172c87f88fbd0e81ed13e))
+
+## [0.41.53](https://github.com/trycua/cua/compare/cua-spaces-v0.41.52...cua-spaces-v0.41.53) (2026-12-03)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.73.0 in Cua Spaces ([#9165](https://github.com/trycua/cua/issues/9165)) ([7ed142d](https://github.com/trycua/cua/commit/7ed142dc984db26fe6a0f6ffcb12c678e015c29d))
+
+## [0.41.52](https://github.com/trycua/cua/compare/cua-spaces-v0.41.51...cua-spaces-v0.41.52) (2026-12-03)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.13 in Cua Spaces ([#9166](https://github.com/trycua/cua/issues/9166)) ([9a49284](https://github.com/trycua/cua/commit/9a492848867b4a25f468176e2e231e7485d3bed6))
+
+## [0.41.51](https://github.com/trycua/cua/compare/cua-spaces-v0.41.50...cua-spaces-v0.41.51) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cua-cli:** read a Space's console log from the engine it runs on ([#9160](https://github.com/trycua/cua/issues/9160)) ([cf2a865](https://github.com/trycua/cua/commit/cf2a865102f89b26aef0674fea1065edbf4b8a91)), closes [#8554](https://github.com/trycua/cua/issues/8554)
+* **cua-daemon:** keep a stored Space's sharing and durable name in ListSpaces and GetSpace ([#9156](https://github.com/trycua/cua/issues/9156)) ([a90b656](https://github.com/trycua/cua/commit/a90b65685d5fa200336cc1334374ebe1060f718d)), closes [#8689](https://github.com/trycua/cua/issues/8689)
+* **cua-spaces-cluster:** do not dial idle draining direct hosts before the first discovery ([#9158](https://github.com/trycua/cua/issues/9158)) ([ef1df82](https://github.com/trycua/cua/commit/ef1df827417965e6b19930898eb71ba7730f9afa)), closes [#8811](https://github.com/trycua/cua/issues/8811)
+* **cua-spaces:** register a relay /m/&lt;id&gt; URL as its own Space ([#9157](https://github.com/trycua/cua/issues/9157)) ([cf2eaa9](https://github.com/trycua/cua/commit/cf2eaa92d6820a087efed0135af007a92ddb791b)), closes [#8688](https://github.com/trycua/cua/issues/8688)
+* **cua-vmm:** let the localhost preset reach a host alias inside another tree's subnet ([#9159](https://github.com/trycua/cua/issues/9159)) ([1bef6dc](https://github.com/trycua/cua/commit/1bef6dc9548e9320a938b2a7ca9d4d221b87ede3)), closes [#8551](https://github.com/trycua/cua/issues/8551)
+
 ## [0.41.50](https://github.com/trycua/cua/compare/cua-spaces-v0.41.49...cua-spaces-v0.41.50) (2026-12-02)
 
 

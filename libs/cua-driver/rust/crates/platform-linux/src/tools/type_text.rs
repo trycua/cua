@@ -912,7 +912,7 @@ impl Tool for TypeTextTool {
                 // Background: real key events through the XI2 virtual master
                 // keyboard (xterm/gnome-terminal accept them like physical input).
                 match background_text_route(&cursor_id, pid, xid, &text_t, pacing)? {
-                    Some(KeyRoute::Mpx(report)) => Ok((crate::input::MPX_UINPUT_PATH, Some(report))),
+                    Some(KeyRoute::Mpx(report)) => Ok((crate::input::MPX_UINPUT_PATH, Some(*report))),
                     _ => Ok(("background_unavailable", None)),
                 }
             })
@@ -1004,7 +1004,7 @@ impl Tool for TypeTextTool {
             .await;
             match result {
                 Ok(Ok(Some(KeyRoute::Mpx(report)))) => {
-                    return type_text_mpx_result(text_len, report)
+                    return type_text_mpx_result(text_len, *report)
                 }
                 Ok(Err(e)) => return input_error_result(e),
                 Err(e) => return ToolResult::error(format!("Task error: {e}")),
@@ -1050,7 +1050,7 @@ impl Tool for TypeTextTool {
                         "Typed {text_len} character(s) into the focused terminal (pty)."
                     ))
                     .with_structured(type_text_structured("key_events", text_len, false)),
-                    Ok(Ok(Some(KeyRoute::Mpx(report)))) => type_text_mpx_result(text_len, report),
+                    Ok(Ok(Some(KeyRoute::Mpx(report)))) => type_text_mpx_result(text_len, *report),
                     Ok(Ok(_)) => background_keyboard_refusal(atspi_up()),
                     Ok(Err(e)) => input_error_result(e),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -1189,7 +1189,7 @@ impl Tool for TypeTextTool {
             // No a11y editable, no pty: real key events through the XI2 virtual
             // master keyboard are the last focus-free route.
             match background_text_route(&cursor_id, pid, xid, &text, pacing)? {
-                Some(KeyRoute::Mpx(report)) => Ok((crate::input::MPX_UINPUT_PATH, Some(report))),
+                Some(KeyRoute::Mpx(report)) => Ok((crate::input::MPX_UINPUT_PATH, Some(*report))),
                 _ => Ok(("background_unavailable", None)),
             }
         })
@@ -1241,7 +1241,7 @@ fn background_text_route(
     }) {
         Ok((mut report, guard)) => {
             report.focus_guard = guard;
-            Ok(Some(KeyRoute::Mpx(report)))
+            Ok(Some(KeyRoute::Mpx(Box::new(report))))
         }
         Err(error) if crate::input::is_uinput_unavailable(&error) => Err(error),
         Err(error) if is_popup_keyboard_grab(&error) => Err(error),

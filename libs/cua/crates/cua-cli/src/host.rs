@@ -445,6 +445,12 @@ Examples:
         /// auto, or an engine the location offers (lume, runc, gvisor, qemu).
         #[arg(long)]
         runtime: Option<String>,
+        /// Whether a local container Space keeps its files when it stops:
+        /// `keep` (default; `/tmp` is memory and starts empty) or `discard`
+        /// (it starts warm and can take memory checkpoints, and its root
+        /// filesystem is gone after a stop). Other kinds keep their disk.
+        #[arg(long, value_name = "keep|discard")]
+        files: Option<String>,
         /// vCPUs.
         #[arg(long)]
         cpus: Option<u32>,
@@ -1741,6 +1747,7 @@ pub async fn run_spaces_sdk(
             name,
             kind,
             runtime,
+            files,
             cpus,
             memory_mb,
             disk_gb,
@@ -1800,6 +1807,7 @@ pub async fn run_spaces_sdk(
                 on: on.clone(),
                 kind: kind.clone(),
                 runtime: runtime.clone(),
+                files: files.clone(),
                 name,
                 cpus,
                 memory_mb,

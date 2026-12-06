@@ -4,7 +4,7 @@ Agents should configure the bundled ``cua-driver mcp`` executable directly
 through their runtime's MCP client instead of importing a language MCP facade.
 """
 
-__version__ = "0.72.0"  # x-release-please-version
+__version__ = "0.73.1"  # x-release-please-version
 
 from ._native import (
     ActionCompletion,
@@ -110,6 +110,7 @@ from ._native_contract import (
 
     ActionDelivery,
     ActionDeliveryMode,
+    ActionCommit,
     ActionEffect,
     ActionEscalation,
     ActionEscalationReason,
@@ -279,6 +280,7 @@ __all__ = [
     "ActionCompletion",
     "ActionDelivery",
     "ActionDeliveryMode",
+    "ActionCommit",
     "ActionEffect",
     "ActionEscalation",
     "ActionEscalationReason",

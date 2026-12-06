@@ -72,7 +72,7 @@ pub use refs::{Location, SandboxRef};
 pub use runtime::{
     GuestDisplay, GuestOutput, GuestScreenshot, ImageInfo, InstanceStatus, LocalEndpoints,
     LocalInstance, LocalProbe, LocalRuntime, LocalStartSpec, LocalSummary, Reclaimed, RuntimeError,
-    RuntimeResult, Shortfall, WarmHeld,
+    RuntimeResult, Shortfall, WarmHeld, files_word, parse_files,
 };
 pub use sandbox::{
     BuildFile, BuildSpec, CHECKPOINT_DIR, CheckpointRecord, ConnectOptionsOverride, CreateOptions,

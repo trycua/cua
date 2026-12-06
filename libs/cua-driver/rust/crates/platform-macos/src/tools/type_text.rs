@@ -534,8 +534,15 @@ impl Tool for TypeTextTool {
                 } else {
                     note
                 };
+                let commit_unproven =
+                    uncommitted_binding_target(element_ptr, target_is_web_content);
+                let commit_note = if commit_unproven {
+                    " The app takes this field's value at end-of-edit, which type_text does not deliver: press Tab or Return, or use set_value."
+                } else {
+                    ""
+                };
                 ToolResult::text(format!(
-                    "{mark} {char_count} char(s){detail}.{note}{}",
+                    "{mark} {char_count} char(s){detail}.{note}{commit_note}{}",
                     changes.result_suffix()
                 ))
                 .with_structured({
@@ -550,6 +557,11 @@ impl Tool for TypeTextTool {
                         "verified": verified,
                         "effect": if verified { "confirmed" } else { "unverifiable" },
                     });
+                    if commit_unproven {
+                        s["committed"] = serde_json::json!(
+                            cua_driver_contract::ActionCommit::Unproven.as_wire()
+                        );
+                    }
                     if let Some(delivered_chars) = delivered_chars {
                         s["delivered_chars"] = serde_json::json!(delivered_chars);
                     }
@@ -810,6 +822,22 @@ fn synthesis_refusal_result(
         )
     };
     ToolResult::error(message).with_structured(structured)
+}
+
+fn uncommitted_binding_target(
+    element_ptr: Option<(usize, Option<usize>)>,
+    web_content: bool,
+) -> bool {
+    if web_content {
+        return false;
+    }
+    let Some((ptr, _)) = element_ptr else {
+        return false;
+    };
+    let element = ptr as AXUIElementRef;
+    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+    let subrole = unsafe { copy_string_attr(element, "AXSubrole") }.unwrap_or_default();
+    super::set_value::is_binding_target_role(&role, &subrole)
 }
 
 fn path_has_untrusted_web_readback(path: &str) -> bool {
@@ -1176,14 +1204,14 @@ pub(super) fn target_in_web_area(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WebAreaClassification {
+pub(super) enum WebAreaClassification {
     WebContent,
     NonWebContent,
     Incomplete,
     WindowFocusUnavailable,
 }
 
-fn web_readback_is_untrusted(classification: WebAreaClassification) -> bool {
+pub(super) fn web_readback_is_untrusted(classification: WebAreaClassification) -> bool {
     matches!(
         classification,
         WebAreaClassification::WebContent | WebAreaClassification::WindowFocusUnavailable
@@ -1194,7 +1222,7 @@ fn electron_background_ax_ancestry_is_unsafe(classification: WebAreaClassificati
     !matches!(classification, WebAreaClassification::NonWebContent)
 }
 
-fn classify_target_web_area(
+pub(super) fn classify_target_web_area(
     pid: i32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
     window_id: Option<u32>,

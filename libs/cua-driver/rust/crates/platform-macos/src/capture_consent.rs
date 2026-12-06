@@ -33,10 +33,22 @@
 //! macOS 26.6 a daemon can find no entry for the bundle after that grant
 //! (#6831), so the approvals file alone would block every capture the user
 //! just allowed.
+//!
+//! `replayd` writes the approvals file under the user's account home
+//! directory, the one in the account record, whatever `HOME` the driver runs
+//! with. A driver started as a daemon with `HOME` pointed at a private state
+//! directory would otherwise look for the file in that directory, never find
+//! it, and block every capture the user already allowed. So the file is
+//! looked up under the account home from `getpwuid_r` (the same lookup
+//! `launch_app` uses for the environment it gives apps), and under `HOME` only
+//! when the account record is unavailable. The `permissions grant` record is
+//! different: it is the driver's own state, written and read by the driver
+//! under its `HOME`, so it stays there.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::permission_observation::DirectCaptureEvidenceStore;
@@ -80,16 +92,10 @@ pub fn capture_blocked_reason() -> Option<String> {
             return Some(blocked_message(&bundle));
         }
     }
-    let home = std::env::var_os("HOME")?;
-    let home = Path::new(&home);
+    let approvals = approvals_path()?;
     let bundle_id = crate::tools::main_bundle_identifier();
     let evidence = crate::tools::driver_daemon_direct_capture_evidence_store();
-    match consent_state(
-        &home.join(APPROVALS_RELATIVE_PATH),
-        &bundle,
-        bundle_id.as_deref(),
-        evidence.as_ref(),
-    ) {
+    match consent_state(&approvals, &bundle, bundle_id.as_deref(), evidence.as_ref()) {
         ConsentState::Recorded | ConsentState::Unknown => {
             RECORDED.store(true, Ordering::Relaxed);
             None
@@ -119,9 +125,9 @@ pub fn direct_capture_consented() -> bool {
         .is_some_and(|major| major < 15);
     let consented = before_alert
         || own_app_bundle().is_some_and(|bundle| {
-            std::env::var_os("HOME").is_some_and(|home| {
+            approvals_path().is_some_and(|approvals| {
                 consent_state(
-                    &Path::new(&home).join(APPROVALS_RELATIVE_PATH),
+                    &approvals,
                     &bundle,
                     crate::tools::main_bundle_identifier().as_deref(),
                     crate::tools::driver_daemon_direct_capture_evidence_store().as_ref(),
@@ -132,6 +138,29 @@ pub fn direct_capture_consented() -> bool {
         CONSENTED.store(true, Ordering::Relaxed);
     }
     consented
+}
+
+/// Where `replayd` keeps its approvals for this user, or `None` when neither
+/// the account record nor `HOME` names a home directory.
+fn approvals_path() -> Option<PathBuf> {
+    static ACCOUNT_HOME: OnceLock<Option<String>> = OnceLock::new();
+    let account_home = ACCOUNT_HOME.get_or_init(|| {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        crate::apps::launch_env::user_account(uid).map(|account| account.home)
+    });
+    let home = resolve_account_home(account_home.as_deref(), std::env::var_os("HOME"))?;
+    Some(home.join(APPROVALS_RELATIVE_PATH))
+}
+
+/// The user's home directory as `replayd` sees it: the account record's home
+/// (`account_home`, from `getpwuid_r`), or the process's `HOME` (`env_home`)
+/// only when there is no usable account record.
+fn resolve_account_home(account_home: Option<&str>, env_home: Option<OsString>) -> Option<PathBuf> {
+    if let Some(home) = account_home.filter(|home| home.starts_with('/')) {
+        return Some(PathBuf::from(home));
+    }
+    env_home.filter(|home| !home.is_empty()).map(PathBuf::from)
 }
 
 fn blocked_message(bundle: &Path) -> String {
@@ -378,6 +407,109 @@ mod tests {
             ConsentState::Unknown
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_home_wins_over_a_private_home() {
+        assert_eq!(
+            resolve_account_home(
+                Some("/Users/alice"),
+                Some(OsString::from("/tmp/driver-state"))
+            ),
+            Some(PathBuf::from("/Users/alice"))
+        );
+    }
+
+    #[test]
+    fn home_is_used_only_without_a_usable_account_record() {
+        let env_home = || Some(OsString::from("/tmp/driver-state"));
+        assert_eq!(
+            resolve_account_home(None, env_home()),
+            Some(PathBuf::from("/tmp/driver-state"))
+        );
+        // A record whose home is not an absolute path is not usable.
+        assert_eq!(
+            resolve_account_home(Some(""), env_home()),
+            Some(PathBuf::from("/tmp/driver-state"))
+        );
+        assert_eq!(
+            resolve_account_home(Some("relative/home"), env_home()),
+            Some(PathBuf::from("/tmp/driver-state"))
+        );
+        assert_eq!(resolve_account_home(None, Some(OsString::new())), None);
+        assert_eq!(resolve_account_home(None, None), None);
+    }
+
+    #[test]
+    fn approvals_path_uses_the_current_account_home() {
+        let uid = unsafe { libc::geteuid() };
+        let account = crate::apps::launch_env::user_account(uid)
+            .expect("the test user has an account record");
+        assert_eq!(
+            approvals_path(),
+            Some(Path::new(&account.home).join(APPROVALS_RELATIVE_PATH))
+        );
+    }
+
+    /// A daemon whose `HOME` is a private state directory still finds the
+    /// approval `replayd` wrote under the account home, and does not take a
+    /// stray file under the private `HOME` as consent.
+    #[test]
+    fn daemon_with_private_home_reads_approvals_from_the_account_home() {
+        let account_home = tempfile::tempdir().expect("tempdir");
+        let private_home = tempfile::tempdir().expect("tempdir");
+        let bundle = Path::new("/Applications/CuaDriver.app");
+        let id = Some("com.trycua.driver");
+        let approvals_in = |home: &Path| {
+            let file = home.join(APPROVALS_RELATIVE_PATH);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            file
+        };
+        let resolved = |account: &Path| {
+            resolve_account_home(
+                account.to_str(),
+                Some(private_home.path().as_os_str().to_owned()),
+            )
+            .unwrap()
+            .join(APPROVALS_RELATIVE_PATH)
+        };
+
+        // The approval lives under the account home only.
+        write_plist(
+            &approvals_in(account_home.path()),
+            &["file:///Applications/CuaDriver.app/"],
+        );
+        let path = resolved(account_home.path());
+        assert!(path.starts_with(account_home.path()));
+        assert_eq!(
+            consent_state(&path, bundle, id, None),
+            ConsentState::Recorded
+        );
+        write_plist(&approvals_in(account_home.path()), &["com.trycua.driver"]);
+        assert_eq!(
+            consent_state(&path, bundle, id, None),
+            ConsentState::Recorded
+        );
+
+        // No approval for this app in the account home: still Missing, even
+        // though the private HOME holds a file naming the app.
+        write_plist(
+            &approvals_in(account_home.path()),
+            &["file:///Applications/Other.app/"],
+        );
+        write_plist(
+            &approvals_in(private_home.path()),
+            &["file:///Applications/CuaDriver.app/", "com.trycua.driver"],
+        );
+        assert_eq!(
+            consent_state(&path, bundle, id, None),
+            ConsentState::Missing
+        );
+        std::fs::remove_file(account_home.path().join(APPROVALS_RELATIVE_PATH)).unwrap();
+        assert_eq!(
+            consent_state(&path, bundle, id, None),
+            ConsentState::Missing
+        );
     }
 
     #[test]

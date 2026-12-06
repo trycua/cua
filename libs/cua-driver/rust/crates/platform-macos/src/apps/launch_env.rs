@@ -138,11 +138,17 @@ fn is_valid_name(name: &str) -> bool {
 pub(crate) fn user_account(uid: libc::uid_t) -> Option<UserAccount> {
     // SAFETY: sysconf has no preconditions.
     let hint = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
-    let mut len = usize::try_from(hint)
+    let len = usize::try_from(hint)
         .ok()
         .filter(|&n| n > 0)
-        .unwrap_or(1024)
-        .min(MAX_PASSWD_BUFFER);
+        .unwrap_or(1024);
+    user_account_with_buffer(uid, len)
+}
+
+/// [`user_account`] starting from a buffer of `initial_len` bytes, so tests
+/// can exercise the `ERANGE` growth path with a buffer that is too small.
+fn user_account_with_buffer(uid: libc::uid_t, initial_len: usize) -> Option<UserAccount> {
+    let mut len = initial_len.clamp(1, MAX_PASSWD_BUFFER);
 
     let mut interrupted = 0;
     loop {
@@ -352,6 +358,14 @@ mod tests {
         assert_eq!(env["HOME"], account.home);
         assert_eq!(env["USER"], account.name);
         assert_eq!(env["PATH"], STANDARD_PATH);
+    }
+
+    #[test]
+    fn a_too_small_buffer_grows_on_erange() {
+        let uid = unsafe { libc::geteuid() };
+        let expected = user_account(uid).expect("the test user has an account record");
+        assert_eq!(user_account_with_buffer(uid, 1), Some(expected.clone()));
+        assert_eq!(user_account_with_buffer(uid, 0), Some(expected));
     }
 
     #[test]

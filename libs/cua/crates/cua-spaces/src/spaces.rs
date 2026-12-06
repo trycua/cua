@@ -97,6 +97,12 @@ pub struct SpaceCreate {
     /// shared file, so its checkpoints take milliseconds and forks of them
     /// share its pages. Other kinds (and cloud Spaces) ignore it.
     pub forkable: bool,
+    /// Whether a local gVisor container Space keeps its files across `stop`
+    /// and `start` (`Some(true)`, the default when `None`) or may lose them
+    /// (`Some(false)`: it starts warm and can take memory checkpoints, and
+    /// its root filesystem is gone after a stop). Other kinds, and Spaces on
+    /// a cloud or another computer, keep their disk and ignore it.
+    pub keep_files: Option<bool>,
     /// Named volumes of Cua Volume mounted in the Space
     /// ([`crate::named_volumes`]). Needs the Cua Volume extension.
     pub volumes: Vec<crate::named_volumes::VolumeMount>,
@@ -172,6 +178,7 @@ impl std::fmt::Debug for SpaceCreate {
             .field("mounts", &self.mounts)
             .field("headless", &self.headless)
             .field("forkable", &self.forkable)
+            .field("keep_files", &self.keep_files)
             .field("volumes", &self.volumes)
             .field("network", &self.network)
             .field("labels", &self.labels)
@@ -289,6 +296,8 @@ pub(crate) struct LocalProvision {
     pub headless: bool,
     /// A fork source ([`SpaceCreate::forkable`]).
     pub forkable: bool,
+    /// Whether the Space keeps its files across a stop ([`SpaceCreate::keep_files`]).
+    pub keep_files: Option<bool>,
     /// Guest network ([`SpaceCreate::network`]).
     pub network: cua_sandbox_core::NetworkMode,
     /// Egress policy ([`SpaceCreate::egress`]).
@@ -949,7 +958,27 @@ impl Spaces {
                     _ => crate::cloud::DELETE_ELSEWHERE.into(),
                 };
             }
-            if !out.iter().any(|i| i.id == info.id) {
+            if let Some(have) = out.iter_mut().find(|i| i.id == info.id) {
+                // Registered by hand (`cua spaces add relay:<id>`) and also on
+                // the relay: the stored record keeps its name and endpoint,
+                // the live directory adds what only it knows.
+                if have.sharing.is_none() {
+                    have.sharing = info.sharing;
+                }
+                if have.cloud.is_empty() {
+                    have.cloud = info.cloud;
+                    have.cloud_place = info.cloud_place;
+                    have.cloud_delete = info.cloud_delete;
+                }
+                if have.host.is_empty() {
+                    have.host = info.host;
+                    have.host_name = info.host_name;
+                }
+                if have.power.is_empty() {
+                    have.power = info.power;
+                    have.power_state = info.power_state;
+                }
+            } else {
                 out.push(info);
             }
         }
@@ -1371,9 +1400,7 @@ impl Spaces {
                 format!("http://{url}")
             };
             let endpoint = cua_spacesd_client::Endpoint::parse(&with_scheme)?;
-            let id = SpaceId::Direct {
-                authority: authority(endpoint.host(), endpoint.port()),
-            };
+            let id = id_of_endpoint(&endpoint);
             (id, Some(with_scheme))
         };
         let mut credential = Credential {
@@ -2257,12 +2284,14 @@ impl Spaces {
                 fallback = host.fallback_reason().map(str::to_owned);
                 (Some(o), None, host.route().cloned())
             }
-            SpaceId::Direct { authority } => {
+            SpaceId::Direct { .. } | SpaceId::Relay { .. }
+                if matches!(id, SpaceId::Direct { .. }) || static_relay_url(credential) =>
+            {
                 if credential.service_urls.is_empty() {
-                    let url = credential
-                        .url
-                        .clone()
-                        .unwrap_or_else(|| format!("http://{authority}"));
+                    let url = credential.url.clone().unwrap_or_else(|| match id {
+                        SpaceId::Direct { authority } => format!("http://{authority}"),
+                        _ => String::new(),
+                    });
                     let mut o = ConnectOptions::parse(&url)?;
                     o.token = credential.token.clone();
                     // A machine on a self-hosted (static-token) relay: the
@@ -2306,6 +2335,8 @@ impl Spaces {
             }
             // Cua Cloud has ended: a legacy `cloud:` Space cannot connect.
             SpaceId::Cloud { .. } => return Err(cua_sandbox_core::Error::CloudEnded.into()),
+            // Every direct Space takes the arm above.
+            SpaceId::Direct { .. } => unreachable!("a direct Space is connected above"),
             SpaceId::Relay { machine_id } => {
                 let relay = self.relay()?;
                 // A Space one of your own machines provides prefers the mesh
@@ -3260,6 +3291,7 @@ impl Spaces {
             mounts: opts.mounts,
             headless: opts.headless,
             forkable: opts.forkable,
+            keep_files: opts.keep_files,
             network: opts.network,
             egress: opts.egress,
             network_tree: self
@@ -3350,6 +3382,7 @@ impl Spaces {
         create.mounts = opts.mounts.clone();
         create.headless = opts.headless;
         create.forkable = opts.forkable;
+        create.keep_files = opts.keep_files;
         create.spacesd = opts.spacesd;
         create.network = opts.network;
         create.egress = opts.egress.clone();
@@ -4623,8 +4656,65 @@ impl Spaces {
     }
 }
 
+/// The Space id of a URL added by hand. A computer behind a relay
+/// (`https://<relay>/m/<id>`) is its own Space, because two of them share
+/// the relay's host and port; any other URL is a direct Space.
+fn id_of_endpoint(endpoint: &cua_spacesd_client::Endpoint) -> SpaceId {
+    match endpoint.kind() {
+        cua_spacesd_client::EndpointKind::Relay { machine_id } => SpaceId::Relay {
+            machine_id: machine_id.clone(),
+        },
+        _ => SpaceId::Direct {
+            authority: authority(endpoint.host(), endpoint.port()),
+        },
+    }
+}
+
+/// Whether `credential` is a computer behind a self-hosted relay: its
+/// `https://<relay>/m/<id>` URL and the relay's token (added by hand, not
+/// listed by a signed-in account).
+fn static_relay_url(credential: &Credential) -> bool {
+    credential.token.as_deref().is_some_and(|t| !t.is_empty())
+        && credential
+            .url
+            .as_deref()
+            .and_then(|u| cua_spacesd_client::Endpoint::parse(u).ok())
+            .is_some_and(|e| matches!(e.kind(), cua_spacesd_client::EndpointKind::Relay { .. }))
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn two_computers_behind_one_relay_are_two_spaces() {
+        let id = |u: &str| id_of_endpoint(&cua_spacesd_client::Endpoint::parse(u).unwrap());
+        let a = id("https://relay.example.com/m/machine-alpha-01");
+        let b = id("https://relay.example.com/m/machine-bravo-02");
+        assert_eq!(a.to_string(), "relay:machine-alpha-01");
+        assert_ne!(a, b);
+        assert_eq!(
+            id("http://10.0.0.5:3211").to_string(),
+            "direct:10.0.0.5:3211"
+        );
+    }
+
+    #[test]
+    fn a_relay_url_with_a_token_is_a_static_relay_credential() {
+        let cred = |url: &str, token: Option<&str>| Credential {
+            url: Some(url.into()),
+            token: token.map(Into::into),
+            ..Default::default()
+        };
+        assert!(static_relay_url(&cred(
+            "https://r.example/m/machine-alpha-01",
+            Some("t")
+        )));
+        assert!(!static_relay_url(&cred(
+            "https://r.example/m/machine-alpha-01",
+            None
+        )));
+        assert!(!static_relay_url(&cred("http://10.0.0.5:3211", Some("t"))));
+    }
     /// Set up turning on This Mac's desktop restarts its cua-spacesd, which
     /// joins the relay again: a cached connection from before is dialed
     /// again (CUA-3974).

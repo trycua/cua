@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.73.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.0...cua-driver-rs-v0.73.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **cua-driver/macos:** launch apps with the user's environment, not the driver's ([#9196](https://github.com/trycua/cua/issues/9196)) ([cb4ddad](https://github.com/trycua/cua/commit/cb4ddadb919cfc8634b3d3b6d30bd0c4aa33fa41))
+
 ## [0.73.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.72.0...cua-driver-rs-v0.73.0) (2026-12-02)
 
 

@@ -774,7 +774,7 @@ Windows-specific: `window_id` is the canonical addressing field (HWND). `pid` is
 
 ### `agent_display`
 
-Create, list or remove a virtual display the agent works on, so app windows can be moved off the user's screen with set_window_frame (use the returned x, y, width, height as the target area; screenshots of a virtual display are 1:1, not Retina). `create` adds an extra display of width x height pixels owned by the calling session, removed by `remove`, when that session ends or idles out, or when the daemon exits; `list` returns the displays this daemon created; `remove` needs a display_id. Requires no TCC permissions.
+Create, list or remove a virtual display the agent works on, so app windows can be moved off the user's screen with set_window_frame (use the returned x, y, width, height as the target area; screenshots of a virtual display are 1:1, not Retina). `create` adds an extra display of width x height pixels owned by the calling session, removed by `remove`, when that session ends or idles out, or when the daemon exits; `list` returns the displays this daemon created; `remove` needs a display_id. Windows moved from a user display with set_window_frame are restored before removal. Recovery needs Accessibility; a failed restoration keeps the display and its recovery record for retry.
 
 Effect: mutating. Platforms: macOS.
 

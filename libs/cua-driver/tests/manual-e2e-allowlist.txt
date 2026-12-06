@@ -30,6 +30,7 @@ harness_libreoffice_test::harness_lo_vcl_font_color_expand_opens_picker | Option
 standalone_browser_behavior_test::standalone_browser_reduced_motion_policy | Manual driver-owned Chromium/isolated-profile E2E: no canonical host runner selects this experimental policy row; run with disposable desktop and source-built Driver
 
 # Real input or real per-user state outside a canonical harness row.
+harness_appkit_test::harness_appkit_agent_display_removal_restores_window | Needs a disposable macOS desktop with virtual-display support and a source-built TCC-authorized daemon; changes monitor layout and moves only the AppKit fixture window
 protocol_media_test::zoom_from_zoom_click_round_trip | Sends real input to a live desktop window; kept off plain cargo test by #4100 for manual disposable-desktop runs
 protocol_media_test::recording_screenshot_capture | Sends real input to a live desktop window; kept off plain cargo test by #4100 for manual disposable-desktop runs
 protocol_media_test::click_debug_image_out | Sends real input to a live desktop window; kept off plain cargo test by #4100 for manual disposable-desktop runs

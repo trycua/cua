@@ -26,7 +26,9 @@ fn def() -> &'static ToolDef {
              not Retina). `create` adds an extra display of width x height pixels owned by the \
              calling session, removed by `remove`, when that session ends or idles out, or \
              when the daemon exits; `list` returns the displays this daemon \
-             created; `remove` needs a display_id. Requires no TCC permissions."
+             created; `remove` needs a display_id. Windows moved from a user display with \
+             set_window_frame are restored before removal. Recovery needs Accessibility; \
+             a failed restoration keeps the display and its recovery record for retry."
             .into(),
         input_schema: json!({
             "type": "object",
@@ -59,6 +61,7 @@ fn info_json(info: &DisplayInfo) -> Value {
         "y": info.y,
         "width": info.width,
         "height": info.height,
+        "parked_windows": crate::parked_windows::list_placements(info.display_id),
     })
 }
 
@@ -118,13 +121,16 @@ impl Tool for AgentDisplayTool {
                 .and_then(Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
             {
-                Some(id) => match virtual_display::remove(id) {
-                    Ok(()) => {
+                Some(id) => match tokio::task::spawn_blocking(move || virtual_display::remove(id))
+                    .await
+                {
+                    Ok(Ok(())) => {
                         session_resources::forget_display(id);
                         ToolResult::text(format!("✅ Removed display {id}."))
                             .with_structured(json!({ "display_id": id }))
                     }
-                    Err(error) => ToolResult::error(format!("agent_display: {error}")),
+                    Ok(Err(error)) => ToolResult::error(format!("agent_display: {error}")),
+                    Err(error) => ToolResult::error(format!("agent_display: task failed: {error}")),
                 },
                 None => ToolResult::error("agent_display: `remove` needs an integer `display_id`"),
             },

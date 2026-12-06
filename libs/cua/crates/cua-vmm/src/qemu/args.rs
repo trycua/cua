@@ -286,16 +286,21 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
         push(&["-device", "virtio-blk-pci,drive=cidata"]);
     }
     if let Some(iso) = &cfg.install_iso {
+        push(&[
+            "-drive",
+            &format!(
+                "file={},if=none,id=cd0,format=raw,readonly=on,media=cdrom",
+                iso.display()
+            ),
+        ]);
         match cfg.arch {
-            Arch::X86_64 => push(&["-cdrom", &iso.display().to_string(), "-boot", "d"]),
+            // Explicit bootindex=0 puts the installer ahead of disk0
+            // (bootindex=1) in OVMF's fw_cfg bootorder; `-cdrom ... -boot d`
+            // has no bootindex and OVMF ignores `-boot d` when any device
+            // carries a bootindex. Attaches to q35's built-in ICH9 AHCI bus
+            // so it does not collide with extra discs on `ahci.1`/`ahci.2`.
+            Arch::X86_64 => push(&["-device", "ide-cd,drive=cd0,bootindex=0"]),
             Arch::Aarch64 => {
-                push(&[
-                    "-drive",
-                    &format!(
-                        "file={},if=none,id=cd0,format=raw,readonly=on,media=cdrom",
-                        iso.display()
-                    ),
-                ]);
                 if windows_arm {
                     push(&["-device", "usb-storage,drive=cd0,bus=xhci.0,bootindex=0"]);
                 } else {
@@ -975,7 +980,14 @@ mod tests {
         c.install_iso = Some("/iso/win.iso".into());
         let a = build(&c);
         assert!(has(&a, ["-loadvm", "ck1"]));
-        assert!(has(&a, ["-cdrom", "/iso/win.iso"]));
+        assert!(has(
+            &a,
+            [
+                "-drive",
+                "file=/iso/win.iso,if=none,id=cd0,format=raw,readonly=on,media=cdrom",
+            ]
+        ));
+        assert!(has(&a, ["-device", "ide-cd,drive=cd0,bootindex=0"]));
         let mut c = cfg(Arch::Aarch64, "hvf");
         c.install_iso = Some("/iso/deb.iso".into());
         let a = build(&c);
@@ -1006,6 +1018,31 @@ mod tests {
             ["-device", "virtio-blk-pci,drive=disk0,bootindex=1"]
         ));
         assert!(!a.iter().any(|x| x.starts_with("ahci")));
+    }
+
+    #[test]
+    fn x86_64_install_iso_boots_before_blank_disk() {
+        for os in [GuestOs::Windows, GuestOs::Linux] {
+            let mut c = cfg(Arch::X86_64, "kvm");
+            c.os = os;
+            c.install_iso = Some("/iso/install.iso".into());
+            let a = build(&c);
+            assert!(
+                has(
+                    &a,
+                    [
+                        "-drive",
+                        "file=/iso/install.iso,if=none,id=cd0,format=raw,readonly=on,media=cdrom",
+                    ]
+                ),
+                "{os:?}: {a:?}"
+            );
+            assert!(
+                has(&a, ["-device", "ide-cd,drive=cd0,bootindex=0"]),
+                "{os:?}: {a:?}"
+            );
+            assert!(!a.iter().any(|x| x == "-cdrom" || x == "-boot"), "{a:?}");
+        }
     }
 
     #[test]

@@ -46,6 +46,10 @@ fn candidates(arch: Arch) -> &'static [(&'static str, &'static str)] {
                 "/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw",
                 "/usr/share/edk2/aarch64/vars-template-pflash.raw",
             ),
+            (
+                "/usr/share/edk2/aarch64/QEMU_EFI.fd",
+                "/usr/share/edk2/aarch64/QEMU_VARS.fd",
+            ),
             ("/usr/share/qemu-efi-aarch64/QEMU_EFI.fd", ""),
         ],
         Arch::X86_64 => &[
@@ -62,6 +66,14 @@ fn candidates(arch: Arch) -> &'static [(&'static str, &'static str)] {
             (
                 "/usr/share/OVMF/OVMF_CODE_4M.fd",
                 "/usr/share/OVMF/OVMF_VARS_4M.fd",
+            ),
+            (
+                "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+                "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+            ),
+            (
+                "/usr/share/OVMF/x64/OVMF_CODE.4m.fd",
+                "/usr/share/OVMF/x64/OVMF_VARS.4m.fd",
             ),
             (
                 "/usr/share/OVMF/OVMF_CODE.fd",
@@ -330,6 +342,35 @@ mod tests {
         let found =
             find_uefi_with(Arch::X86_64, bin, fs(&["/usr/share/OVMF/OVMF_CODE.fd"])).unwrap();
         assert!(found.vars_template.is_none());
+    }
+
+    #[test]
+    fn arch_linux_ovmf_and_edk2_pairs() {
+        for (arch, bin, code, vars) in [
+            (
+                Arch::X86_64,
+                "/usr/bin/qemu-system-x86_64",
+                "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+                "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+            ),
+            (
+                Arch::X86_64,
+                "/usr/bin/qemu-system-x86_64",
+                "/usr/share/OVMF/x64/OVMF_CODE.4m.fd",
+                "/usr/share/OVMF/x64/OVMF_VARS.4m.fd",
+            ),
+            (
+                Arch::Aarch64,
+                "/usr/bin/qemu-system-aarch64",
+                "/usr/share/edk2/aarch64/QEMU_EFI.fd",
+                "/usr/share/edk2/aarch64/QEMU_VARS.fd",
+            ),
+        ] {
+            let found = find_uefi_with(arch, Path::new(bin), fs(&[code, vars]))
+                .unwrap_or_else(|| panic!("firmware not found for {arch:?}: {code}"));
+            assert_eq!(found.code, Path::new(code));
+            assert_eq!(found.vars_template.as_deref(), Some(Path::new(vars)));
+        }
     }
 
     #[test]

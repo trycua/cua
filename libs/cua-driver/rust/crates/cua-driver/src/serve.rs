@@ -3136,7 +3136,10 @@ pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
                     session["state"].as_str().unwrap_or("unknown"),
                     session["transport"].as_str().unwrap_or("unknown"),
                     session["client_kind"].as_str().unwrap_or("unknown"),
-                    session["session"].as_str().unwrap_or("(implicit)"),
+                    session["display_session"]
+                        .as_str()
+                        .or_else(|| session["session"].as_str())
+                        .unwrap_or("(implicit)"),
                     session["owner_short_id"].as_str().unwrap_or("unknown"),
                     session["idle_seconds"].as_u64().unwrap_or(0),
                 );

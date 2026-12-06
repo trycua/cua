@@ -543,11 +543,14 @@ mod text_read_range_tests {
 /// GTK and Qt publish `org.a11y.atspi.EditableText` in `GetInterfaces()`,
 /// whereas Chromium and Electron (`AXPlatformNodeAuraLinux`) omit
 /// `EditableText` from `GetInterfaces()` on `<input>`, `<textarea>`,
-/// `contenteditable`, and the browser omnibox and instead set
-/// `State::Editable` in `GetState()`. Password fields never surface their
-/// text content.
+/// `role="textbox"`, and the browser omnibox and instead expose `role = "entry"`
+/// with `State::Editable` in `GetState()`. `State::Editable` without
+/// `Interface::EditableText` is restricted to `entry` nodes so child
+/// paragraphs, links, and sections inside a Chromium `contenteditable` editor
+/// (which also inherit `State::Editable`) do not repeat the editor's text as
+/// their own `value`. Password fields never surface their text content.
 fn is_editable_text_node(has_editable: bool, editable_state: bool, role_lower: &str) -> bool {
-    (has_editable || editable_state) && !role_lower.contains("password")
+    (has_editable || (editable_state && role_lower == "entry")) && !role_lower.contains("password")
 }
 
 /// The `value` of one walked node: its Value-interface value, else, for an
@@ -647,6 +650,21 @@ mod promote_text_content_tests {
                 "Customer name:".into()
             )
         );
+        // Child paragraphs/links inside a Chromium rich-text editor inherit
+        // State::Editable without EditableText; only `entry` nodes promote it
+        // to `value` so inner blocks do not repeat the editor's text.
+        assert_eq!(
+            promote_text_content(
+                "paragraph",
+                false,
+                true,
+                false,
+                None,
+                "Repeated paragraph".into(),
+                "Repeated paragraph".into(),
+            ),
+            (None, "Repeated paragraph".into())
+        );
         assert_eq!(
             promote_text_content(
                 "password text",
@@ -735,6 +753,13 @@ mod editable_text_value_tests {
             editable_text_value(editable, false, None, "Emulation Desktop Proof").as_deref(),
             Some("Emulation Desktop Proof")
         );
+        // Non-entry descendants inside Chromium rich-text editors inherit
+        // State::Editable and must not duplicate the text as `value`, while
+        // GTK/Qt nodes advertising Interface::EditableText still surface it.
+        assert!(!is_editable_text_node(false, true, "paragraph"));
+        assert!(!is_editable_text_node(false, true, "link"));
+        assert!(!is_editable_text_node(false, true, "section"));
+        assert!(is_editable_text_node(true, false, "text"));
     }
 
     #[test]
@@ -2407,7 +2432,6 @@ async fn collect_visited_bounded_opts<'a>(
         let is_control = has_action
             || has_value
             || has_editable
-            || editable_state
             || (has_component && is_control_role(&role_lower));
         let mut description = String::new();
         if is_control {
@@ -2418,9 +2442,7 @@ async fn collect_visited_bounded_opts<'a>(
         // An unnamed value/editable control: its `LABELLED_BY` relation names
         // it (GTK grids, Qt forms with buddies). One relation read plus one
         // name read, only for the controls that need it.
-        if name.trim().is_empty()
-            && (has_value || has_editable || editable_state || is_control_role(&role_lower))
-        {
+        if name.trim().is_empty() && (has_value || has_editable || is_control_role(&role_lower)) {
             if let Some(label) = labelled_by_name(conn, &acc).await {
                 name = label;
             }

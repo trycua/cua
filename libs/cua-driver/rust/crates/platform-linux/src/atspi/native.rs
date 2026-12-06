@@ -553,6 +553,29 @@ fn is_editable_text_node(has_editable: bool, editable_state: bool, role_lower: &
     (has_editable || (editable_state && role_lower == "entry")) && !is_password_role(role_lower)
 }
 
+/// Whether `text` consists solely of ATK embedded-object replacement
+/// characters (`\u{fffc}`) and optional whitespace (for example, an empty
+/// rich-text container exposing one `\u{fffc}` placeholder per child block).
+/// Pure whitespace without `\u{fffc}` is not treated as a placeholder so
+/// intentionally typed spaces stay valid values.
+fn is_placeholder_only_text(text: &str) -> bool {
+    text.contains('\u{fffc}')
+        && text
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{fffc}')
+            .is_empty()
+}
+
+/// Normalizes `Text`-interface read-back after a write: an empty rich-text
+/// container exposing only ATK embedded-object placeholders (`\u{fffc}`) reads
+/// back as empty (`""`), matching an empty `<input>`.
+fn normalize_text_readback(text: String) -> String {
+    if is_placeholder_only_text(&text) {
+        String::new()
+    } else {
+        text
+    }
+}
+
 /// The `value` of one walked node: its Value-interface value, else, for an
 /// editable text widget or a terminal without a Value interface, its
 /// non-empty Text content (the typed string, or the terminal buffer). A
@@ -569,7 +592,8 @@ fn editable_text_value(
     if value.is_some()
         || has_value
         || !is_editable_text
-        || text_content.trim_matches('\u{fffc}').is_empty()
+        || text_content.is_empty()
+        || is_placeholder_only_text(text_content)
     {
         return value;
     }
@@ -589,13 +613,14 @@ fn is_password_role(role_lower: &str) -> bool {
 /// Without it a named entry ("Note") hides what it holds from
 /// `elements[].value` and `verify_state`. A terminal's buffer is likewise its
 /// value: VTE publishes it through Text alone (#7568). A password field's
-/// content is never promoted to its value.
+/// content is never promoted to its value or name.
 ///
-/// An unnamed text widget is also named after its Text content. A value
-/// control (GtkSpinButton implements AtkText with its formatted number) is
-/// not, or four spin buttons would all read "0.0". Nor is a terminal: its
-/// buffer is already its value, and an indexed row does not repeat it (see
-/// [`terminal_display_name`] for one that is not indexed).
+/// An unnamed text widget is also named after its Text content (unless it is a
+/// password field or contains only whitespace / `\u{fffc}` embedded-object
+/// placeholders). A value control (GtkSpinButton implements AtkText with its
+/// formatted number) is not, or four spin buttons would all read "0.0". Nor is
+/// a terminal: its buffer is already its value, and an indexed row does not
+/// repeat it (see [`terminal_display_name`] for one that is not indexed).
 fn promote_text_content(
     role_lower: &str,
     has_editable: bool,
@@ -606,10 +631,14 @@ fn promote_text_content(
     mut name: String,
 ) -> (Option<String>, String) {
     let terminal = is_terminal_role(role_lower);
-    let text_is_value = is_editable_text_node(has_editable, editable_state, role_lower)
-        || (terminal && !is_password_role(role_lower));
+    let password = is_password_role(role_lower);
+    let text_is_value =
+        is_editable_text_node(has_editable, editable_state, role_lower) || (terminal && !password);
     let value = editable_text_value(text_is_value, has_value, value, &text_content);
-    if name.trim().is_empty() && !text_content.trim().is_empty() && !has_value && !terminal {
+    let has_display_text = !text_content
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{fffc}')
+        .is_empty();
+    if name.trim().is_empty() && has_display_text && !has_value && !terminal && !password {
         name = text_content;
     }
     (value, name)
@@ -719,6 +748,94 @@ mod promote_text_content_tests {
     }
 
     #[test]
+    fn unnamed_password_field_never_leaks_text_into_name_or_value() {
+        assert_eq!(
+            promote_text_content(
+                "password text",
+                false,
+                true,
+                false,
+                None,
+                "secret".into(),
+                String::new(),
+            ),
+            (None, String::new())
+        );
+        assert_eq!(
+            promote("password text", true, "", "••••••"),
+            (None, String::new())
+        );
+        assert_eq!(
+            promote("password", true, "  ", "secret"),
+            (None, "  ".into())
+        );
+    }
+
+    #[test]
+    fn placeholder_only_text_is_not_promoted_to_name_or_value() {
+        assert_eq!(
+            promote_text_content(
+                "entry",
+                false,
+                true,
+                false,
+                None,
+                "\u{fffc}".into(),
+                String::new(),
+            ),
+            (None, String::new())
+        );
+        assert_eq!(
+            promote_text_content(
+                "entry",
+                false,
+                true,
+                false,
+                None,
+                "\u{fffc}\n\u{fffc}".into(),
+                String::new(),
+            ),
+            (None, String::new())
+        );
+        assert_eq!(
+            promote_text_content(
+                "section",
+                false,
+                false,
+                false,
+                None,
+                "\u{fffc}".into(),
+                String::new(),
+            ),
+            (None, String::new())
+        );
+        assert_eq!(
+            promote_text_content(
+                "entry",
+                false,
+                true,
+                false,
+                None,
+                "   ".into(),
+                String::new(),
+            ),
+            (Some("   ".into()), String::new())
+        );
+        assert_eq!(
+            promote_text_content(
+                "entry",
+                false,
+                true,
+                false,
+                None,
+                "\u{fffc}hello".into(),
+                String::new(),
+            ),
+            (Some("\u{fffc}hello".into()), "\u{fffc}hello".into())
+        );
+    }
+
+    #[test]
     fn unindexed_unnamed_terminal_keeps_its_buffer_as_name() {
         assert_eq!(
             terminal_display_name(true, false, String::new(), Some("out")),
@@ -741,7 +858,7 @@ mod promote_text_content_tests {
 
 #[cfg(test)]
 mod editable_text_value_tests {
-    use super::{editable_text_value, is_editable_text_node};
+    use super::{editable_text_value, is_editable_text_node, normalize_text_readback};
 
     #[test]
     fn editable_text_reports_its_content_as_value() {
@@ -784,9 +901,30 @@ mod editable_text_value_tests {
             None
         );
         assert_eq!(
+            editable_text_value(true, false, None, "\u{fffc} \n\u{fffc}"),
+            None
+        );
+        assert_eq!(
+            editable_text_value(true, false, None, "   ").as_deref(),
+            Some("   ")
+        );
+        assert_eq!(
             editable_text_value(false, false, None, "static label"),
             None
         );
+    }
+
+    #[test]
+    fn placeholder_only_readback_normalizes_to_empty_string() {
+        assert_eq!(normalize_text_readback("\u{fffc}".into()), "");
+        assert_eq!(normalize_text_readback("\u{fffc} \n\u{fffc}".into()), "");
+        assert_eq!(normalize_text_readback(String::new()), "");
+        assert_eq!(normalize_text_readback("   ".into()), "   ");
+        assert_eq!(
+            normalize_text_readback("\u{fffc}hello".into()),
+            "\u{fffc}hello"
+        );
+        assert_eq!(normalize_text_readback("hello".into()), "hello");
     }
 
     #[test]
@@ -7889,7 +8027,8 @@ async fn selected_child_name(
 /// `Value` interface's number, else the `Text` content. `None` when the
 /// element exposes neither (or does not answer in time). A password field's
 /// Text is its mask (Chromium's bullets), never what was typed, so as in
-/// [`promote_text_content`] it is not read back as the value.
+/// [`promote_text_content`] it is not read back as the value; placeholder-only
+/// ATK `\u{fffc}` text on an empty rich-text container reads back as `""`.
 pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
     bounded_for(
         REF_ACTION_BUDGET,
@@ -7920,7 +8059,7 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                     let terminal = is_terminal_role(&role.to_ascii_lowercase());
                     let (start, end) = text_read_range(count, terminal);
                     if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
-                        return Ok(Some(t));
+                        return Ok(Some(normalize_text_readback(t)));
                     }
                 }
             }

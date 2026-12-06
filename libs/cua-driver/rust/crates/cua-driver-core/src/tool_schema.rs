@@ -143,6 +143,18 @@ pub fn desktop_max_image_dimension_schema() -> Value {
     })
 }
 
+/// Shared `zoom.max_image_dimension`: an opt-in long-edge cap applied
+/// alongside `zoom`'s 500 px width cap.
+pub fn zoom_max_image_dimension_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Optional long-edge cap for the returned JPEG, in pixels (aspect ratio \
+            preserved), applied alongside the 500 px width cap. Omitted or 0 leaves the long \
+            edge uncapped beyond the width limit."
+    })
+}
+
 /// Clamp a caller-supplied `timeout_ms` to the shared bounds, or apply the
 /// default when absent / not an integer.
 pub fn resolve_timeout_ms(value: Option<&Value>) -> u64 {

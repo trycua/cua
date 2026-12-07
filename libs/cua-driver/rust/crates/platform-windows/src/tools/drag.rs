@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::impl_::{
     bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key,
-    restore_foreground_polling_best_effort, screenshot_scale, winui3_background_gesture, ToolState,
+    restore_foreground_polling_best_effort, screenshot_scale, ToolState,
 };
 
 async fn track_overlay_drag(
@@ -258,9 +258,19 @@ impl Tool for DragTool {
         // the structured error so the caller retries with delivery_mode:foreground
         // (a WinUI3 Slider can also be set with the set_value tool, which uses
         // UIA RangeValuePattern and holds the contract).
+        // The refusal names the drag's own event kind (mouse_move), not the
+        // click kind the shared click/double-click gate reports.
         if delivery.is_background() {
-            if let Some(r) = winui3_background_gesture(&None, pid, hwnd, None, 1, &button).await {
-                return r;
+            let is_winui3 = tokio::task::spawn_blocking(move || {
+                crate::input::delivery::is_winui3_target_window(hwnd)
+            })
+            .await
+            .unwrap_or(false);
+            if is_winui3 {
+                return crate::input::delivery::background_unavailable_error(
+                    hwnd,
+                    EventKind::MouseMove,
+                );
             }
         }
 

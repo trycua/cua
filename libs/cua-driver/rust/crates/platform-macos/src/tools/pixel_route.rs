@@ -72,6 +72,59 @@ pub(crate) fn pixel_click_route(
     }
 }
 
+/// Refuse window chrome that can activate an app even when its click is PID-routed.
+pub(crate) async fn refuse_background_title_bar(
+    pid: i32,
+    window_id: u32,
+    x: f64,
+    y: f64,
+) -> Option<ToolResult> {
+    let in_title_bar = tokio::task::spawn_blocking(move || unsafe {
+        use crate::ax::bindings::{
+            ax_get_window_id, copy_ax_windows_including, copy_element_attr, element_screen_rect,
+            AXUIElementCreateApplication, AXUIElementSetMessagingTimeout,
+        };
+        use core_foundation::base::CFRelease;
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.25);
+        let windows = copy_ax_windows_including(app, pid, window_id);
+        CFRelease(app as _);
+        let mut hit = false;
+        for window in windows {
+            if ax_get_window_id(window) == Some(window_id) {
+                if let Some([wx, wy, width, height]) = element_screen_rect(window) {
+                    let mut bottom = wy;
+                    for attribute in ["AXCloseButton", "AXMinimizeButton", "AXZoomButton"] {
+                        if let Some(button) = copy_element_attr(window, attribute) {
+                            if let Some([_, by, _, bh]) = element_screen_rect(button) {
+                                let top_margin = by - wy;
+                                if top_margin >= 0.0 && bh > 0.0 {
+                                    bottom = bottom.max(by + bh + top_margin);
+                                }
+                            }
+                            CFRelease(button as _);
+                        }
+                    }
+                    hit = x >= wx && x < wx + width && y >= wy && y < bottom.min(wy + height);
+                }
+            }
+            CFRelease(window as _);
+        }
+        hit
+    })
+    .await
+    .unwrap_or(false);
+    in_title_bar.then(|| ToolResult::error(
+        "Background clicks on a window title bar can bring its app forward, so nothing was clicked. Use get_window_state and the control's element_token, or a point inside the window content."
+    ).with_structured(serde_json::json!({
+        "code": "background_title_bar", "effect": "refused", "delivered": false,
+        "pid": pid, "window_id": window_id
+    })))
+}
+
 /// Resolve the route for a live target, probing the toolkit only for
 /// window-addressed background clicks. Returns the structured refusal when
 /// background delivery cannot reach the target.

@@ -1682,6 +1682,15 @@ impl ClickTool {
                 (screen_x, screen_y, win_local_x, win_local_y)
             };
 
+            if let Some(wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
+                if let Some(refusal) =
+                    super::pixel_route::refuse_background_title_bar(pid, wid, screen_x, screen_y)
+                        .await
+                {
+                    return refusal;
+                }
+            }
+
             // Pin the overlay above the target window BEFORE animating so
             // the cursor is already sandwiched correctly while it glides in.
             // Both PX deliveries below (AX hit-test and routed events) share

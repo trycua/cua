@@ -179,11 +179,7 @@ unsafe fn confirm_circuit_break(element: AXUIElementRef) -> bool {
     let attr = CFString::from_static_string("AXRole");
     let mut value: CFTypeRef = std::ptr::null();
     let started = Instant::now();
-    let error = AXUIElementCopyAttributeValue(
-        element,
-        attr.as_concrete_TypeRef(),
-        &mut value,
-    );
+    let error = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
     if !value.is_null() {
         CFRelease(value);
     }
@@ -191,8 +187,7 @@ unsafe fn confirm_circuit_break(element: AXUIElementRef) -> bool {
         element,
         super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS,
     );
-    error == AX_ERROR_CANNOT_COMPLETE
-        && started.elapsed() >= Duration::from_millis(100)
+    error == AX_ERROR_CANNOT_COMPLETE && started.elapsed() >= Duration::from_millis(100)
 }
 
 impl Drop for NodeAttributes {

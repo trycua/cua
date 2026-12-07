@@ -197,7 +197,7 @@ impl Dialer {
     }
 
     /// Drops the forward to `machine_id` (its path stopped answering); its
-    /// port is closed when this returns.
+    /// TCP port refuses when this returns.
     pub async fn forget(&self, machine_id: &str) {
         let e = self.forwards.lock().await.remove(machine_id);
         if let Some(e) = e {
@@ -207,15 +207,9 @@ impl Dialer {
 
     /// Drops every forward and the connections they carry (the process is
     /// short of descriptors); the next [`Dialer::route`] opens a fresh one.
-    /// Their ports are closed when it returns. Returns how many there were.
+    /// Their TCP ports refuse when it returns. Returns how many there were.
     pub async fn forget_all(&self) -> usize {
-        let forwards: Vec<Entry> = self
-            .forwards
-            .lock()
-            .await
-            .drain()
-            .map(|(_, e)| e)
-            .collect();
+        let forwards: Vec<Entry> = self.forwards.lock().await.drain().map(|(_, e)| e).collect();
         let n = forwards.len();
         for e in forwards {
             close(e.forward).await;
@@ -224,7 +218,7 @@ impl Dialer {
     }
 }
 
-/// Closes `forward` and waits until its port refuses, when nothing else
+/// Closes `forward` and waits until its TCP port refuses, when nothing else
 /// holds it.
 async fn close(forward: Arc<Forward>) {
     if let Ok(forward) = Arc::try_unwrap(forward) {

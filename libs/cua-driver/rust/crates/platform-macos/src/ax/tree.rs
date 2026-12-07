@@ -386,6 +386,27 @@ fn walk_tree_with_web_content(
         // the caller's budget, for the app to answer AX (see `super::launch`).
         let mut launch_wait = LaunchWait::new(budget.time_limit());
         let (top_level, walk_these) = loop {
+            // When a specific window is requested, validate WindowServer
+            // existence and PID ownership BEFORE any AX IPC. A stale or
+            // foreign window_id fails fast here without waiting 2s on a
+            // frozen app's Electron enablement or AXWindows fetch (#9253).
+            if let Some(wid) = window_id {
+                use super::window_scope::scope_from_owner;
+                let owner = crate::windows::resolve_window_owner(pid, wid);
+                if let Some(scope) = scope_from_owner(&owner) {
+                    CFRelease(app_elem as CFTypeRef);
+                    return TreeWalkResult {
+                        tree_markdown: String::new(),
+                        nodes,
+                        truncated: false,
+                        depth_truncated: false,
+                        walk: budget.outcome(),
+                        window_scope: Some(scope),
+                        ax_enumeration: None,
+                    };
+                }
+            }
+
             // Chromium/Electron apps (Arc, VS Code, Electron shells) ship their
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it. Without this, the first walk of such an app returns an
@@ -397,11 +418,14 @@ fn walk_tree_with_web_content(
             // the now-materialized (potentially large) tree bounded. An app that
             // has not started answering AX rejects the flip without caching the
             // refusal, so each launch-wait attempt asks again.
-            let attempt_started = Instant::now();
             super::enablement::ensure_chromium_ax_enabled(pid, app_elem);
 
+            // Measure elapsed time specifically around the AXWindows copy so
+            // Electron enablement time does not inflate the unresponsive check.
+            let ax_windows_started = Instant::now();
             let (mut top_level, ax_windows_error, mut enumeration) =
                 copy_top_level(app_elem, pid, window_id);
+            let ax_windows_elapsed = ax_windows_started.elapsed();
 
             // Scope: keep non-window children (menu bar) + the target window —
             // but ONLY once the target window has actually been identified. When
@@ -409,14 +433,36 @@ fn walk_tree_with_web_content(
             // and walks nothing; it must never fall back to "everything that isn't
             // a window", which is how issue #2237 returned menu bars as panels.
             let Some(wid) = window_id else {
+                // window_id == None: check whether the app is frozen. When
+                // copy_top_level returned an AXWindows error that waited out
+                // the messaging timeout, the app's main thread is blocked.
+                if ax_windows_error.is_some_and(|e| {
+                    super::responsiveness::waited_out_timeout(e, ax_windows_elapsed)
+                }) && !is_still_launching(pid)
+                {
+                    release_all(top_level);
+                    CFRelease(app_elem as CFTypeRef);
+                    budget.stop_for_app_unresponsive();
+                    let walk = budget.outcome();
+                    return TreeWalkResult {
+                        tree_markdown: walk.note().unwrap_or_default(),
+                        nodes,
+                        truncated: walk.truncated(),
+                        depth_truncated: false,
+                        walk,
+                        window_scope: None,
+                        ax_enumeration: None,
+                    };
+                }
                 let walk = top_level.clone();
                 break (top_level, walk);
             };
             let decision =
                 scope_top_level(&mut top_level, pid, wid, ax_windows_error, &mut enumeration);
             if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
-                match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
-                {
+                match launch_wait.step(ax_windows_started, Instant::now(), || {
+                    is_still_launching(pid)
+                }) {
                     LaunchStep::Retry(pause) => {
                         release_all(top_level);
                         std::thread::sleep(pause);
@@ -433,11 +479,10 @@ fn walk_tree_with_web_content(
                         // replaces the former upfront `app_unresponsive` probe,
                         // avoiding a redundant AX IPC round-trip on every
                         // healthy snapshot (#9253). WindowServer checks
-                        // (window_id_not_found, owner_pid_mismatch) happen
-                        // inside decide_window_scope and take precedence over
-                        // AxUnresolved: they would not reach this branch.
+                        // (window_id_not_found, owner_pid_mismatch) are handled
+                        // by the upfront pre-check and take precedence.
                         if ax_windows_error.is_some_and(|e| {
-                            super::responsiveness::waited_out_timeout(e, attempt_started.elapsed())
+                            super::responsiveness::waited_out_timeout(e, ax_windows_elapsed)
                         }) {
                             release_all(top_level);
                             CFRelease(app_elem as CFTypeRef);
@@ -556,10 +601,14 @@ unsafe fn copy_top_level(
     let mut top_level = copy_children(app_elem);
     let children_count = top_level.len();
     // A requested window on another Space is absent from AXWindows; the
-    // `_including` variant recovers it by exact CGWindowID.
+    // `_including` variant recovers it by exact CGWindowID. Both branches
+    // preserve the AX error so the caller can detect app_unresponsive.
     let (from_windows, ax_windows_error) = match window_id {
         Some(wid) => copy_ax_windows_including_or_error(app_elem, pid, wid),
-        None => (copy_ax_windows(app_elem), None),
+        None => match copy_ax_windows_or_error(app_elem) {
+            Ok(windows) => (windows, None),
+            Err(error) => (Vec::new(), Some(error)),
+        },
     };
     let windows_count = from_windows.len();
     for w in from_windows {
@@ -802,6 +851,15 @@ unsafe fn walk_element(
             attrs.screen_rect().is_some(),
         )
     };
+
+    // A Single fallback whose circuit breaker tripped on the scalar reads
+    // above (Selected, screen_rect) must stop the walk even when
+    // reads_children is false (which skips children_of and its own
+    // timed_out check).
+    if attrs.timed_out() {
+        budget.stop_for_app_unresponsive();
+        return;
+    }
 
     // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
     // the Swift reference: title → "title", description → (description).

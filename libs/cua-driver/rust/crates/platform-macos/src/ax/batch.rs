@@ -161,6 +161,40 @@ pub(crate) enum NodeAttributes {
 /// breaker stops them.
 const SINGLE_READ_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// Short messaging timeout for the confirmation probe: long enough for a
+/// healthy app to answer, short enough that a frozen app fails quickly.
+const PROBE_TIMEOUT_SECONDS: f32 = 0.15;
+
+/// Confirm that a slow `None` from a single-attribute read is a genuine
+/// `kAXErrorCannotComplete` (the application's main thread is blocked), not
+/// a VM or CPU pause that made a healthy `kAXErrorNoValue` take longer than
+/// [`SINGLE_READ_TIMEOUT`].
+///
+/// Sets a very short messaging timeout, probes `AXRole`, and checks whether
+/// the probe also returns `kAXErrorCannotComplete`. A frozen app fails the
+/// probe quickly; a healthy app that just came out of a pause answers at once.
+/// Restores the standard timeout before returning.
+unsafe fn confirm_circuit_break(element: AXUIElementRef) -> bool {
+    let _ = AXUIElementSetMessagingTimeout(element, PROBE_TIMEOUT_SECONDS);
+    let attr = CFString::from_static_string("AXRole");
+    let mut value: CFTypeRef = std::ptr::null();
+    let started = Instant::now();
+    let error = AXUIElementCopyAttributeValue(
+        element,
+        attr.as_concrete_TypeRef(),
+        &mut value,
+    );
+    if !value.is_null() {
+        CFRelease(value);
+    }
+    let _ = AXUIElementSetMessagingTimeout(
+        element,
+        super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS,
+    );
+    error == AX_ERROR_CANNOT_COMPLETE
+        && started.elapsed() >= Duration::from_millis(100)
+}
+
 impl Drop for NodeAttributes {
     fn drop(&mut self) {
         if let NodeAttributes::Batch(values) = self {
@@ -195,6 +229,12 @@ impl NodeAttributes {
 
     /// Read one attribute through the per-attribute fallback, stopping on the
     /// first timed-out read so a blocked app does not stack 2s per attribute.
+    ///
+    /// A slow `None` from the read closure is not enough to trip the breaker:
+    /// a VM or CPU pause can stall a healthy `kAXErrorNoValue` response past
+    /// [`SINGLE_READ_TIMEOUT`] without the application being frozen. After a
+    /// slow `None`, a short follow-up probe confirms whether the app is truly
+    /// unresponsive (`kAXErrorCannotComplete`) before setting the flag.
     unsafe fn single_read<T>(
         element: AXUIElementRef,
         circuit_broken: &Cell<bool>,
@@ -205,7 +245,10 @@ impl NodeAttributes {
         }
         let started = Instant::now();
         let result = read(element);
-        if result.is_none() && started.elapsed() >= SINGLE_READ_TIMEOUT {
+        if result.is_none()
+            && started.elapsed() >= SINGLE_READ_TIMEOUT
+            && confirm_circuit_break(element)
+        {
             circuit_broken.set(true);
         }
         result

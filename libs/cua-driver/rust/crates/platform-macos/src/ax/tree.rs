@@ -386,29 +386,6 @@ fn walk_tree_with_web_content(
         // the caller's budget, for the app to answer AX (see `super::launch`).
         let mut launch_wait = LaunchWait::new(budget.time_limit());
         let (top_level, walk_these) = loop {
-            // A launching app's main thread may block during heavy startup
-            // (applicationDidFinishLaunching:, Electron init) without being
-            // truly frozen. Check is_still_launching first so LaunchWait can
-            // retry; only probe for unresponsive when the app is past its
-            // launch (#9253).
-            if !is_still_launching(pid) && super::responsiveness::app_unresponsive(app_elem) {
-                CFRelease(app_elem as CFTypeRef);
-                budget.stop_for_app_unresponsive();
-                let walk = budget.outcome();
-                return TreeWalkResult {
-                    tree_markdown: walk.note().unwrap_or_default(),
-                    nodes,
-                    truncated: walk.truncated(),
-                    depth_truncated: false,
-                    walk,
-                    window_scope: window_id.map(|_| WindowScope::AxUnresolved {
-                        ax_window_count: 0,
-                        ax_windows_error: Some(kAXErrorCannotComplete),
-                    }),
-                    ax_enumeration: None,
-                };
-            }
-
             // Chromium/Electron apps (Arc, VS Code, Electron shells) ship their
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it. Without this, the first walk of such an app returns an
@@ -448,7 +425,38 @@ fn walk_tree_with_web_content(
                     // Still unresolved because the app never finished
                     // launching: say so instead of blaming the window scope.
                     LaunchStep::TimedOut => budget.stop_for_app_lookup_timeout(),
-                    LaunchStep::Proceed => {}
+                    LaunchStep::Proceed => {
+                        // The app is past its launch. Classify app_unresponsive
+                        // from the real AXWindows fetch: if the fetch returned
+                        // kAXErrorCannotComplete after most of the messaging
+                        // timeout, the app's main thread is blocked. This
+                        // replaces the former upfront `app_unresponsive` probe,
+                        // avoiding a redundant AX IPC round-trip on every
+                        // healthy snapshot (#9253). WindowServer checks
+                        // (window_id_not_found, owner_pid_mismatch) happen
+                        // inside decide_window_scope and take precedence over
+                        // AxUnresolved: they would not reach this branch.
+                        if ax_windows_error.is_some_and(|e| {
+                            super::responsiveness::waited_out_timeout(e, attempt_started.elapsed())
+                        }) {
+                            release_all(top_level);
+                            CFRelease(app_elem as CFTypeRef);
+                            budget.stop_for_app_unresponsive();
+                            let walk = budget.outcome();
+                            return TreeWalkResult {
+                                tree_markdown: walk.note().unwrap_or_default(),
+                                nodes,
+                                truncated: walk.truncated(),
+                                depth_truncated: false,
+                                walk,
+                                window_scope: Some(WindowScope::AxUnresolved {
+                                    ax_window_count: 0,
+                                    ax_windows_error: Some(kAXErrorCannotComplete),
+                                }),
+                                ax_enumeration: None,
+                            };
+                        }
+                    }
                 }
             }
             let walk = decision
@@ -760,6 +768,15 @@ unsafe fn walk_element(
         .string(NodeAttr::Role)
         .unwrap_or_else(|| "AXUnknown".into());
 
+    // A Single fallback whose circuit breaker tripped means the app stopped
+    // answering individual attribute reads. Stop the walk for the same reason
+    // as an Unanswered batch, so WalkBudget reports AppUnresponsive instead
+    // of letting siblings pay 2s each until plain Timeout.
+    if attrs.timed_out() {
+        budget.stop_for_app_unresponsive();
+        return;
+    }
+
     // Compute in_web_content BEFORE the menu-read decision: ARIA
     // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
     // so its children must always be read inside web content.
@@ -774,11 +791,16 @@ unsafe fn walk_element(
     let in_native_menu = !in_web_content && (in_native_menu || is_native_menu_subtree_root(&role));
 
     // In web content, always read children (ARIA menus are safe). In native
-    // menus, only read children of open (selected) items.
+    // menus, only read children of open (selected) items. An AXMenu under a
+    // closed AXPopUpButton/AXMenuButton has no screen rect (#9253).
     let reads_children = if in_web_content {
         true
     } else {
-        may_read_children(&role, attrs.bool(NodeAttr::Selected))
+        may_read_children(
+            &role,
+            attrs.bool(NodeAttr::Selected),
+            attrs.screen_rect().is_some(),
+        )
     };
 
     // Keep AXTitle and AXDescription SEPARATE so that the tree format matches

@@ -230,8 +230,12 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
             || may_read_children(
                 role.as_deref().unwrap_or_default(),
                 attrs.bool(NodeAttr::Selected),
+                attrs.screen_rect().is_some(),
             ) {
-            let (children, _timed_out) = attrs.children_of(el);
+            let (children, timed_out) = attrs.children_of(el);
+            if timed_out {
+                return None;
+            }
             children
         } else {
             Vec::new()

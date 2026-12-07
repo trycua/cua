@@ -55,12 +55,18 @@ pub(crate) fn children_read_for(in_native_menu: bool) -> ChildrenRead {
 ///
 /// A menu bar item or menu item holds its menu as its only child, and that
 /// menu is open only while the item is selected: a pulled-down menu bar title,
-/// or the highlighted item of an open menu whose submenu is showing. Every
-/// other node, including an `AXMenu` reached that way or shown on its own, is
-/// read as usual.
-pub(crate) fn may_read_children(role: &str, selected: Option<bool>) -> bool {
+/// or the highlighted item of an open menu whose submenu is showing.
+///
+/// An `AXMenu` directly under an `AXPopUpButton` or `AXMenuButton` is exposed
+/// by AppKit whether the pop-up is open or closed. Reading a closed menu's
+/// children triggers `_openForInspection:` on the app's main thread (#9253),
+/// so the walk gates on `has_screen_rect`: a menu that is on screen (open,
+/// context menu, pop-up whose button was pressed) has a rect; a closed one
+/// does not.
+pub(crate) fn may_read_children(role: &str, selected: Option<bool>, has_screen_rect: bool) -> bool {
     match role {
         "AXMenuBarItem" | "AXMenuItem" => selected == Some(true),
+        "AXMenu" => has_screen_rect,
         _ => true,
     }
 }
@@ -72,20 +78,50 @@ mod tests {
     #[test]
     fn closed_menu_titles_and_items_are_never_opened() {
         for role in ["AXMenuBarItem", "AXMenuItem"] {
-            assert!(!may_read_children(role, Some(false)), "{role} closed");
-            assert!(!may_read_children(role, None), "{role} unknown state");
-            assert!(may_read_children(role, Some(true)), "{role} open");
+            assert!(
+                !may_read_children(role, Some(false), false),
+                "{role} closed"
+            );
+            assert!(
+                !may_read_children(role, None, false),
+                "{role} unknown state"
+            );
+            assert!(may_read_children(role, Some(true), true), "{role} open");
+            assert!(
+                may_read_children(role, Some(true), false),
+                "{role} selected"
+            );
         }
     }
 
     #[test]
-    fn the_menu_bar_and_shown_menus_are_read() {
-        assert!(may_read_children("AXMenuBar", None));
-        // Reached only through an open item, or shown on its own (a context
-        // menu, an open pop-up button).
-        assert!(may_read_children("AXMenu", None));
-        for role in ["AXWindow", "AXGroup", "AXPopUpButton", "AXWebArea"] {
-            assert!(may_read_children(role, None), "{role}");
+    fn an_open_menu_on_screen_is_read_and_a_closed_one_is_not() {
+        assert!(may_read_children("AXMenu", None, true), "open context menu");
+        assert!(
+            !may_read_children("AXMenu", None, false),
+            "closed menu under a popup button"
+        );
+        assert!(
+            may_read_children("AXMenu", Some(true), true),
+            "open submenu"
+        );
+        assert!(
+            !may_read_children("AXMenu", Some(false), false),
+            "closed submenu"
+        );
+    }
+
+    #[test]
+    fn non_menu_roles_are_always_read() {
+        for role in [
+            "AXWindow",
+            "AXGroup",
+            "AXPopUpButton",
+            "AXWebArea",
+            "AXMenuBar",
+        ] {
+            assert!(may_read_children(role, None, false), "{role}");
+            assert!(may_read_children(role, None, true), "{role}");
         }
     }
 
@@ -117,12 +153,34 @@ mod tests {
     fn web_menu_items_bypass_may_read_children_at_the_caller() {
         // ARIA `role="menuitem"` maps to AXMenuItem. For NATIVE menus,
         // may_read_children correctly returns false when not selected:
-        assert!(!may_read_children("AXMenuItem", Some(false)));
+        assert!(!may_read_children("AXMenuItem", Some(false), false));
         // But callers (tree.rs, web_effect.rs) bypass may_read_children
         // entirely when inside web content (in_web_content / in_page),
         // so web ARIA menu items always have their children read.
         // This test documents that may_read_children is NOT the safety
         // check for web content; the caller-level bypass is.
-        assert!(may_read_children("AXMenu", None));
+        assert!(may_read_children("AXMenu", None, true));
+        assert!(!may_read_children("AXMenu", None, false));
+    }
+
+    #[test]
+    fn a_closed_popup_button_menu_is_never_read() {
+        // AXPopUpButton exposes a child AXMenu even when closed. Reading
+        // it runs _openForInspection: on the app's main thread (#9253).
+        // The walk reaches this AXMenu with in_native_menu=true (because
+        // AXPopUpButton is a subtree root) and ChildrenRead::Deferred.
+        // may_read_children gates on has_screen_rect: a closed menu has
+        // no screen rect, so its children are never read.
+        assert!(
+            !may_read_children("AXMenu", None, false),
+            "closed popup menu must not be read"
+        );
+        assert!(
+            may_read_children("AXMenu", None, true),
+            "open popup menu on screen is read"
+        );
+        // AXMenuButton is treated the same way.
+        assert!(is_native_menu_subtree_root("AXMenuButton"));
+        assert!(is_native_menu_subtree_root("AXPopUpButton"));
     }
 }

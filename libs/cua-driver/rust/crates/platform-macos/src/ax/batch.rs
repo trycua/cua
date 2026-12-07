@@ -377,11 +377,23 @@ impl NodeAttributes {
         }
     }
 
+    /// Whether a [`NodeAttributes::Single`] fallback has tripped its circuit
+    /// breaker (a single-attribute read waited out the messaging timeout).
+    /// Always false for `Batch` and `Unanswered` (those are handled by their
+    /// own paths).
+    pub(crate) fn timed_out(&self) -> bool {
+        match self {
+            NodeAttributes::Single { circuit_broken, .. } => circuit_broken.get(),
+            _ => false,
+        }
+    }
+
     /// [`Self::children`], reading them from `element` now when the batch
     /// deferred them ([`ChildrenRead::Deferred`]). Returns `(children, timed_out)`:
     /// `timed_out` is true when the deferred read waited out most of the
-    /// messaging timeout and came back empty, indicating the application's main
-    /// thread is blocked.
+    /// messaging timeout with `kAXErrorCannotComplete`, indicating the
+    /// application's main thread is blocked (not a VM/CPU pause that returned
+    /// `kAXErrorSuccess` with 0 children).
     ///
     /// # Safety
     ///
@@ -395,9 +407,18 @@ impl NodeAttributes {
                 if NodeAttr::Children.index() >= CFArrayGetCount(*values) =>
             {
                 let started = Instant::now();
-                let children = copy_children(element);
-                let timed_out = children.is_empty() && started.elapsed() >= SINGLE_READ_TIMEOUT;
-                (children, timed_out)
+                match copy_children_checked(element) {
+                    Ok(children) => (children, false),
+                    Err(error) => {
+                        let timed_out =
+                            super::responsiveness::waited_out_timeout(error, started.elapsed());
+                        (Vec::new(), timed_out)
+                    }
+                }
+            }
+            NodeAttributes::Single { circuit_broken, .. } => {
+                let children = self.children();
+                (children, circuit_broken.get())
             }
             _ => (self.children(), false),
         }
@@ -414,11 +435,15 @@ impl NodeAttributes {
                     return Vec::new();
                 }
                 let started = Instant::now();
-                let children = copy_children(*element);
-                if children.is_empty() && started.elapsed() >= SINGLE_READ_TIMEOUT {
-                    circuit_broken.set(true);
+                match copy_children_checked(*element) {
+                    Ok(children) => children,
+                    Err(error) => {
+                        if super::responsiveness::waited_out_timeout(error, started.elapsed()) {
+                            circuit_broken.set(true);
+                        }
+                        Vec::new()
+                    }
                 }
-                children
             }
             NodeAttributes::Unanswered(_) => Vec::new(),
             NodeAttributes::Batch(_) => {

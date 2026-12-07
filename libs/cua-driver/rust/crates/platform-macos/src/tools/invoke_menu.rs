@@ -28,6 +28,22 @@ use crate::ax::bindings::{
     AXUIElementSetMessagingTimeout,
 };
 
+/// `invoke_menu` opens closed menus on purpose (that is its job), so the
+/// closed-menu read-gating in `may_read_children` does not apply here.
+///
+/// When the app's main thread is frozen, the AX calls inside
+/// `resolve_exact_prefix` and `perform_action` time out with
+/// `kAXErrorCannotComplete`, and the error is reported to the caller directly
+/// as a path-resolution or action failure. There is no separate upfront
+/// `app_unresponsive` probe: the tool detects an unresponsive app from the
+/// real AX interactions it performs, the same way `get_window_state` detects
+/// it from its `AXWindows` fetch (after the WindowServer ownership check).
+///
+/// For foreground delivery on an already-focused frozen window,
+/// `focus_exact_window` will time out in its `exact_window_is_ready` poll
+/// (the window never becomes stably key), and the tool reports that the
+/// window did not become stably key. This is accurate: a frozen main thread
+/// cannot process the AXRaise/AXMain/AXFocused mutations.
 pub struct InvokeMenuTool;
 
 use crate::ax::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;

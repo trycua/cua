@@ -18,6 +18,19 @@
 //!   - ns_menubar     : main menubar item enumerable (Mac-specific)
 //!   - save_sheet     : NSSavePanel sheet acts through its window
 //!
+//! ## Closed-menu NSMenuDelegate test (not present)
+//!
+//! A test for a blocking `NSMenuDelegate` on a closed `NSPopUpButton` menu is
+//! not feasible in this harness. Such a delegate would intentionally block the
+//! fixture's main thread when AX reads `AXChildren` of the closed menu (via
+//! `_openForInspection:`), making the fixture unresponsive for the duration of
+//! the block. Assertion timing in headless CI becomes fragile because the
+//! driver cannot read back the fixture's state while the main thread is stuck.
+//! The read-gating logic is covered by unit tests in `menu_reads.rs`
+//! (`may_read_children` gates `AXMenu` on `has_screen_rect`), and the
+//! existing `popup_select` scenario validates that NSPopUpButton trees are
+//! walked correctly when open.
+//!
 //! Run locally (after `libs/cua-driver/tests/fixtures/build/macos.sh`):
 //!   cargo test --test harness_appkit_test -- --ignored --nocapture
 //!

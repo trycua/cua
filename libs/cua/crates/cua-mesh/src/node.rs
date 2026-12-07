@@ -1091,6 +1091,19 @@ pub struct Forward {
     stop: coord::tokio_util_cancel::Token,
 }
 
+impl Forward {
+    /// Stops the forward and waits until its port is closed: dropping it
+    /// only asks its tasks to stop, so the listener can accept for a
+    /// moment after the drop returns.
+    pub async fn close(mut self) {
+        self.stop.cancel();
+        for t in std::mem::take(&mut self.tasks) {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+}
+
 impl Drop for Forward {
     fn drop(&mut self) {
         self.stop.cancel();

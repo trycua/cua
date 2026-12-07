@@ -826,6 +826,7 @@ impl SandboxCreateOptions {
             spacesd: self.spacesd,
             profile: self.profile.clone().filter(|p| !p.trim().is_empty()),
             forkable: self.forkable.unwrap_or(false),
+            keep_files: None,
         })
     }
 }

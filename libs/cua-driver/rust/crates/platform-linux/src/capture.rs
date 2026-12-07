@@ -969,40 +969,51 @@ pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
 // `CUA_DRIVER_RS_DEDUP_AUDIT.md`. RGBA-encoding callers below now go
 // through `cua_driver_core::image_utils::encode_rgba_to_png`.
 
-/// Capture the primary display (root window) as raw PNG bytes.
-///
-/// Dispatch:
-/// - Native Wayland (`CUA_DRIVER_RS_ENABLE_WAYLAND=1` + Wayland session):
-///   routes through [`crate::wayland::screenshot_display_dispatch`] which
-///   owns the complete GNOME helper → wlroots screencopy →
-///   ext-image-copy-capture-v1 → portal Screenshot → X11 cascade. An
-///   available GNOME helper's capture failure is terminal, and so is a
-///   refusal from a reachable portal.
-/// - X11 / Wayland-disabled: ImageMagick `import` → x11rb `XGetImage`.
+/// Capture the primary display as raw PNG bytes, through this desktop's
+/// [`DisplayRoute`](crate::routes::DisplayRoute)s: X11 and XWayland capture
+/// the root window; native Wayland tries the compositor routes first.
 pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
-    screenshot_display_bytes_with_dispatch(
-        crate::wayland::is_wayland(),
-        crate::wayland::screenshot_display_dispatch,
-        screenshot_display_bytes_x11,
-    )
+    use crate::routes::LinuxCapture as _;
+    crate::routes::routes().capture_display()
 }
 
-fn screenshot_display_bytes_with_dispatch(
-    wayland_enabled: bool,
-    wayland_capture: impl FnOnce() -> Result<Vec<u8>>,
-    x11_capture: impl FnOnce() -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
-    if wayland_enabled {
-        wayland_capture()
-    } else {
-        x11_capture()
+/// How much of the screen a desktop capture shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayCoverage {
+    /// What the screen shows.
+    #[default]
+    Screen,
+    /// The X11 top-level windows only: the X server refused to read its root
+    /// window (rootless Xwayland), and no compositor route captured the
+    /// screen, as on WSLg's Weston. Native Wayland windows are missing.
+    X11WindowsOnly,
+}
+
+impl DisplayCoverage {
+    /// The `capture_coverage` value a tool reports for a partial capture.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Screen => "screen",
+            Self::X11WindowsOnly => "x11_windows_only",
+        }
     }
 }
 
-/// X11-only display capture path — extracted so the wayland cascade in
-/// [`crate::wayland::screenshot_display_dispatch`] can call it as a final
-/// fallback without re-entering [`screenshot_display_bytes`] (which would
-/// loop forever once we're on Wayland).
+thread_local! {
+    /// The coverage of the last X11 root capture on this thread.
+    static X11_ROOT_COVERAGE: std::cell::Cell<DisplayCoverage> =
+        const { std::cell::Cell::new(DisplayCoverage::Screen) };
+}
+
+/// [`screenshot_display_bytes`] and how much of the screen it shows.
+pub fn screenshot_display_bytes_with_coverage() -> Result<(Vec<u8>, DisplayCoverage)> {
+    // Every display route runs on the calling thread.
+    X11_ROOT_COVERAGE.with(|c| c.set(DisplayCoverage::Screen));
+    let png = screenshot_display_bytes()?;
+    Ok((png, X11_ROOT_COVERAGE.with(|c| c.get())))
+}
+
+/// The X11 root window: the last display capture route on every desktop.
 pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
     // Try `import -window root png:-` (ImageMagick).
     let out = Command::new("import")
@@ -1040,7 +1051,9 @@ pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
     let rgba = match read_drawable_rgba(&conn, &pixels, root, full, false) {
         Ok(rgba) => rgba,
         Err(e) if is_root_unreadable(&e) => {
-            compose_top_level_windows(&conn, &pixels, root, (w, h))?
+            let rgba = compose_top_level_windows(&conn, &pixels, root, (w, h))?;
+            X11_ROOT_COVERAGE.with(|c| c.set(DisplayCoverage::X11WindowsOnly));
+            rgba
         }
         Err(e) => return Err(e),
     };
@@ -1583,43 +1596,6 @@ mod tests {
             XShmState::after_capture_retry_failure(),
             XShmState::Unsupported { .. }
         ));
-    }
-
-    #[test]
-    fn available_gnome_helper_failure_is_terminal_at_public_boundary() {
-        let x11_called = Cell::new(false);
-
-        let result = screenshot_display_bytes_with_dispatch(
-            true,
-            || Err(anyhow::anyhow!("GNOME compositor helper capture failed")),
-            || {
-                x11_called.set(true);
-                Ok(vec![1, 2, 3])
-            },
-        );
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "GNOME compositor helper capture failed"
-        );
-        assert!(!x11_called.get(), "public boundary retried X11 capture");
-    }
-
-    #[test]
-    fn wayland_disabled_uses_x11_capture() {
-        let wayland_called = Cell::new(false);
-
-        let result = screenshot_display_bytes_with_dispatch(
-            false,
-            || {
-                wayland_called.set(true);
-                Err(anyhow::anyhow!("Wayland capture should not run"))
-            },
-            || Ok(vec![1, 2, 3]),
-        );
-
-        assert_eq!(result.unwrap(), vec![1, 2, 3]);
-        assert!(!wayland_called.get());
     }
 
     #[test]
@@ -2362,7 +2338,8 @@ mod tests {
     /// screen, stacked as the server stacks them. Run it under rootless
     /// Xwayland (`Xwayland -rootless` inside a Wayland compositor, where a
     /// root `GetImage` fails with BadMatch, #2932) and under Xvfb (where the
-    /// root is read directly).
+    /// root is read directly). Only the composed frame reports
+    /// [`DisplayCoverage::X11WindowsOnly`].
     #[test]
     #[ignore = "requires a live X11 server (Xvfb or rootless Xwayland)"]
     fn live_desktop_capture_shows_stacked_windows_at_their_screen_position() {
@@ -2418,7 +2395,15 @@ mod tests {
         // Let the server and any compositor show both windows.
         std::thread::sleep(Duration::from_millis(500));
 
+        X11_ROOT_COVERAGE.with(|c| c.set(DisplayCoverage::Screen));
         let png = screenshot_display_bytes_x11().expect("desktop capture");
+        // A frame composed from the X11 windows says so (#7582).
+        let expected = if x11_root_unreadable().expect("root probe") {
+            DisplayCoverage::X11WindowsOnly
+        } else {
+            DisplayCoverage::Screen
+        };
+        assert_eq!(X11_ROOT_COVERAGE.with(|c| c.get()), expected);
         let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
             .expect("decode")
             .to_rgb8();

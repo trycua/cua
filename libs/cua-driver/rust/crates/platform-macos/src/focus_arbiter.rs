@@ -137,6 +137,17 @@ impl UndoWatch {
         self.0.armed
     }
 
+    /// Whether this watch may still undo: it has left nothing alone and the
+    /// driver activated no app since it was armed.
+    pub fn is_armed(&self) -> bool {
+        !self.has_left() && self.0.armed.is_current()
+    }
+
+    /// Leave every change alone from now on, as after a `Leave`.
+    pub fn leave(&self) {
+        *self.left() = true;
+    }
+
     /// Whether this watch has left a change alone.
     pub fn has_left(&self) -> bool {
         *self.left()
@@ -197,6 +208,18 @@ fn user_switched_recently() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_is_disarmed_once_it_leaves_a_change() {
+        let armed = Epoch::now();
+        let watch = UndoWatch::armed_at(armed);
+        assert_eq!(watch.decide_with(|| armed, || true), Decision::Leave);
+        assert!(!watch.is_armed());
+        let watch = UndoWatch::armed_at(armed);
+        watch.leave();
+        assert!(!watch.is_armed());
+        assert_eq!(watch.decide_with(|| armed, || false), Decision::Leave);
+    }
 
     #[test]
     fn an_undo_needs_its_own_epoch_and_no_user_input() {

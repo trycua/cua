@@ -1857,6 +1857,7 @@ mod tests {
             warm: None,
             mounts: vec![],
             forkable: false,
+            keep_files: None,
         };
         let v = start_request(&spec).unwrap();
         assert!(v.get("registry_credentials").is_none());

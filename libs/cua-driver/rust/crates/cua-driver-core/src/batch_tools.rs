@@ -587,6 +587,10 @@ impl Plan {
             with_screenshot.insert("include_screenshot".into(), Value::Bool(true));
             observe_value = Some(Value::Object(with_screenshot));
         }
+        // The observation's `window_id` is read before dispatch (#5617).
+        if let Some(value) = observe_value.as_mut() {
+            cua_driver_contract::window_id::normalize_window_id_args(value);
+        }
         let observe = match observe_value.as_ref() {
             None => None,
             Some(value) => Some(parse_observe(
@@ -1791,6 +1795,8 @@ fn parse_action(
         Some(value @ Value::Object(_)) => value.clone(),
         Some(_) => return Err(PlanError::step(index, "`args` must be an object")),
     };
+    // The batch reads a step's `window_id` before dispatch does (#5617).
+    cua_driver_contract::window_id::normalize_window_id_args(&mut args);
     // "press" with a target and no key is an AX press of that element.
     let pressed_element = name == "press"
         && args.get("key").is_none()

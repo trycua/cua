@@ -136,6 +136,11 @@ impl X {
             .filter(|w| *w != 0 && *w != self.root)
     }
 
+    /// `window`'s `WM_TRANSIENT_FOR` chain names `ancestor`.
+    fn transient_of(&self, window: Window, ancestor: Window) -> bool {
+        transient_chain_reaches(window, ancestor, |w| self.transient_for(w))
+    }
+
     /// The window still exists and is mapped (a destroyed dialog fails both).
     fn window_viewable(&self, window: Window) -> bool {
         self.conn
@@ -356,6 +361,25 @@ fn bounce_core_focus(x: &impl FocusRequests, window: Window, revert_to: InputFoc
     saved.is_some_and(|saved| x.succeeded(saved)) && x.focused_window() == window
 }
 
+/// Whether following `transient_for` from `window` reaches `ancestor`
+/// (a dialog of a dialog of `ancestor` counts), within [`OWNER_WALK_LIMIT`]
+/// steps so a cyclic hint cannot loop.
+fn transient_chain_reaches(
+    window: Window,
+    ancestor: Window,
+    transient_for: impl Fn(Window) -> Option<Window>,
+) -> bool {
+    let mut current = window;
+    for _ in 0..OWNER_WALK_LIMIT {
+        match transient_for(current) {
+            Some(parent) if parent == ancestor => return true,
+            Some(parent) if parent != current => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// What a background action must not change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FocusSnapshot {
@@ -399,19 +423,26 @@ pub struct FocusGuardReport {
     /// (the action closed a dialog); there is nothing to restore to, the
     /// focus went to `same_app_window` / wherever the WM put it.
     pub closed_window: Option<u64>,
+    /// The action opened a dialog transient for the window that held the
+    /// focus (`WM_TRANSIENT_FOR`), and the dialog took the focus: that window
+    /// is blocked by the dialog, so the focus was left on it. The dialog is
+    /// `same_app_window`.
+    pub modal_for: Option<u64>,
     /// Milliseconds spent watching and restoring after delivery.
     pub elapsed_ms: u64,
 }
 
 impl FocusGuardReport {
-    /// `window_closed` / `same_app_dialog` / `restored` / `not_restored`
-    /// once something moved.
+    /// `window_closed` / `modal_dialog` / `same_app_dialog` / `restored` /
+    /// `grab_held` / `not_restored` once something moved.
     pub fn outcome(&self) -> Option<&'static str> {
         if !self.changed {
             return None;
         }
         Some(if self.closed_window.is_some() {
             "window_closed"
+        } else if self.modal_for.is_some() {
+            "modal_dialog"
         } else if self.same_app_window.as_ref().is_some_and(|w| w.focused) {
             "same_app_dialog"
         } else if self.restored {
@@ -439,6 +470,9 @@ impl FocusGuardReport {
         }
         if let Some(closed) = self.closed_window {
             v["focus_window_closed"] = serde_json::json!(closed);
+        }
+        if let Some(parent) = self.modal_for {
+            v["focus_modal_for"] = serde_json::json!(parent);
         }
         if let Some(window) = &self.same_app_window {
             v["app_window_opened"] = serde_json::json!({
@@ -468,6 +502,16 @@ impl FocusGuardReport {
             }));
         }
         let window = self.same_app_window.as_ref()?;
+        if let Some(parent) = self.modal_for {
+            return Some(serde_json::json!({
+                "kind": "window_change",
+                "detail": format!(
+                    "the action opened dialog {} \"{}\" over window {parent}, \
+                     which held the focus; the dialog now holds it",
+                    window.window, window.title
+                ),
+            }));
+        }
         Some(serde_json::json!({
             "kind": "window_change",
             "detail": format!(
@@ -491,6 +535,14 @@ impl FocusGuardReport {
                     .as_ref()
                     .map(|w| format!("{} \"{}\"", w.window, w.title))
                     .unwrap_or_else(|| "another window".to_owned())
+            )),
+            (Some(window), _) if self.modal_for.is_some() => s.push_str(&format!(
+                " The action opened dialog {} \"{}\" over the window that held the \
+                 focus ({}), and the dialog now holds the focus \
+                 (focus_outcome=modal_dialog, left in place).",
+                window.window,
+                window.title,
+                self.modal_for.unwrap_or(0)
             )),
             (Some(window), _) if window.focused => s.push_str(&format!(
                 " The application opened its own window {} \"{}\" and it now holds the \
@@ -738,6 +790,14 @@ impl FocusSnapshot {
         let closed = self
             .previous_focus_window()
             .filter(|w| !x.window_viewable(*w));
+        // The action opened a dialog over the window that held the focus and
+        // the dialog took it (a click that opens a modal): restoring would
+        // re-activate the blocked parent, which the WM hands back to the
+        // dialog, so the restore can never hold.
+        let modal_for = self.previous_focus_window().filter(|prior| {
+            focus_window
+                .is_some_and(|w| self.new_clients(&x).contains(&w) && x.transient_of(w, *prior))
+        });
         let new_owner = focus_window.and_then(|w| x.owner_pid(w));
         // Only the WM's active-window record moved: the core focus and the
         // stacking top are as saved. The same-app rule does not apply, since
@@ -748,6 +808,7 @@ impl FocusSnapshot {
             && x.active_window() != self.active;
         match guard_restore(
             closed.is_some(),
+            modal_for.is_some(),
             target_pid.filter(|_| same_app),
             self.previous_owner,
             new_owner.filter(|_| !wm_only),
@@ -758,6 +819,17 @@ impl FocusSnapshot {
                 report.same_app_window = focus_window.map(|w| SameAppWindow {
                     window: u64::from(w),
                     title: x.window_title(w),
+                    focused: true,
+                });
+                report.elapsed_ms = started.elapsed().as_millis() as u64;
+                return Some(report);
+            }
+            GuardRestore::ModalOfPrior => {
+                let window = focus_window.unwrap_or(0);
+                report.modal_for = modal_for.map(u64::from);
+                report.same_app_window = Some(SameAppWindow {
+                    window: u64::from(window),
+                    title: x.window_title(window),
                     focused: true,
                 });
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -928,6 +1000,7 @@ mod tests {
             grab_held_by: Some(42),
             same_app_window: None,
             closed_window: None,
+            modal_for: None,
             elapsed_ms: 7,
         };
         let json = report.to_json();
@@ -966,6 +1039,7 @@ mod tests {
                 focused: true,
             }),
             closed_window: None,
+            modal_for: None,
             elapsed_ms: 3,
         };
         let json = report.to_json();
@@ -1023,6 +1097,47 @@ mod tests {
     }
 
     #[test]
+    fn a_modal_over_the_prior_window_is_modal_dialog_not_a_failed_restore() {
+        let report = FocusGuardReport {
+            changed: true,
+            restored: false,
+            changes: vec!["active 0x1->0x2".into()],
+            modal_for: Some(1),
+            same_app_window: Some(SameAppWindow {
+                window: 2,
+                title: "Confirm".into(),
+                focused: true,
+            }),
+            ..FocusGuardReport::default()
+        };
+        assert_eq!(report.outcome(), Some("modal_dialog"));
+        let json = report.to_json();
+        assert_eq!(json["focus_outcome"], "modal_dialog");
+        assert_eq!(json["focus_modal_for"], 1);
+        let evidence = report.evidence_item().unwrap();
+        assert!(evidence["detail"].as_str().unwrap().contains("Confirm"));
+        let summary = report.summary();
+        assert!(summary.contains("modal_dialog"), "{summary}");
+        assert!(!summary.contains("not_restored"), "{summary}");
+    }
+
+    #[test]
+    fn a_transient_chain_reaches_its_ancestor_and_stops_on_a_cycle() {
+        let hints = |w: Window| match w {
+            3 => Some(2),
+            2 => Some(1),
+            8 => Some(9),
+            9 => Some(8),
+            _ => None,
+        };
+        assert!(transient_chain_reaches(2, 1, hints));
+        assert!(transient_chain_reaches(3, 1, hints));
+        assert!(!transient_chain_reaches(1, 1, hints));
+        assert!(!transient_chain_reaches(5, 1, hints));
+        assert!(!transient_chain_reaches(8, 1, hints));
+    }
+
+    #[test]
     fn a_failed_delivery_still_restores_the_focus_and_returns_its_error() {
         let restored = std::cell::Cell::new(false);
         let result: Result<((), Option<()>)> = restore_after(
@@ -1074,6 +1189,7 @@ mod grab_tests {
             grab_held_by: Some(77),
             same_app_window: None,
             closed_window: None,
+            modal_for: None,
             elapsed_ms: 40,
         };
         assert_eq!(report.outcome(), Some("grab_held"));

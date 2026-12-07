@@ -18,7 +18,6 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::{json, Value};
 
-use crate::action_record::ActionExecutionRecord;
 use crate::protocol::{Content, ToolResult};
 use crate::tool::Tool;
 
@@ -118,6 +117,8 @@ pub(super) struct FixtureState {
     scroll_into_view_shifts: Option<(i64, f64)>,
     /// Accumulated main-frame box shift from such scrolls.
     box_shift_y: f64,
+    viewport_page_x: f64,
+    viewport_page_y: f64,
     tab_visible: bool,
     select_outcome: Value,
     /// Extra page targets Chromium reports but cannot map to any browser
@@ -127,6 +128,7 @@ pub(super) struct FixtureState {
     /// Extra page targets living in the bound window, after T1 in the
     /// browser's `Target.getTargets` order.
     sibling_tabs: Vec<Value>,
+    native_peers: Option<Vec<NativeWindowInfo>>,
     /// Fail the read-only prepare probe without closing the WebSocket.
     fail_get_targets: bool,
     silent_get_targets: bool,
@@ -172,6 +174,7 @@ impl Default for FixtureState {
             main_url: "https://fixture.test/".into(),
             windowless_targets: Vec::new(),
             sibling_tabs: Vec::new(),
+            native_peers: None,
             omit_primary_target: false,
             fail_get_targets: false,
             silent_get_targets: false,
@@ -213,6 +216,8 @@ impl Default for FixtureState {
             covering_node_is_descendant: false,
             scroll_into_view_shifts: None,
             box_shift_y: 0.0,
+            viewport_page_x: 0.0,
+            viewport_page_y: 0.0,
             tab_visible: true,
             select_outcome: Value::Null,
             dom_click_changes_readback: true,
@@ -607,7 +612,13 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 } else if let Some((code, message)) = st.primary_window_error.clone() {
                     MockReply::err(code, &message)
                 } else {
-                    MockReply::ok(json!({ "windowId": 11 }))
+                    let window_id = st
+                        .sibling_tabs
+                        .iter()
+                        .find(|tab| tab["targetId"].as_str() == Some(target_id))
+                        .and_then(|tab| tab["windowId"].as_i64())
+                        .unwrap_or(11);
+                    MockReply::ok(json!({ "windowId": window_id }))
                 }
             }
             "Browser.getWindowBounds" => MockReply::ok(json!({
@@ -752,8 +763,12 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 "cssVisualViewport": {
                     "offsetX": 0.0,
                     "offsetY": 0.0,
-                    "pageX": 0.0,
-                    "pageY": st.layout_scroll_y,
+                    "pageX": st.viewport_page_x,
+                    "pageY": if st.viewport_page_y != 0.0 {
+                        st.viewport_page_y
+                    } else {
+                        st.layout_scroll_y
+                    },
                     "clientWidth": st.viewport_css_width,
                     "clientHeight": st.viewport_css_height
                 },
@@ -1102,6 +1117,12 @@ struct FixtureFocus {
     /// can guard a background attach.
     browser_off_space: bool,
     guards: StdMutex<Vec<(i64, u64)>>,
+    /// Re-proofs of the approved endpoint that still find it. After them it
+    /// is gone, owned by `reproof_owner` when set, or refused by the platform
+    /// as owner-mismatched when `reproof_refuses`. `None` always finds it.
+    reproofs_left: StdMutex<Option<usize>>,
+    reproof_owner: Option<i64>,
+    reproof_refuses: bool,
     /// A live background guard puts the user's app straight back when the
     /// browser brings itself forward, and records that it did.
     guard_live: Arc<AtomicBool>,
@@ -1235,6 +1256,16 @@ impl BrowserPlatform for FixturePlatform {
         })
     }
 
+    async fn native_windows(
+        &self,
+        _pid: i64,
+    ) -> Result<Option<Vec<NativeWindowInfo>>, BrowserRefusal> {
+        Ok(self
+            .endpoint_state
+            .as_ref()
+            .and_then(|state| state.lock().unwrap().native_peers.clone()))
+    }
+
     async fn is_only_exact_native_window(
         &self,
         _pid: i64,
@@ -1292,13 +1323,29 @@ impl BrowserPlatform for FixturePlatform {
         if expected_ws_url != self.ws_url {
             return Ok(None);
         }
+        let mut owner_pid = pid;
+        if let Some(left) = self.focus.reproofs_left.lock().unwrap().as_mut() {
+            if *left > 0 {
+                *left -= 1;
+            } else if self.focus.reproof_refuses {
+                return Err(BrowserRefusal::new(
+                    super::refusal::BrowserRefusalCode::BrowserEndpointOwnerMismatch,
+                    "the fixture DevTools endpoint changed",
+                ));
+            } else {
+                match self.focus.reproof_owner {
+                    Some(owner) => owner_pid = owner,
+                    None => return Ok(None),
+                }
+            }
+        }
         Ok(Some(OwnedEndpoint {
             ws_url: self.ws_url.clone(),
             http_port: None,
             transport: EndpointTransport::LegacyJsonVersion,
             ownership: EndpointOwnershipProof {
                 method: EndpointOwnershipMethod::ListeningSocketPid,
-                owner_pid: pid,
+                owner_pid,
                 listener_pid: None,
                 detail: Some("fixture exact approved endpoint".to_owned()),
             },
@@ -1910,10 +1957,7 @@ async fn cancelled_prepare_probe_releases_only_its_socket_hold() {
                 .call(None, "Target.getTargets", json!({}))
                 .await
                 .unwrap();
-            f.engine
-                .pool
-                .release_existing(&url, u64::MAX, super::cdp_ws::SharedSocketRelease::Close)
-                .await;
+            f.engine.pool.release_existing(&url, u64::MAX).await;
         }
         crate::session::fire_session_end("prepare-cancelled-probe");
     }
@@ -3004,6 +3048,295 @@ async fn requested_tab_screenshot_refuses_malformed_image_data() {
         .all(|content| !matches!(content, Content::Image { .. })));
 }
 
+fn first_image(result: &ToolResult) -> (String, String) {
+    result
+        .content
+        .iter()
+        .find_map(|content| match content {
+            Content::Image {
+                data, mime_type, ..
+            } => Some((data.clone(), mime_type.clone())),
+            _ => None,
+        })
+        .expect("screenshot image content")
+}
+
+async fn tab_screenshot(f: &Fixture, options: Value) -> ToolResult {
+    let (target, tab) = bind(f).await;
+    let mut args = json!({
+        "target_id": target,
+        "tab_id": tab,
+        "session": SESSION,
+        "include_screenshot": true
+    });
+    for (key, value) in options.as_object().expect("options object") {
+        args[key] = value.clone();
+    }
+    GetBrowserStateTool::new(f.engine.clone())
+        .invoke(args)
+        .await
+}
+
+#[tokio::test]
+async fn requested_tab_screenshot_without_options_returns_endpoint_png_bytes() {
+    let f = fixture_with(|state| {
+        state.viewport_css_width = 2.0;
+        state.viewport_css_height = 1.0;
+        state.screenshot_data = screenshot_png_base64(4, 2);
+    })
+    .await;
+    let expected = f.state.lock().unwrap().screenshot_data.clone();
+    let result = tab_screenshot(&f, json!({})).await;
+    let snapshot = structured(&result);
+    assert_eq!(snapshot["status"], "ok", "{snapshot}");
+    assert_eq!(first_image(&result), (expected, "image/png".to_owned()));
+    assert_eq!(snapshot["screenshot_mime_type"], "image/png");
+    assert_eq!(snapshot["screenshot"]["mime_type"], "image/png");
+    assert_eq!(snapshot["screenshot_width"], 4);
+    assert_eq!(snapshot["screenshot_height"], 2);
+}
+
+#[tokio::test]
+async fn requested_tab_screenshot_encodes_jpeg_when_asked() {
+    let f = fixture_with(|state| {
+        state.viewport_css_width = 2.0;
+        state.viewport_css_height = 1.0;
+        state.screenshot_data = screenshot_png_base64(4, 2);
+    })
+    .await;
+    let result = tab_screenshot(
+        &f,
+        json!({"screenshot_format": "jpeg", "screenshot_quality": 80}),
+    )
+    .await;
+    let snapshot = structured(&result);
+    assert_eq!(snapshot["status"], "ok", "{snapshot}");
+    let (data, mime_type) = first_image(&result);
+    assert_eq!(mime_type, "image/jpeg");
+    let bytes = BASE64.decode(data).expect("base64 JPEG");
+    assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
+    assert_eq!(snapshot["screenshot_mime_type"], "image/jpeg");
+    assert_eq!(snapshot["screenshot"]["mime_type"], "image/jpeg");
+    assert_eq!(snapshot["screenshot_width"], 4);
+    assert_eq!(snapshot["screenshot_height"], 2);
+}
+
+#[tokio::test]
+async fn screenshot_only_leaves_the_tab_snapshot_and_refs_untouched() {
+    let f = fixture_with(|state| state.screenshot_data = screenshot_png_base64(4, 2)).await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let button = ref_of(&snap, "main", "main-btn");
+    let walks = recorded_calls(&f, "DOM.getDocument").len();
+    assert!(walks > 0, "the snapshot must have walked the DOM");
+
+    let result = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "session": SESSION,
+            "include_snapshot": false,
+            "include_screenshot": true,
+            "screenshot_format": "jpeg",
+            "screenshot_quality": 80
+        }))
+        .await;
+    let shot = structured(&result);
+    assert_eq!(shot["status"], "ok", "{shot}");
+    assert_eq!(shot["mode"], "screenshot");
+    for key in ["snapshot_id", "refs", "outline", "url"] {
+        assert!(shot[key].is_null(), "{key} must be absent: {shot}");
+    }
+    assert_eq!(first_image(&result).1, "image/jpeg");
+    assert_eq!(shot["screenshot_mime_type"], "image/jpeg");
+    assert_eq!(recorded_calls(&f, "DOM.getDocument").len(), walks);
+    f.engine
+        .store
+        .resolve_ref(SESSION, &target, &tab, &button)
+        .expect("ref from the earlier snapshot stays valid");
+}
+
+#[tokio::test]
+async fn requested_tab_screenshot_scale_describes_the_downscaled_image() {
+    let f = fixture_with(|state| {
+        state.viewport_css_width = 200.0;
+        state.viewport_css_height = 100.0;
+        state.screenshot_data = screenshot_png_base64(400, 200);
+    })
+    .await;
+    let result = tab_screenshot(&f, json!({"max_image_dimension": 100})).await;
+    let snapshot = structured(&result);
+    assert_eq!(snapshot["status"], "ok", "{snapshot}");
+    let (data, mime_type) = first_image(&result);
+    assert_eq!(mime_type, "image/png");
+    let delivered = crate::image_utils::png_dimensions(&BASE64.decode(data).unwrap()).unwrap();
+    assert_eq!(delivered, (100, 50));
+    assert_eq!(snapshot["screenshot_width"], 100);
+    assert_eq!(snapshot["screenshot_height"], 50);
+    assert_eq!(snapshot["screenshot"]["viewport_css_width"], 200.0);
+    assert_eq!(snapshot["screenshot"]["pixel_to_css_scale_x"], 2.0);
+    assert_eq!(snapshot["screenshot"]["pixel_to_css_scale_y"], 2.0);
+}
+
+#[tokio::test]
+async fn requested_tab_screenshot_refuses_an_unusable_long_edge_cap() {
+    let f = fixture().await;
+    for (value, shown) in [
+        (json!(-1), "-1"),
+        (json!(1.5), "1.5"),
+        (json!("wide"), "\"wide\""),
+        (json!(u64::from(u32::MAX) + 1), "4294967296"),
+    ] {
+        let result = tab_screenshot(&f, json!({"max_image_dimension": value})).await;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(structured(&result)["code"], "invalid_arguments");
+        assert_eq!(
+            structured(&result)["detail"],
+            format!("max_image_dimension must be an integer from 0 to 4294967295, got {shown}")
+        );
+    }
+    assert!(recorded_calls(&f, "Page.captureScreenshot").is_empty());
+}
+
+/// A 200x100 CSS viewport scrolled to (30, 400), captured as a 400x200 PNG.
+async fn scrolled_clip_fixture() -> Fixture {
+    fixture_with(|state| {
+        state.viewport_css_width = 200.0;
+        state.viewport_css_height = 100.0;
+        state.viewport_page_x = 30.0;
+        state.viewport_page_y = 400.0;
+        state.screenshot_data = screenshot_png_base64(80, 40);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn screenshot_clip_offsets_the_capture_by_the_scroll_position() {
+    let f = scrolled_clip_fixture().await;
+    let result = tab_screenshot(
+        &f,
+        json!({"screenshot_clip": {"x": 10, "y": 20, "width": 40, "height": 20}}),
+    )
+    .await;
+    let snapshot = structured(&result);
+    assert_eq!(snapshot["status"], "ok", "{snapshot}");
+    let capture = recorded_calls(&f, "Page.captureScreenshot");
+    assert_eq!(capture.len(), 1, "{capture:?}");
+    assert_eq!(
+        capture[0].1["clip"],
+        json!({"x": 40.0, "y": 420.0, "width": 40.0, "height": 20.0, "scale": 1.0})
+    );
+    assert_eq!(capture[0].1["captureBeyondViewport"], false);
+    let shot = &snapshot["screenshot"];
+    assert_eq!(shot["scope"], "clip");
+    assert_eq!(
+        shot["clip"],
+        json!({"x": 10.0, "y": 20.0, "width": 40.0, "height": 20.0})
+    );
+    assert_eq!(shot["clip_clamped"], false);
+    assert_eq!(shot["coordinate_space"], "viewport_css_px");
+    assert_eq!(shot["viewport_css_width"], 200.0);
+    assert_eq!(shot["viewport_css_height"], 100.0);
+    // The endpoint returned 80x40 device pixels for a 40x20 CSS region.
+    assert_eq!(shot["pixel_to_css_scale_x"], 0.5);
+    assert_eq!(shot["pixel_to_css_scale_y"], 0.5);
+    let state = f.state.lock().unwrap();
+    assert!(state.calls.iter().all(|(_, method, _)| {
+        method != "Target.activateTarget" && method != "Page.bringToFront"
+    }));
+}
+
+#[tokio::test]
+async fn screenshot_clip_cuts_a_region_that_runs_past_the_viewport() {
+    let f = scrolled_clip_fixture().await;
+    let result = tab_screenshot(
+        &f,
+        json!({"screenshot_clip": {"x": 150, "y": 60, "width": 100, "height": 100}}),
+    )
+    .await;
+    let snapshot = structured(&result);
+    assert_eq!(snapshot["status"], "ok", "{snapshot}");
+    let capture = recorded_calls(&f, "Page.captureScreenshot");
+    assert_eq!(
+        capture[0].1["clip"],
+        json!({"x": 180.0, "y": 460.0, "width": 50.0, "height": 40.0, "scale": 1.0})
+    );
+    assert_eq!(
+        snapshot["screenshot"]["clip"],
+        json!({"x": 150.0, "y": 60.0, "width": 50.0, "height": 40.0})
+    );
+    assert_eq!(snapshot["screenshot"]["clip_clamped"], true);
+}
+
+#[tokio::test]
+async fn screenshot_clip_refuses_a_region_with_no_visible_part() {
+    let f = scrolled_clip_fixture().await;
+    for clip in [
+        json!({"x": 200, "y": 0, "width": 10, "height": 10}),
+        json!({"x": 0, "y": 150, "width": 10, "height": 10}),
+        json!({"x": 199.5, "y": 0, "width": 10, "height": 10}),
+        json!({"x": 0, "y": 0, "width": 0.5, "height": 10}),
+    ] {
+        let result = tab_screenshot(&f, json!({"screenshot_clip": clip})).await;
+        assert_eq!(result.is_error, Some(true), "{clip}");
+        assert_eq!(structured(&result)["code"], "invalid_arguments");
+        assert_eq!(
+            structured(&result)["detail"],
+            "screenshot_clip lies outside the 200x100 viewport"
+        );
+    }
+    assert!(recorded_calls(&f, "Page.captureScreenshot").is_empty());
+}
+
+#[tokio::test]
+async fn screenshot_clip_combines_with_jpeg_downscale_and_screenshot_only() {
+    let f = scrolled_clip_fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let button = ref_of(&snap, "main", "main-btn");
+    let result = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "session": SESSION,
+            "include_snapshot": false,
+            "include_screenshot": true,
+            "screenshot_format": "jpeg",
+            "screenshot_quality": 80,
+            "max_image_dimension": 20,
+            "screenshot_clip": {"x": 0, "y": 0, "width": 40, "height": 20}
+        }))
+        .await;
+    let shot = structured(&result);
+    assert_eq!(shot["status"], "ok", "{shot}");
+    assert_eq!(shot["mode"], "screenshot");
+    assert_eq!(first_image(&result).1, "image/jpeg");
+    assert_eq!(shot["screenshot_width"], 20);
+    assert_eq!(shot["screenshot_height"], 10);
+    assert_eq!(shot["screenshot"]["scope"], "clip");
+    assert_eq!(shot["screenshot"]["pixel_to_css_scale_x"], 2.0);
+    assert_eq!(shot["screenshot"]["pixel_to_css_scale_y"], 2.0);
+    f.engine
+        .store
+        .resolve_ref(SESSION, &target, &tab, &button)
+        .expect("ref from the earlier snapshot stays valid");
+}
+
+#[tokio::test]
+async fn viewport_screenshot_reports_no_clip() {
+    let f = scrolled_clip_fixture().await;
+    let result = tab_screenshot(&f, json!({})).await;
+    let shot = &structured(&result)["screenshot"];
+    assert_eq!(shot["scope"], "viewport");
+    assert!(shot.get("clip").is_none(), "{shot}");
+    assert!(shot.get("clip_clamped").is_none(), "{shot}");
+    let capture = recorded_calls(&f, "Page.captureScreenshot");
+    assert_eq!(
+        capture[0].1["clip"],
+        json!({"x": 30.0, "y": 400.0, "width": 200.0, "height": 100.0, "scale": 1.0})
+    );
+}
+
 #[tokio::test]
 async fn semantic_continuation_is_opaque_single_use_and_reaches_offscreen_content() {
     let f = fixture_with(|st| st.semantic_large_page = true).await;
@@ -3900,7 +4233,7 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
         "delivery_mode": "foreground", "session": SESSION
     });
     let foreground = BrowserClickTool::new(f.engine.clone())
-        .invoke(foreground_args.clone())
+        .invoke(foreground_args)
         .await;
     let s = structured(&foreground);
     assert_eq!(s["status"], "ok", "{s}");
@@ -3908,11 +4241,7 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
     assert_eq!(s["delivery_mode"], "foreground");
     let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
     assert_eq!(mouse.len(), 2, "press and release: {mouse:?}");
-    let public = ActionExecutionRecord::from_legacy("browser_click", &foreground_args, s)
-        .expect("browser click action record")
-        .public_result()
-        .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
+    let public = public_action_result(&foreground);
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
 
     let pointer_args = json!({
@@ -3920,16 +4249,12 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
         "delivery_mode": "foreground", "session": SESSION
     });
     let pointer = BrowserPointerTool::new(f.engine.clone())
-        .invoke(pointer_args.clone())
+        .invoke(pointer_args)
         .await;
     let p = structured(&pointer);
     assert_eq!(p["status"], "ok", "{p}");
     assert_eq!(p["delivery_mode"], "foreground", "{p}");
-    let public = ActionExecutionRecord::from_legacy("browser_pointer", &pointer_args, p)
-        .expect("browser pointer action record")
-        .public_result()
-        .expect("public browser pointer result");
-    let public = serde_json::to_value(public).expect("serialize public result");
+    let public = public_action_result(&pointer);
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
 }
 
@@ -4820,6 +5145,9 @@ async fn partial_keystrokes_report_exact_delivered_prefix() {
     assert_eq!(refusal["detail"]["requested_chars"], 4);
     assert_eq!(refusal["detail"]["delivered_chars"], 2);
     assert_eq!(refusal["detail"]["retryable"], false);
+    let public = public_action_result(&result);
+    assert_eq!(public["effect"], "partial", "{public}");
+    assert_eq!(public["delivery"]["delivered_count"], 2, "{public}");
 }
 
 #[tokio::test]
@@ -5162,6 +5490,10 @@ async fn dom_event_click_returns_when_its_handler_opens_a_dialog() {
     assert_eq!(s["route"], "dom_event", "{s}");
     assert_eq!(s["dialog"]["present"], true, "{s}");
     assert_eq!(s["dialog"]["kind"], "confirm", "{s}");
+    let public = public_action_result(&clicked);
+    assert_eq!(public["effect"], "unverifiable", "{public}");
+    assert_eq!(public["route"], "dom", "{public}");
+    assert_eq!(public["escalation"]["target"], "page", "{public}");
     let dialog_id = s["dialog"]["dialog_id"]
         .as_str()
         .expect("dialog id")
@@ -5261,6 +5593,13 @@ async fn dom_event_click_refuses_while_a_dialog_is_already_open() {
     let s = structured(&second);
     assert_eq!(s["refusal"]["code"], "browser_action_unavailable", "{s}");
     assert_eq!(s["refusal"]["detail"]["dialog"]["present"], true, "{s}");
+    let public = public_action_result(&second);
+    assert_eq!(public["effect"], "refused", "{public}");
+    assert_eq!(
+        public["error"]["code"], "browser_action_unavailable",
+        "{public}"
+    );
+    assert!(public.get("delivery").is_none(), "{public}");
     let clicks = recorded_calls(&f, "Runtime.callFunctionOn")
         .into_iter()
         .filter(|(_, p)| {
@@ -5362,6 +5701,11 @@ async fn trusted_click_returns_when_a_dialog_opens_on(opener: &'static str) {
     assert_eq!(s["route"], "trusted", "{s}");
     assert_eq!(s["dialog"]["present"], true, "{s}");
     assert_eq!(s["dialog"]["kind"], "confirm", "{s}");
+    let public = public_action_result(&clicked);
+    assert_eq!(public["effect"], "unverifiable", "{public}");
+    assert_eq!(public["route"], "trusted_input", "{public}");
+    assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
+    assert_eq!(public["escalation"]["target"], "page", "{public}");
     let dialog_id = s["dialog"]["dialog_id"]
         .as_str()
         .expect("dialog id")
@@ -5465,13 +5809,81 @@ async fn a_detached_dialog_that_closed_unseen_stops_blocking_clicks() {
     assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
 }
 
-fn public_click_result(result: &ToolResult) -> Value {
+// A background tab in another same-sized window must not compete with the
+// requested window's selected tab (trycua/cua#7362).
+fn same_bounds_peer_fixture(st: &mut FixtureState, peer_title: &str) {
+    st.sibling_tabs = vec![
+        json!({"targetId":"PEER_SELECTED", "type":"page", "title":"Other page", "url":"https://peer.test/", "windowId":22}),
+        json!({"targetId":"PEER_BACKGROUND", "type":"page", "title":"Fixture", "url":"https://background.test/", "windowId":22}),
+    ];
+    let native = |window_id, title: &str| NativeWindowInfo {
+        pid: 1,
+        window_id,
+        title: title.into(),
+        bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+        geometry_exact: true,
+        ownership: NativeOwnershipProof {
+            method: NativeOwnershipMethod::WindowServerOwner,
+            owner_pid: 1,
+            detail: None,
+        },
+    };
+    st.native_peers = Some(vec![native(7, "Fixture - Chrome"), native(8, peer_title)]);
+}
+
+#[tokio::test]
+async fn same_bounds_peer_background_tab_does_not_prevent_binding() {
+    let f = fixture_with(|st| same_bounds_peer_fixture(st, "Other page - Chrome")).await;
+    let s = bind_result(&f).await;
+    assert_eq!(s["status"], "ok", "{s}");
+    assert_eq!(s["binding_quality"], "exact");
+    assert_eq!(s["tabs"].as_array().unwrap().len(), 1, "{s}");
+    assert_eq!(s["tabs"][0]["url"], "https://fixture.test/");
+    let calls = &f.state.lock().unwrap().calls;
+    assert!(!calls
+        .iter()
+        .any(|(_, method, _)| method == "Target.activateTarget" || method == "Page.bringToFront"));
+    assert!(!calls
+        .iter()
+        .any(|(_, method, params)| method == "Target.attachToTarget"
+            && params["targetId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("PEER_"))));
+}
+
+#[tokio::test]
+async fn same_bounds_peer_duplicate_selected_title_still_refuses() {
+    let f = fixture_with(|st| same_bounds_peer_fixture(st, "Fixture - Chrome")).await;
+    let s = bind_result(&f).await;
+    assert_eq!(s["refusal"]["code"], "browser_binding_ambiguous", "{s}");
+    assert!(!f
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|(_, method, _)| method == "Target.attachToTarget"));
+}
+
+#[tokio::test]
+async fn same_bounds_without_a_complete_native_snapshot_still_refuses() {
+    let f = fixture_with(|st| {
+        same_bounds_peer_fixture(st, "Other page - Chrome");
+        st.native_peers = None;
+    })
+    .await;
+    let s = bind_result(&f).await;
+    assert_eq!(s["refusal"]["code"], "browser_binding_ambiguous", "{s}");
+}
+
+/// The public `ActionResult` a browser action's own record projects.
+fn public_action_result(result: &ToolResult) -> Value {
     let public = result
         .action_record
         .as_ref()
-        .expect("typed browser click action record")
+        .expect("typed browser action record")
         .public_result()
-        .expect("public browser click result");
+        .expect("public browser action result");
     serde_json::to_value(public).expect("serialize public result")
 }
 
@@ -5493,7 +5905,7 @@ async fn trusted_ref_click_confirms_a_target_state_change() {
         content,
         Content::Text { text, .. } if text.contains("confirmed a target-state change")
     )));
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "confirmed", "{public}");
     assert_eq!(public["route"], "trusted_input", "{public}");
     assert_eq!(public["delivery"]["mode"], "background", "{public}");
@@ -5522,7 +5934,7 @@ async fn trusted_ref_click_that_changes_nothing_is_unverifiable_with_readback() 
         Content::Text { text, .. }
             if text.contains("target state remained unchanged; application effect is unverifiable")
     )));
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert_eq!(public["route"], "trusted_input", "{public}");
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
@@ -5550,7 +5962,7 @@ async fn trusted_ref_click_without_readback_is_unverifiable_without_evidence() {
         }))
         .await;
 
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert!(public["evidence"].is_null(), "{public}");
     assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
@@ -5568,18 +5980,10 @@ async fn trusted_coordinate_click_has_no_target_to_read_back() {
         .await;
 
     assert_eq!(structured(&result)["status"], "ok");
-    assert!(result.action_record.is_none());
     assert!(recorded_calls(&f, "DOM.resolveNode").is_empty());
-    let public = ActionExecutionRecord::from_legacy(
-        "browser_click",
-        &json!({ "x": 10, "y": 20 }),
-        structured(&result),
-    )
-    .expect("browser click action record")
-    .public_result()
-    .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
+    assert!(public["evidence"].is_null(), "{public}");
 }
 
 #[tokio::test]
@@ -5603,7 +6007,7 @@ async fn trusted_ref_click_whose_node_does_not_resolve_is_unverifiable_without_e
         content,
         Content::Text { text, .. } if text.contains("semantic target readback was unavailable")
     )));
-    let public = public_click_result(&result);
+    let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert!(public["evidence"].is_null(), "{public}");
     assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), 2);
@@ -5789,6 +6193,270 @@ async fn a_failed_enter_after_insert_text_is_reported_not_counted() {
     // The failed keyDown may still have reached the page.
     assert_eq!(refusal["detail"]["enter_uncertain"], true, "{refusal}");
     assert_eq!(recorded_calls(&f, "Input.insertText").len(), 1);
+}
+
+fn needs_setup_focus(reproofs_left: usize, reproof_owner: Option<i64>) -> Arc<FixtureFocus> {
+    Arc::new(FixtureFocus {
+        reproofs_left: StdMutex::new(Some(reproofs_left)),
+        reproof_owner,
+        ..Default::default()
+    })
+}
+
+async fn attach_existing_profile(f: &Fixture, session: &str, transport: &str) -> Value {
+    let prepared = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": session,
+            "_transport_session_id": transport,
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+    structured(&prepared).clone()
+}
+
+async fn existing_profile_state(f: &Fixture, session: &str, transport: &str) -> Value {
+    let state = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": session,
+            "_transport_session_id": transport
+        }))
+        .await;
+    structured(&state).clone()
+}
+
+fn assert_needs_setup(state: &Value, code: &str, session: &str) {
+    assert_eq!(state["status"], "refused", "{state}");
+    let refusal = &state["refusal"];
+    assert_eq!(refusal["code"], code, "{refusal}");
+    assert_eq!(refusal["detail"]["attachment"], "needs_setup", "{refusal}");
+    assert_eq!(
+        refusal["detail"]["next_call"],
+        json!({
+            "tool": "browser_prepare",
+            "arguments": {
+                "pid": 1,
+                "window_id": 7,
+                "session": session,
+                "strategy": { "kind": "existing_profile" },
+            },
+        }),
+        "{refusal}"
+    );
+}
+
+#[tokio::test]
+async fn get_browser_state_reports_a_lost_endpoint_as_needs_setup_until_prepare() {
+    for (owner, code, transport) in [
+        (None, "browser_requires_setup", "needs-setup-gone"),
+        (
+            Some(99),
+            "browser_endpoint_owner_mismatch",
+            "needs-setup-owner",
+        ),
+    ] {
+        let focus = needs_setup_focus(usize::MAX, owner);
+        let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+        let prepared = attach_existing_profile(&f, transport, transport).await;
+        assert_eq!(prepared["status"], "ok", "{prepared}");
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_eq!(state["status"], "ok", "{state}");
+
+        // The endpoint is gone, or another process owns it.
+        *focus.reproofs_left.lock().unwrap() = Some(0);
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_needs_setup(&state, code, transport);
+        let grant = f
+            .engine
+            .existing_profile_grant(transport, Some(transport), 1)
+            .await
+            .unwrap()
+            .expect("the approval is kept");
+        assert!(matches!(
+            grant.attachment,
+            super::grant::Attachment::NeedsSetup { .. }
+        ));
+        assert_eq!(
+            f.engine
+                .pool
+                .shared_socket_holders(&f._server.ws_url())
+                .await,
+            None,
+            "a grant that needs setup holds no socket"
+        );
+
+        // Even once the endpoint is back, only browser_prepare attaches again.
+        *focus.reproofs_left.lock().unwrap() = None;
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_needs_setup(&state, code, transport);
+
+        let prepared = attach_existing_profile(&f, transport, transport).await;
+        assert_eq!(prepared["status"], "ok", "{prepared}");
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_eq!(state["status"], "ok", "{state}");
+        crate::session::fire_session_end(transport);
+    }
+}
+
+#[tokio::test]
+async fn a_reconnect_that_cannot_prove_the_endpoint_needs_setup() {
+    const TRANSPORT: &str = "needs-setup-reconnect";
+    // The bind proves the endpoint once; the reconnect's proof finds it gone.
+    let focus = needs_setup_focus(usize::MAX, None);
+    let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+    let prepared = attach_existing_profile(&f, TRANSPORT, TRANSPORT).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let grant = f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    // The socket is lost, so the next call has to reconnect.
+    f.engine
+        .pool
+        .release_existing(&grant.endpoint_ws_url, grant.generation)
+        .await;
+    *focus.reproofs_left.lock().unwrap() = Some(1);
+
+    let state = existing_profile_state(&f, TRANSPORT, TRANSPORT).await;
+    assert_needs_setup(&state, "browser_requires_setup", TRANSPORT);
+    let grant = f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .expect("the approval is kept");
+    assert!(matches!(
+        grant.attachment,
+        super::grant::Attachment::NeedsSetup { .. }
+    ));
+    assert_eq!(
+        grant.reconnect_attempts_remaining,
+        super::grant::MAX_RECONNECT_ATTEMPTS
+    );
+    crate::session::fire_session_end(TRANSPORT);
+}
+
+#[tokio::test]
+async fn an_ended_session_parks_its_socket_until_every_session_is_revoked() {
+    const TRANSPORT: &str = "parked-revoke-all";
+    let (f, _) = protected_existing_profile_fixture().await;
+    let prepared = attach_existing_profile(&f, TRANSPORT, TRANSPORT).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let url = f._server.ws_url();
+
+    crate::session::fire_session_end(TRANSPORT);
+    assert_eq!(
+        f.engine.pool.shared_socket_holders(&url).await,
+        Some(1),
+        "the parked grant keeps the consented socket open"
+    );
+    assert!(f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .is_none());
+
+    f.engine.close_parked_sockets().await;
+    assert_eq!(f.engine.pool.shared_socket_holders(&url).await, None);
+}
+
+#[tokio::test]
+async fn revoking_a_grant_also_closes_the_socket_an_ended_session_parked() {
+    let (f, _) = protected_existing_profile_fixture().await;
+    let parked =
+        attach_existing_profile(&f, "parked-then-revoked-a", "parked-then-revoked-a").await;
+    assert_eq!(parked["status"], "ok", "{parked}");
+    crate::session::fire_session_end("parked-then-revoked-a");
+    let joined =
+        attach_existing_profile(&f, "parked-then-revoked-b", "parked-then-revoked-b").await;
+    assert_eq!(joined["status"], "ok", "{joined}");
+    assert_eq!(joined["side_effects"]["displayed_consent_prompt"], false);
+    let url = f._server.ws_url();
+    assert_eq!(f.engine.pool.shared_socket_holders(&url).await, Some(2));
+
+    // A security end of the only attached grant closes the socket, as it
+    // did when a parked socket had no holder at all.
+    f.engine
+        .revoke_existing_profile_grant("parked-then-revoked-b", Some("parked-then-revoked-b"), 1)
+        .await;
+    assert_eq!(f.engine.pool.shared_socket_holders(&url).await, None);
+    crate::session::fire_session_end("parked-then-revoked-b");
+}
+
+#[tokio::test]
+async fn a_reconnect_whose_platform_proof_refuses_the_owner_needs_setup() {
+    const TRANSPORT: &str = "needs-setup-reconnect-refused";
+    let focus = Arc::new(FixtureFocus {
+        reproof_refuses: true,
+        ..Default::default()
+    });
+    let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+    let prepared = attach_existing_profile(&f, TRANSPORT, TRANSPORT).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let grant = f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    f.engine
+        .pool
+        .release_existing(&grant.endpoint_ws_url, grant.generation)
+        .await;
+    // The bind's proof passes; the reconnect's proof is refused.
+    *focus.reproofs_left.lock().unwrap() = Some(1);
+
+    let state = existing_profile_state(&f, TRANSPORT, TRANSPORT).await;
+    assert_needs_setup(&state, "browser_endpoint_owner_mismatch", TRANSPORT);
+    crate::session::fire_session_end(TRANSPORT);
+}
+
+#[tokio::test]
+async fn a_session_end_ends_every_parked_hold_on_a_socket_that_is_already_gone() {
+    let (f, _) = protected_existing_profile_fixture().await;
+    let generation = |session: &'static str| {
+        let engine = f.engine.clone();
+        async move {
+            engine
+                .existing_profile_grant(session, Some(session), 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .generation
+        }
+    };
+    let a = attach_existing_profile(&f, "park-dead-socket-a", "park-dead-socket-a").await;
+    assert_eq!(a["status"], "ok", "{a}");
+    let a_generation = generation("park-dead-socket-a").await;
+    let b = attach_existing_profile(&f, "park-dead-socket-b", "park-dead-socket-b").await;
+    assert_eq!(b["status"], "ok", "{b}");
+    let b_generation = generation("park-dead-socket-b").await;
+    crate::session::fire_session_end("park-dead-socket-a");
+    assert!(f
+        .engine
+        .existing_profile_grants
+        .all_parked()
+        .iter()
+        .any(|parked| parked.generation == a_generation));
+
+    // The socket goes away while B still uses it; then B's session ends.
+    let url = f._server.ws_url();
+    f.engine.pool.release_existing(&url, a_generation).await;
+    f.engine.pool.release_existing(&url, b_generation).await;
+    crate::session::fire_session_end("park-dead-socket-b");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !f.engine.existing_profile_grants.all_parked().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("no grant stays parked on a socket that is gone");
 }
 
 #[tokio::test]

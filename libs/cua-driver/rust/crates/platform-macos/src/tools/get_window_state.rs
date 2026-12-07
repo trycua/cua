@@ -37,7 +37,7 @@ pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "get_window_state".into(),
-        description: "Snapshot a window: the accessibility tree plus a screenshot. By default the tree is ONE compact Markdown rendering (`tree_format:\"markdown\"`): a row `[N]` is addressed with `element_token` `<snapshot_id>:N`, where `snapshot_id` is in the response header and in structuredContent. `tree_format:\"elements\"` returns the structured `elements` array instead (`element_index`, `element_token`, `role`, `label`, `value`, `actions`, `url` on links, `frame`, `parent_index`, `depth`); `\"both\"` returns both (about twice the size). Pass the token to click, type_text, press_key, etc.\n\
+        description: "Snapshot a window: the accessibility tree plus a screenshot. By default the tree is ONE compact Markdown rendering (`tree_format:\"markdown\"`): a row `[N]` is addressed with `element_token` `<snapshot_id>:N`, where `snapshot_id` is in the response header and in structuredContent. `tree_format:\"elements\"` returns the structured `elements` array instead (`element_index`, `element_token`, `role`, `label`, `value`, `actions`, `url` on links, `automation_id` from `AXIdentifier`, `frame`, `parent_index`, `depth`); `\"both\"` returns both (about twice the size). Pass the token to click, type_text, press_key, etc.\n\
             \n\
             START NARROW: a read walks at most 250 nodes by default (or the saved `get_window_state.max_elements` from `set_config`; `get_config` shows it) and says `Tree truncated at max_elements=…` (`truncated:true`) when it stops; raise `max_elements`, or use `query` (case-insensitive substring, `a|b` for either; matching rows plus ancestors, or a `0 of N elements match` line) and `max_depth`. Indices and tokens stay valid for the whole snapshot. `verbose:true` adds `_note` and the full `background_input` report; `full_output:true` restores the previous full response (both representations, all metadata, ≤2 000 nodes).\n\
             \n\
@@ -1299,6 +1299,7 @@ pub(crate) fn build_observations(
             (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
                 role: node.role.clone(),
                 depth: node.depth as u32,
+                automation_id: node.identifier.clone().filter(|id| !id.is_empty()),
                 label,
                 value,
                 frame: node
@@ -1339,6 +1340,9 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
             entry["element_token"] =
                 serde_json::json!(cua_driver_core::element_token::token_for(sid, idx));
         }
+    }
+    if let Some(id) = node.identifier.as_deref().filter(|id| !id.is_empty()) {
+        entry["automation_id"] = serde_json::Value::String(id.to_owned());
     }
     if let Some(label) = label {
         entry["label"] = serde_json::Value::String(label);
@@ -2049,6 +2053,57 @@ mod tests {
                 "frame": {"x": 10.0, "y": 20.0, "w": 30.0, "h": 40.0},
                 "parent_index": 0
             })
+        );
+    }
+
+    #[test]
+    fn rows_carry_their_ax_identifier_as_automation_id() {
+        // Two labels that read alike apart from their text: the identifier
+        // tells a caller which one is the staff id.
+        let mut caption = node(
+            None,
+            "AXStaticText",
+            Some("Agent:"),
+            1,
+            Some(0),
+            None,
+            vec![],
+        );
+        caption.identifier = Some(String::new());
+        let mut agent = node(
+            None,
+            "AXStaticText",
+            Some("RP-20417"),
+            1,
+            Some(0),
+            None,
+            vec![],
+        );
+        agent.identifier = Some("lblAgent".into());
+        let mut field = node(
+            Some(0),
+            "AXTextField",
+            Some("Return"),
+            1,
+            None,
+            None,
+            vec![],
+        );
+        field.identifier = Some("dtReturn".into());
+        let nodes = vec![field, caption, agent];
+
+        let elements = build_elements_array_with_token(&nodes, Some(3));
+        assert_eq!(elements[0]["automation_id"], "dtReturn");
+
+        let observations = build_observations(&nodes);
+        assert_eq!(
+            observations[0].automation_id, None,
+            "an empty identifier is absent"
+        );
+        assert_eq!(observations[1].automation_id.as_deref(), Some("lblAgent"));
+        assert_eq!(
+            serde_json::to_value(&observations[1]).unwrap()["automation_id"],
+            "lblAgent"
         );
     }
 

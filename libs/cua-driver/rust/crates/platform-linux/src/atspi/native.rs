@@ -2855,6 +2855,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             observations.push(cua_driver_contract::WindowObservation {
                 role: v.role.clone(),
                 depth: v.depth as u32,
+                automation_id: None,
                 label: Some(v.name.clone()),
                 value: v.value.clone().filter(|value| !value.is_empty()),
                 frame: None,

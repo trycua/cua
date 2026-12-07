@@ -573,7 +573,17 @@ export type ActionResult = {
      * JSON object. Absent when the flag is off, so default results are
      * unchanged.
      */
-    fastPath?: string
+    fastPath?: string,
+    /**
+     * How the acted-on window changed, read in the same call so no separate
+     * `get_window_state` follows: `status` (`diff`, `no_change`, a full-read
+     * reason such as `too_much_changed`, `no_baseline`, `skipped` or
+     * `error`), the new `snapshot_id`, `window_set_changed` (the action
+     * opened or changed a window or dialog), `truncated` and, when the model
+     * still has to read, a `next_call`. Absent when the call passed
+     * `state_delta:false`, in a batch, and on a refusal.
+     */
+    stateDelta?: string
 }
 
 /**
@@ -582,6 +592,7 @@ export type ActionResult = {
 export const ActionResult = (() => {
     const defaults = () => ({
         committed: undefined,
+        stateDelta: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<ActionResult, ReturnType<typeof defaults>>(defaults);
@@ -608,7 +619,8 @@ const FfiConverterTypeActionResult = (() => {
                 committed: FfiConverterOptionalTypeActionCommit.read(from),
                 hint: FfiConverterOptionalString.read(from),
                 nextCall: FfiConverterOptionalTypeActionNextCall.read(from),
-                fastPath: FfiConverterOptionalString.read(from)
+                fastPath: FfiConverterOptionalString.read(from),
+                stateDelta: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -623,6 +635,7 @@ const FfiConverterTypeActionResult = (() => {
             FfiConverterOptionalString.write(value.hint, into);
             FfiConverterOptionalTypeActionNextCall.write(value.nextCall, into);
             FfiConverterOptionalString.write(value.fastPath, into);
+            FfiConverterOptionalString.write(value.stateDelta, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterTypeActionEffect.allocationSize(value.effect) +
@@ -635,7 +648,8 @@ const FfiConverterTypeActionResult = (() => {
              FfiConverterOptionalTypeActionCommit.allocationSize(value.committed) +
              FfiConverterOptionalString.allocationSize(value.hint) +
              FfiConverterOptionalTypeActionNextCall.allocationSize(value.nextCall) +
-             FfiConverterOptionalString.allocationSize(value.fastPath);
+             FfiConverterOptionalString.allocationSize(value.fastPath) +
+             FfiConverterOptionalString.allocationSize(value.stateDelta);
 
         }
     };

@@ -77,6 +77,7 @@ A window-scoped drag (pid + window_id) runs in the background by default: the ge
 | <span id="drag--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
 | <span id="drag--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result. |
 | <span id="drag--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | Use desktop with no pid/window_id for native get_desktop_state screenshot coordinates. |
+| <span id="drag--macos--state_delta"></span>`state_delta` | `boolean` |  | Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result. |
 | <span id="drag--macos--steps"></span>`steps` | `integer` |  | Number of intermediate mouseDragged events linearly interpolated along the path. Default: 20. Range: 1 to 200. |
 | <span id="drag--macos--to_x"></span>`to_x` | `number` | required | Drag-end X in window-local screenshot pixels. |
 | <span id="drag--macos--to_y"></span>`to_y` | `number` | required | Drag-end Y in window-local screenshot pixels. |
@@ -174,6 +175,7 @@ Electron/Chromium windows drop background wheel events: there a background scrol
 | <span id="scroll--macos--pid"></span>`pid` | `integer` |  | Target process ID. Required unless scope is "desktop" or element_token is supplied. |
 | <span id="scroll--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result. |
 | <span id="scroll--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "desktop" with x,y and no pid/window_id uses get_desktop_state coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode "background" (omit delivery_mode or pass "foreground"). |
+| <span id="scroll--macos--state_delta"></span>`state_delta` | `boolean` |  | Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result. |
 | <span id="scroll--macos--window_id"></span>`window_id` | `integer` |  | Window ID. Required with x/y; optional with element_token. |
 | <span id="scroll--macos--x"></span>`x` | `number` |  | Window-local screenshot X (get_window_state PNG). With y, wheel-scrolls at that point; needs window_id. |
 | <span id="scroll--macos--y"></span>`y` | `number` |  | Window-local screenshot Y. |

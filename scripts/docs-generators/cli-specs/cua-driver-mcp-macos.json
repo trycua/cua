@@ -632,6 +632,10 @@
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
      },
+     "state_delta": {
+      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
+      "type": "boolean"
+     },
      "target": {
       "additionalProperties": true,
       "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). \"primary\" is the portable desktop target.",
@@ -720,6 +724,10 @@
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
      },
+     "state_delta": {
+      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
+      "type": "boolean"
+     },
      "ui_tree_revision": {
       "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
       "minimum": 0,
@@ -786,6 +794,10 @@
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
+     },
+     "state_delta": {
+      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
+      "type": "boolean"
      },
      "ui_tree_revision": {
       "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
@@ -884,6 +896,10 @@
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
+     },
+     "state_delta": {
+      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
+      "type": "boolean"
      },
      "steps": {
       "description": "Number of intermediate mouseDragged events linearly interpolated along the path. Default: 20.",
@@ -1007,6 +1023,10 @@
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
      },
+     "state_delta": {
+      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
+      "type": "boolean"
+     },
      "target": {
       "additionalProperties": true,
       "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
@@ -1125,6 +1145,10 @@
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
      },
+     "state_delta": {
+      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
+      "type": "boolean"
+     },
      "target": {
       "additionalProperties": true,
       "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
@@ -1232,6 +1256,10 @@
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
      },
+     "state_delta": {
+      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
+      "type": "boolean"
+     },
      "target": {
       "additionalProperties": true,
       "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
@@ -1313,6 +1341,10 @@
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
+     },
+     "state_delta": {
+      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
+      "type": "boolean"
      },
      "ui_tree_revision": {
       "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
@@ -1404,6 +1436,10 @@
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
+     },
+     "state_delta": {
+      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
+      "type": "boolean"
      },
      "target": {
       "additionalProperties": true,

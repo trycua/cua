@@ -22,6 +22,7 @@
 pub mod actions;
 pub(crate) mod batch;
 pub mod bindings;
+pub(crate) mod document_state;
 pub mod enablement;
 pub mod exact_target;
 pub mod launch;

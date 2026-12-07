@@ -214,8 +214,7 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
         // Sticky: once inside a native menu, stay there even through
         // intermediate AXGroup/AXScrollArea wrappers.
         let in_native_menu = !in_page
-            && (parent_in_native_menu
-                || role.as_deref().is_some_and(is_native_menu_subtree_root));
+            && (parent_in_native_menu || role.as_deref().is_some_and(is_native_menu_subtree_root));
         let is_window = el == window;
         let digested: &[NodeAttr] = if in_page { &PAGE_ATTRS } else { &CHROME_ATTRS };
         if digested.iter().any(|&attr| attrs.read_failed(attr))
@@ -231,8 +230,7 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
             || may_read_children(
                 role.as_deref().unwrap_or_default(),
                 attrs.bool(NodeAttr::Selected),
-            )
-        {
+            ) {
             let (children, _timed_out) = attrs.children_of(el);
             children
         } else {

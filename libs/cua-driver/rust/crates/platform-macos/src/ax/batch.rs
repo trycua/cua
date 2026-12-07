@@ -386,15 +386,17 @@ impl NodeAttributes {
     /// # Safety
     ///
     /// `element` must be the element this reply was read from.
-    pub(crate) unsafe fn children_of(&self, element: AXUIElementRef) -> (Vec<AXUIElementRef>, bool) {
+    pub(crate) unsafe fn children_of(
+        &self,
+        element: AXUIElementRef,
+    ) -> (Vec<AXUIElementRef>, bool) {
         match self {
             NodeAttributes::Batch(values)
                 if NodeAttr::Children.index() >= CFArrayGetCount(*values) =>
             {
                 let started = Instant::now();
                 let children = copy_children(element);
-                let timed_out =
-                    children.is_empty() && started.elapsed() >= SINGLE_READ_TIMEOUT;
+                let timed_out = children.is_empty() && started.elapsed() >= SINGLE_READ_TIMEOUT;
                 (children, timed_out)
             }
             _ => (self.children(), false),

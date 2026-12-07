@@ -391,9 +391,7 @@ fn walk_tree_with_web_content(
             // truly frozen. Check is_still_launching first so LaunchWait can
             // retry; only probe for unresponsive when the app is past its
             // launch (#9253).
-            if !is_still_launching(pid)
-                && super::responsiveness::app_unresponsive(app_elem)
-            {
+            if !is_still_launching(pid) && super::responsiveness::app_unresponsive(app_elem) {
                 CFRelease(app_elem as CFTypeRef);
                 budget.stop_for_app_unresponsive();
                 let walk = budget.outcome();
@@ -773,8 +771,7 @@ unsafe fn walk_element(
     // Sticky: once inside a native menu subtree (outside web content),
     // all descendants use Deferred so intermediate wrappers (AXGroup,
     // AXScrollArea) cannot trigger batched AXChildren reads.
-    let in_native_menu =
-        !in_web_content && (in_native_menu || is_native_menu_subtree_root(&role));
+    let in_native_menu = !in_web_content && (in_native_menu || is_native_menu_subtree_root(&role));
 
     // In web content, always read children (ARIA menus are safe). In native
     // menus, only read children of open (selected) items.

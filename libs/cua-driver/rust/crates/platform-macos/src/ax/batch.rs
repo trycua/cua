@@ -20,6 +20,8 @@ use core_foundation::{
     string::CFString,
     url::CFURL,
 };
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -113,14 +115,22 @@ thread_local! {
     static ATTRIBUTE_NAMES: CFArray<CFString> = CFArray::from_CFTypes(
         &NodeAttr::ALL.map(|attr| CFString::new(attr.name())),
     );
-    /// [`ATTRIBUTE_NAMES`] without `AXChildren`, which is last, so every other
-    /// attribute keeps its slot.
-    static ATTRIBUTE_NAMES_WITHOUT_CHILDREN: CFArray<CFString> = CFArray::from_CFTypes(
-        &NodeAttr::ALL[..NodeAttr::ALL.len() - 1]
-            .iter()
-            .map(|attr| CFString::new(attr.name()))
-            .collect::<Vec<_>>(),
-    );
+    /// [`ATTRIBUTE_NAMES`] without `AXChildren`: built by explicit filter so
+    /// the correctness does not depend on `Children` staying last in
+    /// [`NodeAttr::ALL`]. Every other attribute keeps its slot index.
+    static ATTRIBUTE_NAMES_WITHOUT_CHILDREN: CFArray<CFString> = {
+        debug_assert!(
+            NodeAttr::ALL.last() == Some(&NodeAttr::Children),
+            "NodeAttr::Children must be the last element for slot indices to stay stable"
+        );
+        CFArray::from_CFTypes(
+            &NodeAttr::ALL
+                .iter()
+                .filter(|attr| **attr != NodeAttr::Children)
+                .map(|attr| CFString::new(attr.name()))
+                .collect::<Vec<_>>(),
+        )
+    };
 }
 
 /// Whether a node's batched read asks for its `AXChildren` too.
@@ -139,14 +149,22 @@ pub(crate) enum ChildrenRead {
 /// the application refused the batch and each read goes to it separately.
 pub(crate) enum NodeAttributes {
     Batch(CFArrayRef),
-    Single(AXUIElementRef),
-    Unanswered,
+    Single {
+        element: AXUIElementRef,
+        circuit_broken: Cell<bool>,
+    },
+    Unanswered(AXError),
 }
+
+/// A `Single` fallback read that timed out: once one attribute read waited
+/// out the messaging timeout, every later one would too, so the circuit
+/// breaker stops them.
+const SINGLE_READ_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 impl Drop for NodeAttributes {
     fn drop(&mut self) {
-        if let NodeAttributes::Batch(values) = *self {
-            unsafe { CFRelease(values as CFTypeRef) };
+        if let NodeAttributes::Batch(values) = self {
+            unsafe { CFRelease(*values as CFTypeRef) };
         }
     }
 }
@@ -167,18 +185,39 @@ impl NodeAttributes {
         };
         match reply {
             Reply::Values(values) => NodeAttributes::Batch(values),
-            Reply::Refused => NodeAttributes::Single(element),
-            Reply::Unanswered => NodeAttributes::Unanswered,
+            Reply::Refused => NodeAttributes::Single {
+                element,
+                circuit_broken: Cell::new(false),
+            },
+            Reply::Unanswered(error) => NodeAttributes::Unanswered(error),
         }
+    }
+
+    /// Read one attribute through the per-attribute fallback, stopping on the
+    /// first timed-out read so a blocked app does not stack 2s per attribute.
+    unsafe fn single_read<T>(
+        element: AXUIElementRef,
+        circuit_broken: &Cell<bool>,
+        read: impl FnOnce(AXUIElementRef) -> Option<T>,
+    ) -> Option<T> {
+        if circuit_broken.get() {
+            return None;
+        }
+        let started = Instant::now();
+        let result = read(element);
+        if result.is_none() && started.elapsed() >= SINGLE_READ_TIMEOUT {
+            circuit_broken.set(true);
+        }
+        result
     }
 
     /// The batched value of `attr`, borrowed from the reply. Unsupported
     /// attributes come back as an AXError value or kCFNull; the typed readers
     /// below reject both.
     unsafe fn raw(&self, attr: NodeAttr) -> Option<CFTypeRef> {
-        match *self {
+        match self {
             NodeAttributes::Batch(values) => {
-                // A deferred-children reply has no `AXChildren` slot.
+                let values = *values;
                 if attr.index() >= CFArrayGetCount(values) {
                     return None;
                 }
@@ -191,27 +230,42 @@ impl NodeAttributes {
 
     /// [`copy_string_attr`].
     pub(crate) unsafe fn string(&self, attr: NodeAttr) -> Option<String> {
-        match *self {
-            NodeAttributes::Single(element) => copy_string_attr(element, attr.name()),
-            NodeAttributes::Unanswered => None,
+        match self {
+            NodeAttributes::Single {
+                element,
+                circuit_broken,
+            } => Self::single_read(*element, circuit_broken, |el| {
+                copy_string_attr(el, attr.name())
+            }),
+            NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => string_value(self.raw(attr)?),
         }
     }
 
     /// [`copy_stringish_attr`].
     pub(crate) unsafe fn stringish(&self, attr: NodeAttr) -> Option<StringishAttrValue> {
-        match *self {
-            NodeAttributes::Single(element) => copy_stringish_attr(element, attr.name()),
-            NodeAttributes::Unanswered => None,
+        match self {
+            NodeAttributes::Single {
+                element,
+                circuit_broken,
+            } => Self::single_read(*element, circuit_broken, |el| {
+                copy_stringish_attr(el, attr.name())
+            }),
+            NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => coerce_stringish_value(self.raw(attr)?),
         }
     }
 
     /// [`copy_bool_attr`]: a CFBoolean, or a CFNumber read as non-zero.
     pub(crate) unsafe fn bool(&self, attr: NodeAttr) -> Option<bool> {
-        match *self {
-            NodeAttributes::Single(element) => copy_bool_attr(element, attr.name()),
-            NodeAttributes::Unanswered => None,
+        match self {
+            NodeAttributes::Single {
+                element,
+                circuit_broken,
+            } => Self::single_read(*element, circuit_broken, |el| {
+                copy_bool_attr(el, attr.name())
+            }),
+            NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
                 let value = self.raw(attr)?;
                 let type_id = CFGetTypeID(value);
@@ -230,9 +284,14 @@ impl NodeAttributes {
 
     /// [`copy_number_attr`].
     pub(crate) unsafe fn number(&self, attr: NodeAttr) -> Option<f64> {
-        match *self {
-            NodeAttributes::Single(element) => copy_number_attr(element, attr.name()),
-            NodeAttributes::Unanswered => None,
+        match self {
+            NodeAttributes::Single {
+                element,
+                circuit_broken,
+            } => Self::single_read(*element, circuit_broken, |el| {
+                copy_number_attr(el, attr.name())
+            }),
+            NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
                 let value = self.raw(attr)?;
                 if CFGetTypeID(value) != CFNumber::type_id() {
@@ -245,9 +304,12 @@ impl NodeAttributes {
 
     /// [`copy_url_attr`]: the absolute string of a CFURL.
     pub(crate) unsafe fn url(&self, attr: NodeAttr) -> Option<String> {
-        match *self {
-            NodeAttributes::Single(element) => copy_url_attr(element),
-            NodeAttributes::Unanswered => None,
+        match self {
+            NodeAttributes::Single {
+                element,
+                circuit_broken,
+            } => Self::single_read(*element, circuit_broken, |el| copy_url_attr(el)),
+            NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => url_value(self.raw(attr)?),
         }
     }
@@ -255,9 +317,12 @@ impl NodeAttributes {
     /// [`element_screen_rect`]: `[x, y, width, height]`, or `None` when either
     /// value is missing or the element is smaller than one point.
     pub(crate) unsafe fn screen_rect(&self) -> Option<[f64; 4]> {
-        match *self {
-            NodeAttributes::Single(element) => element_screen_rect(element),
-            NodeAttributes::Unanswered => None,
+        match self {
+            NodeAttributes::Single {
+                element,
+                circuit_broken,
+            } => Self::single_read(*element, circuit_broken, |el| element_screen_rect(el)),
+            NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
                 let mut point = [0.0_f64; 2];
                 let mut size = [0.0_f64; 2];
@@ -302,34 +367,58 @@ impl NodeAttributes {
         is_failed_read(error)
     }
 
-    /// Whether the application stopped answering: it waited out the messaging
-    /// timeout on this node.
-    pub(crate) fn unanswered(&self) -> bool {
-        matches!(self, NodeAttributes::Unanswered)
+    /// The AXError when the application did not answer, preserving the actual
+    /// error code from the batched read. `None` when the application answered
+    /// (the read succeeded or was refused).
+    pub(crate) fn unanswered_error(&self) -> Option<AXError> {
+        match self {
+            NodeAttributes::Unanswered(error) => Some(*error),
+            _ => None,
+        }
     }
 
     /// [`Self::children`], reading them from `element` now when the batch
-    /// deferred them ([`ChildrenRead::Deferred`]).
+    /// deferred them ([`ChildrenRead::Deferred`]). Returns `(children, timed_out)`:
+    /// `timed_out` is true when the deferred read waited out most of the
+    /// messaging timeout and came back empty, indicating the application's main
+    /// thread is blocked.
     ///
     /// # Safety
     ///
     /// `element` must be the element this reply was read from.
-    pub(crate) unsafe fn children_of(&self, element: AXUIElementRef) -> Vec<AXUIElementRef> {
-        match *self {
+    pub(crate) unsafe fn children_of(&self, element: AXUIElementRef) -> (Vec<AXUIElementRef>, bool) {
+        match self {
             NodeAttributes::Batch(values)
-                if NodeAttr::Children.index() >= CFArrayGetCount(values) =>
+                if NodeAttr::Children.index() >= CFArrayGetCount(*values) =>
             {
-                copy_children(element)
+                let started = Instant::now();
+                let children = copy_children(element);
+                let timed_out =
+                    children.is_empty() && started.elapsed() >= SINGLE_READ_TIMEOUT;
+                (children, timed_out)
             }
-            _ => self.children(),
+            _ => (self.children(), false),
         }
     }
 
     /// [`copy_children`]: every child element, retained; release each.
     pub(crate) unsafe fn children(&self) -> Vec<AXUIElementRef> {
-        match *self {
-            NodeAttributes::Single(element) => copy_children(element),
-            NodeAttributes::Unanswered => Vec::new(),
+        match self {
+            NodeAttributes::Single {
+                element,
+                circuit_broken,
+            } => {
+                if circuit_broken.get() {
+                    return Vec::new();
+                }
+                let started = Instant::now();
+                let children = copy_children(*element);
+                if children.is_empty() && started.elapsed() >= SINGLE_READ_TIMEOUT {
+                    circuit_broken.set(true);
+                }
+                children
+            }
+            NodeAttributes::Unanswered(_) => Vec::new(),
             NodeAttributes::Batch(_) => {
                 let Some(value) = self.raw(NodeAttr::Children) else {
                     return Vec::new();
@@ -359,8 +448,9 @@ enum Reply {
     Values(CFArrayRef),
     /// The application refused the batch; single reads may still answer.
     Refused,
-    /// The application did not answer in time; single reads would not either.
-    Unanswered,
+    /// The application did not answer in time; the actual `AXError` is
+    /// preserved so callers can inspect the precise failure.
+    Unanswered(AXError),
 }
 
 unsafe fn copy_multiple(element: AXUIElementRef, names: &CFArray<CFString>) -> Reply {
@@ -378,7 +468,7 @@ unsafe fn copy_multiple(element: AXUIElementRef, names: &CFArray<CFString>) -> R
         CFRelease(values as CFTypeRef);
     }
     if error == AX_ERROR_CANNOT_COMPLETE {
-        Reply::Unanswered
+        Reply::Unanswered(error)
     } else {
         Reply::Refused
     }
@@ -433,7 +523,7 @@ pub(crate) unsafe fn copy_string_attrs<const N: usize>(
             strings
         }
         Reply::Refused => names.map(|name| copy_string_attr(element, name)),
-        Reply::Unanswered => std::array::from_fn(|_| None),
+        Reply::Unanswered(_) => std::array::from_fn(|_| None),
     }
 }
 
@@ -528,5 +618,15 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), NodeAttr::ALL.len());
+    }
+
+    #[test]
+    fn children_is_the_last_attribute_in_all() {
+        assert_eq!(
+            NodeAttr::ALL.last(),
+            Some(&NodeAttr::Children),
+            "NodeAttr::Children must be last so deferred-children reads \
+             keep every other attribute's slot index stable"
+        );
     }
 }

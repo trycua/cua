@@ -79,8 +79,11 @@ pub(crate) unsafe fn app_unresponsive(app: AXUIElementRef) -> bool {
     error != kAXErrorSuccess && waited_out_timeout(error, started.elapsed())
 }
 
-/// [`app_unresponsive`] for `pid`.
+/// [`app_unresponsive`] for `pid`. Ensures the process-wide 2 s messaging
+/// timeout is installed so direct callers that bypass `tools::register_all`
+/// do not inherit the system's 6 s default.
 pub fn pid_unresponsive(pid: i32) -> bool {
+    install_default_messaging_timeout();
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {

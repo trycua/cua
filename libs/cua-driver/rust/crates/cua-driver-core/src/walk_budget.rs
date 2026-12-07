@@ -253,13 +253,11 @@ impl WalkBudget {
 
     /// Record that the application stopped answering accessibility requests.
     /// It ends the walk like a timeout: every later node is refused, and this
-    /// reason replaces a node-budget stop because it is what the caller must
-    /// act on.
+    /// reason replaces both a node-budget stop and a plain `Timeout` because
+    /// it is what the caller must act on. Only `AppLookupTimeout` takes
+    /// precedence: the app was never reached at all.
     pub fn stop_for_app_unresponsive(&mut self) {
-        if !matches!(
-            self.stop,
-            Some(WalkStop::Timeout | WalkStop::AppLookupTimeout)
-        ) {
+        if !matches!(self.stop, Some(WalkStop::AppLookupTimeout)) {
             self.stop = Some(WalkStop::AppUnresponsive);
         }
     }
@@ -576,13 +574,20 @@ mod tests {
             .unwrap()
             .contains("the application stopped answering its accessibility API"));
 
-        // A lookup timeout or a deadline that already ended the walk keeps
-        // its own reason.
+        // A lookup timeout that already ended the walk keeps its own reason.
         let mut launching = WalkBudget::new(1000, 10);
         launching.stop_for_app_lookup_timeout();
         launching.stop_for_app_unresponsive();
         assert_eq!(launching.outcome().reason(), Some("app_lookup_timeout"));
         assert!(!launching.app_unresponsive());
+
+        // A plain timeout is OVERRIDDEN by app_unresponsive: the caller
+        // must know the real cause, not just that the clock ran out.
+        let mut timed = WalkBudget::new(1000, 10);
+        timed.stop_for_timeout();
+        timed.stop_for_app_unresponsive();
+        assert!(timed.app_unresponsive());
+        assert_eq!(timed.outcome().reason(), Some("app_unresponsive"));
     }
 
     #[test]

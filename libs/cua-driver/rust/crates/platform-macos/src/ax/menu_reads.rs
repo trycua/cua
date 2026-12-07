@@ -21,19 +21,30 @@
 
 use super::batch::ChildrenRead;
 
-/// Roles that make up a menu: the menu bar, its titles, menus and items.
-pub(crate) fn is_menu_role(role: &str) -> bool {
+/// Whether `role` enters or continues a native menu subtree whose closed
+/// children must never be read eagerly. Once any of these is encountered
+/// (outside web content), [`ChildrenRead::Deferred`] stays sticky for all
+/// descendants so intermediate wrappers (`AXGroup`, `AXScrollArea`) cannot
+/// revert to [`ChildrenRead::Batched`].
+pub(crate) fn is_native_menu_subtree_root(role: &str) -> bool {
     matches!(
         role,
-        "AXMenuBar" | "AXMenuBarItem" | "AXMenu" | "AXMenuItem"
+        "AXMenuBar"
+            | "AXMenuBarItem"
+            | "AXMenu"
+            | "AXMenuItem"
+            | "AXExtrasMenuBar"
+            | "AXPopUpButton"
+            | "AXMenuButton"
     )
 }
 
-/// How to read a node whose parent has `parent_role`. Under a menu role the
-/// node may be a closed menu, so its children are left out of the batched read
-/// until [`may_read_children`] has seen its role and selection.
-pub(crate) fn children_read_under(parent_role: Option<&str>) -> ChildrenRead {
-    if parent_role.is_some_and(is_menu_role) {
+/// How to read a node that is or is not inside a native menu subtree.
+/// Under a native menu subtree the node may be a closed menu, so its
+/// children are left out of the batched read until [`may_read_children`]
+/// has seen its role and selection.
+pub(crate) fn children_read_for(in_native_menu: bool) -> ChildrenRead {
+    if in_native_menu {
         ChildrenRead::Deferred
     } else {
         ChildrenRead::Batched
@@ -80,24 +91,38 @@ mod tests {
 
     #[test]
     fn children_under_a_menu_are_read_only_after_the_decision() {
-        for parent in ["AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"] {
-            assert_eq!(
-                children_read_under(Some(parent)),
-                ChildrenRead::Deferred,
-                "{parent}"
-            );
-        }
-        for parent in [
-            None,
-            Some("AXApplication"),
-            Some("AXWindow"),
-            Some("AXPopUpButton"),
+        assert_eq!(children_read_for(true), ChildrenRead::Deferred);
+        assert_eq!(children_read_for(false), ChildrenRead::Batched);
+    }
+
+    #[test]
+    fn native_menu_subtree_roots_cover_all_menu_containers() {
+        for role in [
+            "AXMenuBar",
+            "AXMenuBarItem",
+            "AXMenu",
+            "AXMenuItem",
+            "AXExtrasMenuBar",
+            "AXPopUpButton",
+            "AXMenuButton",
         ] {
-            assert_eq!(
-                children_read_under(parent),
-                ChildrenRead::Batched,
-                "{parent:?}"
-            );
+            assert!(is_native_menu_subtree_root(role), "{role}");
         }
+        for role in ["AXGroup", "AXScrollArea", "AXWindow", "AXWebArea"] {
+            assert!(!is_native_menu_subtree_root(role), "{role}");
+        }
+    }
+
+    #[test]
+    fn web_menu_items_bypass_may_read_children_at_the_caller() {
+        // ARIA `role="menuitem"` maps to AXMenuItem. For NATIVE menus,
+        // may_read_children correctly returns false when not selected:
+        assert!(!may_read_children("AXMenuItem", Some(false)));
+        // But callers (tree.rs, web_effect.rs) bypass may_read_children
+        // entirely when inside web content (in_web_content / in_page),
+        // so web ARIA menu items always have their children read.
+        // This test documents that may_read_children is NOT the safety
+        // check for web content; the caller-level bypass is.
+        assert!(may_read_children("AXMenu", None));
     }
 }

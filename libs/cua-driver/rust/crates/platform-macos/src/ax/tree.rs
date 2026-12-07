@@ -17,7 +17,7 @@
 use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
-use super::menu_reads::{children_read_under, is_menu_role, may_read_children};
+use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
@@ -355,6 +355,8 @@ fn walk_tree_with_web_content(
     mut budget: WalkBudget,
     include_web_content: bool,
 ) -> TreeWalkResult {
+    super::responsiveness::install_default_messaging_timeout();
+
     let mut nodes: Vec<AXNode> = Vec::new();
     let mut lines: Vec<(usize, String)> = Vec::new(); // (depth, line)
     let mut index_counter = 0usize;
@@ -371,8 +373,6 @@ fn walk_tree_with_web_content(
                 truncated: false,
                 depth_truncated: false,
                 walk: budget.outcome(),
-                // No application AX element at all, so a requested window
-                // certainly did not resolve.
                 window_scope: window_id.map(|_| WindowScope::AxUnresolved {
                     ax_window_count: 0,
                     ax_windows_error: None,
@@ -382,31 +382,35 @@ fn walk_tree_with_web_content(
         }
         set_messaging_timeout(app_elem);
 
-        // An app whose main thread is blocked answers nothing: report that
-        // instead of waiting out one messaging timeout per read and then
-        // blaming the window scope (#9253).
-        if super::responsiveness::app_unresponsive(app_elem) {
-            CFRelease(app_elem as CFTypeRef);
-            budget.stop_for_app_unresponsive();
-            let walk = budget.outcome();
-            return TreeWalkResult {
-                tree_markdown: walk.note().unwrap_or_default(),
-                nodes,
-                truncated: walk.truncated(),
-                depth_truncated: false,
-                walk,
-                window_scope: window_id.map(|_| WindowScope::AxUnresolved {
-                    ax_window_count: 0,
-                    ax_windows_error: Some(kAXErrorCannotComplete),
-                }),
-                ax_enumeration: None,
-            };
-        }
-
         // A window-scoped walk of an app that is still launching waits, within
         // the caller's budget, for the app to answer AX (see `super::launch`).
         let mut launch_wait = LaunchWait::new(budget.time_limit());
         let (top_level, walk_these) = loop {
+            // A launching app's main thread may block during heavy startup
+            // (applicationDidFinishLaunching:, Electron init) without being
+            // truly frozen. Check is_still_launching first so LaunchWait can
+            // retry; only probe for unresponsive when the app is past its
+            // launch (#9253).
+            if !is_still_launching(pid)
+                && super::responsiveness::app_unresponsive(app_elem)
+            {
+                CFRelease(app_elem as CFTypeRef);
+                budget.stop_for_app_unresponsive();
+                let walk = budget.outcome();
+                return TreeWalkResult {
+                    tree_markdown: walk.note().unwrap_or_default(),
+                    nodes,
+                    truncated: walk.truncated(),
+                    depth_truncated: false,
+                    walk,
+                    window_scope: window_id.map(|_| WindowScope::AxUnresolved {
+                        ax_window_count: 0,
+                        ax_windows_error: Some(kAXErrorCannotComplete),
+                    }),
+                    ax_enumeration: None,
+                };
+            }
+
             // Chromium/Electron apps (Arc, VS Code, Electron shells) ship their
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it. Without this, the first walk of such an app returns an
@@ -487,7 +491,7 @@ fn walk_tree_with_web_content(
                 0,
                 0,
                 None,
-                None,
+                false,
                 false,
                 &mut nodes,
                 &mut lines,
@@ -724,7 +728,7 @@ unsafe fn walk_element(
     depth: usize,
     walk_depth: usize,
     parent_index: Option<usize>,
-    parent_role: Option<&str>,
+    in_native_menu: bool,
     in_web_content: bool,
     nodes: &mut Vec<AXNode>,
     lines: &mut Vec<(usize, String)>,
@@ -738,42 +742,47 @@ unsafe fn walk_element(
         *depth_truncated = true;
         return;
     }
-    // Node and time budget: a refused node is counted as discovered but not
-    // visited, and the walk unwinds with the partial tree it has.
     if !budget.admit() {
         return;
     }
 
-    // Messaging timeouts are per AX object, not inherited from the application
-    // element, so every descendant must be bounded before any attribute read.
     set_messaging_timeout(element);
 
-    // One round trip for every attribute this node can need (see
-    // `super::batch`); the reads below only convert the reply. Under a menu,
-    // the children wait until the node is known not to be a closed menu (see
-    // `super::menu_reads`).
+    // Under a native menu subtree the children are deferred until
+    // `may_read_children` decides the menu is open.
     let started = Instant::now();
-    let attrs = NodeAttributes::read(element, children_read_under(parent_role));
-    if attrs.unanswered()
-        && super::responsiveness::waited_out_timeout(kAXErrorCannotComplete, started.elapsed())
-    {
-        // The app stopped answering mid-walk: every later node would wait out
-        // the same timeout. Keep the rows read so far and say why it stopped.
-        budget.stop_for_app_unresponsive();
-        return;
+    let attrs = NodeAttributes::read(element, children_read_for(in_native_menu));
+    if let Some(error) = attrs.unanswered_error() {
+        if super::responsiveness::waited_out_timeout(error, started.elapsed()) {
+            budget.stop_for_app_unresponsive();
+            return;
+        }
     }
     let role = attrs
         .string(NodeAttr::Role)
         .unwrap_or_else(|| "AXUnknown".into());
-    // Reading a closed menu's children runs the app's menu delegate, which can
-    // block its main thread (#9253): a closed menu is listed, never opened.
-    let reads_children = may_read_children(&role, attrs.bool(NodeAttr::Selected));
-    let children_role = Some(role.as_str()).filter(|role| is_menu_role(role));
 
+    // Compute in_web_content BEFORE the menu-read decision: ARIA
+    // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
+    // so its children must always be read inside web content.
     let in_web_content = in_web_content || is_web_content_role(&role);
     if in_web_content && !include_web_content {
         return;
     }
+
+    // Sticky: once inside a native menu subtree (outside web content),
+    // all descendants use Deferred so intermediate wrappers (AXGroup,
+    // AXScrollArea) cannot trigger batched AXChildren reads.
+    let in_native_menu =
+        !in_web_content && (in_native_menu || is_native_menu_subtree_root(&role));
+
+    // In web content, always read children (ARIA menus are safe). In native
+    // menus, only read children of open (selected) items.
+    let reads_children = if in_web_content {
+        true
+    } else {
+        may_read_children(&role, attrs.bool(NodeAttr::Selected))
+    };
 
     // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
     // the Swift reference: title → "title", description → (description).
@@ -799,14 +808,14 @@ unsafe fn walk_element(
         description.as_deref(),
         value.is_some() || help.is_some(),
     ) {
-        // Still recurse — children may be interesting. Layout containers
-        // collapse, so children inherit the parent's depth AND the same
-        // parent_index (no actionable node was emitted here).
-        let children = if reads_children {
+        let (children, children_timed_out) = if reads_children {
             attrs.children_of(element)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
+        if children_timed_out {
+            budget.stop_for_app_unresponsive();
+        }
         drop(attrs);
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
         for (position, child) in children.into_iter().enumerate() {
@@ -816,7 +825,7 @@ unsafe fn walk_element(
                 depth,
                 walk_depth,
                 parent_index,
-                children_role,
+                in_native_menu,
                 in_web_content,
                 nodes,
                 lines,
@@ -882,11 +891,14 @@ unsafe fn walk_element(
         } else {
             (depth + 1, walk_depth + 1)
         };
-        let children = if reads_children {
+        let (children, children_timed_out) = if reads_children {
             attrs.children_of(element)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
+        if children_timed_out {
+            budget.stop_for_app_unresponsive();
+        }
         drop(attrs);
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
         for (position, child) in children.into_iter().enumerate() {
@@ -896,7 +908,7 @@ unsafe fn walk_element(
                 child_depth,
                 child_walk_depth,
                 parent_index,
-                children_role,
+                in_native_menu,
                 in_web_content,
                 nodes,
                 lines,
@@ -1037,11 +1049,14 @@ unsafe fn walk_element(
     lines.push((depth, line));
     nodes.push(node);
 
-    let children = if reads_children {
+    let (children, children_timed_out) = if reads_children {
         attrs.children_of(element)
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
+    if children_timed_out {
+        budget.stop_for_app_unresponsive();
+    }
     drop(attrs);
     let shares = SiblingShares::reserve(budget, in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
@@ -1051,7 +1066,7 @@ unsafe fn walk_element(
             depth + 1,
             child_walk_depth(&role, walk_depth),
             next_parent,
-            children_role,
+            in_native_menu,
             in_web_content,
             nodes,
             lines,

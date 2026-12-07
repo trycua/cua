@@ -1687,6 +1687,12 @@ mod window_scope_contract_tests {
             explain_locked_screen(Degradation::AppUnresponsive, false),
             Degradation::AppUnresponsive
         );
+        // A locked screen outranks app_unresponsive, matching
+        // `decide_background_input`'s precedence.
+        assert_eq!(
+            explain_locked_screen(Degradation::AppUnresponsive, true),
+            Degradation::ScreenLocked
+        );
     }
 
     #[test]

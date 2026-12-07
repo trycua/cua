@@ -711,8 +711,8 @@ pub fn windows_task_xml(spec: &ServiceSpec, user: &str, task_name: &str) -> Stri
 // ---------------------------------------------------------------- runners
 
 /// Windows: start console helpers (schtasks, reg) without a console window;
-/// the Spaces app calls them from a GUI process.
-fn no_window(cmd: &mut Command) -> &mut Command {
+/// the Spaces app calls them from a GUI process (#7641).
+pub fn no_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1194,7 +1194,7 @@ pub(crate) fn launchd_restart(
 
 /// Ends and deletes the pre-rename task, if any (best effort).
 fn remove_legacy_task() {
-    let query = Command::new("schtasks")
+    let query = no_window(&mut Command::new("schtasks"))
         .args(["/Query", "/TN", LEGACY_WINDOWS_TASK_NAME])
         .output();
     if query.is_ok_and(|o| o.status.success()) {
@@ -1902,7 +1902,7 @@ impl ServiceManager for ProcessRunner {
         }
         #[cfg(not(unix))]
         {
-            let _ = Command::new("taskkill")
+            let _ = no_window(&mut Command::new("taskkill"))
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .output();
         }

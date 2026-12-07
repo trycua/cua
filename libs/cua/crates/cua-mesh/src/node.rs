@@ -136,8 +136,11 @@ pub fn hostname() -> String {
         .ok()
         .filter(|h| !h.is_empty())
         .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
+            let mut cmd = std::process::Command::new("hostname");
+            // A console program: no window from the app or daemon (#7641).
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+            cmd.output()
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         })

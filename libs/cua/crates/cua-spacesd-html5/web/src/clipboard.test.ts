@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { isEmpty, sameContent } from "./clipboard";
+import { ClipboardSync, isEmpty, sameContent, type ClipContent } from "./clipboard";
+import type { Api } from "./api";
+import { InputController } from "./input";
 import { floatToS16le, resample } from "./mic";
 
 describe("clipboard content", () => {
@@ -33,5 +35,60 @@ describe("mic resampling", () => {
     const up = resample(x, 44100, 48000);
     expect(up.length).toBe(Math.round((4 * 48000) / 44100));
     expect(up[0]).toBe(0);
+  });
+});
+
+describe("explicit clipboard paste", () => {
+  it.each(["text", "image"] as const)("restores repeated %s before releasing the paste shortcut", async (flavor) => {
+    const original: ClipContent = flavor === "text" ? { text: "A" } : { png: new Uint8Array([1, 2]) };
+    let guest = original;
+    let generation = 0n;
+    let finishWrite: (() => void) | undefined;
+    const setClipboard = vi.fn(async ({ content }: { content: { text?: string; imagePng?: Uint8Array } }) => {
+      if (generation > 0n) await new Promise<void>((resolve) => { finishWrite = resolve; });
+      guest = flavor === "text" ? { text: content.text } : { png: content.imagePng };
+      return { generation: ++generation };
+    });
+    const getClipboard = vi.fn();
+    const sync = new ClipboardSync({
+      api: { computer: { setClipboard, getClipboard } } as unknown as Api,
+      mode: "view",
+      isViewing: () => true,
+    });
+    await sync.setGuest(original);
+    // A guest copy happens before the viewer's next clipboard poll.
+    guest = flavor === "text" ? { text: "B" } : { png: new Uint8Array([9]) };
+    const pasted: typeof original[] = [];
+    const surface = document.createElement("div");
+    const input = new InputController({
+      surface,
+      screen: () => surface,
+      keyOptions: () => ({ metaAsControl: false }),
+      onPaste: (event) => sync.fromPasteEvent(event),
+      emit: (event) => {
+        if (event.kind === "key" && event.key === "v" && event.state === "down") pasted.push(guest);
+      },
+    });
+    try {
+      input.textarea.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "v", code: "KeyV", ctrlKey: true, cancelable: true,
+      }));
+      const paste = new Event("paste", { cancelable: true });
+      Object.defineProperty(paste, "clipboardData", { value: {
+        getData: () => original.text ?? "",
+        items: original.png ? [{
+          kind: "file", type: "image/png",
+          getAsFile: () => ({ size: original.png!.byteLength, arrayBuffer: async () => original.png!.buffer }),
+        }] : [],
+      } });
+      input.textarea.dispatchEvent(paste);
+      await vi.waitFor(() => expect(setClipboard).toHaveBeenCalledTimes(2));
+      expect(pasted).toEqual([]);
+      finishWrite!();
+      await vi.waitFor(() => expect(pasted).toEqual([original]));
+      expect(getClipboard).not.toHaveBeenCalled();
+    } finally {
+      input.dispose();
+    }
   });
 });

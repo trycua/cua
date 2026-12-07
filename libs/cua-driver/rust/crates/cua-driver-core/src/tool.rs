@@ -874,6 +874,13 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
             .entry(crate::post_action_wait::POST_ACTION_WAIT_ARG)
             .or_insert_with(crate::post_action_wait::schema);
     }
+    // Dispatch reads `state_delta` for every single action tool (see
+    // `crate::action_delta`).
+    if crate::action_delta::accepts(tool_name) {
+        properties
+            .entry(crate::action_delta::STATE_DELTA_ARG)
+            .or_insert_with(crate::action_delta::schema);
+    }
     // Dispatch checks `ui_tree_revision` before delivery (see
     // `crate::ui_tree_revision`).
     if crate::ui_tree_revision::accepts(tool_name) {
@@ -2093,7 +2100,23 @@ impl ToolRegistry {
         let delta_target = (!in_batch && crate::fast_path::wire::returns_delta(tool))
             .then(|| crate::fast_path::wire::delta_target(&args, &self.guard_store))
             .flatten();
-        let mut result = match wait {
+        // The post-action state delta: default on for a single action; the
+        // caller opts out with `state_delta:false`. The window comes from the
+        // arguments or from the token, before the action can replace it.
+        let wants_delta = if crate::action_delta::accepts(tool) {
+            crate::action_delta::requested(tool, &args)
+        } else {
+            Ok(false)
+        };
+        let state_delta_plan = match &wants_delta {
+            Ok(true) if !in_batch && delta_target.is_none() => Some(
+                self.plan_state_delta(&args, session.as_deref(), context, evidence)
+                    .await,
+            ),
+            _ => None,
+        };
+        let skip_settle = matches!(wait, Ok(crate::post_action_wait::PostActionWait::None));
+        let mut result = match wait.and_then(|wait| wants_delta.clone().map(|_| wait)) {
             Ok(wait) => {
                 crate::post_action_wait::scope(
                     wait,
@@ -2118,9 +2141,125 @@ impl ToolRegistry {
                 Box::pin(self.invoke_authorized("get_window_state", read, context, evidence)).await;
             crate::fast_path::wire::attach_delta(&mut result, delta);
         }
+        if result.is_error != Some(true) && !in_batch && delta_target.is_none() {
+            if let Some(plan) = state_delta_plan {
+                self.attach_state_delta(
+                    &mut result,
+                    plan,
+                    session.as_deref(),
+                    skip_settle,
+                    context,
+                    evidence,
+                )
+                .await;
+            }
+        }
         crate::recovery_hint::annotate(tool, &seed, &mut result);
+        crate::action_delta::retire_reread_pointer(&mut result);
         crate::batch_nudge::annotate(tool, session.as_deref(), in_batch, &nudge_args, &mut result);
         result
+    }
+
+    /// Before the action: which window it acts on, the view to diff in, and
+    /// the window ids that exist now (for `window_set_changed`).
+    async fn plan_state_delta(
+        &self,
+        args: &Value,
+        session: Option<&str>,
+        context: &crate::session_authorization::EffectiveAuthorizationContext,
+        evidence: &TrustedInvocationEvidence,
+    ) -> crate::action_delta::Plan {
+        use crate::action_delta::Plan;
+        let Some((pid, window_id)) =
+            crate::action_delta::window_of_args(args).or_else(|| self.window_for_token(args))
+        else {
+            return Plan::NoWindow;
+        };
+        let Some(view) = crate::window_state_view::last_view(i64::from(pid), window_id) else {
+            return Plan::NoBaseline { pid, window_id };
+        };
+        let before = self.window_ids(pid, session, context, evidence).await;
+        Plan::Read {
+            pid,
+            window_id,
+            view,
+            before,
+        }
+    }
+
+    /// The window ids of `pid` now, through `list_windows`; `None` when the
+    /// platform cannot say.
+    async fn window_ids(
+        &self,
+        pid: i32,
+        session: Option<&str>,
+        context: &crate::session_authorization::EffectiveAuthorizationContext,
+        evidence: &TrustedInvocationEvidence,
+    ) -> Option<std::collections::BTreeSet<u64>> {
+        let mut list = serde_json::json!({ "pid": pid });
+        if let Some(session) = session {
+            list["session"] = Value::String(session.to_owned());
+        }
+        let result =
+            Box::pin(self.invoke_authorized("list_windows", list, context, evidence)).await;
+        crate::action_delta::window_ids(&result)
+    }
+
+    /// Read the acted-on window against its last read and attach the diff as
+    /// `state_delta` (see [`crate::action_delta`]).
+    async fn attach_state_delta(
+        &self,
+        result: &mut ToolResult,
+        plan: crate::action_delta::Plan,
+        session: Option<&str>,
+        skip_settle: bool,
+        context: &crate::session_authorization::EffectiveAuthorizationContext,
+        evidence: &TrustedInvocationEvidence,
+    ) {
+        use crate::action_delta::Plan;
+        let (pid, window_id, view, before) = match plan {
+            Plan::NoWindow => {
+                crate::action_delta::attach_skipped(result);
+                return;
+            }
+            Plan::NoBaseline { pid, window_id } => {
+                crate::action_delta::attach_no_baseline(result, pid, window_id);
+                return;
+            }
+            Plan::Read {
+                pid,
+                window_id,
+                view,
+                before,
+            } => (pid, window_id, view, before),
+        };
+        let started = std::time::Instant::now();
+        let read_args = crate::action_delta::read_args(pid, window_id, &view, session);
+        let mut read = Box::pin(self.invoke_authorized(
+            "get_window_state",
+            read_args.clone(),
+            context,
+            evidence,
+        ))
+        .await;
+        let after = match &before {
+            Some(_) => self.window_ids(pid, session, context, evidence).await,
+            None => None,
+        };
+        let window_set_changed = matches!((&before, &after), (Some(b), Some(a)) if a != b);
+        // Nothing changed yet: the application may not have repainted. Look
+        // once more after a short, fixed wait, unless the caller asked for
+        // speed with `post_action_wait:"none"` or a window opened.
+        if !skip_settle && !window_set_changed && crate::action_delta::is_unchanged(&read) {
+            tokio::time::sleep(crate::action_delta::SETTLE_RETRY).await;
+            read =
+                Box::pin(self.invoke_authorized("get_window_state", read_args, context, evidence))
+                    .await;
+        }
+        let settled_ms = started.elapsed().as_millis() as u64;
+        let (delta, text) =
+            crate::action_delta::render(&read, pid, window_id, window_set_changed, settled_ms);
+        crate::action_delta::attach(result, delta, text);
     }
 
     async fn invoke_authorized_unannotated(
@@ -6559,6 +6698,373 @@ resources:
         );
     }
 
+    /// An action that answers with `result`, and a `get_window_state` that
+    /// answers the scripted reads in order and records its arguments.
+    fn state_delta_registry(
+        action: crate::protocol::ToolResult,
+        reads: Vec<crate::protocol::ToolResult>,
+        read_args: Arc<Mutex<Vec<serde_json::Value>>>,
+        window_lists: Vec<Vec<u64>>,
+    ) -> Arc<super::ToolRegistry> {
+        struct Lists(super::ToolDef, Mutex<Vec<Vec<u64>>>);
+        #[async_trait::async_trait]
+        impl super::Tool for Lists {
+            fn def(&self) -> &super::ToolDef {
+                &self.0
+            }
+            async fn invoke(&self, _args: serde_json::Value) -> crate::protocol::ToolResult {
+                let mut scripted = self.1.lock().unwrap();
+                let ids = if scripted.len() > 1 {
+                    scripted.remove(0)
+                } else {
+                    scripted[0].clone()
+                };
+                let windows: Vec<_> = ids
+                    .into_iter()
+                    .map(|id| {
+                        serde_json::json!({
+                            "window_id": id, "pid": 9109, "app_name": "App", "title": "",
+                            "bounds": {"x": 0, "y": 0, "width": 1, "height": 1},
+                            "is_on_screen": true, "z_index": null,
+                        })
+                    })
+                    .collect();
+                crate::protocol::ToolResult::text("windows")
+                    .with_structured(serde_json::json!({"windows": windows}))
+            }
+        }
+        struct Action(super::ToolDef, crate::protocol::ToolResult);
+        struct Reads(
+            super::ToolDef,
+            Mutex<Vec<crate::protocol::ToolResult>>,
+            Arc<Mutex<Vec<serde_json::Value>>>,
+        );
+        #[async_trait::async_trait]
+        impl super::Tool for Action {
+            fn def(&self) -> &super::ToolDef {
+                &self.0
+            }
+            async fn invoke(&self, _args: serde_json::Value) -> crate::protocol::ToolResult {
+                copy(&self.1)
+            }
+        }
+        fn copy(result: &crate::protocol::ToolResult) -> crate::protocol::ToolResult {
+            crate::protocol::ToolResult {
+                content: result.content.clone(),
+                is_error: result.is_error,
+                structured_content: result.structured_content.clone(),
+                ..Default::default()
+            }
+        }
+        #[async_trait::async_trait]
+        impl super::Tool for Reads {
+            fn def(&self) -> &super::ToolDef {
+                &self.0
+            }
+            async fn invoke(&self, args: serde_json::Value) -> crate::protocol::ToolResult {
+                self.2.lock().unwrap().push(args);
+                let mut scripted = self.1.lock().unwrap();
+                if scripted.len() > 1 {
+                    scripted.remove(0)
+                } else {
+                    copy(&scripted[0])
+                }
+            }
+        }
+        let def = |name: &str, read_only: bool| super::ToolDef {
+            name: name.into(),
+            description: "test".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        };
+        let mut registry = super::ToolRegistry::new();
+        registry.register(Box::new(Action(def("click", false), action)));
+        registry.register(Box::new(Lists(
+            def("list_windows", true),
+            Mutex::new(window_lists),
+        )));
+        registry.register(Box::new(Reads(
+            def("get_window_state", true),
+            Mutex::new(reads),
+            read_args,
+        )));
+        Arc::new(registry)
+    }
+
+    fn delta_read(status: &str, snapshot: &str, text: &str) -> crate::protocol::ToolResult {
+        // The ids the tests below read: snapshot `s<pid>...` of window pid+1.
+        let pid: u32 = snapshot[1..5].parse().unwrap();
+        crate::protocol::ToolResult::text(text).with_structured(serde_json::json!({
+            "pid": pid,
+            "window_id": pid + 1,
+            "snapshot_id": snapshot,
+            "since_status": status,
+        }))
+    }
+
+    fn unconfirmed_click() -> crate::protocol::ToolResult {
+        crate::protocol::ToolResult::text("Sent, effect not verified.").with_structured(
+            serde_json::json!({
+                "effect": "unverifiable",
+                "hint": "Read what changed.",
+                "next_call": {"tool": "get_window_state",
+                    "arguments": {"pid": 9101, "window_id": 9102, "since": "latest"}},
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_single_action_replies_with_the_window_delta_by_default() {
+        use serde_json::json;
+        crate::window_state_view::remember_for_test(
+            "s9101aaaa",
+            9101,
+            9102,
+            "- [1] AXButton \"Go\"\n",
+        );
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let registry = state_delta_registry(
+            unconfirmed_click(),
+            vec![delta_read(
+                "diff",
+                "s9101bbbb",
+                "window_id=9102 snapshot_id=s9101bbbb\n~ [1] AXButton \"Done\"",
+            )],
+            reads.clone(),
+            vec![vec![1]],
+        );
+        let result = registry
+            .invoke_with_context(
+                "click",
+                json!({"pid": 9101, "window_id": 9102}),
+                standard_context(),
+            )
+            .await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let structured = result.structured_content.clone().unwrap();
+        assert_eq!(
+            structured["state_delta"]["status"], "diff",
+            "{}",
+            structured["state_delta"]
+        );
+        assert_eq!(structured["state_delta"]["snapshot_id"], "s9101bbbb");
+        assert_eq!(structured["state_delta"]["window_set_changed"], false);
+        assert_eq!(structured["state_delta"]["truncated"], false);
+        // The existing fields stay; only the redundant re-read pointer goes.
+        assert_eq!(structured["effect"], "unverifiable");
+        assert!(structured.get("next_call").is_none());
+        assert!(
+            structured["hint"]
+                .as_str()
+                .unwrap()
+                .contains("This reply's state_delta is that read; do not repeat it."),
+            "{structured}"
+        );
+        assert_eq!(result.content.len(), 2);
+        let crate::protocol::Content::Text { text, .. } = &result.content[1] else {
+            panic!("the delta text is a text block");
+        };
+        assert!(text.starts_with("state_delta (diff):\n"), "{text}");
+        assert!(text.contains("~ [1] AXButton \"Done\""), "{text}");
+        // One read, of the same view as the last read, never a screenshot.
+        let reads = reads.lock().unwrap();
+        assert_eq!(reads.len(), 1);
+        for (key, expected) in [
+            ("pid", json!(9101)),
+            ("window_id", json!(9102)),
+            ("since", json!("latest")),
+            ("include_screenshot", json!(false)),
+            ("max_elements", json!(250)),
+        ] {
+            assert_eq!(reads[0][key], expected, "{key}");
+        }
+        assert!(reads[0].get("query").is_none());
+    }
+
+    #[tokio::test]
+    async fn state_delta_false_returns_the_bare_action_result() {
+        use serde_json::json;
+        crate::window_state_view::remember_for_test(
+            "s9103aaaa",
+            9103,
+            9104,
+            "- [1] AXButton \"Go\"\n",
+        );
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let registry = state_delta_registry(
+            unconfirmed_click(),
+            vec![delta_read("diff", "s9103bbbb", "x")],
+            reads.clone(),
+            vec![vec![1]],
+        );
+        let result = registry
+            .invoke_with_context(
+                "click",
+                json!({"pid": 9103, "window_id": 9104, "state_delta": false}),
+                standard_context(),
+            )
+            .await;
+        let structured = result.structured_content.unwrap();
+        assert!(structured.get("state_delta").is_none());
+        assert_eq!(structured["next_call"]["tool"], "get_window_state");
+        assert_eq!(result.content.len(), 1);
+        assert!(reads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bad_state_delta_value_is_refused_before_the_action() {
+        use serde_json::json;
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let registry = state_delta_registry(
+            unconfirmed_click(),
+            vec![delta_read("diff", "s9101zzzz", "x")],
+            reads.clone(),
+            vec![vec![1]],
+        );
+        let result = registry
+            .invoke_with_context(
+                "click",
+                json!({"pid": 9101, "window_id": 9102, "state_delta": "no"}),
+                standard_context(),
+            )
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.clone().unwrap();
+        assert_eq!(structured["code"], "invalid_arguments");
+        assert_eq!(structured["tool"], "click");
+        assert_eq!(
+            structured["detail"],
+            "state_delta must be true or false, got \"no\""
+        );
+        assert!(reads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_window_without_an_earlier_read_gets_no_baseline_and_no_read() {
+        use serde_json::json;
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let registry = state_delta_registry(
+            unconfirmed_click(),
+            vec![delta_read("diff", "s9101zzzz", "x")],
+            reads.clone(),
+            vec![vec![1]],
+        );
+        let result = registry
+            .invoke_with_context(
+                "click",
+                json!({"pid": 9105, "window_id": 9106}),
+                standard_context(),
+            )
+            .await;
+        let delta = &result.structured_content.unwrap()["state_delta"];
+        assert_eq!(delta["status"], "no_baseline");
+        assert_eq!(delta["next_call"]["tool"], "get_window_state");
+        assert!(reads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_first_read_is_repeated_once_after_the_settle() {
+        use serde_json::json;
+        crate::window_state_view::remember_for_test(
+            "s9107aaaa",
+            9107,
+            9108,
+            "- [1] AXButton \"Go\"\n",
+        );
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let registry = state_delta_registry(
+            unconfirmed_click(),
+            vec![
+                delta_read("no_change", "s9107bbbb", "no change"),
+                delta_read("diff", "s9107cccc", "~ [1] AXButton \"Done\""),
+            ],
+            reads.clone(),
+            vec![vec![1]],
+        );
+        let started = std::time::Instant::now();
+        let result = registry
+            .invoke_with_context(
+                "click",
+                json!({"pid": 9107, "window_id": 9108}),
+                standard_context(),
+            )
+            .await;
+        assert!(started.elapsed() >= crate::action_delta::SETTLE_RETRY);
+        let delta = &result.structured_content.unwrap()["state_delta"];
+        assert_eq!(delta["status"], "diff");
+        assert_eq!(reads.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_action_and_a_window_opening_action_are_reported_honestly() {
+        use serde_json::json;
+        crate::window_state_view::remember_for_test(
+            "s9109aaaa",
+            9109,
+            9110,
+            "- [1] AXButton \"Go\"\n",
+        );
+        // A failed action gets no delta and reads nothing.
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let registry = state_delta_registry(
+            crate::protocol::ToolResult::error("click: nope"),
+            vec![delta_read("diff", "s9101zzzz", "x")],
+            reads.clone(),
+            vec![vec![1]],
+        );
+        let result = registry
+            .invoke_with_context(
+                "click",
+                json!({"pid": 9109, "window_id": 9110}),
+                standard_context(),
+            )
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(reads.lock().unwrap().is_empty());
+
+        // A window opened between the lists: flagged, and no settle re-read of an unchanged tree.
+        let opened = crate::protocol::ToolResult::text("Sent.").with_structured(json!({
+            "effect": "unverifiable",
+        }));
+        let registry = state_delta_registry(
+            opened,
+            vec![delta_read("no_change", "s9109bbbb", "no change")],
+            reads.clone(),
+            vec![vec![1], vec![1, 77]],
+        );
+        let result = registry
+            .invoke_with_context(
+                "click",
+                json!({"pid": 9109, "window_id": 9110}),
+                standard_context(),
+            )
+            .await;
+        let delta = &result.structured_content.unwrap()["state_delta"];
+        assert_eq!(delta["window_set_changed"], true);
+        assert_eq!(reads.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn every_action_tool_advertises_state_delta_on_a_closed_schema() {
+        let schema =
+            serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false});
+        for tool in crate::action_delta::TOOLS {
+            let advertised = super::advertised_runtime_input_schema(tool, &schema);
+            assert_eq!(
+                advertised["properties"][crate::action_delta::STATE_DELTA_ARG]["type"],
+                "boolean",
+                "{tool}"
+            );
+        }
+        let other = super::advertised_runtime_input_schema("get_window_state", &schema);
+        assert!(other["properties"]
+            .get(crate::action_delta::STATE_DELTA_ARG)
+            .is_none());
+    }
+
     #[tokio::test]
     async fn desktop_background_pointer_input_refuses_before_platform_invocation() {
         for (tool, reason) in [
@@ -7781,6 +8287,7 @@ resources:
                     "pid": 42,
                     "window_id": 7,
                     "session": "projection",
+                    "state_delta": false,
                     "x": 10,
                     "y": 20
                 }),

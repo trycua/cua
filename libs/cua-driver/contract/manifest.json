@@ -291,6 +291,9 @@
             ],
             "type": "string"
           },
+          "state_delta": {
+            "type": "object"
+          },
           "summary": {
             "type": [
               "string",
@@ -753,6 +756,9 @@
               "trusted_input"
             ],
             "type": "string"
+          },
+          "state_delta": {
+            "type": "object"
           },
           "summary": {
             "type": [
@@ -2237,6 +2243,9 @@
             ],
             "type": "string"
           },
+          "state_delta": {
+            "type": "object"
+          },
           "summary": {
             "type": [
               "string",
@@ -2502,6 +2511,9 @@
               "trusted_input"
             ],
             "type": "string"
+          },
+          "state_delta": {
+            "type": "object"
           },
           "summary": {
             "type": [
@@ -3160,6 +3172,9 @@
               "trusted_input"
             ],
             "type": "string"
+          },
+          "state_delta": {
+            "type": "object"
           },
           "summary": {
             "type": [
@@ -3926,6 +3941,9 @@
             ],
             "type": "string"
           },
+          "state_delta": {
+            "type": "object"
+          },
           "summary": {
             "type": [
               "string",
@@ -4231,6 +4249,9 @@
               "trusted_input"
             ],
             "type": "string"
+          },
+          "state_delta": {
+            "type": "object"
           },
           "summary": {
             "type": [
@@ -4967,6 +4988,9 @@
             ],
             "type": "string"
           },
+          "state_delta": {
+            "type": "object"
+          },
           "summary": {
             "type": [
               "string",
@@ -5632,6 +5656,9 @@
               "trusted_input"
             ],
             "type": "string"
+          },
+          "state_delta": {
+            "type": "object"
           },
           "summary": {
             "type": [

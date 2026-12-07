@@ -481,6 +481,7 @@ impl ActionExecutionRecord {
             hint: None,
             next_call: None,
             fast_path: None,
+            state_delta: None,
             committed: self.committed,
         })
     }

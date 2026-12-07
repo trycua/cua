@@ -593,6 +593,23 @@ fn latest_snapshot(ctx: &ViewContext<'_>, current_id: Option<&str>) -> Option<St
         .map(|s| s.snapshot_id.clone())
 }
 
+/// The view (query, node budget, depth) of this window's most recent tree
+/// read, so a caller can re-read the same view and diff against it. `None`
+/// when the window has no remembered read.
+pub fn last_view(pid: i64, window_id: u64) -> Option<ViewKey> {
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|s| {
+            s.pid == pid
+                && s.window_id == window_id
+                && !s.markdown.trim().is_empty()
+                && s.at.elapsed() <= STORE_TTL
+        })
+        .map(|s| s.key.clone())
+}
+
 fn fallback_text(reason: &str) -> &'static str {
     match reason {
         "unknown_snapshot" => "unknown or expired snapshot_id",

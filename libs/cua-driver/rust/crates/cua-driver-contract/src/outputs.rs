@@ -783,6 +783,21 @@ pub struct ActionResult {
     )]
     #[schemars(schema_with = "object_schema")]
     pub fast_path: Option<String>,
+    /// How the acted-on window changed, read in the same call so no separate
+    /// `get_window_state` follows: `status` (`diff`, `no_change`, a full-read
+    /// reason such as `too_much_changed`, `no_baseline`, `skipped` or
+    /// `error`), the new `snapshot_id`, `window_set_changed` (the action
+    /// opened or changed a window or dialog), `truncated` and, when the model
+    /// still has to read, a `next_call`. Absent when the call passed
+    /// `state_delta:false`, in a batch, and on a refusal.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_json_object_text"
+    )]
+    #[schemars(schema_with = "object_schema")]
+    #[uniffi(default = None)]
+    pub state_delta: Option<String>,
 }
 
 /// A call an agent can make next: `{tool, arguments}`.
@@ -989,6 +1004,7 @@ mod tests {
             hint: None,
             next_call: None,
             fast_path: None,
+            state_delta: None,
             committed: None,
         }
     }
@@ -1077,6 +1093,7 @@ mod tests {
                 "hint",
                 "next_call",
                 "route",
+                "state_delta",
                 "summary"
             ]
         );

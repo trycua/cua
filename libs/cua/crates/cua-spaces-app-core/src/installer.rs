@@ -563,7 +563,11 @@ pub async fn cli_version(cli: &Path) -> Option<String> {
     // process forked elsewhere still holds its write handle: try again.
     let mut attempt = 0;
     let out = loop {
-        let run = tokio::process::Command::new(cli)
+        let mut cmd = tokio::process::Command::new(cli);
+        // No console window from the app on Windows (#7641).
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let run = cmd
             .arg("--version")
             .stdin(Stdio::null())
             .stderr(Stdio::null())

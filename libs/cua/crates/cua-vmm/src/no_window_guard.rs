@@ -7,8 +7,9 @@
 //! `libs/cua` crate sources and fails on a `Command::new("<console program>")`
 //! that is not started hidden: through a `no_window` helper, an explicit
 //! `creation_flags`, or `cua-host`'s service `run`, which hides what it runs.
-//! Commands run through a program variable go through the hiding helpers
-//! (`host::run`, `cua_host::service::no_window`) instead.
+//! A runner that takes its program as a variable (`qemu --version`,
+//! `nvidia-smi`, `tailscale`) is listed in [`RUNNERS`] and must hide what it
+//! starts.
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,45 @@ const CONSOLE_PROGRAMS: &[&str] = &[
     "wmic",
     "wsl",
 ];
+
+/// Runners that start a program given as a variable, which the app or the
+/// daemon reaches on Windows, as `(file, fn)`: each hides what it starts.
+const RUNNERS: &[(&str, &str)] = &[
+    ("cua-cluster/src/sysinfo.rs", "command_output"),
+    ("cua-host/src/direct.rs", "tailnet_login"),
+    ("cua-host/src/direct.rs", "tailscale_ip"),
+    ("cua-host/src/preflight.rs", "check_permissions_output"),
+    ("cua-spaces-app-core/src/installer.rs", "cli_version"),
+    ("cua-vmm/src/container/engine.rs", "bounded_output"),
+    ("cua-vmm/src/host.rs", "run"),
+    ("cua-vmm/src/kinds.rs", "version_command"),
+];
+
+/// The body of `fn name` in `text`, braces included.
+fn fn_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let at = text
+        .match_indices(&format!("fn {name}"))
+        .map(|(i, _)| i)
+        .find(|&i| {
+            let rest = &text[i + 3 + name.len()..];
+            rest.starts_with('(') || rest.starts_with('<')
+        })?;
+    let open = at + text[at..].find('{')?;
+    let mut depth = 0usize;
+    for (i, c) in text[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[open..open + i + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
 /// Not host processes: a command line for a Windows guest's shell.
 const EXEMPT: &[&str] = &["cua-spaces/src/exec.rs"];
@@ -161,6 +201,27 @@ fn windows_console_helpers_start_without_a_window() {
 }
 
 #[test]
+fn runners_of_a_program_variable_start_it_without_a_window() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir");
+    let mut bad = Vec::new();
+    for (rel, name) in RUNNERS {
+        let text =
+            std::fs::read_to_string(crates.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let body = fn_body(&text, name).unwrap_or_else(|| panic!("{rel}: no fn {name}"));
+        if !(body.contains("no_window") || body.contains("creation_flags")) {
+            bad.push(format!("{rel}: fn {name}"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "these runners start console programs with a window on Windows (#7641):\n{}",
+        bad.join("\n")
+    );
+}
+
+#[test]
 fn the_guard_sees_an_unhidden_helper_and_passes_a_hidden_one() {
     let shown = "fn f() {\n    let o = std::process::Command::new(\"schtasks\")\n        .args([\"/Query\"])\n        .output();\n}\n";
     assert_eq!(unhidden("x.rs", shown), vec![(2, "schtasks".to_string())]);
@@ -170,4 +231,9 @@ fn the_guard_sees_an_unhidden_helper_and_passes_a_hidden_one() {
     assert!(unhidden("x.rs", bound).is_empty());
     let in_tests = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b() { Command::new(\"cmd\").spawn(); }\n}\nfn c() {}\n";
     assert_eq!(without_test_modules(in_tests), "fn a() {}\n\nfn c() {}\n");
+    let runner = "fn runner() {}\nfn run(p: &str) { no_window(&mut Command::new(p)); }\n";
+    assert_eq!(
+        fn_body(runner, "run"),
+        Some("{ no_window(&mut Command::new(p)); }")
+    );
 }

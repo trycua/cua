@@ -407,6 +407,11 @@ fn walk_tree_with_web_content(
                 }
             }
 
+            // Record attempt start before Chromium enablement for
+            // launch_wait.step, so the attempt timestamp includes the
+            // enablement settle time.
+            let attempt_started = Instant::now();
+
             // Chromium/Electron apps (Arc, VS Code, Electron shells) ship their
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it. Without this, the first walk of such an app returns an
@@ -420,12 +425,8 @@ fn walk_tree_with_web_content(
             // refusal, so each launch-wait attempt asks again.
             super::enablement::ensure_chromium_ax_enabled(pid, app_elem);
 
-            // Measure elapsed time specifically around the AXWindows copy so
-            // Electron enablement time does not inflate the unresponsive check.
-            let ax_windows_started = Instant::now();
-            let (mut top_level, ax_windows_error, mut enumeration) =
+            let (mut top_level, ax_windows_error, ax_windows_elapsed, mut enumeration) =
                 copy_top_level(app_elem, pid, window_id);
-            let ax_windows_elapsed = ax_windows_started.elapsed();
 
             // Scope: keep non-window children (menu bar) + the target window —
             // but ONLY once the target window has actually been identified. When
@@ -460,9 +461,8 @@ fn walk_tree_with_web_content(
             let decision =
                 scope_top_level(&mut top_level, pid, wid, ax_windows_error, &mut enumeration);
             if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
-                match launch_wait.step(ax_windows_started, Instant::now(), || {
-                    is_still_launching(pid)
-                }) {
+                match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
+                {
                     LaunchStep::Retry(pause) => {
                         release_all(top_level);
                         std::thread::sleep(pause);
@@ -597,9 +597,36 @@ unsafe fn copy_top_level(
     app_elem: AXUIElementRef,
     pid: i32,
     window_id: Option<u32>,
-) -> (Vec<AXUIElementRef>, Option<AXError>, AXEnumerationSummary) {
-    let mut top_level = copy_children(app_elem);
+) -> (
+    Vec<AXUIElementRef>,
+    Option<AXError>,
+    std::time::Duration,
+    AXEnumerationSummary,
+) {
+    // Time copy_children separately: if it already waited out the timeout
+    // the app is frozen, and calling copy_ax_windows would just block for
+    // another 2s.
+    let children_started = Instant::now();
+    let (mut top_level, children_error) = match copy_children_checked(app_elem) {
+        Ok(children) => (children, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let children_elapsed = children_started.elapsed();
     let children_count = top_level.len();
+
+    if children_error
+        .is_some_and(|e| super::responsiveness::waited_out_timeout(e, children_elapsed))
+    {
+        let enumeration = AXEnumerationSummary {
+            children_count,
+            ..AXEnumerationSummary::default()
+        };
+        return (top_level, children_error, children_elapsed, enumeration);
+    }
+
+    // Time ax_windows strictly around the AXWindows copy so
+    // copy_children time does not inflate the unresponsive check.
+    let ax_windows_started = Instant::now();
     // A requested window on another Space is absent from AXWindows; the
     // `_including` variant recovers it by exact CGWindowID. Both branches
     // preserve the AX error so the caller can detect app_unresponsive.
@@ -632,7 +659,8 @@ unsafe fn copy_top_level(
         union_count: top_level.len(),
         ..AXEnumerationSummary::default()
     };
-    (top_level, ax_windows_error, enumeration)
+    let ax_windows_elapsed = ax_windows_started.elapsed();
+    (top_level, ax_windows_error, ax_windows_elapsed, enumeration)
 }
 
 /// Decide which of `top_level` a walk scoped to `wid` covers.
@@ -852,15 +880,6 @@ unsafe fn walk_element(
         )
     };
 
-    // A Single fallback whose circuit breaker tripped on the scalar reads
-    // above (Selected, screen_rect) must stop the walk even when
-    // reads_children is false (which skips children_of and its own
-    // timed_out check).
-    if attrs.timed_out() {
-        budget.stop_for_app_unresponsive();
-        return;
-    }
-
     // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
     // the Swift reference: title → "title", description → (description).
     // This is critical for Calculator where AXTitle="" but AXDescription="2"
@@ -879,6 +898,16 @@ unsafe fn walk_element(
     let help = attrs
         .string(NodeAttr::Help)
         .filter(|h| !h.trim().is_empty());
+
+    // A Single fallback whose circuit breaker tripped on the scalar reads
+    // above (Selected, screen_rect, Title, Description, Value, Help) must
+    // stop the walk even when reads_children is false, which skips
+    // children_of and its own timed_out check.
+    if attrs.timed_out() {
+        budget.stop_for_app_unresponsive();
+        return;
+    }
+
     if collapse_layout_container(
         &role,
         title.as_deref(),

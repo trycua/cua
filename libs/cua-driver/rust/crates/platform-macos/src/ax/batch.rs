@@ -21,7 +21,7 @@ use core_foundation::{
     url::CFURL,
 };
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -156,38 +156,24 @@ pub(crate) enum NodeAttributes {
     Unanswered(AXError),
 }
 
-/// A `Single` fallback read that timed out: once one attribute read waited
-/// out the messaging timeout, every later one would too, so the circuit
-/// breaker stops them.
-const SINGLE_READ_TIMEOUT: Duration = Duration::from_millis(1_500);
-
-/// Short messaging timeout for the confirmation probe: long enough for a
-/// healthy app to answer, short enough that a frozen app fails quickly.
-const PROBE_TIMEOUT_SECONDS: f32 = 0.15;
-
-/// Confirm that a slow `None` from a single-attribute read is a genuine
-/// `kAXErrorCannotComplete` (the application's main thread is blocked), not
-/// a VM or CPU pause that made a healthy `kAXErrorNoValue` take longer than
-/// [`SINGLE_READ_TIMEOUT`].
-///
-/// Sets a very short messaging timeout, probes `AXRole`, and checks whether
-/// the probe also returns `kAXErrorCannotComplete`. A frozen app fails the
-/// probe quickly; a healthy app that just came out of a pause answers at once.
-/// Restores the standard timeout before returning.
-unsafe fn confirm_circuit_break(element: AXUIElementRef) -> bool {
-    let _ = AXUIElementSetMessagingTimeout(element, PROBE_TIMEOUT_SECONDS);
-    let attr = CFString::from_static_string("AXRole");
+/// Copy one attribute value while preserving the AX error code. Returns
+/// `Ok(value)` (possibly null when no value exists) on success or benign
+/// errors, `Err(error)` on failures that indicate the application stopped
+/// answering (`kAXErrorCannotComplete`, `kAXErrorFailure`, etc.).
+unsafe fn copy_attribute_value_checked(
+    element: AXUIElementRef,
+    attr_name: &str,
+) -> Result<CFTypeRef, AXError> {
+    let attr = CFString::new(attr_name);
     let mut value: CFTypeRef = std::ptr::null();
-    let started = Instant::now();
     let error = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
-    if !value.is_null() {
-        CFRelease(value);
+    if error == kAXErrorSuccess {
+        Ok(value)
+    } else if is_failed_read(error) {
+        Err(error)
+    } else {
+        Ok(std::ptr::null())
     }
-    let _ = AXUIElementSetMessagingTimeout(
-        element,
-        super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS,
-    );
-    error == AX_ERROR_CANNOT_COMPLETE && started.elapsed() >= Duration::from_millis(100)
 }
 
 impl Drop for NodeAttributes {
@@ -225,28 +211,30 @@ impl NodeAttributes {
     /// Read one attribute through the per-attribute fallback, stopping on the
     /// first timed-out read so a blocked app does not stack 2s per attribute.
     ///
-    /// A slow `None` from the read closure is not enough to trip the breaker:
-    /// a VM or CPU pause can stall a healthy `kAXErrorNoValue` response past
-    /// [`SINGLE_READ_TIMEOUT`] without the application being frozen. After a
-    /// slow `None`, a short follow-up probe confirms whether the app is truly
-    /// unresponsive (`kAXErrorCannotComplete`) before setting the flag.
+    /// The closure returns `Result<Option<T>, AXError>`: `Ok` for a
+    /// successful read (with or without a value) and `Err` when the
+    /// accessibility call itself failed (`kAXErrorCannotComplete`, etc.).
+    /// The circuit breaker trips only when the error satisfies
+    /// [`super::responsiveness::waited_out_timeout`], meaning the application
+    /// waited out most of the messaging timeout with `kAXErrorCannotComplete`.
     unsafe fn single_read<T>(
         element: AXUIElementRef,
         circuit_broken: &Cell<bool>,
-        read: impl FnOnce(AXUIElementRef) -> Option<T>,
+        read: impl FnOnce(AXUIElementRef) -> Result<Option<T>, AXError>,
     ) -> Option<T> {
         if circuit_broken.get() {
             return None;
         }
         let started = Instant::now();
-        let result = read(element);
-        if result.is_none()
-            && started.elapsed() >= SINGLE_READ_TIMEOUT
-            && confirm_circuit_break(element)
-        {
-            circuit_broken.set(true);
+        match read(element) {
+            Ok(value) => value,
+            Err(error) => {
+                if super::responsiveness::waited_out_timeout(error, started.elapsed()) {
+                    circuit_broken.set(true);
+                }
+                None
+            }
         }
-        result
     }
 
     /// The batched value of `attr`, borrowed from the reply. Unsupported
@@ -273,7 +261,17 @@ impl NodeAttributes {
                 element,
                 circuit_broken,
             } => Self::single_read(*element, circuit_broken, |el| {
-                copy_string_attr(el, attr.name())
+                let value = copy_attribute_value_checked(el, attr.name())?;
+                if value.is_null() {
+                    return Ok(None);
+                }
+                if CFGetTypeID(value) != CFString::type_id() {
+                    CFRelease(value);
+                    return Ok(None);
+                }
+                Ok(Some(
+                    CFString::wrap_under_create_rule(value as _).to_string(),
+                ))
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => string_value(self.raw(attr)?),
@@ -287,7 +285,13 @@ impl NodeAttributes {
                 element,
                 circuit_broken,
             } => Self::single_read(*element, circuit_broken, |el| {
-                copy_stringish_attr(el, attr.name())
+                let value = copy_attribute_value_checked(el, attr.name())?;
+                if value.is_null() {
+                    return Ok(None);
+                }
+                let result = coerce_stringish_value(value);
+                CFRelease(value);
+                Ok(result)
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => coerce_stringish_value(self.raw(attr)?),
@@ -301,7 +305,22 @@ impl NodeAttributes {
                 element,
                 circuit_broken,
             } => Self::single_read(*element, circuit_broken, |el| {
-                copy_bool_attr(el, attr.name())
+                let value = copy_attribute_value_checked(el, attr.name())?;
+                if value.is_null() {
+                    return Ok(None);
+                }
+                let type_id = CFGetTypeID(value);
+                if type_id == CFBoolean::type_id() {
+                    let b: bool = CFBoolean::wrap_under_create_rule(value as _).into();
+                    return Ok(Some(b));
+                }
+                if type_id == CFNumber::type_id() {
+                    return Ok(CFNumber::wrap_under_create_rule(value as _)
+                        .to_f64()
+                        .map(|f| f != 0.0));
+                }
+                CFRelease(value);
+                Ok(None)
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
@@ -327,7 +346,15 @@ impl NodeAttributes {
                 element,
                 circuit_broken,
             } => Self::single_read(*element, circuit_broken, |el| {
-                copy_number_attr(el, attr.name())
+                let value = copy_attribute_value_checked(el, attr.name())?;
+                if value.is_null() {
+                    return Ok(None);
+                }
+                if CFGetTypeID(value) != CFNumber::type_id() {
+                    CFRelease(value);
+                    return Ok(None);
+                }
+                Ok(CFNumber::wrap_under_create_rule(value as _).to_f64())
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
@@ -346,7 +373,18 @@ impl NodeAttributes {
             NodeAttributes::Single {
                 element,
                 circuit_broken,
-            } => Self::single_read(*element, circuit_broken, |el| copy_url_attr(el)),
+            } => Self::single_read(*element, circuit_broken, |el| {
+                let value = copy_attribute_value_checked(el, "AXURL")?;
+                if value.is_null() {
+                    return Ok(None);
+                }
+                if CFGetTypeID(value) != CFURL::type_id() {
+                    CFRelease(value);
+                    return Ok(None);
+                }
+                let url = CFURL::wrap_under_create_rule(value as _);
+                Ok(Some(url.absolute().get_string().to_string()))
+            }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => url_value(self.raw(attr)?),
         }
@@ -359,7 +397,37 @@ impl NodeAttributes {
             NodeAttributes::Single {
                 element,
                 circuit_broken,
-            } => Self::single_read(*element, circuit_broken, |el| element_screen_rect(el)),
+            } => Self::single_read(*element, circuit_broken, |el| {
+                let pos = copy_attribute_value_checked(el, "AXPosition")?;
+                if pos.is_null() {
+                    return Ok(None);
+                }
+                let mut point = [0.0_f64; 2];
+                let pos_ok = AXValueGetValue(
+                    pos as AXValueRef,
+                    kAXValueCGPointType,
+                    point.as_mut_ptr().cast(),
+                );
+                CFRelease(pos);
+                if !pos_ok {
+                    return Ok(None);
+                }
+                let sz = copy_attribute_value_checked(el, "AXSize")?;
+                if sz.is_null() {
+                    return Ok(None);
+                }
+                let mut size = [0.0_f64; 2];
+                let size_ok = AXValueGetValue(
+                    sz as AXValueRef,
+                    kAXValueCGSizeType,
+                    size.as_mut_ptr().cast(),
+                );
+                CFRelease(sz);
+                if !size_ok || size[0] < 1.0 || size[1] < 1.0 {
+                    return Ok(None);
+                }
+                Ok(Some([point[0], point[1], size[0], size[1]]))
+            }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
                 let mut point = [0.0_f64; 2];

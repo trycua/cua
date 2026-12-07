@@ -395,9 +395,12 @@ For mutation, query a fresh application `AXWindows` and map every candidate via
   without a real source.
 - An application that waits out the accessibility messaging timeout and
   fails with `kAXErrorCannotComplete` has a blocked main thread, not an
-  off-Space window. Refuse all input with `app_unresponsive` before the
-  element and window checks, which would otherwise fail on the missing facts
-  and advise a foreground route that cannot reach the app either.
+  off-Space window. `get_window_state` and background input tools detect
+  this and report `app_unresponsive`; a foreground focus timeout names the
+  frozen app. `invoke_menu` and already-focused foreground dispatch report
+  their own `kAXErrorCannotComplete` failures but do not return the
+  `app_unresponsive` code, since they do not perform the AX walk that
+  detects the condition.
 
 Explicit switch/restore, temporarily adding a window to the current Space, and
 sticky-window behavior require a later opt-in design with its own visible-state

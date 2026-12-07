@@ -226,12 +226,21 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
             attrs.string(NodeAttr::Title).hash(&mut hasher);
         }
         // In web content, always read children (ARIA menus are safe).
-        let children = if in_page
+        let reads_children = in_page
             || may_read_children(
                 role.as_deref().unwrap_or_default(),
                 attrs.bool(NodeAttr::Selected),
                 attrs.screen_rect().is_some(),
-            ) {
+            );
+
+        // A Single fallback whose circuit breaker tripped on the scalar reads
+        // above must bail before the children branch, which otherwise skips the
+        // timed_out check when reads_children is false.
+        if attrs.timed_out() {
+            return None;
+        }
+
+        let children = if reads_children {
             let (children, timed_out) = attrs.children_of(el);
             if timed_out {
                 return None;

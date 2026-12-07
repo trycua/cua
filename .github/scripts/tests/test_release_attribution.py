@@ -18,6 +18,7 @@ from release_attribution import (
     changelog_references_change,
     commits_in_range,
     find_previous_tag,
+    is_installer_bookkeeping_pr,
     is_perception_only_diff,
     linked_issue_numbers,
     load_changelog_addenda,
@@ -371,6 +372,28 @@ def test_published_installer_bump_subject_is_recognized_narrowly():
     assert not PUBLISHED_INSTALLER_BUMP_RE.match(
         "feat(cua-driver): advance published installer version to 0.19.3 [skip ci]"
     )
+
+
+def test_installer_bookkeeping_pr_passes_without_a_label_but_only_when_exact():
+    good = dict(
+        title="chore(cua-driver): advance published installer version to 0.19.3",
+        head_ref="post-publish-installer-123456-1",
+        head_repository="trycua/cua",
+        repository="trycua/cua",
+        changed_paths=[
+            ".github/release-state/cua-driver-rs-published-version",
+            "libs/cua-driver/scripts/_install-rust.sh",
+        ],
+    )
+    assert is_installer_bookkeeping_pr(**good)
+    for override in (
+        {"head_repository": "someone/cua"},
+        {"head_ref": "post-publish-installer-abc"},
+        {"title": "chore(cua-driver): tweak the sampler"},
+        {"changed_paths": []},
+        {"changed_paths": good["changed_paths"] + ["libs/cua-driver/rust/src/main.rs"]},
+    ):
+        assert not is_installer_bookkeeping_pr(**{**good, **override})
 
 
 def test_changelog_accepts_verified_commit_link_when_pr_suffix_is_missing():
@@ -1270,3 +1293,70 @@ def test_changelog_addenda_accept_a_pull_request_the_tag_carries_but_the_changel
     addenda.write_text(json.dumps({"t": {"pull_requests": {"13": " "}}}))
     with pytest.raises(ReleaseError, match="needs a numeric pull request and a reason"):
         load_changelog_addenda(addenda, "t")
+
+
+def _http_error(code: int):
+    import io
+    from urllib.error import HTTPError
+
+    return HTTPError("https://api.github.com/x", code, "err", {}, io.BytesIO(b""))
+
+
+class _Response:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self, *_):
+        return b'{"ok": true}'
+
+
+def test_github_get_retries_transient_errors(monkeypatch):
+    import release_attribution as ra
+
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(1)
+        if len(calls) < 3:
+            raise _http_error(500)
+        return _Response()
+
+    monkeypatch.setattr(ra, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ra, "sleep", lambda _s: None)
+    assert GitHubClient("t").get("repos/x/y/pulls/1") == {"ok": True}
+    assert len(calls) == 3
+
+
+def test_github_get_does_not_retry_client_errors(monkeypatch):
+    import release_attribution as ra
+
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(1)
+        raise _http_error(404)
+
+    monkeypatch.setattr(ra, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ra, "sleep", lambda _s: None)
+    with pytest.raises(ReleaseError, match="404"):
+        GitHubClient("t").get("repos/x/y/pulls/1")
+    assert len(calls) == 1
+
+
+def test_github_get_gives_up_after_bounded_attempts(monkeypatch):
+    import release_attribution as ra
+
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(1)
+        raise _http_error(503)
+
+    monkeypatch.setattr(ra, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ra, "sleep", lambda _s: None)
+    with pytest.raises(ReleaseError, match="503"):
+        GitHubClient("t").get("repos/x/y/pulls/1")
+    assert len(calls) == ra.GET_ATTEMPTS

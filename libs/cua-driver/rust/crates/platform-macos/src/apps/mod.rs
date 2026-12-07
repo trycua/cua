@@ -3,6 +3,7 @@
 
 //! macOS app enumeration via NSWorkspace and NSRunningApplication.
 
+pub(crate) mod launch_env;
 mod names;
 pub mod nsworkspace;
 
@@ -1084,6 +1085,16 @@ pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
         let ns = app.bundleIdentifier()?;
         Some(ns.to_string())
+    }
+}
+
+/// The `.app` bundle path of the running process `pid`, if it has one.
+pub fn bundle_path_for_pid(pid: i32) -> Option<std::path::PathBuf> {
+    use objc2_app_kit::NSRunningApplication;
+    unsafe {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        let path = app.bundleURL()?.path()?;
+        Some(std::path::PathBuf::from(path.to_string()))
     }
 }
 

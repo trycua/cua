@@ -393,6 +393,11 @@ For mutation, query a fresh application `AXWindows` and map every candidate via
   PID-key route is not promoted merely because capture succeeded.
 - Unknown Space metadata remains unknown. Do not claim `on_current_space`
   without a real source.
+- An application that waits out the accessibility messaging timeout and
+  fails with `kAXErrorCannotComplete` has a blocked main thread, not an
+  off-Space window. Refuse all input with `app_unresponsive` before the
+  element and window checks, which would otherwise fail on the missing facts
+  and advise a foreground route that cannot reach the app either.
 
 Explicit switch/restore, temporarily adding a window to the current Space, and
 sticky-window behavior require a later opt-in design with its own visible-state

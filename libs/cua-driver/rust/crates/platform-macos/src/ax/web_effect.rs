@@ -23,10 +23,11 @@ use std::time::{Duration, Instant};
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 
-use super::batch::{NodeAttr, NodeAttributes};
+use super::batch::{ChildrenRead, NodeAttr, NodeAttributes};
 use super::bindings::{
     copy_element_attr, copy_string_attr, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
+use super::menu_reads::{is_menu_role, may_read_children};
 use super::snapshot::RetainedElement;
 
 /// How long after the press the page may take to show its change. A press the
@@ -191,9 +192,10 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
     super::enablement::flush_pending_web_updates(pid, window);
     let started = Instant::now();
     let mut hasher = DefaultHasher::new();
-    let mut stack = vec![(RetainedElement::retain(window as usize), false)];
+    // (node, parent in page, parent is a menu role)
+    let mut stack = vec![(RetainedElement::retain(window as usize), false, false)];
     let mut visited = 0usize;
-    while let Some((node, parent_in_page)) = stack.pop() {
+    while let Some((node, parent_in_page, parent_in_menu)) = stack.pop() {
         visited += 1;
         if visited > MAX_NODES || started.elapsed() > READ_BUDGET {
             return None;
@@ -204,7 +206,16 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
         // read: the one-by-one fallback and a failed attribute read cannot be
         // told from a missing attribute, so two failed reads could match and
         // pass for an unchanged page.
-        let attrs = NodeAttributes::read(el);
+        // A closed menu's children are never read: AppKit populates them by
+        // running the app's menu delegate (see `super::menu_reads`).
+        let attrs = NodeAttributes::read(
+            el,
+            if parent_in_menu {
+                ChildrenRead::Deferred
+            } else {
+                ChildrenRead::Batched
+            },
+        );
         if !matches!(attrs, NodeAttributes::Batch(_)) {
             return None;
         }
@@ -220,7 +231,15 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
         if is_window {
             attrs.string(NodeAttr::Title).hash(&mut hasher);
         }
-        let children = attrs.children();
+        let children = if may_read_children(
+            role.as_deref().unwrap_or_default(),
+            attrs.bool(NodeAttr::Selected),
+        ) {
+            attrs.children_of(el)
+        } else {
+            Vec::new()
+        };
+        let in_menu = role.as_deref().is_some_and(is_menu_role);
         NodeFacts {
             subrole: attrs.string(NodeAttr::Subrole),
             value: attrs
@@ -239,7 +258,7 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
         .hash(&mut hasher);
         drop(attrs);
         for child in children.into_iter().rev() {
-            stack.push((RetainedElement::retain(child as usize), in_page));
+            stack.push((RetainedElement::retain(child as usize), in_page, in_menu));
             CFRelease(child as CFTypeRef);
         }
     }

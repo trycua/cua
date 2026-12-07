@@ -113,6 +113,26 @@ thread_local! {
     static ATTRIBUTE_NAMES: CFArray<CFString> = CFArray::from_CFTypes(
         &NodeAttr::ALL.map(|attr| CFString::new(attr.name())),
     );
+    /// [`ATTRIBUTE_NAMES`] without `AXChildren`, which is last, so every other
+    /// attribute keeps its slot.
+    static ATTRIBUTE_NAMES_WITHOUT_CHILDREN: CFArray<CFString> = CFArray::from_CFTypes(
+        &NodeAttr::ALL[..NodeAttr::ALL.len() - 1]
+            .iter()
+            .map(|attr| CFString::new(attr.name()))
+            .collect::<Vec<_>>(),
+    );
+}
+
+/// Whether a node's batched read asks for its `AXChildren` too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildrenRead {
+    /// Ask for the children in the same round trip.
+    Batched,
+    /// Leave them out: the node may be a closed menu, whose children AppKit
+    /// builds by running the app's menu delegate (see
+    /// [`super::tree`]). [`NodeAttributes::children_of`] reads them later, only
+    /// when the walk decides to descend.
+    Deferred,
 }
 
 /// One node's attributes: a single batched reply, or the element itself when
@@ -138,8 +158,14 @@ impl NodeAttributes {
     ///
     /// `element` must be a valid, live `AXUIElementRef` for as long as the
     /// returned value is used.
-    pub(crate) unsafe fn read(element: AXUIElementRef) -> Self {
-        match ATTRIBUTE_NAMES.with(|names| copy_multiple(element, names)) {
+    pub(crate) unsafe fn read(element: AXUIElementRef, children: ChildrenRead) -> Self {
+        let reply = match children {
+            ChildrenRead::Batched => ATTRIBUTE_NAMES.with(|names| copy_multiple(element, names)),
+            ChildrenRead::Deferred => {
+                ATTRIBUTE_NAMES_WITHOUT_CHILDREN.with(|names| copy_multiple(element, names))
+            }
+        };
+        match reply {
             Reply::Values(values) => NodeAttributes::Batch(values),
             Reply::Refused => NodeAttributes::Single(element),
             Reply::Unanswered => NodeAttributes::Unanswered,
@@ -152,6 +178,10 @@ impl NodeAttributes {
     unsafe fn raw(&self, attr: NodeAttr) -> Option<CFTypeRef> {
         match *self {
             NodeAttributes::Batch(values) => {
+                // A deferred-children reply has no `AXChildren` slot.
+                if attr.index() >= CFArrayGetCount(values) {
+                    return None;
+                }
                 let value = CFArrayGetValueAtIndex(values, attr.index()) as CFTypeRef;
                 (!value.is_null()).then_some(value)
             }
@@ -270,6 +300,29 @@ impl NodeAttributes {
             (&mut error as *mut AXError).cast(),
         );
         is_failed_read(error)
+    }
+
+    /// Whether the application stopped answering: it waited out the messaging
+    /// timeout on this node.
+    pub(crate) fn unanswered(&self) -> bool {
+        matches!(self, NodeAttributes::Unanswered)
+    }
+
+    /// [`Self::children`], reading them from `element` now when the batch
+    /// deferred them ([`ChildrenRead::Deferred`]).
+    ///
+    /// # Safety
+    ///
+    /// `element` must be the element this reply was read from.
+    pub(crate) unsafe fn children_of(&self, element: AXUIElementRef) -> Vec<AXUIElementRef> {
+        match *self {
+            NodeAttributes::Batch(values)
+                if NodeAttr::Children.index() >= CFArrayGetCount(values) =>
+            {
+                copy_children(element)
+            }
+            _ => self.children(),
+        }
     }
 
     /// [`copy_children`]: every child element, retained; release each.

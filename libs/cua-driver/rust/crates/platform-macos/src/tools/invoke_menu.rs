@@ -30,7 +30,7 @@ use crate::ax::bindings::{
 
 pub struct InvokeMenuTool;
 
-const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 2.0;
+use crate::ax::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
 const MAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 unsafe fn set_messaging_timeout(element: AXUIElementRef) {

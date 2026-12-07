@@ -17,6 +17,8 @@
 use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
+use super::menu_reads::{children_read_under, is_menu_role, may_read_children};
+pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
@@ -40,12 +42,6 @@ pub const DEFAULT_MAX_DEPTH: usize = 25;
 /// Callers can override per-call via `walk_tree`'s `max_elements` parameter
 /// for large accessibility trees.
 pub const DEFAULT_MAX_ELEMENTS: usize = 2_000;
-
-/// Bound each native AX request. Tokio cannot cancel a blocked
-/// `AXUIElementCopyAttributeValue` after `spawn_blocking` starts, so the native
-/// messaging timeout is what keeps an unresponsive app from retaining a worker
-/// indefinitely.
-pub(crate) const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 2.0;
 
 /// Most windows of one app a walk brings up to date (see
 /// [`super::enablement::flush_pending_web_updates`]).
@@ -386,6 +382,27 @@ fn walk_tree_with_web_content(
         }
         set_messaging_timeout(app_elem);
 
+        // An app whose main thread is blocked answers nothing: report that
+        // instead of waiting out one messaging timeout per read and then
+        // blaming the window scope (#9253).
+        if super::responsiveness::app_unresponsive(app_elem) {
+            CFRelease(app_elem as CFTypeRef);
+            budget.stop_for_app_unresponsive();
+            let walk = budget.outcome();
+            return TreeWalkResult {
+                tree_markdown: walk.note().unwrap_or_default(),
+                nodes,
+                truncated: walk.truncated(),
+                depth_truncated: false,
+                walk,
+                window_scope: window_id.map(|_| WindowScope::AxUnresolved {
+                    ax_window_count: 0,
+                    ax_windows_error: Some(kAXErrorCannotComplete),
+                }),
+                ax_enumeration: None,
+            };
+        }
+
         // A window-scoped walk of an app that is still launching waits, within
         // the caller's budget, for the app to answer AX (see `super::launch`).
         let mut launch_wait = LaunchWait::new(budget.time_limit());
@@ -469,6 +486,7 @@ fn walk_tree_with_web_content(
                 child,
                 0,
                 0,
+                None,
                 None,
                 false,
                 &mut nodes,
@@ -706,6 +724,7 @@ unsafe fn walk_element(
     depth: usize,
     walk_depth: usize,
     parent_index: Option<usize>,
+    parent_role: Option<&str>,
     in_web_content: bool,
     nodes: &mut Vec<AXNode>,
     lines: &mut Vec<(usize, String)>,
@@ -730,11 +749,26 @@ unsafe fn walk_element(
     set_messaging_timeout(element);
 
     // One round trip for every attribute this node can need (see
-    // `super::batch`); the reads below only convert the reply.
-    let attrs = NodeAttributes::read(element);
+    // `super::batch`); the reads below only convert the reply. Under a menu,
+    // the children wait until the node is known not to be a closed menu (see
+    // `super::menu_reads`).
+    let started = Instant::now();
+    let attrs = NodeAttributes::read(element, children_read_under(parent_role));
+    if attrs.unanswered()
+        && super::responsiveness::waited_out_timeout(kAXErrorCannotComplete, started.elapsed())
+    {
+        // The app stopped answering mid-walk: every later node would wait out
+        // the same timeout. Keep the rows read so far and say why it stopped.
+        budget.stop_for_app_unresponsive();
+        return;
+    }
     let role = attrs
         .string(NodeAttr::Role)
         .unwrap_or_else(|| "AXUnknown".into());
+    // Reading a closed menu's children runs the app's menu delegate, which can
+    // block its main thread (#9253): a closed menu is listed, never opened.
+    let reads_children = may_read_children(&role, attrs.bool(NodeAttr::Selected));
+    let children_role = Some(role.as_str()).filter(|role| is_menu_role(role));
 
     let in_web_content = in_web_content || is_web_content_role(&role);
     if in_web_content && !include_web_content {
@@ -768,7 +802,11 @@ unsafe fn walk_element(
         // Still recurse — children may be interesting. Layout containers
         // collapse, so children inherit the parent's depth AND the same
         // parent_index (no actionable node was emitted here).
-        let children = attrs.children();
+        let children = if reads_children {
+            attrs.children_of(element)
+        } else {
+            Vec::new()
+        };
         drop(attrs);
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
         for (position, child) in children.into_iter().enumerate() {
@@ -778,6 +816,7 @@ unsafe fn walk_element(
                 depth,
                 walk_depth,
                 parent_index,
+                children_role,
                 in_web_content,
                 nodes,
                 lines,
@@ -843,7 +882,11 @@ unsafe fn walk_element(
         } else {
             (depth + 1, walk_depth + 1)
         };
-        let children = attrs.children();
+        let children = if reads_children {
+            attrs.children_of(element)
+        } else {
+            Vec::new()
+        };
         drop(attrs);
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
         for (position, child) in children.into_iter().enumerate() {
@@ -853,6 +896,7 @@ unsafe fn walk_element(
                 child_depth,
                 child_walk_depth,
                 parent_index,
+                children_role,
                 in_web_content,
                 nodes,
                 lines,
@@ -983,14 +1027,8 @@ unsafe fn walk_element(
     // indexed rows are addressable in click(element_index=N)).
     let next_parent = node.element_index.or(parent_index);
 
-    // A closed menu of the menu bar stays collapsed when the caller asked for
-    // it: its items are reachable through invoke_menu or a query, and walking
-    // them cost most of a read (94% of a Chrome window read in a VM check)
-    // and ate the node budget before the window content.
-    let collapse_here = role == "AXMenuBarItem"
-        && MENUS_COLLAPSED.with(std::cell::Cell::get)
-        && attrs.bool(NodeAttr::Selected) != Some(true);
-    let line = if role == "AXMenuBar" && MENUS_COLLAPSED.with(std::cell::Cell::get) {
+    // The menu bar row says how to reach the items of its closed menus.
+    let line = if role == "AXMenuBar" {
         format!("{} {COLLAPSED_MENU_NOTE}", format_node_line(&node))
     } else {
         format_node_line(&node)
@@ -998,11 +1036,12 @@ unsafe fn walk_element(
     observe_surviving_row(budget, lines, depth, &line);
     lines.push((depth, line));
     nodes.push(node);
-    if collapse_here {
-        return;
-    }
 
-    let children = attrs.children();
+    let children = if reads_children {
+        attrs.children_of(element)
+    } else {
+        Vec::new()
+    };
     drop(attrs);
     let shares = SiblingShares::reserve(budget, in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
@@ -1012,6 +1051,7 @@ unsafe fn walk_element(
             depth + 1,
             child_walk_depth(&role, walk_depth),
             next_parent,
+            children_role,
             in_web_content,
             nodes,
             lines,
@@ -1220,23 +1260,12 @@ fn format_node_line(node: &AXNode) -> String {
     parts
 }
 
-thread_local! {
-    static MENUS_COLLAPSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Shown on the menu bar row of a read whose menus were not walked.
+/// Shown on the menu bar row. A read lists the menu titles and the items of
+/// an open menu only; the items of a closed menu are never read (see
+/// `super::menu_reads`).
 pub(crate) const COLLAPSED_MENU_NOTE: &str =
-    "(menus collapsed: run an item with invoke_menu path, or pass query to search menu items)";
-
-/// Run `walk` with the menu bar's closed menus collapsed (or not) on this
-/// thread. Only `get_window_state` collapses; every other walker keeps the
-/// full menu tree.
-pub fn with_menus_collapsed<T>(collapse: bool, walk: impl FnOnce() -> T) -> T {
-    let previous = MENUS_COLLAPSED.with(|flag| flag.replace(collapse));
-    let result = walk();
-    MENUS_COLLAPSED.with(|flag| flag.set(previous));
-    result
-}
+    "(menus collapsed: closed menus are not read; run an item with invoke_menu path, \
+     which lists a level's items when a segment is not found)";
 
 /// Actions every web-content element advertises. Listing them on each row
 /// cost about a third of a web tree's text and told the caller nothing; the
@@ -1808,16 +1837,15 @@ mod lean_row_tests {
         assert_eq!(lines.len(), 5);
     }
 
+    /// A query can no longer reach a closed menu's items (reading them runs
+    /// the app's menu delegate, #9253), so the menu bar note must not offer
+    /// one: it points at invoke_menu, which opens a menu path on purpose.
     #[test]
-    fn menu_collapsing_is_scoped_to_the_wrapped_walk() {
-        use super::{with_menus_collapsed, MENUS_COLLAPSED};
-        assert!(!MENUS_COLLAPSED.with(std::cell::Cell::get));
-        let inside = with_menus_collapsed(true, || {
-            let nested = with_menus_collapsed(false, || MENUS_COLLAPSED.with(std::cell::Cell::get));
-            (MENUS_COLLAPSED.with(std::cell::Cell::get), nested)
-        });
-        assert_eq!(inside, (true, false));
-        assert!(!MENUS_COLLAPSED.with(std::cell::Cell::get));
+    fn the_menu_bar_note_points_at_invoke_menu_not_a_query() {
+        let note = super::COLLAPSED_MENU_NOTE;
+        assert!(note.contains("invoke_menu"), "{note}");
+        assert!(note.contains("closed menus are not read"), "{note}");
+        assert!(!note.contains("query"), "{note}");
     }
 
     #[test]

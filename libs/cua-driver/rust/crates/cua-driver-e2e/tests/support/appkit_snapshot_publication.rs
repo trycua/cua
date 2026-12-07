@@ -515,7 +515,7 @@ fn harness_appkit_cached_click_cannot_press_behind_sheet() {
             "invoke_menu",
             serde_json::json!({
                 "pid": harness.pid, "window_id": window,
-                "path": ["Fixture", "Increment original"]
+                "path": ["CuaTestHarness.AppKit", "Increment original"]
             }),
         );
         assert!(

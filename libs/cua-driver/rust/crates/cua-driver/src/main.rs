@@ -400,7 +400,22 @@ fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(proxy::run_direct(driver, text_only))
+    runtime.block_on(async {
+        #[cfg(target_os = "macos")]
+        {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            tokio::select! {
+                result = proxy::run_direct(driver.clone(), text_only) => result,
+                _ = terminate.recv() => {
+                    platform_macos::input::request_shutdown();
+                    driver.shutdown().await.map_err(anyhow::Error::from)
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        proxy::run_direct(driver, text_only).await
+    })
 }
 
 fn history_admission_requested(explicit: bool, persisted: bool) -> bool {

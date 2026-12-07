@@ -32,7 +32,7 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver};
+use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
 
 #[path = "support/foreground_text_oracle.rs"]
 mod foreground_text_oracle;
@@ -140,6 +140,79 @@ fn run_background_case(
             Observation::delivered_with_fixture_state(passed)
         },
     );
+}
+
+fn window_bounds(driver: &mut McpDriver, pid: u32, wid: u64) -> (f64, f64, f64, f64) {
+    let response = driver.call("list_windows", serde_json::json!({ "pid": pid as i64 }));
+    let window = response.structured()["windows"]
+        .as_array()
+        .and_then(|windows| {
+            windows
+                .iter()
+                .find(|window| window["window_id"].as_u64() == Some(wid))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "WinUI3 window {wid} is missing from list_windows: {}",
+                response.text()
+            )
+        });
+    let bounds = &window["bounds"];
+    let field = |name: &str| {
+        bounds[name]
+            .as_f64()
+            .unwrap_or_else(|| panic!("WinUI3 window bounds need {name}: {bounds}"))
+    };
+    (field("x"), field("y"), field("width"), field("height"))
+}
+
+/// The live frame of `target_id` in window-local screenshot pixels, resolved
+/// from the UIA snapshot so fixture layout and DPI scaling cannot move a
+/// coordinate action onto another control.
+fn pixel_frame(
+    state: &ToolResponse,
+    target_id: &str,
+    window: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    let target_index = element_index_by_id(state.text(), target_id)
+        .unwrap_or_else(|| panic!("missing PX target {target_id:?}: {}", state.text()));
+    let target = state.structured()["elements"]
+        .as_array()
+        .expect("PX targeting requires structured elements")
+        .iter()
+        .find(|element| element["element_index"].as_u64() == Some(target_index))
+        .and_then(|element| element["frame"].as_object())
+        .unwrap_or_else(|| panic!("element [{target_index}] has no structured frame"))
+        .clone();
+    let (window_x, window_y, window_w, window_h) = window;
+    let target_w = target["w"].as_f64().unwrap_or(0.0);
+    let target_h = target["h"].as_f64().unwrap_or(0.0);
+    assert!(
+        target_w > 0.0 && target_h > 0.0 && window_w > 0.0 && window_h > 0.0,
+        "WinUI3 PX target and window need positive geometry: target={target:?}, window={window:?}"
+    );
+    let screenshot = |axis: &str| {
+        state.structured()[axis].as_f64().unwrap_or_else(|| {
+            panic!(
+                "PX targeting requires {axis}; screenshot_error: {}",
+                state.structured()["screenshot_error"]
+            )
+        })
+    };
+    let (screenshot_w, screenshot_h) = (
+        screenshot("screenshot_width"),
+        screenshot("screenshot_height"),
+    );
+    let scale_x = screenshot_w / window_w;
+    let scale_y = screenshot_h / window_h;
+    let x = (target["x"].as_f64().unwrap_or(0.0) - window_x) * scale_x;
+    let y = (target["y"].as_f64().unwrap_or(0.0) - window_y) * scale_y;
+    let (width, height) = (target_w * scale_x, target_h * scale_y);
+    assert!(
+        x >= 0.0 && x + width <= screenshot_w && y >= 0.0 && y + height <= screenshot_h,
+        "WinUI3 PX target frame ({x:.1}, {y:.1}, {width:.1}, {height:.1}) is outside the capture ({screenshot_w:.1}x{screenshot_h:.1})"
+    );
+    (x, y, width, height)
 }
 
 #[test]
@@ -673,4 +746,104 @@ fn harness_winui3_combo_select() {
             println!("✅ harness_winui3_combo_select: color=orange via UIA Expand + Select");
         },
     );
+}
+
+/// Owner test for SendInput drag delivery into WinUI 3 content. The drag must
+/// reach the XAML pointer stack as a press, intermediate moves, and a
+/// release, so a selectable TextBlock ends with a non-empty selection read
+/// from the app's own state. A drag whose moves are positioned with
+/// SetCursorPos arrives as a press and release with no motion, and selects
+/// nothing. Background delivery is refused before any input with the drag's
+/// own event kind.
+#[test]
+#[ignore]
+fn harness_winui3_text_drag_select() {
+    const TEXT: &str =
+        "SELECTABLE_TEXT_MARKER_v1 alpha bravo charlie delta echo foxtrot golf hotel";
+
+    let case = native_foreground_case(
+        "winui3",
+        "drag_select",
+        Targeting::Px,
+        DriverRoute::WindowsSendInput,
+    );
+    let cell_id = case.cell_id.clone();
+
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
+        let state_path = state_dir.path().join("fixture-state.json");
+        let mut driver = McpDriver::spawn_named(&cell_id)
+            .expect("required source-built Windows driver did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+
+        let pid = launch_winui3_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WinUI3 harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WinUI3")
+            .expect("WinUI3 main window not found");
+        wait_for_winui3_ready(&mut driver, pid, wid);
+        assert_eq!(stable_text(&state_path, "txt-selectable-selection"), "");
+
+        // The default capture carries the screenshot the pixel coordinates
+        // are measured in; an `ax` read of a WinUI3 window has none.
+        let snap = driver.call(
+            "get_window_state",
+            serde_json::json!({"pid": pid as i64, "window_id": wid}),
+        );
+        let bounds = window_bounds(&mut driver, pid, wid);
+        let (x, y, width, height) = pixel_frame(&snap, "txt-selectable", bounds);
+        let drag = |delivery: &str| {
+            serde_json::json!({
+                "pid": pid as i64,
+                "window_id": wid,
+                "from_x": x + width * 0.02,
+                "from_y": y + height / 2.0,
+                "to_x": x + width * 0.98,
+                "to_y": y + height / 2.0,
+                "duration_ms": 500,
+                "steps": 20,
+                "delivery_mode": delivery
+            })
+        };
+
+        let refused = driver.call("drag", drag("background"));
+        assert_eq!(
+            refused.structured()["code"],
+            "background_unavailable",
+            "WinUI3 background drag was not refused: {}",
+            refused.text()
+        );
+        assert_eq!(
+            refused.structured()["event_kind"],
+            "mouse_move",
+            "WinUI3 background drag refusal names the wrong event kind: {}",
+            refused.structured()
+        );
+        assert_eq!(
+            stable_text(&state_path, "txt-selectable-selection"),
+            "",
+            "refused background drag changed the selection"
+        );
+
+        driver.start_behavior_recording();
+        let response = driver.call("drag", drag("foreground"));
+        assert!(
+            !response.is_error(),
+            "WinUI3 foreground drag failed: {}",
+            response.text()
+        );
+
+        let selected = stable_text(&state_path, "txt-selectable-selection");
+        assert!(
+            !selected.is_empty()
+                && TEXT.contains(selected.as_str())
+                && selected.contains("MARKER_v1")
+                && selected.contains("golf"),
+            "WinUI3 TextBlock drag selected {:?}; expected most of {TEXT:?}",
+            ascii_escape(&selected)
+        );
+
+        drop(driver);
+        Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+    });
 }

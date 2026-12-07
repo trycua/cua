@@ -25,10 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassLongPtrW, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, GetWindowLongPtrW, PostMessageW, SetCursorPos, SetWindowPos, WindowFromPoint,
     CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
-    GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
+    GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXDRAG, SM_CXVIRTUALSCREEN, SM_CYDRAG,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
 };
 
 const MK_LBUTTON: u32 = 0x0001;
@@ -1099,9 +1099,14 @@ fn send_drag_synthesized_impl(
             sleep(Duration::from_millis(5));
         }
 
-        // 1. Move + press at the start of the drag.
+        // 1. Move + press at the start of the drag. The pointer is moved by
+        //    the absolute MOUSEEVENTF_MOVE alone, never by SetCursorPos:
+        //    SetCursorPos repositions the cursor outside the pointer input
+        //    stack, so the following SendInput move has no delta and Windows
+        //    drops it. WinUI 3 content reads only that pointer stream
+        //    (WM_POINTERUPDATE), so a SetCursorPos-led drag reaches it as a
+        //    press and a release with no motion in between.
         let (nfx, nfy) = norm(sx_from, sy_from);
-        let _ = SetCursorPos(sx_from, sy_from);
         let prelude = [
             make_input(nfx, nfy, MOUSEEVENTF_MOVE),
             make_input(nfx, nfy, down_flag),
@@ -1118,18 +1123,22 @@ fn send_drag_synthesized_impl(
             );
         }
 
-        // 2. Interpolate the path. SetCursorPos + MOUSEEVENTF_MOVE in lockstep
-        //    so both the visible cursor and the system input queue track the
-        //    same path — WPF's drag-handler watches GetKeyState during each
-        //    move event.
+        // 2. Walk the path with absolute MOUSEEVENTF_MOVE events only. Each
+        //    one moves the visible cursor and goes through the system input
+        //    queue, so WPF's drag handler sees the button held (GetKeyState)
+        //    and WinUI 3 receives a pointer update per step. Do not "correct"
+        //    the cursor with SetCursorPos between steps: SendInput is
+        //    processed asynchronously, and a SetCursorPos that lands first
+        //    turns the queued move into a dropped zero-delta move.
+        let drag_threshold = (
+            GetSystemMetrics(SM_CXDRAG).max(1),
+            GetSystemMetrics(SM_CYDRAG).max(1),
+        );
+        let path = drag_path((sx_from, sy_from), (sx_to, sy_to), steps, drag_threshold);
         let mut moves_ok = true;
         let mut cursor_at = (sx_from, sy_from);
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            let x = sx_from + ((sx_to - sx_from) as f64 * t).round() as i32;
-            let y = sy_from + ((sy_to - sy_from) as f64 * t).round() as i32;
+        for (x, y) in path {
             let (nx, ny) = norm(x, y);
-            let _ = SetCursorPos(x, y);
             cursor_at = (x, y);
             let mv = [make_input(nx, ny, MOUSEEVENTF_MOVE)];
             if SendInput(&mv, std::mem::size_of::<INPUT>() as i32) != 1 {
@@ -1177,6 +1186,47 @@ fn send_drag_synthesized_impl(
     }
 
     Ok(())
+}
+
+/// Screen points a SendInput drag moves through after the button press.
+///
+/// The `steps` evenly spaced points from `from` (exclusive) to `to`
+/// (inclusive) are preceded by one lead point when the first of them is still
+/// inside the system drag rectangle (`threshold` = `SM_CXDRAG`/`SM_CYDRAG`).
+/// The lead point lies on the path just past that rectangle, so the target's
+/// drag recognition starts on the first move rather than partway along the
+/// path. A drag too short to leave the rectangle gets no lead point.
+fn drag_path(
+    from: (i32, i32),
+    to: (i32, i32),
+    steps: usize,
+    threshold: (i32, i32),
+) -> Vec<(i32, i32)> {
+    let steps = steps.max(1);
+    let (dx, dy) = ((to.0 - from.0) as f64, (to.1 - from.1) as f64);
+    let at = |t: f64| {
+        (
+            from.0 + (dx * t).round() as i32,
+            from.1 + (dy * t).round() as i32,
+        )
+    };
+    let outside =
+        |(x, y): (i32, i32)| (x - from.0).abs() > threshold.0 || (y - from.1).abs() > threshold.1;
+    let mut path = Vec::with_capacity(steps + 1);
+    if !outside(at(1.0 / steps as f64)) {
+        // Smallest fraction of the path that leaves the drag rectangle on
+        // either axis.
+        let lead = [(dx, threshold.0), (dy, threshold.1)]
+            .into_iter()
+            .filter(|(delta, _)| *delta != 0.0)
+            .map(|(delta, limit)| (limit + 1) as f64 / delta.abs())
+            .fold(f64::INFINITY, f64::min);
+        if lead < 1.0 {
+            path.push(at(lead));
+        }
+    }
+    path.extend((1..=steps).map(|i| at(i as f64 / steps as f64)));
+    path
 }
 
 /// Standard wheel notch delta. A `mouseData` value of `±WHEEL_DELTA` is one
@@ -1345,6 +1395,43 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
         return None; // timed out / hung target: fail open, post as before
     }
     classify_nc_move_resize_hit(result as isize)
+}
+
+#[cfg(test)]
+mod drag_path_tests {
+    use super::drag_path;
+
+    #[test]
+    fn long_steps_need_no_lead_point() {
+        assert_eq!(
+            drag_path((0, 0), (100, 0), 4, (4, 4)),
+            vec![(25, 0), (50, 0), (75, 0), (100, 0)]
+        );
+    }
+
+    #[test]
+    fn short_first_step_gets_a_lead_point_past_the_drag_rectangle() {
+        let path = drag_path((-200, 10), (-100, 60), 50, (4, 4));
+        assert_eq!(path.len(), 51);
+        assert_eq!(path[0], (-195, 13));
+        assert_eq!(path[1], (-198, 11));
+        assert_eq!(*path.last().unwrap(), (-100, 60));
+        assert!((path[0].0 + 200).abs() > 4 || (path[0].1 - 10).abs() > 4);
+    }
+
+    #[test]
+    fn drags_inside_the_rectangle_get_no_lead_point() {
+        assert_eq!(
+            drag_path((5, 5), (8, 5), 3, (4, 4)),
+            vec![(6, 5), (7, 5), (8, 5)]
+        );
+        assert_eq!(drag_path((5, 5), (5, 5), 2, (4, 4)), vec![(5, 5), (5, 5)]);
+    }
+
+    #[test]
+    fn zero_steps_still_reach_the_end() {
+        assert_eq!(drag_path((0, 0), (0, -30), 0, (4, 4)), vec![(0, -30)]);
+    }
 }
 
 #[cfg(test)]

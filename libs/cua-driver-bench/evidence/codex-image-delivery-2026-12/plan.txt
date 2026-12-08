@@ -1,0 +1,88 @@
+before gpt-5.6-sol MB-10 0
+after gpt-5.6-sol MB-10 0
+before gpt-5.6-terra MB-10 0
+after gpt-5.6-terra MB-10 0
+before gpt-5.6-sol MB-10 1
+after gpt-5.6-sol MB-10 1
+before gpt-5.6-terra MB-10 1
+after gpt-5.6-terra MB-10 1
+before gpt-5.6-sol MB-10 2
+after gpt-5.6-sol MB-10 2
+before gpt-5.6-terra MB-10 2
+after gpt-5.6-terra MB-10 2
+before gpt-5.6-sol MB-10 3
+after gpt-5.6-sol MB-10 3
+before gpt-5.6-terra MB-10 3
+after gpt-5.6-terra MB-10 3
+before gpt-5.6-sol MB-10 4
+after gpt-5.6-sol MB-10 4
+before gpt-5.6-terra MB-10 4
+after gpt-5.6-terra MB-10 4
+before gpt-5.6-sol MB-11 0
+after gpt-5.6-sol MB-11 0
+before gpt-5.6-terra MB-11 0
+after gpt-5.6-terra MB-11 0
+before gpt-5.6-sol MB-11 1
+after gpt-5.6-sol MB-11 1
+before gpt-5.6-terra MB-11 1
+after gpt-5.6-terra MB-11 1
+before gpt-5.6-sol MB-11 2
+after gpt-5.6-sol MB-11 2
+before gpt-5.6-terra MB-11 2
+after gpt-5.6-terra MB-11 2
+before gpt-5.6-sol MB-11 3
+after gpt-5.6-sol MB-11 3
+before gpt-5.6-terra MB-11 3
+after gpt-5.6-terra MB-11 3
+before gpt-5.6-sol MB-11 4
+after gpt-5.6-sol MB-11 4
+before gpt-5.6-terra MB-11 4
+after gpt-5.6-terra MB-11 4
+after gpt-5.6-sol MB-10 0 standard
+after gpt-5.6-terra MB-10 0 standard
+after gpt-5.6-sol MB-10 1 standard
+after gpt-5.6-terra MB-10 1 standard
+after gpt-5.6-sol MB-10 2 standard
+after gpt-5.6-terra MB-10 2 standard
+after gpt-5.6-sol MB-11 0 standard
+after gpt-5.6-terra MB-11 0 standard
+after gpt-5.6-sol MB-11 1 standard
+after gpt-5.6-terra MB-11 1 standard
+after gpt-5.6-sol MB-11 2 standard
+after gpt-5.6-terra MB-11 2 standard
+before gpt-5.6-sol MB-09 0
+after gpt-5.6-sol MB-09 0
+before gpt-5.6-terra MB-09 0
+after gpt-5.6-terra MB-09 0
+before gpt-5.6-sol MB-09 1
+after gpt-5.6-sol MB-09 1
+before gpt-5.6-terra MB-09 1
+after gpt-5.6-terra MB-09 1
+before gpt-5.6-sol MB-09 2
+after gpt-5.6-sol MB-09 2
+before gpt-5.6-terra MB-09 2
+after gpt-5.6-terra MB-09 2
+before gpt-5.6-sol IR-02 0
+after gpt-5.6-sol IR-02 0
+before gpt-5.6-terra IR-02 0
+after gpt-5.6-terra IR-02 0
+before gpt-5.6-sol IR-02 1
+after gpt-5.6-sol IR-02 1
+before gpt-5.6-terra IR-02 1
+after gpt-5.6-terra IR-02 1
+before gpt-5.6-sol IR-02 2
+after gpt-5.6-sol IR-02 2
+before gpt-5.6-terra IR-02 2
+after gpt-5.6-terra IR-02 2
+before gpt-5.6-sol IR-04 0
+after gpt-5.6-sol IR-04 0
+before gpt-5.6-terra IR-04 0
+after gpt-5.6-terra IR-04 0
+before gpt-5.6-sol IR-04 1
+after gpt-5.6-sol IR-04 1
+before gpt-5.6-terra IR-04 1
+after gpt-5.6-terra IR-04 1
+before gpt-5.6-sol IR-04 2
+after gpt-5.6-sol IR-04 2
+before gpt-5.6-terra IR-04 2
+after gpt-5.6-terra IR-04 2

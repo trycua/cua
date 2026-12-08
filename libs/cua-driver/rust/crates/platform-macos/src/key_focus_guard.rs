@@ -95,7 +95,7 @@ fn target_above_front_in(windows: &[crate::windows::WindowInfo], target: i32, fr
 /// window (AppKit orders a popup menu's window group to the front, which
 /// lifts its parent window). The user's app raises its own focused window,
 /// which restores the order without an activation or a key change; the
-/// target's menu stays open. See [`put_front_window_back`].
+/// target's menu stays open. Every raise and activation fallback rechecks the watch.
 pub fn restore_order_now(target: i32, front: i32, watch: &UndoWatch) -> bool {
     // NSWorkspace's frontmost reading can lag inside the daemon; the caller
     // has already checked WindowServer's front process. Each step rechecks
@@ -106,14 +106,6 @@ pub fn restore_order_now(target: i32, front: i32, watch: &UndoWatch) -> bool {
     let raise_watch = watch.clone();
     crate::ax::bindings::raise_focused_window_of_pid_if(front, move || raise_watch.is_armed())
         || (watch.is_armed() && activate_with_all_windows(front))
-}
-
-/// Order the user's window back above a raised target without activating
-/// anything: the user's app raises its own focused window (`AXRaise`). Only
-/// if that fails, re-activate the user's app with all its windows, which is a
-/// request the system may ignore and, when honoured, re-activates the app.
-fn put_front_window_back(front: i32) -> bool {
-    crate::ax::bindings::raise_focused_window_of_pid(front) || activate_with_all_windows(front)
 }
 
 fn activate_with_all_windows(front: i32) -> bool {
@@ -131,11 +123,14 @@ pub fn target_window_above_front(target: i32, front: i32) -> bool {
     target_above_front(target, front)
 }
 
-fn restore_front_if_raised(target: i32, front: i32) -> bool {
-    if crate::apps::frontmost_pid() != Some(front) || !target_above_front(target, front) {
+fn restore_front_if_raised(target: i32, front: i32, watch: &UndoWatch) -> bool {
+    if crate::apps::frontmost_pid() != Some(front)
+        || !target_above_front(target, front)
+        || watch.decide() == Decision::Leave
+    {
         return false;
     }
-    let restored = put_front_window_back(front);
+    let restored = restore_order_now(target, front, watch);
     RESTORED.fetch_add(1, Ordering::Relaxed);
     tracing::debug!(
         target,
@@ -267,8 +262,8 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
                 }
                 if current.order
                     && restores < MAX_RESTORES_PER_WATCH
-                    && current.undo.epoch().is_current()
-                    && restore_front_if_raised(target, current.front)
+                    && current.undo.is_armed()
+                    && restore_front_if_raised(target, current.front, &current.undo)
                 {
                     restores += 1;
                 }
@@ -372,8 +367,8 @@ struct State {
     /// them (see [`target_tap_callback`]).
     target_taps: HashMap<i32, Tap>,
     /// Guarded pid -> (live leases, end of the tail after the last lease,
-    /// epoch when last armed).
-    guarded: HashMap<i32, (usize, Instant, Epoch)>,
+    /// epoch when last armed, foreground-restoration watch).
+    guarded: HashMap<i32, (usize, Instant, Epoch, UndoWatch)>,
     /// End of the window in which target taps drop the driver's own theft
     /// notice (see [`release_target_theft`]).
     lookup_until: Option<Instant>,
@@ -419,12 +414,12 @@ pub struct Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         revert_self_activation(self.pid, self.front, &self.undo);
-        if !self.above_before && self.undo.epoch().is_current() {
-            restore_front_if_raised(self.pid, self.front);
+        if !self.above_before && self.undo.is_armed() {
+            restore_front_if_raised(self.pid, self.front, &self.undo);
         }
         watch_order_after_action(self.pid, self.front, !self.above_before, self.undo.clone());
         let mut st = lock();
-        if let Some((leases, until, _)) = st.guarded.get_mut(&self.pid) {
+        if let Some((leases, until, _, _)) = st.guarded.get_mut(&self.pid) {
             *leases = leases.saturating_sub(1);
             *until = Instant::now() + TAIL;
         }
@@ -460,13 +455,14 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
     {
         let mut st = lock();
         let epoch = undo.epoch();
-        let entry = st
-            .guarded
-            .entry(target_pid)
-            .or_insert((0, Instant::now(), epoch));
+        let entry =
+            st.guarded
+                .entry(target_pid)
+                .or_insert((0, Instant::now(), epoch, undo.clone()));
         entry.0 += 1;
         entry.1 = Instant::now() + TAIL;
         entry.2 = epoch;
+        entry.3 = undo.clone();
     }
     let lease = Lease {
         pid: target_pid,
@@ -498,9 +494,11 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
 fn is_guarded(pid: i32) -> bool {
     let epoch = Epoch::now();
     let st = lock();
-    st.guarded.get(&pid).is_some_and(|&(leases, until, armed)| {
-        guard_applies(leases, until, armed, Instant::now(), epoch)
-    })
+    st.guarded
+        .get(&pid)
+        .is_some_and(|(leases, until, armed, _)| {
+            guard_applies(*leases, *until, *armed, Instant::now(), epoch)
+        })
 }
 
 /// Pure part of [`is_guarded`], for tests.
@@ -598,13 +596,14 @@ extern "C" fn tap_callback(
             // Released earlier, AppKit orders the menu's window group to the
             // front, which raises the target's window over the user's.
             let thief_pid = thief as i32;
+            let undo = lock().guarded.get(&thief_pid).map(|entry| entry.3.clone());
             let spawned = std::thread::Builder::new()
                 .name("cua-key-focus-release".into())
                 .spawn(move || {
                     wait_for_menu_window(thief_pid, MENU_WAIT);
                     let front = lock().tap.as_ref().map(|tap| tap.pid);
-                    if let Some(front) = front {
-                        restore_front_if_raised(thief_pid, front);
+                    if let (Some(front), Some(undo)) = (front, undo) {
+                        restore_front_if_raised(thief_pid, front, &undo);
                     }
                     if release_target_theft() {
                         RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -765,7 +764,7 @@ fn schedule_idle_teardown() {
             let mut st = lock();
             let now = Instant::now();
             st.guarded
-                .retain(|_, (leases, until, _)| *leases > 0 || now < *until);
+                .retain(|_, (leases, until, _, _)| *leases > 0 || now < *until);
             let idle: Vec<i32> = st
                 .target_taps
                 .keys()

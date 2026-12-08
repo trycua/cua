@@ -310,6 +310,29 @@ For focused native development, the maintainer runner also accepts an exact
 AppKit cell in single-cell mode. See [the runner instructions](../tests/runners/macos-lume/README.md#focused-appkit-development).
 This keeps native preflights and evidence checks but does not certify the full matrix.
 
+For focused foreground-restoration development (#9192), use a quiet disposable
+macOS desktop with Accessibility enabled for the test process:
+
+The pass-through activity tap uses the existing Accessibility grant and retains
+only an input generation and receipt time, not text or key codes. If observation
+cannot start, a warning explains that automatic foreground restoration is
+disabled until driver restart; the menu/key-focus protection remains installed.
+An observation gap disarms already-armed watches even if the tap recovers.
+
+```sh
+cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --test focus_activity_native_test -- --ignored --exact native_watch_distinguishes_driver_input_and_retains_delayed_external_input --test-threads=1
+python3 libs/cua-driver/tests/fixtures/apps/macos/focus-switch/run.py
+```
+
+The first test distinguishes own-process and external-process event provenance.
+The AppKit fixture independently records the frontmost app and checks that
+background activation is corrected without external input, while immediate and
+late restoration leave an externally selected app alone. Both use synthetic
+modifier notifications with unchanged flags, not physical mouse clicks or key
+characters. The runner closes its two disposable apps in cleanup. These are
+focused native regressions, not full desktop certification or a measurement of
+the reported macOS 27 HID-counter latency.
+
 Canonical Actions wrapper: manually dispatch
 `.github/workflows/e2e-rust-macos.yml` in `lume` mode at the exact source SHA. It runs the
 logged-in Lume wrapper, including its standalone browser matrix, and emits the certification

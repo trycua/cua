@@ -355,9 +355,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--include-smoke", action="store_true")
     p.add_argument("--json", type=Path, default=None)
     p.add_argument("--md", type=Path, default=None)
+    p.add_argument(
+        "--a22-secondary",
+        action="store_true",
+        help="append the A22 secondary columns (regrouped criteria, dwell filter) as a labelled section after the "
+        "registered report; the registered numbers are not changed",
+    )
     args = p.parse_args(argv)
     report = analyze(load_rows(args.runs, args.include_smoke))
     text = markdown(report)
+    if args.a22_secondary:
+        import a22_secondary  # noqa: PLC0415 (additive tool next to this file)
+
+        results = [r / "results.jsonl" if r.is_dir() else r for r in args.runs]
+        text += "\n" + a22_secondary.markdown_section(a22_secondary.report_harness(results))
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n", "utf-8")
     if args.md:

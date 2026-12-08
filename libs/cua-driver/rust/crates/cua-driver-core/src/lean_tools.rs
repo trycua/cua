@@ -43,7 +43,7 @@ pub const ENV: &str = "CUA_DRIVER_TOOLS";
 /// `press_key`, `hotkey`, `scroll`, `set_value`, `invoke_menu`,
 /// `set_window_frame`), batch (`run_steps`, `run_script`), check
 /// (`verify_state`, `check_permissions`), guidance (`get_guide`) and the
-/// browser entry points. `double_click`, `right_click`, `drag` and
+/// browser entry points. `double_click`, `right_click` and
 /// `move_cursor` stay reachable through `run_steps` (the server instructions
 /// route every action through it).
 pub const CORE_TOOLS: &[&str] = &[
@@ -54,6 +54,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "zoom",
     "get_desktop_state",
     "click",
+    "drag",
     "type_text",
     "press_key",
     "hotkey",

@@ -23,6 +23,7 @@
 
 mod autostart;
 mod broken_pipe;
+mod browser_grant;
 mod bundle;
 mod check_update_tool;
 mod cli;
@@ -129,7 +130,19 @@ fn configure_startup_permission_mode(
     if !grants.is_empty() && mode != cua_driver_core::authorization::PermissionMode::Standard {
         anyhow::bail!("--grant is valid only in standard permission mode");
     }
-    cua_driver_core::authorization::configure_launch_grants(grants).map_err(anyhow::Error::msg)?;
+    // The person's standing answer from `cua-driver browser-grant` / `connect`
+    // is the same launch grant, given once instead of per agent config. It
+    // only applies to a standalone driver in standard mode, and is read from
+    // a private file no tool call can write.
+    let mut grants = grants.to_vec();
+    if mode == cua_driver_core::authorization::PermissionMode::Standard {
+        for grant in browser_grant::standing_launch_grants(cua_driver_core::embedded_mode()) {
+            if !grants.contains(&grant) {
+                grants.push(grant);
+            }
+        }
+    }
+    cua_driver_core::authorization::configure_launch_grants(&grants).map_err(anyhow::Error::msg)?;
     cua_driver_core::authorization::validate_startup_authorization()?;
     if cua_driver_core::authorization::configured_permission_mode()
         .is_ok_and(|mode| mode == cua_driver_core::authorization::PermissionMode::Unrestricted)
@@ -563,6 +576,7 @@ fn dispatch() -> i32 {
             dry_run,
             replace,
             json,
+            browser_grant,
         } => {
             connect::run_connect(
                 &clients,
@@ -570,7 +584,11 @@ fn dispatch() -> i32 {
                 dry_run,
                 replace,
                 json,
+                browser_grant,
             );
+        }
+        cli::Command::BrowserGrant { subcommand, json } => {
+            std::process::exit(browser_grant::run(&subcommand, json));
         }
         cli::Command::Manifest { pretty } => {
             // Surface 8: machine-readable CLI manifest. Read-only — no

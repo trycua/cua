@@ -183,6 +183,17 @@ authentication against other processes running as the same OS user. Use this
 route only on a trusted machine and only when an isolated profile cannot
 satisfy the task.
 
+The person answers this once: `cua-driver connect` (run by the installer) asks
+"Let your coding agents drive your signed-in browser profile?" with yes as the
+default, and `cua-driver browser-grant status|enable|revoke` checks or changes
+the answer. It is stored in a private file only those commands write and is
+applied as `--grant existing-profile` when a standalone driver starts, so no
+agent configuration needs editing. A tool argument or MCP approval cannot grant
+it, and you must not try to: if `browser_prepare` is refused with
+`browser_consent_required` / `launch_grant_required`, tell the person to run
+`cua-driver browser-grant enable` in a terminal (the refusal names it), then
+retry. For one launch you control, use the flag instead:
+
 ```bash
 # Start the runtime with the trusted standard-mode launch grant.
 cua-driver mcp --grant existing-profile

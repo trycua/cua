@@ -53,7 +53,7 @@ What `standard` allows:
 | Driver-owned isolated browser; read page content | Allow |
 | Upload, download, screenshot, record to validated paths | Allow |
 | Terminate a process this runtime launched | Allow (fingerprint rechecked) |
-| Attach to a logged-in Chromium profile | Needs `--grant existing-profile` or host approval |
+| Attach to a logged-in Chromium profile | Needs the one-time answer from `cua-driver connect` / `cua-driver browser-grant enable` (default yes), `--grant existing-profile`, or host approval; a tool call cannot grant it |
 | Terminate a foreign process; raise an OS permission prompt from a tool; legacy page mutations; unknown risky operations | Deny |
 
 Input that would land on a macOS security or consent prompt (an administrator

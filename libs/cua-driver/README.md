@@ -102,7 +102,13 @@ use the matching `CUA_DRIVER_PERMISSION_MODE`,
 `CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED` variables. Choose it before starting
 the daemon; a running daemon must be restarted to change it.
 
-Attaching to an existing logged-in Chromium profile remains explicit:
+Attaching to an existing logged-in Chromium profile remains an explicit
+launch-time boundary, but you answer it once. `cua-driver connect` (which the
+installer runs) asks "Let your coding agents drive your signed-in browser
+profile?" with yes as the default, and non-interactive installs say yes unless
+`--no-browser-grant` or `CUA_DRIVER_BROWSER_GRANT=0` is given. Check or change
+the answer any time with `cua-driver browser-grant status|enable|revoke`. The
+flag form still works for a driver you launch yourself:
 
 ```bash
 cua-driver mcp --grant existing-profile

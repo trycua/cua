@@ -398,9 +398,18 @@ fn standard_mode_refuses_existing_profile_without_a_launch_grant() {
             .is_some_and(|message| {
                 message.contains("--grant existing-profile")
                     && message.contains("embedding authorization host")
+                    && message.contains("cua-driver browser-grant enable")
             }),
         "unexpected refusal: {}",
         response.structured()
+    );
+    assert_eq!(
+        response.structured()["refusal"]["detail"]["reason"],
+        "launch_grant_required"
+    );
+    assert_eq!(
+        response.structured()["refusal"]["detail"]["fix_command"],
+        "cua-driver browser-grant enable"
     );
 }
 
@@ -556,4 +565,175 @@ fn assert_manifest_narrows(driver: &mut CliDriver) {
         "unexpected undeclared refusal: {}",
         undeclared.text()
     );
+}
+
+// --- Standing browser grant (`cua-driver browser-grant`, `cua-driver connect`) ---
+
+use cua_driver_testkit::IsolatedStateRoot;
+
+fn state_env(root: &IsolatedStateRoot) -> Vec<(String, String)> {
+    root.env()
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.display().to_string()))
+        .collect()
+}
+
+fn run_browser_grant(root: &IsolatedStateRoot, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cua-driver"));
+    command
+        .arg("browser-grant")
+        .args(args)
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
+        .envs(root.env());
+    command.output().expect("run cua-driver browser-grant")
+}
+
+fn attach_with(root: &IsolatedStateRoot, extra_args: serde_json::Value) -> serde_json::Value {
+    let pairs = state_env(root);
+    let env: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut driver = CliDriver::with_daemon_env(&env);
+    assert!(driver.available(), "test daemon failed to start");
+    let mut args = serde_json::json!({
+        "pid": i64::MAX,
+        "window_id": 7,
+        "session": "standing-grant",
+        "strategy": { "kind": "existing_profile" }
+    });
+    for (key, value) in extra_args.as_object().into_iter().flatten() {
+        args[key] = value.clone();
+    }
+    driver.call("browser_prepare", args).structured().clone()
+}
+
+#[test]
+fn standing_browser_grant_applies_the_launch_grant_to_a_new_driver() {
+    let root = IsolatedStateRoot::new().expect("isolated state root");
+    let enabled = run_browser_grant(&root, &["enable"]);
+    assert!(enabled.status.success(), "{enabled:?}");
+    assert!(String::from_utf8_lossy(&enabled.stdout).contains("cua-driver browser-grant revoke"));
+    let response = attach_with(&root, serde_json::json!({}));
+    assert_eq!(response["status"], "refused");
+    assert_ne!(
+        response["refusal"]["code"], "browser_consent_required",
+        "the standing grant did not reach the new driver: {response}"
+    );
+}
+
+#[test]
+fn revoked_or_never_enabled_browser_grant_refuses_with_the_exact_fix() {
+    let root = IsolatedStateRoot::new().expect("isolated state root");
+    let never = attach_with(&root, serde_json::json!({}));
+    assert_eq!(never["refusal"]["code"], "browser_consent_required");
+    assert_eq!(
+        never["refusal"]["detail"]["fix_command"],
+        "cua-driver browser-grant enable"
+    );
+
+    assert!(run_browser_grant(&root, &["enable"]).status.success());
+    assert!(run_browser_grant(&root, &["revoke"]).status.success());
+    let revoked = attach_with(&root, serde_json::json!({}));
+    assert_eq!(revoked["refusal"]["code"], "browser_consent_required");
+    assert_eq!(
+        revoked["refusal"]["detail"]["reason"],
+        "launch_grant_required"
+    );
+    let status = run_browser_grant(&root, &["status", "--json"]);
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status JSON");
+    assert_eq!(status["existing_profile"], "off");
+}
+
+#[test]
+fn a_tool_argument_cannot_grant_existing_profile_access() {
+    let root = IsolatedStateRoot::new().expect("isolated state root");
+    let response = attach_with(
+        &root,
+        serde_json::json!({
+            "grant": "existing-profile",
+            "launch_grant": "existing-profile",
+            "browser_grant": true,
+            "approved": true
+        }),
+    );
+    assert_eq!(response["status"], "refused");
+    assert_eq!(
+        response["refusal"]["code"], "browser_consent_required",
+        "{response}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_untrusted_browser_grant_record_is_ignored() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = IsolatedStateRoot::new().expect("isolated state root");
+    assert!(run_browser_grant(&root, &["enable"]).status.success());
+    let status = run_browser_grant(&root, &["status", "--json"]);
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status JSON");
+    let record = std::path::PathBuf::from(status["record"].as_str().expect("record path"));
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let response = attach_with(&root, serde_json::json!({}));
+    assert_eq!(
+        response["refusal"]["code"], "browser_consent_required",
+        "{response}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_asks_once_and_defaults_to_yes_without_a_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = IsolatedStateRoot::new().expect("isolated state root");
+    let bin = tempfile::tempdir().expect("fake agent bin");
+    let claude = bin.path().join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let connect = |args: &[&str], env: &[(&str, &str)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cua-driver"));
+        command
+            .arg("connect")
+            .args(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .env("CI", "1")
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
+            .stdin(std::process::Stdio::null())
+            .envs(root.env())
+            .envs(env.iter().copied());
+        command.output().expect("run cua-driver connect")
+    };
+    let status = || {
+        let out = run_browser_grant(&root, &["status", "--json"]);
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("status JSON")
+            ["existing_profile"]
+            .clone()
+    };
+    assert_eq!(status(), "off");
+
+    // Opt-out by flag and by environment: nothing is recorded.
+    let out = connect(&["--client", "claude", "--no-browser-grant"], &[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(status(), "off");
+    let out = connect(
+        &["--client", "claude"],
+        &[("CUA_DRIVER_BROWSER_GRANT", "0")],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(status(), "off");
+
+    // Default: yes, with a note saying what was enabled and how to revoke.
+    let out = connect(&["--client", "claude"], &[]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Browser access is ON") && text.contains("browser-grant revoke"),
+        "{text}"
+    );
+    assert_eq!(status(), "on");
+
+    // An explicit opt-out later withdraws it.
+    let out = connect(&["--client", "claude", "--no-browser-grant"], &[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(status(), "off");
 }

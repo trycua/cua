@@ -1725,17 +1725,26 @@ impl BrowserEngine {
         } else if self.approval_broker.provider_id().is_some() {
             ConsentPath::Protected
         } else {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserConsentRequired,
-                "existing-profile attachment in standard mode requires --grant existing-profile or an embedding authorization host; bounded mode requires a matching manifest. The running driver was started without the grant, and a grant cannot be added to it: the person who owns this computer can stop it (cua-driver stop) and start it again with the grant, for example by adding --grant existing-profile to the cua-driver mcp command in the MCP client configuration",
-            )
-            .with_detail(serde_json::json!({
+            let standalone = !crate::embedded_mode();
+            let message = if standalone {
+                "existing-profile attachment in standard mode requires --grant existing-profile or an embedding authorization host; bounded mode requires a matching manifest. This running driver was started without the grant, and no tool call or MCP approval can add it: the person who owns this computer runs `cua-driver browser-grant enable` in a terminal (it restarts the driver, and the agent's next call starts it with the grant), or adds --grant existing-profile to the cua-driver mcp command. `cua-driver browser-grant status` shows the current answer"
+            } else {
+                "existing-profile attachment in standard mode requires --grant existing-profile or an embedding authorization host; bounded mode requires a matching manifest. The running driver was started without the grant, and a grant cannot be added to it"
+            };
+            let mut detail = serde_json::json!({
                 "reason": "launch_grant_required",
                 "launch_grant": "existing-profile",
                 "permission_mode": mode.as_str(),
                 "authorization_required": true,
                 "authorization_host": self.approval_broker.provider_id(),
-            })));
+            });
+            if standalone {
+                detail["fix_command"] = serde_json::json!("cua-driver browser-grant enable");
+            }
+            return Err(
+                BrowserRefusal::new(BrowserRefusalCode::BrowserConsentRequired, message)
+                    .with_detail(detail),
+            );
         };
         if request.profile.is_some() || request.allow_launch {
             return Err(BrowserRefusal::new(

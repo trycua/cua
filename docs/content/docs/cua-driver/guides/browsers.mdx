@@ -163,8 +163,28 @@ signed-out profile. The browser's own remote-debugging switch, which
 <Callout type="warn">
   Attachment is an explicit boundary. It needs `--grant existing-profile` at launch (standard),
   a manifest entry `kind: existing_profile` (bounded), an embedding host's authorization callback,
-  or unrestricted mode. A tool argument or MCP approval cannot grant it.
+  or unrestricted mode. A tool argument or MCP approval cannot grant it, so an agent cannot
+  grant itself access.
 </Callout>
+
+You answer this once, when you connect your agents. `cua-driver connect`, which the installer
+runs, asks "Let your coding agents drive your signed-in browser profile?". Enter accepts: the
+default is yes, and an install with no terminal says yes unless you pass `--no-browser-grant` or
+set `CUA_DRIVER_BROWSER_GRANT=0`. The answer is stored in a private file in the driver's state
+folder and applied as `--grant existing-profile` each time a standalone driver starts in
+standard mode, so no agent's MCP configuration needs editing and it covers every agent that
+uses the driver. Only `cua-driver connect` and `cua-driver browser-grant` write it, and a tool
+call cannot.
+
+```bash test="cli-shape" id="cua-driver-browser-grant"
+cua-driver browser-grant status    # on or off
+cua-driver browser-grant revoke    # agents can no longer attach; stops the running driver
+cua-driver browser-grant enable    # turn it back on; stops the running driver
+```
+
+A driver started without the grant (for example an older install, or after `revoke`) refuses
+`browser_prepare` with `browser_consent_required` and the reason `launch_grant_required`. The
+refusal names the fix, `cua-driver browser-grant enable`, which you run in a terminal.
 
 A bounded manifest for this (on Windows and Linux, use Chrome's absolute
 `executable` path instead of `bundle_id`):
@@ -204,7 +224,7 @@ cua-driver serve \
   --approve-capability-manifest
 ```
 
-For a standalone standard-mode launch instead, use
+To give the grant for one launch instead of answering once, use
 `cua-driver mcp --grant existing-profile` or
 `cua-driver serve --grant existing-profile`. On macOS with the
 [LaunchAgent](/cua-driver/guides/operate#keep-it-running) installed, `mcp`
@@ -255,7 +275,7 @@ Disk Access in System Settings, then restart the daemon. A runtime started with
 | Code | Meaning |
 | --- | --- |
 | `browser_requires_setup` | No approved endpoint: call `browser_prepare`. |
-| `browser_consent_required` | Existing profile without a grant, host approval, or matching manifest. |
+| `browser_consent_required` | Existing profile without a grant, host approval, or matching manifest. With `detail.reason: launch_grant_required`, the person runs `cua-driver browser-grant enable` (`detail.fix_command`); the agent cannot. |
 | `browser_consent_revoked` | The host denied, or the browser's prompt was dismissed. |
 | `browser_ref_stale`, `browser_binding_stale` | Snapshot or bind again. |
 | `browser_wrong_target_refused`, `browser_endpoint_owner_mismatch` | Window, prompt, or endpoint identity is not exact. |

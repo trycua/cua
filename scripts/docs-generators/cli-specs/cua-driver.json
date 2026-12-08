@@ -908,6 +908,10 @@
     {
      "command": "cua-driver connect --replace",
      "description": "Switch agents that use another Cua Driver to this one"
+    },
+    {
+     "command": "cua-driver connect --no-browser-grant",
+     "description": "Connect without letting agents drive your signed-in browser profile"
     }
    ],
    "flags": [
@@ -921,6 +925,18 @@
      "default_value": false,
      "help": "Switch an agent that uses another Cua Driver, such as the one inside Cua Spaces, to this one.",
      "name": "replace",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Turn on browser access for connected agents without asking.",
+     "name": "browser-grant",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Leave browser access off. Same as CUA_DRIVER_BROWSER_GRANT=0.",
+     "name": "no-browser-grant",
      "short_name": null
     },
     {
@@ -942,6 +958,81 @@
     }
    ],
    "subcommands": []
+  },
+  {
+   "abstract": "Show, enable or revoke browser access for connected agents.",
+   "arguments": [],
+   "discussion": "Attaching to a signed-in Chrome, Edge or Brave profile is a launch-time boundary: no tool argument or MCP approval can grant it. `cua-driver connect` asks once (Enter accepts; the default is yes, and a non-interactive install grants unless --no-browser-grant or CUA_DRIVER_BROWSER_GRANT=0 is given). The answer is stored in a private file in the driver's state directory and applied as `--grant existing-profile` whenever a standalone driver starts in standard mode, so no agent configuration needs editing. enable and revoke stop the running driver so the change applies at its next start.",
+   "examples": [
+    {
+     "command": "cua-driver browser-grant status",
+     "description": "Show whether agents may attach to your signed-in browser profile"
+    }
+   ],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit machine-readable status.",
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "name": "browser-grant",
+   "options": [],
+   "subcommands": [
+    {
+     "abstract": "Show whether browser access is on.",
+     "arguments": [],
+     "discussion": "",
+     "examples": [
+      {
+       "command": "cua-driver browser-grant status --json",
+       "description": "Show the answer as JSON"
+      }
+     ],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit JSON.",
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "name": "status",
+     "options": [],
+     "subcommands": []
+    },
+    {
+     "abstract": "Let connected agents attach to your signed-in browser profile.",
+     "arguments": [],
+     "discussion": "",
+     "examples": [
+      {
+       "command": "cua-driver browser-grant enable",
+       "description": "Let connected agents attach to your signed-in browser profile"
+      }
+     ],
+     "flags": [],
+     "name": "enable",
+     "options": [],
+     "subcommands": []
+    },
+    {
+     "abstract": "Stop connected agents from attaching to your signed-in browser profile.",
+     "arguments": [],
+     "discussion": "",
+     "examples": [
+      {
+       "command": "cua-driver browser-grant revoke",
+       "description": "Stop connected agents attaching to your signed-in browser profile"
+      }
+     ],
+     "flags": [],
+     "name": "revoke",
+     "options": [],
+     "subcommands": []
+    }
+   ]
   },
   {
    "abstract": "Print client-specific connection guidance (MCP config where supported) and install the skill pack for that agent.",

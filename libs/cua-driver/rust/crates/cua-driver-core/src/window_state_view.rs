@@ -983,7 +983,7 @@ fn parse_rows(md: &str) -> Vec<Row> {
                 indent,
                 index,
                 identity: identity_of(indent, after),
-                key: after.to_owned(),
+                key: strip_bounds(after).to_owned(),
                 text: rest.to_owned(),
             });
         } else if let Some(last) = rows.last_mut() {
@@ -991,13 +991,37 @@ fn parse_rows(md: &str) -> Vec<Row> {
                 // Continuation of a multi-line row (an action name with a
                 // newline in it).
                 last.key.push('\n');
-                last.key.push_str(line);
+                last.key.push_str(strip_bounds(line));
                 last.text.push('\n');
                 last.text.push_str(line);
             }
         }
     }
     rows
+}
+
+/// Drop a trailing ` @(cx,cy) WxH` row-bounds suffix (the Linux text tree
+/// appends the element's centre and size). Geometry shifts on a scroll, a move
+/// or a relayout without the row's content changing, so the diff compares
+/// rows without it; the rendered row text keeps it.
+fn strip_bounds(s: &str) -> &str {
+    let Some(at) = s.rfind(" @(") else { return s };
+    let tail = &s[at + 3..];
+    let ok = (|| {
+        let (cx, rest) = tail.split_once(',')?;
+        let (cy, rest) = rest.split_once(") ")?;
+        let (w, h) = rest.split_once('x')?;
+        let num = |t: &str| {
+            let t = t.strip_prefix('-').unwrap_or(t);
+            !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+        };
+        Some(num(cx) && num(cy) && num(w) && num(h))
+    })();
+    if ok == Some(true) {
+        &s[..at]
+    } else {
+        s
+    }
 }
 
 fn identity_of(indent: usize, after_index: &str) -> String {
@@ -1308,6 +1332,47 @@ mod tests {
         let report = diff_markdown(OLD, &new).unwrap();
         assert_eq!(report.changed.len(), 1);
         assert_eq!(report.changed[0].index, None);
+    }
+
+    #[test]
+    fn row_bounds_moving_is_not_a_change() {
+        // The Linux text tree ends rows with ` @(cx,cy) WxH`; a scroll or
+        // relayout shifts every one without any row's content changing.
+        let at = |dy: i64, count: &str| {
+            let mut md = String::from("- [0] frame \"W\" @(300,200) 600x400\n");
+            for i in 1..=15 {
+                md.push_str(&format!(
+                    "  - [{i}] push button \"B{i}\" [actions=[click]] @(100,{}) 80x20\n",
+                    40 + i * 21 + dy
+                ));
+            }
+            md.push_str(&format!(
+                "  - label = \"Count: {count}\" @(210,{}) 404x17\n",
+                20 + dy
+            ));
+            md
+        };
+        let old = at(0, "1");
+        let moved = at(-63, "1");
+        assert!(diff_markdown(&old, &moved).unwrap().is_empty());
+        let report = diff_markdown(&old, &at(-63, "2")).unwrap();
+        assert_eq!(
+            (
+                report.added.len(),
+                report.changed.len(),
+                report.removed.len()
+            ),
+            (0, 1, 0)
+        );
+        assert!(report
+            .render("sA", Some("sB"), None)
+            .contains("~ label = \"Count: 2\" @(210,"));
+        // Small enough that `since` returns the diff, not `too_much_changed`.
+        let new = at(-63, "2");
+        assert!(report.render_len() * 100 <= new.len() * DIFF_MAX_PERCENT_OF_FULL);
+        // Only a whole trailing suffix is dropped.
+        assert_eq!(strip_bounds("a \"x @(1,2) 3x4\" y"), "a \"x @(1,2) 3x4\" y");
+        assert_eq!(strip_bounds("a @(-1,2) 3x4"), "a");
     }
 
     #[test]

@@ -900,6 +900,16 @@ impl Tool for GetWindowStateTool {
                 if let Some(name) = app_name.as_deref().filter(|n| !n.is_empty()) {
                     structured["app_name"] = json!(name);
                 }
+                // Dialogs this window owns are their own window_ids, but their
+                // elements are in this window's tree: name them so a caller
+                // can use either id with this snapshot's element_tokens.
+                let owned: Vec<_> = crate::win32::owned_windows(hwnd)
+                    .into_iter()
+                    .map(|(window_id, title)| json!({ "window_id": window_id, "title": title }))
+                    .collect();
+                if !owned.is_empty() {
+                    structured["owned_windows"] = json!(owned);
+                }
                 cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
 
                 cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(

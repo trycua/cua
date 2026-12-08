@@ -1013,27 +1013,34 @@ async fn background_keyboard_policy(
     let lease = super::acquire_background_mutation(pid).await;
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
-    let facts = match tokio::task::spawn_blocking(move || {
+    let target = ExactWindowTarget { pid, window_id };
+    // The exact window is made key for the key post (see
+    // `super::post_keys_to_window`), so a sibling window is not ambiguous.
+    let action = super::window_keyboard_action(BackgroundAction::InsertText);
+    let (facts, decision) = match tokio::task::spawn_blocking(move || {
         let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
-        crate::ax::exact_target::gather_background_facts(pid, window_id, element_ptr)
+        let mut source = super::LiveFactSource::new(pid, window_id, element_ptr);
+        let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
+            &mut source,
+            cua_driver_core::background_retry::RetryPolicy::DEFAULT,
+            |facts| {
+                if locked_input {
+                    decide_background_input_under_lock(target, facts, action)
+                } else {
+                    decide_background_input(target, facts, action)
+                }
+            },
+        );
+        (facts, decision)
     })
     .await
     {
-        Ok(facts) => facts,
+        Ok(gathered) => gathered,
         Err(error) => {
             return Err(ToolResult::error(format!(
                 "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
             )));
         }
-    };
-    let target = ExactWindowTarget { pid, window_id };
-    // The exact window is made key for the key post (see
-    // `super::post_keys_to_window`), so a sibling window is not ambiguous.
-    let action = super::window_keyboard_action(BackgroundAction::InsertText);
-    let decision = if locked_input {
-        decide_background_input_under_lock(target, &facts, action)
-    } else {
-        decide_background_input(target, &facts, action)
     };
     match decision {
         BackgroundInputDecision::Execute { .. } => Ok((

@@ -539,19 +539,31 @@ async fn decide_background_window_action(
     };
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
-    let (facts, menu_open) = match tokio::task::spawn_blocking(move || {
+    let target = ExactWindowTarget { pid, window_id };
+    let (facts, decision) = match tokio::task::spawn_blocking(move || {
         let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
-        let facts = crate::ax::exact_target::gather_background_facts(pid, window_id, element_ptr);
-        // An unproven item of a Catalyst-style menu: is a menu of the app
-        // still on screen (so a refusal does not leave it open silently)?
-        let menu_open = facts.element == ElementAncestry::Unproven
-            && element_ptr.is_some_and(|ptr| unsafe {
-                crate::ax::exact_target::in_parentless_menu(
-                    ptr as crate::ax::bindings::AXUIElementRef,
-                )
-            })
-            && crate::windows::menu_window_ids(pid).is_some_and(|ids| !ids.is_empty());
-        (facts, menu_open)
+        let mut source = LiveFactSource::new(pid, window_id, element_ptr);
+        let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
+            &mut source,
+            cua_driver_core::background_retry::RetryPolicy::DEFAULT,
+            |facts| {
+                if locked_input && facts.screen_locked {
+                    return decide_background_input_under_lock(target, facts, action);
+                }
+                // An unproven item of a Catalyst-style menu: is a menu of the
+                // app still on screen (so a refusal does not leave it open
+                // silently)?
+                let menu_open = facts.element == ElementAncestry::Unproven
+                    && element_ptr.is_some_and(|ptr| unsafe {
+                        crate::ax::exact_target::in_parentless_menu(
+                            ptr as crate::ax::bindings::AXUIElementRef,
+                        )
+                    })
+                    && crate::windows::menu_window_ids(pid).is_some_and(|ids| !ids.is_empty());
+                decide_with_open_menu(target, facts, action, menu_open)
+            },
+        );
+        (facts, decision)
     })
     .await
     {
@@ -562,18 +574,46 @@ async fn decide_background_window_action(
             )));
         }
     };
-    let target = ExactWindowTarget { pid, window_id };
     let under_lock = locked_input && facts.screen_locked;
-    let decision = if under_lock {
-        decide_background_input_under_lock(target, &facts, action)
-    } else {
-        decide_with_open_menu(target, &facts, action, menu_open)
-    };
     match decision {
         BackgroundInputDecision::Execute { .. } => Ok(under_lock),
         BackgroundInputDecision::Refuse(refusal) => {
             Err(background_refusal_result(pid, window_id, &refusal))
         }
+    }
+}
+
+/// Live fact source for the shared bounded retry
+/// ([`cua_driver_core::background_retry`]): gathers from the real window
+/// server and accessibility tree, and waits on the real clock. Blocking; call
+/// it from a blocking context with the addressed element (if any) retained.
+pub(crate) struct LiveFactSource {
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    started: std::time::Instant,
+}
+
+impl LiveFactSource {
+    pub(crate) fn new(pid: i32, window_id: u32, element_ptr: Option<usize>) -> Self {
+        Self {
+            pid,
+            window_id,
+            element_ptr,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl cua_driver_core::background_retry::FactSource for LiveFactSource {
+    fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
+        crate::ax::exact_target::gather_background_facts(self.pid, self.window_id, self.element_ptr)
+    }
+    fn elapsed(&mut self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+    fn pause(&mut self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
     }
 }
 

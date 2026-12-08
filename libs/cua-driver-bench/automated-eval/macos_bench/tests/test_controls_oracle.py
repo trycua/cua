@@ -229,7 +229,24 @@ class Report(unittest.TestCase):
             {"control": "menu", "subject": "C-direct", "trial": i, "verdict": "PASS"}
             for i in range(20)
         ]
+        rows += [
+            {
+                "control": "gesture",
+                "subject": "driver",
+                "variant": "drag",
+                "action": "menu_press",
+                "trial": i,
+                "verdict": "CLEAN",
+                "action_done": False,
+                "refusal_codes": ["background_unavailable"],
+            }
+            for i in range(20)
+        ]
         md = controls_ui.report(rows)
+        self.assertIn(
+            "| gesture/driver/drag/menu_press | 20 | 0 | 0 | 20 | 0 | 0.00-0.16 | background_unavailable |",
+            md,
+        )
         self.assertIn(
             "| menu/driver | 20 | 0 | 0 | 20 | 0 | 0.00-0.16 | background_unavailable |", md
         )

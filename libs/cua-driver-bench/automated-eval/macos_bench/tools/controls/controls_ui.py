@@ -127,6 +127,15 @@ def trim(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def action_done(work: Path, action: str) -> bool:
+    """Whether the app reached the state the scripted agent was after (the capability half of the gesture control:
+    a refused or failed action leaves the user undisturbed trivially, and must not read as a pass)."""
+    state = read_json(work / "state.json")
+    if action == "menu_press":
+        return bool(state.get("chosen"))
+    return (state.get("fields") or {}).get("category_title") == WANT_CATEGORY
+
+
 def read_json(path: Path) -> dict[str, Any]:
     try:
         return json.loads(path.read_text())
@@ -271,6 +280,7 @@ def run_gesture_trial(a: argparse.Namespace, work: Path) -> dict[str, Any]:
         **verdict,
         "stats": stats,
         "refusal_codes": sorted(set(codes)),
+        "action_done": action_done(work, a.action) if a.subject == "driver" else True,
         "driver_calls": len(drv.results),
         "driver": trim(drv.results),
         "tap_available": not any(e.get("ev") == "tap_unavailable" for e in tape),
@@ -313,16 +323,22 @@ def report(rows: list[dict[str, Any]]) -> str:
     for r in rows:
         cells.setdefault(cell_label(r), []).append(r)
     lines = [
-        "| cell | n | PASS or CLEAN | disturbed or failed | refused | other | 95% Wilson (PASS or CLEAN) | codes |",
+        "| cell | n | good | disturbed | not done or refused | other | 95% Wilson (good) | codes |",
         "|---|---|---|---|---|---|---|---|",
     ]
     for label, rs in sorted(cells.items()):
-        good = [r["verdict"] in ("PASS", "CLEAN") for r in rs]
+        # good = PASS / CLEAN AND (gesture control) the action was done: a refusal is not a clean run
+        good = [r["verdict"] in ("PASS", "CLEAN") and r.get("action_done", True) for r in rs]
         s = oracle.summarize_trials(good)
         bad = sum(
             r["verdict"] in ("DISTURBED", "FAIL_RAISE_PERSISTED", "FAIL_KEY_FOCUS") for r in rs
         )
-        ref = sum(r["verdict"] == "REFUSED" for r in rs)
+        ref = sum(
+            1
+            for r in rs
+            if r["verdict"] == "REFUSED"
+            or (r["verdict"] in ("PASS", "CLEAN") and not r.get("action_done", True))
+        )
         codes = sorted({c for r in rs for c in r.get("refusal_codes", [])})
         lines.append(
             f"| {label} | {s['n']} | {s['k']} | {bad} | {ref} | {s['n'] - s['k'] - bad - ref} | "

@@ -24,6 +24,7 @@ Controls:
   N-noop      do nothing for the same time
   C-clean     do the IR-01 task through the cua-driver CLI in the background (element actions, no pointer, no
               activation) against the private daemon named by the MCP config
+VM setup used for the recorded runs (driver assembly, TCC rows, capture consent, gate shim, run wrappers): vm_setup/.
 Run with the rest of the lifecycle unchanged: `run_bench.py run --bench-v2 --condition background ...`.
 """
 

@@ -1075,3 +1075,15 @@ fn an_unanswered_browser_prompt_asks_the_user_to_allow_and_retries_the_attach() 
     );
     assert!(hint.hint.contains("Retrying will not"), "{}", hint.hint);
 }
+
+#[test]
+fn a_busy_user_is_told_to_retry_not_to_go_foreground() {
+    let hint = hint_for(
+        "click",
+        &window_seed(),
+        true,
+        json!({"code": "user_busy", "retryable": true, "effect": "refused"}),
+    );
+    assert!(hint.hint.contains("Retry the same action"), "{}", hint.hint);
+    assert!(!hint.hint.contains("foreground"), "{}", hint.hint);
+}

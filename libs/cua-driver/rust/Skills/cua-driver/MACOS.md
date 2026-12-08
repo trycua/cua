@@ -633,6 +633,16 @@ window that another app's window covers:
   current value. `click` and `right_click` on the popup, and `press_key`
   of up, down, space or return on it, would open the menu and are refused
   the same way.
+- A menu button (a SwiftUI `Menu`, `AXMenuButton`): it has no `set_value`
+  route, since its items exist only in the open menu, so `click` presses
+  it and the menu opens. The window rises over the user's for a frame
+  before Cua Driver puts it back, which must not interrupt the user. So
+  the press first waits until the user has not touched the mouse or
+  keyboard for 1 s (a held mouse button counts as busy), for at most
+  5 s. If they are still busy then, nothing is sent and the call returns
+  `user_busy`, which is temporary: retry the same action in a few
+  seconds. This is macOS only; Windows and Linux background actions do
+  not raise windows.
 - A context menu (an element that lists `show_menu`): `right_click`, or
   `click` with `button:"right"`, is refused with `background_unavailable`,
   reason `context_menu_would_raise_window`. Run the same command from the

@@ -188,6 +188,39 @@ const USER_SWITCH_WINDOW_S: f64 = 1.0;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+}
+
+/// The event types that mean the user is working the mouse or keyboard:
+/// button down and up (left, right, other), drags, key down and up, modifier
+/// changes and scrolling. Plain pointer motion is left out: it never stops
+/// while a hand rests on the trackpad, and it interrupts nothing.
+const USER_INPUT_EVENTS: [u32; 13] = [1, 2, 3, 4, 6, 7, 10, 11, 12, 22, 25, 26, 27];
+
+/// What the user is doing with the real hardware right now, for
+/// [`cua_driver_core::user_activity`]: whether a mouse button is down, and how
+/// long ago the last button, key, modifier or scroll event was.
+///
+/// Both readings come from the HID system state, which counts only events
+/// that entered through the HID layer (the hardware). Events the driver posts
+/// straight to a process (`SLEventPostToPid`, the route of every background
+/// action) never enter it, so they are not mistaken for the user. A driver
+/// action that posts at the HID tap (foreground delivery, a desktop-scope
+/// click) is visible here; that errs toward waiting, never toward flashing.
+pub fn user_activity() -> cua_driver_core::user_activity::Activity {
+    const HID_SYSTEM_STATE: i32 = 1;
+    let button_held =
+        (0..3).any(|button| unsafe { CGEventSourceButtonState(HID_SYSTEM_STATE, button) });
+    let since_last_input = USER_INPUT_EVENTS
+        .into_iter()
+        .map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, kind) })
+        .filter(|since| since.is_finite() && *since >= 0.0)
+        .min_by(f64::total_cmp)
+        .map(std::time::Duration::from_secs_f64);
+    cua_driver_core::user_activity::Activity {
+        button_held,
+        since_last_input,
+    }
 }
 
 /// Whether the user pressed a mouse button or a modifier key on the real

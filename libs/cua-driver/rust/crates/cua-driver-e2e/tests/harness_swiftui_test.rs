@@ -28,7 +28,7 @@ use std::time::Duration;
 use cua_driver_testkit::ax::{element_index_by_id, has_id, looks_empty};
 use cua_driver_testkit::e2e::{
     execute_case, native_background_case, native_foreground_case, native_readonly_case,
-    recording_evidence, DriverRoute, Evidence, Observation, OracleKind, Targeting,
+    recording_evidence, DriverRoute, Evidence, Observation, OracleKind, RefusalCode, Targeting,
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
@@ -388,52 +388,139 @@ fn harness_swiftui_set_value_background() {
     );
 }
 
-/// #6082: a background press on a SwiftUI `Menu` (AXMenuButton) returns once
-/// its menu is in the AX tree, so a snapshot taken right after it finds the
-/// items without a caller-side sleep.
+/// A background press on a SwiftUI `Menu` (AXMenuButton) while the foreground
+/// sentinel covers the fixture. Opening the menu of an app that is not
+/// frontmost makes WindowServer order the menu's window group above the
+/// user's window for a frame or two before the key-focus guard puts it back
+/// (the z-order oracle samples the window order during the action and caught
+/// it). So the press is refused before anything is sent, like a popup button's,
+/// and the menu stays closed. The route it names is owned by
+/// `harness_swiftui_menu_button_after_bring_to_front`.
 #[test]
 #[ignore]
 fn harness_swiftui_menu_button_background() {
-    run_background_case(
+    let case = native_background_case(
+        "swiftui",
         "menu_open",
+        Targeting::Ax,
         DriverRoute::MacosAxAction,
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            assert!(
-                !pre.tree_text().contains("New Item"),
-                "menu item present before the menu opened"
-            );
-            let index = element_index_by_id(pre.tree_text(), "menu-create")
-                .expect("menu-create element_index not found");
-            let response = driver.call(
-                "click",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": pre.element_token(index),
-                    "action": "press",
-                    "delivery_mode": "background"
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "SwiftUI menu button press failed: {}",
-                response.text()
-            );
-            assert_eq!(
-                response.structured()["effect"],
-                "confirmed",
-                "menu press did not observe its menu: {}",
-                response.text()
-            );
-            assert!(
-                snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("New Item"),
-                "SwiftUI menu items absent from the snapshot taken right after the press"
-            );
-        },
-    );
+    )
+    .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
+    run_case(case, |pid, wid, driver| {
+        let (refused, passed) = run_with_background_oracles(
+            driver,
+            TargetWindow {
+                pid,
+                native_id: wid,
+            },
+            |driver| {
+                let pre = snapshot_elements(driver, pid, wid);
+                assert!(
+                    !pre.tree_text().contains("New Item"),
+                    "menu item present before the menu opened"
+                );
+                let index = element_index_by_id(pre.tree_text(), "menu-create")
+                    .expect("menu-create element_index not found");
+                let refused = driver.call(
+                    "click",
+                    serde_json::json!({
+                        "pid": pid as i64,
+                        "window_id": wid,
+                        "element_token": pre.element_token(index),
+                        "action": "press",
+                        "delivery_mode": "background"
+                    }),
+                );
+                assert!(
+                    !snapshot_elements(driver, pid, wid)
+                        .tree_text()
+                        .contains("New Item"),
+                    "a refused menu press opened the menu: {}",
+                    refused.raw
+                );
+                refused
+            },
+        )
+        .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+        assert!(
+            refused.is_error(),
+            "a menu in a covered background window was opened instead of refused: {}",
+            refused.raw
+        );
+        assert_eq!(
+            refused.structured()["code"],
+            "background_unavailable",
+            "{}",
+            refused.raw
+        );
+        assert_eq!(
+            refused.structured()["reason"],
+            "popup_menu_would_raise_window",
+            "{}",
+            refused.raw
+        );
+        let mut passed = passed;
+        passed.push(OracleKind::FixtureState);
+        Observation::refused(
+            RefusalCode::BackgroundUnavailable,
+            passed,
+            refused.text(),
+            Evidence::default(),
+        )
+    });
+}
+
+/// #6082: a press on a SwiftUI `Menu` (AXMenuButton) returns once its menu is
+/// in the AX tree, so a snapshot taken right after it finds the items without a
+/// caller-side sleep. This is the route the background refusal names: with the
+/// user's agreement the window comes forward (bring_to_front) first.
+#[test]
+#[ignore]
+fn harness_swiftui_menu_button_after_bring_to_front() {
+    run_foreground_case("menu_open", |pid, wid, driver| {
+        let fronted = driver.call(
+            "bring_to_front",
+            serde_json::json!({ "pid": pid as i64, "window_id": wid }),
+        );
+        assert!(
+            !fronted.is_error(),
+            "bring_to_front failed: {}",
+            fronted.text()
+        );
+        let pre = snapshot_elements(driver, pid, wid);
+        assert!(
+            !pre.tree_text().contains("New Item"),
+            "menu item present before the menu opened"
+        );
+        let index = element_index_by_id(pre.tree_text(), "menu-create")
+            .expect("menu-create element_index not found");
+        let response = driver.call(
+            "click",
+            serde_json::json!({
+                "pid": pid as i64,
+                "window_id": wid,
+                "element_token": pre.element_token(index),
+                "action": "press"
+            }),
+        );
+        assert!(
+            !response.is_error(),
+            "SwiftUI menu button press failed: {}",
+            response.text()
+        );
+        assert_eq!(
+            response.structured()["effect"],
+            "confirmed",
+            "menu press did not observe its menu: {}",
+            response.text()
+        );
+        assert!(
+            snapshot_elements(driver, pid, wid)
+                .tree_text()
+                .contains("New Item"),
+            "SwiftUI menu items absent from the snapshot taken right after the press"
+        );
+    });
 }
 
 /// Popover activation: click the trigger and verify fixture-owned state changes.

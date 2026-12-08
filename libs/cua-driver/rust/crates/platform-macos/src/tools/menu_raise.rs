@@ -28,6 +28,9 @@ pub(super) enum Menu {
     Popup,
     /// A click or key that opens the popup's menu; `set_value` is the route.
     PopupOpen,
+    /// A press on a menu button (a SwiftUI `Menu`), which has no `set_value`
+    /// route: its items are chosen through the open menu.
+    MenuButton,
     Context,
 }
 
@@ -66,6 +69,13 @@ pub(super) fn refusal(
              selects by typing the title into the closed popup where the app takes that, \
              never opens the menu, and says when the item can't be chosen. If the user agrees \
              to this window coming forward, call bring_to_front for it first.",
+        ),
+        Menu::MenuButton => (
+            POPUP_MENU_WOULD_RAISE,
+            "opens its menu",
+            "Use the same command from the app's menu bar (invoke_menu) or its keyboard \
+             shortcut instead. If the user agrees to this window coming forward, call \
+             bring_to_front for it first, then press the button again.",
         ),
         Menu::Context => (
             CONTEXT_MENU_WOULD_RAISE,
@@ -125,7 +135,18 @@ pub(super) fn background_menu_refusal(
     {
         return Some(refusal);
     }
+    // A web page's elements all advertise AXShowMenu, and a right-click there
+    // is a DOM contextmenu event the page may or may not answer with a menu:
+    // nothing says one opens, so web content keeps its delivery.
     if !context
+        || matches!(
+            super::type_text::classify_target_web_area(
+                pid,
+                Some((element as usize, None)),
+                Some(window_id),
+            ),
+            super::type_text::WebAreaClassification::WebContent
+        )
         || !unsafe { copy_action_names(element) }
             .iter()
             .any(|action| action == "AXShowMenu")
@@ -204,6 +225,25 @@ mod tests {
         let data = refused.structured_content.expect("structured");
         assert_eq!(data["reason"], CONTEXT_MENU_WOULD_RAISE);
         assert!(data.get("current_value").is_none());
+    }
+
+    #[test]
+    fn a_refused_menu_button_does_not_point_at_set_value() {
+        let refused = refusal(
+            7,
+            42,
+            &describe(Some(2), "AXMenuButton", "Create"),
+            Menu::MenuButton,
+            "clicking",
+            None,
+        );
+        let message = text(&refused);
+        assert!(message.contains("[2] AXMenuButton \"Create\""), "{message}");
+        assert!(!message.contains("set_value"), "{message}");
+        assert!(message.contains("bring_to_front"), "{message}");
+        let data = refused.structured_content.expect("structured");
+        assert_eq!(data["code"], "background_unavailable");
+        assert_eq!(data["reason"], POPUP_MENU_WOULD_RAISE);
     }
 
     #[test]

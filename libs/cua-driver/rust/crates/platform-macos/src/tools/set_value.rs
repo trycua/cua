@@ -2012,7 +2012,8 @@ pub(super) fn background_popup_open_refusal(
     element_index: Option<usize>,
     element: AXUIElementRef,
 ) -> Option<cua_driver_core::protocol::ToolResult> {
-    if unsafe { copy_string_attr(element, "AXRole") }.as_deref() != Some("AXPopUpButton") {
+    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+    if role != "AXPopUpButton" && role != "AXMenuButton" {
         return None;
     }
     if is_chromium_web_select(pid, window_id, element) {
@@ -2031,12 +2032,12 @@ pub(super) fn background_popup_open_refusal(
     Some(super::menu_raise::refusal(
         pid,
         window_id,
-        &super::menu_raise::describe(
-            element_index,
-            "AXPopUpButton",
-            &super::menu_raise::label(element),
-        ),
-        super::menu_raise::Menu::PopupOpen,
+        &super::menu_raise::describe(element_index, &role, &super::menu_raise::label(element)),
+        if role == "AXMenuButton" {
+            super::menu_raise::Menu::MenuButton
+        } else {
+            super::menu_raise::Menu::PopupOpen
+        },
         "clicking",
         Some(&current),
     ))

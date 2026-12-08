@@ -3373,29 +3373,69 @@ fn run_background_menu_refusal(
 /// popup_select through set_value in the background. AppKit lists a popup's
 /// items only while its menu is open, and opening the menu of an app that is
 /// not frontmost raises its window over the user's window for a frame or two
-/// before the driver can put it back. Type-select would choose the item
-/// without the menu, but AppKit ignores it in an app it does not count as
-/// active, as this fixture is. So set_value must refuse instead, and the
-/// window must never rise, even transiently (the z-order oracle samples the
-/// window order while the action runs).
+/// before the driver can put it back. So set_value chooses the item by
+/// type-select instead: it shows the app active to itself with AppKit's own
+/// activation records, types the item's title into the closed popup and reads
+/// the popup back. The menu never opens, so the window must never rise, even
+/// transiently (the z-order oracle samples the window order while the action
+/// runs), and the user's front window keeps focus. Refusals stay owned by the
+/// popup click and context menu tests below.
 #[test]
 #[ignore]
 fn harness_appkit_popup_set_value_background_never_raises_the_window() {
-    run_background_menu_refusal(
-        "popup_set_value",
-        "pop-team",
-        "popup_value=Choose a team",
-        "popup_menu_would_raise_window",
-        |driver, pid, wid, token| {
-            driver.call(
-                "set_value",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": token,
-                    "value": "Finance"
-                }),
+    run_case(
+        native_background_case(
+            "appkit",
+            "popup_set_value",
+            Targeting::Ax,
+            DriverRoute::MacosAxValue,
+        ),
+        |pid, wid, driver| {
+            let (set, passed) = run_with_background_oracles(
+                driver,
+                TargetWindow {
+                    pid,
+                    native_id: wid,
+                },
+                |driver| {
+                    let pre = snapshot_elements(driver, pid, wid);
+                    assert!(
+                        pre.tree_text().contains("popup_value=Choose a team"),
+                        "popup fixture missing:\n{}",
+                        pre.tree_text()
+                    );
+                    let set = driver.call(
+                        "set_value",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "element_token": element_token_by_id(&pre, "pop-team"),
+                            "value": "Finance"
+                        }),
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !snapshot_elements(driver, pid, wid)
+                        .tree_text()
+                        .contains("popup_value=Finance")
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "popup set_value did not land: {}",
+                            set.raw
+                        );
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    set
+                },
             )
+            .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            assert!(!set.is_error(), "popup set_value failed: {}", set.raw);
+            assert!(
+                set.text().contains("type-select"),
+                "popup was set by opening its menu, not by type-select: {}",
+                set.raw
+            );
+            Observation::delivered_with_fixture_state(passed)
         },
     );
 }

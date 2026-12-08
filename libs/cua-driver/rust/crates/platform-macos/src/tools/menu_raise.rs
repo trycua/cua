@@ -30,7 +30,7 @@ pub(super) enum Menu {
     PopupOpen,
     /// A press on a menu button (a SwiftUI `Menu`), which has no `set_value`
     /// route: its items are chosen through the open menu.
-    MenuButton,
+    Button,
     Context,
 }
 
@@ -70,7 +70,7 @@ pub(super) fn refusal(
              never opens the menu, and says when the item can't be chosen. If the user agrees \
              to this window coming forward, call bring_to_front for it first.",
         ),
-        Menu::MenuButton => (
+        Menu::Button => (
             POPUP_MENU_WOULD_RAISE,
             "opens its menu",
             "Use the same command from the app's menu bar (invoke_menu) or its keyboard \
@@ -233,7 +233,7 @@ mod tests {
             7,
             42,
             &describe(Some(2), "AXMenuButton", "Create"),
-            Menu::MenuButton,
+            Menu::Button,
             "clicking",
             None,
         );

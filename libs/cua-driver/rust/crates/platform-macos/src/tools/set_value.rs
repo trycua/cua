@@ -2034,7 +2034,7 @@ pub(super) fn background_popup_open_refusal(
         window_id,
         &super::menu_raise::describe(element_index, &role, &super::menu_raise::label(element)),
         if role == "AXMenuButton" {
-            super::menu_raise::Menu::MenuButton
+            super::menu_raise::Menu::Button
         } else {
             super::menu_raise::Menu::PopupOpen
         },

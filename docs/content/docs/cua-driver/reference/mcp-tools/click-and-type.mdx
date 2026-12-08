@@ -408,7 +408,7 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 <Tab value="macOS">
 
 Press and release one key. `delivery_mode` as in click/type_text.
-- `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first.
+- `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first. When a Command chord matches a background native app's menu key equivalent (e.g. cmd+a, cmd+s), it runs that menu item through accessibility instead (matching `hotkey`).
 - `foreground`: fronts the exact window (needs `window_id`), sends a real HID key transition (Chromium content, inline editors, menu equivalents), then restores the prior app.
 
 An element target whose focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect "refused", and no key dispatched.

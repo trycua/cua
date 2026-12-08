@@ -229,6 +229,14 @@ fn action_record(
     record.build().expect("press_key record is valid")
 }
 
+fn should_route_background_menu_equivalent(
+    foreground: bool,
+    locked_input: bool,
+    window_id: Option<u32>,
+) -> bool {
+    !foreground && !locked_input && window_id.is_some()
+}
+
 fn delivery_failed(error: anyhow::Error) -> ToolResult {
     if let Some(refusal) = crate::security_prompt::tool_result(&error) {
         return refusal;
@@ -247,7 +255,7 @@ fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "press_key".into(),
         description: "Press and release one key. `delivery_mode` as in click/type_text.\n\
-            - `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first.\n\
+            - `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first. When a Command chord matches a background native app's menu key equivalent (e.g. cmd+a, cmd+s), it runs that menu item through accessibility instead (matching `hotkey`).\n\
             - `foreground`: fronts the exact window (needs `window_id`), sends a real HID key transition (Chromium content, inline editors, menu equivalents), then restores the prior app.\n\
             \n\
             An element target whose focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key dispatched.\n\
@@ -383,6 +391,55 @@ impl Tool for PressKeyTool {
         // including the px focus click. delivery_mode:"foreground" stays the
         // caller's explicit last resort and is not gated here.
         let locked_input = args.get("locked_input").and_then(Value::as_bool) == Some(true);
+
+        // ── Menu key equivalents in a background app (#7892) ──
+        // Background PID-routed key events never reach a native app's NSMenu
+        // key equivalents (e.g. cmd+a Select All in TextEdit). Mirror `hotkey`
+        // by routing matching background Command chords through accessibility
+        // before acquiring a background mutation lease. Skipped for foreground
+        // and locked_input calls.
+        let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
+        if should_route_background_menu_equivalent(fg, locked_input, window_id) {
+            if let Some(wid) = window_id {
+                let chord_display = super::menu_equivalent::format_chord_display(&modifiers, &key);
+                match super::menu_equivalent::try_run_background_menu_equivalent(
+                    super::menu_equivalent::BackgroundMenuTarget {
+                        state: &self.state,
+                        args: &args,
+                        pid,
+                        window_id: wid,
+                        modifiers: &modifiers,
+                        key: &key,
+                        key_display: chord_display,
+                        px,
+                        py,
+                        element_guard: pre_focus_guard.clone(),
+                        element_index,
+                    },
+                    move |ptr| {
+                        crate::input::ax_actions::with_confirmed_key_focus(
+                            Some(ptr),
+                            crate::input::ax_actions::focus_element,
+                            |target| {
+                                crate::input::ax_actions::element_has_keyboard_focus(pid, target)
+                            },
+                            || Ok(()),
+                        )
+                        .map_err(delivery_failed)
+                    },
+                )
+                .await
+                {
+                    super::menu_equivalent::BackgroundMenuDispatch::Handled(result) => {
+                        return result;
+                    }
+                    super::menu_equivalent::BackgroundMenuDispatch::FallThrough(scope) => {
+                        key_scope = scope;
+                    }
+                }
+            }
+        }
+
         let (_mutation_lease, under_lock) = if !fg {
             if let Some(wid) = window_id {
                 match super::gate_background_keys(
@@ -409,9 +466,12 @@ impl Tool for PressKeyTool {
         // The addressed window must be the app's confirmed key window before
         // any key (or focus click) goes out; otherwise refuse (window_not_key).
         // Under a lock it cannot be confirmed, and the caller accepted that.
-        let _key_scope = match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
-            Ok(scope) => scope,
-            Err(refusal) => return refusal,
+        let _key_scope = match key_scope {
+            Some(scope) => Some(scope),
+            None => match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
+                Ok(scope) => scope,
+                Err(refusal) => return refusal,
+            },
         };
 
         if let (true, Some(wid), Some(_), Some(_)) = (under_lock, window_id, px, py) {
@@ -852,5 +912,25 @@ mod tests {
             failure.structured_content.unwrap()["code"],
             "delivery_failed"
         );
+    }
+
+    #[test]
+    fn background_menu_equivalent_gate_requires_background_unlocked_window_target() {
+        assert!(should_route_background_menu_equivalent(
+            false,
+            false,
+            Some(42)
+        ));
+        assert!(!should_route_background_menu_equivalent(
+            true,
+            false,
+            Some(42)
+        ));
+        assert!(!should_route_background_menu_equivalent(
+            false,
+            true,
+            Some(42)
+        ));
+        assert!(!should_route_background_menu_equivalent(false, false, None));
     }
 }

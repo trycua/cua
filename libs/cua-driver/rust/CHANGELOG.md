@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.74.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.0...cua-driver-rs-v0.74.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver:** launched apps never inherit the driver's environment on macOS ([#9300](https://github.com/trycua/cua/issues/9300)) ([a8434d4](https://github.com/trycua/cua/commit/a8434d43eb2ae51cdad73212455b7bd5c144c860)), closes [#9299](https://github.com/trycua/cua/issues/9299)
+
 ## [0.74.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.7...cua-driver-rs-v0.74.0) (2026-12-08)
 
 

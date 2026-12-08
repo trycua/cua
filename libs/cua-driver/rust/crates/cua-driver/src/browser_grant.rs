@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! The person's standing answer to "let your coding agents drive your signed-in
 //! browser profile?".
 //!

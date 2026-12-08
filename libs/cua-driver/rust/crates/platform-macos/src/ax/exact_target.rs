@@ -694,6 +694,7 @@ pub fn gather_background_facts(
     window_id: u32,
     element_ptr: Option<usize>,
 ) -> BackgroundTargetFacts {
+    super::responsiveness::install_default_messaging_timeout();
     let window_server = match resolve_window_owner(pid, window_id) {
         WindowOwner::SamePid => WindowServerOwnership::SamePid,
         WindowOwner::Unknown => WindowServerOwnership::NotFound,
@@ -705,9 +706,22 @@ pub fn gather_background_facts(
     // SAFETY: the application element is created and released here; window
     // elements are released inside ax_window_records; the caller guarantees
     // element_ptr stays retained.
+    let mut app_unresponsive = false;
     let (records, ax_target, app_hidden, element, focused_window_id) = unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
+            (
+                Vec::new(),
+                window_id,
+                None,
+                element_ptr.map(|_| ElementAncestry::Unproven),
+                None,
+            )
+        } else if super::responsiveness::app_unresponsive(app) {
+            // A blocked app would wait out the messaging timeout on each read
+            // below, and every fact would come back missing. Say so instead.
+            CFRelease(app as CFTypeRef);
+            app_unresponsive = true;
             (
                 Vec::new(),
                 window_id,
@@ -775,6 +789,7 @@ pub fn gather_background_facts(
         element: element.unwrap_or(ElementAncestry::NotAddressed),
         screen_locked,
         locked_on_screen_siblings,
+        app_unresponsive,
     }
 }
 

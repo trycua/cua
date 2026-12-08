@@ -910,8 +910,11 @@ the refusal says the menu may still be open, press `escape` on the window
 before other input.
 
 A `get_window_state` read lists only the menu bar's titles and says
-`menus collapsed`; pass `query` to find an item in any menu, or run it with
-`invoke_menu`. A missed path segment lists the items at that level.
+`menus collapsed`, with or without `query` or `full_output`. It never reads the
+items of a closed menu: macOS builds them by running the app's own menu code,
+which can freeze the app (Chrome's Share submenu waits on a system service).
+The items of a menu that is already open are listed. Run an item with
+`invoke_menu`; a missed path segment lists the items at that level.
 
 ```bash
 cua-driver invoke_menu \

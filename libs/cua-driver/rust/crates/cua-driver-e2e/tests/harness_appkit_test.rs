@@ -950,9 +950,12 @@ fn harness_appkit_smoke() {
             // AXStaticText nodes — assert on their starting text instead of ids.
             assert!(text.contains("counter=0"), "counter label missing");
             assert!(text.contains("clicks=0"), "click_count label missing");
+            // Closed-menu items (e.g. "Harness Test Item") are intentionally
+            // excluded from snapshots (#9253). The menu bar itself is still
+            // present — verify a top-level menu title instead.
             assert!(
-                text.contains("Harness Test Item"),
-                "AppKit menu item title missing"
+                text.contains("Window"),
+                "menu bar title missing from AppKit snapshot"
             );
             assert!(
                 text.contains("last_action=none"),
@@ -1261,23 +1264,19 @@ fn harness_appkit_invoke_menu_live_path() {
             // and key-window status. The target menu item validates against
             // both, so an AXFocused-only implementation cannot pass this cell.
             let distractor = Harness::launch();
-            // The target revalidates the item only once it has processed
-            // losing activation, and until then AppKit still reports it
-            // enabled. Wait for that, so the call below runs in the background
-            // state it is meant to test.
+            // Closed-menu items are excluded from snapshots (#9253), so we
+            // cannot observe the item's enabled state directly. Wait for the
+            // distractor to become the frontmost app: once it is, the target
+            // app has lost activation and the call below runs in the
+            // background state it is meant to test.
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
-                let state = snapshot_elements(driver, pid, wid);
-                if state
-                    .tree_text()
-                    .contains("[id=menu-window-arrange-left enabled=false")
-                {
+                if frontmost_pid() == distractor.pid {
                     break;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "Window > Arrange > Left stayed enabled with the distractor in front: {}",
-                    state.tree_text()
+                    "distractor never became the frontmost app"
                 );
                 std::thread::sleep(Duration::from_millis(100));
             }

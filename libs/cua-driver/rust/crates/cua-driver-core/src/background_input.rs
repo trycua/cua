@@ -94,6 +94,12 @@ pub struct BackgroundTargetFacts {
     /// hold its keys; `None` when the target is not on screen (minimized, hidden,
     /// another Space) or nothing was gathered.
     pub locked_on_screen_siblings: Option<usize>,
+    /// The application did not answer an accessibility request within the
+    /// messaging timeout: its main thread is busy or blocked. Every AX fact
+    /// above then reads as missing, so without this the decision would blame
+    /// the window (off-Space) or the element (outside the target window).
+    /// `false` when the application answered or the platform cannot tell.
+    pub app_unresponsive: bool,
 }
 
 /// The background action classes v1 distinguishes. Route order and trust are
@@ -141,6 +147,7 @@ pub mod refusal_codes {
     pub const SAME_PID_KEYBOARD_AMBIGUITY: &str = "same_pid_keyboard_ambiguity";
     pub const ELEMENT_OUTSIDE_TARGET_WINDOW: &str = "element_outside_target_window";
     pub const SCREEN_LOCKED: &str = "screen_locked";
+    pub const APP_UNRESPONSIVE: &str = "app_unresponsive";
 }
 
 /// Shown with every `screen_locked` refusal: what happened and how to keep it
@@ -264,6 +271,23 @@ pub fn decide_background_input(
             format!(
                 "window {} cannot receive input: {SCREEN_LOCKED_HINT}",
                 target.window_id
+            ),
+            None,
+        );
+    }
+
+    // A blocked application answers no accessibility request, so the element
+    // and window checks below would fail on missing facts and point the
+    // caller at the wrong fix (re-snapshot, or go foreground). Foreground
+    // delivery cannot reach it either, so there is no route to advise.
+    if facts.app_unresponsive {
+        return refuse(
+            refusal_codes::APP_UNRESPONSIVE,
+            format!(
+                "pid {} is not answering accessibility requests: its main thread is busy \
+                 or blocked, so no input can reach window {} until it recovers. Wait and \
+                 retry; if it stays frozen, the app itself needs attention",
+                target.pid, target.window_id
             ),
             None,
         );
@@ -451,6 +475,7 @@ fn exact_window_status(facts: &BackgroundTargetFacts) -> &'static str {
         WindowServerOwnership::NotFound => "not_found",
         WindowServerOwnership::ForeignPid { .. } => "owner_mismatch",
         WindowServerOwnership::SamePid if facts.screen_locked => "screen_locked",
+        WindowServerOwnership::SamePid if facts.app_unresponsive => "app_unresponsive",
         WindowServerOwnership::SamePid if facts.ax_window_present => "matched",
         WindowServerOwnership::SamePid => "ax_unresolved",
     }
@@ -526,6 +551,7 @@ mod tests {
             element: ElementAncestry::NotAddressed,
             screen_locked: false,
             locked_on_screen_siblings: None,
+            app_unresponsive: false,
         }
     }
 
@@ -829,6 +855,7 @@ mod tests {
             element: ElementAncestry::OutsideTargetWindow,
             screen_locked: false,
             locked_on_screen_siblings: None,
+            app_unresponsive: false,
         };
         assert_eq!(
             code_of(decide_background_input(
@@ -1034,6 +1061,87 @@ mod tests {
             )),
             refusal_codes::WINDOW_NOT_FOUND
         );
+    }
+
+    /// #9253: a frozen app made every AX fact read as missing, so a click by
+    /// element was refused as `element_outside_target_window` and a click by
+    /// pixel as `off_space_or_ax_unresolved` (advising foreground, which also
+    /// failed). The refusal now names the cause and advises no route.
+    #[test]
+    fn an_unresponsive_app_is_refused_as_unresponsive_before_element_or_scope() {
+        let frozen = BackgroundTargetFacts {
+            ax_window_present: false,
+            target_minimized: None,
+            app_hidden: None,
+            element: ElementAncestry::Unproven,
+            app_unresponsive: true,
+            ..matched_facts()
+        };
+        for action in [
+            BackgroundAction::AxSemantic,
+            BackgroundAction::WindowPointer,
+            BackgroundAction::InsertText,
+            BackgroundAction::GenericKey,
+            BackgroundAction::ExactWindowKeys,
+        ] {
+            let decision = decide_background_input(TARGET, &frozen, action);
+            let BackgroundInputDecision::Refuse(refusal) = decision else {
+                panic!("{action:?} must be refused, got {decision:?}");
+            };
+            assert_eq!(refusal.code, refusal_codes::APP_UNRESPONSIVE, "{action:?}");
+            assert_eq!(refusal.advice, None, "no route reaches a frozen app");
+            assert!(refusal
+                .reason
+                .contains("not answering accessibility requests"));
+        }
+        // With no element addressed it still outranks the off-Space refusal.
+        let unaddressed = BackgroundTargetFacts {
+            element: ElementAncestry::NotAddressed,
+            ..frozen.clone()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &unaddressed,
+                BackgroundAction::WindowPointer
+            )),
+            refusal_codes::APP_UNRESPONSIVE
+        );
+        // Stale/foreign windows and a locked screen are still named first.
+        let gone = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::NotFound,
+            ..frozen.clone()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &gone,
+                BackgroundAction::AxSemantic
+            )),
+            refusal_codes::WINDOW_NOT_FOUND
+        );
+        let locked = BackgroundTargetFacts {
+            screen_locked: true,
+            ..frozen.clone()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &locked,
+                BackgroundAction::AxSemantic
+            )),
+            refusal_codes::SCREEN_LOCKED
+        );
+        let report = background_input_capability_report(
+            TARGET,
+            &frozen,
+            BackgroundAction::GenericKey,
+            Some(true),
+        );
+        assert_eq!(report["exact_window"]["status"], "app_unresponsive");
+        for route in report["routes"].as_array().unwrap() {
+            assert_eq!(route["reason"], "app_unresponsive", "{route}");
+        }
     }
 
     #[test]

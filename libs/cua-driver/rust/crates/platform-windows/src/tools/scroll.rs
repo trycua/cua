@@ -160,13 +160,9 @@ impl Tool for ScrollTool {
         // WebView2/Tauri hosts can expose the indexed scroll container through
         // UIA while their top-level HWND ignores WM_VSCROLL. Prefer the
         // accessibility channel for an indexed target; the message path below
-        // remains the fallback for native Win32 scrollbars.
-        if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
-            return crate::input::delivery::background_unavailable_error(
-                hwnd,
-                EventKind::MouseScroll,
-            );
-        }
+        // remains the fallback for native Win32 scrollbars. A Chromium top
+        // level is refused only after this route fails (see the
+        // `would_be_silently_dropped` check below), never before it.
         if let Some(idx) = elem_idx {
             let prev_fg_addr = if delivery.is_background() {
                 Some(unsafe {

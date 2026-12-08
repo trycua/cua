@@ -913,12 +913,7 @@ impl Tool for GetWindowStateTool {
             } => {
                 // An app's own popup (a menu in its own borderless window) is
                 // held in the tree of the window that opened it (#7672).
-                let host = tokio::task::spawn_blocking(move || {
-                    crate::ax::popup_host::popup_host_window(pid, window_id)
-                })
-                .await
-                .ok()
-                .flatten();
+                let host = crate::ax::popup_host::popup_host_window_bounded(pid, window_id).await;
                 structured["degraded"] = serde_json::json!(true);
                 structured["degraded_reason"] = serde_json::json!(ax_window_unresolved_reason(
                     window_id,

@@ -704,19 +704,18 @@ pub(crate) async fn refuse_point_under_own_popup(
     y: f64,
 ) -> Result<(), cua_driver_core::protocol::ToolResult> {
     let cover = tokio::task::spawn_blocking(move || {
-        let cover = crate::windows::same_app_surface_over(pid, window_id, x, y)?;
-        // The popup's own id may resolve to no AXWindow; name the window
-        // whose tree holds its items (#7672).
-        let host = crate::ax::popup_host::popup_host_window(pid, cover.window_id);
-        Some((cover, host))
+        crate::windows::same_app_surface_over(pid, window_id, x, y)
     })
     .await
     .ok()
     .flatten();
-    match cover {
-        Some((cover, host)) => Err(own_popup_refusal(pid, window_id, x, y, &cover, host)),
-        None => Ok(()),
-    }
+    let Some(cover) = cover else {
+        return Ok(());
+    };
+    // The popup's own id may resolve to no AXWindow; name the window whose
+    // tree holds its items (#7672).
+    let host = crate::ax::popup_host::popup_host_window_bounded(pid, cover.window_id).await;
+    Err(own_popup_refusal(pid, window_id, x, y, &cover, host))
 }
 
 fn own_popup_refusal(

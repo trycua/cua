@@ -9,8 +9,14 @@
 //! No `AXWindow` reports the popup's id, so a snapshot of that id is
 //! unresolved (issue #7672). This module finds the window whose tree holds the
 //! popup from native AX and CGWindowList facts alone: hit-test the app at the
-//! popup's center, climb `AXParent` to the outermost element that fits the
-//! popup's frame, and name the `AXWindow` above it.
+//! popup's center, climb `AXParent` through the elements that fit the
+//! popup's frame, require a popup-role element (`AXMenu`, `AXPopover`) among
+//! them that fills the popup, and name the `AXWindow` above them.
+//!
+//! The answer is advisory, so the probe is bounded by [`PROBE_BUDGET`] and a
+//! slow app yields no host rather than a slow response.
+
+use std::time::{Duration, Instant};
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 
@@ -25,7 +31,15 @@ use crate::windows::WindowBounds;
 const MAX_ANCESTORS: usize = 40;
 
 /// Per-call AX messaging timeout, in seconds.
-const AX_TIMEOUT_S: f32 = 0.25;
+const AX_TIMEOUT_S: f32 = 0.1;
+
+/// Wall-clock budget for the whole probe. The AX walk stops climbing once it
+/// is spent, and [`popup_host_window_bounded`] stops waiting shortly after.
+pub(crate) const PROBE_BUDGET: Duration = Duration::from_millis(300);
+
+/// Standard AX roles of a popup's root. Evidence that the hit is the popup
+/// itself, not a control of a window behind an AX-invisible popup.
+const POPUP_ROLES: &[&str] = &["AXMenu", "AXPopover"];
 
 /// Points an element's frame may stick out past the popup window's bounds
 /// and still count as drawn inside it (rounding of backing-scale frames).
@@ -58,10 +72,12 @@ fn fits_inside(frame: &[f64; 4], bounds: &WindowBounds) -> bool {
 /// The window id whose tree holds the popup, given the hit element's ancestor
 /// chain (hit first). Pure.
 ///
-/// The popup's root is the outermost element, climbing from the hit, whose
-/// frame still fits the popup window; it must cover at least [`MIN_COVER`] of
-/// that window. The host is the first `AXWindow` above the root, and it must
-/// report a CGWindowID other than the popup's. Anything else is `None`.
+/// Climbing from the hit, the elements whose frames fit the popup window are
+/// the popup's own. One of them must have a popup role ([`POPUP_ROLES`]) and
+/// cover at least [`MIN_COVER`] of the window; without that evidence the hit
+/// may be a control of a window behind the popup, and nothing is named. The
+/// host is the first `AXWindow` above them, and it must report a CGWindowID
+/// other than the popup's. Anything else is `None`.
 pub(crate) fn host_from_ancestry(
     chain: &[AncestorFacts],
     popup_window_id: u32,
@@ -71,21 +87,28 @@ pub(crate) fn host_from_ancestry(
     if popup_area <= 0.0 {
         return None;
     }
-    let mut root = None;
-    for (index, element) in chain.iter().enumerate() {
-        if element.role.as_deref() == Some("AXWindow") {
-            break;
-        }
-        match element.frame.as_ref() {
-            Some(frame) if fits_inside(frame, popup_bounds) => root = Some((index, *frame)),
-            _ => break,
-        }
-    }
-    let (root_index, [_, _, w, h]) = root?;
-    if w * h < MIN_COVER * popup_area {
+    let inside = chain
+        .iter()
+        .take_while(|element| {
+            element.role.as_deref() != Some("AXWindow")
+                && element
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| fits_inside(frame, popup_bounds))
+        })
+        .count();
+    let is_popup = chain[..inside].iter().any(|element| {
+        let [_, _, w, h] = element.frame.unwrap_or_default();
+        element
+            .role
+            .as_deref()
+            .is_some_and(|role| POPUP_ROLES.contains(&role))
+            && w * h >= MIN_COVER * popup_area
+    });
+    if !is_popup {
         return None;
     }
-    let host = chain[root_index + 1..]
+    let host = chain[inside..]
         .iter()
         .find(|element| element.role.as_deref() == Some("AXWindow"))?;
     host.window_id.filter(|&id| id != popup_window_id)
@@ -95,11 +118,13 @@ pub(crate) fn host_from_ancestry(
 /// `popup_window_id`, when the popup's own id resolves to no `AXWindow`.
 ///
 /// Reads AX and WindowServer; call off the async runtime. `None` when the
-/// popup is not on screen, the hit-test misses it, or no other window of the
-/// same pid claims it.
+/// popup or the host is not on screen, the hit-test misses the popup, the
+/// probe runs out of [`PROBE_BUDGET`], or no other window of the same pid
+/// claims it.
 pub(crate) fn popup_host_window(pid: i32, popup_window_id: u32) -> Option<u32> {
+    let deadline = Instant::now() + PROBE_BUDGET;
     let popup = crate::windows::describe_window(popup_window_id)?;
-    if popup.pid != pid {
+    if popup.pid != pid || !popup.is_on_screen {
         return None;
     }
     let bounds = popup.bounds;
@@ -108,14 +133,28 @@ pub(crate) fn popup_host_window(pid: i32, popup_window_id: u32) -> Option<u32> {
             pid,
             bounds.x + bounds.width / 2.0,
             bounds.y + bounds.height / 2.0,
+            deadline,
         )
     };
     let host = host_from_ancestry(&chain, popup_window_id, &bounds)?;
-    (crate::windows::describe_window(host)?.pid == pid).then_some(host)
+    let window = crate::windows::describe_window(host)?;
+    (window.pid == pid && window.is_on_screen).then_some(host)
 }
 
-/// Facts for the element `pid` reports at a screen point and its ancestors.
-unsafe fn ancestor_chain(pid: i32, x: f64, y: f64) -> Vec<AncestorFacts> {
+/// [`popup_host_window`] from async code: off the runtime, and given up on
+/// (as no host) once [`PROBE_BUDGET`] and a short grace have passed.
+pub(crate) async fn popup_host_window_bounded(pid: i32, popup_window_id: u32) -> Option<u32> {
+    let probe = tokio::task::spawn_blocking(move || popup_host_window(pid, popup_window_id));
+    tokio::time::timeout(PROBE_BUDGET + Duration::from_millis(100), probe)
+        .await
+        .ok()?
+        .ok()
+        .flatten()
+}
+
+/// Facts for the element `pid` reports at a screen point and its ancestors,
+/// read until an `AXWindow`, the top, or `deadline`.
+unsafe fn ancestor_chain(pid: i32, x: f64, y: f64, deadline: Instant) -> Vec<AncestorFacts> {
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
         return Vec::new();
@@ -130,6 +169,9 @@ unsafe fn ancestor_chain(pid: i32, x: f64, y: f64) -> Vec<AncestorFacts> {
     let mut chain = Vec::new();
     let mut current = hit;
     for _ in 0..MAX_ANCESTORS {
+        if Instant::now() >= deadline {
+            break;
+        }
         AXUIElementSetMessagingTimeout(current, AX_TIMEOUT_S);
         let role = copy_string_attr(current, "AXRole");
         let window_id = if role.as_deref() == Some("AXWindow") {
@@ -226,6 +268,48 @@ mod tests {
             element("AXToolbar", [0.0, 380.0, 1440.0, 40.0]),
             window(Some(MAIN)),
         ];
+        assert_eq!(host_from_ancestry(&chain, POPUP, &bounds()), None);
+    }
+
+    /// The verifier's counterexample: an AX-invisible popup over a sibling
+    /// window, where the hit is an ordinary control of that sibling whose
+    /// frame happens to fill the popup. No popup role, so no host.
+    #[test]
+    fn a_control_that_fills_the_popup_without_a_popup_role_is_not_the_popup() {
+        let chain = vec![
+            element("AXGroup", [300.0, 200.0, 240.0, 400.0]),
+            element("AXSplitGroup", [0.0, 80.0, 1440.0, 820.0]),
+            window(Some(MAIN)),
+        ];
+        assert_eq!(host_from_ancestry(&chain, POPUP, &bounds()), None);
+    }
+
+    /// A popup role on a small element (a menu button of the window behind)
+    /// is not evidence: it must fill the popup.
+    #[test]
+    fn a_small_menu_is_not_the_popup() {
+        let chain = vec![
+            element("AXMenu", [400.0, 390.0, 60.0, 40.0]),
+            element("AXGroup", [0.0, 80.0, 1440.0, 820.0]),
+            window(Some(MAIN)),
+        ];
+        assert_eq!(host_from_ancestry(&chain, POPUP, &bounds()), None);
+    }
+
+    /// A wrapper with the popup's frame above the `AXMenu` is still the popup.
+    #[test]
+    fn a_wrapper_around_the_menu_still_names_the_host() {
+        let mut chain = menu_chain();
+        chain.insert(2, element("AXGroup", [300.0, 200.0, 240.0, 400.0]));
+        assert_eq!(host_from_ancestry(&chain, POPUP, &bounds()), Some(MAIN));
+    }
+
+    /// A probe that ran out of budget before reaching an `AXWindow` names
+    /// nothing.
+    #[test]
+    fn a_chain_cut_before_the_window_names_nothing() {
+        let mut chain = menu_chain();
+        chain.truncate(3);
         assert_eq!(host_from_ancestry(&chain, POPUP, &bounds()), None);
     }
 

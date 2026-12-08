@@ -73,6 +73,7 @@ pub(crate) mod capture_registry;
 pub mod capture_runtime;
 pub mod capture_scope;
 pub mod cdp;
+pub mod client_profile;
 pub mod clipboard;
 pub mod config_file;
 pub mod consent;

@@ -21,6 +21,7 @@
 
 use std::sync::Arc;
 
+use cua_driver_core::client_profile::ClientProfile;
 use cua_driver_core::mcp_wire::{self, ProtocolSession};
 use cua_driver_core::policy::{authorize_tool_call, validate_configured_policy};
 use cua_driver_core::protocol::{initialize_result, Request, Response};
@@ -68,6 +69,7 @@ pub async fn run_direct(
     let mut line = String::new();
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
+    let mut client_profile = ClientProfile::initial();
     let transport_session = format!("mcp-{}", uuid::Uuid::new_v4());
     struct DirectTransportCleanup {
         sdk: Arc<crate::sdk_adapter::SdkAdapter>,
@@ -118,6 +120,10 @@ pub async fn run_direct(
                     writer.flush().await?;
                     continue;
                 }
+                if let Some(profile) = ClientProfile::from_initialize(&request) {
+                    client_profile = profile;
+                }
+                let method = request.method.clone();
                 if text_only {
                     cua_driver_core::text_only::prepare_tool_call(&mut request, &sdk.tools_list());
                 }
@@ -149,6 +155,7 @@ pub async fn run_direct(
                 if text_only {
                     cua_driver_core::text_only::strip_images(&mut response);
                 }
+                client_profile.adapt(&method, &mut response);
                 if let Some(metadata) = initialize_metadata {
                     observe_proxy_session_started(metadata);
                     session_observed = true;
@@ -325,6 +332,7 @@ where
     let mut line = String::new();
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
+    let mut client_profile = ClientProfile::initial();
 
     loop {
         line.clear();
@@ -365,6 +373,10 @@ where
                     writer.flush().await?;
                     continue;
                 }
+                if let Some(profile) = ClientProfile::from_initialize(&req) {
+                    client_profile = profile;
+                }
+                let method = req.method.clone();
                 if text_only {
                     cua_driver_core::text_only::prepare_tool_call(&mut req, cached_tools_list);
                 }
@@ -407,6 +419,7 @@ where
                 if text_only {
                     cua_driver_core::text_only::strip_images(&mut response);
                 }
+                client_profile.adapt(&method, &mut response);
                 if let Some(metadata) = initialize_metadata {
                     observe_proxy_session_started(metadata);
                     session_observed = true;

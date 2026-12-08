@@ -145,6 +145,14 @@ impl WorkerProcess {
 // deadline can never kill the worker during the winner's graceful budget. Only
 // the shutdown task's completion stands an armed watchdog down, so a graceful
 // shutdown does not retain a sleeping thread for its budget.
+// The queued task's abort handle and the expiry share one lock, so whichever of
+// registration and expiry comes second performs the abort.
+enum AbortSlot {
+    Pending,
+    Registered(tokio::task::AbortHandle),
+    Expired,
+}
+
 enum WatchdogSignal {
     Arm,
     StandDown,
@@ -152,7 +160,7 @@ enum WatchdogSignal {
 
 struct ShutdownDeadline {
     signal: std::sync::mpsc::Sender<WatchdogSignal>,
-    abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    abort: Arc<Mutex<AbortSlot>>,
     expired: tokio::sync::oneshot::Receiver<DriverError>,
 }
 
@@ -164,7 +172,7 @@ impl ShutdownDeadline {
     ) -> std::io::Result<Self> {
         let (signal, signals) = std::sync::mpsc::channel();
         let (notify, expired) = tokio::sync::oneshot::channel();
-        let abort = Arc::new(Mutex::new(None::<tokio::task::AbortHandle>));
+        let abort = Arc::new(Mutex::new(AbortSlot::Pending));
         let client = Arc::clone(client);
         let transmission = Arc::clone(transmission);
         let task = Arc::clone(&abort);
@@ -187,11 +195,12 @@ impl ShutdownDeadline {
                 let started = transmission.swap(2, Ordering::AcqRel) == 1;
                 // Abort removes queued work; an already-running closure retains
                 // its Arc until it returns. Cleanup does not use Tokio's pool.
-                if let Some(task) = task
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
+                if let AbortSlot::Registered(task) = std::mem::replace(
+                    &mut *task
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    AbortSlot::Expired,
+                ) {
                     task.abort();
                 }
                 let error = match client.schedule_cleanup() {
@@ -407,9 +416,16 @@ impl PrivateWorkerClient {
             let _ = signal.send(WatchdogSignal::StandDown);
             result
         });
-        *abort
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task.abort_handle());
+        {
+            let mut slot = abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*slot, AbortSlot::Expired) {
+                task.abort();
+            } else {
+                *slot = AbortSlot::Registered(task.abort_handle());
+            }
+        }
         tokio::select! {
             // Preserve timeout_at's preference for a completed task; the task
             // itself only reports success after observing exit by the deadline.

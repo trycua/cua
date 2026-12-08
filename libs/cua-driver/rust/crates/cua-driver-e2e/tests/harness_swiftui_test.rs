@@ -507,23 +507,40 @@ fn user_activity_case(action: &str) -> cua_driver_testkit::e2e::CaseSpec {
     case
 }
 
-/// One real key press at the HID layer, sent to whatever is frontmost (the
-/// sentinel), the way a user types into the window in front. The test process
-/// cannot post input itself (only the installed driver is granted that), so the
-/// driver stands in for the user's keyboard through its desktop-scope route,
-/// which posts at the HID tap. Returns when the event happened, read back from
-/// the HID system state so the assertions need no bound on the call's latency.
-fn user_presses_a_key(driver: &mut McpDriver) -> std::time::Instant {
-    let key = driver.call(
-        "press_key",
-        serde_json::json!({ "scope": "desktop", "key": "a" }),
-    );
-    assert!(
-        !key.is_error(),
-        "the user's key press failed: {}",
-        key.text()
-    );
-    last_hid_input_at().expect("the key press did not reach the HID system state")
+/// A real key press at the HID layer, sent to whatever is frontmost (the
+/// sentinel) from its own daemon proxy, the way a user types into the window in
+/// front. The test process cannot post input itself (only the installed driver
+/// is granted that), so the driver stands in for the user's keyboard through
+/// its desktop-scope route, which posts at the HID tap. Returns the thread that
+/// sends it and, once the press is in the HID system state, when it happened
+/// (read back from that state, so no assertion depends on the call's latency).
+fn user_presses_a_key() -> (std::thread::JoinHandle<()>, std::time::Instant) {
+    let keyboard = std::thread::spawn(|| {
+        let mut driver =
+            McpDriver::spawn_macos_daemon_proxy_named("swiftui-menu-open-user-keyboard")
+                .expect("start the user's daemon proxy");
+        let key = driver.call(
+            "press_key",
+            serde_json::json!({ "scope": "desktop", "key": "a" }),
+        );
+        assert!(
+            !key.is_error(),
+            "the user's key press failed: {}",
+            key.text()
+        );
+    });
+    let waiting_since = std::time::Instant::now();
+    loop {
+        if let Some(at) = last_hid_input_at().filter(|at| at.elapsed() < Duration::from_millis(100))
+        {
+            return (keyboard, at);
+        }
+        assert!(
+            waiting_since.elapsed() < Duration::from_secs(10),
+            "the simulated user's key press never reached the HID system state"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The user-activity guard, idle case: the user pressed a key just before the
@@ -547,9 +564,16 @@ fn harness_swiftui_menu_button_waits_for_the_user_to_go_idle() {
             let (typed_at, passed, raises) =
                 run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, _user| {
                     let token = menu_create_token(driver, pid, wid);
-                    let typed_at = user_presses_a_key(driver);
+                    let (keyboard, typed_at) = user_presses_a_key();
+                    assert!(
+                        typed_at.elapsed() < Duration::from_millis(400),
+                        "the premise failed: the press began {:?} after the user's key, not while \
+                         their input was fresh",
+                        typed_at.elapsed()
+                    );
                     let response = press_menu_button(driver, pid, wid, &token, true);
                     let returned = std::time::Instant::now();
+                    keyboard.join().expect("the user's keyboard thread");
                     assert_menu_opened(driver, pid, wid, &response);
                     assert!(
                         returned.duration_since(typed_at) + slack >= IDLE_THRESHOLD,
@@ -631,8 +655,21 @@ fn harness_swiftui_menu_button_returns_user_busy_while_the_user_types() {
                     while !typing.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    // Let the typing start before the press.
-                    std::thread::sleep(Duration::from_millis(600));
+                    // The typing starts after the proxy call's own latency: wait
+                    // until the HID system state shows keys arriving, so the
+                    // press is made against a user who is already typing. (A
+                    // press made before the first key finds an idle user and
+                    // goes ahead, as it should.)
+                    let waiting_since = std::time::Instant::now();
+                    while !last_hid_input_at()
+                        .is_some_and(|last| last.elapsed() < Duration::from_millis(300))
+                    {
+                        assert!(
+                            waiting_since.elapsed() < Duration::from_secs(10),
+                            "the simulated user's typing never reached the HID system state"
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                     let asked = std::time::Instant::now();
                     let busy = press_menu_button(driver, pid, wid, &token, true);
                     let answered = asked.elapsed();

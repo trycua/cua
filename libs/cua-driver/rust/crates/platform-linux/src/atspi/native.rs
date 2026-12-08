@@ -3469,21 +3469,35 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let bounds_deadline = deadline
             .max(tokio::time::Instant::now() + (timeout / 2).min(Duration::from_millis(1500)));
         let bounds_backstop = bounds_deadline + Duration::from_millis(500);
-        let (bounds, bounds_complete, bounds_suppressed) = match before_snapshot_deadline(
-            bounds_backstop,
-            OP_DEADLINE.scope(
-                bounds_deadline,
-                element_bounds_for_visited(&visited, pid, xid, scoped_frame),
-            ),
-        )
-        .await
-        {
-            Ok((bounds, complete, suppressed)) => (bounds, complete, suppressed),
-            Err(_) => {
-                dlog!("element bounds timed out for pid {pid}");
-                (Vec::new(), false, None)
+        let (bounds, display_bounds, bounds_complete, bounds_suppressed) =
+            match before_snapshot_deadline(
+                bounds_backstop,
+                OP_DEADLINE.scope(
+                    bounds_deadline,
+                    element_and_display_bounds(&visited, pid, xid, scoped_frame, true),
+                ),
+            )
+            .await
+            {
+                Ok((bounds, display, complete, suppressed)) => {
+                    (bounds, display, complete, suppressed)
+                }
+                Err(_) => {
+                    dlog!("element bounds timed out for pid {pid}");
+                    (Vec::new(), Vec::new(), false, None)
+                }
+            };
+        let mut observations = observations;
+        for (ordinal, x, y, w, h) in display_bounds {
+            if let Some(row) = observations.get_mut(ordinal) {
+                row.frame = Some(cua_driver_contract::ElementFrame {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    w: f64::from(w),
+                    h: f64::from(h),
+                });
             }
-        };
+        }
         dlog!(
             "snapshot phases pid {pid}: walk_ms={} bounds_ms={} visited={} bounds={} complete={}",
             walk_elapsed.as_millis(),
@@ -4239,6 +4253,70 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
     )
     .ok()
     .flatten()
+}
+
+/// Text of the tooltips `pid` currently shows, read from its AT-SPI
+/// top-levels of role `tool tip` (GTK, Qt and LibreOffice publish the tooltip
+/// window there while it is mapped). Reads only the name of the tooltip and of
+/// its first labelled descendants. A GTK2/gail application is skipped: a
+/// gail tooltip-role object answers `name` with a `g_message` (the "GIMP
+/// Message" dialog, see the walk's tooltip rule), so its tooltips are read
+/// from pixels instead. Bounded by [`INPUT_QUERY_BUDGET`]; empty on any miss.
+pub fn tooltip_texts(pid: u32) -> Vec<String> {
+    bounded_for(
+        INPUT_QUERY_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let Some(app) = app_for_pid(conn, pid).await? else {
+                return Ok(Vec::new());
+            };
+            if toolkit_of(&app)
+                .await
+                .is_some_and(|toolkit| toolkit.eq_ignore_ascii_case("gail"))
+            {
+                return Ok(Vec::new());
+            }
+            let zconn = conn.connection();
+            let root = RawObjectRef {
+                name: app.inner().destination().to_string(),
+                path: app.inner().path().to_string(),
+            };
+            let mut texts = Vec::new();
+            for top in raw_children(zconn, &root).await.unwrap_or_default() {
+                let Some(Ok(acc)) = call(accessible_for(conn, &top)).await else {
+                    continue;
+                };
+                let Some(Ok(role)) = call(acc.get_role_name()).await else {
+                    continue;
+                };
+                if !is_tooltip_role(&role) {
+                    continue;
+                }
+                let mut text = call(acc.name())
+                    .await
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    for child in raw_children(zconn, &top).await.unwrap_or_default() {
+                        if let Some(Ok(label)) = call(accessible_for(conn, &child)).await {
+                            if let Some(Ok(name)) = call(label.name()).await {
+                                if !name.trim().is_empty() {
+                                    text = name;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !text.trim().is_empty() {
+                    texts.push(text.trim().to_owned());
+                }
+            }
+            Ok(texts)
+        },
+        || Ok(Vec::new()),
+    )
+    .unwrap_or_default()
 }
 
 /// Find the window XID for a PID by listing its X11 windows.
@@ -8642,6 +8720,29 @@ async fn element_bounds_for_visited(
     xid: u64,
     scoped_frame: Option<usize>,
 ) -> (Vec<(usize, i32, i32, u32, u32)>, bool, Option<String>) {
+    let (bounds, _display, complete, suppressed) =
+        element_and_display_bounds(visited, pid, xid, scoped_frame, false).await;
+    (bounds, complete, suppressed)
+}
+
+/// Screen extents of the display-only rows (`WindowObservation`s) are what a
+/// text-only model needs to aim a hover at a label or a hot zone that has no
+/// index. They are measured in the same pass and with the same projection as
+/// the indexed elements, keyed by the display row's ordinal.
+type DisplayBounds = Vec<(usize, i32, i32, u32, u32)>;
+
+async fn element_and_display_bounds(
+    visited: &[Visited<'_>],
+    pid: u32,
+    xid: u64,
+    scoped_frame: Option<usize>,
+    include_display: bool,
+) -> (
+    Vec<(usize, i32, i32, u32, u32)>,
+    DisplayBounds,
+    bool,
+    Option<String>,
+) {
     // Query WINDOW-relative extents and add a deterministic screen offset
     // (X11 window origin + GTK4 CSD inset). This fixes GTK4 — whose
     // CoordType::Screen reports every element at (0,0) — by using the
@@ -8671,6 +8772,7 @@ async fn element_bounds_for_visited(
     {
         return (
             Vec::new(),
+            Vec::new(),
             true,
             Some("the compositor window origin could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
         );
@@ -8682,12 +8784,14 @@ async fn element_bounds_for_visited(
     {
         return (
             Vec::new(),
+            Vec::new(),
             true,
             Some("the compositor window origin could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
         );
     }
     if !window_scope_proven_async(pid, xid, scoped_frame).await {
         return (
+            Vec::new(),
             Vec::new(),
             true,
             Some("the window scope could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
@@ -8804,6 +8908,7 @@ async fn element_bounds_for_visited(
             );
             return (
                 Vec::new(),
+                Vec::new(),
                 true,
                 Some(
                     "the toolkit frame includes client-side decoration margins and does not match niri's window size, so shifted element frames were not published. Use element_token clicks; to get frames, set niri's prefer-no-csd window rule for this app and re-read.".into(),
@@ -8829,7 +8934,17 @@ async fn element_bounds_for_visited(
         dlog!("element bounds: SCREEN coords + X11 frame rebase ({ox},{oy})");
     }
 
-    let action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
+    let mut action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
+    let action_count = action_nodes.len();
+    if include_display {
+        // The rows `render` shows without an index, in the same order.
+        action_nodes.extend(visited.iter().filter(|v| {
+            scoped_frame.is_none_or(|frame| frame == v.frame_ordinal)
+                && !is_indexable(v)
+                && !v.name.is_empty()
+                && v.showing
+        }));
+    }
     // Hard wall-clock budget for the whole collection: on pathological
     // trees individual D-Bus calls each burn up to CALL_TIMEOUT (geany's
     // unrealized nodes did exactly that). Return whatever was collected
@@ -8878,14 +8993,15 @@ async fn element_bounds_for_visited(
             collected.len()
         );
     }
-    (
-        collected
-            .into_iter()
-            .map(|(idx, (x, y, w, h))| (idx, x, y, w, h))
-            .collect(),
-        complete,
-        None,
-    )
+    let (mut actions, mut display) = (Vec::new(), Vec::new());
+    for (idx, (x, y, w, h)) in collected {
+        if idx < action_count {
+            actions.push((idx, x, y, w, h));
+        } else {
+            display.push((idx - action_count, x, y, w, h));
+        }
+    }
+    (actions, display, complete, None)
 }
 
 #[cfg(test)]

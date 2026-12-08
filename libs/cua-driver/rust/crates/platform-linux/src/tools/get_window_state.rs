@@ -431,6 +431,129 @@ mod x11_screenshot_frame_tests {
     }
 }
 
+/// Append ` @(cx,cy) WxH` to each markdown row whose `[N]` has a
+/// `screenshot_frame`: the element's centre and size in the window screenshot's
+/// pixels, the space `move_cursor` / `click` x,y use. `None` when no row has
+/// one (nothing changes). Rows keep their order and indices.
+fn annotate_markdown_with_frames(
+    markdown: &str,
+    elements: &[Value],
+    display_frames: &[Option<(i64, i64, i64, i64)>],
+) -> Option<String> {
+    let mut frames: std::collections::HashMap<u64, (i64, i64, i64, i64)> =
+        std::collections::HashMap::new();
+    for entry in elements {
+        let (Some(index), Some(frame)) = (
+            entry["element_index"].as_u64(),
+            entry.get("screenshot_frame").filter(|f| f.is_object()),
+        ) else {
+            continue;
+        };
+        let get = |k: &str| frame[k].as_f64().map(|v| v.round() as i64);
+        if let (Some(x), Some(y), Some(w), Some(h)) = (get("x"), get("y"), get("w"), get("h")) {
+            if w > 0 && h > 0 {
+                frames.insert(index, (x, y, w, h));
+            }
+        }
+    }
+    // Display-only rows are the unindexed lines, in the order the walk saw
+    // them; align only when the counts agree (a filtered read does not).
+    let unindexed = |line: &str| {
+        let rest = line
+            .trim_end_matches('\n')
+            .trim_start_matches([' ', '-', '+', '~']);
+        !rest.starts_with('[') && !rest.is_empty()
+    };
+    let display_aligned = !display_frames.is_empty()
+        && markdown.lines().filter(|l| unindexed(l)).count() == display_frames.len();
+    if frames.is_empty() && !display_aligned {
+        return None;
+    }
+    let mut next_display = 0usize;
+    let mut changed = false;
+    let mut out = String::with_capacity(markdown.len() + frames.len() * 18);
+    for line in markdown.split_inclusive('\n') {
+        let body = line.trim_end_matches('\n');
+        let rest = body.trim_start_matches([' ', '-', '+', '~']);
+        let frame = rest
+            .strip_prefix('[')
+            .and_then(|r| r.split_once(']'))
+            .and_then(|(n, _)| n.parse::<u64>().ok())
+            .and_then(|n| frames.get(&n));
+        match frame {
+            Some((x, y, w, h)) => {
+                out.push_str(body);
+                out.push_str(&format!(" @({},{}) {w}x{h}", x + w / 2, y + h / 2));
+                out.push_str(&line[body.len()..]);
+                changed = true;
+            }
+            None if display_aligned && unindexed(line) => {
+                let slot = display_frames.get(next_display).copied().flatten();
+                next_display += 1;
+                match slot.filter(|(_, _, w, h)| *w > 0 && *h > 0) {
+                    Some((x, y, w, h)) => {
+                        out.push_str(body);
+                        out.push_str(&format!(" @({},{}) {w}x{h}", x + w / 2, y + h / 2));
+                        out.push_str(&line[body.len()..]);
+                        changed = true;
+                    }
+                    None => out.push_str(line),
+                }
+            }
+            None => out.push_str(line),
+        }
+    }
+    changed.then_some(out)
+}
+
+#[cfg(test)]
+mod row_bounds_tests {
+    use super::annotate_markdown_with_frames;
+    use serde_json::json;
+
+    #[test]
+    fn rows_gain_centre_and_size_from_screenshot_frames() {
+        let md =
+            "- [0] frame \"A\"\n  - [1] push button \"Share\" [actions=[click]]\n  - label \"x\"\n";
+        let elements = vec![
+            json!({"element_index": 1, "screenshot_frame": {"x": 100, "y": 40, "w": 60, "h": 20}}),
+            json!({"element_index": 7}),
+        ];
+        let out = annotate_markdown_with_frames(md, &elements, &[]).unwrap();
+        assert!(
+            out.contains("[1] push button \"Share\" [actions=[click]] @(130,50) 60x20\n"),
+            "{out}"
+        );
+        assert!(out.contains("- [0] frame \"A\"\n"), "{out}");
+        assert!(out.contains("  - label \"x\"\n"), "{out}");
+    }
+
+    #[test]
+    fn display_rows_take_frames_in_walk_order_when_counts_agree() {
+        let md = "- frame = \"W\"\n  - label = \"Hover here\"\n    - [0] push button \"Go\"\n";
+        let display = vec![None, Some((10, 20, 100, 30))];
+        let out = annotate_markdown_with_frames(md, &[], &display).unwrap();
+        assert!(
+            out.contains("label = \"Hover here\" @(60,35) 100x30\n"),
+            "{out}"
+        );
+        assert!(out.contains("- frame = \"W\"\n"), "{out}");
+        // A filtered read has fewer rows than the walk: nothing is guessed.
+        assert_eq!(
+            annotate_markdown_with_frames("  - label = \"x\"\n", &[], &display),
+            None
+        );
+    }
+
+    #[test]
+    fn no_frames_leaves_the_tree_unchanged() {
+        assert_eq!(
+            annotate_markdown_with_frames("- [1] a\n", &[json!({"element_index": 1})], &[]),
+            None
+        );
+    }
+}
+
 /// Build a single structured element entry for `get_window_state`.
 /// Returns `None` when the node has no `element_index` (non-actionable rows).
 fn build_element_entry(
@@ -609,7 +732,7 @@ impl Tool for GetWindowStateTool {
                 compact Markdown by default (`tree_format:\"markdown\"`). Every actionable \
                 element is tagged `[N]` (an element_index); its element_token is \
                 `<snapshot_id>:N`, where `snapshot_id` is printed in the response header and \
-                returned in structuredContent. Pass `tree_format:\"elements\"` for the \
+                returned in structuredContent. A row ends with `@(cx,cy) WxH` when AT-SPI reports usable bounds: the element's centre and size in window screenshot pixels, the x,y that `click` and `move_cursor` take, so a hover target can be addressed from the text alone. Pass `tree_format:\"elements\"` for the \
                 structured `elements` array instead (explicit `element_token`, `role`, \
                 `label`, `value`, `enabled`, `selected`, `actions`, `frame: {x,y,w,h}` when \
                 AT-SPI reports usable bounds, `parent_index`, `depth`), or `\"both\"` for \
@@ -1087,6 +1210,8 @@ impl Tool for GetWindowStateTool {
                         );
                     }
                     header.push('\n');
+                    let markdown_slot = content.len();
+                    let markdown_header = header.clone();
                     content.push(cua_driver_core::protocol::Content::text(
                         header + &tr.tree_markdown,
                     ));
@@ -1215,6 +1340,44 @@ impl Tool for GetWindowStateTool {
                     };
                     structured["total_element_count"] = json!(count);
                     structured["returned_element_count"] = json!(elements.len());
+                    // Row bounds in the default text tree: a text-only model
+                    // addresses a hover or pixel target from the row alone,
+                    // in the same window screenshot pixels `move_cursor` and
+                    // `click` take (read from `screenshot_frame`).
+                    // Display-only rows (labels, hot zones, icons) carry a
+                    // frame too; their screenshot pixels use the same origin
+                    // and scale as the elements', unless the toolkit reports
+                    // DIPs (then the rows stay unannotated).
+                    let display_frames: Vec<Option<(i64, i64, i64, i64)>> =
+                        match (x11_window, shot_opt.as_ref(), query.as_deref()) {
+                            (Some(window), Some((_, _, w, _, orig_w, _)), None)
+                                if dip_window_frame(window, &elements).is_none() =>
+                            {
+                                let scale = orig_w.map_or(1.0, |ow| *w as f64 / ow as f64);
+                                tr.observations
+                                    .iter()
+                                    .map(|row| {
+                                        let f = row.frame.as_ref()?;
+                                        Some((
+                                            ((f.x - f64::from(window.0)) * scale).round() as i64,
+                                            ((f.y - f64::from(window.1)) * scale).round() as i64,
+                                            (f.w * scale).round() as i64,
+                                            (f.h * scale).round() as i64,
+                                        ))
+                                    })
+                                    .collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                    if let Some(annotated) =
+                        annotate_markdown_with_frames(&tr.tree_markdown, &elements, &display_frames)
+                    {
+                        content[markdown_slot] =
+                            cua_driver_core::protocol::Content::text(markdown_header + &annotated);
+                        structured["tree_markdown"] = json!(annotated);
+                        structured["tree_markdown_bounds"] =
+                            json!("center_x,center_y wxh in window screenshot pixels");
+                    }
                     structured["elements"] = json!(elements);
                     // Display-only rows of a window-scoped native walk. An
                     // application-wide tree would mix in other windows' text.

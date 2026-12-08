@@ -20,6 +20,7 @@ pub mod action;
 pub mod delivery;
 pub mod focus_guard;
 pub mod foreground;
+mod hover;
 /// Low-latency ordered input batches for one target (embedders).
 pub mod interactive;
 mod mpx_keyboard;
@@ -30,6 +31,10 @@ pub mod targeted;
 
 pub use focus_guard::{FocusGuardReport, FocusSnapshot, SameAppWindow};
 pub use foreground::{FocusAfter, ForegroundOptions, ForegroundReport};
+pub use hover::{
+    clamp_dwell as clamp_hover_dwell, send_real_pointer_hover, send_virtual_pointer_hover,
+    HoverObservation, HoverPopup, VirtualPointerHover, MPX_HOVER_PATH, REAL_HOVER_PATH,
+};
 pub use mpx_keyboard::{
     real_keyboard_input_available, send_popup_keyboard_key, send_popup_keyboard_text,
     send_popup_keyboard_text_paced, send_virtual_keyboard_key, send_virtual_keyboard_text,
@@ -750,6 +755,9 @@ pub fn forget_master_pointer(cursor_id: &str) {
 }
 
 fn forget_master_pointer_locked(cursor_id: &str) {
+    if !cursor_id.ends_with(":hover") {
+        hover::release_hover_master_locked(cursor_id);
+    }
     let mut tracked = mpx_click_popups().lock().unwrap();
     let mut last_use = mpx_last_use().lock().unwrap();
     match tracked.get_mut(cursor_id) {

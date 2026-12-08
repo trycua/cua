@@ -677,6 +677,11 @@ pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
     native::focused_is_editable(pid)
 }
 
+/// Text of the tooltips `pid` shows right now (AT-SPI `tool tip` top-levels).
+pub fn tooltip_texts(pid: u32) -> Vec<String> {
+    native::tooltip_texts(pid)
+}
+
 /// `(role, name)` of the accessible holding the widget focus, from the
 /// focus-event log only (no tree walk). See `native::focused_control`.
 pub fn focused_control(pid: u32) -> Option<(String, String)> {

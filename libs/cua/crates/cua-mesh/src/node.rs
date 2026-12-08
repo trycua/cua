@@ -1091,6 +1091,24 @@ pub struct Forward {
     stop: coord::tokio_util_cancel::Token,
 }
 
+impl Forward {
+    /// Stops the forward and waits until its TCP port refuses: dropping it
+    /// only asks its tasks to stop, so the listener can accept for a
+    /// moment after the drop returns. Every task is aborted before the
+    /// first wait, so a caller that gives up early leaks none of them.
+    /// (UDP flows still being read may hold the UDP port a moment longer.)
+    pub async fn close(mut self) {
+        self.stop.cancel();
+        let tasks = std::mem::take(&mut self.tasks);
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+}
+
 impl Drop for Forward {
     fn drop(&mut self) {
         self.stop.cancel();

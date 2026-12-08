@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.73.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.3...cua-driver-rs-v0.73.4) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver:** accept CDP frames within the message budget ([#9252](https://github.com/trycua/cua/issues/9252)) ([438b9f0](https://github.com/trycua/cua/commit/438b9f038728bd4631c667ae8283731b2d913f65))
+
 ## [0.73.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.2...cua-driver-rs-v0.73.3) (2026-12-06)
 
 

@@ -406,25 +406,83 @@ fn shutdown_deadline_bounds_its_own_blocked_write_on(rt: tokio::runtime::Runtime
 }
 
 #[test]
-fn shutdown_deadline_cancellation_releases_watchdog() {
+fn shutdown_deadline_stand_down_releases_watchdog() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = fixture_client("graceful", &dir.path().join("requests"));
+    let transmission = Arc::new(AtomicU8::new(0));
     let ShutdownDeadline {
-        _cancel: cancel,
+        stand_down,
         mut expired,
-    } = ShutdownDeadline::new(Instant::now() + Duration::from_secs(60)).unwrap();
-    drop(cancel);
+        ..
+    } = ShutdownDeadline::new(
+        &client,
+        Instant::now() + Duration::from_secs(60),
+        &transmission,
+    )
+    .unwrap();
+    stand_down.send(()).unwrap();
     let deadline = Instant::now() + LIMIT;
     loop {
         match expired.try_recv() {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            Ok(()) => panic!("cancelled watchdog reported expiry"),
+            Ok(error) => panic!("stood-down watchdog reported expiry: {error:?}"),
         }
         assert!(
             Instant::now() < deadline,
-            "cancelled watchdog kept sleeping"
+            "stood-down watchdog kept sleeping"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    // The watchdog releases its client reference when it stands down.
+    while Arc::strong_count(&client) != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "stood-down watchdog kept its client"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(transmission.load(Ordering::Acquire), 0);
+    assert!(!client.cleanup_started.load(Ordering::Acquire));
+}
+
+#[test]
+fn dropped_shutdown_future_still_kills_queued_worker_by_deadline() {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests");
+    let client = fixture_client("graceful", &path);
+    let rt = runtime();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let blocker = rt.spawn_blocking(move || {
+        entered_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let start = Instant::now();
+    rt.block_on(async {
+        let mut shutdown = Box::pin(client.shutdown());
+        // One poll submits the shutdown task behind the occupied pool thread;
+        // dropping the future then cancels only the caller's wait.
+        poll_fn(|cx| {
+            assert!(shutdown.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    });
+    assert!(!client.is_available());
+    // Left alone, the graceful fixture would exit successfully once the queued
+    // request reached it after the blocker; the deadline must kill it first.
+    assert!(
+        !assert_reaped_by(&client, start + LIMIT).success(),
+        "worker was not killed by the deadline"
+    );
+    rt.block_on(blocker).unwrap();
+    // Drain queued shutdown work before checking its observable side effect.
+    rt.block_on(rt.spawn_blocking(|| ())).unwrap();
+    assert!(!path.exists(), "expired queued shutdown was transmitted");
 }
 
 #[test]

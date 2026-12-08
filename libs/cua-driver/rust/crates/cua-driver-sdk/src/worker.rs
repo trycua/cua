@@ -138,29 +138,59 @@ impl WorkerProcess {
 }
 
 // Use an OS-thread deadline rather than the host runtime's optional time driver
-// or its potentially saturated blocking pool. Dropping the sender cancels the
-// wait, so a graceful shutdown does not retain a sleeping thread for its budget.
+// or its potentially saturated blocking pool. The thread, not the caller's
+// future, owns the expiry path: once armed it gates transmission, aborts queued
+// shutdown work and schedules cleanup even if the caller stops waiting. Only
+// the shutdown task's completion (or a stand-down before submission) cancels
+// it, so a graceful shutdown does not retain a sleeping thread for its budget.
 struct ShutdownDeadline {
-    _cancel: std::sync::mpsc::Sender<()>,
-    expired: tokio::sync::oneshot::Receiver<()>,
+    stand_down: std::sync::mpsc::Sender<()>,
+    abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    expired: tokio::sync::oneshot::Receiver<DriverError>,
 }
 
 impl ShutdownDeadline {
-    fn new(deadline: Instant) -> std::io::Result<Self> {
-        let (cancel, cancelled) = std::sync::mpsc::channel();
+    fn new(
+        client: &Arc<PrivateWorkerClient>,
+        deadline: Instant,
+        transmission: &Arc<AtomicU8>,
+    ) -> std::io::Result<Self> {
+        let (stand_down, cancelled) = std::sync::mpsc::channel();
         let (notify, expired) = tokio::sync::oneshot::channel();
+        let abort = Arc::new(Mutex::new(None::<tokio::task::AbortHandle>));
+        let client = Arc::clone(client);
+        let transmission = Arc::clone(transmission);
+        let task = Arc::clone(&abort);
         std::thread::Builder::new()
             .name("cua-private-worker-deadline".into())
             .spawn(move || {
-                if matches!(
-                    cancelled.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    let _ = notify.send(());
+                // A disconnect without a stand-down means the shutdown task was
+                // dropped unfinished, so expire now rather than at the deadline.
+                if cancelled
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_ok()
+                {
+                    return;
                 }
+                let started = transmission.swap(2, Ordering::AcqRel) == 1;
+                // Abort removes queued work; an already-running closure retains
+                // its Arc until it returns. Cleanup does not use Tokio's pool.
+                if let Some(task) = task
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    task.abort();
+                }
+                let error = match client.schedule_cleanup() {
+                    Ok(()) => PrivateWorkerClient::shutdown_deadline_error(started),
+                    Err(error) => error,
+                };
+                let _ = notify.send(error);
             })?;
         Ok(Self {
-            _cancel: cancel,
+            stand_down,
+            abort,
             expired,
         })
     }
@@ -337,27 +367,52 @@ impl PrivateWorkerClient {
         if self.shutdown_started.load(Ordering::Acquire) {
             return Err(DriverError::Shutdown);
         }
-        // Allocate the fallible watchdog before retiring the client or submitting
-        // work. A thread-spawn failure leaves admission open for a later retry.
-        let mut timer = ShutdownDeadline::new(deadline).map_err(|error| DriverError::Worker {
-            reason: format!("schedule private worker shutdown deadline: {error}"),
-        })?;
-        if self.shutdown_started.swap(true, Ordering::AcqRel) {
-            return Err(DriverError::Shutdown);
-        }
         // 0 = not transmitted, 1 = transmission may have started, 2 = expired.
         // The expiry gate also prevents a queued task from writing after timeout.
         let transmission = Arc::new(AtomicU8::new(0));
+        // Allocate the fallible watchdog before retiring the client or submitting
+        // work. A thread-spawn failure leaves admission open for a later retry.
+        let ShutdownDeadline {
+            stand_down,
+            abort,
+            mut expired,
+        } = ShutdownDeadline::new(self, deadline, &transmission).map_err(|error| {
+            DriverError::Worker {
+                reason: format!("schedule private worker shutdown deadline: {error}"),
+            }
+        })?;
+        if self.shutdown_started.swap(true, Ordering::AcqRel) {
+            let _ = stand_down.send(());
+            return Err(DriverError::Shutdown);
+        }
         let client = Arc::clone(self);
         let progress = Arc::clone(&transmission);
-        let mut task =
-            tokio::task::spawn_blocking(move || client.shutdown_sync_until(deadline, &progress));
+        // No await separates arming the watchdog from submitting this task, so
+        // dropping the caller's future afterwards only stops it waiting.
+        let mut task = tokio::task::spawn_blocking(move || {
+            let result = client.shutdown_sync_until(deadline, &progress);
+            let _ = stand_down.send(());
+            result
+        });
+        *abort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task.abort_handle());
         tokio::select! {
             // Preserve timeout_at's preference for a completed task; the task
             // itself only reports success after observing exit by the deadline.
             biased;
             result = &mut task => match result {
                 Ok(result) => result,
+                // The watchdog aborted queued work at expiry; report its outcome.
+                Err(error) if error.is_cancelled() => match expired.await {
+                    Ok(error) => Err(error),
+                    Err(_) => {
+                        self.schedule_cleanup()?;
+                        Err(Self::shutdown_deadline_error(
+                            transmission.load(Ordering::Acquire) == 1,
+                        ))
+                    }
+                },
                 Err(error) => {
                     self.schedule_cleanup()?;
                     Err(DriverError::Worker {
@@ -365,14 +420,7 @@ impl PrivateWorkerClient {
                     })
                 }
             },
-            _ = &mut timer.expired => {
-                let started = transmission.swap(2, Ordering::AcqRel) == 1;
-                // Abort removes queued work; an already-running closure retains
-                // its Arc until it returns. Cleanup does not use Tokio's pool.
-                task.abort();
-                self.schedule_cleanup()?;
-                Err(Self::shutdown_deadline_error(started))
-            }
+            Ok(error) = &mut expired => Err(error),
         }
     }
 

@@ -931,3 +931,25 @@ async fn args_mixed_with_a_stray_field_is_still_refused() {
     );
     assert_eq!(harness.hits("press_key"), 0);
 }
+
+#[test]
+fn a_refused_step_line_names_the_structured_reason() {
+    // A refusal's first line is cut at the message limit before it says why
+    // ("... call bring_to_fr..."); the line carries the
+    // structured reason and the popup's type_select instead.
+    let refusal = json!({
+        "code": "background_unavailable",
+        "reason": "popup_menu_would_raise_window",
+        "type_select": "activation_showed_windows",
+    });
+    assert_eq!(
+        super::refusal_reason_note(Some(&refusal)),
+        " (reason: popup_menu_would_raise_window, type_select: activation_showed_windows)"
+    );
+    assert_eq!(
+        super::refusal_reason_note(Some(&json!({"reason": "window_not_key"}))),
+        " (reason: window_not_key)"
+    );
+    assert_eq!(super::refusal_reason_note(Some(&json!({"code": "x"}))), "");
+    assert_eq!(super::refusal_reason_note(None), "");
+}

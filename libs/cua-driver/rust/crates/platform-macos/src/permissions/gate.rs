@@ -161,9 +161,12 @@ pub fn check_required_permissions() -> Vec<MissingPermission> {
 /// macOS routes `x-apple.systempreferences:` URLs through `System Settings`
 /// automatically — same mechanism the Swift gate uses via `NSWorkspace.open`.
 pub fn open_system_settings_for(permission: MissingPermission) -> Result<()> {
-    let status = std::process::Command::new("open")
-        .arg(permission.settings_url())
-        .status()?;
+    // `open` asks LaunchServices, which gives a System Settings it starts
+    // `open`'s environment; never hand it the driver's.
+    let status =
+        crate::apps::launch_env::isolate_command(&mut std::process::Command::new("/usr/bin/open"))
+            .arg(permission.settings_url())
+            .status()?;
     if !status.success() {
         anyhow::bail!(
             "`open {}` exited with status {:?}",

@@ -35,7 +35,8 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::{
-    run_with_background_oracles, run_with_background_oracles_allowing_raise, run_with_user_activity,
+    last_hid_input_at, run_with_background_oracles, run_with_background_oracles_allowing_raise,
+    run_with_user_activity,
 };
 use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
 
@@ -506,28 +507,23 @@ fn user_activity_case(action: &str) -> cua_driver_testkit::e2e::CaseSpec {
     case
 }
 
-/// One real key press at the HID layer, sent to the sentinel the way a user
-/// types into the window in front. The test process cannot post input itself
-/// (only the installed driver is granted that), so the driver stands in for the
-/// user's keyboard through its foreground route. Returns when the press
-/// started: the event happened at or after it.
-fn user_presses_a_key(driver: &mut McpDriver, user: TargetWindow) -> std::time::Instant {
-    let started = std::time::Instant::now();
+/// One real key press at the HID layer, sent to whatever is frontmost (the
+/// sentinel), the way a user types into the window in front. The test process
+/// cannot post input itself (only the installed driver is granted that), so the
+/// driver stands in for the user's keyboard through its desktop-scope route,
+/// which posts at the HID tap. Returns when the event happened, read back from
+/// the HID system state so the assertions need no bound on the call's latency.
+fn user_presses_a_key(driver: &mut McpDriver) -> std::time::Instant {
     let key = driver.call(
         "press_key",
-        serde_json::json!({
-            "pid": user.pid,
-            "window_id": user.native_id,
-            "key": "a",
-            "delivery_mode": "foreground",
-        }),
+        serde_json::json!({ "scope": "desktop", "key": "a" }),
     );
     assert!(
         !key.is_error(),
         "the user's key press failed: {}",
         key.text()
     );
-    started
+    last_hid_input_at().expect("the key press did not reach the HID system state")
 }
 
 /// The user-activity guard, idle case: the user pressed a key just before the
@@ -549,9 +545,9 @@ fn harness_swiftui_menu_button_waits_for_the_user_to_go_idle() {
             };
             let slack = Duration::from_millis(30);
             let (typed_at, passed, raises) =
-                run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, user| {
+                run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, _user| {
                     let token = menu_create_token(driver, pid, wid);
-                    let typed_at = user_presses_a_key(driver, user);
+                    let typed_at = user_presses_a_key(driver);
                     let response = press_menu_button(driver, pid, wid, &token, true);
                     let returned = std::time::Instant::now();
                     assert_menu_opened(driver, pid, wid, &response);
@@ -599,10 +595,14 @@ fn harness_swiftui_menu_button_returns_user_busy_while_the_user_types() {
             let slack = Duration::from_millis(30);
             let typing_for = WAIT_BOUND + Duration::from_secs(3);
             let (last_key, passed, raises) =
-                run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, user| {
+                run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, _user| {
                     let token = menu_create_token(driver, pid, wid);
                     let typing = Arc::new(AtomicBool::new(false));
                     let last_key = Arc::new(Mutex::new(std::time::Instant::now()));
+                    // One desktop-scope type_text with a paced key every 200 ms
+                    // (its maximum delay) for longer than the driver waits: a
+                    // user typing steadily, with no gap near the idle threshold.
+                    let text = "x".repeat((typing_for.as_millis() / 200) as usize);
                     let typist = {
                         let (typing, last_key) = (Arc::clone(&typing), Arc::clone(&last_key));
                         std::thread::spawn(move || {
@@ -610,18 +610,29 @@ fn harness_swiftui_menu_button_returns_user_busy_while_the_user_types() {
                                 "swiftui-menu-open-user-busy-keyboard",
                             )
                             .expect("start the typist's daemon proxy");
-                            let until = std::time::Instant::now() + typing_for;
-                            while std::time::Instant::now() < until {
-                                let started = user_presses_a_key(&mut keyboard, user);
-                                *last_key.lock().unwrap() = started;
-                                typing.store(true, Ordering::Release);
-                                std::thread::sleep(Duration::from_millis(250));
-                            }
+                            typing.store(true, Ordering::Release);
+                            let typed = keyboard.call(
+                                "type_text",
+                                serde_json::json!({
+                                    "scope": "desktop",
+                                    "text": text,
+                                    "delay_ms": 200
+                                }),
+                            );
+                            assert!(
+                                !typed.is_error(),
+                                "the user's typing failed: {}",
+                                typed.text()
+                            );
+                            *last_key.lock().unwrap() = last_hid_input_at()
+                                .expect("typing did not reach the HID system state");
                         })
                     };
                     while !typing.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(20));
                     }
+                    // Let the typing start before the press.
+                    std::thread::sleep(Duration::from_millis(600));
                     let asked = std::time::Instant::now();
                     let busy = press_menu_button(driver, pid, wid, &token, true);
                     let answered = asked.elapsed();

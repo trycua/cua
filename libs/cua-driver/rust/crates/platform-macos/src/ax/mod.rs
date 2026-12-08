@@ -27,6 +27,7 @@ pub mod exact_target;
 pub mod launch;
 pub(crate) mod main_thread;
 pub(crate) mod menu_reads;
+pub(crate) mod popup_host;
 pub mod responsiveness;
 pub mod reveal_scroll;
 pub mod snapshot;

@@ -45,7 +45,7 @@ fn def() -> &'static ToolDef {
             \n\
             A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
             \n\
-            Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
+            Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
         input_schema: cua_driver_core::window_state_view::extend_input_schema(serde_json::json!({
             "type": "object",
             "required": ["pid", "window_id"],
@@ -913,21 +913,24 @@ impl Tool for GetWindowStateTool {
                 ax_window_count,
                 ax_windows_error,
             } => {
+                // An app's own popup (a menu in its own borderless window) is
+                // held in the tree of the window that opened it (#7672).
+                let host = crate::ax::popup_host::popup_host_window_bounded(pid, window_id).await;
                 structured["degraded"] = serde_json::json!(true);
                 structured["degraded_reason"] = serde_json::json!(ax_window_unresolved_reason(
                     window_id,
                     pid,
                     ax_window_count,
                     ax_windows_error,
+                    host,
                 ));
                 structured["escalation"] = serde_json::json!({
                     "recommended": "foreground",
-                    "reason": "observation-only: the screenshot in this response IS the \
-                               requested window, but background input (including px) is \
-                               refused while its AX surface is unresolved — events could \
-                               reach a same-process sibling window. Re-snapshot after the \
-                               app settles, or act with delivery_mode:\"foreground\"."
+                    "reason": ax_window_unresolved_escalation(host),
                 });
+                if let Some(host) = host {
+                    structured["ax_host_window_id"] = serde_json::json!(host);
+                }
             }
         }
         // Additive read-only `background_input` capability section (macOS
@@ -1239,6 +1242,7 @@ fn ax_window_unresolved_reason(
     pid: i32,
     ax_window_count: usize,
     ax_windows_error: Option<crate::ax::bindings::AXError>,
+    host_window_id: Option<u32>,
 ) -> String {
     let evidence = match ax_windows_error {
         Some(error) => format!(
@@ -1250,12 +1254,38 @@ fn ax_window_unresolved_reason(
              CGWindowID"
         ),
     };
-    format!(
+    let unresolved = format!(
         "ax_window_unresolved: window_id {window_id} exists and is owned by pid {pid}, but \
          {evidence}. The tree is returned EMPTY on purpose: the accessibility elements \
          reachable under this pid belong to other surfaces (the menu bar, other windows), \
          not to the requested window, so presenting them would misground the next action."
-    )
+    );
+    match host_window_id {
+        Some(host) => format!(
+            "{unresolved} This window is a popup of the app whose elements are in the tree \
+             of window_id {host} (ax_host_window_id): call get_window_state with window_id \
+             {host} and act on the popup's items by element_token."
+        ),
+        None => unresolved,
+    }
+}
+
+/// The `escalation.reason` of an unresolved window, naming the window whose
+/// tree holds it when the window is one of the app's own popups.
+fn ax_window_unresolved_escalation(host_window_id: Option<u32>) -> String {
+    let refused = "observation-only: the screenshot in this response IS the requested \
+                   window, but background input (including px) is refused while its AX \
+                   surface is unresolved — events could reach a same-process sibling window.";
+    match host_window_id {
+        Some(host) => format!(
+            "{refused} Its elements are in window_id {host}'s tree: snapshot that window and \
+             act by element_token, or act with delivery_mode:\"foreground\"."
+        ),
+        None => format!(
+            "{refused} Re-snapshot after the app settles, or act with \
+             delivery_mode:\"foreground\"."
+        ),
+    }
 }
 
 /// Render the actionable nodes from the AX walk into the
@@ -1569,10 +1599,27 @@ mod window_scope_contract_tests {
                 ax_windows_error: error
             }
         );
-        let reason = ax_window_unresolved_reason(800, 11, 0, error);
+        let reason = ax_window_unresolved_reason(800, 11, 0, error, None);
         assert!(reason.contains("AXError -25204 (kAXErrorCannotComplete)"));
         assert!(!reason.contains("none of the 0 AXWindow"));
-        assert!(ax_window_unresolved_reason(800, 11, 2, None).contains("none of the 2 AXWindow"));
+        assert!(
+            ax_window_unresolved_reason(800, 11, 2, None, None).contains("none of the 2 AXWindow")
+        );
+    }
+
+    /// #7672: an app's own popup window resolves to no AXWindow, but its
+    /// elements are in another window's tree. The reason and the escalation
+    /// name that window so the agent snapshots it instead of the empty popup.
+    #[test]
+    fn an_unresolved_popup_names_the_window_whose_tree_holds_it() {
+        let reason = ax_window_unresolved_reason(501, 11, 1, None, Some(77));
+        assert!(reason.starts_with("ax_window_unresolved: window_id 501"));
+        assert!(reason.contains("tree of window_id 77 (ax_host_window_id)"));
+        assert!(reason.contains("get_window_state with window_id 77"));
+        assert!(ax_window_unresolved_escalation(Some(77)).contains("window_id 77's tree"));
+        let plain = ax_window_unresolved_reason(501, 11, 1, None, None);
+        assert!(!plain.contains("ax_host_window_id"));
+        assert!(ax_window_unresolved_escalation(None).contains("Re-snapshot after the app settles"));
     }
 
     /// A window that exists before its app answers accessibility is not an

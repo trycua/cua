@@ -647,8 +647,12 @@ impl ToolState {
     pub fn new(
         capture_service: Option<Arc<cua_driver_core::capture_runtime::CaptureService>>,
     ) -> Arc<Self> {
+        let snapshots = Arc::new(Snapshots::new());
+        // A dialog is its own window but its UIA elements are nested in the
+        // owner's tree, so the owner's tokens must accept the dialog's id.
+        snapshots.set_window_owner_resolver(Arc::new(crate::win32::window_owner));
         Arc::new(Self {
-            snapshots: Arc::new(Snapshots::new()),
+            snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
             config: Arc::new(RwLock::new(load_driver_config())),
             capture_bridge: capture_service

@@ -286,6 +286,13 @@ pub(crate) fn foreground_after_click_matches(target: ForegroundTarget, actual: u
     foreground_matches(target, actual, true)
 }
 
+/// The window that owns `hwnd` (`GW_OWNER`), which is a dialog's main window.
+/// `None` for an unowned top-level window or one that no longer exists.
+pub(crate) fn window_owner(hwnd: u64) -> Option<u64> {
+    let owner = unsafe { GetWindow(HWND(hwnd as *mut _), GW_OWNER) }.ok()?;
+    (!owner.0.is_null()).then_some(owner.0 as usize as u64)
+}
+
 /// Whether `hwnd` is destroyed or hidden.
 pub(crate) fn window_closed_or_hidden(hwnd: u64) -> bool {
     let native = HWND(hwnd as *mut _);

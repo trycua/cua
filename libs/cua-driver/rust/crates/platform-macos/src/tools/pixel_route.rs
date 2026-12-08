@@ -99,6 +99,25 @@ pub(crate) async fn resolve(
     }
 }
 
+/// The working background route for LibreOffice, which ignores pointer events
+/// but takes keys posted to its window. Stated honestly: it covers cell
+/// navigation, entry and menu commands, not free-form pointer gestures.
+const VCL_KEYBOARD_ROUTE: &str = "LibreOffice takes keys posted to its window in the \
+    background: pass window_id, go to a Calc cell through the Name Box (hotkey cmd+shift+f5, \
+    type_text the address such as $Sheet1.E2 or E2, then press_key return), type_text the \
+    value, and use \\t / \\n to move to the next cell (or set_value on a Calc cell from \
+    get_window_state, which does this and reads the cell back); run menu commands with \
+    invoke_menu. There is no keyboard route for free-form pointer gestures such as drawing, \
+    resizing or dragging; those need delivery_mode:\"foreground\", which only the caller can \
+    choose and which the driver never applies on its own.";
+
+/// Suggestion text for a toolkit refusal that has a background route.
+const VCL_SUGGESTION: &str = "Do not retry the pixel click. Use the keyboard route: pass \
+    window_id, hotkey cmd+shift+f5 to focus the Name Box, type_text the cell address, press_key \
+    return, then type_text the value (\\t next cell, \\n next row). Example: hotkey \
+    cmd+shift+f5, type_text \"$Sheet1.E2\", press_key return, type_text \"42\\n\". Use \
+    delivery_mode:\"foreground\" only if the task allows it and needs a pointer gesture.";
+
 pub(crate) fn pointer_reading_background_refusal(
     pid: i32,
     toolkit: PointerReadingToolkit,
@@ -106,32 +125,46 @@ pub(crate) fn pointer_reading_background_refusal(
 ) -> ToolResult {
     let name = toolkit.name();
     let why = toolkit.why();
-    cua_driver_core::delivery::background_unavailable_result(
-        format!(
-            "Background pixel click is not available for pid {pid}: its {name} toolkit \
-             {why}. Retry this action with delivery_mode:\"foreground\"; Cua \
-             Driver will activate the window, move the pointer to the target, and click."
+    let (message, reason, suggestion) = match toolkit {
+        PointerReadingToolkit::Vcl => (
+            format!(
+                "Background pixel click is not available for pid {pid}: its {name} toolkit \
+                 {why}. Background route that works: {VCL_KEYBOARD_ROUTE}"
+            ),
+            "the target toolkit ignores background PID-routed mouse events; use keyboard \
+             input to its window, or foreground only if the caller allows a pointer gesture.",
+            VCL_SUGGESTION,
         ),
+        _ => (
+            format!(
+                "Background pixel click is not available for pid {pid}: its {name} toolkit \
+                 {why}. Retry this action with delivery_mode:\"foreground\"; Cua \
+                 Driver will activate the window, move the pointer to the target, and click."
+            ),
+            match toolkit {
+                PointerReadingToolkit::Tk => {
+                    "the target toolkit reads the hardware pointer position, which background \
+                     PID-routed events cannot move; retry with delivery_mode:\"foreground\"."
+                }
+                _ => {
+                    "the target toolkit activates its app on a background press other than a \
+                     left click; use a left click, keys, or retry with \
+                     delivery_mode:\"foreground\"."
+                }
+            },
+            cua_driver_core::delivery::FOREGROUND_RETRY_SUGGESTION,
+        ),
+    };
+    cua_driver_core::delivery::background_unavailable_result_with_suggestion(
+        message,
         "background_unavailable",
-        match toolkit {
-            PointerReadingToolkit::Tk => {
-                "the target toolkit reads the hardware pointer position, which background \
-                 PID-routed events cannot move; retry with delivery_mode:\"foreground\"."
-            }
-            PointerReadingToolkit::Vcl => {
-                "the target toolkit ignores background PID-routed mouse events; retry with \
-                 delivery_mode:\"foreground\"."
-            }
-            PointerReadingToolkit::GdkQuartz => {
-                "the target toolkit activates its app on a background press other than a left \
-                 click; use a left click, keys, or retry with delivery_mode:\"foreground\"."
-            }
-        },
+        reason,
         serde_json::json!({
             "event_kind": event_kind,
             "reason": "pointer_reading_toolkit",
             "toolkit": name,
         }),
+        suggestion,
     )
 }
 
@@ -256,7 +289,51 @@ mod tests {
         let structured = result.structured_content.expect("structured refusal");
         assert_eq!(structured["code"], "background_unavailable");
         assert_eq!(structured["toolkit"], "libreoffice-vcl");
+        assert_eq!(structured["reason"], "pointer_reading_toolkit");
+        assert_eq!(structured["event_kind"], "mouse_click");
         assert_eq!(structured["escalation"]["recommended"], "foreground");
+    }
+
+    #[test]
+    fn libreoffice_refusal_names_the_keyboard_route_not_only_foreground() {
+        let result =
+            pointer_reading_background_refusal(42, PointerReadingToolkit::Vcl, "mouse_click");
+        assert_eq!(result.is_error, Some(true));
+        let text = format!("{:?}", result.content);
+        for needle in [
+            "Name Box",
+            "cmd+shift+f5",
+            "type_text",
+            "press_key",
+            "$Sheet1.E2",
+            "invoke_menu",
+        ] {
+            assert!(text.contains(needle), "message lacks {needle}: {text}");
+        }
+        assert!(text.contains("no keyboard route for free-form pointer gestures"));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "background_unavailable");
+        let suggestion = structured["suggestion"].as_str().expect("suggestion");
+        assert!(suggestion.contains("Name Box"));
+        assert!(suggestion.starts_with("Do not retry the pixel click"));
+        assert_ne!(
+            suggestion,
+            cua_driver_core::delivery::FOREGROUND_RETRY_SUGGESTION
+        );
+    }
+
+    #[test]
+    fn tk_and_gtk_refusals_keep_the_foreground_retry_suggestion() {
+        for toolkit in [PointerReadingToolkit::Tk, PointerReadingToolkit::GdkQuartz] {
+            let structured = pointer_reading_background_refusal(42, toolkit, "mouse_click")
+                .structured_content
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "background_unavailable");
+            assert_eq!(
+                structured["suggestion"],
+                cua_driver_core::delivery::FOREGROUND_RETRY_SUGGESTION
+            );
+        }
     }
 
     #[test]

@@ -103,20 +103,21 @@ pub(crate) async fn resolve(
 /// but takes keys posted to its window. Stated honestly: it covers cell
 /// navigation, entry and menu commands, not free-form pointer gestures.
 const VCL_KEYBOARD_ROUTE: &str = "LibreOffice takes keys posted to its window in the \
-    background: pass window_id, go to a Calc cell through the Name Box (hotkey cmd+shift+f5, \
-    type_text the address such as $Sheet1.E2 or E2, then press_key return), type_text the \
-    value, and use \\t / \\n to move to the next cell (or set_value on a Calc cell from \
-    get_window_state, which does this and reads the cell back); run menu commands with \
-    invoke_menu. There is no keyboard route for free-form pointer gestures such as drawing, \
-    resizing or dragging; those need delivery_mode:\"foreground\", which only the caller can \
-    choose and which the driver never applies on its own.";
+    background. Pass window_id and: (1) set_value on a Calc cell's element_token from \
+    get_window_state (it goes through the Name Box and reads the cell back); (2) for a run \
+    of cells, set_value on the Name Box (the AXComboBox with id pos_window) with the first \
+    address such as E2, then type_text the values with \\t between cells and \\n at the end \
+    of a row; (3) invoke_menu for menu commands. There is no keyboard route for free-form \
+    pointer gestures such as drawing, resizing or dragging; those need \
+    delivery_mode:\"foreground\", which only the caller can choose and which the driver \
+    never applies on its own.";
 
 /// Suggestion text for a toolkit refusal that has a background route.
-const VCL_SUGGESTION: &str = "Do not retry the pixel click. Use the keyboard route: pass \
-    window_id, hotkey cmd+shift+f5 to focus the Name Box, type_text the cell address, press_key \
-    return, then type_text the value (\\t next cell, \\n next row). Example: hotkey \
-    cmd+shift+f5, type_text \"$Sheet1.E2\", press_key return, type_text \"42\\n\". Use \
-    delivery_mode:\"foreground\" only if the task allows it and needs a pointer gesture.";
+const VCL_SUGGESTION: &str = "Do not retry the pixel click. Use the keyboard route: \
+    get_window_state, then set_value on the cell's element_token (Name Box, reads back). \
+    For several cells: set_value on the Name Box (id pos_window) with the first address, \
+    e.g. \"E2\", then type_text \"1\\t2\\t3\\n\". Use delivery_mode:\"foreground\" only if \
+    the task allows it and needs a pointer gesture.";
 
 pub(crate) fn pointer_reading_background_refusal(
     pid: i32,
@@ -302,10 +303,9 @@ mod tests {
         let text = format!("{:?}", result.content);
         for needle in [
             "Name Box",
-            "cmd+shift+f5",
+            "set_value",
+            "pos_window",
             "type_text",
-            "press_key",
-            "$Sheet1.E2",
             "invoke_menu",
         ] {
             assert!(text.contains(needle), "message lacks {needle}: {text}");

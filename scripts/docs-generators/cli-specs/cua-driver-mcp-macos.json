@@ -633,8 +633,18 @@
       "type": "string"
      },
      "state_delta": {
-      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
-      "type": "boolean"
+      "description": "Default true: when an action is unconfirmed, the reply carries `state_delta` (changed-row counts, the few changed rows, the new snapshot_id, window_set_changed) instead of sending you to get_window_state. \"full\" always returns the capped diff text. false returns the bare action result.",
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "enum": [
+         "full"
+        ],
+        "type": "string"
+       }
+      ]
      },
      "target": {
       "additionalProperties": true,
@@ -725,8 +735,18 @@
       "type": "string"
      },
      "state_delta": {
-      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
-      "type": "boolean"
+      "description": "Default true: when an action is unconfirmed, the reply carries `state_delta` (changed-row counts, the few changed rows, the new snapshot_id, window_set_changed) instead of sending you to get_window_state. \"full\" always returns the capped diff text. false returns the bare action result.",
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "enum": [
+         "full"
+        ],
+        "type": "string"
+       }
+      ]
      },
      "ui_tree_revision": {
       "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
@@ -796,8 +816,18 @@
       "type": "string"
      },
      "state_delta": {
-      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
-      "type": "boolean"
+      "description": "Default true: when an action is unconfirmed, the reply carries `state_delta` (changed-row counts, the few changed rows, the new snapshot_id, window_set_changed) instead of sending you to get_window_state. \"full\" always returns the capped diff text. false returns the bare action result.",
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "enum": [
+         "full"
+        ],
+        "type": "string"
+       }
+      ]
      },
      "ui_tree_revision": {
       "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
@@ -898,8 +928,18 @@
       "type": "string"
      },
      "state_delta": {
-      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
-      "type": "boolean"
+      "description": "Default true: when an action is unconfirmed, the reply carries `state_delta` (changed-row counts, the few changed rows, the new snapshot_id, window_set_changed) instead of sending you to get_window_state. \"full\" always returns the capped diff text. false returns the bare action result.",
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "enum": [
+         "full"
+        ],
+        "type": "string"
+       }
+      ]
      },
      "steps": {
       "description": "Number of intermediate mouseDragged events linearly interpolated along the path. Default: 20.",
@@ -1024,8 +1064,18 @@
       "type": "string"
      },
      "state_delta": {
-      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
-      "type": "boolean"
+      "description": "Default true: when an action is unconfirmed, the reply carries `state_delta` (changed-row counts, the few changed rows, the new snapshot_id, window_set_changed) instead of sending you to get_window_state. \"full\" always returns the capped diff text. false returns the bare action result.",
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "enum": [
+         "full"
+        ],
+        "type": "string"
+       }
+      ]
      },
      "target": {
       "additionalProperties": true,
@@ -1146,8 +1196,18 @@
       "type": "string"
      },
      "state_delta": {
-      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
-      "type": "boolean"
+      "description": "Default true: when an action is unconfirmed, the reply carries `state_delta` (changed-row counts, the few changed rows, the new snapshot_id, window_set_changed) instead of sending you to get_window_state. \"full\" always returns the capped diff text. false returns the bare action result.",
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "enum": [
+         "full"
+        ],
+        "type": "string"
+       }
+      ]
      },
      "target": {
       "additionalProperties": true,
@@ -1257,8 +1317,18 @@
       "type": "string"
      },
      "state_delta": {
-      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
-      "type": "boolean"
+      "description": "Default true: when an action is unconfirmed, the reply carries `state_delta` (changed-row counts, the few changed rows, the new snapshot_id, window_set_changed) instead of sending you to get_window_state. \"full\" always returns the capped diff text. false returns the bare action result.",
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "enum": [
+         "full"
+        ],
+        "type": "string"
+       }
+      ]
      },
      "target": {
       "additionalProperties": true,
@@ -1343,8 +1413,18 @@
       "type": "string"
      },
      "state_delta": {
-      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
-      "type": "boolean"
+      "description": "Default true: when an action is unconfirmed, the reply carries `state_delta` (changed-row counts, the few changed rows, the new snapshot_id, window_set_changed) instead of sending you to get_window_state. \"full\" always returns the capped diff text. false returns the bare action result.",
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "enum": [
+         "full"
+        ],
+        "type": "string"
+       }
+      ]
      },
      "ui_tree_revision": {
       "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
@@ -1438,8 +1518,18 @@
       "type": "string"
      },
      "state_delta": {
-      "description": "Default true: the reply carries `state_delta`, the window's accessibility diff since your last read (capped), so no get_window_state follows. false returns the bare action result.",
-      "type": "boolean"
+      "description": "Default true: when an action is unconfirmed, the reply carries `state_delta` (changed-row counts, the few changed rows, the new snapshot_id, window_set_changed) instead of sending you to get_window_state. \"full\" always returns the capped diff text. false returns the bare action result.",
+      "oneOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "enum": [
+         "full"
+        ],
+        "type": "string"
+       }
+      ]
      },
      "target": {
       "additionalProperties": true,

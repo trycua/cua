@@ -580,7 +580,8 @@ export type ActionResult = {
      * reason such as `too_much_changed`, `no_baseline`, `skipped` or
      * `error`), the new `snapshot_id`, `window_set_changed` (the action
      * opened or changed a window or dialog), `truncated` and, when the model
-     * still has to read, a `next_call`. Absent when the call passed
+     * still has to read, a `next_call`. Present on an unconfirmed single
+     * action (always with `state_delta:"full"`); absent when the call passed
      * `state_delta:false`, in a batch, and on a refusal.
      */
     stateDelta?: string

@@ -79,13 +79,14 @@ Keep `delivery_mode:"background"` as the default for window input. The route may
 
 ## State delta
 
-A single `click`, `double_click`, `right_click`, `drag`, `scroll`, `type_text`, `press_key`, `hotkey` or `set_value` call replies with `state_delta` (structured, and as a text block after the action's own text) so the action and the look at its result are one call. It is a `get_window_state({since:"latest"})` of the window the action targeted, in the same view (`query`, `max_elements`, `max_depth`) as your last read of it, read through the same accessibility route, so it never foregrounds anything. Do not follow the action with `get_window_state`.
+A single `click`, `double_click`, `right_click`, `drag`, `scroll`, `type_text`, `press_key`, `hotkey` or `set_value` whose reply is unconfirmed (the reply would otherwise point you at `get_window_state` with `since:"latest"`) carries `state_delta` instead: that read, done for you, through the same accessibility route, so it never foregrounds anything. It replaces the pointer; do not read again.
 
-- `status`: `diff` (rows changed), `no_change`, or a full-read reason such as `too_much_changed` (the window changed enough that the text is a capped full read). `no_baseline` (no earlier read of this window) and `skipped` (the call named no `window_id` or `element_token`) carry no tree: read once with `get_window_state`. `error` means the read failed; its `next_call` repeats it.
+- Text: `state_delta: N added, N changed, N removed (snapshot sNN; tokens sNN:N).` followed by the changed rows when there are at most four. More rows say so; pass `state_delta:"full"` for the capped diff text, or read with `get_window_state`.
+- Structured: `status` (`diff`, `no_change`, or a full-read reason such as `too_much_changed`, which has no rows: read the window), `snapshot_id`, `diff_counts`, `window_set_changed`, `truncated`, `settled_ms`.
 - `snapshot_id`: the read replaces your previous snapshot of the window, as any read does. Build element tokens from this id (`<snapshot_id>:N`); rows not listed keep their `[N]`, unless a `reindexed:` line says otherwise.
-- `window_set_changed:true`: the window set of the app differs from before the action (a dialog, sheet, menu or new window opened or closed). Call `list_windows` and act on that window; the tree diff of the original window may say nothing about it.
-- The text is capped at 1500 characters (`truncated:true`, and a `next_call` for the rest). When the first read sees no change, the driver reads once more after 80 ms (`post_action_wait:"none"` skips that wait); `settled_ms` is what the read cost.
-- `state_delta:false` returns the bare action result, with its own `next_call` read hint. Inside `run_steps` the delta is not added; use `observe`.
+- `window_set_changed:true`: the app's window set differs from before the action (a dialog, sheet, menu or new window). Call `list_windows` and act on that window.
+- When the first read sees no change, the driver reads once more after 80 ms (`post_action_wait:"none"` skips it).
+- No baseline (you never read this window), a confirmed action and anything inside `run_steps` get no `state_delta`. `state_delta:false` turns it off.
 
 ## Batch known actions
 

@@ -2106,13 +2106,22 @@ impl ToolRegistry {
         let wants_delta = if crate::action_delta::accepts(tool) {
             crate::action_delta::requested(tool, &args)
         } else {
-            Ok(false)
+            Ok(crate::action_delta::Mode::Off)
         };
+        let delta_mode = *wants_delta
+            .as_ref()
+            .unwrap_or(&crate::action_delta::Mode::Off);
         let state_delta_plan = match &wants_delta {
-            Ok(true) if !in_batch && delta_target.is_none() => Some(
-                self.plan_state_delta(&args, session.as_deref(), context, evidence)
-                    .await,
-            ),
+            Ok(mode)
+                if *mode != crate::action_delta::Mode::Off
+                    && !in_batch
+                    && delta_target.is_none() =>
+            {
+                Some(
+                    self.plan_state_delta(&args, session.as_deref(), context, evidence)
+                        .await,
+                )
+            }
             _ => None,
         };
         let skip_settle = matches!(wait, Ok(crate::post_action_wait::PostActionWait::None));
@@ -2141,11 +2150,17 @@ impl ToolRegistry {
                 Box::pin(self.invoke_authorized("get_window_state", read, context, evidence)).await;
             crate::fast_path::wire::attach_delta(&mut result, delta);
         }
-        if result.is_error != Some(true) && !in_batch && delta_target.is_none() {
+        crate::recovery_hint::annotate(tool, &seed, &mut result);
+        // Compact (default): only when the reply still sends the model to a
+        // re-read, which the delta then replaces. Full: always.
+        let wanted = delta_mode == crate::action_delta::Mode::Full
+            || crate::action_delta::has_reread_pointer(&result);
+        if result.is_error != Some(true) && !in_batch && delta_target.is_none() && wanted {
             if let Some(plan) = state_delta_plan {
                 self.attach_state_delta(
                     &mut result,
                     plan,
+                    delta_mode,
                     session.as_deref(),
                     skip_settle,
                     context,
@@ -2154,7 +2169,6 @@ impl ToolRegistry {
                 .await;
             }
         }
-        crate::recovery_hint::annotate(tool, &seed, &mut result);
         crate::action_delta::retire_reread_pointer(&mut result);
         crate::batch_nudge::annotate(tool, session.as_deref(), in_batch, &nudge_args, &mut result);
         result
@@ -2211,6 +2225,7 @@ impl ToolRegistry {
         &self,
         result: &mut ToolResult,
         plan: crate::action_delta::Plan,
+        mode: crate::action_delta::Mode,
         session: Option<&str>,
         skip_settle: bool,
         context: &crate::session_authorization::EffectiveAuthorizationContext,
@@ -2218,12 +2233,18 @@ impl ToolRegistry {
     ) {
         use crate::action_delta::Plan;
         let (pid, window_id, view, before) = match plan {
+            // The reply's own next_call already says to read; only `"full"`
+            // adds a status for it.
             Plan::NoWindow => {
-                crate::action_delta::attach_skipped(result);
+                if mode == crate::action_delta::Mode::Full {
+                    crate::action_delta::attach_skipped(result);
+                }
                 return;
             }
             Plan::NoBaseline { pid, window_id } => {
-                crate::action_delta::attach_no_baseline(result, pid, window_id);
+                if mode == crate::action_delta::Mode::Full {
+                    crate::action_delta::attach_no_baseline(result, pid, window_id);
+                }
                 return;
             }
             Plan::Read {
@@ -2257,8 +2278,14 @@ impl ToolRegistry {
                     .await;
         }
         let settled_ms = started.elapsed().as_millis() as u64;
-        let (delta, text) =
-            crate::action_delta::render(&read, pid, window_id, window_set_changed, settled_ms);
+        let (delta, text) = crate::action_delta::render(
+            &read,
+            pid,
+            window_id,
+            window_set_changed,
+            settled_ms,
+            mode,
+        );
         crate::action_delta::attach(result, delta, text);
     }
 
@@ -6802,6 +6829,8 @@ resources:
             "window_id": pid + 1,
             "snapshot_id": snapshot,
             "since_status": status,
+            "diff_counts": {"added": 0, "changed": 1, "removed": 0},
+            "tree_diff": "since s1: 0 added, 1 changed, 0 removed.\n~ [1] AXButton \"Done\"",
         }))
     }
 
@@ -6867,8 +6896,11 @@ resources:
         let crate::protocol::Content::Text { text, .. } = &result.content[1] else {
             panic!("the delta text is a text block");
         };
-        assert!(text.starts_with("state_delta (diff):\n"), "{text}");
-        assert!(text.contains("~ [1] AXButton \"Done\""), "{text}");
+        assert_eq!(
+            text,
+            "state_delta: 0 added, 1 changed, 0 removed (snapshot s9101bbbb; tokens \
+             s9101bbbb:N).\n~ [1] AXButton \"Done\""
+        );
         // One read, of the same view as the last read, never a screenshot.
         let reads = reads.lock().unwrap();
         assert_eq!(reads.len(), 1);
@@ -6937,13 +6969,13 @@ resources:
         assert_eq!(structured["tool"], "click");
         assert_eq!(
             structured["detail"],
-            "state_delta must be true or false, got \"no\""
+            "state_delta must be true, false or \"full\", got \"no\""
         );
         assert!(reads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn a_window_without_an_earlier_read_gets_no_baseline_and_no_read() {
+    async fn a_window_without_an_earlier_read_has_nothing_to_diff_and_no_read() {
         use serde_json::json;
         let reads = Arc::new(Mutex::new(Vec::new()));
         let registry = state_delta_registry(
@@ -6952,10 +6984,22 @@ resources:
             reads.clone(),
             vec![vec![1]],
         );
+        // Compact: the reply's own re-read pointer stays; nothing is added.
         let result = registry
             .invoke_with_context(
                 "click",
                 json!({"pid": 9105, "window_id": 9106}),
+                standard_context(),
+            )
+            .await;
+        let structured = result.structured_content.unwrap();
+        assert!(structured.get("state_delta").is_none());
+        assert_eq!(structured["next_call"]["tool"], "get_window_state");
+        // "full" says so.
+        let result = registry
+            .invoke_with_context(
+                "click",
+                json!({"pid": 9105, "window_id": 9106, "state_delta": "full"}),
                 standard_context(),
             )
             .await;
@@ -7054,7 +7098,7 @@ resources:
         for tool in crate::action_delta::TOOLS {
             let advertised = super::advertised_runtime_input_schema(tool, &schema);
             assert_eq!(
-                advertised["properties"][crate::action_delta::STATE_DELTA_ARG]["type"],
+                advertised["properties"][crate::action_delta::STATE_DELTA_ARG]["oneOf"][0]["type"],
                 "boolean",
                 "{tool}"
             );

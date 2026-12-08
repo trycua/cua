@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: FSL-1.1-MIT
+# Copyright (c) 2026 Cua AI, Inc.
+
 # usage: runv.sh VARIANT RUNID BUILD(v47|v73) [TASK] [PHASE1] [PHASE2] [extra run_bench args...]
 V=$1; RID=$2; X=$3; TASK=${4:-IR-01}; P1=${5:-1}; P2=${6:-0}; shift 6 2>/dev/null
 W=~/bench-work

@@ -1,4 +1,7 @@
 #!/bin/zsh
+# SPDX-License-Identifier: FSL-1.1-MIT
+# Copyright (c) 2026 Cua AI, Inc.
+
 # usage: tcc.sh <v47|v73>: (re)write the TCC rows for the two private driver apps of that build (cdhash differs per build)
 X=$1; D=~/bench-work/main-$X
 for PAIR in "$D/cua-main/CuaDriverBenchMain.app com.trycua.driver.benchmain" "$D/cua-script/CuaDriverBenchScript.app com.trycua.driver.benchscript"; do

@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: FSL-1.1-MIT
+# Copyright (c) 2026 Cua AI, Inc.
+
 # usage: runm.sh RUNID BUILD(v47|v73) "TASKS..." PHASE1 PHASE2 BUDGET [extra run_bench args...]   (real model, token by fd)
 RID=$1; X=$2; TASKS=$3; P1=$4; P2=$5; BUD=$6; shift 6
 W=~/bench-work

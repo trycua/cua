@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: FSL-1.1-MIT
+# Copyright (c) 2026 Cua AI, Inc.
+
 # Harness-external shim for the VM: adds CUA_DRIVER_RS_PERMISSIONS_GATE=0 to the scrubbed daemon environment
 # (the bench scrubs env; the gate otherwise blocks 'serve' because the VM's TCC grants are hand-written).
 import os

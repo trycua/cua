@@ -1,4 +1,7 @@
 #!/bin/zsh
+# SPDX-License-Identifier: FSL-1.1-MIT
+# Copyright (c) 2026 Cua AI, Inc.
+
 # usage: assemble.sh <v47|v73> <version> <relsubdir> <skillsdir>
 set -e
 X=$1; VERSION=$2; REL=$3; SK=$4

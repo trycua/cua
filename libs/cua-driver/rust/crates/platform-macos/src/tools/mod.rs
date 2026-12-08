@@ -553,7 +553,10 @@ async fn decide_background_window_action(
                 // An unproven item of a Catalyst-style menu: is a menu of the
                 // app still on screen (so a refusal does not leave it open
                 // silently)?
+                // A blocked app answers none of these reads; each would wait out
+                // the messaging timeout, so skip them while it is blocked.
                 let menu_open = facts.element == ElementAncestry::Unproven
+                    && !facts.app_unresponsive
                     && element_ptr.is_some_and(|ptr| unsafe {
                         crate::ax::exact_target::in_parentless_menu(
                             ptr as crate::ax::bindings::AXUIElementRef,

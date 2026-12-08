@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.73.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.4...cua-driver-rs-v0.73.5) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver/macos:** never open closed menus in read-only AX walks; report app_unresponsive ([#9255](https://github.com/trycua/cua/issues/9255)) ([041195c](https://github.com/trycua/cua/commit/041195c4ff9c9b193e5b356d111bb417018d3b36))
+
 ## [0.73.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.3...cua-driver-rs-v0.73.4) (2026-12-08)
 
 

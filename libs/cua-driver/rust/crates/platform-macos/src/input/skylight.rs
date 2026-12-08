@@ -1534,6 +1534,11 @@ fn await_window_focused(pid: libc::pid_t, window_id: u32) -> bool {
 /// (a closed Chrome omnibox popup) and can never be key. Empty when neither
 /// is proven.
 fn focus_failure_hint(pid: libc::pid_t, target_wid: u32) -> String {
+    // A blocked app cannot take focus, and asking it for its focused window
+    // would only wait out the timeout again (#9253).
+    if crate::ax::responsiveness::pid_unresponsive(pid) {
+        return format!(": {}", crate::ax::responsiveness::unresponsive_reason(pid));
+    }
     let target = crate::windows::describe_window(target_wid);
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid)
         .filter(|focused| !focused.is(target_wid))

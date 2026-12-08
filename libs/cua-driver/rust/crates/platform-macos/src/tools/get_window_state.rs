@@ -45,7 +45,7 @@ fn def() -> &'static ToolDef {
             \n\
             A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
             \n\
-            Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
+            Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
         input_schema: cua_driver_core::window_state_view::extend_input_schema(serde_json::json!({
             "type": "object",
             "required": ["pid", "window_id"],
@@ -397,11 +397,6 @@ impl Tool for GetWindowStateTool {
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
         let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
 
-        // A model-facing read lists the menu bar's top-level titles only; a
-        // query or full_output walks every menu as before.
-        let collapse_menus = query.as_deref().is_none_or(|q| q.trim().is_empty())
-            && !view.full_output
-            && !observation_only;
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
@@ -415,15 +410,13 @@ impl Tool for GetWindowStateTool {
             // for an AX call that ignores the per-element messaging timeout
             // (dropping a spawn_blocking JoinHandle cannot cancel it).
             let walk_future = tokio::task::spawn_blocking(move || {
-                let tree = crate::ax::tree::with_menus_collapsed(collapse_menus, || {
-                    crate::ax::tree::walk_tree_budgeted(
-                        pid,
-                        Some(window_id),
-                        q.as_deref(),
-                        max_depth,
-                        cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
-                    )
-                });
+                let tree = crate::ax::tree::walk_tree_budgeted(
+                    pid,
+                    Some(window_id),
+                    q.as_deref(),
+                    max_depth,
+                    cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
+                );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)
             });
@@ -844,14 +837,11 @@ impl Tool for GetWindowStateTool {
         // the screenshot already in this response and click by pixel (x,y).
         // macOS can pixel-target in the background, so the recommendation is
         // `px`, not `foreground`.
-        let app_lookup_timed_out = tree_result
-            .as_ref()
-            .is_some_and(|r| r.walk.reason() == Some("app_lookup_timeout"));
         let degradation = degradation_for(
             tree_result.is_some(),
             element_count,
             window_scope.as_ref(),
-            app_lookup_timed_out,
+            tree_result.as_ref().and_then(|r| r.walk.stop),
         );
         let degradation = explain_locked_screen(
             degradation,
@@ -887,6 +877,18 @@ impl Tool for GetWindowStateTool {
                     "recommended": "px",
                     "reason": "non-AX surface — act by pixel (x,y) off the screenshot \
                                in this response (an element px action)."
+                });
+            }
+            Degradation::AppUnresponsive => {
+                structured["degraded"] = serde_json::json!(true);
+                structured["degraded_reason"] =
+                    serde_json::json!(crate::ax::responsiveness::unresponsive_reason(pid));
+                structured["escalation"] = serde_json::json!({
+                    "recommended": "wait",
+                    "reason": "the app's main thread is not answering, so no delivery mode \
+                               can reach it: background and foreground input both fail \
+                               until it recovers. Re-snapshot in a moment; the screenshot \
+                               in this response is still the requested window."
                 });
             }
             Degradation::AxAppLaunching => {
@@ -1175,6 +1177,10 @@ enum Degradation {
     /// The window scope is unresolved because the app is still launching and
     /// did not answer accessibility within the caller's budget.
     AxAppLaunching,
+    /// The app stopped answering accessibility requests (its main thread is
+    /// blocked), before or during the walk. Outranks the window-scope rungs:
+    /// an unresolved window is then a symptom, not the cause (#9253).
+    AppUnresponsive,
     /// The session's screen is locked (screen saver, display sleep or a
     /// lock). macOS then reports no AXWindows for any app, so an empty or
     /// unresolved tree has this cause rather than the app's own state.
@@ -1199,11 +1205,16 @@ fn degradation_for(
     walk_attempted: bool,
     element_count: usize,
     scope: Option<&crate::ax::WindowScope>,
-    app_lookup_timed_out: bool,
+    walk_stop: Option<cua_driver_core::walk_budget::WalkStop>,
 ) -> Degradation {
+    use cua_driver_core::walk_budget::WalkStop;
     if !walk_attempted {
         return Degradation::None;
     }
+    if walk_stop == Some(WalkStop::AppUnresponsive) {
+        return Degradation::AppUnresponsive;
+    }
+    let app_lookup_timed_out = walk_stop == Some(WalkStop::AppLookupTimeout);
     if let Some(crate::ax::WindowScope::AxUnresolved {
         ax_window_count,
         ax_windows_error,
@@ -1449,6 +1460,7 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
 mod window_scope_contract_tests {
     use super::*;
     use crate::ax::WindowScope;
+    use cua_driver_core::walk_budget::WalkStop;
 
     fn panel_mismatch() -> WindowScope {
         WindowScope::OwnerPidMismatch {
@@ -1529,7 +1541,7 @@ mod window_scope_contract_tests {
                     ax_window_count: 3,
                     ax_windows_error: None
                 }),
-                false
+                None
             ),
             Degradation::AxWindowUnresolved {
                 ax_window_count: 3,
@@ -1548,7 +1560,7 @@ mod window_scope_contract_tests {
                 ax_window_count: 0,
                 ax_windows_error: error,
             }),
-            false,
+            None,
         );
         assert_eq!(
             degradation,
@@ -1575,13 +1587,18 @@ mod window_scope_contract_tests {
                     ax_window_count: 0,
                     ax_windows_error: None
                 }),
-                true
+                Some(WalkStop::AppLookupTimeout)
             ),
             Degradation::AxAppLaunching
         );
         // A walk cut short for another reason after resolving keeps its rung.
         assert_eq!(
-            degradation_for(true, 0, Some(&WindowScope::Matched), true),
+            degradation_for(
+                true,
+                0,
+                Some(&WindowScope::Matched),
+                Some(WalkStop::AppLookupTimeout)
+            ),
             Degradation::AxTreeEmpty
         );
     }
@@ -1598,7 +1615,7 @@ mod window_scope_contract_tests {
                 ax_window_count: 0,
                 ax_windows_error: None,
             }),
-            false,
+            None,
         );
         assert_eq!(
             explain_locked_screen(unresolved, true),
@@ -1615,7 +1632,7 @@ mod window_scope_contract_tests {
     fn empty_tree_still_degrades_as_ax_tree_empty() {
         // Back-compat with the pre-existing rung.
         assert_eq!(
-            degradation_for(true, 0, Some(&WindowScope::Matched), false),
+            degradation_for(true, 0, Some(&WindowScope::Matched), None),
             Degradation::AxTreeEmpty
         );
     }
@@ -1623,14 +1640,59 @@ mod window_scope_contract_tests {
     #[test]
     fn resolved_window_with_elements_is_not_degraded() {
         assert_eq!(
-            degradation_for(true, 42, Some(&WindowScope::Matched), false),
+            degradation_for(true, 42, Some(&WindowScope::Matched), None),
             Degradation::None
         );
     }
 
     #[test]
     fn screenshot_only_path_does_not_degrade() {
-        assert_eq!(degradation_for(false, 0, None, false), Degradation::None);
+        assert_eq!(degradation_for(false, 0, None, None), Degradation::None);
+    }
+
+    /// #9253: an app whose main thread is blocked read as an unresolved
+    /// window (and then as off-Space). The degradation names the real cause,
+    /// whether the walk found nothing or stopped part-way.
+    #[test]
+    fn an_unresponsive_app_degrades_as_app_unresponsive() {
+        let unresolved = WindowScope::AxUnresolved {
+            ax_window_count: 0,
+            ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+        };
+        assert_eq!(
+            degradation_for(true, 0, Some(&unresolved), Some(WalkStop::AppUnresponsive)),
+            Degradation::AppUnresponsive
+        );
+        assert_eq!(
+            degradation_for(
+                true,
+                244,
+                Some(&WindowScope::Matched),
+                Some(WalkStop::AppUnresponsive)
+            ),
+            Degradation::AppUnresponsive,
+            "a walk the app stopped answering part-way is degraded too"
+        );
+        // A plain timeout of a responsive app keeps its old rung.
+        assert_eq!(
+            degradation_for(
+                true,
+                244,
+                Some(&WindowScope::Matched),
+                Some(WalkStop::Timeout)
+            ),
+            Degradation::None
+        );
+        assert_eq!(
+            explain_locked_screen(Degradation::AppUnresponsive, false),
+            Degradation::AppUnresponsive
+        );
+        // A locked screen outranks app_unresponsive, matching
+        // `decide_background_input`'s precedence.
+        assert_eq!(
+            explain_locked_screen(Degradation::AppUnresponsive, true),
+            Degradation::ScreenLocked
+        );
     }
 
     #[test]
@@ -1642,6 +1704,7 @@ mod window_scope_contract_tests {
             "ax_window_unresolved",
             "ax_app_launching",
             "app_lookup_timeout",
+            "app_unresponsive",
         ] {
             assert!(
                 description.contains(code),

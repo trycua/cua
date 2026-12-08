@@ -1412,6 +1412,10 @@ pub fn register_all(
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) {
+    // Bound every accessibility request this process makes, including ones
+    // from elements no caller sets a timeout on, so one blocked app cannot
+    // hold a tool for the system's longer default.
+    crate::ax::responsiveness::install_default_messaging_timeout();
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
         registry.guard_store(),
@@ -1668,6 +1672,7 @@ mod open_menu_refusal_tests {
             element,
             screen_locked,
             locked_on_screen_siblings: None,
+            app_unresponsive: false,
         }
     }
 

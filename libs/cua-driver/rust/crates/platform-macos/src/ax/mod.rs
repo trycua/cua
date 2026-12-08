@@ -26,6 +26,8 @@ pub mod enablement;
 pub mod exact_target;
 pub mod launch;
 pub(crate) mod main_thread;
+pub(crate) mod menu_reads;
+pub mod responsiveness;
 pub mod reveal_scroll;
 pub mod snapshot;
 pub mod tree;

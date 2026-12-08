@@ -19,6 +19,13 @@
 //!   * `arguments = …`
 //!   * `environment = …` — always set, from the user's account record
 //!     plus caller overrides (see `launch_env`)
+//!
+//! LaunchServices merges the configured environment over the environment
+//! of the process that makes the call; it cannot remove a variable. So the
+//! public entry points never make the call from the driver: they hand the
+//! request to a short-lived helper process whose own environment is exactly
+//! the launch environment (see `launch_helper`), and only the helper calls
+//! [`open_in_this_process`].
 //!   * `appleEvent = oapp|rapp(<bundleId>)` — synthetic `aevt/oapp` or
 //!     `aevt/rapp` AppleEvent so LaunchServices reliably triggers window
 //!     creation on cold launch and reopens a running app's hidden window.
@@ -32,7 +39,7 @@
 //! selector which `objc2-foundation 0.2.2` does not bind natively — we
 //! hand-roll the binding in [`apple_event`] via `extern_methods!`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +48,8 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_foundation::{NSAppleEventDescriptor, NSArray, NSDictionary, NSError, NSString, NSURL};
+
+use super::launch_helper::LaunchRequest;
 
 /// FourCharCode helper — packs a 4-byte ASCII tag into a `u32` the same way
 /// Apple's CoreServices headers do (`kCoreEventClass = 'aevt'` etc).
@@ -57,10 +66,11 @@ const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
 /// Caller-friendly launch options. Mirrors the subset of
 /// `NSWorkspaceOpenConfiguration` properties Swift `AppLauncher` sets.
 ///
-/// Always sends `activates = false` + `addsToRecentItems = false`, and
-/// always sets an explicit environment built from the user's account
-/// record with `environment` applied on top. `arguments` and the AppleEvent
-/// are applied only when present.
+/// Always sends `activates = false` + `addsToRecentItems = false`. The
+/// launched app's environment is exactly the one built from the user's
+/// account record with `environment` applied on top; nothing of the
+/// driver's own environment is added. `arguments` and the AppleEvent are
+/// applied only when present.
 #[derive(Default, Debug, Clone)]
 pub struct OpenConfig {
     /// `--args` for the launched process. Passed as argv entries (no shell
@@ -104,7 +114,7 @@ fn application_event(target_already_running: bool, creates_new_instance: bool) -
 /// One-shot timeout for the LaunchServices completion handler. A wedged
 /// `open(...)` call returns `Err(LaunchError::Timeout)` instead of hanging
 /// the calling thread forever.
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Errors returned by the NSWorkspace launch helpers.
@@ -121,6 +131,29 @@ pub enum LaunchError {
     Timeout,
     #[error("invalid url: {0}")]
     BadUrl(String),
+    #[error("launch helper failed: {0}")]
+    Helper(String),
+}
+
+impl LaunchRequest {
+    /// The request for launching `app` with `cfg`, handing it `urls`.
+    ///
+    /// The environment is complete: the user's launch environment with the
+    /// caller's variables from `cfg.environment` applied last.
+    fn new(app: &str, urls: &[String], cfg: &OpenConfig) -> Self {
+        let environment: BTreeMap<String, String> =
+            super::launch_env::current_user_launch_environment(&cfg.environment)
+                .into_iter()
+                .collect();
+        LaunchRequest {
+            app: app.to_owned(),
+            urls: urls.to_vec(),
+            arguments: cfg.arguments.clone(),
+            environment,
+            creates_new_instance: cfg.creates_new_instance,
+            apple_event_bundle_id: cfg.apple_event_bundle_id.clone(),
+        }
+    }
 }
 
 /// Launch the application bundle at `app_url`, no URL handoff.
@@ -142,9 +175,43 @@ pub enum LaunchError {
 ///     can't be re-opened from its `path()` string),
 ///   * a filesystem path to an `.app` bundle (`/Applications/Foo.app`),
 ///   * a URL string with a scheme (`file:///...`, `http://...`).
-pub fn open_application(
+///
+/// Returns the pid of the launched (or reopened) app. The LaunchServices
+/// call is made by the launch helper, so the app gets exactly the launch
+/// environment and none of the driver's own variables.
+pub fn open_application(app_url: &str, cfg: &OpenConfig) -> Result<i32, LaunchError> {
+    super::launch_helper::launch(&LaunchRequest::new(app_url, &[], cfg))
+}
+
+/// Make the LaunchServices call for `request` from this process.
+///
+/// LaunchServices gives the app this process's environment merged with the
+/// request's, so only the launch helper, whose environment is the request's
+/// environment, may call this.
+pub(crate) fn open_in_this_process(request: &LaunchRequest) -> Result<i32, LaunchError> {
+    let cfg = OpenConfig {
+        arguments: request.arguments.clone(),
+        environment: Default::default(),
+        creates_new_instance: request.creates_new_instance,
+        apple_event_bundle_id: request.apple_event_bundle_id.clone(),
+    };
+    let running = if request.urls.is_empty() {
+        open_application_in_this_process(&request.app, &cfg, &request.environment)?
+    } else {
+        open_urls_with_application_in_this_process(
+            &request.urls,
+            &request.app,
+            &cfg,
+            &request.environment,
+        )?
+    };
+    Ok(unsafe { running.processIdentifier() })
+}
+
+fn open_application_in_this_process(
     app_url: &str,
     cfg: &OpenConfig,
+    environment: &BTreeMap<String, String>,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
@@ -154,7 +221,7 @@ pub fn open_application(
         cfg.creates_new_instance,
     );
     let reopening = event == ApplicationEvent::Reopen;
-    let config = build_configuration(cfg, event);
+    let config = build_configuration(cfg, event, environment);
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
     // NSWorkspace may invoke its completion on another thread; retain atomic
@@ -199,14 +266,26 @@ fn unhide_without_activating(running: &NSRunningApplication) {
 /// NSWorkspace.shared.open(urls, withApplicationAt: appURL,
 ///                         configuration: cfg) { app, err in … }
 /// ```
+///
+/// Returns the pid of the app. Like [`open_application`], the call is made
+/// by the launch helper.
 pub fn open_urls_with_application(
     urls: &[String],
     app_url: &str,
     cfg: &OpenConfig,
+) -> Result<i32, LaunchError> {
+    super::launch_helper::launch(&LaunchRequest::new(app_url, urls, cfg))
+}
+
+fn open_urls_with_application_in_this_process(
+    urls: &[String],
+    app_url: &str,
+    cfg: &OpenConfig,
+    environment: &BTreeMap<String, String>,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
-    let config = build_configuration(cfg, ApplicationEvent::Open);
+    let config = build_configuration(cfg, ApplicationEvent::Open, environment);
     let reconciliation = Reconciliation::new(cfg);
 
     let ns_urls: Vec<Retained<NSURL>> = urls
@@ -243,11 +322,12 @@ pub fn open_urls_with_application(
 /// Build an `NSWorkspaceOpenConfiguration` from `cfg`.
 ///
 /// Always sets `activates = false` and `addsToRecentItems = false` to match
-/// Swift's background-launch invariant, and always sets an explicit
-/// environment for the launched app.
+/// Swift's background-launch invariant, and always sets `environment` as
+/// the launched app's environment.
 fn build_configuration(
     cfg: &OpenConfig,
     application_event: ApplicationEvent,
+    environment: &BTreeMap<String, String>,
 ) -> Retained<NSWorkspaceOpenConfiguration> {
     let config = unsafe { NSWorkspaceOpenConfiguration::configuration() };
     unsafe {
@@ -265,14 +345,10 @@ fn build_configuration(
             config.setArguments(&arr);
         }
 
-        // Always set the environment. Left unset, LaunchServices starts the
-        // app with this process's own environment, so a driver running as a
-        // daemon or with a private HOME would hand its HOME and service PATH
-        // to every app. The launch environment is built from the user's
-        // account record instead (see `launch_env`), with the caller's
-        // explicit variables applied last. The driver's environment is never
-        // merged in wholesale: it can carry tokens and API keys.
-        let environment = super::launch_env::current_user_launch_environment(&cfg.environment);
+        // Always set the environment. LaunchServices merges it over this
+        // process's own environment; it cannot remove a variable. This runs
+        // in the launch helper, whose own environment is this same launch
+        // environment, so the merge adds nothing of the driver's.
         let entries: Vec<(&String, &String)> = environment.iter().collect();
         let keys: Vec<Retained<NSString>> =
             entries.iter().map(|(k, _)| NSString::from_str(k)).collect();

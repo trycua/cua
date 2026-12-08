@@ -3073,13 +3073,17 @@ fn set_select_via_js(
     // Spawn osascript with a 10-second deadline. A stuck Safari permission
     // prompt or unresponsive renderer can cause wait() to block indefinitely,
     // which would stall the MCP tool handler permanently.
-    let mut child = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&apple_script)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("osascript launch failed: {e}"))?;
+    // `tell application "Safari"` starts Safari if it is not running, with
+    // osascript's environment; never hand it the driver's.
+    let mut child = crate::apps::launch_env::isolate_command(&mut std::process::Command::new(
+        "/usr/bin/osascript",
+    ))
+    .arg("-e")
+    .arg(&apple_script)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .map_err(|e| anyhow::anyhow!("osascript launch failed: {e}"))?;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {

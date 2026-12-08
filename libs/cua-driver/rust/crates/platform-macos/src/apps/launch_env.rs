@@ -17,6 +17,14 @@
 //! standard system `PATH`, and the per-user temporary directory. A few
 //! locale variables are kept from the driver. Variables the caller passes
 //! to `launch_app` are applied last and always win.
+//!
+//! Setting `NSWorkspaceOpenConfiguration.environment` is not enough on its
+//! own: LaunchServices merges it over the environment of the process that
+//! makes the call and cannot remove a variable. The call is therefore made
+//! by `launch_helper`, a child started with this environment and nothing
+//! else, so the app's environment is exactly this one. Other children that
+//! can start apps (`osascript`, `open`) get the same treatment through
+//! [`isolate_command`].
 
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -124,6 +132,27 @@ pub(crate) fn current_user_launch_environment(
         |name| std::env::var(name).ok(),
         overrides,
     )
+}
+
+/// Give `command` the launch environment instead of the driver's own.
+///
+/// For a child of the driver that can start an app through LaunchServices
+/// (`osascript` telling an app that is not running, `open`): LaunchServices
+/// hands such an app the child's environment, so the child must not carry
+/// the driver's settings, tokens or API keys.
+pub(crate) fn isolate_command(command: &mut std::process::Command) -> &mut std::process::Command {
+    command
+        .env_clear()
+        .envs(current_user_launch_environment(&HashMap::new()))
+}
+
+/// [`isolate_command`] for a tokio command.
+pub(crate) fn isolate_async_command(
+    command: &mut tokio::process::Command,
+) -> &mut tokio::process::Command {
+    command
+        .env_clear()
+        .envs(current_user_launch_environment(&HashMap::new()))
 }
 
 fn is_valid_name(name: &str) -> bool {
@@ -371,6 +400,33 @@ mod tests {
     #[test]
     fn unknown_uid_has_no_account() {
         assert_eq!(user_account(3_999_999_999), None);
+    }
+
+    #[test]
+    fn isolated_command_runs_with_only_the_launch_environment() {
+        let mut command = std::process::Command::new("/usr/bin/env");
+        // Stand-ins for driver secrets in the environment the command would
+        // otherwise inherit.
+        command
+            .env("CUA_API_KEY", "sk-cua-test")
+            .env("SECRET_TOKEN_TEST", "do-not-leak");
+        isolate_command(&mut command);
+        let output = command.output().unwrap();
+        let env: HashMap<String, String> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        assert!(!env.contains_key("CUA_API_KEY"));
+        assert!(!env.contains_key("SECRET_TOKEN_TEST"));
+        assert!(!env.keys().any(|k| k.starts_with("CARGO_")));
+        let mut expected = current_user_launch_environment(&HashMap::new());
+        expected.extend(
+            env.get("__CF_USER_TEXT_ENCODING")
+                .map(|v| ("__CF_USER_TEXT_ENCODING".to_owned(), v.clone())),
+        );
+        assert_eq!(env, expected);
     }
 
     #[test]

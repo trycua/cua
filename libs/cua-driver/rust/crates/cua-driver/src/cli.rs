@@ -3047,10 +3047,9 @@ pub fn run_call(
 ///
 /// By default a tool's `structuredContent` is printed as JSON (with any image
 /// payload merged in) and its text blocks are left out, because for most tools
-/// the text only restates the structured data. A few tools put their real
-/// output in the text block: `get_guide` returns the guide itself as text and
-/// only its metadata as structured content, so the default output never showed
-/// a guide. `text_only` (`--text`) prints the text blocks instead; a result
+/// the text only restates the structured data. Tools whose output is prose,
+/// such as `get_guide` (which also carries the guide as structured `text`),
+/// read better as plain text. `text_only` (`--text`) prints the text blocks instead; a result
 /// with no text blocks falls back to the default output. `with_text` prints
 /// the text blocks after the JSON, for the `page` reads in `call_keeps_text`.
 fn render_call_stdout(

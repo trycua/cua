@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.73.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.5...cua-driver-rs-v0.73.6) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver:** a dropped private-worker shutdown future still kills by its deadline ([#9268](https://github.com/trycua/cua/issues/9268)) ([c5a20c2](https://github.com/trycua/cua/commit/c5a20c25d0e019df31cdeead3d0e5e825f444fc8))
+* **cua-driver:** get_guide puts the guide text in its structured result ([#9269](https://github.com/trycua/cua/issues/9269)) ([39f0f9c](https://github.com/trycua/cua/commit/39f0f9cb5501448b916bc8244787975964de88ee))
+* **cua-driver:** name the window whose AX tree holds an app's own popup ([#9271](https://github.com/trycua/cua/issues/9271)) ([31040a8](https://github.com/trycua/cua/commit/31040a874b522f4e1de29d39cdbd1bd6ad9402aa))
+
 ## [0.73.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.4...cua-driver-rs-v0.73.5) (2026-12-08)
 
 

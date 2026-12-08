@@ -141,10 +141,17 @@ impl WorkerProcess {
 // or its potentially saturated blocking pool. The thread, not the caller's
 // future, owns the expiry path: once armed it gates transmission, aborts queued
 // shutdown work and schedules cleanup even if the caller stops waiting. Only
-// the shutdown task's completion (or a stand-down before submission) cancels
-// it, so a graceful shutdown does not retain a sleeping thread for its budget.
+// the caller that wins shutdown admission arms it, so a losing caller's earlier
+// deadline can never kill the worker during the winner's graceful budget. Only
+// the shutdown task's completion stands an armed watchdog down, so a graceful
+// shutdown does not retain a sleeping thread for its budget.
+enum WatchdogSignal {
+    Arm,
+    StandDown,
+}
+
 struct ShutdownDeadline {
-    stand_down: std::sync::mpsc::Sender<()>,
+    signal: std::sync::mpsc::Sender<WatchdogSignal>,
     abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     expired: tokio::sync::oneshot::Receiver<DriverError>,
 }
@@ -155,7 +162,7 @@ impl ShutdownDeadline {
         deadline: Instant,
         transmission: &Arc<AtomicU8>,
     ) -> std::io::Result<Self> {
-        let (stand_down, cancelled) = std::sync::mpsc::channel();
+        let (signal, signals) = std::sync::mpsc::channel();
         let (notify, expired) = tokio::sync::oneshot::channel();
         let abort = Arc::new(Mutex::new(None::<tokio::task::AbortHandle>));
         let client = Arc::clone(client);
@@ -164,12 +171,17 @@ impl ShutdownDeadline {
         std::thread::Builder::new()
             .name("cua-private-worker-deadline".into())
             .spawn(move || {
+                // The caller arms or drops this sender synchronously right after
+                // spawning, so this wait is brief. Without admission, never kill.
+                if !matches!(signals.recv(), Ok(WatchdogSignal::Arm)) {
+                    return;
+                }
                 // A disconnect without a stand-down means the shutdown task was
                 // dropped unfinished, so expire now rather than at the deadline.
-                if cancelled
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .is_ok()
-                {
+                if matches!(
+                    signals.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Ok(WatchdogSignal::StandDown)
+                ) {
                     return;
                 }
                 let started = transmission.swap(2, Ordering::AcqRel) == 1;
@@ -189,7 +201,7 @@ impl ShutdownDeadline {
                 let _ = notify.send(error);
             })?;
         Ok(Self {
-            stand_down,
+            signal,
             abort,
             expired,
         })
@@ -373,7 +385,7 @@ impl PrivateWorkerClient {
         // Allocate the fallible watchdog before retiring the client or submitting
         // work. A thread-spawn failure leaves admission open for a later retry.
         let ShutdownDeadline {
-            stand_down,
+            signal,
             abort,
             mut expired,
         } = ShutdownDeadline::new(self, deadline, &transmission).map_err(|error| {
@@ -382,16 +394,17 @@ impl PrivateWorkerClient {
             }
         })?;
         if self.shutdown_started.swap(true, Ordering::AcqRel) {
-            let _ = stand_down.send(());
+            // Dropping the unarmed sender releases this watchdog without cleanup.
             return Err(DriverError::Shutdown);
         }
+        let _ = signal.send(WatchdogSignal::Arm);
         let client = Arc::clone(self);
         let progress = Arc::clone(&transmission);
         // No await separates arming the watchdog from submitting this task, so
         // dropping the caller's future afterwards only stops it waiting.
         let mut task = tokio::task::spawn_blocking(move || {
             let result = client.shutdown_sync_until(deadline, &progress);
-            let _ = stand_down.send(());
+            let _ = signal.send(WatchdogSignal::StandDown);
             result
         });
         *abort

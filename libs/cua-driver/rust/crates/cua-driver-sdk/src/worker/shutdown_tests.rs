@@ -405,45 +405,75 @@ fn shutdown_deadline_bounds_its_own_blocked_write_on(rt: tokio::runtime::Runtime
     assert_interrupted(result, ActionCompletion::Unknown);
 }
 
+fn assert_watchdog_released(
+    client: &Arc<PrivateWorkerClient>,
+    transmission: &AtomicU8,
+    mut expired: tokio::sync::oneshot::Receiver<DriverError>,
+) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        match expired.try_recv() {
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            Ok(error) => panic!("released watchdog reported expiry: {error:?}"),
+        }
+        assert!(Instant::now() < deadline, "released watchdog kept sleeping");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The watchdog releases its client reference when it exits.
+    while Arc::strong_count(client) != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "released watchdog kept its client"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(transmission.load(Ordering::Acquire), 0);
+    assert!(!client.cleanup_started.load(Ordering::Acquire));
+    assert!(
+        client.child.lock().unwrap().try_wait().unwrap().is_none(),
+        "released watchdog killed the worker"
+    );
+}
+
 #[test]
 fn shutdown_deadline_stand_down_releases_watchdog() {
     let dir = tempfile::tempdir().unwrap();
     let client = fixture_client("graceful", &dir.path().join("requests"));
     let transmission = Arc::new(AtomicU8::new(0));
     let ShutdownDeadline {
-        stand_down,
-        mut expired,
-        ..
+        signal, expired, ..
     } = ShutdownDeadline::new(
         &client,
         Instant::now() + Duration::from_secs(60),
         &transmission,
     )
     .unwrap();
-    stand_down.send(()).unwrap();
-    let deadline = Instant::now() + LIMIT;
-    loop {
-        match expired.try_recv() {
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            Ok(error) => panic!("stood-down watchdog reported expiry: {error:?}"),
-        }
-        assert!(
-            Instant::now() < deadline,
-            "stood-down watchdog kept sleeping"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // The watchdog releases its client reference when it stands down.
-    while Arc::strong_count(&client) != 1 {
-        assert!(
-            Instant::now() < deadline,
-            "stood-down watchdog kept its client"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(transmission.load(Ordering::Acquire), 0);
+    signal.send(WatchdogSignal::Arm).unwrap();
+    signal.send(WatchdogSignal::StandDown).unwrap();
+    assert_watchdog_released(&client, &transmission, expired);
+}
+
+#[test]
+fn shutdown_deadline_of_caller_that_lost_admission_never_kills() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = fixture_client("graceful", &dir.path().join("requests"));
+    let transmission = Arc::new(AtomicU8::new(0));
+    let ShutdownDeadline {
+        signal, expired, ..
+    } = ShutdownDeadline::new(
+        &client,
+        Instant::now() + Duration::from_millis(20),
+        &transmission,
+    )
+    .unwrap();
+    // A caller preempted past its own deadline before the admission swap, which
+    // another caller then wins, must not kill the worker during the winner's
+    // graceful budget.
+    std::thread::sleep(Duration::from_millis(60));
     assert!(!client.cleanup_started.load(Ordering::Acquire));
+    drop(signal);
+    assert_watchdog_released(&client, &transmission, expired);
 }
 
 #[test]

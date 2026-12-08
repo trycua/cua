@@ -46,15 +46,14 @@ impl Tool for MoveCursorTool {
     fn def(&self) -> &ToolDef {
         MCURSOR_DEF.get_or_init(|| ToolDef {
             name: "move_cursor".into(),
-            description: "Move the synthetic agent cursor without changing the user's pointer. With target {kind: \"window\", pid, window_id}, x/y are window screenshot pixels (as for click); the background app is also hovered through a pointer of Cua's own, so hover styles, hover-only controls and tooltips appear while the user's pointer stays put (on X11 a second XInput2 master pointer; on Hyprland Cua's input seat), and the result says whether the app saw the hover (hover_delivered). On X11 the call is atomic: it moves, waits dwell_ms and returns what the hover caused (tooltip text and pixels, popups, focus, changed region), so no later call depends on where a pointer was left; follow with get_window_state and act by element token. Wayland compositors other than Hyprland have no per-window hover: the result says hover_delivered=false with code hover_unavailable; delivery_mode:\"foreground\" on X11 moves the user's real pointer. Without a target, x/y are screen coordinates for the overlay only. Only an explicit scope=desktop request moves the real OS pointer in get_desktop_state coordinates.".into(),
+            description: "Move the synthetic agent cursor without changing the user's pointer. With target {kind: \"window\", pid, window_id}, x/y are window screenshot pixels (as for click); the background app is also hovered through a pointer of Cua's own, so hover styles, hover-only controls and tooltips appear while the user's pointer stays put (on X11 a second XInput2 master pointer; on Hyprland Cua's input seat), and the result says whether the app saw the hover (hover_delivered). On X11 the call is atomic: it moves, waits dwell_ms and returns what the hover caused (tooltip text and pixels, popups, focus, changed region), so no later call depends on where a pointer was left; follow with get_window_state and act by element token. Wayland compositors other than Hyprland have no per-window hover: the result says hover_delivered=false with code hover_unavailable; On X11, scope=desktop with dwell_ms moves the user's real pointer, waits and returns the same observation (the only way to see a GTK3 tooltip). Without a target, x/y are screen coordinates for the overlay only. Only an explicit scope=desktop request moves the real OS pointer in get_desktop_state coordinates.".into(),
             input_schema: json!({"type":"object","required":["x","y"],"properties":{
                 "x":{"type":"number","description":"Destination X. Window target: window screenshot pixels. No target: screen coordinates of the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels."},
                 "y":{"type":"number","description":"Destination Y, in the same space as x."},
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "cursor_id":{"type":"string","description":"Cursor instance to move. Default: 'default'."},
                 "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"\"window\" (default) moves only the agent cursor overlay; \"desktop\" moves the real OS pointer."},
-                "dwell_ms":{"type":"integer","minimum":50,"maximum":5000,"description":"Window target on X11 only: how long to wait for the app to react (tooltips need about 500-700 ms) before the call reads the result. Default 900. The call returns as soon as a tooltip has appeared and painted."},
-                "delivery_mode": crate::input::delivery::delivery_mode_schema()
+                "dwell_ms":{"type":"integer","minimum":50,"maximum":5000,"description":"X11 only (window target, or scope=desktop): how long to wait for the app to react (tooltips need about 500-700 ms) before the call reads the result. Default 900. The call returns as soon as a tooltip has appeared and painted."}
             },"additionalProperties":false}),
             read_only: false, destructive: false, idempotent: true, open_world: false,
         })
@@ -70,6 +69,13 @@ impl Tool for MoveCursorTool {
             let xi = x.round() as i32;
             let yi = y.round() as i32;
             let wayland = crate::wayland::is_wayland();
+            // X11 with dwell_ms: move the user's real pointer, wait, and return
+            // what the hover caused (the only way to see a GTK3 tooltip).
+            if !wayland {
+                if let Some(dwell) = args.get("dwell_ms").and_then(Value::as_u64) {
+                    return self.desktop_hover_x11(&args, (xi, yi), dwell).await;
+                }
+            }
             let result = spawn_blocking_bounded("move_cursor", foreground_budget(0), move || {
                 // Only the Wayland routes read the input space.
                 let space = if wayland {
@@ -169,7 +175,7 @@ impl MoveCursorTool {
         if !crate::wayland::is_wayland() {
             if let Some((sx, sy)) = screen {
                 return self
-                    .hover_x11(args, pid, xid, (shot_x, shot_y), (sx, sy), delivery, &moved)
+                    .hover_x11(args, pid, xid, (shot_x, shot_y), (sx, sy), &moved)
                     .await;
             }
         }
@@ -193,6 +199,37 @@ impl MoveCursorTool {
         window_hover_result(&moved, args, outcome)
     }
 
+    /// `scope: "desktop"` with `dwell_ms` on X11: a real-pointer hover with the
+    /// same atomic observation as the background hover.
+    async fn desktop_hover_x11(&self, args: &Value, at: (i32, i32), dwell_ms: u64) -> ToolResult {
+        let hover = crate::input::VirtualPointerHover {
+            target_window: 0,
+            x: at.0,
+            y: at.1,
+            dwell_ms: crate::input::clamp_hover_dwell(Some(dwell_ms)),
+        };
+        let budget = foreground_budget(0) + std::time::Duration::from_millis(hover.dwell_ms);
+        let observed = spawn_blocking_bounded("move_cursor_hover", budget, move || {
+            crate::input::send_real_pointer_hover(&hover)
+        })
+        .await;
+        match observed {
+            Ok(Ok(obs)) => {
+                let moved = format!("Moved the real desktop pointer to ({}, {})", at.0, at.1);
+                x11_hover_result(
+                    &moved,
+                    args,
+                    (f64::from(at.0), f64::from(at.1)),
+                    (f64::from(at.0), f64::from(at.1)),
+                    &obs,
+                    &[],
+                )
+            }
+            Ok(Err(error)) => hover_error_result(error, "desktop hover"),
+            Err(error) => ToolResult::error(format!("Task error: {error}")),
+        }
+    }
+
     /// X11: hover through a second XInput2 master pointer (background) or the
     /// user's real pointer (foreground), dwell, and return what it caused.
     #[allow(clippy::too_many_arguments)]
@@ -203,7 +240,6 @@ impl MoveCursorTool {
         xid: u64,
         shot: (f64, f64),
         screen: (f64, f64),
-        delivery: crate::input::delivery::DeliveryMode,
         moved: &str,
     ) -> ToolResult {
         let hover = crate::input::VirtualPointerHover {
@@ -213,18 +249,11 @@ impl MoveCursorTool {
             dwell_ms: crate::input::clamp_hover_dwell(args.get("dwell_ms").and_then(Value::as_u64)),
         };
         let cursor_id = resolve_cursor_key(args);
-        let foreground = delivery.is_foreground();
         let dwell = hover.dwell_ms;
         let observed = spawn_blocking_bounded(
             "move_cursor_hover",
             foreground_budget(0) + std::time::Duration::from_millis(dwell),
-            move || {
-                if foreground {
-                    crate::input::send_real_pointer_hover(&hover)
-                } else {
-                    crate::input::send_virtual_pointer_hover(&cursor_id, &hover)
-                }
-            },
+            move || crate::input::send_virtual_pointer_hover(&cursor_id, &hover),
         )
         .await;
         let obs = match observed {
@@ -292,7 +321,7 @@ fn window_hover_result(moved: &str, args: &Value, outcome: HoverOutcome) -> Tool
             "ok": true,
             "hover_delivered": false,
             "code": "hover_unavailable",
-            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or retry with delivery_mode:\"foreground\" on X11 (moves the user's pointer)."
+            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, move_cursor scope=desktop with dwell_ms (moves the user's pointer)."
         }),
         None => json!({"ok": true, "hover_delivered": null}),
     };
@@ -334,7 +363,7 @@ fn x11_hover_result(
     let real_pointer_moved_by_driver = foreground;
     let mut text = if foreground {
         format!(
-            "{moved}; moved the user's REAL pointer there (delivery_mode foreground) and waited {} ms.",
+            "{moved}; moved the user's REAL pointer there (scope desktop) and waited {} ms.",
             obs.dwelled_ms
         )
     } else {
@@ -351,8 +380,9 @@ fn x11_hover_result(
                 " [code hover_tooltip_not_shown] Enter, leave and motion reached the app (hover \
                  styles and hover-only controls react), but GTK3 shows a tooltip only for the \
                  user's own pointer, so a hover tooltip cannot appear for this background \
-                 pointer. To read a tooltip, repeat with delivery_mode:\"foreground\": it moves \
-                 the user's real pointer for dwell_ms and returns the tooltip's pixels.",
+                 pointer. To read a tooltip, repeat as move_cursor {scope:\"desktop\", x, y, dwell_ms} \
+                 (desktop screenshot pixels): it moves the user's real pointer for dwell_ms \
+                 and returns the tooltip's pixels.",
             );
         }
     } else if !tooltip_text.is_empty() {

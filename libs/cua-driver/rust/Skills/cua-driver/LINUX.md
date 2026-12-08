@@ -214,14 +214,20 @@ pointer rests on them, so read them with `get_window_state` right away.
 screenshot pixels, the x,y that `click` and `move_cursor` take), so a
 text-only model can aim a hover from the text alone.
 
+The hover pointer rests where it was put until the next hover or the end of
+the session (`end_session`, or 30 minutes idle), because moving it away would
+hide the controls it revealed. A window opened later at the same place starts
+out hovered; hover somewhere inert, or end the session, to release it.
+
 Limits, stated rather than papered over:
 
 | Surface | Background hover |
 |---|---|
 | X11 / XWayland client, XFCE or any EWMH WM | yes (second master pointer); refuses `target_occluded` / `point_outside_window` before sending anything |
-| X11, `delivery_mode:"foreground"` | warps the user's REAL pointer with XTEST (`real_pointer_moved_by_driver:true`) |
-| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat with `delivery_mode:"foreground"` to read it (moves the user's pointer for `dwell_ms`). Qt and others not verified |
+| X11, `move_cursor {scope:"desktop", x, y, dwell_ms}` | warps the user's REAL pointer with XTEST (desktop screenshot pixels), waits and returns the same observation; the way to see a GTK3 tooltip |
+| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat as `move_cursor {scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
 | Hyprland with the Cua plugin | yes (agent seat), unchanged |
+| XWayland clients under a compositor | not verified: XWayland masters are driven by the compositor, so `XIWarpPointer` on an added master may not move; treat as `hover_unavailable` unless the reply says `hover_delivered` |
 | Other Wayland compositors (GNOME, KDE, niri, sway) | no per-window hover without moving the compositor's pointer: the reply has `hover_delivered:false`, `code:"hover_unavailable"`; only the drawn agent cursor moved |
 | Chromium/Electron, Qt, an app holding a pointer grab (open menu) | not verified yet; read the reply's `popups`/`region_changed_pct` and fall back to `browser_pointer` hover for web content |
 

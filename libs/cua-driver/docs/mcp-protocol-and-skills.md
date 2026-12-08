@@ -114,7 +114,7 @@ so Driver does not add cache hints to that method.
 
 A model re-reads every listed tool schema on every turn, so `tools/list` is
 lean by default: the core of the observe, act, batch and browser loop in
-compact form, not the whole inventory (about 140 KB, 60 or more tools).
+compact form, not the whole inventory (about 140 KB, 60 or more tools; the lean list is about 77 KB).
 
 - **Listed by default:** `get_window_state`, `list_windows`, `list_apps`,
   `launch_app`, `zoom`, `get_desktop_state`, `click`, `type_text`, `press_key`,
@@ -134,11 +134,13 @@ compact form, not the whole inventory (about 140 KB, 60 or more tools).
   CLI and the contract manifest keep the full inventory. A client that calls
   only tools it was handed (Claude Code) needs the opt-in below to reach an
   unlisted tool.
-- **Lean entries** keep `name`, a description cut at a sentence boundary,
-  `inputSchema` (optional advanced properties the server still accepts, such
-  as `target`, `ui_tree_revision`, `capture_id`, `debug_image_out` and
-  `post_action_wait`, are not advertised) and `annotations`. They omit
-  `outputSchema`, `capabilities` and `risk`.
+- **Lean entries** keep `name`, the whole `description`, `inputSchema`
+  (optional advanced properties the server still accepts, such as `target`,
+  `ui_tree_revision`, `capture_id`, `debug_image_out` and `post_action_wait`,
+  are not advertised) and `annotations`. They omit `outputSchema`,
+  `capabilities` and `risk`. Prose is never cut: a first version that cut
+  descriptions at a sentence boundary lost the semantics of `drag` results and
+  doubled its calls in the benchmark.
 - **Opt in:** `tools/list` with `{"profile":"full"}` returns the complete
   list. `CUA_DRIVER_TOOLS=full` in the server's environment makes that the
   default; `CUA_DRIVER_TOOLS=lean,clipboard_write,browser_dialog` (or

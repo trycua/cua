@@ -24,9 +24,9 @@
 //!   `{"profile": "full"}` or the environment `CUA_DRIVER_TOOLS=full`.
 //!   `CUA_DRIVER_TOOLS=lean,name,...` (or `{"include": [...]}`) adds named
 //!   tools to the lean list for a host whose model needs them.
-//! - Listed tools keep their names, required arguments and semantics. Advanced
-//!   optional properties that the server still accepts are left out of the
-//!   advertised schema, and long prose is cut at a sentence boundary.
+//! - Listed tools keep their names, required arguments, descriptions and
+//!   semantics. Advanced optional properties that the server still accepts are
+//!   left out of the advertised schema. Prose is never cut.
 //! - Metadata no model reads (`outputSchema`, `capabilities`, `risk`) is
 //!   dropped from the lean entries; the structured results are unchanged.
 
@@ -86,11 +86,6 @@ const ADVANCED_PROPERTIES: &[&str] = &[
     "debug_image_out",
     "post_action_wait",
 ];
-
-/// Longest tool description, in characters, before it is cut at a sentence.
-const DESCRIPTION_MAX: usize = 900;
-/// Longest property description, in characters, before it is cut at a sentence.
-const PROPERTY_DESCRIPTION_MAX: usize = 200;
 
 /// Which tools a `tools/list` answer carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,7 +215,7 @@ fn note_hidden_tools(guide: &mut Value, hidden: &[String]) {
     }
 }
 
-/// One lean entry: name, shortened description, compacted input schema and
+/// One lean entry: name, whole description, compacted input schema and
 /// the behavioural annotations. `outputSchema`, `capabilities` and `risk`
 /// are not read by a model and are left to the full profile.
 fn compact_entry(tool: &Value) -> Value {
@@ -230,11 +225,10 @@ fn compact_entry(tool: &Value) -> Value {
             entry.insert(key.into(), value.clone());
         }
     }
-    if let Some(description) = tool.get("description").and_then(Value::as_str) {
-        entry.insert(
-            "description".into(),
-            Value::String(shorten_description(description)),
-        );
+    // Descriptions are kept whole: a cut one lost the semantics that tell the
+    // model what a result means (measured: a cut `drag` doubled its calls).
+    if let Some(description) = tool.get("description") {
+        entry.insert("description".into(), description.clone());
     }
     if let Some(schema) = tool.get("inputSchema") {
         entry.insert("inputSchema".into(), compact_schema(schema));
@@ -258,85 +252,8 @@ fn compact_schema(schema: &Value) -> Value {
                 properties.remove(*name);
             }
         }
-        for property in properties.values_mut() {
-            shorten_property(property);
-        }
     }
     schema
-}
-
-fn shorten_property(property: &mut Value) {
-    let Some(object) = property.as_object_mut() else {
-        return;
-    };
-    if let Some(description) = object.get("description").and_then(Value::as_str) {
-        if description.chars().count() > PROPERTY_DESCRIPTION_MAX {
-            let cut = cut_at_sentence(description, PROPERTY_DESCRIPTION_MAX);
-            object.insert("description".into(), Value::String(cut));
-        }
-    }
-}
-
-/// Cut a tool description to [`DESCRIPTION_MAX`], keeping a trailing pointer
-/// to `get_guide` (the hint the registry appends) when there is one.
-fn shorten_description(description: &str) -> String {
-    if description.chars().count() <= DESCRIPTION_MAX {
-        return description.to_owned();
-    }
-    let tail = guide_tail(description);
-    let budget = DESCRIPTION_MAX.saturating_sub(tail.map_or(0, |t| t.chars().count() + 1));
-    let body_end = tail.map_or(description.len(), |t| description.len() - t.len());
-    let head = cut_at_sentence(description[..body_end].trim_end(), budget);
-    match tail {
-        Some(tail) => format!("{head} {tail}"),
-        None => head,
-    }
-}
-
-/// The final sentence of a description when it points at `get_guide`.
-fn guide_tail(description: &str) -> Option<&str> {
-    let at = description.rfind("get_guide(")?;
-    if description.len() - at > 160 {
-        return None;
-    }
-    let start = description[..at]
-        .rfind(". ")
-        .map(|i| i + 2)
-        .or_else(|| description[..at].rfind('\n').map(|i| i + 1))
-        .unwrap_or(0);
-    Some(&description[start..])
-}
-
-/// `text` cut to at most `max` characters at the last sentence or line end,
-/// or at a word when no boundary falls in the second half. Never leaves an
-/// unbalanced backtick.
-fn cut_at_sentence(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let window: String = text.chars().take(max).collect();
-    let floor = window.len() / 2;
-    let boundary = window
-        .rmatch_indices(['.', '\n', ';'])
-        .map(|(i, _)| i)
-        .find(|i| {
-            *i >= floor
-                && window[i + 1..]
-                    .chars()
-                    .next()
-                    .is_none_or(|next| next.is_whitespace())
-        })
-        .map(|i| i + 1)
-        .or_else(|| window.rfind(' '))
-        .unwrap_or(window.len());
-    let mut cut = window[..boundary].trim_end().to_owned();
-    if cut.matches('`').count() % 2 == 1 {
-        if let Some(open) = cut.rfind('`') {
-            cut.truncate(open);
-            cut = cut.trim_end().to_owned();
-        }
-    }
-    cut
 }
 
 #[cfg(test)]
@@ -480,35 +397,18 @@ mod tests {
     }
 
     #[test]
-    fn long_descriptions_are_cut_at_a_sentence_and_keep_the_guide_pointer() {
-        let sentence = "This sentence is padding for the test. ";
-        let body = sentence.repeat(60);
-        let description = format!("{body}Batching rules: `get_guide({{topic:\"batching\"}})`.");
-        let short = shorten_description(&description);
-        assert!(short.chars().count() <= DESCRIPTION_MAX, "{}", short.len());
-        assert!(
-            short.ends_with("`get_guide({topic:\"batching\"})`."),
-            "{short}"
+    fn descriptions_and_property_text_are_kept_whole() {
+        let long = "Sentence. ".repeat(300);
+        let list = json!({"tools": [tool("click", &long, json!({
+            "type": "object",
+            "properties": {"pid": {"type": "integer", "description": long}}
+        }))]});
+        let shaped = shape_with(list, &Profile::resolve_from(None, None));
+        assert_eq!(shaped["tools"][0]["description"], long.as_str());
+        assert_eq!(
+            shaped["tools"][0]["inputSchema"]["properties"]["pid"]["description"],
+            long.as_str()
         );
-        assert!(short.contains("padding for the test. "), "{short}");
-        assert!(shorten_description("Short.") == "Short.");
-    }
-
-    #[test]
-    fn a_cut_never_leaves_an_open_backtick() {
-        let text = format!("{} `unterminated code that runs on", "word ".repeat(40));
-        let cut = cut_at_sentence(&text, 210);
-        assert_eq!(cut.matches('`').count() % 2, 0, "{cut}");
-    }
-
-    #[test]
-    fn long_property_descriptions_are_shortened() {
-        let long = format!("{} End.", "Sentence one is here. ".repeat(30));
-        let mut property = json!({"type": "string", "description": long});
-        shorten_property(&mut property);
-        let text = property["description"].as_str().unwrap();
-        assert!(text.chars().count() <= PROPERTY_DESCRIPTION_MAX);
-        assert!(text.ends_with('.'));
     }
 
     #[test]

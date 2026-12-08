@@ -220,6 +220,13 @@ transition on that same control. Unsupported appearance, scale, zoom,
 window-size, or toolbar geometry refuses without a click; the fallback does not
 authorize generic pixel interaction.
 
+In a disposable Space nobody else is using the display, so the operator can
+start the daemon with `CUA_DRIVER_DISPLAY_UNATTENDED=1` (the Spaces image sets
+it with `launchctl setenv`). A browser call that omits `delivery_mode` then
+means `foreground`, so `browser_prepare` attaches without a refuse-then-retry
+step. The agent cannot set it, and an explicit `delivery_mode:"background"` is
+still honoured, so the background guarantee holds for any caller that asks.
+
 On macOS this attachment cannot stay in the background. Chrome brings itself
 to the front to show its "Allow remote debugging?" prompt for every new
 DevTools connection, and turning remote debugging on needs Chrome in front.

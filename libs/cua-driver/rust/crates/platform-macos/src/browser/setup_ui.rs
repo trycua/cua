@@ -257,6 +257,16 @@ fn initial_setup_tree(
     walk_tree(pid, Some(window_id), None)
 }
 
+/// Whether the walk reached the tab strip: at least one native tab control.
+/// A window that has only just opened (a fresh launch) can answer its first
+/// accessibility walk before Chrome has published the strip; the walk then holds
+/// no tab to tell apart from the one a New Tab press creates.
+fn has_native_tab(nodes: &[AXNode]) -> bool {
+    nodes.iter().any(|node| {
+        node.role == "AXRadioButton" && !node.in_web_content && node.element_index.is_some()
+    })
+}
+
 fn setup_page_proven(nodes: &[AXNode], descriptor: &BrowserSetupDescriptor) -> bool {
     let exact_url = setup_url_omniboxes(nodes, descriptor).len() == 1;
     let exact_page = nodes.iter().any(|node| {
@@ -1573,7 +1583,7 @@ fn set_remote_debugging(
     desired_enabled: bool,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
     let budget = SetupDeadline::start();
-    let initial = initial_setup_tree(pid, window_id, descriptor);
+    let mut initial = initial_setup_tree(pid, window_id, descriptor);
     let initial_checkbox = exact_setup_checkbox(&initial, descriptor);
     let mut handle = match initial_checkbox {
         Ok(Some(_)) => SetupUiHandle {
@@ -1594,6 +1604,14 @@ fn set_remote_debugging(
             injected_global_input: false,
         },
         Ok(None) => {
+            // Re-walk until the tab strip is published, so the later "which tab
+            // is new" proof has a baseline (see `has_native_tab`).
+            let settle_deadline = budget.step(SETUP_UI_UPDATE_TIMEOUT);
+            while !has_native_tab(&initial.nodes) && Instant::now() < settle_deadline {
+                release_actionable_nodes(&initial.nodes);
+                std::thread::sleep(Duration::from_millis(150));
+                initial = initial_setup_tree(pid, window_id, descriptor);
+            }
             let new_tab = new_tab_button(&initial.nodes, descriptor);
             let new_tab = match new_tab {
                 Ok(element) => element,

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/trycua/cua/compare/lume-v0.9.0...lume-v0.10.0) (2026-12-08)
+
+
+### Features
+
+* **lume:** add --audio-device host|null-output|none to lume run ([#9290](https://github.com/trycua/cua/issues/9290)) ([521fd29](https://github.com/trycua/cua/commit/521fd29aba0223741e193e36ee610316fda0d6f1))
+
 ## [0.9.0](https://github.com/trycua/cua/compare/lume-v0.8.0...lume-v0.9.0) (2026-11-24)
 
 

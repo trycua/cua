@@ -21,7 +21,7 @@ fn fetch_tools_list() -> Option<serde_json::Value> {
     }));
     driver.recv();
     driver.send(&serde_json::json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/list"
+        "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"profile": "full"}
     }));
     Some(driver.recv())
 }

@@ -554,7 +554,7 @@ def check_daemon(pins: dict[str, Any], arm: str = "cc-cua-driver") -> list[tuple
 def mcp_list_tools(command: str, args: list[str], env: dict[str, str]) -> list[str]:
     client = rec.McpStdioClient([command, *args], env)
     try:
-        reply = client.request("tools/list", {}, timeout=60)
+        reply = client.request("tools/list", {"profile": "full"}, timeout=60)
         return [t["name"] for t in reply.get("result", {}).get("tools", [])]
     finally:
         client.close()
@@ -616,7 +616,7 @@ def real_capture_check(ctx: "Ctx", arm: str) -> tuple[str, str, str]:
                 )
             return result
 
-        listed = client.request("tools/list", {}, timeout=60)
+        listed = client.request("tools/list", {"profile": "full"}, timeout=60)
         if listed.get("error"):
             raise RuntimeError(str(listed["error"])[:300])
         tools = {t["name"]: t for t in (listed.get("result") or {}).get("tools", [])}

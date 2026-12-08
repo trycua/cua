@@ -997,7 +997,10 @@ async fn dispatch_request(
             Response::ok(id, initialize_result())
         }
 
-        "tools/list" => Response::ok(id, provider.tools_list()),
+        "tools/list" => Response::ok(
+            id,
+            crate::lean_tools::shape_tools_list(provider.tools_list(), req.params.as_ref()),
+        ),
 
         "tools/call" => match req.tool_call() {
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),

@@ -58,7 +58,9 @@ fn text(result: &Value) -> String {
 #[test]
 fn tools_list_has_get_guide_and_the_tools_that_need_it_point_at_it() {
     let Some(mut driver) = spawn() else { return };
-    driver.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    driver.send(
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"profile": "full"}}),
+    );
     let listed = driver.recv();
     let tools = listed["result"]["tools"].as_array().expect("tools array");
     let describe = |name: &str| -> Option<String> {

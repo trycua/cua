@@ -26,7 +26,7 @@ fn all_expected_tools_registered() {
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     d.recv();
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"profile":"full"}}));
     let resp = d.recv();
     let tools = resp["result"]["tools"].as_array().expect("tools array");
     let names: std::collections::HashSet<&str> =
@@ -142,7 +142,7 @@ fn deprecated_tools_are_marked_in_tools_list() {
 
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     d.recv();
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"profile":"full"}}));
     let resp = d.recv();
     let tools = resp["result"]["tools"].as_array().expect("tools array");
 

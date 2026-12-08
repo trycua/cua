@@ -111,6 +111,7 @@ cua-driver run_script '{"session":"run-1","script":"const app = await cua.getApp
 - Every driver call passes the same session, permission, capability-manifest and approval checks as a direct call, so a script grants nothing the same direct calls lack. It cannot call `run_steps`, `run_script`, `set_config` or tools outside its allowlist.
 - Sandbox: QuickJS with no filesystem, network, process, timers or environment. Limits: `timeout_ms` wall time (default 30000, max 120000), `max_calls` driver calls (default 100, max 500), a 32 MiB heap, a bounded stack, and a 64 KiB script. The script stops when the request is cancelled.
 - `run_script` is on by default. Whoever runs the driver can turn it off with `CUA_DRIVER_DISABLE_RUN_SCRIPT=1` or `"disable_run_script": true` in `~/.cua-driver/config.json` (the older `CUA_DRIVER_EXPERIMENTAL_SCRIPT=0` and `"experimental_script": false` also work). `set_config` cannot change it. When it is off, it is not in `tools/list`.
+- `tools/list` is lean by default: tools a GUI task rarely needs (recording, cursor theming, `set_config`, session lifecycle, rare browser variants) are not listed but stay callable by name, and `get_guide`'s description names them. The host sets `CUA_DRIVER_TOOLS=full` (or `lean,<tool>,...` to add some) in the MCP server environment to list them.
 
 ## Pixel coordinates
 

@@ -110,6 +110,41 @@ The Skills extension follows accepted SEP-2640 at
 pending. In particular, cache metadata for `skills/get` is unresolved upstream,
 so Driver does not add cache hints to that method.
 
+## Tool list profiles
+
+A model re-reads every listed tool schema on every turn, so `tools/list` is
+lean by default: the core of the observe, act, batch and browser loop in
+compact form, not the whole inventory (about 140 KB, 60 or more tools).
+
+- **Listed by default:** `get_window_state`, `list_windows`, `list_apps`,
+  `launch_app`, `zoom`, `get_desktop_state`, `click`, `type_text`, `press_key`,
+  `hotkey`, `scroll`, `set_value`, `invoke_menu`, `set_window_frame`,
+  `run_steps`, `run_script`, `verify_state`, `check_permissions`, `get_guide`,
+  `get_browser_state`, `browser_prepare`, `browser_click`, `browser_type`,
+  `browser_pointer`, `browser_navigate` (those the platform registers).
+  `double_click`, `right_click`, `drag` and `move_cursor` stay reachable as
+  `run_steps` steps.
+- **Not listed:** recording and replay, cursor theme/badge/motion, `set_config`,
+  session lifecycle, `health_report`, the other browser tools, clipboard and
+  the rest. They are named in the result's `hidden_tools` and in the
+  `get_guide` description.
+- **Advertisement only.** An unlisted tool is still callable by name, and
+  `tools/call` authorizes and validates it against the full registry exactly
+  as before (policy, session, consent, risk). The SDK, the daemon socket, the
+  CLI and the contract manifest keep the full inventory. A client that calls
+  only tools it was handed (Claude Code) needs the opt-in below to reach an
+  unlisted tool.
+- **Lean entries** keep `name`, a description cut at a sentence boundary,
+  `inputSchema` (optional advanced properties the server still accepts, such
+  as `target`, `ui_tree_revision`, `capture_id`, `debug_image_out` and
+  `post_action_wait`, are not advertised) and `annotations`. They omit
+  `outputSchema`, `capabilities` and `risk`.
+- **Opt in:** `tools/list` with `{"profile":"full"}` returns the complete
+  list. `CUA_DRIVER_TOOLS=full` in the server's environment makes that the
+  default; `CUA_DRIVER_TOOLS=lean,clipboard_write,browser_dialog` (or
+  `{"include":[...]}` on the request) adds named tools to the lean list.
+  The request wins over the environment.
+
 ## HTTP limitation
 
 The authenticated loopback HTTP endpoint remains on legacy MCP. It explicitly

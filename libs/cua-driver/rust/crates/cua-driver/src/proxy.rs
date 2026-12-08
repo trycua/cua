@@ -827,7 +827,13 @@ async fn handle_proxy_tool_request(
             Response::ok(id, initialize_result())
         }
 
-        "tools/list" => Response::ok(id, (**cached_tools_list).clone()),
+        "tools/list" => Response::ok(
+            id,
+            cua_driver_core::lean_tools::shape_tools_list(
+                (**cached_tools_list).clone(),
+                req.params.as_ref(),
+            ),
+        ),
 
         "tools/call" => match req.tool_call() {
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),

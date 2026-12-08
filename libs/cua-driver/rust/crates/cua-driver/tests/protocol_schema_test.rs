@@ -72,7 +72,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     d.recv();
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
+    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"profile":"full"}}));
     let list_resp = d.recv();
     let tools = list_resp["result"]["tools"]
         .as_array()
@@ -409,7 +409,7 @@ fn every_native_input_tool_publishes_the_action_result() {
     let mut d = RawDriver::spawn().expect("spawn source-built driver for schema test");
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     d.recv();
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
+    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"profile":"full"}}));
     let list_resp = d.recv();
     let tools = list_resp["result"]["tools"]
         .as_array()

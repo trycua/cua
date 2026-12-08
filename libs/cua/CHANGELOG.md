@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.18](https://github.com/trycua/cua/compare/cua-sdk-v0.31.17...cua-sdk-v0.31.18) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua:** start Windows status helpers without a console window ([#9258](https://github.com/trycua/cua/issues/9258)) ([cb9173e](https://github.com/trycua/cua/commit/cb9173efb4c2bf6e8131df46e69e27be967384fd))
+
 ## [0.31.17](https://github.com/trycua/cua/compare/cua-sdk-v0.31.16...cua-sdk-v0.31.17) (2026-12-08)
 
 

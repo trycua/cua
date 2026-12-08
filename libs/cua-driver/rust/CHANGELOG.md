@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.73.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.6...cua-driver-rs-v0.73.7) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver:** accept an owned dialog's window_id with its owner's element tokens ([#9277](https://github.com/trycua/cua/issues/9277)) ([3452f55](https://github.com/trycua/cua/commit/3452f5566281911e77ae01d3ac6168d33db136c2))
+
 ## [0.73.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.5...cua-driver-rs-v0.73.6) (2026-12-08)
 
 

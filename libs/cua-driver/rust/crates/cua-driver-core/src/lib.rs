@@ -63,6 +63,7 @@ pub mod agent_cursor;
 pub mod app_names;
 pub mod authorization;
 pub mod background_input;
+pub mod background_retry;
 pub mod batch_nudge;
 pub mod batch_tools;
 pub mod blocking;

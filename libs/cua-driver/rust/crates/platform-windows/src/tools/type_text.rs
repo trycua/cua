@@ -963,12 +963,14 @@ fn post_message_readback_observed(
     after: Option<&str>,
     requested_text: &str,
 ) -> bool {
+    // Edit controls store Enter as CRLF, so compare with newlines normalized
+    // or a multiline insert that landed reads as dropped (#7712).
     let chars = |s: &str| normalize_newlines(s).chars().collect::<Vec<char>>();
     matches!(
         (before, after),
         (Some(before), Some(after))
             if before != after
-                && (after.contains(requested_text)
+                && (normalize_newlines(after).contains(&normalize_newlines(requested_text))
                     || typed_over(&chars(before), &chars(after), &chars(requested_text)))
     )
 }
@@ -1084,6 +1086,27 @@ mod post_message_readback_tests {
         let unchanged = unchanged_post_message_result(2);
         assert_eq!(unchanged["verify"], "unchanged");
         assert_eq!(unchanged["effect"], "unverifiable");
+    }
+
+    #[test]
+    fn crlf_stored_multiline_text_is_observed() {
+        // Issue #7712: classic Notepad's Edit control stores each Enter as CRLF.
+        assert!(post_message_readback_observed(
+            Some(""),
+            Some("hello\r\n你好\r\ntest"),
+            "hello\n你好\ntest"
+        ));
+        // Contained after normalization, though the field also changed elsewhere.
+        assert!(post_message_readback_observed(
+            Some("old"),
+            Some("new hello\r\n你好\r\ntest!"),
+            "hello\n你好\ntest"
+        ));
+        assert!(!post_message_readback_observed(
+            Some("old"),
+            Some("new hello\r\n你好"),
+            "hello\n你好\ntest"
+        ));
     }
 
     #[test]

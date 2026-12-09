@@ -2742,7 +2742,13 @@ impl ToolRegistry {
         if has_adapter(crate::security_prompt::ADAPTER_ID) {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
-        crate::tool_activity::note_tool_activity();
+        // Cua Spaces polls permission status even when no agent is using the
+        // desktop. Don't let those checks renew the macOS display-awake hold.
+        let passive_permissions_check = resolved_name == "check_permissions"
+            && args.get("prompt").and_then(Value::as_bool) != Some(true);
+        if !passive_permissions_check {
+            crate::tool_activity::note_tool_activity();
+        }
         let invoke = tool.invoke(args.clone());
         let mut result =
             crate::recording::scope_dispatch_click_capture(pending_turn.as_ref(), async {

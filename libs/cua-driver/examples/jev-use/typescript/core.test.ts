@@ -82,12 +82,7 @@ test('reserved candidates are always available', () => {
 test('visual fixture builds a candidate without claiming interactivity', () => {
   const payload = fixture('parse-visual-regions-submit-v1.json');
   payload.regions[0].interactive = false;
-  const visual = parseVisualRegions(
-    payload,
-    'capture-submit',
-    7,
-    9
-  );
+  const visual = parseVisualRegions(payload, 'capture-submit', 7, 9);
   const page = snapshot('expected');
   page.refs = page.refs.slice(0, 1);
   const selected = validateChoice(
@@ -140,11 +135,19 @@ test('Retina affine mapping keeps the original screenshot point (#4289)', () => 
     tx: 0,
     ty: 0,
   };
-  assert.equal(parseVisualRegions(payload, 'capture-submit', 7, 9).screenshotToAction[0], 1.530612244897959);
+  assert.equal(
+    parseVisualRegions(payload, 'capture-submit', 7, 9).screenshotToAction[0],
+    1.530612244897959
+  );
 });
 
 test('identity screenshot_pixels mapping', () => {
-  const visual = parseVisualRegions(fixture('parse-visual-regions-ambiguous-v1.json'), 'capture-ambiguous', 7, 9);
+  const visual = parseVisualRegions(
+    fixture('parse-visual-regions-ambiguous-v1.json'),
+    'capture-ambiguous',
+    7,
+    9
+  );
   assert.deepEqual(visual.screenshotToAction, [1, 0, 0, 1, 0, 0]);
 });
 
@@ -246,12 +249,7 @@ test('foreground escalation is a distinct visual candidate', () => {
 test('ambiguous visual regions offer only reobserve and abstain', () => {
   const payload = fixture('parse-visual-regions-ambiguous-v1.json');
   for (const region of payload.regions) region.interactive = false;
-  const visual = parseVisualRegions(
-    payload,
-    'capture-ambiguous',
-    7,
-    9
-  );
+  const visual = parseVisualRegions(payload, 'capture-ambiguous', 7, 9);
   const page = snapshot('expected');
   page.refs = page.refs.slice(0, 1);
   assert.deepEqual(
@@ -308,15 +306,9 @@ test('null optionals and ASCII case rules match Python', () => {
 
 test('stale, malformed, and duplicate visual selections fail closed', () => {
   const payload = fixture('parse-visual-regions-submit-v1.json');
-  assert.throws(
-    () => parseVisualRegions(payload, 'new-capture', 7, 9),
-    /stale/
-  );
+  assert.throws(() => parseVisualRegions(payload, 'new-capture', 7, 9), /stale/);
   payload.regions[0].bounds.width = 900;
-  assert.throws(
-    () => parseVisualRegions(payload, 'capture-submit', 7, 9),
-    /outside/
-  );
+  assert.throws(() => parseVisualRegions(payload, 'capture-submit', 7, 9), /outside/);
   const duplicate: Candidate = Object.freeze({
     id: 'duplicate',
     description: 'duplicate',
@@ -336,7 +328,8 @@ test('capture-bound selection rejects a newer capture', () => {
   const page = snapshot('expected');
   page.refs = page.refs.slice(0, 1);
   assert.throws(
-    () => validateChoice('submit-form', buildCandidates(page, 'expected', visual, true), 'new-capture'),
+    () =>
+      validateChoice('submit-form', buildCandidates(page, 'expected', visual, true), 'new-capture'),
     /stale/
   );
 });
@@ -580,7 +573,11 @@ test('visual status is logged for ok, not_installed, and error', async () => {
 
 test('driver errors carry the structured error code', async () => {
   const client = {
-    callTool: async () => ({ isError: true, structuredContent: { code: 'not_installed' }, content: [] }),
+    callTool: async () => ({
+      isError: true,
+      structuredContent: { code: 'not_installed' },
+      content: [],
+    }),
   };
   await assert.rejects(
     () => new Driver(client as never, 'jev-test').call('parse_visual_regions', {}),
@@ -628,7 +625,16 @@ test('visual parse runs only when it can contribute a candidate', async () => {
   assert.equal(step.candidates[0].arguments.delivery_mode, 'background');
 
   rec = recordingDriver([{ capture_id: 'capture-submit' }, payload()]);
-  step = await candidatesForStep(rec.driver, pageWith(true), 'expected', 7, 9, tools, true, 'always');
+  step = await candidatesForStep(
+    rec.driver,
+    pageWith(true),
+    'expected',
+    7,
+    9,
+    tools,
+    true,
+    'always'
+  );
   assert.equal(step.status.status, 'ok');
   assert.equal(step.visual?.captureId, 'capture-submit');
   assert.equal(step.candidates[0].tool, 'browser_click');
@@ -663,7 +669,12 @@ test('structured background refusal escalates but other errors do not', async ()
     id: 'submit-form-foreground',
     arguments: { ...args, delivery_mode: 'foreground' },
   };
-  const dom = { id: 'submit-form', description: 'dom', tool: 'browser_click', arguments: { ref: 'p1:1' } };
+  const dom = {
+    id: 'submit-form',
+    description: 'dom',
+    tool: 'browser_click',
+    arguments: { ref: 'p1:1' },
+  };
   assert.equal(
     backgroundRefusalCode(background, new DriverToolError('refused', 'background_unavailable')),
     'background_unavailable'
@@ -673,7 +684,10 @@ test('structured background refusal escalates but other errors do not', async ()
     'background_occluded'
   );
   assert.equal(
-    backgroundRefusalCode(background, new DriverToolError('refused', 'some_new_code', 'foreground')),
+    backgroundRefusalCode(
+      background,
+      new DriverToolError('refused', 'some_new_code', 'foreground')
+    ),
     'some_new_code'
   );
   assert.equal(
@@ -715,9 +729,7 @@ test('capture-bound click requires capture_id in the advertised schema', () => {
     false
   );
   assert.equal(
-    supportsCaptureBoundClick([
-      { name: 'click', inputSchema: { properties: { capture_id: {} } } },
-    ]),
+    supportsCaptureBoundClick([{ name: 'click', inputSchema: { properties: { capture_id: {} } } }]),
     true
   );
 });

@@ -13,3 +13,8 @@ package = false
 
 [tool.uv.workspace]
 members = []
+
+# Black stops at the nearest pyproject.toml, so it would use its 88-column
+# default here; ruff reads the repository config. Match the repository's 100.
+[tool.black]
+line-length = 100

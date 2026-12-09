@@ -15,7 +15,12 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { TypeSafeClient } from '@typesafe-ai/sdk';
 
 import { providerObservation, validateRequest } from './choose_action.js';
-import { parseVisualRegions, validateChoice, VisualObservationError, type Candidate } from './core.js';
+import {
+  parseVisualRegions,
+  validateChoice,
+  VisualObservationError,
+  type Candidate,
+} from './core.js';
 import { driverEnvironment } from './driver_env.js';
 import { chooseBoundedWithTypeSafe, chooseMockForTask } from './jev_adapter.js';
 import { parseWindowState, type NativeObservation } from './native.js';
@@ -82,7 +87,8 @@ export function parseArgs(argv: string[]): Arguments {
   if (result.provider !== 'mock' && result.provider !== 'live' && result.provider !== 's1') {
     throw new Error('--provider must be mock, live, or s1');
   }
-  if (!Number.isInteger(result.pid) || (result.pid as number) <= 0) throw new Error('--pid is required');
+  if (!Number.isInteger(result.pid) || (result.pid as number) <= 0)
+    throw new Error('--pid is required');
   if (!result.stateFile) throw new Error('--state-file is required');
   if (result.platform && !['macos', 'windows', 'linux'].includes(result.platform)) {
     throw new Error('--platform must be macos, windows, or linux');
@@ -117,7 +123,10 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function findWindow(driver: Driver, pid: number, title: string) {
   for (let attempt = 0; attempt < 40; attempt += 1) {
-    const windows = ((await driver.call('list_windows', { pid })).windows ?? []) as Record<string, any>[];
+    const windows = ((await driver.call('list_windows', { pid })).windows ?? []) as Record<
+      string,
+      any
+    >[];
     const match = windows.find((window) => window.title === title && window.is_on_screen !== false);
     if (match) return match;
     await sleep(250);
@@ -149,7 +158,9 @@ async function observe(
   } catch (error) {
     // Drivers before 0.35 always return the full response and refuse the
     // unknown argument.
-    if (!(error instanceof DriverToolError && error.message.includes('unknown argument full_output'))) {
+    if (
+      !(error instanceof DriverToolError && error.message.includes('unknown argument full_output'))
+    ) {
       throw error;
     }
     payload = await driver.call('get_window_state', read);
@@ -158,7 +169,11 @@ async function observe(
 }
 
 /** Add the time since `started` to a step phase and return the elapsed milliseconds. */
-function addPhase(phaseTimings: Record<string, number> | undefined, name: string, started: number): number {
+function addPhase(
+  phaseTimings: Record<string, number> | undefined,
+  name: string,
+  started: number
+): number {
   const elapsedMs = performance.now() - started;
   if (phaseTimings) phaseTimings[name] = (phaseTimings[name] ?? 0) + elapsedMs;
   return elapsedMs;
@@ -266,12 +281,26 @@ async function maybeVisual(
   try {
     const result = await driver.call('parse_visual_regions', {
       capture_id: observation.captureId,
-      options: { kinds: ['text', 'icon'], min_confidence: task.visualMinConfidence, max_regions: 100 },
+      options: {
+        kinds: ['text', 'icon'],
+        min_confidence: task.visualMinConfidence,
+        max_regions: 100,
+      },
     });
-    const visual = parseVisualRegions(result, observation.captureId!, observation.pid, observation.windowId);
+    const visual = parseVisualRegions(
+      result,
+      observation.captureId!,
+      observation.pid,
+      observation.windowId
+    );
     const visualSources: TaskSources = {
       ...sources,
-      visual: new VisualRegionSource(visual, 'background', captureBoundClick, task.visualMinConfidence),
+      visual: new VisualRegionSource(
+        visual,
+        'background',
+        captureBoundClick,
+        task.visualMinConfidence
+      ),
       visualPath: true,
     };
     // One measurement feeds both fields, so visual_observe_ms == parse_ms on success.
@@ -284,7 +313,10 @@ async function maybeVisual(
     if (error instanceof DriverToolError) {
       // A failed parse still cost time; `parse_ms` is reported only on success.
       addPhase(phaseTimings, 'visual_observe_ms', started);
-      return { sources, record: { status: 'error', reason, error_code: error.code ?? 'driver_error' } };
+      return {
+        sources,
+        record: { status: 'error', reason, error_code: error.code ?? 'driver_error' },
+      };
     }
     if (error instanceof VisualObservationError) {
       addPhase(phaseTimings, 'visual_observe_ms', started);
@@ -296,19 +328,30 @@ async function maybeVisual(
 
 async function chooseLive(request: Record<string, unknown>) {
   const validated = validateRequest(request);
-  const criteria = Object.fromEntries(validated.candidates.map(({ id, description }) => [id, description]));
+  const criteria = Object.fromEntries(
+    validated.candidates.map(({ id, description }) => [id, description])
+  );
   const result = await chooseBoundedWithTypeSafe(
     new TypeSafeClient(),
     validated.goal,
     providerObservation(validated),
     criteria
   );
-  return { choice: result.selectedId, confidence: result.confidence, probabilities: result.probabilities };
+  return {
+    choice: result.selectedId,
+    confidence: result.confidence,
+    probabilities: result.probabilities,
+  };
 }
 
 export interface PollResult {
   readonly outcome: Outcome;
-  readonly status: 'verified' | 'refuted' | 'intermediate_witnessed' | 'continuation' | 'intermediate_timeout';
+  readonly status:
+    | 'verified'
+    | 'refuted'
+    | 'intermediate_witnessed'
+    | 'continuation'
+    | 'intermediate_timeout';
   readonly canContinue: boolean;
 }
 
@@ -317,7 +360,7 @@ export async function pollOracle(
   steps: number,
   candidate?: Candidate | null,
   preOracle?: Record<string, unknown> | null,
-  history?: readonly HistoryEntry[] | null,
+  history?: readonly HistoryEntry[] | null
 ): Promise<PollResult> {
   const candidateId = candidate ? candidate.id : null;
   let outcome: Outcome = 'unknown';
@@ -371,8 +414,13 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
     const window = await findWindow(driver, args.pid, task.scope.windowTitle);
     const windowId = Number(window.window_id);
     await writeEvent(args.log, {
-      event: 'start', task: task.id, language: 'typescript', provider: args.provider,
-      platform, pid: args.pid, window_id: windowId,
+      event: 'start',
+      task: task.id,
+      language: 'typescript',
+      provider: args.provider,
+      platform,
+      pid: args.pid,
+      window_id: windowId,
     });
     for (let step = 1; step <= task.maxSteps; step += 1) {
       const oracleState = await task.readOracle();
@@ -396,10 +444,21 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
       const started = performance.now();
       const phaseTimings: Record<string, number> = {};
       const observed = await observeStep(
-        driver, task, args.pid, windowId, platform, new Set(foregroundIds), phaseTimings
+        driver,
+        task,
+        args.pid,
+        windowId,
+        platform,
+        new Set(foregroundIds),
+        phaseTimings
       );
       const visual = await maybeVisual(
-        driver, task, observed.sources, availableTools, captureBoundClick, phaseTimings
+        driver,
+        task,
+        observed.sources,
+        availableTools,
+        captureBoundClick,
+        phaseTimings
       );
       const sources = visual.sources;
       const planStarted = performance.now();
@@ -409,7 +468,11 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
       validateRequest(request);
 
       const decideStarted = performance.now();
-      let decision: { choice: string | null; confidence: number; probabilities: Readonly<Record<string, number>> };
+      let decision: {
+        choice: string | null;
+        confidence: number;
+        probabilities: Readonly<Record<string, number>>;
+      };
       try {
         decision =
           args.provider === 'mock'
@@ -422,16 +485,23 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
         // A tied or malformed score is not an action; fail closed with a
         // logged outcome instead of a stack trace.
         await writeEvent(args.log, {
-          event: 'outcome', outcome: 'unknown', phase: 'decide', step,
-          candidate_count: plan.candidates.length, expected_ids: task.expectedNext(history),
-          error: 'S1ServiceError', reason: error.message.slice(0, 128),
+          event: 'outcome',
+          outcome: 'unknown',
+          phase: 'decide',
+          step,
+          candidate_count: plan.candidates.length,
+          expected_ids: task.expectedNext(history),
+          error: 'S1ServiceError',
+          reason: error.message.slice(0, 128),
         });
         return 'unknown';
       }
       // Measurement (#4312): the declared steps due now, and whether the
       // candidate set offered one. IDs only; no values.
       const expectedIds = task.expectedNext(history);
-      const offered = new Set(plan.candidates.map((candidate) => candidate.id.replace(/:foreground$/, '')));
+      const offered = new Set(
+        plan.candidates.map((candidate) => candidate.id.replace(/:foreground$/, ''))
+      );
       const baseEvent: Record<string, unknown> = {
         event: 'step',
         step,
@@ -452,7 +522,11 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
         await writeEvent(args.log, { ...baseEvent, event: 'outcome', outcome: 'abstained' });
         return 'abstained';
       }
-      const candidate = validateChoice(decision.choice, plan.candidates, sources.visual?.observation.captureId);
+      const candidate = validateChoice(
+        decision.choice,
+        plan.candidates,
+        sources.visual?.observation.captureId
+      );
       assertInScope(candidate, args.pid, windowId);
       Object.assign(baseEvent, nativeTimingFields(started, phaseTimings, providerDecisionMs));
       baseEvent.candidate = candidate.id;
@@ -462,7 +536,10 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
         history.push(task.historyEntry(step, candidate.id));
         noProgress.note('reobserve', candidate.id);
         await writeEvent(args.log, {
-          ...baseEvent, tool: null, act_ms: 0, action_ms: 0,
+          ...baseEvent,
+          tool: null,
+          act_ms: 0,
+          action_ms: 0,
           total_step_ms: Math.round((performance.now() - started) * 100) / 100,
         });
         continue;
@@ -481,7 +558,10 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
           history.push(task.historyEntry(step, candidate.id, undefined, { stale: true }));
           noProgress.note('stale', candidate.id);
           await writeEvent(args.log, {
-            ...baseEvent, tool: candidate.tool, act_ms: actMs, action_ms: actMs,
+            ...baseEvent,
+            tool: candidate.tool,
+            act_ms: actMs,
+            action_ms: actMs,
             total_step_ms: Math.round((performance.now() - started) * 100) / 100,
             action_error: 'stale_element_token',
           });
@@ -493,7 +573,10 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
           history.push(task.historyEntry(step, candidate.id, refusal));
           noProgress.note('refused', candidate.id);
           await writeEvent(args.log, {
-            ...baseEvent, tool: candidate.tool, act_ms: actMs, action_ms: actMs,
+            ...baseEvent,
+            tool: candidate.tool,
+            act_ms: actMs,
+            action_ms: actMs,
             total_step_ms: Math.round((performance.now() - started) * 100) / 100,
             action_error: refusal,
             escalation: { from: 'background', to: 'foreground', allowed: task.allowForeground },
@@ -501,16 +584,25 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
           continue;
         }
         await writeEvent(args.log, {
-          ...baseEvent, event: 'outcome', outcome: 'unknown', phase: 'action',
-          error: error instanceof Error ? error.name : 'Error', tool: candidate.tool,
+          ...baseEvent,
+          event: 'outcome',
+          outcome: 'unknown',
+          phase: 'action',
+          error: error instanceof Error ? error.name : 'Error',
+          tool: candidate.tool,
         });
         return 'unknown';
       }
       const actMs = Math.round((performance.now() - actStarted) * 100) / 100;
-      history.push(task.historyEntry(step, candidate.id, undefined, { outcome: plan.outcomes[candidate.id] }));
+      history.push(
+        task.historyEntry(step, candidate.id, undefined, { outcome: plan.outcomes[candidate.id] })
+      );
       noProgress.note('performed', candidate.id);
       await writeEvent(args.log, {
-        ...baseEvent, tool: candidate.tool, act_ms: actMs, action_ms: actMs,
+        ...baseEvent,
+        tool: candidate.tool,
+        act_ms: actMs,
+        action_ms: actMs,
         total_step_ms: Math.round((performance.now() - started) * 100) / 100,
         delivery_mode: candidate.arguments.delivery_mode ?? null,
       });
@@ -553,7 +645,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     })
     .catch(async (error: unknown) => {
       await writeEvent(args.log, {
-        event: 'outcome', outcome: 'unknown', error: error instanceof Error ? error.name : 'Error',
+        event: 'outcome',
+        outcome: 'unknown',
+        error: error instanceof Error ? error.name : 'Error',
       });
       process.exitCode = 1;
     });

@@ -21,7 +21,10 @@ export type OpenJevErrorCode =
   | 'invalid_response';
 
 export class OpenJevError extends Error {
-  constructor(public readonly code: OpenJevErrorCode, message: string) {
+  constructor(
+    public readonly code: OpenJevErrorCode,
+    message: string
+  ) {
     super(message);
     this.name = 'OpenJevError';
   }
@@ -45,7 +48,7 @@ export type OpenJevTransport = (
   url: string,
   payload: Readonly<Record<string, unknown>>,
   headers: Readonly<Record<string, string>>,
-  timeoutMs: number,
+  timeoutMs: number
 ) => Promise<unknown>;
 
 export function readOpenJevConfig(
@@ -87,10 +90,7 @@ export function validateOpenJevBaseUrl(
     throw new OpenJevError('invalid_url', `${urlName} must not embed credentials`);
   }
   if (parsed.search || parsed.hash) {
-    throw new OpenJevError(
-      'invalid_url',
-      `${urlName} must not contain a query or fragment`
-    );
+    throw new OpenJevError('invalid_url', `${urlName} must not contain a query or fragment`);
   }
   if (hasApiKey && parsed.protocol !== 'https:') {
     throw new OpenJevError(
@@ -205,7 +205,7 @@ export class OpenJevDecisionModel {
 
   constructor(
     readonly config: OpenJevConfig = readOpenJevConfig(),
-    private readonly transport: OpenJevTransport = defaultOpenJevTransport,
+    private readonly transport: OpenJevTransport = defaultOpenJevTransport
   ) {}
 
   async score(request: unknown): Promise<OpenJevScores> {
@@ -231,19 +231,11 @@ export class OpenJevDecisionModel {
     };
     if (this.config.apiKey) headers.Authorization = 'Bearer ' + this.config.apiKey;
     const response = record(
-      await this.transport(
-        openJevSystemOneUrl(baseUrl),
-        payload,
-        headers,
-        this.config.timeoutMs,
-      ),
-      'OpenJev response is not an object',
+      await this.transport(openJevSystemOneUrl(baseUrl), payload, headers, this.config.timeoutMs),
+      'OpenJev response is not an object'
     );
     const answers = record(response.answers, 'OpenJev response has no answers object');
-    const answer = record(
-      answers.candidate,
-      'OpenJev candidate answer is not an object',
-    );
+    const answer = record(answers.candidate, 'OpenJev candidate answer is not an object');
     if (answer.type !== 'choice') {
       throw new OpenJevError('invalid_response', 'OpenJev candidate answer is not a choice');
     }
@@ -253,10 +245,7 @@ export class OpenJevDecisionModel {
     if (!finiteUnit(answer.confidence)) {
       throw new OpenJevError('invalid_response', 'OpenJev confidence is invalid');
     }
-    const probabilities = record(
-      answer.probabilities,
-      'OpenJev probabilities are missing',
-    );
+    const probabilities = record(answer.probabilities, 'OpenJev probabilities are missing');
     const ids = validated.candidates.map(({ id }) => id);
     if (
       Object.keys(probabilities).length !== ids.length ||
@@ -264,12 +253,10 @@ export class OpenJevDecisionModel {
     ) {
       throw new OpenJevError(
         'invalid_response',
-        'OpenJev probabilities do not match the candidate set',
+        'OpenJev probabilities do not match the candidate set'
       );
     }
-    const numeric = Object.fromEntries(
-      ids.map((id) => [id, probabilities[id] as number])
-    );
+    const numeric = Object.fromEntries(ids.map((id) => [id, probabilities[id] as number]));
     const mass = Object.values(numeric).reduce((sum, value) => sum + value, 0);
     if (Math.abs(mass - 1) > 0.02) {
       throw new OpenJevError('invalid_response', 'OpenJev probability mass is invalid');
@@ -279,7 +266,7 @@ export class OpenJevDecisionModel {
     if (winners.length !== 1 || winners[0] !== answer.choice) {
       throw new OpenJevError(
         'invalid_response',
-        'OpenJev choice is not the unique probability argmax',
+        'OpenJev choice is not the unique probability argmax'
       );
     }
     const model =

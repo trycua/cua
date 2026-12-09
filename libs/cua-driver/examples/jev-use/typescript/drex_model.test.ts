@@ -42,9 +42,7 @@ function answer(ids: string[], selected: string, probabilities?: Record<string, 
         confidence: 0.9,
         probabilities:
           probabilities ??
-          Object.fromEntries(
-            ids.map((id) => [id, id === selected ? 0.9 : 0.1 / (ids.length - 1)])
-          ),
+          Object.fromEntries(ids.map((id) => [id, id === selected ? 0.9 : 0.1 / (ids.length - 1)])),
       },
     },
   };
@@ -151,7 +149,10 @@ test('config defaults to drex-max and refuses a missing key or plain HTTP', () =
     model: 'drex-max',
     timeoutMs: 30000,
   });
-  assert.throws(() => validateDrexConfig({ ...CONFIG, apiKey: '' }), /^Error: NACE_API_KEY is not set$/);
+  assert.throws(
+    () => validateDrexConfig({ ...CONFIG, apiKey: '' }),
+    /^Error: NACE_API_KEY is not set$/
+  );
   assert.throws(
     () => validateDrexConfig({ ...CONFIG, baseUrl: 'http://drex.example' }),
     (error: unknown) =>

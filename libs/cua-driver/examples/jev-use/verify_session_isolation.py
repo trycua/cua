@@ -20,10 +20,9 @@ from typing import Any
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE / "python"))
 
+from driver_env import driver_environment
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-
-from driver_env import driver_environment
 from run import Driver, select_tab_id, wait_for_window
 from tasks import fixture_state, reset_fixture
 from verify_setup import fixture
@@ -53,9 +52,7 @@ def _refs(snapshot: dict[str, Any]) -> tuple[str, str]:
     submits = [
         ref
         for ref in refs
-        if ref.get("role") == "button"
-        and ref.get("name") == "Submit"
-        and ref.get("ref")
+        if ref.get("role") == "button" and ref.get("name") == "Submit" and ref.get("ref")
     ]
     if len(fields) != 1 or len(submits) != 1:
         raise RuntimeError(
@@ -136,11 +133,7 @@ async def _expect_refusal(
     refusal = refusal if isinstance(refusal, dict) else {}
     action_error = structured.get("error")
     action_error = action_error if isinstance(action_error, dict) else {}
-    code = (
-        structured.get("code")
-        or refusal.get("code")
-        or action_error.get("code")
-    )
+    code = structured.get("code") or refusal.get("code") or action_error.get("code")
     refused = (
         getattr(result, "isError", False)
         or structured.get("status") == "refused"
@@ -148,13 +141,10 @@ async def _expect_refusal(
         or bool(refusal)
     )
     if not refused:
-        raise RuntimeError(
-            f"{tool} unexpectedly succeeded; expected refusal {expected_code!r}"
-        )
+        raise RuntimeError(f"{tool} unexpectedly succeeded; expected refusal {expected_code!r}")
     if code != expected_code:
         raise RuntimeError(
-            f"{tool} refused for the wrong reason: {code!r}; "
-            f"expected {expected_code!r}"
+            f"{tool} refused for the wrong reason: {code!r}; expected {expected_code!r}"
         )
     return str(code)
 

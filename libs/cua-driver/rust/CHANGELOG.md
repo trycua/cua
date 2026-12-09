@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.74.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.3...cua-driver-rs-v0.74.4) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** on Windows, set_value writes native edit controls the way typing does ([#9336](https://github.com/trycua/cua/issues/9336)) ([96892e6](https://github.com/trycua/cua/commit/96892e6c6fe8e81a76be1de9444a324f8f3fefb2))
+* **cua-driver:** publish custom actions on an unlabeled group on macOS ([#9337](https://github.com/trycua/cua/issues/9337)) ([5d732ef](https://github.com/trycua/cua/commit/5d732ef5a681277b53a40c64ff95eaff57b34b12)), closes [#7714](https://github.com/trycua/cua/issues/7714)
+* **cua-driver:** refuse background key chords that would land as the bare key on Windows ([#9333](https://github.com/trycua/cua/issues/9333)) ([ea743be](https://github.com/trycua/cua/commit/ea743be5fa4fac828c1e481cf8cbccd558538c56))
+
 ## [0.74.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.2...cua-driver-rs-v0.74.3) (2026-12-09)
 
 

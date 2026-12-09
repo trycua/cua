@@ -169,6 +169,48 @@ fn standalone_canvas_html() -> String {
     )
 }
 
+/// Three columns over the lower 60% of the viewport, every other control
+/// hidden: an open list box of search results, an open date-picker dialog
+/// whose day is a grid cell button, and a link in a plain list. Each one
+/// publishes what it did; choosing a result or a day closes its popup.
+#[cfg(target_os = "macos")]
+fn standalone_web_popup_html() -> String {
+    standalone_fixture_html().replace(
+        "</body>",
+        r#"<style>
+  body > *:not(script):not(style) { visibility: hidden !important; }
+  .popup-column { visibility: visible !important; position: fixed; top: 40%; bottom: 0;
+                  width: 33vw; margin: 0; padding: 0; list-style: none; }
+  .popup-fill { display: block; width: 100%; height: 100%; margin: 0; border: 0; }
+</style>
+<div id="popup-results" class="popup-column" style="left:0" role="listbox"
+     aria-label="Search results">
+  <div id="popup-result-two" class="popup-fill" role="option" aria-selected="false"
+       onclick="document.getElementById('popup-results').hidden = true;
+                document.getElementById('popup-listbox-state').textContent = 'listbox=result-two'">
+    Result two
+  </div>
+</div>
+<div id="popup-calendar" class="popup-column" style="left:33vw" role="dialog"
+     aria-label="Choose date">
+  <table role="grid" class="popup-fill"><tr role="row"><td role="gridcell">
+    <button class="popup-fill"
+            onclick="document.getElementById('popup-calendar').hidden = true;
+                     document.getElementById('popup-date-state').textContent = 'date=15'">15</button>
+  </td></tr></table>
+</div>
+<ul class="popup-column" style="left:66vw">
+  <li class="popup-fill"><a class="popup-fill" href="/fixture?plain=1"
+     onclick="event.preventDefault();
+              document.getElementById('popup-plain-state').textContent = 'plain=clicked'">Plain link</a></li>
+</ul>
+<span id="popup-listbox-state" data-cua-id="popup-listbox-state">listbox=open</span>
+<span id="popup-date-state" data-cua-id="popup-date-state">date=open</span>
+<span id="popup-plain-state" data-cua-id="popup-plain-state">plain=idle</span>
+</body>"#,
+    )
+}
+
 fn standalone_reduced_motion_html() -> String {
     standalone_fixture_html().replace(
         "</body>",
@@ -2873,6 +2915,106 @@ fn run_background_canvas_pixel_click(spec: &BrowserSpec) {
             // viewport), where an accessibility press would land.
             click_at(fixture, 1, 0.25, 0.6);
             click_at(fixture, 2, 0.75, 0.9);
+            Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+        })
+    });
+}
+
+/// #7696: a background pixel click on an item of an open web popup (a list
+/// box result, a date picker's day) presses that item through accessibility:
+/// a routed pointer click closes such popups without choosing. A link in a
+/// plain list is not a popup item and keeps the pixel click (#5484).
+#[cfg(target_os = "macos")]
+fn run_background_web_popup_pixel_click(spec: &BrowserSpec) {
+    let scenario = format!(
+        "macos-{}-standalone-background-web-popup-pixel-click",
+        spec.name
+    );
+    let case = CaseSpec::delivered(
+        scenario.clone(),
+        spec.name.clone(),
+        "standalone-chromium",
+        "background_web_popup_pixel_click",
+        Targeting::Px,
+        Delivery::Background,
+        Scope::Window,
+        DriverRoute::MacosAxAction,
+        vec![
+            OracleKind::FixtureState,
+            OracleKind::Focus,
+            OracleKind::ZOrder,
+            OracleKind::NoLeakedInput,
+        ],
+    );
+    execute_case(case, |evidence| {
+        let mut fixture = launch_browser_with_html(spec, &scenario, standalone_web_popup_html());
+        *evidence = recording_evidence(fixture.driver.recording_dir());
+        wait_for_text(&fixture.server, "popup-listbox-state", "listbox=open");
+        // Chrome builds the page's accessibility tree on the first reads.
+        web_element_token(&mut fixture, "Result two");
+        let session = format!("standalone-web-popup-click-{}", fixture.pid);
+        run_with_background_oracles(&mut fixture, |fixture| {
+            let click_at = |fixture: &mut BrowserFixture, fx: f64, fy: f64| {
+                let state = fixture.driver.call(
+                    "get_window_state",
+                    serde_json::json!({
+                        "pid": fixture.pid as i64,
+                        "window_id": fixture.window_id,
+                        "session": session,
+                    }),
+                );
+                assert!(!state.is_error(), "window capture: {}", state.raw);
+                let shot = state.structured();
+                let number = |key: &str| {
+                    shot[key]
+                        .as_f64()
+                        .unwrap_or_else(|| panic!("window capture has no {key}: {}", state.raw))
+                };
+                let click = fixture.driver.call(
+                    "click",
+                    serde_json::json!({
+                        "session": session,
+                        "pid": fixture.pid as i64,
+                        "window_id": fixture.window_id,
+                        "x": (number("screenshot_width") * fx).round(),
+                        "y": (number("screenshot_height") * fy).round(),
+                        "capture_id": shot["capture_id"].as_str().expect("capture_id"),
+                        "delivery_mode": "background",
+                    }),
+                );
+                assert!(!click.is_error(), "popup click: {}", click.raw);
+                click
+            };
+
+            let result = click_at(fixture, 1.0 / 6.0, 0.75);
+            assert_eq!(
+                result.action_route(),
+                Some("accessibility"),
+                "{}",
+                result.raw
+            );
+            assert_ne!(
+                result.action_effect(),
+                Some("suspected_noop"),
+                "{}",
+                result.raw
+            );
+            wait_for_text(&fixture.server, "popup-listbox-state", "listbox=result-two");
+
+            let day = click_at(fixture, 0.5, 0.75);
+            assert_eq!(day.action_route(), Some("accessibility"), "{}", day.raw);
+            assert_ne!(day.action_effect(), Some("suspected_noop"), "{}", day.raw);
+            wait_for_text(&fixture.server, "popup-date-state", "date=15");
+
+            let plain = click_at(fixture, 5.0 / 6.0, 0.75);
+            assert_ne!(
+                plain.action_route(),
+                Some("accessibility"),
+                "a link outside a popup keeps the pixel click: {}",
+                plain.raw
+            );
+            wait_for_text(&fixture.server, "popup-plain-state", "plain=clicked");
+
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         })
     });
@@ -6133,6 +6275,11 @@ standalone_browser_test!(
 standalone_browser_test!(
     standalone_browser_background_canvas_pixel_click,
     run_background_canvas_pixel_click
+);
+#[cfg(target_os = "macos")]
+standalone_browser_test!(
+    standalone_browser_background_web_popup_pixel_click,
+    run_background_web_popup_pixel_click
 );
 standalone_browser_test!(standalone_browser_trusted_click, run_trusted_click);
 standalone_browser_test!(

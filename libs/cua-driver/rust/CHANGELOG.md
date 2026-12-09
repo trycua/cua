@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.74.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.5...cua-driver-rs-v0.74.6) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** release Command before the PID-routed no-auth key-up on macOS ([#9347](https://github.com/trycua/cua/issues/9347)) ([be07890](https://github.com/trycua/cua/commit/be07890d11d526652e44af0c9a71884e8613b4e8)), closes [#7758](https://github.com/trycua/cua/issues/7758)
+
 ## [0.74.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.4...cua-driver-rs-v0.74.5) (2026-12-09)
 
 

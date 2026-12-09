@@ -129,6 +129,60 @@ pub struct PrepareProfile {
     pub name: Option<String>,
 }
 
+/// A browser product a caller can name for a pid-free isolated launch.
+/// Selecting a product only narrows the platform's trusted candidates; it
+/// never adds an installation location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolatedBrowserProduct {
+    Chrome,
+    Chromium,
+    Edge,
+    Brave,
+}
+
+impl IsolatedBrowserProduct {
+    pub const ALL: [Self; 4] = [Self::Chrome, Self::Chromium, Self::Edge, Self::Brave];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|product| product.as_str() == value)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Chromium => "chromium",
+            Self::Edge => "edge",
+            Self::Brave => "brave",
+        }
+    }
+
+    pub fn product(self) -> BrowserProduct {
+        match self {
+            Self::Chrome => BrowserProduct::GoogleChrome,
+            Self::Chromium => BrowserProduct::Chromium,
+            Self::Edge => BrowserProduct::MicrosoftEdge,
+            Self::Brave => BrowserProduct::Brave,
+        }
+    }
+
+    /// Whether a trusted candidate of product `candidate` may serve a launch
+    /// that requested `requested` (`None` accepts every candidate).
+    pub fn accepts(requested: Option<Self>, candidate: BrowserProduct) -> bool {
+        requested.is_none_or(|requested| requested.product() == candidate)
+    }
+
+    /// Append the requested product to a platform's "no executable" refusal.
+    pub fn refusal_message(requested: Option<Self>, message: &str) -> String {
+        match requested {
+            Some(requested) => format!("{message} (browser={})", requested.as_str()),
+            None => message.to_owned(),
+        }
+    }
+}
+
 /// Acting strategy for browser preparation that is not a driver-owned profile
 /// lifecycle operation. Existing profiles remain owned by the user/browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +210,10 @@ pub struct PrepareRequest {
     /// Omitted for the legacy isolated-profile compatibility form.
     pub strategy: Option<PrepareStrategy>,
     pub profile: Option<PrepareProfile>,
+    /// Product a pid-free isolated launch must start (the `browser` argument).
+    /// `None` starts the first trusted installed candidate in the platform's
+    /// product-preference order.
+    pub browser: Option<IsolatedBrowserProduct>,
     /// Allows launching a separate driver-owned isolated browser process.
     /// It never authorizes terminating or modifying the requested process.
     pub allow_launch: bool,
@@ -354,11 +412,18 @@ pub trait BrowserPlatform: Send + Sync {
     /// Resolve a canonical installed Chromium-family executable for a
     /// driver-owned isolated launch that did not name an existing process.
     /// Native adapters use deterministic product priority and fail closed when
-    /// no supported executable can be proven.
-    fn isolated_browser_executable(&self) -> Result<String, BrowserRefusal> {
+    /// no supported executable can be proven. With `requested`, only that
+    /// product's trusted candidates are eligible.
+    fn isolated_browser_executable(
+        &self,
+        requested: Option<IsolatedBrowserProduct>,
+    ) -> Result<String, BrowserRefusal> {
         Err(BrowserRefusal::new(
             super::refusal::BrowserRefusalCode::BrowserRouteUnavailable,
-            "no supported installed Chromium executable is available for isolated launch",
+            IsolatedBrowserProduct::refusal_message(
+                requested,
+                "no supported installed Chromium executable is available for isolated launch",
+            ),
         ))
     }
 
@@ -838,6 +903,34 @@ mod tests {
     }
 
     use super::select_isolated_browser_executable;
+
+    #[test]
+    fn a_requested_isolated_browser_admits_only_its_own_product() {
+        use super::IsolatedBrowserProduct;
+        use crate::browser::types::BrowserProduct;
+        for product in IsolatedBrowserProduct::ALL {
+            assert_eq!(
+                IsolatedBrowserProduct::parse(product.as_str()),
+                Some(product)
+            );
+            assert!(IsolatedBrowserProduct::accepts(
+                Some(product),
+                product.product()
+            ));
+            for other in IsolatedBrowserProduct::ALL {
+                assert_eq!(
+                    IsolatedBrowserProduct::accepts(Some(product), other.product()),
+                    product == other
+                );
+            }
+            assert!(IsolatedBrowserProduct::accepts(None, product.product()));
+        }
+        assert_eq!(IsolatedBrowserProduct::parse("Brave"), None);
+        assert!(!IsolatedBrowserProduct::accepts(
+            Some(IsolatedBrowserProduct::Brave),
+            BrowserProduct::Other
+        ));
+    }
 
     #[test]
     fn isolated_browser_selection_uses_first_installed_canonical_candidate() {

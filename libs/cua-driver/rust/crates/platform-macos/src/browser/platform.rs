@@ -14,7 +14,7 @@ use cua_driver_core::browser::platform::{
     select_isolated_browser_executable, BrowserConsentOutcome, BrowserConsentRequest,
     BrowserForegroundWatch, BrowserPlatform, BrowserVisualAction, BrowserVisualActionKind,
     ExistingProfileSetupOutcome, ExistingProfileSetupRequest, IsolatedBrowserProcess,
-    PrepareAction, PrepareOutcome, PrepareRequest,
+    IsolatedBrowserProduct, PrepareAction, PrepareOutcome, PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -966,8 +966,14 @@ async fn browser_websocket_url(port: u16) -> Option<String> {
 
 #[async_trait]
 impl BrowserPlatform for MacOsBrowserPlatform {
-    fn isolated_browser_executable(&self) -> Result<String, BrowserRefusal> {
+    fn isolated_browser_executable(
+        &self,
+        requested: Option<IsolatedBrowserProduct>,
+    ) -> Result<String, BrowserRefusal> {
         for (candidate, identifier, team_identifier) in isolated_browser_candidates() {
+            if !IsolatedBrowserProduct::accepts(requested, browser_product("", identifier)) {
+                continue;
+            }
             let Ok(executable) = select_isolated_browser_executable([candidate]) else {
                 continue;
             };
@@ -981,7 +987,10 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         }
         Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserRouteUnavailable,
-            "no vendor-signed system Chromium executable is available for isolated launch",
+            IsolatedBrowserProduct::refusal_message(
+                requested,
+                "no vendor-signed system Chromium executable is available for isolated launch",
+            ),
         ))
     }
 
@@ -1990,6 +1999,18 @@ mod tests {
         assert!(candidates
             .iter()
             .all(|(candidate, _, _)| candidate.is_absolute()));
+        // A `browser` request keeps the candidates of this product.
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|(_, identifier, _)| browser_product("", identifier))
+                .collect::<Vec<_>>(),
+            [
+                BrowserProduct::GoogleChrome,
+                BrowserProduct::MicrosoftEdge,
+                BrowserProduct::Brave,
+            ]
+        );
     }
 
     #[test]

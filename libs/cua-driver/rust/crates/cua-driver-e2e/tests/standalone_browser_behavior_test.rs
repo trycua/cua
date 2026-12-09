@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Optional standalone Chrome/Edge browser-tool E2E coverage.
+//! Optional standalone Chrome/Edge/Brave browser-tool E2E coverage.
 //!
 //! These rows use real installed browsers with a fresh driver-owned profile.
 //! They are intentionally outside canonical `all`: maintainers dispatch them
@@ -407,7 +407,7 @@ struct BrowserSpec {
     executable: PathBuf,
 }
 
-const SUPPORTED_BROWSER_PRODUCTS: &[&str] = &["chrome", "chromium", "edge"];
+const SUPPORTED_BROWSER_PRODUCTS: &[&str] = &["chrome", "chromium", "edge", "brave"];
 
 fn parse_browser_products(raw: &str) -> Result<Vec<String>, String> {
     let mut products = Vec::new();
@@ -463,6 +463,7 @@ fn browser_product_selection_is_ordered_and_strict() {
     assert!(parse_browser_products("").is_err());
     assert!(parse_browser_products("chrome,chrome").is_err());
     assert!(parse_browser_products("firefox").is_err());
+    assert_eq!(parse_browser_products("Brave").unwrap(), ["brave"]);
 
     let deduped = dedupe_browser_products(vec![
         BrowserSpec {
@@ -563,6 +564,14 @@ fn browser_specs() -> Vec<BrowserSpec> {
                     "edge",
                     home.join("Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
                 ),
+                (
+                    "brave",
+                    PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+                ),
+                (
+                    "brave",
+                    home.join("Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+                ),
             ]
             .into_iter()
             .filter(|(_, executable)| executable.is_file())
@@ -582,6 +591,8 @@ fn browser_specs() -> Vec<BrowserSpec> {
             ("chromium", PathBuf::from("/usr/bin/chromium-browser")),
             ("edge", PathBuf::from("/usr/bin/microsoft-edge")),
             ("edge", PathBuf::from("/usr/bin/microsoft-edge-stable")),
+            ("brave", PathBuf::from("/usr/bin/brave-browser")),
+            ("brave", PathBuf::from("/usr/bin/brave-browser-stable")),
         ];
         if let Some(path) = std::env::var_os("PATH") {
             for (name, executable_name) in [
@@ -590,6 +601,8 @@ fn browser_specs() -> Vec<BrowserSpec> {
                 ("chromium", "chromium-browser"),
                 ("edge", "microsoft-edge"),
                 ("edge", "microsoft-edge-stable"),
+                ("brave", "brave-browser"),
+                ("brave", "brave-browser-stable"),
             ] {
                 if let Some(executable) = std::env::split_paths(&path)
                     .map(|directory| directory.join(executable_name))
@@ -661,6 +674,14 @@ fn browser_specs() -> Vec<BrowserSpec> {
                 (
                     "edge",
                     program_files.join(r"Microsoft\Edge\Application\msedge.exe"),
+                ),
+                (
+                    "brave",
+                    program_files.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                ),
+                (
+                    "brave",
+                    local_app_data.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
                 ),
             ]
             .into_iter()
@@ -1828,6 +1849,151 @@ fn reduced_motion_case(browser: &str) -> CaseSpec {
 
 fn prepare_isolated_case(browser: &str) -> CaseSpec {
     case(browser, "browser_prepare_isolated_launch")
+}
+
+/// Trusted installation executables a pid-free isolated launch of `product`
+/// may run as, matching each platform adapter's candidates. On Linux these are
+/// the browser processes' own binaries: Chrome's google-chrome payload is a
+/// script that execs chrome beside it.
+fn trusted_isolated_executables(product: &str) -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let paths: &[&str] = match product {
+        "chrome" => &["/opt/google/chrome/chrome"],
+        "chromium" => &[
+            "/usr/lib/chromium/chromium",
+            "/usr/lib/chromium-browser/chromium-browser",
+        ],
+        "edge" => &["/opt/microsoft/msedge/msedge"],
+        "brave" => &["/opt/brave.com/brave/brave"],
+        _ => &[],
+    };
+    #[cfg(target_os = "macos")]
+    let paths: &[&str] = match product {
+        "chrome" => &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+        "edge" => &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
+        "brave" => &["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
+        _ => &[],
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        paths.iter().map(PathBuf::from).collect()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let roots = ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        let (relative, roots): (&str, &[PathBuf]) = match product {
+            "chrome" => (r"Google\Chrome\Application\chrome.exe", &roots),
+            "edge" => (r"Microsoft\Edge\Application\msedge.exe", &roots),
+            // Brave's isolated-launch candidate is only its 64-bit
+            // Program Files install.
+            "brave" => (
+                r"BraveSoftware\Brave-Browser\Application\brave.exe",
+                &roots[..roots.len().min(1)],
+            ),
+            _ => return Vec::new(),
+        };
+        roots.iter().map(|root| root.join(relative)).collect()
+    }
+}
+
+/// The process image `pid` runs, read from the operating system rather than
+/// from the driver's report.
+fn process_executable(pid: u32) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .map_err(|error| format!("read /proc/{pid}/exe: {error}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let length = unsafe {
+            libc::proc_pidpath(
+                pid as libc::c_int,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+            )
+        };
+        if length <= 0 {
+            return Err(format!(
+                "proc_pidpath({pid}): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        buffer.truncate(length as usize);
+        String::from_utf8(buffer)
+            .map(PathBuf::from)
+            .map_err(|error| format!("proc_pidpath({pid}) was not UTF-8: {error}"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .map_err(|error| format!("OpenProcess({pid}): {error}"))?;
+        let mut buffer = vec![0u16; 32_768];
+        let mut length = buffer.len() as u32;
+        let queried = unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )
+        };
+        let _ = unsafe { CloseHandle(process) };
+        queried.map_err(|error| format!("QueryFullProcessImageNameW({pid}): {error}"))?;
+        Ok(PathBuf::from(String::from_utf16_lossy(
+            &buffer[..length as usize],
+        )))
+    }
+}
+
+fn same_executable(left: &Path, right: &Path) -> bool {
+    if cfg!(target_os = "windows") {
+        let normalize = |path: &Path| {
+            let value = path.to_string_lossy();
+            value
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&value)
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        };
+        normalize(left) == normalize(right)
+    } else {
+        left == right
+    }
+}
+
+/// The isolated launch must run the lane's own product from its trusted
+/// installation, so a Brave or Edge lane cannot pass on Chrome.
+fn assert_isolated_browser_product(pid: u32, product: &str) {
+    let expected = trusted_isolated_executables(product);
+    assert!(
+        !expected.is_empty(),
+        "{product} has no trusted pid-free isolated-launch installation on {}",
+        std::env::consts::OS
+    );
+    let launched = process_executable(pid).expect("read the isolated browser executable");
+    eprintln!(
+        "[isolated-browser] requested {product}; pid {pid} runs {}",
+        launched.display()
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|candidate| same_executable(candidate, &launched)),
+        "isolated launch for {product} ran {} instead of one of {expected:?}",
+        launched.display()
+    );
 }
 
 /// Independent oracle for the Windows isolated-browser token boundary. The
@@ -3165,11 +3331,15 @@ fn run_prepare_isolated_launch(spec: &BrowserSpec) {
         assert!(!started.is_error(), "start_session failed: {}", started.raw);
         driver.start_behavior_recording();
 
+        // Name the lane's product: without it the driver starts the first
+        // trusted installed browser, so an Edge or Brave lane on a host that
+        // also has Chrome would certify Chrome.
         let prepared = driver.call(
             "browser_prepare",
             serde_json::json!({
                 "session": session,
                 "allow_launch": true,
+                "browser": spec.name,
                 "profile": {"mode": "isolated_new"},
             }),
         );
@@ -3198,6 +3368,7 @@ fn run_prepare_isolated_launch(spec: &BrowserSpec) {
         let prepared_pid = prepared.structured()["prepared_pid"]
             .as_u64()
             .expect("prepared browser pid") as u32;
+        assert_isolated_browser_product(prepared_pid, &spec.name);
         #[cfg(target_os = "windows")]
         assert_windows_isolated_browser_token(prepared_pid);
         let (prepared_window_id, state) =

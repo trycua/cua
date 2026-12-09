@@ -514,12 +514,13 @@ fn user_activity_case(action: &str) -> cua_driver_testkit::e2e::CaseSpec {
 /// its desktop-scope route, which posts at the HID tap. Returns the thread that
 /// sends it and, once the press is in the HID system state, when it happened
 /// (read back from that state, so no assertion depends on the call's latency).
-fn user_presses_a_key() -> (std::thread::JoinHandle<()>, std::time::Instant) {
-    let keyboard = std::thread::spawn(|| {
-        let mut driver =
-            McpDriver::spawn_macos_daemon_proxy_named("swiftui-menu-open-user-keyboard")
-                .expect("start the user's daemon proxy");
-        let key = driver.call(
+fn user_presses_a_key(driver: &McpDriver) -> (std::thread::JoinHandle<()>, std::time::Instant) {
+    // Unrecorded: the user's keyboard is not a trajectory the report should expect.
+    let mut keyboard = driver
+        .spawn_peer_unrecorded()
+        .expect("start the user's daemon proxy");
+    let keyboard = std::thread::spawn(move || {
+        let key = keyboard.call(
             "press_key",
             serde_json::json!({ "scope": "desktop", "key": "a" }),
         );
@@ -563,7 +564,7 @@ fn harness_swiftui_menu_button_waits_for_the_user_to_go_idle() {
             let (typed_at, passed, raises) =
                 run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, _user| {
                     let token = menu_create_token(driver, pid, wid);
-                    let (keyboard, typed_at) = user_presses_a_key();
+                    let (keyboard, typed_at) = user_presses_a_key(driver);
                     assert!(
                         typed_at.elapsed() < Duration::from_millis(400),
                         "the premise failed: the press began {:?} after the user's key, not while \
@@ -632,13 +633,12 @@ fn harness_swiftui_menu_button_never_rises_while_the_user_types() {
                     // (its maximum delay) for longer than the driver waits: a
                     // user typing steadily, with no gap near the idle threshold.
                     let text = "x".repeat((typing_for.as_millis() / 200) as usize);
+                    let mut keyboard = driver
+                        .spawn_peer_unrecorded()
+                        .expect("start the typist's daemon proxy");
                     let typist = {
                         let (typing, last_key) = (Arc::clone(&typing), Arc::clone(&last_key));
                         std::thread::spawn(move || {
-                            let mut keyboard = McpDriver::spawn_macos_daemon_proxy_named(
-                                "swiftui-menu-open-user-busy-keyboard",
-                            )
-                            .expect("start the typist's daemon proxy");
                             typing.store(true, Ordering::Release);
                             let typed = keyboard.call(
                                 "type_text",

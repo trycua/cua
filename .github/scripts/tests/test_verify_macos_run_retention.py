@@ -98,6 +98,23 @@ class PruneMacosRunsTests(unittest.TestCase):
         self.prune()
         self.assertEqual(self.contents(run), ["evidence.tar", "result.json"])
 
+    def test_empty_extracted_evidence_does_not_replace_the_tar(self) -> None:
+        run = self.run_dir("empty-evidence", evidence=False)
+        self.prune()
+        self.assertEqual(self.contents(run), ["evidence", "evidence.tar", "result.json"])
+
+    def test_symlinked_run_dir_is_not_followed(self) -> None:
+        outside = Path(self.tmp.name) / "outside"
+        (outside / "evidence").mkdir(parents=True)
+        (outside / "evidence/runner.log").write_text("log", encoding="utf-8")
+        (outside / "source.tar").write_text("tar", encoding="utf-8")
+        (outside / "result.json").write_text("{}", encoding="utf-8")
+        os.utime(outside / "result.json", (OLD, OLD))
+        (self.runs / "linked").symlink_to(outside)
+        before = self.contents(outside)
+        self.prune()
+        self.assertEqual(self.contents(outside), before)
+
     def test_old_runs_keep_only_result_json_unless_cited(self) -> None:
         old = self.run_dir("old", old=True)
         (old / ".hidden").write_text("x", encoding="utf-8")
@@ -148,7 +165,8 @@ class PruneMacosRunsTests(unittest.TestCase):
 class VerifyMacosWiringTests(unittest.TestCase):
     def test_runs_prune_before_doctor_and_doc_states_policy(self) -> None:
         helper = (SKILL / "scripts/verify-macos.sh").read_text(encoding="utf-8")
-        self.assertIn('[[ "$MODE" == doctor ]] || "$PRUNE" "$RUNS"\n"$LUME_E2E" --doctor', helper)
+        self.assertIn('[[ "$MODE" == doctor ]] || "$PRUNE" "$RUNS" || echo', helper)
+        self.assertLess(helper.index('"$PRUNE" "$RUNS" ||'), helper.index('"$LUME_E2E" --doctor'))
         doc = (SKILL / "macos-lume.md").read_text(encoding="utf-8")
         self.assertIn("**Run store retention.**", doc)
         self.assertIn("$H prune --dry-run", doc)

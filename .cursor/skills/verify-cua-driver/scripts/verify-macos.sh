@@ -37,7 +37,7 @@ fi
   echo "no lume-e2e wrapper at $LUME_E2E; on another Mac follow libs/cua-driver/tests/runners/macos-lume/README.md by hand" >&2
   exit 2
 }
-[[ "$MODE" == doctor ]] || "$PRUNE" "$RUNS"
+[[ "$MODE" == doctor ]] || "$PRUNE" "$RUNS" || echo "prune failed; doctor checks free disk next" >&2
 "$LUME_E2E" --doctor
 [[ "$MODE" == doctor ]] && exit 0
 SHA="$(git -C "$SOURCE" rev-parse HEAD)"

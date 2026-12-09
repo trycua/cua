@@ -15,7 +15,8 @@ use cua_driver_core::browser::managed_policy::policy_forces_extensions;
 use cua_driver_core::browser::platform::{
     select_isolated_browser_executable, BrowserConsentOutcome, BrowserConsentRequest,
     BrowserPlatform, BrowserVisualAction, BrowserVisualActionKind, ExistingProfileSetupOutcome,
-    ExistingProfileSetupRequest, PrepareAction, PrepareOutcome, PrepareRequest,
+    ExistingProfileSetupRequest, IsolatedBrowserProduct, PrepareAction, PrepareOutcome,
+    PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -553,8 +554,17 @@ async fn browser_websocket_url(port: u16) -> Option<String> {
 
 #[async_trait]
 impl BrowserPlatform for LinuxBrowserPlatform {
-    fn isolated_browser_executable(&self) -> Result<String, BrowserRefusal> {
+    fn isolated_browser_executable(
+        &self,
+        requested: Option<IsolatedBrowserProduct>,
+    ) -> Result<String, BrowserRefusal> {
         for candidate in isolated_browser_candidates() {
+            if !IsolatedBrowserProduct::accepts(
+                requested,
+                browser_product(&candidate.to_string_lossy()),
+            ) {
+                continue;
+            }
             let Ok(executable) = select_isolated_browser_executable([candidate]) else {
                 continue;
             };
@@ -564,7 +574,10 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         }
         Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserRouteUnavailable,
-            "no root-owned, non-writable system Chromium executable is available for isolated launch",
+            IsolatedBrowserProduct::refusal_message(
+                requested,
+                "no root-owned, non-writable system Chromium executable is available for isolated launch",
+            ),
         ))
     }
 
@@ -1645,6 +1658,20 @@ mod tests {
                 "/opt/brave.com/brave/brave",
             ]
             .map(PathBuf::from)
+        );
+        // A `browser` request keeps the candidates of this product.
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| browser_product(&candidate.to_string_lossy()))
+                .collect::<Vec<_>>(),
+            [
+                BrowserProduct::GoogleChrome,
+                BrowserProduct::Chromium,
+                BrowserProduct::Chromium,
+                BrowserProduct::MicrosoftEdge,
+                BrowserProduct::Brave,
+            ]
         );
     }
 

@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use cua_driver_core::browser::platform::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, BrowserVisualAction,
     BrowserVisualActionKind, ExistingProfileSetupOutcome, ExistingProfileSetupRequest,
-    IsolatedBrowserProcess, PrepareAction, PrepareOutcome, PrepareRequest,
+    IsolatedBrowserProcess, IsolatedBrowserProduct, PrepareAction, PrepareOutcome, PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -1909,7 +1909,10 @@ where
 
 #[async_trait]
 impl BrowserPlatform for WindowsBrowserPlatform {
-    fn isolated_browser_executable(&self) -> Result<String, BrowserRefusal> {
+    fn isolated_browser_executable(
+        &self,
+        requested: Option<IsolatedBrowserProduct>,
+    ) -> Result<String, BrowserRefusal> {
         // An elevated Driver runs the browser with a derived standard-user
         // token, so installation protection is proven for that token.
         let context = browser_launch_context()?;
@@ -1917,6 +1920,12 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         let mut executables = Vec::new();
         let mut diagnostics = Vec::new();
         for (candidate, trusted_root, expected_cn, expected_org) in isolated_browser_candidates()? {
+            if !IsolatedBrowserProduct::accepts(
+                requested,
+                browser_product(&candidate.to_string_lossy()),
+            ) {
+                continue;
+            }
             let product = isolated_browser_product_name(&candidate);
             // Resolves junctions and symbolic links that keep the installation
             // layout and probes every object on the resolved chain, so the
@@ -1976,12 +1985,15 @@ impl BrowserPlatform for WindowsBrowserPlatform {
             IsolatedBrowserDecision::Launch(index) => executables[index].take().ok_or_else(|| {
                 BrowserRefusal::new(
                     BrowserRefusalCode::BrowserRouteUnavailable,
-                    NO_PROTECTED_BROWSER_MESSAGE,
+                    IsolatedBrowserProduct::refusal_message(
+                        requested,
+                        NO_PROTECTED_BROWSER_MESSAGE,
+                    ),
                 )
             }),
             IsolatedBrowserDecision::Refuse(message) => Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRouteUnavailable,
-                message,
+                IsolatedBrowserProduct::refusal_message(requested, &message),
             )
             .with_detail(serde_json::json!({ "candidates": diagnostics }))),
         }
@@ -2830,6 +2842,20 @@ mod tests {
             ("CN=Brave Software, Inc.", "O=Brave Software, Inc.")
         );
         assert_eq!(isolated_browser_product_name(&candidates[4].0), "Brave");
+        // A `browser` request keeps the candidates of this product.
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| browser_product(&candidate.0.to_string_lossy()))
+                .collect::<Vec<_>>(),
+            [
+                BrowserProduct::GoogleChrome,
+                BrowserProduct::GoogleChrome,
+                BrowserProduct::MicrosoftEdge,
+                BrowserProduct::MicrosoftEdge,
+                BrowserProduct::Brave,
+            ]
+        );
     }
 
     #[test]
@@ -3194,7 +3220,7 @@ mod tests {
                 installed.0.display()
             );
             let selected = WindowsBrowserPlatform::default()
-                .isolated_browser_executable()
+                .isolated_browser_executable(None)
                 .expect(
                     "an elevated Driver selects a protected browser for its standard-user token",
                 );

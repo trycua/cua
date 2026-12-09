@@ -97,6 +97,21 @@ root-owned and not group- or world-writable (Brave from its own package under
 `/opt/brave.com`). Brave's default Windows installer installs per user, and Snap
 and Flatpak installs are not covered; the driver refuses those.
 
+The driver tries the products in the order Chrome, Chromium (Linux only), Edge,
+Brave, and starts the first one installed, so Brave starts only when none of the
+others is. To start a particular one, name it with `browser`:
+
+```jsonc skip="pseudo"
+browser_prepare({
+  "session": "research-1", "allow_launch": true, "browser": "brave",
+  "profile": {"mode": "isolated_new"}
+})
+```
+
+`browser` is `chrome`, `chromium`, `edge` or `brave`, and is only valid without
+`pid`. When that product has no trusted install, the call refuses with
+`browser_route_unavailable` instead of starting another browser.
+
 Bind the window of the returned `prepared_pid`. An `isolated_new` profile is
 deleted when the session ends; use `{"mode": "isolated_named", "name": "research"}`
 to keep it. Do not pass remote-debugging flags through `launch_app`: they are

@@ -32,8 +32,8 @@ use super::engine::{
 use super::input::{confirm_ref_point, ref_point, refuse_in_focus_emulation, trusted_ref_point};
 use super::motion_policy::BrowserMotionPolicy;
 use super::platform::{
-    BrowserVisualActionKind, PrepareAction, PrepareProfile, PrepareProfileMode, PrepareRequest,
-    PrepareStrategy,
+    BrowserVisualActionKind, IsolatedBrowserProduct, PrepareAction, PrepareProfile,
+    PrepareProfileMode, PrepareRequest, PrepareStrategy,
 };
 use super::pointer::BrowserPointerTool;
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
@@ -1031,8 +1031,10 @@ impl BrowserPrepareTool {
                 for an isolated profile follows the runtime permission mode and optional \
                 capability manifest. It requires allow_launch=true, launches a separate browser, and never \
                 copies, modifies, or terminates the requested user profile. Without pid, only a \
-                platform-attested system Chrome/Edge installation (or a root-owned package \
-                payload on Linux) is eligible; redirects and user-controlled locations fail closed. Existing-profile \
+                platform-attested system Chrome, Edge or Brave installation (or a root-owned \
+                package payload on Linux) is eligible, tried in that order: the first one \
+                installed starts unless browser names a product; redirects and \
+                user-controlled locations fail closed. Existing-profile \
                 attachment is explicit and follows the runtime's immutable permission mode: \
                 standard requires an explicit --grant existing-profile launch grant or an \
                 embedding authorization host, bounded requires a launch-approved exact resource \
@@ -1065,6 +1067,11 @@ impl BrowserPrepareTool {
                     "allow_launch": {
                         "type": "boolean",
                         "description": "Allow a separate driver-owned isolated Chromium process to be launched (default false)."
+                    },
+                    "browser": {
+                        "type": "string",
+                        "enum": ["chrome", "chromium", "edge", "brave"],
+                        "description": "Product a pid-free isolated launch starts. Omitted, the first trusted installed browser starts, in the order Chrome, Chromium (Linux only), Edge, Brave. Named, only that product's trusted installation is eligible and the call refuses when it is absent; it never falls back to another product. Not valid with pid or strategy."
                     },
                     "profile": {
                         "type": "object",
@@ -1153,6 +1160,27 @@ impl Tool for BrowserPrepareTool {
                 Err(error) => return error,
             },
         };
+        let browser = match args.get("browser") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str().and_then(IsolatedBrowserProduct::parse) {
+                Some(browser) => Some(browser),
+                None => {
+                    return ToolResult::error(format!(
+                        "invalid browser {value}: expected one of {}",
+                        IsolatedBrowserProduct::ALL
+                            .map(IsolatedBrowserProduct::as_str)
+                            .join(", ")
+                    ))
+                }
+            },
+        };
+        if browser.is_some() && (args.get("pid").is_some() || strategy.is_some()) {
+            return ToolResult::error(
+                "browser selects the product of a pid-free isolated launch; omit it when pid \
+                 or strategy is given"
+                    .to_owned(),
+            );
+        }
         let pid_optional = strategy.is_none() && profile.is_some() && allow_launch;
         if pid.is_none() && !pid_optional {
             return match args.require_i64("pid") {
@@ -1173,6 +1201,7 @@ impl Tool for BrowserPrepareTool {
             transport_session,
             strategy,
             profile,
+            browser,
             allow_launch,
             foreground,
         };
@@ -3826,6 +3855,8 @@ mod tests {
         managed_extension_policy: std::sync::Mutex<Option<String>>,
         /// The arguments of each isolated browser command core built.
         launched_args: std::sync::Mutex<Vec<Vec<String>>>,
+        /// The product each pid-free executable lookup was asked for.
+        requested_browsers: std::sync::Mutex<Vec<Option<IsolatedBrowserProduct>>>,
     }
 
     impl MockPlatform {
@@ -3974,7 +4005,15 @@ mod tests {
             })
         }
 
-        fn isolated_browser_executable(&self) -> Result<String, BrowserRefusal> {
+        fn isolated_browser_executable(
+            &self,
+            requested: Option<IsolatedBrowserProduct>,
+        ) -> Result<String, BrowserRefusal> {
+            self.launches
+                .requested_browsers
+                .lock()
+                .unwrap()
+                .push(requested);
             match self.devtools {
                 Some(_) => Ok("sleep".into()),
                 None => Err(BrowserRefusal::new(
@@ -4729,6 +4768,69 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn isolated_launch_refuses_an_unknown_or_misplaced_browser() {
+        let tool = BrowserPrepareTool::new(engine());
+        for (request, expected) in [
+            (
+                json!({
+                    "allow_launch": true,
+                    "browser": "firefox",
+                    "profile": { "mode": "isolated_new" },
+                    "session": "isolated-unknown-browser"
+                }),
+                "invalid browser \"firefox\": expected one of chrome, chromium, edge, brave",
+            ),
+            (
+                json!({
+                    "pid": 1,
+                    "allow_launch": true,
+                    "browser": "brave",
+                    "profile": { "mode": "isolated_new" },
+                    "session": "isolated-browser-with-pid"
+                }),
+                "browser selects the product of a pid-free isolated launch",
+            ),
+        ] {
+            let result = tool.invoke(request).await;
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            let body = serde_json::to_string(&result.content).expect("serialize tool error");
+            assert!(body.contains(&expected.replace('"', "\\\"")), "{body}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_launch_passes_the_requested_browser_to_the_platform() {
+        let launches = Arc::new(LaunchSignals::default());
+        let engine = observed_launching_engine(std::time::Duration::ZERO, launches.clone());
+        for browser in [Some("brave"), None] {
+            let (session, owner) = start_lifecycle_session(None);
+            let mut request = json!({
+                "allow_launch": true,
+                "profile": { "mode": "isolated_new" },
+                "session": session,
+                "_transport_session_id": owner
+            });
+            if let Some(browser) = browser {
+                request["browser"] = json!(browser);
+            }
+            let result = BrowserPrepareTool::new(engine.clone())
+                .invoke(request)
+                .await;
+            assert_eq!(
+                structured(&result)["action"],
+                "launched_isolated_browser",
+                "{result:?}"
+            );
+            crate::session::end_session(&session);
+        }
+        assert_eq!(
+            *launches.requested_browsers.lock().unwrap(),
+            [Some(IsolatedBrowserProduct::Brave), None]
+        );
     }
 
     #[cfg(unix)]

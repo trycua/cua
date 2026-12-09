@@ -58,20 +58,23 @@ Release validation sets `CUA_TEST_REQUIRE_EXTERNAL_BROWSERS=1` so a missing
 browser fails instead of silently omitting the suite.
 
 By default, Linux preserves the compatibility lane's historical product
-selection: Chrome when installed, otherwise Chromium, plus Edge when present.
+selection: Chrome when installed, otherwise Chromium, plus Edge and Brave when
+present.
 Maintainer certification runs can request an exact product set:
 
 ```bash
-CUA_E2E_BROWSER_PRODUCTS=chrome,chromium,edge \
+CUA_E2E_BROWSER_PRODUCTS=chrome,chromium,edge,brave \
   scripts/ci/run-rust-standalone-browser-e2e.sh
 ```
 
 Every named product is mandatory. An unknown name, duplicate name, or missing
 executable fails before a behavioral row runs, so the matrix cannot silently
 shrink. Use `CUA_E2E_BROWSER_BIN` with `CUA_E2E_BROWSER_NAME` only for a
-single-product diagnostic run. Every launched product also appends its
-CDP-reported product, version, protocol version, user agent, and exact source
-SHA to `browser-provenance.jsonl` beside the matrix report.
+single-product diagnostic run. The isolated-launch row asks the driver for the
+row's own product and reads the launched process's executable from the
+operating system, so an Edge or Brave row fails if Chrome starts instead. Every
+launched product also appends its CDP-reported product, version, protocol
+version, user agent, and exact source SHA to `browser-provenance.jsonl` beside the matrix report.
 On Linux the runner compiles `cua-driver` with `portal-input`, matching the
 published artifact so representative GNOME/KDE runs exercise the libei
 fallback instead of a default-feature `wtype` refusal.

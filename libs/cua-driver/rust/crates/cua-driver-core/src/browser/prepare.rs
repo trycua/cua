@@ -1396,7 +1396,7 @@ impl BrowserEngine {
                     )
                 })?
         } else {
-            self.platform.isolated_browser_executable()?
+            self.platform.isolated_browser_executable(request.browser)?
         };
         self.isolated_launch_breaker.admit(Instant::now())?;
         // Never add a browser while an OS security prompt is waiting: each

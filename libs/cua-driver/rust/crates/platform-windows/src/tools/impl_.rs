@@ -441,13 +441,15 @@ struct ExactPidWindowTargetGuard {
     inner: Box<dyn Tool>,
 }
 
-pub(crate) fn exact_window_ownership_result(
+pub(crate) fn exact_or_owned_window_ownership_result(
     pid: u32,
     window_id: u64,
     owner_pid: Option<u32>,
+    is_owned_by_pid: impl FnOnce() -> bool,
 ) -> Result<(), ToolResult> {
     match owner_pid {
         Some(owner_pid) if owner_pid == pid => Ok(()),
+        Some(_) if is_owned_by_pid() => Ok(()),
         Some(owner_pid) => Err(ToolResult::error(format!(
             "window_id {window_id} belongs to pid {owner_pid}, not pid {pid}."
         ))
@@ -468,6 +470,15 @@ pub(crate) fn exact_window_ownership_result(
             "window_id": window_id,
         }))),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn exact_window_ownership_result(
+    pid: u32,
+    window_id: u64,
+    owner_pid: Option<u32>,
+) -> Result<(), ToolResult> {
+    exact_or_owned_window_ownership_result(pid, window_id, owner_pid, || false)
 }
 
 #[async_trait]
@@ -520,12 +531,20 @@ impl Tool for ExactPidWindowTargetGuard {
                             "window_id": window_id,
                         }));
                 };
-                let owner_pid =
-                    tokio::task::spawn_blocking(move || crate::win32::window_owner_pid(window_id))
-                        .await
-                        .ok()
-                        .flatten();
-                if let Err(result) = exact_window_ownership_result(pid, window_id, owner_pid) {
+                let ownership = tokio::task::spawn_blocking(move || {
+                    let owner_pid = crate::win32::window_owner_pid(window_id);
+                    let owned = owner_pid.is_some_and(|actual| {
+                        actual != pid && crate::win32::window_owned_by_pid(window_id, pid)
+                    });
+                    (owner_pid, owned)
+                })
+                .await
+                .unwrap_or((None, false));
+                if let Err(result) =
+                    exact_or_owned_window_ownership_result(pid, window_id, ownership.0, || {
+                        ownership.1
+                    })
+                {
                     return result;
                 }
             }
@@ -1553,5 +1572,16 @@ mod pid_window_target_tests {
             PidWindowTargetResolution::Ambiguous(windows)
                 if windows.iter().map(|window| window.window_id).collect::<Vec<_>>() == [7, 8]
         ));
+    }
+
+    #[test]
+    fn cross_pid_owned_dialog_passes_exact_window_ownership_guard() {
+        assert!(exact_or_owned_window_ownership_result(42, 700, Some(99), || true).is_ok());
+
+        let err = exact_or_owned_window_ownership_result(42, 700, Some(99), || false).unwrap_err();
+        assert_eq!(
+            err.structured_content.as_ref().unwrap()["code"],
+            "window_target_mismatch"
+        );
     }
 }

@@ -4,13 +4,16 @@
 use async_trait::async_trait;
 use cua_driver_contract::ClickButton;
 use cua_driver_core::{
-    action_record::ActionTransport,
-    protocol::ToolResult,
+    action_record::{ActionEffect, ActionEvidence, ActionTransport, EvidenceKind},
+    protocol::{Content, ToolResult},
     tool::{Tool, ToolDef},
     tool_args::parse_legacy_click_input,
+    window_observation::WindowObservationBounds,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::impl_::{
     bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
@@ -18,6 +21,7 @@ use super::impl_::{
     resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort, screenshot_scale,
     winui3_background_gesture, ToolState,
 };
+use crate::input::delivery::DeliveryMode;
 
 fn tool_result_text(result: ToolResult) -> String {
     result
@@ -148,6 +152,110 @@ fn background_element_click_result(
         .with_action_record(record)
 }
 
+fn click_observation_bounds() -> WindowObservationBounds {
+    WindowObservationBounds::from_env(Duration::from_millis(300), Duration::from_millis(25))
+}
+
+async fn snapshot_owned_window_ids(
+    hwnd: u64,
+    bounds: WindowObservationBounds,
+) -> Option<HashSet<u64>> {
+    if bounds.skips_observation() {
+        return None;
+    }
+    let ids = tokio::task::spawn_blocking(move || {
+        crate::win32::owned_window_infos(hwnd)
+            .into_iter()
+            .map(|window| window.hwnd)
+            .collect::<HashSet<_>>()
+    })
+    .await
+    .ok()?;
+    Some(ids)
+}
+
+fn find_new_owned_window(
+    before_ids: &HashSet<u64>,
+    after: Vec<crate::win32::WindowInfo>,
+) -> Option<crate::win32::WindowInfo> {
+    after
+        .into_iter()
+        .find(|window| !before_ids.contains(&window.hwnd))
+}
+
+fn apply_opened_owned_dialog(
+    mut result: ToolResult,
+    owner_hwnd: u64,
+    dialog: &crate::win32::WindowInfo,
+) -> ToolResult {
+    if result.is_error.unwrap_or(false) {
+        return result;
+    }
+    let evidence_detail = format!(
+        "appeared: window {} \"{}\" (pid {}) owned by {}",
+        dialog.hwnd, dialog.title, dialog.pid, owner_hwnd
+    );
+    let note = format!(
+        " Opened owned dialog \"{}\" [window_id: {}, pid: {}].",
+        dialog.title, dialog.hwnd, dialog.pid
+    );
+    if let Some(Content::Text { text, .. }) = result.content.first_mut() {
+        text.push_str(&note);
+    }
+    if let Some(record) = result.action_record.as_mut() {
+        record.effect = ActionEffect::Confirmed;
+        record.evidence.push(ActionEvidence {
+            kind: EvidenceKind::WindowChange,
+            detail: evidence_detail.clone(),
+        });
+    }
+    if let Some(Value::Object(map)) = result.structured_content.as_mut() {
+        map.insert("effect".into(), json!("confirmed"));
+        map.insert("verified".into(), json!(true));
+        let mut items = map
+            .get("evidence")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        items.push(json!({
+            "kind": "window_change",
+            "detail": evidence_detail,
+        }));
+        map.insert("evidence".into(), Value::Array(items));
+    }
+    result
+}
+
+async fn finalize_click_with_owned_dialog(
+    hwnd: u64,
+    before_ids: Option<HashSet<u64>>,
+    bounds: WindowObservationBounds,
+    result: ToolResult,
+) -> ToolResult {
+    if result.is_error.unwrap_or(false) {
+        return result;
+    }
+    let Some(before_ids) = before_ids else {
+        return result;
+    };
+    let deadline = Instant::now() + bounds.timeout;
+    loop {
+        if let Ok(after) =
+            tokio::task::spawn_blocking(move || crate::win32::owned_window_infos(hwnd)).await
+        {
+            if let Some(dialog) = find_new_owned_window(&before_ids, after) {
+                return apply_opened_owned_dialog(result, hwnd, &dialog);
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(bounds.poll.min(deadline - now)).await;
+    }
+    result
+}
+
 pub struct ClickTool {
     pub(crate) state: Arc<ToolState>,
 }
@@ -230,8 +338,6 @@ impl Tool for ClickTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        use crate::input::delivery::{DeliveryMode, EventKind};
-        use crate::uia::snapshot::SnapshotKind;
         use cua_driver_core::tool_args::ArgsExt;
         let cursor_key = resolve_cursor_key(&args);
 
@@ -327,6 +433,9 @@ impl Tool for ClickTool {
                 },
             );
 
+            let obs_bounds = click_observation_bounds();
+            let before_owned = snapshot_owned_window_ids(hwnd_u, obs_bounds).await;
+
             // Click the HWND that owned the pixel before the driver overlay
             // moved there. The active SendInput path performs the foreground
             // swap and UIPI checks needed for Chromium and retained-mode apps.
@@ -338,7 +447,7 @@ impl Tool for ClickTool {
                 Ok(hwnd_u)
             })
             .await;
-            return match send_result {
+            let result = match send_result {
                 Ok(Ok(hwnd_u)) => {
                     let click_word = match count {
                         2 => "double-click",
@@ -359,6 +468,8 @@ impl Tool for ClickTool {
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
+            return finalize_click_with_owned_dialog(hwnd_u, before_owned, obs_bounds, result)
+                .await;
         }
 
         let pid = match args.require_u32("pid") {
@@ -486,6 +597,54 @@ impl Tool for ClickTool {
             )),
             _ => None,
         };
+
+        let obs_bounds = click_observation_bounds();
+        let before_owned = snapshot_owned_window_ids(hwnd, obs_bounds).await;
+        let result = self
+            .dispatch_window_click(
+                &args,
+                &cursor_key,
+                pid,
+                hwnd,
+                elem_idx,
+                admitted,
+                x,
+                y,
+                capture_point,
+                button,
+                count,
+                modifiers,
+                delivery,
+                action_req,
+            )
+            .await;
+        finalize_click_with_owned_dialog(hwnd, before_owned, obs_bounds, result).await
+    }
+}
+
+impl ClickTool {
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_window_click(
+        &self,
+        args: &Value,
+        cursor_key: &str,
+        pid: u32,
+        hwnd: u64,
+        elem_idx: Option<usize>,
+        admitted: Option<cua_driver_core::snapshot_store::RetainedElement>,
+        x: Option<f64>,
+        y: Option<f64>,
+        capture_point: Option<(f64, f64)>,
+        button: String,
+        count: usize,
+        modifiers: Vec<String>,
+        delivery: DeliveryMode,
+        action_req: Option<String>,
+    ) -> ToolResult {
+        use crate::input::delivery::{DeliveryMode, EventKind};
+        use crate::uia::snapshot::SnapshotKind;
+        use cua_driver_core::tool_args::ArgsExt;
+        let cursor_key = cursor_key.to_owned();
 
         if let Some(idx) = elem_idx {
             // ── MSAA dispatch (SAL/VCL targets) ────────────────────────────
@@ -1529,5 +1688,79 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
+    }
+}
+
+#[cfg(test)]
+mod owned_dialog_observation_tests {
+    use super::{
+        apply_opened_owned_dialog, background_element_click_result, find_new_owned_window,
+        posted_pixel_click_result,
+    };
+    use crate::win32::WindowInfo;
+    use cua_driver_core::action_record::{ActionEffect, ActionExecutionRecord, ActionTransport};
+    use std::collections::HashSet;
+
+    fn win(hwnd: u64, pid: u32, title: &str) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            pid,
+            title: title.into(),
+            x: 10,
+            y: 20,
+            width: 500,
+            height: 400,
+            is_on_screen: true,
+            minimized: false,
+        }
+    }
+
+    #[test]
+    fn finds_newly_appeared_cross_pid_owned_dialog() {
+        let before = HashSet::from([100]);
+        let after = vec![
+            win(100, 42, "Existing"),
+            win(788976, 14320, "Select the extension directory."),
+        ];
+        let found = find_new_owned_window(&before, after).expect("new dialog detected");
+        assert_eq!(found.hwnd, 788976);
+        assert_eq!(found.pid, 14320);
+    }
+
+    #[test]
+    fn opened_owned_dialog_promotes_legacy_and_recorded_clicks_to_confirmed() {
+        let dialog = win(788976, 14320, "Select the extension directory.");
+
+        let legacy =
+            apply_opened_owned_dialog(posted_pixel_click_result(42, "click"), 555, &dialog);
+        let structured = legacy.structured_content.as_ref().unwrap();
+        assert_eq!(structured["effect"], "confirmed");
+        assert_eq!(structured["verified"], true);
+        assert_eq!(structured["evidence"][0]["kind"], "window_change");
+        let record = ActionExecutionRecord::from_legacy(
+            "click",
+            &serde_json::json!({ "delivery_mode": "background" }),
+            structured,
+        )
+        .expect("normalizes to ActionExecutionRecord");
+        assert_eq!(record.effect, ActionEffect::Confirmed);
+        let public = record.public_result().expect("valid public result");
+        assert_eq!(public.effect, cua_driver_contract::ActionEffect::Confirmed);
+
+        let recorded = apply_opened_owned_dialog(
+            background_element_click_result(
+                "Posted click".into(),
+                ActionTransport::WindowsPostMessage,
+                vec![],
+            ),
+            555,
+            &dialog,
+        );
+        let rec = recorded.action_record.expect("action record");
+        assert_eq!(rec.effect, ActionEffect::Confirmed);
+        assert_eq!(
+            rec.public_result().unwrap().effect,
+            cua_driver_contract::ActionEffect::Confirmed
+        );
     }
 }

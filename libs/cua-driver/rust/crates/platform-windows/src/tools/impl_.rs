@@ -278,34 +278,8 @@ pub(crate) fn minimized_element_refusal(
 /// the capture fallback which also keeps the full PrintWindow bitmap
 /// without crop.
 pub(crate) fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-    // Keep this constant in sync with `capture::DWM_CROP_INSET_PX`.
-    const DWM_CROP_INSET_PX: i32 = 1;
-    let h = HWND(hwnd as *mut _);
-    unsafe {
-        let mut dwm = RECT::default();
-        let hr = DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut dwm as *mut _ as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        );
-        if hr.is_ok() {
-            return (
-                dwm.left + DWM_CROP_INSET_PX + px,
-                dwm.top + DWM_CROP_INSET_PX + py,
-            );
-        }
-        // Fallback path — capture also keeps the full bitmap when DWM
-        // bounds aren't available, so the bitmap origin IS GetWindowRect
-        // top-left in that branch.
-        let mut wr = RECT::default();
-        let _ = GetWindowRect(h, &mut wr);
-        (wr.left + px, wr.top + py)
-    }
+    let (left, top) = crate::capture::window_capture_origin(hwnd).unwrap_or((0, 0));
+    (left + px, top + py)
 }
 
 /// Animate the agent cursor to (sx, sy) in screen coordinates and wait for the
@@ -410,8 +384,8 @@ use super::{
     check_permissions::CheckPermissionsTool,
     click::ClickTool,
     cursor_tools::{
-        GetAgentCursorStateV2Tool, SetAgentCursorEnabledV2Tool, SetAgentCursorMotionV2Tool,
-        SetAgentCursorThemeTool,
+        GetAgentCursorStateV2Tool, SetAgentCursorBadgeTool, SetAgentCursorEnabledV2Tool,
+        SetAgentCursorMotionV2Tool, SetAgentCursorThemeTool,
     },
     debug_window_info::DebugWindowInfoTool,
     double_click::DoubleClickTool,
@@ -436,7 +410,6 @@ use super::{
     set_value::SetValueTool,
     set_window_frame::SetWindowFrameTool,
     type_text::TypeTextTool,
-    type_text_chars::TypeTextCharsTool,
     zoom::ZoomTool,
 };
 
@@ -657,6 +630,7 @@ pub fn load_driver_config() -> DriverConfig {
             cfg.max_image_dimension = v32;
         }
     }
+    cua_driver_core::walk_defaults::load_active(super::get_window_state::WALK_LIMITS);
     cfg
 }
 
@@ -673,8 +647,12 @@ impl ToolState {
     pub fn new(
         capture_service: Option<Arc<cua_driver_core::capture_runtime::CaptureService>>,
     ) -> Arc<Self> {
+        let snapshots = Arc::new(Snapshots::new());
+        // A dialog is its own window but its UIA elements are nested in the
+        // owner's tree, so the owner's tokens must accept the dialog's id.
+        snapshots.set_window_owner_resolver(Arc::new(crate::win32::window_owner));
         Arc::new(Self {
-            snapshots: Arc::new(Snapshots::new()),
+            snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
             config: Arc::new(RwLock::new(load_driver_config())),
             capture_bridge: capture_service
@@ -908,7 +886,7 @@ pub(crate) async fn restore_foreground_polling_best_effort(
                     // Foreground changed but to something we didn't
                     // spawn (e.g. user Alt-Tabbed). Don't touch it.
                     None
-                } else if !unsafe { IsWindow(prior) }.as_bool() {
+                } else if !unsafe { IsWindow(Some(prior)) }.as_bool() {
                     tracing::trace!(
                         target: "launch_app.focus_restore",
                         "prior foreground HWND no longer valid — skipping restore (spawned pid {} owns fg)",
@@ -1291,6 +1269,9 @@ pub fn build_registry_with_provider(
         let state = state.clone();
         r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));
     }
+    r.set_window_identity_resolver(Arc::new(|pid, window_id| {
+        crate::win32::hosted_app_pid(u32::try_from(pid).ok()?, window_id).map(i64::from)
+    }));
     let cursor_outcome_reader = {
         let cursor_registry = state.cursor_registry.clone();
         cua_driver_core::session::register_scoped_cursor_outcome_reader(std::sync::Arc::new(
@@ -1484,6 +1465,7 @@ pub fn build_registry_with_provider(
     r.register(Box::new(SetAgentCursorThemeTool {
         state: state.clone(),
     }));
+    r.register(Box::new(SetAgentCursorBadgeTool));
     r.register(Box::new(CheckPermissionsTool));
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Windows skips
@@ -1503,16 +1485,8 @@ pub fn build_registry_with_provider(
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));
-    // `type_text_chars` is intentionally NOT registered — Swift treats it
-    // as a deprecated alias for `type_text` resolved at invoke time in
-    // mcp-server's `ToolRegistry::invoke`. Keeping it out of the registry
-    // means it doesn't show up in `tools/list` either, matching Swift's
-    // ToolRegistry.swift (`type_text_chars` not in `handlers`).
-    let _: &TypeTextCharsTool = &TypeTextCharsTool {
-        _state: state.clone(),
-    }; // touch struct so it stays in this crate for now
-       // Cross-platform `page` tool definition lives in mcp-server; Windows plugs
-       // in its UIA TextPattern + FindAll backend.
+    // Cross-platform `page` tool definition lives in mcp-server; Windows plugs
+    // in its UIA TextPattern + FindAll backend.
     r.register(Box::new(cua_driver_core::page::PageTool::new(
         std::sync::Arc::new(super::page::WindowsPageBackend::new()),
     )));

@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
 use crate::{
+    delivery::DeliveryMode,
     protocol::{Content, ToolResult},
     recording_tools::ReplayRegistrySlot,
     tool::{Tool, ToolDef, ToolRegistry},
@@ -586,6 +587,10 @@ impl Plan {
             with_screenshot.insert("include_screenshot".into(), Value::Bool(true));
             observe_value = Some(Value::Object(with_screenshot));
         }
+        // The observation's `window_id` is read before dispatch (#5617).
+        if let Some(value) = observe_value.as_mut() {
+            cua_driver_contract::window_id::normalize_window_id_args(value);
+        }
         let observe = match observe_value.as_ref() {
             None => None,
             Some(value) => Some(parse_observe(
@@ -984,33 +989,41 @@ async fn run_step(
             *last_window = Some(window);
         }
 
+        let delivery = DeliveryMode::from_args(&args);
         let mut result = registry.invoke(tool, args.clone()).await;
-        let mut refound_note = None;
+        let mut attempt = StepAttempt::Original;
         if result.is_error == Some(true) && tool == "click" {
             if let Some((menu_args, note)) = menu_bar_route(&args, &result) {
                 report["refound"] = json!(note);
-                result = registry.invoke("invoke_menu", menu_args).await;
-                refound_note = Some(note);
+                result = registry.invoke("invoke_menu", menu_args.clone()).await;
+                attempt = StepAttempt::MenuRoute {
+                    args: menu_args,
+                    note,
+                };
             }
         }
-        if result.is_error == Some(true) && refound_note.is_none() {
+        if result.is_error == Some(true) && matches!(attempt, StepAttempt::Original) {
             if let Some((retry, note)) = refind_stale_target(locator, &args, &result).await {
                 report["refound"] = json!(note);
-                result = registry.invoke(tool, retry).await;
-                refound_note = Some(note);
+                result = registry.invoke(tool, retry.clone()).await;
+                attempt = StepAttempt::Refound { args: retry, note };
             }
         }
+        let attempt_tool = attempt.tool(tool);
         let wants_foreground = result.is_error == Some(true)
             && wants_foreground(&result)
-            && args.get("delivery_mode").is_none()
-            && accepts(registry, tool, "delivery_mode");
+            && delivery.allows_escalation()
+            && accepts(registry, attempt_tool, "delivery_mode");
         let mut foreground_hint = None;
+        let mut fell_back = false;
         if wants_foreground && foreground_fallback {
-            let mut retry = args.clone();
+            // Re-send what the step last sent: the re-found token or the
+            // menu route, not the original arguments.
+            let mut retry = attempt.current_args(&args).clone();
             retry["delivery_mode"] = json!("foreground");
-            result = registry.invoke(tool, retry).await;
-            notes.push("background delivery was refused, so it ran in the foreground".to_owned());
+            result = registry.invoke(attempt_tool, retry).await;
             report["delivery_fallback"] = json!("foreground");
+            fell_back = true;
         } else if wants_foreground {
             foreground_hint = Some(format!(
                 " To run it, send the batch again from step {} with \"delivery_mode\":\"foreground\" \
@@ -1024,11 +1037,23 @@ async fn run_step(
         if let (false, Some(hint)) = (ok, &foreground_hint) {
             message.push_str(hint);
         }
-        if let (false, Some(note)) = (ok, &refound_note) {
-            message = format!("{note}, but: {message}");
+        if fell_back {
+            if ok {
+                notes.push(
+                    "background delivery was refused, so it ran in the foreground".to_owned(),
+                );
+            } else {
+                message = format!(
+                    "background delivery was refused, and the foreground retry failed: {message}"
+                );
+            }
         }
-        if let (true, Some(note)) = (ok, refound_note) {
-            notes.push(note);
+        if let Some(note) = attempt.note() {
+            if ok {
+                notes.push(note.to_owned());
+            } else {
+                message = format!("{note}, but: {message}");
+            }
         }
         report["ok"] = json!(ok);
         report["message"] = json!(message);
@@ -1042,8 +1067,9 @@ async fn run_step(
                 report["code"] = Value::String(code.to_owned());
             }
             // The step's own recovery hint and next call, so a failed batch
-            // says what to do next without a second tool call.
-            for key in ["hint", "next_call"] {
+            // says what to do next without a second tool call, and the
+            // refusal's structured reason, which the bounded message may cut.
+            for key in ["hint", "next_call", "reason", "type_select"] {
                 if let Some(value) = result
                     .structured_content
                     .as_ref()
@@ -1052,6 +1078,7 @@ async fn run_step(
                     report[key] = value.clone();
                 }
             }
+            message.push_str(&refusal_reason_note(result.structured_content.as_ref()));
             return StepOutcome {
                 line: format!("{}. {label} ERROR (action): {message}", index + 1),
                 report: with_phase(report, Phase::Action),
@@ -1369,10 +1396,55 @@ fn fit_error_text(content: &mut Vec<Content>, budget: usize) {
     }
 }
 
+/// What a step last sent: its own arguments, or a retarget after its target
+/// went stale. A foreground fallback re-sends exactly this.
+enum StepAttempt {
+    Original,
+    /// A menu-bar item clicked by token, sent as `invoke_menu`.
+    MenuRoute {
+        args: Value,
+        note: String,
+    },
+    /// The same role and label found again under a fresh token.
+    Refound {
+        args: Value,
+        note: String,
+    },
+}
+
+impl StepAttempt {
+    fn tool<'a>(&self, step_tool: &'a str) -> &'a str {
+        match self {
+            Self::MenuRoute { .. } => "invoke_menu",
+            Self::Original | Self::Refound { .. } => step_tool,
+        }
+    }
+
+    fn current_args<'a>(&'a self, original: &'a Value) -> &'a Value {
+        match self {
+            Self::Original => original,
+            Self::MenuRoute { args, .. } | Self::Refound { args, .. } => args,
+        }
+    }
+
+    fn note(&self) -> Option<&str> {
+        match self {
+            Self::Original => None,
+            Self::MenuRoute { note, .. } | Self::Refound { note, .. } => Some(note),
+        }
+    }
+}
+
 /// Whether a refusal names foreground delivery as the route that works:
 /// the target ignores background input (Electron, LibreOffice VCL, ...).
+/// Only a result that shows nothing was delivered is one, whatever it
+/// recommends: sending input that may have landed again could type or click
+/// twice.
 fn wants_foreground(result: &ToolResult) -> bool {
     let structured = result.structured_content.as_ref();
+    if structured.is_some_and(|structured| !nothing_was_delivered(structured)) {
+        return false;
+    }
     let recommended = structured
         .and_then(|value| {
             value
@@ -1393,6 +1465,18 @@ fn wants_foreground(result: &ToolResult) -> bool {
         .unwrap_or("");
     text.contains("Retry this action with delivery_mode:\"foreground\"")
         || text.contains("Retry with delivery_mode:\"foreground\"")
+}
+
+/// Whether a failed step shows that no input reached the app: no `effect`
+/// or a refusal effect (`refused`, `none`, macOS `no_drop`), and no
+/// `delivery` record. Every other effect, `suspected_noop` and values this
+/// rule does not know included, may have landed.
+fn nothing_was_delivered(structured: &Value) -> bool {
+    let refused = match structured.get("effect") {
+        None => true,
+        Some(effect) => matches!(effect.as_str(), Some("refused" | "none" | "no_drop")),
+    };
+    refused && structured.get("delivery").is_none()
 }
 
 /// Whether an action failed because its element target died: the element
@@ -1471,7 +1555,7 @@ async fn refind_stale_target(
     Some((
         retry,
         format!(
-            "element {token} went stale (the window changed); acted on the same {role} \"{label}\", found again as {}",
+            "element {token} went stale (the window changed); found the same {role} \"{label}\" again as {}",
             found.describe()
         ),
     ))
@@ -1713,6 +1797,8 @@ fn parse_action(
         Some(value @ Value::Object(_)) => value.clone(),
         Some(_) => return Err(PlanError::step(index, "`args` must be an object")),
     };
+    // The batch reads a step's `window_id` before dispatch does (#5617).
+    cua_driver_contract::window_id::normalize_window_id_args(&mut args);
     // "press" with a target and no key is an AX press of that element.
     let pressed_element = name == "press"
         && args.get("key").is_none()
@@ -1974,6 +2060,26 @@ fn validate_against_schema(
             format!("invalid arguments at {path}: {error}")
         }
     })
+}
+
+/// ` (reason: …, type_select: …)` for a failed step whose result carries
+/// those structured fields, so the step line names why it was refused even
+/// when [`bounded_message`] cuts the text before it says so. Empty otherwise.
+fn refusal_reason_note(structured: Option<&Value>) -> String {
+    let fields: Vec<String> = ["reason", "type_select"]
+        .iter()
+        .filter_map(|key| {
+            structured
+                .and_then(|value| value.get(*key))
+                .and_then(Value::as_str)
+                .map(|value| format!("{key}: {value}"))
+        })
+        .collect();
+    if fields.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", fields.join(", "))
+    }
 }
 
 fn bounded_message(result: &ToolResult) -> String {

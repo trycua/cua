@@ -148,7 +148,7 @@ func exerciseSpaces(_ cua: Cua, _ fx: Fixtures, tmp: URL, teleport: Bool = false
             "persistentAgentCreate", "persistentAgents", "persistentAgentRemove",
             "persistentAgentSend", "persistentAgentSave", "agentPause", "agentResume",
             "routineAdd", "routines", "routineRemove", "routineSetEnabled", "notifyUser",
-            "notifications", "notificationsAck", "computerAccessGrant",
+            "notifications", "notificationsAck", "notificationsDelete", "computerAccessGrant",
             "computerAccessRevoke", "computerAccess", "relayRegister", "relayUnregister",
             "volumeLs", "volumeRead", "volumeWrite", "volumeDelete", "volumeHistory",
             "volumeRestore", "volumeGrant", "volumeRevoke", "volumeGrants",
@@ -184,7 +184,7 @@ func exerciseSpaces(_ cua: Cua, _ fx: Fixtures, tmp: URL, teleport: Bool = false
             { $0.persistentAgentSend }, { $0.persistentAgentSave }, { $0.agentPause },
             { $0.agentResume }, { $0.routineAdd }, { $0.routines }, { $0.routineRemove },
             { $0.routineSetEnabled }, { $0.notifyUser }, { $0.notifications },
-            { $0.notificationsAck }, { $0.computerAccessGrant }, { $0.computerAccessRevoke },
+            { $0.notificationsAck }, { $0.notificationsDelete }, { $0.computerAccessGrant }, { $0.computerAccessRevoke },
             { $0.computerAccess }, { $0.relayRegister }, { $0.relayUnregister },
             { $0.volumeLs }, { $0.volumeRead }, { $0.volumeWrite }, { $0.volumeDelete },
             { $0.volumeHistory }, { $0.volumeRestore }, { $0.volumeGrant }, { $0.volumeRevoke },
@@ -244,7 +244,6 @@ func exerciseSpaces(_ cua: Cua, _ fx: Fixtures, tmp: URL, teleport: Bool = false
         env["CUA_HOME"] = home
         env["CUA_DAEMON_NO_RELAY"] = "1"
         env["CUA_SPACES_TELEPORT_HOME"] = fx.fields["teleport_host_home"]
-        env["CUA_SPACES_AGENT_CREDENTIALS_HOME"] = "none"
         daemon.environment = env
         daemon.standardOutput = FileHandle.nullDevice
         daemon.standardError = FileHandle.nullDevice

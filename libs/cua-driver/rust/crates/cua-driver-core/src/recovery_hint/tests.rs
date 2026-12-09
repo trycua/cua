@@ -76,6 +76,14 @@ fn every_hint_variant_stays_within_the_length_limit() {
             json!({"code": "background_unavailable", "reason": "pointer_reading_toolkit"}),
         ),
         (
+            "set_value",
+            json!({"code": "background_unavailable", "reason": "popup_menu_would_raise_window"}),
+        ),
+        (
+            "right_click",
+            json!({"code": "background_unavailable", "reason": "context_menu_would_raise_window"}),
+        ),
+        (
             "click",
             json!({"code": "background_unavailable", "reason": "windowserver_connection_invalid"}),
         ),
@@ -122,6 +130,10 @@ fn every_hint_variant_stays_within_the_length_limit() {
         (
             "get_browser_state",
             json!({"code": "browser_consent_required"}),
+        ),
+        (
+            "browser_prepare",
+            json!({"code": "browser_consent_required", "detail": {"reason": "browser_consent_unanswered"}}),
         ),
         (
             "browser_click",
@@ -225,8 +237,8 @@ fn a_drag_refused_by_macos_drag_and_drop_names_a_non_drag_route_and_the_foregrou
     );
     assert_eq!(
         hint.hint,
-        "No drop landed: macOS drag-and-drop needs the real pointer. Try a route that is not a drag first \
-         (Move button, menu item, shortcut). Retry with delivery_mode:\"foreground\" \
+        "No drop landed: the drag-and-drop session did not end at the drop point. Try a route that is \
+         not a drag first (Move button, menu item, shortcut). Retry with delivery_mode:\"foreground\" \
          only if the user allows the window to come forward."
     );
     assert_eq!(
@@ -530,6 +542,26 @@ fn the_producers_own_attach_call_wins_over_the_rebuilt_one() {
         call_value(&hint),
         json!({"tool": "browser_prepare", "arguments": {"pid": 1, "window_id": 7}})
     );
+}
+
+#[test]
+fn an_unprepared_electron_app_keeps_the_launch_call_it_was_given() {
+    let launch = json!({"tool": "browser_prepare", "arguments": {
+        "pid": 659, "session": "web", "allow_launch": true,
+        "profile": {"mode": "isolated_new"},
+    }});
+    let hint = hint_for(
+        "get_browser_state",
+        &seed(json!({"pid": 659, "window_id": 12, "session": "web"})),
+        false,
+        json!({"status": "refused", "refusal": {
+            "code": "browser_requires_setup",
+            "message": "m",
+            "detail": {"next_call": launch.clone()},
+        }}),
+    );
+    assert!(hint.hint.contains("browser_prepare call in next_call"));
+    assert_eq!(call_value(&hint), launch);
 }
 
 #[test]
@@ -1010,4 +1042,48 @@ fn a_confirmed_result_keeps_its_text_unchanged() {
     let mut ok = ToolResult::text("Posted click").with_structured(json!({"effect": "confirmed"}));
     annotate("click", &window_seed(), &mut ok);
     assert!(matches!(&ok.content[0], Content::Text { text, .. } if text == "Posted click"));
+}
+
+#[test]
+fn an_unanswered_browser_prompt_asks_the_user_to_allow_and_retries_the_attach() {
+    let hint = hint_for(
+        "browser_prepare",
+        &window_seed(),
+        true,
+        json!({"status": "refused", "refusal": {
+            "code": "browser_consent_required",
+            "detail": {"reason": "browser_consent_unanswered"},
+        }}),
+    );
+    assert!(
+        hint.hint.contains("Allow remote debugging?"),
+        "{}",
+        hint.hint
+    );
+    assert!(!hint.hint.contains("Retrying will not"), "{}", hint.hint);
+    let call = call_value(&hint);
+    assert_eq!(call["tool"], "browser_prepare");
+    assert_eq!(call["arguments"]["strategy"]["kind"], "existing_profile");
+    assert!(call["arguments"].get("delivery_mode").is_none());
+
+    // Missing authorization keeps its own advice.
+    let hint = hint_for(
+        "browser_prepare",
+        &window_seed(),
+        true,
+        json!({"status": "refused", "refusal": {"code": "browser_consent_required"}}),
+    );
+    assert!(hint.hint.contains("Retrying will not"), "{}", hint.hint);
+}
+
+#[test]
+fn a_busy_user_is_told_to_retry_not_to_go_foreground() {
+    let hint = hint_for(
+        "click",
+        &window_seed(),
+        true,
+        json!({"code": "user_busy", "retryable": true, "effect": "refused"}),
+    );
+    assert!(hint.hint.contains("Retry the same action"), "{}", hint.hint);
+    assert!(!hint.hint.contains("foreground"), "{}", hint.hint);
 }

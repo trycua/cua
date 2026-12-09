@@ -31,6 +31,13 @@ client that hands the model only `structuredContent` still sees everything a
 raw MCP client reads from `content`. `evidence[].detail` is the readback the
 evidence rests on. A `refused` result adds `error: {code, hint}`.
 
+Only a `confirmed` result's text may open with `✅`. For any other effect
+the dispatch seam replaces a leading `✅` with words that match `effect`:
+`Sent, effect not verified:` (`unverifiable`), `Sent, but probably had no
+effect:` (`suspected_noop`), `Partly done:` (`partial`) or `Refused:`
+(`refused`). A client that reads only the text never sees a success glyph on
+an unconfirmed action.
+
 | Field | Values |
 | --- | --- |
 | `effect` | `confirmed`, `partial`, `unverifiable`, `suspected_noop`, `refused` |
@@ -38,6 +45,7 @@ evidence rests on. A `refused` result adds `error: {code, hint}`.
 | `delivery.mode` | `background`, `foreground`, `not_applicable`, `unknown` |
 | `evidence[].kind` | `value_readback`, `window_change` |
 | `evidence[].detail` | optional human readback behind the evidence |
+| `committed` | optional; `committed`, `not_committed`, `unproven` |
 | `summary` | optional; the result text, verbatim |
 | `error.code` / `error.hint` | only with `effect: refused` |
 | `hint` | optional; one short sentence saying what to do next (see [Recovery hints](#recovery-hints)) |
@@ -93,6 +101,22 @@ The invariants are:
 - `refused` has neither delivery nor evidence;
 - `error` appears only on `refused`.
 
+Contract 0.9 adds `committed` separately from delivery and value readback
+(RFC #4009). On macOS, `set_value` retypes native non-secure single-line
+bound fields, selecting the old value in UTF-16 units, then ends editing.
+`committed` means the typed value survived and the control lost keyboard
+focus; a refused gesture or replaced value is `not_committed`, and a value
+that cannot be read back after the gesture is `unproven`. An AX-only
+value echo is at most `unproven`, and a write to web content is always
+`unproven`. Other actions omit the field, except native
+`type_text`, which reports `unproven` because it does not end editing. Secure
+fields keep AX-only writes: a masked or unreadable value gives no safe length
+for a whole-value selection.
+
+Typed writes already use the application's edit model, so they do not run
+the document net-zero edit used after direct AX writes. Neither a committed
+field nor an edited document proves the file was saved.
+
 ## Recovery hints
 
 A refusal, or an action that ran but was not confirmed, tells the agent what
@@ -117,13 +141,13 @@ They appear on three kinds of result:
 | A browser refusal (`status: "refused"`, `refusal.code`) | next to `refusal` in `structuredContent` |
 | An `ActionResult` with `effect` `unverifiable`, `suspected_noop` or `refused` | `hint` and `next_call` on the `ActionResult` |
 
-For example, a background drag that macOS cannot drop returns:
+For example, a background drag whose drag-and-drop session did not end at the drop point returns:
 
 ```json
 {
   "code": "background_unavailable",
   "reason": "drag_and_drop_session",
-  "hint": "No drop landed: macOS drag-and-drop needs the real pointer. Try a route that is not a drag first (Move button, menu item, shortcut). Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.",
+  "hint": "No drop landed: the drag-and-drop session did not end at the drop point. Try a route that is not a drag first (Move button, menu item, shortcut). Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.",
   "next_call": {"tool": "get_window_state", "arguments": {"pid": 811, "window_id": 659}}
 }
 ```

@@ -28,7 +28,9 @@ from guarded_completion import (
     plan_guarded_completion,
     resolve_guarded_completion,
 )
+from browser_provider import BACKENDS, browser_decision_request
 from jev_adapter import choose_live_for_task, choose_mock_for_task
+from s1_service import choose_s1_service, s1_service_url
 from tasks import (
     FixtureFormTask,
     Task,
@@ -86,32 +88,38 @@ class Driver:
 
     async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         result = await self.session.call_tool(name, {**arguments, "session": self.label})
-        if result.isError:
-            structured = getattr(result, "structuredContent", None)
-            structured = structured if isinstance(structured, dict) else {}
-            code = structured.get("code")
-            refusal = structured.get("refusal")
-            if not code and isinstance(refusal, dict):
+        structured = getattr(result, "structuredContent", None)
+        data = structured if isinstance(structured, dict) else {}
+        # All refusal envelopes must preserve the same recovery metadata.
+        failed = bool(result.isError) or data.get("effect") == "refused"
+        if failed or data.get("status") == "refused" or data.get("refusal"):
+            error = data.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if not isinstance(code, str) or not code:
+                code = data.get("code")
+            refusal = data.get("refusal")
+            if (not isinstance(code, str) or not code) and isinstance(refusal, dict):
                 code = refusal.get("code")
-            escalation = structured.get("escalation")
-            recommended = escalation.get("recommended") if isinstance(escalation, dict) else None
+            escalation = data.get("escalation")
+            # A present canonical target wins, including malformed values: do
+            # not turn an invalid/session target into a legacy foreground hint.
+            recommended = (
+                escalation.get("target", escalation.get("recommended"))
+                if isinstance(escalation, dict) else None
+            )
+            message = (
+                f"{name} failed: {getattr(result, 'content', None)}"
+                if failed
+                else f"{name} refused: {data.get('refusal', data)}"
+            )
             raise DriverToolError(
-                f"{name} failed: {getattr(result, 'content', None)}",
+                message,
                 code if isinstance(code, str) and code else None,
                 recommended if isinstance(recommended, str) and recommended else None,
             )
-        data = result.structuredContent
-        if not isinstance(data, dict):
+        if not isinstance(structured, dict):
             raise RuntimeError(f"{name} returned no structured result")
-        if data.get("status") == "refused" or data.get("refusal"):
-            refusal = data.get("refusal")
-            code = refusal.get("code") if isinstance(refusal, dict) else None
-            # DriverToolError is a RuntimeError, so existing handlers still match.
-            raise DriverToolError(
-                f"{name} refused: {data.get('refusal', data)}",
-                code if isinstance(code, str) and code else None,
-            )
-        return data
+        return structured
 
 
 def supports_capture_bound_click(tools: list[Any]) -> bool:
@@ -130,7 +138,8 @@ def background_refusal_code(candidate: Candidate, error: BaseException) -> str |
     """Return Driver's code when it refused a background visual click.
 
     Only a structured refusal counts: a ``background_*`` error code or an explicit
-    ``escalation.recommended == "foreground"``. Anything else stays a failure.
+    foreground target (``escalation.target`` or legacy ``recommended``).
+    Anything else stays a failure.
     """
     if candidate.tool != "click" or candidate.arguments.get("delivery_mode") != "background":
         return None
@@ -468,12 +477,19 @@ async def run(args: argparse.Namespace) -> str:
                     confidence = None
                     probabilities = None
                     decision_route = "guarded-completion"
+                    backend = None
                 else:
+                    backend = BACKENDS[args.provider]
                     provider_started = time.perf_counter()
                     try:
                         if args.provider == "mock":
                             choice, confidence, probabilities = choose_mock_for_task(
                                 task, sources, candidates, history
+                            )
+                        elif args.provider == "s1":
+                            choice, confidence, probabilities = await asyncio.to_thread(
+                                choose_s1_service,
+                                browser_decision_request(task, sources, candidates, history),
                             )
                         else:
                             choice, confidence, probabilities = await asyncio.to_thread(
@@ -483,18 +499,18 @@ async def run(args: argparse.Namespace) -> str:
                             (time.perf_counter() - provider_started) * 1000, 2
                         )
                         if choice is None:
-                            if guarded_record:
-                                write_event(
-                                    log_path,
-                                    {
-                                        "event": "outcome",
-                                        "outcome": "abstained",
-                                        "step": step,
-                                        "decision_route": "provider",
-                                        **guarded_record,
-                                        "visual": visual_record,
-                                    },
-                                )
+                            write_event(
+                                log_path,
+                                {
+                                    "event": "outcome",
+                                    "outcome": "abstained",
+                                    "step": step,
+                                    "decision_route": "provider",
+                                    "backend": backend,
+                                    **guarded_record,
+                                    "visual": visual_record,
+                                },
+                            )
                             return "abstained"
                         candidate = validate_choice(
                             choice,
@@ -503,8 +519,8 @@ async def run(args: argparse.Namespace) -> str:
                         )
                         decision_route = "provider"
                     except Exception as error:
-                        if not guarded_record:
-                            raise
+                        # No action was dispatched; fail closed with a logged
+                        # outcome that names only the error class.
                         write_event(
                             log_path,
                             {
@@ -514,6 +530,7 @@ async def run(args: argparse.Namespace) -> str:
                                 "phase": "provider",
                                 "error": type(error).__name__,
                                 "decision_route": "provider",
+                                "backend": backend,
                                 **guarded_record,
                                 "visual": visual_record,
                             },
@@ -552,6 +569,7 @@ async def run(args: argparse.Namespace) -> str:
                         "dry_run": args.dry_run,
                         "tool": None,
                         "decision_route": decision_route,
+                        "backend": backend,
                         **guarded_record,
                         "visual": visual_record,
                     }
@@ -567,6 +585,7 @@ async def run(args: argparse.Namespace) -> str:
                             "outcome": "abstained",
                             "step": step,
                             "decision_route": decision_route,
+                            "backend": backend,
                             **guarded_record,
                             "confidence": confidence,
                             "probabilities": probabilities,
@@ -594,6 +613,7 @@ async def run(args: argparse.Namespace) -> str:
                                 "probabilities": probabilities,
                                 **timing,
                                 "decision_route": decision_route,
+                                "backend": backend,
                                 **guarded_record,
                                 "action_ms": round((time.perf_counter() - action_started) * 1000, 2),
                                 "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
@@ -619,6 +639,7 @@ async def run(args: argparse.Namespace) -> str:
                                 "step": step,
                                 "phase": "action",
                                 "decision_route": decision_route,
+                                "backend": backend,
                                 **guarded_record,
                                 "error": type(error).__name__,
                                 "tool": candidate.tool,
@@ -643,6 +664,7 @@ async def run(args: argparse.Namespace) -> str:
                     "tool": candidate.tool,
                     "delivery_mode": candidate.arguments.get("delivery_mode"),
                     "decision_route": decision_route,
+                    "backend": backend,
                     **guarded_record,
                     "visual": visual_record,
                 }
@@ -667,7 +689,12 @@ async def run(args: argparse.Namespace) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--provider", choices=("mock", "live"), default="mock")
+    parser.add_argument(
+        "--provider",
+        choices=tuple(BACKENDS),
+        default="mock",
+        help="live is TypeSafe Jev; s1 needs CUA_S1_DECISION_URL",
+    )
     parser.add_argument(
         "--fixture-url", type=validate_fixture_url, default="http://127.0.0.1:8765/"
     )
@@ -698,6 +725,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.provider == "s1":
+        s1_service_url()  # fail before touching the browser when the service is not configured
     outcome = asyncio.run(run(args))
     raise SystemExit(0 if outcome == "verified" or args.dry_run else 1)
 

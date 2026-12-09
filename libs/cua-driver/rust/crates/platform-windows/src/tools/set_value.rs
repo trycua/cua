@@ -31,7 +31,7 @@ impl Tool for SetValueTool {
             // Native Win32 combo boxes are handled by crate::win32::combo
             // (the analogue of Swift's AXPopUpButton special case).
             description: "Set a value on a UIA element via the ValuePattern interface.\n\n\
-                Two semantic modes (matching Swift's split):\n\
+                Three semantic modes (the first two match Swift's split):\n\
                 - **Standard input** (text fields, sliders, combo box edit): writes the value \
                   directly through UIA `IUIAutomationValuePattern::SetValue`. This is the \
                   canonical Windows write path, equivalent to Swift's `AXValue` write.\n\
@@ -40,7 +40,11 @@ impl Tool for SetValueTool {
                   user's choice sends (CBN_SELENDOK, CBN_SELCHANGE), without focusing the window; \
                   an editable combo gets the text typed into its edit field. A drop-down list \
                   without that option is refused with the list of options. Other combo boxes get \
-                  a UIA value write, which the app may not treat as a selection.\n\n\
+                  a UIA value write, which the app may not treat as a selection.\n\
+                - **Edit control**: on a native Win32 edit (classic Notepad, dialogs, WinForms \
+                  text boxes, single-line or multiline) replaces the text the way typing does \
+                  (EM_SETSEL + EM_REPLACESEL), so the app gets EN_CHANGE, without focusing the \
+                  window. A multiline edit stores line breaks as CR LF.\n\n\
                 For free-form text entry that the target accepts via keystrokes only, prefer \
                 `type_text` — UIA ValuePattern writes are ignored by some web inputs (same \
                 caveat as Swift's `AXValue`-vs-WebKit).".into(),
@@ -149,6 +153,19 @@ impl Tool for SetValueTool {
                     let write = crate::win32::combo::set_value(combo, &value)?;
                     return Ok(SetValueRoute::Win32Combo { combo, write });
                 }
+                // A native Win32 edit (classic Notepad, dialogs, WinForms text
+                // boxes): replace its text the way typing does, so the app is
+                // told and a multiline edit whose UIA proxy refuses the value
+                // write still takes it (#7713).
+                let edit = unsafe { elem.CurrentNativeWindowHandle() }
+                    .ok()
+                    .and_then(|h| crate::win32::edit::edit_for_window(h.0 as isize));
+                if let Some(edit) = edit {
+                    let write = crate::win32::edit::set_value(edit, &value).map_err(|e| {
+                        anyhow::anyhow!("set_value: element [{idx}] is a native edit control: {e}.")
+                    })?;
+                    return Ok(SetValueRoute::Win32Edit { edit, write });
+                }
                 let is_combo = unsafe { elem.CurrentControlType() }
                     .is_ok_and(|control_type| control_type == UIA_ComboBoxControlTypeId);
                 // Try ValuePattern first (text inputs, editable combos, etc).
@@ -157,18 +174,22 @@ impl Tool for SetValueTool {
                 // SetForegroundWindow, which WS_EX_NOACTIVATE alone does not stop;
                 // disabling the host for the duration does, while the a11y-channel
                 // write still lands. (No-op shield for non-XAML/non-Chromium hosts.)
+                let mut value_write_error = None;
                 if let Ok(pattern) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
                     if let Ok(vp) = pattern.cast::<IUIAutomationValuePattern>() {
                         let set =
                             crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
                                 vp.SetValue(&BSTR::from(value.as_str()))
                             });
-                        if set.is_ok() {
-                            return Ok(if is_combo {
-                                SetValueRoute::ComboValuePattern
-                            } else {
-                                SetValueRoute::Pattern("ValuePattern")
-                            });
+                        match set {
+                            Ok(()) => {
+                                return Ok(if is_combo {
+                                    SetValueRoute::ComboValuePattern
+                                } else {
+                                    SetValueRoute::Pattern("ValuePattern")
+                                });
+                            }
+                            Err(e) => value_write_error = Some(e),
                         }
                     }
                 }
@@ -193,6 +214,12 @@ impl Tool for SetValueTool {
                         return Ok(SetValueRoute::Pattern("RangeValuePattern"));
                     }
                 }
+                if let Some(e) = value_write_error {
+                    anyhow::bail!(
+                        "set_value: element [{idx}] has a UIA ValuePattern, but it refused the \
+                 write ({e}). For a text field, use `type_text` instead."
+                    );
+                }
                 anyhow::bail!(
                     "set_value: element [{idx}] does not implement ValuePattern or \
                  RangeValuePattern. For controls with TogglePattern (CheckBox) or \
@@ -216,6 +243,9 @@ impl Tool for SetValueTool {
             Ok(Ok(SetValueRoute::Win32Combo { combo, write })) => {
                 win32_combo_set_value_result(idx, &value, combo, write, &args)
             }
+            Ok(Ok(SetValueRoute::Win32Edit { edit, write })) => {
+                win32_edit_set_value_result(idx, &value, edit, write, &args)
+            }
             Ok(Err(e)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -233,6 +263,68 @@ enum SetValueRoute {
         combo: crate::win32::combo::Combo,
         write: crate::win32::combo::ComboWrite,
     },
+    /// Win32 edit messages (`EM_SETSEL` + `EM_REPLACESEL`).
+    Win32Edit {
+        edit: crate::win32::edit::Edit,
+        write: crate::win32::edit::EditWrite,
+    },
+}
+
+fn win32_edit_set_value_result(
+    idx: usize,
+    value: &str,
+    edit: crate::win32::edit::Edit,
+    write: crate::win32::edit::EditWrite,
+    args: &Value,
+) -> ToolResult {
+    use cua_driver_core::action_record::{
+        ActionEffect, ActionEvidence, ActionExecutionRecordBuilder, ActionTransport,
+        ActualDelivery, EvidenceKind, RequestedDelivery,
+    };
+    let kind = if edit.multiline {
+        "multiline edit control"
+    } else {
+        "edit control"
+    };
+    let verified = crate::win32::edit::write_verified(&write, value, edit.multiline);
+    let seen = write.readback.clone().unwrap_or_default();
+    let text = if write.unchanged {
+        format!("✅ The {kind} [{idx}] already reads '{seen}'; nothing was sent.")
+    } else if verified {
+        format!(
+            "✅ Set the {kind} [{idx}] to '{seen}' (typed over its text with EM_REPLACESEL; \
+             the app gets EN_CHANGE); read back '{seen}'."
+        )
+    } else {
+        format!(
+            "Sent '{value}' to the {kind} [{idx}] (EM_REPLACESEL), but it reads back '{seen}'. \
+             Check with get_window_state."
+        )
+    };
+    let requested = match args.get("delivery_mode").and_then(Value::as_str) {
+        Some("foreground") => RequestedDelivery::Foreground,
+        _ => RequestedDelivery::Background,
+    };
+    let effect = if verified {
+        ActionEffect::Confirmed
+    } else {
+        ActionEffect::Unverifiable
+    };
+    let mut record =
+        ActionExecutionRecordBuilder::new(effect, ActionTransport::WindowsPostMessage, requested)
+            // Window messages reach the control without focusing or raising it.
+            .actual_delivery(ActualDelivery::Background)
+            .detail(text.clone());
+    if verified {
+        record = record.evidence(ActionEvidence {
+            kind: EvidenceKind::ValueReadback,
+            detail: format!("edit control reads back '{seen}'"),
+        });
+    }
+    match record.build() {
+        Ok(record) => ToolResult::text(text).with_action_record(record),
+        Err(error) => ToolResult::error(format!("set_value: invalid action record: {error:?}")),
+    }
 }
 
 fn win32_combo_set_value_result(

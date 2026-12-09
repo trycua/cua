@@ -10,6 +10,8 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
   * run_steps (one batch with an end-of-batch observation),
   * run_script (listed by default; a script loop clicks by token; no I/O),
   * set_value on a drop-down combo box and on an editable combo box,
+  * set_value on a multiline native edit (Windows): the row lists set_value
+    and the app's TextChanged handler sees the lines,
   * set_value in the foreground on a combo box with no options (Linux) is
     refused as option_not_found and leaves no popup behind,
   * display_only previews (and plain screenshot-only reads) keep the agent's
@@ -405,6 +407,8 @@ def run_checks(smoke):
     combo_check(smoke, "Color", "Blue", editable=False)
     combo_check(smoke, "Size", "Large", editable=True)
     unknown_option_check(smoke)
+    if WINDOWS:
+        multiline_edit_check(smoke)
 
     # 7. element_token alone, no pid: the token names its pid.
     token_without_pid_check(smoke)
@@ -743,6 +747,40 @@ def unknown_option_check(smoke):
     else:
         status, evidence = "pass", f"option_not_found: {result.first_line()}"
     smoke.record(check, hard(status), evidence)
+
+
+def multiline_edit_check(smoke):
+    """A multiline native Edit (classic Notepad's text area is one) lists
+    set_value, and set_value reaches the app's TextChanged handler (#7713)."""
+    check = "set_value on a multiline edit (listed, and the app sees the lines)"
+    state = smoke.read(full_output=True)
+    md = tree(state)
+    row = find_row(md, ENTRY, "Notes field")
+    if row is None:
+        smoke.record(check, "fail", "no Edit row named 'Notes field' in the tree")
+        return
+    problems = []
+    listed = row_text(md, row)
+    if not re.search(r"actions=\[[^\]]*\bset_value\b", listed):
+        problems.append(f"row [{row}] does not list set_value: `{listed}`")
+    args = {"pid": smoke.pid, "element_token": token(state, row), "value": "alpha\nbeta"}
+    result = smoke.call("set_value", args)
+    expected = "Notes: alpha / beta"
+    fresh = smoke.wait_for_text(expected)
+    if result.is_error:
+        problems.append(f"set_value -> {result.first_line()}")
+    elif expected not in tree(fresh):
+        problems.append(
+            f"set_value reported success ({result.first_line()}) but no '{expected}': "
+            f"the control reads `{row_text(tree(fresh), row)}`"
+        )
+    smoke.record(
+        check,
+        "fail" if problems else "pass",
+        "; ".join(problems)
+        or f"row [{row}] lists set_value; set_value -> {result.first_line()}; "
+        f"fresh snapshot shows '{expected}'",
+    )
 
 
 def empty_combo_check(smoke):

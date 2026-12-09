@@ -182,6 +182,21 @@ fn off_space_staleness_note(
     )
 }
 
+/// A Chromium or Electron app that accepted the accessibility opt-in but has
+/// not built its page tree yet shows browser chrome only. A freshly launched
+/// Chrome can take over a minute (#7698); say so instead of returning a
+/// chrome-only tree with no explanation. Only a read that walked the tree
+/// gets the note.
+fn web_content_pending_note(tree_read: bool, pending: bool) -> Option<&'static str> {
+    (tree_read && pending).then_some(
+        "This app has not exposed its page content to accessibility yet, so the tree \
+         holds browser chrome only (toolbar, address bar, menus). The driver asked it \
+         to build the page tree and checks again on every read; a freshly launched \
+         browser can take over a minute. To get page content at once, relaunch the \
+         app with --force-renderer-accessibility.",
+    )
+}
+
 /// Bundled frameworks of apps that draw with their own renderer, which can stop
 /// painting while the window is not visible: ANGLE (Chromium-based apps,
 /// WeChat), Electron, CEF and Qt.
@@ -1019,6 +1034,13 @@ impl Tool for GetWindowStateTool {
             );
         if let Some(note) = off_space_staleness_note(on_current_space, chromium, own_renderer) {
             structured["off_space_staleness"] = serde_json::json!(note);
+            content.push(Content::text(note));
+        }
+        if let Some(note) = web_content_pending_note(
+            tree_result.is_some(),
+            crate::ax::enablement::web_content_pending(pid),
+        ) {
+            structured["web_content_pending"] = serde_json::json!(note);
             content.push(Content::text(note));
         }
         cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
@@ -1973,6 +1995,15 @@ mod tests {
         assert!(off_space_staleness_note(Some(false), false, false).is_none());
         assert!(off_space_staleness_note(Some(true), true, false).is_none());
         assert!(off_space_staleness_note(None, true, false).is_none());
+    }
+
+    #[test]
+    fn only_a_tree_read_of_a_pending_web_app_gets_the_page_tree_note() {
+        let note = web_content_pending_note(true, true).unwrap();
+        assert!(note.contains("--force-renderer-accessibility"));
+        assert!(note.contains("checks again on every read"));
+        assert!(web_content_pending_note(false, true).is_none());
+        assert!(web_content_pending_note(true, false).is_none());
     }
 
     #[test]

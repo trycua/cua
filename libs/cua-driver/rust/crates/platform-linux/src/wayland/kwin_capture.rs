@@ -1313,26 +1313,31 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_decoding_preserves_distinct_pixels_across_padded_rows() {
-        // Nonuniform rows catch pixel/row duplication and padding interpreted as pixels.
-        // Low alpha also exercises rounded, rather than exactly divisible, unpremultiplication.
-        let pixels: [[u8; 4]; 4] = [
+    fn screenshot_decoding_handles_padding_alpha_and_invalid_layouts() {
+        // Distinct pixels across padded rows catch a duplicated pixel or row and
+        // padding read as pixels. Alpha 7 needs rounded unpremultiplication.
+        let premultiplied: [[u8; 4]; 4] = [
             [64, 32, 16, 128],
             [1, 2, 3, 7],
             [9, 80, 170, 255],
             [0, 0, 0, 0],
         ];
-        let expected: [[u8; 4]; 4] = [
+        let straight: [[u8; 4]; 4] = [
             [128, 64, 32, 128],
             [36, 73, 109, 7],
             [9, 80, 170, 255],
             [0, 0, 0, 0],
         ];
-        for format in [6, 18] {
+        for format in [4, 5, 6, 16, 17, 18] {
+            let input = if matches!(format, 6 | 18) {
+                premultiplied
+            } else {
+                straight
+            };
             let mut data = Vec::new();
-            for row in pixels.chunks_exact(2) {
+            for row in input.chunks_exact(2) {
                 for pixel in row {
-                    let encoded = if format == 6 {
+                    let encoded = if format <= 6 {
                         ((u32::from(pixel[3]) << 24)
                             | (u32::from(pixel[0]) << 16)
                             | (u32::from(pixel[1]) << 8)
@@ -1348,46 +1353,13 @@ mod tests {
             let png = decode(2, 2, 12, format, &data).unwrap();
             let image = image::load_from_memory(&png).unwrap().to_rgba8();
             assert_eq!(image.dimensions(), (2, 2));
-            for (actual, expected) in image.pixels().zip(expected) {
+            for (actual, mut expected) in image.pixels().zip(straight) {
+                if matches!(format, 4 | 16) {
+                    expected[3] = 255;
+                }
                 assert_eq!(actual.0, expected, "Qt format {format}");
             }
         }
-    }
-
-    #[test]
-    fn screenshot_decoding_handles_padding_alpha_and_invalid_layouts() {
-        for format in [4, 5, 6, 16, 17, 18] {
-            let alpha = if matches!(format, 4 | 16) { 255 } else { 85 };
-            let expected = [153, 102, 51, alpha];
-            let color = if matches!(format, 6 | 18) {
-                [51, 34, 17, alpha]
-            } else {
-                expected
-            };
-            let pixel = if format <= 6 {
-                ((u32::from(color[3]) << 24)
-                    | (u32::from(color[0]) << 16)
-                    | (u32::from(color[1]) << 8)
-                    | u32::from(color[2]))
-                .to_ne_bytes()
-            } else {
-                color
-            };
-            let data = [pixel.as_slice(), &[99; 4], pixel.as_slice(), &[99; 4]].concat();
-            let png = decode(1, 2, 8, format, &data).unwrap();
-            let image = image::load_from_memory(&png).unwrap().to_rgba8();
-            assert_eq!(image.dimensions(), (1, 2));
-            assert!(image.pixels().all(|pixel| pixel.0 == expected));
-        }
-        let transparent = decode(1, 1, 4, 6, &[0, 0, 0, 0]).unwrap();
-        assert_eq!(
-            image::load_from_memory(&transparent)
-                .unwrap()
-                .to_rgba8()
-                .get_pixel(0, 0)
-                .0,
-            [0; 4]
-        );
         for (args, error) in [
             ((0, 1, 4, 6), "KWin screenshot dimensions out of range"),
             ((1, 0, 4, 6), "KWin screenshot dimensions out of range"),

@@ -1485,14 +1485,28 @@ pub fn run_with_user_activity<D: Driver + BehaviorRecording, R>(
 /// instead of bounding it by the latency of the call that sent it.
 #[cfg(target_os = "macos")]
 pub fn last_hid_input_at() -> Option<Instant> {
+    last_hid_event_at(&[1u32, 2, 3, 4, 6, 7, 10, 11, 12, 22, 25, 26, 27])
+}
+
+/// Like [`last_hid_input_at`], but only for key down and key up events: the
+/// moment the simulated user last typed, not the last time anything touched the
+/// mouse or a modifier.
+#[cfg(target_os = "macos")]
+pub fn last_hid_key_at() -> Option<Instant> {
+    last_hid_event_at(&[10u32, 11])
+}
+
+#[cfg(target_os = "macos")]
+fn last_hid_event_at(kinds: &[u32]) -> Option<Instant> {
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
     }
     const HID_SYSTEM_STATE: i32 = 1;
     let now = Instant::now();
-    [1u32, 2, 3, 4, 6, 7, 10, 11, 12, 22, 25, 26, 27]
-        .into_iter()
+    kinds
+        .iter()
+        .copied()
         .map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, kind) })
         .filter(|since| since.is_finite() && *since >= 0.0 && *since < 3600.0)
         .min_by(f64::total_cmp)

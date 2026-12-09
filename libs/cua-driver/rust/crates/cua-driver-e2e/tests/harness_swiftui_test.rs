@@ -35,7 +35,7 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::{
-    last_hid_input_at, run_with_background_oracles, run_with_background_oracles_allowing_raise,
+    last_hid_key_at, run_with_background_oracles, run_with_background_oracles_allowing_raise,
     run_with_user_activity,
 };
 use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
@@ -531,8 +531,7 @@ fn user_presses_a_key() -> (std::thread::JoinHandle<()>, std::time::Instant) {
     });
     let waiting_since = std::time::Instant::now();
     loop {
-        if let Some(at) = last_hid_input_at().filter(|at| at.elapsed() < Duration::from_millis(100))
-        {
+        if let Some(at) = last_hid_key_at().filter(|at| at.elapsed() < Duration::from_millis(100)) {
             return (keyboard, at);
         }
         assert!(
@@ -617,7 +616,9 @@ fn harness_swiftui_menu_button_returns_user_busy_while_the_user_types() {
                 native_id: wid,
             };
             let slack = Duration::from_millis(30);
-            let typing_for = WAIT_BOUND + Duration::from_secs(3);
+            // Longer than the press can wait (the bound) plus the idle threshold, with room
+            // for the typing to start late.
+            let typing_for = WAIT_BOUND + IDLE_THRESHOLD + Duration::from_secs(5);
             let (last_key, passed, raises) =
                 run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, _user| {
                     let token = menu_create_token(driver, pid, wid);
@@ -648,7 +649,7 @@ fn harness_swiftui_menu_button_returns_user_busy_while_the_user_types() {
                                 "the user's typing failed: {}",
                                 typed.text()
                             );
-                            *last_key.lock().unwrap() = last_hid_input_at()
+                            *last_key.lock().unwrap() = last_hid_key_at()
                                 .expect("typing did not reach the HID system state");
                         })
                     };
@@ -661,7 +662,7 @@ fn harness_swiftui_menu_button_returns_user_busy_while_the_user_types() {
                     // press made before the first key finds an idle user and
                     // goes ahead, as it should.)
                     let waiting_since = std::time::Instant::now();
-                    while !last_hid_input_at()
+                    while !last_hid_key_at()
                         .is_some_and(|last| last.elapsed() < Duration::from_millis(300))
                     {
                         assert!(
@@ -675,7 +676,9 @@ fn harness_swiftui_menu_button_returns_user_busy_while_the_user_types() {
                     let answered = asked.elapsed();
                     assert!(
                         busy.is_error(),
-                        "a press during typing opened the menu: {}",
+                        "a press during typing opened the menu after {answered:?}; the last key \
+                         was {:?} ago: {}",
+                        last_hid_key_at().map(|at| at.elapsed()),
                         busy.raw
                     );
                     let data = busy.structured();

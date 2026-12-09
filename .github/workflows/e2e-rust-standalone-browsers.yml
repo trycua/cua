@@ -191,6 +191,13 @@ jobs:
             os: ubuntu-latest
             artifact: rust-browser-linux-x11
             products: chrome
+          # Brave is not on the hosted image; it comes from Brave's apt
+          # repository. Its existing-profile setup on Linux broke once in a
+          # way only a live Brave showed (#7716), so it gets its own lane.
+          - label: Linux X11
+            os: ubuntu-latest
+            artifact: rust-browser-linux-x11-brave
+            products: brave
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -232,6 +239,36 @@ jobs:
           # disposable hosted image to that same production trust contract.
           sudo chown root:root /opt /opt/google /opt/google/chrome "$chrome_payload"
           sudo chmod go-w /opt /opt/google /opt/google/chrome "$chrome_payload"
+      - name: Add Brave's apt repository
+        if: matrix.products == 'brave'
+        shell: bash
+        run: |
+          set -euo pipefail
+          keyring=/usr/share/keyrings/brave-browser-archive-keyring.gpg
+          sudo curl -fsSL --retry 5 -o "$keyring" \
+            https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
+          echo "deb [signed-by=$keyring] https://brave-browser-apt-release.s3.brave.com/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/brave-browser-release.list
+      - name: Install Brave
+        if: matrix.products == 'brave'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: brave-browser
+      - name: Check the Brave installation
+        if: matrix.products == 'brave'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brave-browser --version
+          brave_wrapper="$(readlink -f "$(command -v brave-browser)")"
+          if [[ "$brave_wrapper" != /opt/brave.com/brave/brave-browser ]]; then
+            echo "Brave did not resolve to its apt package payload: $brave_wrapper" >&2
+            exit 1
+          fi
+          # The same root-owned, not group- or world-writable trust contract
+          # the Chrome payload is normalized to above.
+          sudo chown root:root /opt/brave.com /opt/brave.com/brave /opt/brave.com/brave/brave
+          sudo chmod go-w /opt/brave.com /opt/brave.com/brave /opt/brave.com/brave/brave
       - name: Build source driver on Linux
         shell: bash
         run: cargo build --release -p cua-driver --features portal-input --manifest-path libs/cua-driver/rust/Cargo.toml

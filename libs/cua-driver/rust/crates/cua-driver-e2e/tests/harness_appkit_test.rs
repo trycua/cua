@@ -1662,6 +1662,87 @@ fn harness_appkit_custom_actions_are_published_and_dispatch_by_name_or_envelope(
 
 #[test]
 #[ignore]
+fn harness_appkit_unlabeled_group_custom_action_is_published_and_dispatches() {
+    run_background_case(
+        "unlabeled_group_custom_action",
+        DriverRoute::MacosAxAction,
+        |pid, wid, driver| {
+            for (use_raw, count) in [(false, 1), (true, 2)] {
+                let before = driver.call(
+                    "get_window_state",
+                    serde_json::json!({
+                        "pid": pid, "window_id": wid,
+                        "include_screenshot": false, "tree_format": "both"
+                    }),
+                );
+                assert!(!before.is_error(), "snapshot: {}", before.text());
+                let data = before.structured();
+                let element = data["elements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|element| {
+                        element["custom_actions"].as_array().is_some_and(|actions| {
+                            actions.iter().any(|action| action["name"] == "Archive Row")
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "the unlabeled group's custom action was not published:\n{}",
+                            before.tree_text()
+                        )
+                    });
+                assert_eq!(element["role"], "AXGroup", "{element}");
+                assert!(
+                    element.get("title").is_none_or(|title| title.is_null())
+                        && element
+                            .get("description")
+                            .is_none_or(|description| description.is_null()),
+                    "the fixture group is not unlabeled: {element}"
+                );
+                assert_eq!(
+                    element["element_token"],
+                    element_token_by_id(&before, "grp-unlabeled-action").as_str(),
+                    "the custom action is not on the unlabeled group"
+                );
+                let action = element["custom_actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|action| action["name"] == "Archive Row")
+                    .unwrap();
+                assert!(action["raw"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Name:Archive Row\n"));
+                assert!(before
+                    .tree_text()
+                    .contains("custom_actions=[\"Archive Row\"]"));
+                let clicked = driver.call(
+                    "click",
+                    serde_json::json!({
+                        "pid": pid, "window_id": wid,
+                        "element_token": element["element_token"],
+                        "action": action[if use_raw { "raw" } else { "name" }]
+                    }),
+                );
+                assert!(!clicked.is_error(), "custom action: {}", clicked.text());
+                std::thread::sleep(Duration::from_millis(300));
+                let after = snapshot_elements(driver, pid, wid);
+                assert!(
+                    after
+                        .tree_text()
+                        .contains(&format!("unlabeled_custom={count}")),
+                    "{}",
+                    after.tree_text()
+                );
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore]
 fn harness_appkit_element_foreground_press_key_commits_edit() {
     run_case(
         native_foreground_case(

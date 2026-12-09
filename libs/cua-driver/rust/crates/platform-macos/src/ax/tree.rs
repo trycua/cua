@@ -77,7 +77,8 @@ pub struct AXNode {
     pub element_ptr: usize,
     /// Depth in the rendered markdown tree (matches the indent level used in
     /// `tree_markdown`). Unnamed AXScrollArea/AXGroup layout wrappers collapse
-    /// so children share the parent's depth; named ones keep their own row.
+    /// so children share the parent's depth; named ones, and unnamed ones
+    /// with a custom action, keep their own row.
     pub depth: usize,
     /// `element_index` of the nearest actionable ancestor, if any. Walks the
     /// rendered tree (so it skips collapsed layout containers).
@@ -746,17 +747,24 @@ fn is_layout_container(role: &str) -> bool {
 /// that carries content (AXTitle or AXDescription, such as a "Profile" or
 /// "Billing" section, or a non-empty AXValue or AXHelp) keeps its row, so
 /// identical controls in different sections can be told apart, and its own
-/// actions (a SwiftUI row's press or custom actions) stay addressable.
+/// actions (a SwiftUI row's press or custom actions) stay addressable. An
+/// unnamed one keeps its row too when it advertises an app's custom action,
+/// so that action stays reachable by name or envelope (#7714).
+/// `has_custom_action` reads the container's action names, so it runs only
+/// for a container that is otherwise a wrapper; one with only the standard
+/// actions (press, show menu, scroll) still collapses (#6270).
 fn collapse_layout_container(
     role: &str,
     title: Option<&str>,
     description: Option<&str>,
     has_value_or_help: bool,
+    has_custom_action: impl FnOnce() -> bool,
 ) -> bool {
     is_layout_container(role)
         && title.is_none_or(|text| text.trim().is_empty())
         && description.is_none_or(|text| text.trim().is_empty())
         && !has_value_or_help
+        && !has_custom_action()
 }
 
 /// Whether a node gets a row of its own. A node with no action and nothing to
@@ -908,11 +916,20 @@ unsafe fn walk_element(
         return;
     }
 
+    // An otherwise-collapsible wrapper reads its action names first; keep
+    // them so a kept container does not read them twice.
+    let mut wrapper_actions = None;
     if collapse_layout_container(
         &role,
         title.as_deref(),
         description.as_deref(),
         value.is_some() || help.is_some(),
+        || {
+            let actions = super::actions::split(copy_action_names(element));
+            let custom = !actions.custom.is_empty();
+            wrapper_actions = Some(actions);
+            custom
+        },
     ) {
         let (children, children_timed_out) = if reads_children {
             attrs.children_of(element)
@@ -950,7 +967,7 @@ unsafe fn walk_element(
     let advertised = layout_group_actions(
         &role,
         named,
-        super::actions::split(copy_action_names(element)),
+        wrapper_actions.unwrap_or_else(|| super::actions::split(copy_action_names(element))),
     );
 
     // Some native controls expose no AX action names but do expose a writable
@@ -1522,40 +1539,90 @@ mod tests {
 
     #[test]
     fn named_layout_groups_keep_their_row_and_unnamed_wrappers_collapse() {
+        // A container with content keeps its row without reading actions.
+        let unread = || -> bool { panic!("read the actions of a container with content") };
         for role in ["AXGroup", "AXScrollArea"] {
             assert!(!collapse_layout_container(
                 role,
                 Some("Billing"),
                 None,
-                false
+                false,
+                unread
             ));
             assert!(!collapse_layout_container(
                 role,
                 None,
                 Some("Profile"),
-                false
+                false,
+                unread
             ));
             assert!(!collapse_layout_container(
                 role,
                 Some("  "),
                 Some("Billing"),
-                false
+                false,
+                unread
             ));
             // An unnamed group with its own value or help is content, not a
             // wrapper.
-            assert!(!collapse_layout_container(role, None, None, true));
-            assert!(collapse_layout_container(role, None, None, false));
+            assert!(!collapse_layout_container(role, None, None, true, unread));
+            assert!(collapse_layout_container(role, None, None, false, || false));
             assert!(collapse_layout_container(
                 role,
                 Some(" "),
                 Some("\n\t"),
+                false,
+                || false
+            ));
+        }
+        assert!(!collapse_layout_container(
+            "AXButton", None, None, false, unread
+        ));
+        assert!(!collapse_layout_container(
+            "AXWebArea",
+            None,
+            None,
+            false,
+            unread
+        ));
+        assert!(is_layout_container("AXGroup") && is_layout_container("AXScrollArea"));
+        assert!(!is_layout_container("AXButton"));
+    }
+
+    #[test]
+    fn an_unnamed_wrapper_with_a_custom_action_keeps_an_indexed_row() {
+        let advertised = |names: &[&str]| {
+            super::super::actions::split(names.iter().map(|n| (*n).to_owned()).collect())
+        };
+        let has_custom = |names: &[&str]| !advertised(names).custom.is_empty();
+        let archive = "Name:Archive Row\nTarget:0x0\nSelector:(null)";
+        for role in ["AXGroup", "AXScrollArea"] {
+            // Standard actions alone leave a pure layout wrapper (#6270).
+            for standard in [
+                &[][..],
+                &["AXPress", "AXShowMenu"][..],
+                &["AXScrollToVisible", "AXScrollDownByPage"][..],
+            ] {
+                assert!(collapse_layout_container(role, None, None, false, || {
+                    has_custom(standard)
+                }));
+            }
+            // An app's custom action keeps the container (#7714).
+            assert!(!collapse_layout_container(role, None, None, false, || {
+                has_custom(&[archive])
+            }));
+            let kept = layout_group_actions(role, false, advertised(&["AXShowMenu", archive]));
+            assert_eq!(kept.standard, ["AXShowMenu"]);
+            assert_eq!(kept.custom.len(), 1);
+            assert_eq!(kept.custom[0].name, "Archive Row");
+            assert_eq!(kept.custom[0].raw, archive);
+            assert!(keeps_row(
+                role,
+                is_addressable(!kept.is_empty(), false),
+                false,
                 false
             ));
         }
-        assert!(!collapse_layout_container("AXButton", None, None, false));
-        assert!(!collapse_layout_container("AXWebArea", None, None, false));
-        assert!(is_layout_container("AXGroup") && is_layout_container("AXScrollArea"));
-        assert!(!is_layout_container("AXButton"));
     }
 
     #[test]

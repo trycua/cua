@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.74.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.1...cua-driver-rs-v0.74.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** a background press on a SwiftUI menu button opens the menu again ([#9311](https://github.com/trycua/cua/issues/9311)) ([32fa345](https://github.com/trycua/cua/commit/32fa345b41ffbcef72592cabe0fb54828912a57e))
+* **cua-driver:** report a declined browser prompt as browser_consent_revoked ([#7678](https://github.com/trycua/cua/issues/7678)) ([5d2948e](https://github.com/trycua/cua/commit/5d2948e2e948593dfb46b52324bfe4d17d1406cb))
+* **cua-driver:** scroll Chromium and Electron windows in the background on Windows ([#9304](https://github.com/trycua/cua/issues/9304)) ([026dcb0](https://github.com/trycua/cua/commit/026dcb0e494f5c2bf3fb54e76aeb39769451562d))
+* **cua-driver:** wait out a brief app freeze before refusing background input on macOS ([#9305](https://github.com/trycua/cua/issues/9305)) ([550e14b](https://github.com/trycua/cua/commit/550e14b6754146e6f18773c346a27c4ccd055e05))
+
 ## [0.74.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.0...cua-driver-rs-v0.74.1) (2026-12-08)
 
 

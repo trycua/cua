@@ -1921,7 +1921,7 @@ fn restart_managed_daemon_if_present(_executable: &std::path::Path) -> bool {
 }
 
 /// Labels from the operate guide and `install-local.sh --autostart`.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "windows"))]
 fn launch_agent_label() -> &'static str {
     if crate::bundle::is_local_installation() {
         "com.trycua.cua-driver-local"
@@ -6109,7 +6109,7 @@ fn diagnose_config_paths_section() -> String {
         ),
         (
             "daemon plist",
-            format!("{home}/Library/LaunchAgents/com.trycua.cua_driver_daemon.plist"),
+            format!("{home}/Library/LaunchAgents/{}.plist", launch_agent_label()),
         ),
     ];
     let mut lines = vec!["## config + state paths".to_owned()];
@@ -6473,6 +6473,8 @@ mod tests {
         assert!(release
             .tcc_rows_sql()
             .ends_with("WHERE client='com.trycua.driver';"));
+        assert!(diagnose_config_paths_section()
+            .contains("/Library/LaunchAgents/com.trycua.cua-driver.plist"));
 
         let local = DiagnoseIdentity::new(true);
         assert_eq!(local.app_path(), "/Applications/CuaDriverLocal.app");

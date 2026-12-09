@@ -15,6 +15,11 @@
 //!   `~/.cua/credentials.json` elsewhere (Linux, and unsigned or ad-hoc
 //!   macOS builds, which macOS treats as a new app on every rebuild so
 //!   "Always Allow" never sticks) or with `CUA_CREDENTIAL_STORE=file`.
+//!   On Windows, when Credential Manager refuses a write (for example Win32
+//!   error 8, `ERROR_NOT_ENOUGH_MEMORY`), writes transparently fall back to
+//!   current-user Windows DPAPI blobs (`CryptProtectData` with
+//!   `CRYPTPROTECT_UI_FORBIDDEN`) under `<cua_home>/dpapi/` — never plaintext.
+//!   `CUA_CREDENTIAL_STORE=dpapi` selects that Windows DPAPI store directly.
 //!   `CUA_CREDENTIAL_STORE=keychain` forces the vault. The cua CLI, the SDK
 //!   (`Cua.auth()`), `cua daemon` and the Spaces app all use it; the Spaces
 //!   app's former `~/.cua/spaces-session.json` is migrated on first use.
@@ -118,6 +123,8 @@ pub mod http;
 mod legacy_vault;
 #[cfg(target_os = "macos")]
 mod macos_keychain;
+#[allow(dead_code)]
+mod windows_dpapi;
 
 use callback_page::Outcome;
 pub use callback_page::ReturnTo;
@@ -329,11 +336,18 @@ pub fn cua_home() -> PathBuf {
 /// Where credentials live.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Store {
-    /// A 0600 JSON file.
+    /// A 0600 JSON file (plaintext JSON; no DPAPI encryption on Windows).
     File(PathBuf),
-    /// The OS credential vault.
+    /// The OS credential vault (macOS Keychain; Windows Credential Manager
+    /// with automatic current-user Windows DPAPI fallback when Credential
+    /// Manager refuses a write).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     Keyring,
+    /// Current-user Windows DPAPI-protected blobs under this directory
+    /// (`CUA_CREDENTIAL_STORE=dpapi`). Never writes plaintext and never calls
+    /// Windows Credential Manager.
+    #[cfg(target_os = "windows")]
+    Dpapi(PathBuf),
     /// A stand-in for the OS credential vault in tests
     /// (`CUA_CREDENTIAL_STORE=test-keychain:<dir>`): a file under `<dir>`
     /// that behaves like the vault (its session marker says `keychain`) and
@@ -389,7 +403,22 @@ pub fn may_have_session() -> bool {
     {
         return true;
     }
-    read_session_marker().is_some_and(|m| m.store == store.kind())
+    #[cfg(target_os = "windows")]
+    match &store {
+        Store::Dpapi(d)
+            if windows_dpapi::item_path(d, keyring_service(), KEYRING_ACCOUNT).is_file() =>
+        {
+            return true;
+        }
+        Store::Keyring
+            if windows_dpapi::item_path(&dpapi_dir(), keyring_service(), KEYRING_ACCOUNT)
+                .is_file() =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    read_session_marker().is_some_and(|m| store.matches_marker(&m.store))
         || (store.imports_file_session() && store.has_file_session_to_import(&cua_home()))
 }
 
@@ -419,6 +448,14 @@ pub fn signed_by_cua() -> bool {
     })
 }
 
+/// Whether `CUA_CREDENTIAL_STORE` asks for the direct Windows DPAPI store.
+/// Never on the Local channel (see `CuaChannel::uses_login_keychain`).
+fn wants_dpapi(setting: &str, channel: cua_home::channel::CuaChannel) -> bool {
+    channel.uses_login_keychain()
+        && cfg!(target_os = "windows")
+        && setting.trim().eq_ignore_ascii_case("dpapi")
+}
+
 /// Whether the default store is the OS vault, from the `CUA_CREDENTIAL_STORE`
 /// setting, the channel and whether this build is signed by Cua. Never on the
 /// Local channel (not even when the setting asks for it): see
@@ -427,22 +464,27 @@ fn wants_vault(setting: &str, channel: cua_home::channel::CuaChannel, signed: bo
     if !channel.uses_login_keychain() {
         return false;
     }
-    match setting {
-        "file" => false,
+    match setting.trim().to_ascii_lowercase().as_str() {
+        "file" | "dpapi" => false,
         "keychain" | "keyring" => cfg!(any(target_os = "macos", target_os = "windows")),
         _ => cfg!(target_os = "windows") || (cfg!(target_os = "macos") && signed),
     }
 }
 
 impl Store {
-    /// `CUA_CREDENTIAL_STORE` (`file` | `keychain`) or the default: the OS
-    /// vault on Windows and for Cua-signed macOS builds, else the file.
+    /// `CUA_CREDENTIAL_STORE` (`file` | `keychain` | `dpapi` on Windows) or
+    /// the default: the OS vault on Windows (Credential Manager with automatic
+    /// Windows DPAPI fallback) and for Cua-signed macOS builds, else the file.
     pub fn from_env() -> Self {
         let setting = std::env::var("CUA_CREDENTIAL_STORE").unwrap_or_default();
         if let Some(dir) = setting.strip_prefix("test-keychain:") {
             return Store::TestKeychain(PathBuf::from(dir));
         }
         let channel = cua_home::channel::CuaChannel::current();
+        if wants_dpapi(&setting, channel) {
+            #[cfg(target_os = "windows")]
+            return Store::Dpapi(dpapi_dir());
+        }
         #[cfg(target_os = "macos")]
         let signed = signed_by_cua();
         #[cfg(not(target_os = "macos"))]
@@ -454,18 +496,40 @@ impl Store {
         Store::File(cua_home().join("credentials.json"))
     }
 
-    /// `keychain` (the OS credential vault, or its test stand-in) or `file`.
+    /// Whether this store keeps secrets encrypted by the operating system
+    /// (macOS Keychain, Windows Credential Manager / Windows DPAPI, or the
+    /// test keychain stand-in), as opposed to a plaintext file.
+    pub fn is_os_protected(&self) -> bool {
+        !matches!(self, Store::File(_))
+    }
+
+    /// `keychain` (the OS credential vault, or its test stand-in), `dpapi`
+    /// (direct Windows DPAPI store), or `file`.
     pub fn kind(&self) -> &'static str {
         match self {
             Store::File(_) => "file",
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Store::Keyring => "keychain",
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(_) => "dpapi",
             Store::TestKeychain(_) => "keychain",
         }
     }
 
-    /// Where this store's session marker lives: next to a credentials file,
-    /// else under the cua home.
+    /// Whether a session marker with `store == marker_store` belongs to a
+    /// session this store can read. On Windows, `Store::Keyring` also reads
+    /// sessions stored under `<cua_home>/dpapi/` (written via `dpapi` or
+    /// automatic fallback).
+    fn matches_marker(&self, marker_store: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        if matches!(self, Store::Keyring) && marker_store == "dpapi" {
+            return true;
+        }
+        marker_store == self.kind()
+    }
+
+    /// Where this store's session marker lives: next to a credentials file or
+    /// DPAPI store directory, else under the cua home.
     pub fn marker_path(&self) -> PathBuf {
         match self {
             Store::File(p) => p
@@ -474,6 +538,11 @@ impl Store {
                 .unwrap_or_else(|| cua_home().join(SESSION_MARKER)),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Store::Keyring => cua_home().join(SESSION_MARKER),
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => d
+                .parent()
+                .map(|p| p.join(SESSION_MARKER))
+                .unwrap_or_else(|| cua_home().join(SESSION_MARKER)),
             Store::TestKeychain(_) => cua_home().join(SESSION_MARKER),
         }
     }
@@ -510,6 +579,11 @@ impl Store {
             Store::TestKeychain(d) => d.join("refresh.lock"),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Store::Keyring => cua_home().join("auth-refresh.lock"),
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => d
+                .parent()
+                .map(|p| p.join("auth-refresh.lock"))
+                .unwrap_or_else(|| cua_home().join("auth-refresh.lock")),
         }
     }
 
@@ -518,11 +592,28 @@ impl Store {
         match self {
             Store::File(p) => format!("file {}", p.display()),
             Store::TestKeychain(d) => format!("test keychain {}", d.display()),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             Store::Keyring => format!(
                 "OS credential vault (service {}, account {KEYRING_ACCOUNT})",
                 keyring_service()
             ),
+            #[cfg(target_os = "windows")]
+            Store::Keyring => {
+                if windows_vault().has_fallback_entry(keyring_service(), KEYRING_ACCOUNT) {
+                    format!(
+                        "OS credential vault (Windows DPAPI fallback {}, service {}, account {KEYRING_ACCOUNT})",
+                        dpapi_dir().display(),
+                        keyring_service()
+                    )
+                } else {
+                    format!(
+                        "OS credential vault (service {}, account {KEYRING_ACCOUNT})",
+                        keyring_service()
+                    )
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => format!("Windows DPAPI store ({})", d.display()),
         }
     }
 
@@ -730,7 +821,7 @@ impl Store {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(store_err(e)),
             },
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             Store::Keyring => match vault_get(keyring_entry()?) {
                 Ok(s) => {
                     adopt_read(KEYRING_ACCOUNT, &s);
@@ -739,7 +830,6 @@ impl Store {
                 Err(keyring::Error::NoEntry) => {
                     // A recreate interrupted before its rename left the
                     // session under its staging name: take it back.
-                    #[cfg(target_os = "macos")]
                     if macos_keychain::recover_staged(
                         macos_keychain::Keychain::Default,
                         keyring_service(),
@@ -753,6 +843,17 @@ impl Store {
                 }
                 Err(e) => return Err(vault_err(e)),
             },
+            #[cfg(target_os = "windows")]
+            Store::Keyring => match windows_vault().read(keyring_service(), KEYRING_ACCOUNT)? {
+                Some(s) => Some(s),
+                None => move_legacy_item(KEYRING_ACCOUNT)?,
+            },
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => {
+                windows_dpapi::DpapiStore::new(d.clone(), windows_dpapi::SystemDpapi)
+                    .read(keyring_service(), KEYRING_ACCOUNT)
+                    .map_err(Error::Store)?
+            }
             Store::TestKeychain(d) => {
                 let reads = d.join("reads");
                 let n: u64 = std::fs::read_to_string(&reads)
@@ -798,8 +899,16 @@ impl Store {
         let raw = serde_json::to_string(c).map_err(store_err)?;
         match self {
             Store::File(p) => write_private(p, raw.as_bytes()).map_err(store_err)?,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             Store::Keyring => vault_set(KEYRING_ACCOUNT, &raw)?,
+            #[cfg(target_os = "windows")]
+            Store::Keyring => windows_vault().write(keyring_service(), KEYRING_ACCOUNT, &raw)?,
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => {
+                windows_dpapi::DpapiStore::new(d.clone(), windows_dpapi::SystemDpapi)
+                    .write(keyring_service(), KEYRING_ACCOUNT, &raw)
+                    .map_err(Error::Store)?;
+            }
             Store::TestKeychain(d) => {
                 write_private(&d.join("vault.json"), raw.as_bytes()).map_err(store_err)?
             }
@@ -817,7 +926,7 @@ impl Store {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(store_err(e)),
             },
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             Store::Keyring => {
                 let existed = match vault_delete(keyring_entry()?) {
                     Ok(()) => true,
@@ -826,6 +935,18 @@ impl Store {
                 };
                 // Signing out removes the item an older build left too.
                 Ok(drop_legacy_item(KEYRING_ACCOUNT) || existed)
+            }
+            #[cfg(target_os = "windows")]
+            Store::Keyring => {
+                let existed = windows_vault().delete(keyring_service(), KEYRING_ACCOUNT)?;
+                // Signing out removes the item an older build left too.
+                Ok(drop_legacy_item(KEYRING_ACCOUNT) || existed)
+            }
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => {
+                windows_dpapi::DpapiStore::new(d.clone(), windows_dpapi::SystemDpapi)
+                    .delete(keyring_service(), KEYRING_ACCOUNT)
+                    .map_err(Error::Store)
             }
             Store::TestKeychain(d) => match std::fs::remove_file(d.join("vault.json")) {
                 Ok(()) => Ok(true),
@@ -849,6 +970,8 @@ impl Store {
             Store::TestKeychain(d) => d.join(name),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Store::Keyring => cua_home().join(name),
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => d.join(name),
         })
     }
 
@@ -896,7 +1019,7 @@ impl Store {
     fn read_secret_text(&self, name: &str) -> Result<Option<String>> {
         let path = self.secret_path(name)?;
         match self {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             Store::Keyring => match vault_get(secret_entry(name)?) {
                 Ok(s) => {
                     adopt_read(&format!("{KEYRING_ACCOUNT}.{name}"), &s);
@@ -907,6 +1030,20 @@ impl Store {
                 }
                 Err(e) => Err(vault_err(e)),
             },
+            #[cfg(target_os = "windows")]
+            Store::Keyring => {
+                let account = format!("{KEYRING_ACCOUNT}.{name}");
+                match windows_vault().read(keyring_service(), &account)? {
+                    Some(s) => Ok(Some(s)),
+                    None => move_legacy_item(&account),
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => {
+                windows_dpapi::DpapiStore::new(d.clone(), windows_dpapi::SystemDpapi)
+                    .read(keyring_service(), &format!("{KEYRING_ACCOUNT}.{name}"))
+                    .map_err(Error::Store)
+            }
             _ => read_optional(&path),
         }
     }
@@ -1035,8 +1172,24 @@ impl Store {
     fn write_secret_text(&self, name: &str, text: &str) -> Result<()> {
         let path = self.secret_path(name)?;
         match self {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             Store::Keyring => vault_set(&format!("{KEYRING_ACCOUNT}.{name}"), text),
+            #[cfg(target_os = "windows")]
+            Store::Keyring => windows_vault().write(
+                keyring_service(),
+                &format!("{KEYRING_ACCOUNT}.{name}"),
+                text,
+            ),
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => {
+                windows_dpapi::DpapiStore::new(d.clone(), windows_dpapi::SystemDpapi)
+                    .write(
+                        keyring_service(),
+                        &format!("{KEYRING_ACCOUNT}.{name}"),
+                        text,
+                    )
+                    .map_err(Error::Store)
+            }
             _ => write_private(&path, text.as_bytes()).map_err(store_err),
         }
     }
@@ -1055,7 +1208,7 @@ impl Store {
     pub fn clear_secret(&self, name: &str) -> Result<bool> {
         let path = self.secret_path(name)?;
         match self {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             Store::Keyring => {
                 let existed = match vault_delete(secret_entry(name)?) {
                     Ok(()) => true,
@@ -1063,6 +1216,18 @@ impl Store {
                     Err(e) => return Err(store_err(e)),
                 };
                 Ok(drop_legacy_item(&format!("{KEYRING_ACCOUNT}.{name}")) || existed)
+            }
+            #[cfg(target_os = "windows")]
+            Store::Keyring => {
+                let account = format!("{KEYRING_ACCOUNT}.{name}");
+                let existed = windows_vault().delete(keyring_service(), &account)?;
+                Ok(drop_legacy_item(&account) || existed)
+            }
+            #[cfg(target_os = "windows")]
+            Store::Dpapi(d) => {
+                windows_dpapi::DpapiStore::new(d.clone(), windows_dpapi::SystemDpapi)
+                    .delete(keyring_service(), &format!("{KEYRING_ACCOUNT}.{name}"))
+                    .map_err(Error::Store)
             }
             _ => match std::fs::remove_file(&path) {
                 Ok(()) => Ok(true),
@@ -1118,9 +1283,8 @@ impl Store {
 /// After a read of the vault item `account`: a Cua-signed build gives an
 /// item that lacks the Cua access list that list (best effort; see
 /// `macos_keychain::adopt`).
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn adopt_read(account: &str, text: &str) {
-    #[cfg(target_os = "macos")]
     if signed_by_cua() {
         let _ = macos_keychain::adopt(
             macos_keychain::Keychain::Default,
@@ -1131,8 +1295,6 @@ fn adopt_read(account: &str, text: &str) {
             true,
         );
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (account, text);
 }
 
 /// Whether a vault account is a Cua item: the session or one of its named
@@ -1425,19 +1587,9 @@ fn vault_get(entry: VaultEntry) -> keyring::Result<String> {
     keychain_call(move || entry.get_password(), blocked_vault_error)
 }
 
-#[cfg(target_os = "windows")]
-fn vault_get(entry: VaultEntry) -> keyring::Result<String> {
-    entry.get_password()
-}
-
 #[cfg(target_os = "macos")]
 fn vault_delete(entry: VaultEntry) -> keyring::Result<()> {
     keychain_call(move || entry.delete_credential(), blocked_vault_error)
-}
-
-#[cfg(target_os = "windows")]
-fn vault_delete(entry: VaultEntry) -> keyring::Result<()> {
-    entry.delete_credential()
 }
 
 /// Whether a vault failure is macOS refusing to ask (a prompt this process
@@ -1455,9 +1607,8 @@ fn is_prompt_refusal(e: &keyring::Error) -> bool {
 
 /// A vault read's failure; one that needed a prompt this process may not
 /// show says so.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn vault_err(e: keyring::Error) -> Error {
-    #[cfg(target_os = "macos")]
     if keychain_noninteractive() && is_prompt_refusal(&e) {
         return Error::Store(KEYCHAIN_NEEDS_ACCESS.into());
     }
@@ -1479,7 +1630,7 @@ fn auth_failed(e: &keyring::Error) -> bool {
 /// macOS the item trusts every Cua executable of this machine, so the app,
 /// the daemon and the CLI share it without a keychain prompt (see
 /// `macos_keychain`).
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn vault_set(account: &str, text: &str) -> Result<()> {
     vault_set_in(keyring_service(), account, text)
 }
@@ -1507,25 +1658,13 @@ fn vault_set_in(service: &str, account: &str, text: &str) -> Result<()> {
     })
 }
 
-#[cfg(target_os = "windows")]
-fn vault_set_in(service: &str, account: &str, text: &str) -> Result<()> {
-    VaultEntry::new(service, account)
-        .map_err(store_err)?
-        .set_password(text)
-        .map_err(store_err)
-}
-
 /// macOS stores each item whole.
 #[cfg(target_os = "macos")]
 type VaultEntry = keyring::Entry;
 
-/// Windows Credential Manager refuses an entry over 2,560 bytes, which a
-/// session exceeds, so a long value is chunked over several entries (see
-/// [`chunked`]); the surface matches `keyring::Entry`.
 #[cfg(target_os = "windows")]
-struct VaultEntry {
-    service: String,
-    account: String,
+fn dpapi_dir() -> PathBuf {
+    cua_home().join(windows_dpapi::DPAPI_DIR_NAME)
 }
 
 #[cfg(target_os = "windows")]
@@ -1552,27 +1691,41 @@ impl chunked::Slots for WinSlots<'_> {
     }
 }
 
+/// Windows Credential Manager (chunked past the 2,560-byte entry cap) as the
+/// primary tier of [`windows_vault`].
 #[cfg(target_os = "windows")]
-impl VaultEntry {
-    fn new(service: &str, account: &str) -> keyring::Result<Self> {
-        Ok(Self {
-            service: service.into(),
-            account: account.into(),
-        })
+struct CredManPrimary;
+
+#[cfg(target_os = "windows")]
+impl windows_dpapi::PrimaryVault for CredManPrimary {
+    type Err = keyring::Error;
+
+    fn read(&self, service: &str, account: &str) -> keyring::Result<Option<String>> {
+        chunked::get(&WinSlots(service), account)
     }
-    fn get_password(&self) -> keyring::Result<String> {
-        chunked::get(&WinSlots(&self.service), &self.account)?.ok_or(keyring::Error::NoEntry)
+
+    fn write(&self, service: &str, account: &str, text: &str) -> keyring::Result<()> {
+        chunked::set(&WinSlots(service), account, text)
     }
-    fn set_password(&self, text: &str) -> keyring::Result<()> {
-        chunked::set(&WinSlots(&self.service), &self.account, text)
+
+    fn delete(&self, service: &str, account: &str) -> keyring::Result<bool> {
+        chunked::delete(&WinSlots(service), account)
     }
-    fn delete_credential(&self) -> keyring::Result<()> {
-        if chunked::delete(&WinSlots(&self.service), &self.account)? {
-            Ok(())
-        } else {
-            Err(keyring::Error::NoEntry)
-        }
+
+    fn win32_code(&self, err: &keyring::Error) -> Option<u32> {
+        windows_dpapi::parse_win32_error_code(&err.to_string())
     }
+}
+
+/// The Windows OS-protected vault: Credential Manager with automatic fallback
+/// to current-user DPAPI blobs under `<cua_home>/dpapi/` when Credential
+/// Manager refuses a write (such as Win32 error 8, `ERROR_NOT_ENOUGH_MEMORY`).
+#[cfg(target_os = "windows")]
+fn windows_vault() -> windows_dpapi::FallbackVault<CredManPrimary, windows_dpapi::SystemDpapi> {
+    windows_dpapi::FallbackVault::new(
+        CredManPrimary,
+        windows_dpapi::DpapiStore::new(dpapi_dir(), windows_dpapi::SystemDpapi),
+    )
 }
 
 /// Whether a keychain error is macOS refusing to show a prompt
@@ -1587,18 +1740,18 @@ fn interaction_not_allowed(e: &keyring::Error) -> bool {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn keyring_entry() -> Result<VaultEntry> {
     VaultEntry::new(keyring_service(), KEYRING_ACCOUNT).map_err(store_err)
 }
 
 /// The OS credential vault as a [`legacy_vault::Vault`]: every call goes
 /// through the same prompt-less, deadline-bound paths as an ordinary read or
-/// write ([`vault_get`], [`vault_set_in`], [`vault_delete`]).
+/// write.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 struct NativeVault;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 impl legacy_vault::Vault for NativeVault {
     type Err = Error;
 
@@ -1619,6 +1772,23 @@ impl legacy_vault::Vault for NativeVault {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(store_err(e)),
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl legacy_vault::Vault for NativeVault {
+    type Err = Error;
+
+    fn read(&self, service: &str, account: &str) -> Result<Option<String>> {
+        windows_vault().read(service, account)
+    }
+
+    fn write(&self, service: &str, account: &str, text: &str) -> Result<()> {
+        windows_vault().write(service, account, text)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<()> {
+        windows_vault().delete(service, account).map(|_| ())
     }
 }
 
@@ -1656,8 +1826,14 @@ fn drop_legacy_item(account: &str) -> bool {
         return false;
     };
     #[cfg(target_os = "macos")]
-    let _quiet = macos_keychain::Quiet::new();
-    VaultEntry::new(legacy, account).is_ok_and(|entry| vault_delete(entry).is_ok())
+    {
+        let _quiet = macos_keychain::Quiet::new();
+        VaultEntry::new(legacy, account).is_ok_and(|entry| vault_delete(entry).is_ok())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_vault().delete(legacy, account).unwrap_or(false)
+    }
 }
 
 /// Whether a file store at `path` reads missing secrets from the OS
@@ -1700,7 +1876,7 @@ fn decode_secret(name: &str, text: &str) -> Result<Vec<u8>> {
         .map_err(|_| Error::Unauthenticated(format!("stored secret {name} is invalid")))
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn secret_entry(name: &str) -> Result<VaultEntry> {
     VaultEntry::new(keyring_service(), &format!("{KEYRING_ACCOUNT}.{name}")).map_err(store_err)
 }
@@ -3176,13 +3352,19 @@ mod tests {
     fn local_never_touches_the_vault_and_stable_still_does() {
         use cua_home::channel::CuaChannel::{Local, Stable};
         // The Local store is the file whatever is asked, signed or not.
-        for setting in ["", "file", "keychain", "keyring"] {
+        for setting in ["", "file", "keychain", "keyring", "dpapi"] {
             for signed in [false, true] {
                 assert!(!wants_vault(setting, Local, signed), "{setting} {signed}");
+                assert!(!wants_dpapi(setting, Local), "{setting} {signed}");
             }
         }
         // Stable is unchanged: an explicit vault, Cua-signed macOS, Windows.
         assert!(!wants_vault("file", Stable, true));
+        assert!(!wants_vault("dpapi", Stable, true));
+        assert_eq!(wants_dpapi("dpapi", Stable), cfg!(target_os = "windows"));
+        assert_eq!(wants_dpapi(" DPAPI ", Stable), cfg!(target_os = "windows"));
+        assert!(!wants_dpapi("file", Stable));
+        assert!(!wants_dpapi("", Stable));
         assert_eq!(
             wants_vault("keychain", Stable, false),
             cfg!(any(target_os = "macos", target_os = "windows"))
@@ -3349,5 +3531,63 @@ mod tests {
         assert_eq!(c.identity().display().as_deref(), Some("u"));
         c.id_token = Some(it);
         assert_eq!(c.identity().display().as_deref(), Some("u@x.y"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_dpapi_store_persists_sessions_and_secrets_encrypted_at_rest() {
+        let home = tempfile::tempdir().unwrap();
+        let dpapi_dir = home.path().join("dpapi");
+        let store = Store::Dpapi(dpapi_dir.clone());
+        assert!(store.is_os_protected());
+        assert_eq!(store.kind(), "dpapi");
+        assert!(store.describe().contains("Windows DPAPI store"));
+
+        // Save a full session larger than CredMan's 2,560-byte cap.
+        let mut creds = session(&"a".repeat(2200), 2);
+        creds.refresh_token = Some("r".repeat(1600));
+        creds.id_token = Some("i".repeat(1200));
+        store.save(&creds).unwrap();
+        assert!(!home.path().join("credentials.json").exists());
+
+        // Encrypted blob exists and holds zero plaintext token material.
+        let blob_path = windows_dpapi::item_path(&dpapi_dir, keyring_service(), KEYRING_ACCOUNT);
+        let raw = std::fs::read(&blob_path).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains(&"a".repeat(64)));
+        assert!(!String::from_utf8_lossy(&raw).contains(&"r".repeat(64)));
+
+        // Reopening with a fresh handle reads the exact session back.
+        let reopened = Store::Dpapi(dpapi_dir.clone());
+        assert_eq!(reopened.load().unwrap(), Some(creds));
+
+        // Named secrets (device-key, agent-keys) round-trip encrypted too.
+        reopened
+            .save_secret("device-key", b"\x00win-dpapi-device-key\xff")
+            .unwrap();
+        assert_eq!(
+            reopened.load_secret("device-key").unwrap().as_deref(),
+            Some(&b"\x00win-dpapi-device-key\xff"[..])
+        );
+        assert!(reopened.clear_secret("device-key").unwrap());
+        assert_eq!(reopened.load_secret("device-key").unwrap(), None);
+
+        // Migrating a plaintext file secret into the DPAPI store deletes the plaintext file.
+        let file = Store::File(home.path().join("credentials.json"));
+        file.save_secret("device-key", b"migrated-key").unwrap();
+        assert!(home.path().join("device-key").is_file());
+        assert_eq!(
+            reopened
+                .load_secret_in("device-key", home.path())
+                .unwrap()
+                .as_deref(),
+            Some(&b"migrated-key"[..])
+        );
+        assert!(!home.path().join("device-key").exists());
+
+        // Clear removes the encrypted blob and session marker.
+        assert!(reopened.clear().unwrap());
+        assert!(!blob_path.exists());
+        assert!(!home.path().join(SESSION_MARKER).exists());
+        assert_eq!(reopened.load().unwrap(), None);
     }
 }

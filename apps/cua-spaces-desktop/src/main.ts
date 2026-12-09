@@ -14,7 +14,7 @@ import { channel, localCuaHome } from "./channel";
 import { ELECTRON_EVENT_CHANNEL } from "./channels";
 import { applyChromiumKeychainSwitches } from "./chromium-keychain";
 import { installGlobalShortcut, type GlobalShortcut } from "./global-shortcut";
-import { applyVideoDecodeSwitches } from "./gpu";
+import { applyGpuSwitches, isGpuFailure, safeGpuMode } from "./gpu";
 import { menuItems, realSpaces, startHost } from "./bridge/host-start";
 import { installBridgeIpc } from "./bridge/ipc";
 import { installMenu } from "./menu";
@@ -86,8 +86,18 @@ else if (channel.isLocal) app.setPath("userData", path.join(app.getPath("appData
 // Crash reporting as early as the app's name and data folder are settled (Sentry keeps its queue
 // and the Crashpad reports there) and before the native library loads, which reads CUA_CRASH_*.
 initCrashReporting();
-// The page decodes Spaces' video with WebCodecs: on the GPU where it can (gpu.ts).
-applyVideoDecodeSwitches(app.commandLine, process.platform, process.env);
+// The page decodes Spaces' video with WebCodecs: on the GPU where it can (gpu.ts). On Linux, a GPU
+// process that failed under this Chromium turns the GPU off from the next launch, before Chromium
+// gives up on it and ends the app (#6113).
+const SAFE_GPU = safeGpuMode(process.platform, process.env, readSettings().gpuFailure, process.versions.chrome);
+applyGpuSwitches(app.commandLine, process.platform, process.env, SAFE_GPU);
+if (SAFE_GPU) console.warn("[cua-spaces] starting with the GPU off (safe GPU mode)");
+app.on("child-process-gone", (_event, details) => {
+  if (process.platform !== "linux" || SAFE_GPU || !isGpuFailure(details)) return;
+  console.warn(`[cua-spaces] the GPU process failed (${details.reason}); the next launch starts with the GPU off`);
+  if (readSettings().gpuFailure?.chrome === process.versions.chrome) return;
+  writeSettings({ gpuFailure: { chrome: process.versions.chrome, reason: details.reason, at: new Date().toISOString() } });
+});
 // macOS: Chromium's cookie key stays out of the keychain, so its prompt can't freeze the app (chromium-keychain.ts).
 applyChromiumKeychainSwitches(app.commandLine, process.platform);
 const VIDEO_BENCH = videoBenchEnv(process.env);

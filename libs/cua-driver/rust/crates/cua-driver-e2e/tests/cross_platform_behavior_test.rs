@@ -1814,6 +1814,11 @@ fn shared_case_with_native_hyprland(
             ("electron", "right_click" | "double_click" | "drag", _) => {
                 vec![RefusalCode::BackgroundOccluded]
             }
+            // An indexed scroll container is scrolled through UIA's ScrollPattern
+            // with the host shielded from self-activation, so it is delivered
+            // (and the focus sentinel proves nothing moved). A pixel-addressed
+            // scroll has no such route and stays refused.
+            ("electron", "scroll", Targeting::Ax) => Vec::new(),
             (
                 "electron",
                 "type_text" | "type_submit" | "press_key" | "hotkey" | "scroll" | "editor_save",

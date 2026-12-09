@@ -830,19 +830,6 @@ mod tests {
             Attempt::Run { prior_timeouts: 1 },
             "a timed-out process must be retried once the backoff elapsed"
         );
-
-        let exhausted = ProcessEnablement {
-            stamp,
-            wait: Wait::TimedOut {
-                attempts: MATERIALIZE_MAX_ATTEMPTS,
-                attempted_at: now,
-            },
-        };
-        assert_eq!(
-            next_attempt(Some(&exhausted), Some(stamp), now + backoff * 1000),
-            Attempt::Check { reassert: true },
-            "the wait must be paid a bounded number of times per process lifetime"
-        );
     }
 
     #[test]
@@ -880,7 +867,8 @@ mod tests {
         let due = now + backoff;
         assert_eq!(
             next_attempt(Some(&cached), Some(stamp), due),
-            Attempt::Check { reassert: true }
+            Attempt::Check { reassert: true },
+            "the blocking wait is paid a bounded number of times per process lifetime"
         );
         cached.wait = check_outcome(WebContent::Absent, MATERIALIZE_MAX_ATTEMPTS, Some(due), now);
         assert_eq!(

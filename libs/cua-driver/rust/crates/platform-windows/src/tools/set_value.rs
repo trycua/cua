@@ -288,39 +288,46 @@ fn win32_edit_set_value_result(
     };
     let verified = crate::win32::edit::write_verified(&write, value, edit.multiline);
     let seen = write.readback.clone().unwrap_or_default();
+    if !verified {
+        // The edit took only part of the value (its text limit truncates
+        // EM_REPLACESEL), or something else changed it. The old text is gone
+        // either way, so this is a failure, not a success with a caveat.
+        return ToolResult::error(format!(
+            "set_value did not take: the {kind} [{idx}] was sent '{value}' (EM_REPLACESEL) \
+             but reads back '{seen}'. The control may limit its text length. Read the window \
+             before retrying."
+        ))
+        .with_structured(json!({
+            "code": "write_not_applied",
+            "path": "win32_edit",
+            "verified": false,
+            "effect": "mismatch",
+        }));
+    }
     let text = if write.unchanged {
         format!("✅ The {kind} [{idx}] already reads '{seen}'; nothing was sent.")
-    } else if verified {
+    } else {
         format!(
             "✅ Set the {kind} [{idx}] to '{seen}' (typed over its text with EM_REPLACESEL; \
              the app gets EN_CHANGE); read back '{seen}'."
-        )
-    } else {
-        format!(
-            "Sent '{value}' to the {kind} [{idx}] (EM_REPLACESEL), but it reads back '{seen}'. \
-             Check with get_window_state."
         )
     };
     let requested = match args.get("delivery_mode").and_then(Value::as_str) {
         Some("foreground") => RequestedDelivery::Foreground,
         _ => RequestedDelivery::Background,
     };
-    let effect = if verified {
-        ActionEffect::Confirmed
-    } else {
-        ActionEffect::Unverifiable
-    };
-    let mut record =
-        ActionExecutionRecordBuilder::new(effect, ActionTransport::WindowsPostMessage, requested)
-            // Window messages reach the control without focusing or raising it.
-            .actual_delivery(ActualDelivery::Background)
-            .detail(text.clone());
-    if verified {
-        record = record.evidence(ActionEvidence {
-            kind: EvidenceKind::ValueReadback,
-            detail: format!("edit control reads back '{seen}'"),
-        });
-    }
+    let record = ActionExecutionRecordBuilder::new(
+        ActionEffect::Confirmed,
+        ActionTransport::WindowsPostMessage,
+        requested,
+    )
+    // Window messages reach the control without focusing or raising it.
+    .actual_delivery(ActualDelivery::Background)
+    .detail(text.clone())
+    .evidence(ActionEvidence {
+        kind: EvidenceKind::ValueReadback,
+        detail: format!("edit control reads back '{seen}'"),
+    });
     match record.build() {
         Ok(record) => ToolResult::text(text).with_action_record(record),
         Err(error) => ToolResult::error(format!("set_value: invalid action record: {error:?}")),

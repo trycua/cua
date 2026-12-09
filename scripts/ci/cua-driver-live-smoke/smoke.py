@@ -11,7 +11,8 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
   * run_script (listed by default; a script loop clicks by token; no I/O),
   * set_value on a drop-down combo box and on an editable combo box,
   * set_value on a multiline native edit (Windows): the row lists set_value
-    and the app's TextChanged handler sees the lines,
+    and the app's TextChanged handler sees the lines; on a 3-character text
+    box a longer value is refused as write_not_applied, not reported as set,
   * set_value in the foreground on a combo box with no options (Linux) is
     refused as option_not_found and leaves no popup behind,
   * display_only previews (and plain screenshot-only reads) keep the agent's
@@ -409,6 +410,7 @@ def run_checks(smoke):
     unknown_option_check(smoke)
     if WINDOWS:
         multiline_edit_check(smoke)
+        limited_edit_check(smoke)
 
     # 7. element_token alone, no pid: the token names its pid.
     token_without_pid_check(smoke)
@@ -781,6 +783,27 @@ def multiline_edit_check(smoke):
         or f"row [{row}] lists set_value; set_value -> {result.first_line()}; "
         f"fresh snapshot shows '{expected}'",
     )
+
+
+def limited_edit_check(smoke):
+    """A native edit with a text limit truncates the write: set_value must
+    fail as write_not_applied, not report success."""
+    check = "set_value past a text box's MaxLength is refused as write_not_applied"
+    state = smoke.read()
+    row = find_row(tree(state), ENTRY, "Code field")
+    if row is None:
+        smoke.record(check, "fail", "no Edit row named 'Code field' in the tree")
+        return
+    args = {"pid": smoke.pid, "element_token": token(state, row), "value": "abcdef"}
+    result = smoke.call("set_value", args)
+    code = result.structured.get("code")
+    if not result.is_error:
+        status, evidence = "fail", f"reported success: {result.first_line()}"
+    elif code != "write_not_applied":
+        status, evidence = "fail", f"refused with code {code!r}: {result.first_line()}"
+    else:
+        status, evidence = "pass", f"write_not_applied: {result.first_line()}"
+    smoke.record(check, status, evidence)
 
 
 def empty_combo_check(smoke):

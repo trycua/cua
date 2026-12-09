@@ -151,6 +151,9 @@ mod tests {
         };
         assert!(write_verified(&read("a\r\nb"), "a\nb", true));
         assert!(!write_verified(&read("a\r\n"), "a\nb", true));
+        // An edit with a text limit truncates EM_REPLACESEL: a partial
+        // readback is a failed write.
+        assert!(!write_verified(&read("abc"), "abcdef", false));
         assert!(!write_verified(
             &EditWrite {
                 unchanged: false,

@@ -77,13 +77,10 @@ fn finish_pixel_uia_attempt(
     Some(cua_driver_core::delivery::background_unavailable_result(
         format!(
             "UIA pixel click {status} for pid {pid}. No fallback input was sent. \
-         The click effect is unknown; inspect the target state before another action. \
-         If the provider does not recover, retry this action with delivery_mode:\"foreground\"."
+         The click effect is unknown; inspect the target state before another action."
         ),
         "background_unavailable",
-        format!(
-            "the UIA provider is {status}; retry this action with delivery_mode:\"foreground\"."
-        ),
+        format!("the UIA provider is {status}"),
         json!({
             "uia_status": status,
             "path": "ax",
@@ -1338,7 +1335,7 @@ mod pixel_click_transport_tests {
             assert_eq!(data["effect"], "unverifiable");
             assert_eq!(
                 data["suggestion"].as_str(),
-                Some("Retry this action with delivery_mode:\"foreground\"."),
+                Some(cua_driver_core::delivery::FOREGROUND_RETRY_SUGGESTION),
                 "{outcome:?}"
             );
             assert_eq!(

@@ -269,14 +269,18 @@ struct Rule {
     build: fn(&Ctx) -> RecoveryHint,
 }
 
-const FOREGROUND_CONDITION: &str = "only if the user allows the window to come forward";
+use crate::delivery::{foreground_retry_advice, ForegroundCost, FOREGROUND_CONDITION};
 
 /// Every refusal code that carries a hint, with the hint. Add a row here to
 /// cover a new code; the coverage test checks each row.
 static RULES: &[Rule] = &[
     // The input route is closed in the background.
     Rule {
-        codes: &["background_unavailable", "background_occluded"],
+        codes: &[
+            "background_unavailable",
+            "background_occluded",
+            "background_uipi_blocked",
+        ],
         build: background_unavailable,
     },
     Rule {
@@ -659,7 +663,8 @@ static RULES: &[Rule] = &[
             if c.recommended() == Some("foreground") {
                 return RecoveryHint::new(format!(
                     "The app disables this control while it is behind the user's window. Use the same \
-                     control by element_token or invoke_menu. bring_to_front first {FOREGROUND_CONDITION}."
+                     control by element_token or invoke_menu. {}",
+                    foreground_retry_advice(ForegroundCost::Window)
                 ))
                 .call(c.read_window());
             }
@@ -882,19 +887,19 @@ pub fn covered_codes() -> impl Iterator<Item = &'static str> {
 fn background_unavailable(c: &Ctx) -> RecoveryHint {
     // A refusal with a working background route leads with it, then names the
     // foreground retry with its condition.
-    let foreground = format!("Retry with delivery_mode:\"foreground\" {FOREGROUND_CONDITION}.");
+    let foreground = foreground_retry_advice(ForegroundCost::Window);
+    let pointer = foreground_retry_advice(ForegroundCost::Pointer);
     match (c.tool, c.reason()) {
-        _ if c.structured.get("window").is_some() => RecoveryHint::new(
-            "That desktop point is over a background app, so the action would use the user's pointer. \
-             Target the window instead: target {kind:\"window\", pid, window_id} with pixels from its \
-             own screenshot.",
-        )
+        _ if c.structured.get("window").is_some() => RecoveryHint::new(format!(
+            "That point is over a background app, so this would move the user's pointer. Use \
+             target {{kind:\"window\", pid, window_id}} with pixels from its screenshot. {pointer}"
+        ))
         .call(c.look_at_window()),
-        (_, _) if c.seed.desktop_target => RecoveryHint::new(
+        (_, _) if c.seed.desktop_target => RecoveryHint::new(format!(
             "Desktop input uses the real pointer, so it has no background mode. To stay in the background, \
-             act inside the window: target {kind:\"window\", pid, window_id} with pixels from its \
-             screenshot. Foreground only if the user allows the pointer to move.",
-        )
+             act inside the window: target {{kind:\"window\", pid, window_id}} with pixels from its \
+             screenshot. {pointer}"
+        ))
         .call(c.look_at_window()),
         (_, Some("drag_and_drop_session")) => RecoveryHint::new(format!(
             "No drop landed: the drag-and-drop session did not end at the drop point. Try a route that \
@@ -1219,6 +1224,24 @@ pub fn annotate(tool: &str, seed: &Seed, result: &mut ToolResult) {
     if let (true, Some(hint)) = (refused, hint) {
         append_next_line(result, &hint);
     }
+}
+
+/// Run a refusal through [`annotate`] as the dispatch seam would, and panic
+/// if the result then carries two pieces of foreground-retry advice (see
+/// [`crate::delivery::foreground_advice_conflict`]). Returns the annotated
+/// result. Every refusal producer's test calls it, on every platform, so a
+/// message that promises a retry the `Next:` line makes conditional fails the
+/// producer's own tests.
+pub fn assert_single_foreground_advice(
+    tool: &str,
+    args: &Value,
+    mut result: ToolResult,
+) -> ToolResult {
+    annotate(tool, &Seed::from_args(args), &mut result);
+    if let Some(conflict) = crate::delivery::foreground_advice_conflict(&result) {
+        panic!("{tool} refusal carries conflicting foreground advice: {conflict}");
+    }
+    result
 }
 
 /// Many clients show an agent only the text of a result, not its structured

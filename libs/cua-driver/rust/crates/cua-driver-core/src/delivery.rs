@@ -95,9 +95,105 @@ pub fn brief_foreground_flag(value: Option<&str>) -> bool {
     )
 }
 
+/// What a foreground retry takes over from the user. It picks the condition
+/// the advice names; the retry itself is the same call either way.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ForegroundCost {
+    /// The target window comes to the front (`delivery_mode:"foreground"`).
+    Window,
+    /// The real pointer moves (desktop-scope input).
+    Pointer,
+}
+
+/// What the driver does on `delivery_mode:"foreground"`: it activates the
+/// window, and moves the real pointer for pixel input, at once. It never asks
+/// the user and has no policy to consult (only the operator's opt-in brief
+/// step and `run_steps` `foreground_fallback` retry for the caller, and only
+/// for a call that left `delivery_mode` out). The consent in the advice below
+/// is therefore the caller's to get.
+///
+/// This is the one place the foreground retry advice is written. Every
+/// refusal carries it exactly once: in the `Next:` line (the hint) and the
+/// `suggestion` field, never in the refusal message, so the two cannot
+/// disagree. [`foreground_advice_conflict`] checks a result for that.
+pub fn foreground_retry_advice(cost: ForegroundCost) -> &'static str {
+    match cost {
+        ForegroundCost::Window => {
+            "Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward."
+        }
+        ForegroundCost::Pointer => {
+            "Retry with delivery_mode:\"foreground\" only if the user allows the pointer to move."
+        }
+    }
+}
+
+/// The condition clause of [`foreground_retry_advice`] for [`ForegroundCost::Window`],
+/// for hints that name another foreground step (`bring_to_front`).
+pub const FOREGROUND_CONDITION: &str = "only if the user allows the window to come forward";
+
 /// The `suggestion` every background refusal carries.
 pub const FOREGROUND_RETRY_SUGGESTION: &str =
-    "Retry this action with delivery_mode:\"foreground\".";
+    "Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.";
+
+/// Phrases a refusal message must not use to promise or order a foreground
+/// retry. The advice lives in [`foreground_retry_advice`] only.
+const RETRY_ADVICE_MARKERS: &[&str] = &[
+    "delivery_mode:\"foreground\"",
+    "delivery_mode=\"foreground\"",
+    "delivery_mode='foreground'",
+    "delivery_mode \"foreground\"",
+];
+
+/// Why a refusal carries conflicting or duplicated foreground-retry advice,
+/// or `None` when it carries at most one. A refusal may name the foreground
+/// retry once in its text (the `Next:` line) and must then say the same thing
+/// in `suggestion`; naming it in the message as well, or twice in any text,
+/// is a conflict. Tests of every refusal producer call this.
+pub fn foreground_advice_conflict(result: &ToolResult) -> Option<String> {
+    let texts: Vec<&str> = result
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            crate::protocol::Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let full = texts.join("\n");
+    let mentions: usize = RETRY_ADVICE_MARKERS
+        .iter()
+        .map(|marker| full.matches(marker).count())
+        .sum();
+    if mentions > 1 {
+        return Some(format!(
+            "the refusal text names the foreground retry {mentions} times: {full}"
+        ));
+    }
+    if full.contains("Cua Driver will activate") || full.contains("Driver will activate") {
+        return Some(format!("the refusal text promises an activation: {full}"));
+    }
+    if let (1, Some(suggestion)) = (
+        mentions,
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|structured| structured.get("suggestion"))
+            .and_then(Value::as_str),
+    ) {
+        let suggestion_names_it = RETRY_ADVICE_MARKERS
+            .iter()
+            .any(|marker| suggestion.contains(marker));
+        if suggestion_names_it && !full.contains(suggestion) {
+            let condition_differs = full.contains("only if the user allows")
+                != suggestion.contains("only if the user allows");
+            if condition_differs {
+                return Some(format!(
+                    "the text and the suggestion give different foreground advice: {full} / {suggestion}"
+                ));
+            }
+        }
+    }
+    None
+}
 
 /// Build a structured background-delivery refusal.
 ///
@@ -267,7 +363,7 @@ mod tests {
                 "effect": "refused",
                 "code": "background_occluded",
                 "event_kind": "mouse_click",
-                "suggestion": "Retry this action with delivery_mode:\"foreground\".",
+                "suggestion": "Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.",
                 "escalation": {
                     "recommended": "foreground",
                     "reason": "the target is occluded",
@@ -280,5 +376,57 @@ mod tests {
             }
             _ => panic!("expected text content"),
         }
+    }
+
+    #[test]
+    fn the_default_suggestion_is_the_one_advice() {
+        assert_eq!(
+            FOREGROUND_RETRY_SUGGESTION,
+            foreground_retry_advice(ForegroundCost::Window)
+        );
+        assert!(foreground_retry_advice(ForegroundCost::Window).contains(FOREGROUND_CONDITION));
+    }
+
+    fn refusal(message: &str, suggestion: Option<&str>) -> ToolResult {
+        let result = ToolResult::error(message);
+        match suggestion {
+            Some(suggestion) => result.with_structured(json!({ "suggestion": suggestion })),
+            None => result,
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_says_foreground_twice_is_a_conflict() {
+        // The shape this guard exists for: the message promises the retry and
+        // the Next line makes it conditional.
+        let both = refusal(
+            "Not available. Retry this action with delivery_mode:\"foreground\"; Cua Driver will \
+             activate the window.\nNext: Retry with delivery_mode:\"foreground\" only if the user \
+             allows the window to come forward.",
+            None,
+        );
+        assert!(foreground_advice_conflict(&both).is_some());
+        let promise = refusal("Cua Driver will activate the window.", None);
+        assert!(foreground_advice_conflict(&promise).is_some());
+        let unconditional = refusal(
+            "Not available.\nNext: Retry with delivery_mode:\"foreground\" only if the user allows \
+             the window to come forward.",
+            Some("Retry this action with delivery_mode:\"foreground\"."),
+        );
+        assert!(foreground_advice_conflict(&unconditional).is_some());
+    }
+
+    #[test]
+    fn a_refusal_with_one_piece_of_advice_is_clean() {
+        let advice = foreground_retry_advice(ForegroundCost::Window);
+        let clean = refusal(
+            &format!("Not available.\nNext: Act by element. {advice}"),
+            Some(FOREGROUND_RETRY_SUGGESTION),
+        );
+        assert_eq!(foreground_advice_conflict(&clean), None);
+        assert_eq!(
+            foreground_advice_conflict(&refusal("Not available.", Some(advice))),
+            None
+        );
     }
 }

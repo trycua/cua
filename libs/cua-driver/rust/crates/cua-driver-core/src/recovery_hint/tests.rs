@@ -927,7 +927,7 @@ fn a_desktop_scope_action_points_at_the_window_target() {
     assert!(hint.hint.starts_with("Desktop input uses the real pointer"));
     assert!(hint
         .hint
-        .contains("Foreground only if the user allows the pointer to move."));
+        .contains("only if the user allows the pointer to move."));
     assert!(hint.next_call.is_none(), "no window is known");
 }
 
@@ -986,7 +986,7 @@ fn a_disabled_control_says_what_enables_it_and_never_asks_for_a_retry() {
     );
     assert!(backgrounded
         .hint
-        .contains("bring_to_front first only if the user allows"));
+        .contains("Retry with delivery_mode:\"foreground\" only if the user allows"));
 }
 
 #[test]
@@ -1086,4 +1086,150 @@ fn a_busy_user_is_told_to_retry_not_to_go_foreground() {
     );
     assert!(hint.hint.contains("Retry the same action"), "{}", hint.hint);
     assert!(!hint.hint.contains("foreground"), "{}", hint.hint);
+}
+
+// -- One piece of foreground advice per refusal --------------------------
+
+fn text_of(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn every_background_refusal_shape_carries_the_foreground_advice_once() {
+    use crate::delivery::{background_unavailable_result, foreground_retry_advice, ForegroundCost};
+    let window = foreground_retry_advice(ForegroundCost::Window);
+    let args = json!({"pid": 4242, "window_id": 17});
+    let desktop = json!({"scope": "desktop", "x": 1, "y": 2});
+    let mut checked = 0;
+    for code in [
+        "background_unavailable",
+        "background_occluded",
+        "background_uipi_blocked",
+    ] {
+        for tool in [
+            "click",
+            "type_text",
+            "press_key",
+            "hotkey",
+            "scroll",
+            "drag",
+            "set_value",
+        ] {
+            for reason in [
+                None,
+                Some("pointer_reading_toolkit"),
+                Some("drag_and_drop_session"),
+                Some("electron_main_process_unavailable"),
+                Some(ELECTRON_SCROLL),
+                Some(ELECTRON_TEXT),
+            ] {
+                for args in [&args, &desktop] {
+                    let mut fields = json!({"effect": "refused"});
+                    if let Some(reason) = reason {
+                        fields["reason"] = json!(reason);
+                    }
+                    // The message states the facts and holds no advice; this
+                    // is the contract every producer is held to.
+                    let result = background_unavailable_result(
+                        "Background delivery is not available for this target.",
+                        code,
+                        "the target drops background input",
+                        fields,
+                    );
+                    let result = assert_single_foreground_advice(tool, args, result);
+                    let text = text_of(&result);
+                    let structured = result.structured_content.as_ref().unwrap();
+                    assert!(
+                        text.contains("\nNext: "),
+                        "{tool} {code} {reason:?}: {text}"
+                    );
+                    // Whatever the route, the foreground retry is named at
+                    // most once, and a conditional one in `suggestion` says
+                    // what the Next line says.
+                    assert!(
+                        text.matches("delivery_mode:\"foreground\"").count() <= 1,
+                        "{text}"
+                    );
+                    if text.contains("delivery_mode:\"foreground\"") {
+                        assert!(text.contains("only if the user allows the"), "{text}");
+                    }
+                    assert_eq!(structured["suggestion"], window, "{text}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked >= 200, "matrix shrank to {checked}");
+}
+
+#[test]
+fn the_default_refusal_text_is_the_message_then_one_next_line() {
+    use crate::delivery::{background_unavailable_result, foreground_retry_advice, ForegroundCost};
+    let result = background_unavailable_result(
+        "Background delivery is not available: the toolkit ignores it.",
+        "background_unavailable",
+        "the toolkit ignores background input",
+        json!({}),
+    );
+    let result =
+        assert_single_foreground_advice("click", &json!({"pid": 1, "window_id": 2}), result);
+    let text = text_of(&result);
+    let (message, next) = text.split_once("\nNext: ").expect("a Next line");
+    assert!(!message.contains("delivery_mode"), "{message}");
+    assert!(
+        next.contains(foreground_retry_advice(ForegroundCost::Window)),
+        "{next}"
+    );
+}
+
+/// The advice is written in `delivery.rs` only. A producer that writes a
+/// promise such as "Cua Driver will activate the window" next to the `Next:`
+/// line's condition reintroduces two pieces of advice that disagree.
+#[test]
+fn no_platform_source_promises_a_foreground_activation_in_a_refusal() {
+    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, hits);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && !path.ends_with("cua-driver-core/src/delivery.rs")
+                && !path.ends_with("recovery_hint/tests.rs")
+            {
+                let source = std::fs::read_to_string(&path).unwrap_or_default();
+                for (number, line) in source.lines().enumerate() {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with("//") {
+                        continue;
+                    }
+                    if line.contains("Driver will activate")
+                        || line.contains("Retry this action with")
+                    {
+                        hits.push(format!("{}:{}", path.display(), number + 1));
+                    }
+                }
+            }
+        }
+    }
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut hits = Vec::new();
+    walk(&crates, &mut hits);
+    // The fallback that recognises an older daemon's refusal text is the one
+    // allowed mention.
+    hits.retain(|hit| !hit.contains("batch_tools.rs") && !hit.contains("reliability_tests.rs"));
+    assert!(
+        hits.is_empty(),
+        "refusal text must leave the foreground advice to delivery::foreground_retry_advice: {hits:#?}"
+    );
 }

@@ -73,16 +73,11 @@ fn clamp_amount(requested: u64) -> usize {
 
 const ELECTRON_BACKGROUND_SCROLL_UNAVAILABLE: &str = "Background scroll is unavailable for \
      this Electron/Chromium window on macOS: it drops background wheel events and keystrokes, \
-     and background scroll movement could not be established through accessibility. \
-     Without fronting the window: find the item with a get_window_state query and act on it by \
-     element_token, or make the window taller with set_window_frame. If the user allows the \
-     window to come forward, retry with delivery_mode:\"foreground\" (same window_id, \
-     element_token or x,y); the driver briefly fronts it, scrolls, and restores the prior \
-     frontmost app.";
+     and background scroll movement could not be established through accessibility.";
 
 const ELECTRON_BACKGROUND_SCROLL_SUGGESTION: &str = "Act on the item by element_token (find it \
-     with a get_window_state query) instead of scrolling, or retry with \
-     delivery_mode:\"foreground\" only if the user allows the window to come forward.";
+     with a get_window_state query) instead of scrolling, or make the window taller with \
+     set_window_frame.";
 
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {

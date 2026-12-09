@@ -416,7 +416,7 @@ impl Tool for PressKeyTool {
                 cua_driver_core::delivery::background_unavailable_result(
                     format!("{e}; no keyboard input was sent"),
                     "background_unavailable",
-                    "exact-control background keyboard delivery is unavailable; retry with delivery_mode:\"foreground\"",
+                    "exact-control background keyboard delivery is unavailable",
                     json!({"window_id": hwnd, "event_kind": event_kind.name()}),
                 )
             }

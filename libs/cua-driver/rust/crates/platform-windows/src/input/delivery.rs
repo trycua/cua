@@ -318,9 +318,7 @@ pub fn background_unavailable_error(
     let class = read_class_name(hwnd);
     let text = format!(
         "Background delivery is not available for target window class \
-         '{class}' on this event kind ({}). Retry this action with \
-         delivery_mode:\"foreground\"; Cua Driver will activate the target for \
-         the action and restore the previous foreground afterward.",
+         '{class}' on this event kind ({}).",
         kind.name()
     );
     // Windows analog of the macOS escalation signal: this surface drops
@@ -328,8 +326,7 @@ pub fn background_unavailable_error(
     cua_driver_core::delivery::background_unavailable_result(
         text,
         "background_unavailable",
-        "background input is dropped by this surface; retry this \
-         action with delivery_mode:\"foreground\".",
+        "background input is dropped by this surface",
         serde_json::json!({
             "target_class": class,
             "event_kind": kind.name(),
@@ -383,16 +380,13 @@ fn refusal_with_cause(
     };
     let text = format!(
         "Background delivery is not available for target window class \
-         '{class}' on this event kind ({}): {cause}. Retry this action with \
-         delivery_mode:\"foreground\"; Cua Driver will activate the target for \
-         the action and restore the previous foreground afterward.",
+         '{class}' on this event kind ({}): {cause}",
         kind.name()
     );
     cua_driver_core::delivery::background_unavailable_result(
         text,
         code,
-        "background input could not be delivered by the coordinate \
-         actuator; retry this action with delivery_mode:\"foreground\".",
+        "background input could not be delivered by the coordinate actuator",
         serde_json::json!({
             "target_class": class,
             "event_kind": kind.name(),
@@ -467,7 +461,7 @@ mod tests {
             _ => panic!("expected text content"),
         };
         assert!(text.contains("occluded"), "result text lost cause: {text}");
-        assert!(text.contains("Retry this action with delivery_mode:\"foreground\""));
+        assert!(!text.contains("delivery_mode"), "{text}");
         assert!(!text.contains("bring_to_front"));
         assert!(!structured["suggestion"]
             .as_str()
@@ -485,6 +479,27 @@ mod tests {
                 .and_then(|v| v["code"].as_str()),
             Some("background_uipi_blocked")
         );
+
+        // The advice is written once, in the `Next:` line the dispatch seam
+        // adds, and the UIPI code gets it too.
+        for refusal in [result, uipi] {
+            let annotated = cua_driver_core::recovery_hint::assert_single_foreground_advice(
+                "click",
+                &serde_json::json!({"pid": 1, "window_id": 2}),
+                refusal,
+            );
+            let annotated_text = match &annotated.content[0] {
+                cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+                _ => panic!("expected text content"),
+            };
+            assert_eq!(
+                annotated_text
+                    .matches("delivery_mode:\"foreground\"")
+                    .count(),
+                1,
+                "{annotated_text}"
+            );
+        }
     }
 
     #[test]

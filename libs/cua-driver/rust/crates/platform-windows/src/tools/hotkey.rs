@@ -37,20 +37,18 @@ fn xaml_uses_uia_accelerator(
 
 /// Background refusal for a XAML hotkey that no UIA element could carry.
 /// Posted key messages never reach these targets, so the honest answer is the
-/// shared `background_unavailable` signal: the caller retries with
-/// `delivery_mode:"foreground"`, which sends the chord through SendInput.
+/// shared `background_unavailable` signal; the dispatch seam adds the one
+/// foreground-retry advice, which sends the chord through SendInput.
 fn xaml_background_unavailable(hwnd: u64, keys: &str, cause: &str) -> ToolResult {
     let text = format!(
         "Background delivery of {keys} is not available on this modern XAML / UWP \
          target (hwnd {hwnd}): {cause}. Posted WM_KEYDOWN/UP is ignored by this \
-         target. Retry with delivery_mode:\"foreground\" to send the chord through \
-         SendInput, or `click` the matching element from get_window_state."
+         target."
     );
     cua_driver_core::delivery::background_unavailable_result(
         text,
         "background_unavailable",
-        "this XAML target exposes no UIA element for the chord; retry this \
-         action with delivery_mode:\"foreground\".",
+        "this XAML target exposes no UIA element for the chord",
         json!({
             "target_class": crate::input::delivery::read_class_name(hwnd),
             "event_kind": crate::input::delivery::EventKind::KeyCombo.name(),

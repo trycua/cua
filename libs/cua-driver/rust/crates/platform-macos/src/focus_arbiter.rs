@@ -193,8 +193,9 @@ extern "C" {
 
 /// The event types that mean the user is working the mouse or keyboard:
 /// button down and up (left, right, other), drags, key down and up, modifier
-/// changes and scrolling. Plain pointer motion is left out: it never stops
-/// while a hand rests on the trackpad, and it interrupts nothing.
+/// changes and scrolling. Pointer motion is read separately, with a shorter
+/// threshold: a hand that has just moved the pointer is about to click or type,
+/// but a pointer at rest on a trackpad is not a gesture to wait out.
 const USER_INPUT_EVENTS: [u32; 13] = [1, 2, 3, 4, 6, 7, 10, 11, 12, 22, 25, 26, 27];
 
 /// What the user is doing with the real hardware right now, for
@@ -217,9 +218,16 @@ pub fn user_activity() -> cua_driver_core::user_activity::Activity {
         .filter(|since| since.is_finite() && *since >= 0.0)
         .min_by(f64::total_cmp)
         .map(std::time::Duration::from_secs_f64);
+    let since_pointer_motion = {
+        const MOUSE_MOVED: u32 = 5;
+        let since =
+            unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, MOUSE_MOVED) };
+        (since.is_finite() && since >= 0.0).then(|| std::time::Duration::from_secs_f64(since))
+    };
     cua_driver_core::user_activity::Activity {
         button_held,
         since_last_input,
+        since_pointer_motion,
     }
 }
 

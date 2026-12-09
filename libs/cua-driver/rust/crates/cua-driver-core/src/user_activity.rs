@@ -7,8 +7,8 @@
 //! user's for a frame or two (macOS: a SwiftUI `Menu` pressed in an app that
 //! sits behind another app's window). That is acceptable only when it cannot
 //! interrupt the user. So the action first waits, for a short bounded time,
-//! until the user has stopped using the mouse and keyboard, and goes ahead
-//! then. It is never refused for that: if the user is still busy when the
+//! until the user has stopped using the mouse and keyboard, reads the input
+//! state once more right before acting, and goes ahead then. It is never refused for that: if the user is still busy when the
 //! bound ends, the call returns the retryable `user_busy` result and sends
 //! nothing, and the agent tries again.
 //!
@@ -28,20 +28,35 @@ use crate::protocol::ToolResult;
 /// wait. It is retryable: nothing was sent and nothing changed.
 pub const USER_BUSY_CODE: &str = "user_busy";
 
-/// How long the user must have been without input before a flash may happen.
-/// One second is the repo's existing "the user may have just done this"
-/// window (`USER_SWITCH_WINDOW_S` in the macOS focus arbiter), it is longer
-/// than the pause between keystrokes of ordinary typing (well under a second)
-/// and than the gap inside a double click, and it matches AppKit's
-/// type-select interval.
-pub const IDLE_THRESHOLD: Duration = Duration::from_secs(1);
+/// How long the user must have been without a button, key, modifier or
+/// scroll event before a flash may happen. Three seconds, not one: the repo's
+/// own "the user may have just done this" window (`USER_SWITCH_WINDOW_S`, 1 s)
+/// is enough to tell that a hand is on the keyboard, but a typist composing a
+/// sentence pauses longer than a second between bursts, and a flash then lands
+/// in the middle of the sentence. Three seconds is also the span chat apps use
+/// to decide that someone has stopped typing (a convention, not something
+/// measured here). The no-model gesture control keeps its user "mid-gesture"
+/// for 3 s after the last key, and a single idle check at one second let the
+/// press through while that user was still in the gesture.
+pub const IDLE_THRESHOLD: Duration = Duration::from_secs(3);
 
-/// How long a call waits for the user to go idle. It covers a drag or a burst
-/// of typing (a few seconds) without holding the target's per-process lease
-/// for long, and it stays under the 12 s an input call waits for the desktop
-/// lane (`STALE_LANE_WAIT`), so a call never outlasts the budget of the call
-/// behind it. A user still busy after it is told so and the agent retries.
-pub const WAIT_BOUND: Duration = Duration::from_secs(5);
+/// How long the pointer must have been still. A pointer that has just moved
+/// means a hand on the mouse, and typing or a click usually follows it; ordinary
+/// pointer motion is not a gesture to wait out for seconds, so this is much
+/// shorter than [`IDLE_THRESHOLD`].
+pub const POINTER_THRESHOLD: Duration = Duration::from_millis(500);
+
+/// After the first idle reading, wait this long and read again right before the
+/// press. A user who starts to type or reach for the mouse in that moment is
+/// caught by the second reading instead of by the flash.
+pub const SETTLE: Duration = Duration::from_millis(150);
+
+/// How long a call waits for the user to go idle: a typing burst of a few
+/// seconds plus [`IDLE_THRESHOLD`] fits, and it stays under the 12 s an input
+/// call waits for the desktop lane (`STALE_LANE_WAIT`), so a call never
+/// outlasts the budget of the call behind it. A user still busy after it is
+/// told so and the agent retries.
+pub const WAIT_BOUND: Duration = Duration::from_secs(8);
 
 /// How often the wait re-reads the user's input state.
 pub const POLL: Duration = Duration::from_millis(50);
@@ -54,12 +69,15 @@ pub struct Activity {
     /// Time since the most recent real input event (button, key, modifier,
     /// scroll), or `None` when the OS reports none.
     pub since_last_input: Option<Duration>,
+    /// Time since the pointer last moved, or `None` when the OS reports none.
+    pub since_pointer_motion: Option<Duration>,
 }
 
 impl Activity {
     pub const IDLE: Self = Self {
         button_held: false,
         since_last_input: None,
+        since_pointer_motion: None,
     };
 }
 
@@ -68,6 +86,8 @@ impl Activity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub idle_threshold: Duration,
+    pub pointer_threshold: Duration,
+    pub settle: Duration,
     pub bound: Duration,
     pub poll: Duration,
 }
@@ -75,6 +95,8 @@ pub struct Policy {
 impl Policy {
     pub const DEFAULT: Self = Self {
         idle_threshold: IDLE_THRESHOLD,
+        pointer_threshold: POINTER_THRESHOLD,
+        settle: SETTLE,
         bound: WAIT_BOUND,
         poll: POLL,
     };
@@ -96,7 +118,10 @@ pub fn decide(activity: Activity, waited: Duration, policy: &Policy) -> Step {
     let busy = activity.button_held
         || activity
             .since_last_input
-            .is_some_and(|since| since < policy.idle_threshold);
+            .is_some_and(|since| since < policy.idle_threshold)
+        || activity
+            .since_pointer_motion
+            .is_some_and(|since| since < policy.pointer_threshold);
     match (busy, waited >= policy.bound) {
         (false, _) => Step::Proceed,
         (true, false) => Step::Wait,
@@ -114,15 +139,26 @@ pub enum Outcome {
 }
 
 /// Read the user's input until it is idle or the bound passes. Blocking: call
-/// it from a blocking thread. `probe` reads the OS; it is called at least once.
+/// it from a blocking thread. `probe` reads the OS; it is called at least twice
+/// on the way to `Idle`: once to find the user idle and once more
+/// [`Policy::settle`] later, right before the caller acts, so a user who starts
+/// in between is seen.
 pub fn wait_until_idle(policy: &Policy, mut probe: impl FnMut() -> Activity) -> Outcome {
     let started = Instant::now();
     loop {
         let waited = started.elapsed();
         match decide(probe(), waited, policy) {
-            Step::Proceed => return Outcome::Idle { waited },
             Step::GiveUp => return Outcome::Busy { waited },
             Step::Wait => std::thread::sleep(policy.poll),
+            Step::Proceed => {
+                std::thread::sleep(policy.settle);
+                let waited = started.elapsed();
+                match decide(probe(), waited, policy) {
+                    Step::Proceed => return Outcome::Idle { waited },
+                    Step::GiveUp => return Outcome::Busy { waited },
+                    Step::Wait => std::thread::sleep(policy.poll),
+                }
+            }
         }
     }
 }
@@ -142,6 +178,7 @@ pub fn busy_result(doing: &str, waited: Duration, policy: &Policy) -> ToolResult
         "retryable": true,
         "waited_ms": waited.as_millis() as u64,
         "idle_threshold_ms": policy.idle_threshold.as_millis() as u64,
+        "pointer_threshold_ms": policy.pointer_threshold.as_millis() as u64,
         "suggestion": suggestion,
     }))
 }
@@ -156,6 +193,14 @@ mod tests {
         Activity {
             button_held: false,
             since_last_input: Some(Duration::from_millis(ms)),
+            since_pointer_motion: None,
+        }
+    }
+
+    fn pointer(ms: u64) -> Activity {
+        Activity {
+            since_pointer_motion: Some(Duration::from_millis(ms)),
+            ..Activity::IDLE
         }
     }
 
@@ -164,6 +209,7 @@ mod tests {
         let held = Activity {
             button_held: true,
             since_last_input: Some(Duration::from_secs(60)),
+            since_pointer_motion: None,
         };
         assert_eq!(decide(held, Duration::ZERO, &P), Step::Wait);
         assert_eq!(decide(held, P.bound, &P), Step::GiveUp);
@@ -171,9 +217,18 @@ mod tests {
 
     #[test]
     fn input_younger_than_the_threshold_is_busy_and_older_is_idle() {
-        assert_eq!(decide(since(999), Duration::ZERO, &P), Step::Wait);
-        assert_eq!(decide(since(1000), Duration::ZERO, &P), Step::Proceed);
+        assert_eq!(decide(since(2999), Duration::ZERO, &P), Step::Wait);
+        assert_eq!(decide(since(3000), Duration::ZERO, &P), Step::Proceed);
         assert_eq!(decide(Activity::IDLE, Duration::ZERO, &P), Step::Proceed);
+    }
+
+    #[test]
+    fn a_pointer_that_just_moved_is_busy_for_a_shorter_time_than_a_key() {
+        assert_eq!(decide(pointer(499), Duration::ZERO, &P), Step::Wait);
+        assert_eq!(decide(pointer(500), Duration::ZERO, &P), Step::Proceed);
+        // Motion 1 s ago is not a reason to wait, though a key 1 s ago is.
+        assert_eq!(decide(pointer(1000), Duration::ZERO, &P), Step::Proceed);
+        assert_eq!(decide(since(1000), Duration::ZERO, &P), Step::Wait);
     }
 
     #[test]
@@ -182,33 +237,65 @@ mod tests {
         assert_eq!(decide(since(0), just_inside, &P), Step::Wait);
         assert_eq!(decide(since(0), P.bound, &P), Step::GiveUp);
         // An idle user proceeds even after the bound: never refuse an idle user.
-        assert_eq!(decide(since(5_000), P.bound * 2, &P), Step::Proceed);
+        assert_eq!(decide(since(60_000), P.bound * 2, &P), Step::Proceed);
     }
 
     #[test]
     fn the_shipped_thresholds_are_the_evidenced_ones() {
-        assert_eq!(IDLE_THRESHOLD, Duration::from_secs(1));
-        assert_eq!(WAIT_BOUND, Duration::from_secs(5));
-        assert!(WAIT_BOUND > IDLE_THRESHOLD);
+        assert_eq!(IDLE_THRESHOLD, Duration::from_secs(3));
+        assert_eq!(POINTER_THRESHOLD, Duration::from_millis(500));
+        assert_eq!(SETTLE, Duration::from_millis(150));
+        assert_eq!(WAIT_BOUND, Duration::from_secs(8));
+        // Room for a burst of typing plus the idle threshold, inside the 12 s
+        // an input call waits for the desktop lane.
+        assert!(WAIT_BOUND > IDLE_THRESHOLD + SETTLE);
+        assert!(WAIT_BOUND < Duration::from_secs(12));
     }
 
     fn quick() -> Policy {
         Policy {
             idle_threshold: Duration::from_millis(20),
+            pointer_threshold: Duration::from_millis(10),
+            settle: Duration::from_millis(15),
             bound: Duration::from_millis(200),
             poll: Duration::from_millis(5),
         }
     }
 
+    fn held() -> Activity {
+        Activity {
+            button_held: true,
+            ..Activity::IDLE
+        }
+    }
+
     #[test]
-    fn an_idle_user_is_not_delayed() {
+    fn an_idle_user_is_read_twice_around_the_settle_and_then_goes_ahead() {
         let mut reads = 0;
+        let started = Instant::now();
         let outcome = wait_until_idle(&quick(), || {
             reads += 1;
             Activity::IDLE
         });
-        assert_eq!(reads, 1);
-        assert!(matches!(outcome, Outcome::Idle { waited } if waited < Duration::from_millis(50)));
+        assert_eq!(reads, 2, "the second reading is right before the press");
+        assert!(started.elapsed() >= quick().settle);
+        assert!(matches!(outcome, Outcome::Idle { waited } if waited >= quick().settle));
+    }
+
+    #[test]
+    fn a_user_who_starts_during_the_settle_is_caught_by_the_second_reading() {
+        let mut reads = 0;
+        let outcome = wait_until_idle(&quick(), || {
+            reads += 1;
+            // Idle at first, typing by the second reading, idle again later.
+            if reads == 2 {
+                held()
+            } else {
+                Activity::IDLE
+            }
+        });
+        assert_eq!(reads, 4, "idle, busy, idle, idle");
+        assert!(matches!(outcome, Outcome::Idle { .. }));
     }
 
     #[test]
@@ -217,25 +304,18 @@ mod tests {
         let outcome = wait_until_idle(&quick(), || {
             reads += 1;
             if reads < 4 {
-                Activity {
-                    button_held: true,
-                    since_last_input: None,
-                }
+                held()
             } else {
                 Activity::IDLE
             }
         });
-        assert_eq!(reads, 4);
-        assert!(matches!(outcome, Outcome::Idle { waited } if waited >= Duration::from_millis(10)));
+        assert_eq!(reads, 5, "three busy readings, then idle and its recheck");
+        assert!(matches!(outcome, Outcome::Idle { waited } if waited >= Duration::from_millis(30)));
     }
 
     #[test]
     fn a_user_who_stays_busy_ends_the_wait_at_the_bound() {
-        let busy = Activity {
-            button_held: true,
-            since_last_input: None,
-        };
-        let Outcome::Busy { waited } = wait_until_idle(&quick(), || busy) else {
+        let Outcome::Busy { waited } = wait_until_idle(&quick(), held) else {
             panic!("a held button must not become idle");
         };
         assert!(waited >= quick().bound, "{waited:?}");
@@ -247,14 +327,14 @@ mod tests {
 
     #[test]
     fn the_busy_result_is_the_distinct_retryable_code() {
-        let result = busy_result("pressing it", Duration::from_millis(5012), &P);
+        let result = busy_result("pressing it", Duration::from_millis(8012), &P);
         assert_eq!(result.is_error, Some(true));
         let data = result.structured_content.expect("structured");
         assert_eq!(data["code"], "user_busy");
         assert_eq!(data["retryable"], true);
         assert_eq!(data["effect"], "refused");
-        assert_eq!(data["waited_ms"], 5012);
-        assert_eq!(data["idle_threshold_ms"], 1000);
+        assert_eq!(data["waited_ms"], 8012);
+        assert_eq!(data["idle_threshold_ms"], 3000);
         assert_ne!(data["code"], "background_unavailable");
         assert_ne!(data["code"], "input_busy");
     }

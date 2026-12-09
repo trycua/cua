@@ -6355,7 +6355,16 @@ fn run_type_trailing_newline(spec: &BrowserSpec) {
                         }),
                     );
                     assert_eq!(typed.action_effect(), Some("unverifiable"), "{}", typed.raw);
-                    assert_eq!(typed.structured()["enter_pressed"], true, "{}", typed.raw);
+                    // The closed action contract drops tool-specific fields such as
+                    // `enter_pressed`; the summary keeps the producer's text.
+                    assert!(
+                        typed.structured()["summary"]
+                            .as_str()
+                            .is_some_and(|summary| summary.contains("pressed Enter")),
+                        "{}",
+                        typed.raw
+                    );
+                    assert!(typed.structured().get("enter_pressed").is_none());
                 };
 
                 // The selected tab of a background window, default mode.

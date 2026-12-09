@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.19](https://github.com/trycua/cua/compare/cua-sdk-v0.31.18...cua-sdk-v0.31.19) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-auth:** fall back to Windows DPAPI when Credential Manager refuses writes ([#9312](https://github.com/trycua/cua/issues/9312)) ([651eb0a](https://github.com/trycua/cua/commit/651eb0adfe3591d39092d8d32ace8aac2dfe90a3))
+
 ## [0.31.18](https://github.com/trycua/cua/compare/cua-sdk-v0.31.17...cua-sdk-v0.31.18) (2026-12-08)
 
 

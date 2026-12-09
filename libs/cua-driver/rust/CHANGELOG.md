@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.74.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.2...cua-driver-rs-v0.74.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep checking for a slow Chrome page tree on macOS ([#9327](https://github.com/trycua/cua/issues/9327)) ([9c2a599](https://github.com/trycua/cua/commit/9c2a599c911f55197d9937f1d9fb846cd768daf8))
+* **cua-driver:** press web popup items under a background pixel click ([#9325](https://github.com/trycua/cua/issues/9325)) ([8eecfa3](https://github.com/trycua/cua/commit/8eecfa362e6211a515c766b99ca93724b9841230)), closes [#7696](https://github.com/trycua/cua/issues/7696)
+* **cua-driver:** replace a Windows field's selection when type_text writes through ValuePattern ([#9323](https://github.com/trycua/cua/issues/9323)) ([2b77a1e](https://github.com/trycua/cua/commit/2b77a1e383dbe747e1e3ae1224c971c7eaaeacca)), closes [#7695](https://github.com/trycua/cua/issues/7695)
+
 ## [0.74.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.1...cua-driver-rs-v0.74.2) (2026-12-09)
 
 

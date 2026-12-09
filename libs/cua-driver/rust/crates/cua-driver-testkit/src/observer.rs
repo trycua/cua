@@ -75,7 +75,35 @@ pub struct DesktopJournal {
     /// Moments the target window sat above the foreground window while the
     /// action ran, even if it was back below by the end. A raise that is put
     /// back a frame later is still on the user's screen.
-    pub transient_raises: Vec<String>,
+    pub transient_raises: Vec<TransientRaise>,
+}
+
+/// One stretch during which the target window sat above the foreground window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransientRaise {
+    /// When the sampler first saw the window above.
+    pub began: std::time::Instant,
+    /// How long it stayed above, as sampled (resolution: the sampling period,
+    /// a few milliseconds plus the window-list read).
+    pub held: Duration,
+    /// It was still above when sampling stopped: the raise was never put back.
+    pub persisted: bool,
+}
+
+impl TransientRaise {
+    #[cfg(test)]
+    fn lasting(held: Duration) -> Self {
+        Self {
+            began: std::time::Instant::now(),
+            held,
+            persisted: false,
+        }
+    }
+
+    /// Whether this raise ends before `allowed`: a single-frame flash.
+    fn within(&self, allowed: Duration) -> bool {
+        !self.persisted && self.held <= allowed
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,6 +176,7 @@ pub struct DesktopObserver<B> {
     backend: B,
     target: TargetWindow,
     settle: Duration,
+    raise_allowance: Duration,
 }
 
 impl<B: ObserverBackend> DesktopObserver<B> {
@@ -156,7 +185,18 @@ impl<B: ObserverBackend> DesktopObserver<B> {
             backend,
             target,
             settle: Duration::from_millis(150),
+            raise_allowance: Duration::ZERO,
         }
+    }
+
+    /// Tolerate a raise of the target that is put back within `allowance`
+    /// (a SwiftUI menu button opened in the background raises its window for
+    /// a frame before the key-focus guard restores it). Zero, the default,
+    /// tolerates none; a raise that lasts longer, or is never put back, still
+    /// fails the z-order oracle.
+    pub fn with_raise_allowance(mut self, allowance: Duration) -> Self {
+        self.raise_allowance = allowance;
+        self
     }
 
     pub fn with_settle(mut self, settle: Duration) -> Self {
@@ -182,23 +222,61 @@ impl<B: ObserverBackend> DesktopObserver<B> {
         }
         let journal = self.backend.drain_journal()?;
         let after = self.backend.snapshot(self.target)?;
-        let delta = evaluate(
+        let delta = evaluate_with(
             self.backend.capabilities(),
             requested,
             before,
             after,
             journal,
+            self.raise_allowance,
         );
         Ok((result, delta))
     }
 }
 
+/// Print what was measured, and say whether any raise is not a single-frame
+/// flash within `allowance`.
+fn report_raises(raises: &[TransientRaise], allowance: Duration) -> bool {
+    for raise in raises {
+        eprintln!(
+            "[testkit] z-order: target above the foreground window for {:?}{} (allowed {:?})",
+            raise.held,
+            if raise.persisted {
+                ", never put back"
+            } else {
+                ""
+            },
+            allowance
+        );
+    }
+    raises.iter().any(|raise| !raise.within(allowance))
+}
+
+#[cfg(test)]
 fn evaluate(
     capabilities: ObserverCapabilities,
     requested: &[OracleKind],
     before: DesktopSnapshot,
     after: DesktopSnapshot,
     journal: DesktopJournal,
+) -> ObservationDelta {
+    evaluate_with(
+        capabilities,
+        requested,
+        before,
+        after,
+        journal,
+        Duration::ZERO,
+    )
+}
+
+fn evaluate_with(
+    capabilities: ObserverCapabilities,
+    requested: &[OracleKind],
+    before: DesktopSnapshot,
+    after: DesktopSnapshot,
+    journal: DesktopJournal,
+    raise_allowance: Duration,
 ) -> ObservationDelta {
     let mut passed = Vec::new();
     let mut unsupported = Vec::new();
@@ -231,10 +309,19 @@ fn evaluate(
                 }
             }
             OracleKind::ZOrder => match (before.target_z.rank(), after.target_z.rank()) {
-                _ if !journal.transient_raises.is_empty() => Some(format!(
-                    "target rose above the foreground window during the action: {:?}",
-                    journal.transient_raises
-                )),
+                _ if !journal.transient_raises.is_empty()
+                    && report_raises(&journal.transient_raises, raise_allowance) =>
+                {
+                    Some(format!(
+                        "target rose above the foreground window during the action for longer \
+                         than the {raise_allowance:?} allowed: {:?}",
+                        journal
+                            .transient_raises
+                            .iter()
+                            .map(|raise| (raise.held, raise.persisted))
+                            .collect::<Vec<_>>()
+                    ))
+                }
                 (Some(before_rank), Some(after_rank)) if after_rank <= before_rank => None,
                 (Some(_), Some(_)) => Some(format!(
                     "target rose from {:?} to {:?}",
@@ -589,7 +676,7 @@ pub mod macos {
     pub struct MacosObserver {
         stop: Arc<AtomicBool>,
         events: Arc<Mutex<Vec<FocusEvent>>>,
-        raises: Arc<Mutex<Vec<String>>>,
+        raises: Arc<Mutex<Vec<super::TransientRaise>>>,
         target: Option<TargetWindow>,
         sampler: Option<JoinHandle<()>>,
     }
@@ -697,9 +784,8 @@ pub mod macos {
                 })
             });
             self.sampler = Some(std::thread::spawn(move || {
-                let started = std::time::Instant::now();
                 let mut previous = frontmost_pid();
-                let mut raised = false;
+                let mut raised_since: Option<std::time::Instant> = None;
                 while !stop.load(Ordering::Acquire) {
                     let current = frontmost_pid();
                     if current != previous {
@@ -713,16 +799,32 @@ pub mod macos {
                         let above =
                             target_above_front(&window_rows(), target.native_id, front as u32)
                                 == Some(true);
-                        if above && !raised {
-                            raises.lock().expect("raise journal lock").push(format!(
-                                "window {} above pid {front} at +{} ms",
-                                target.native_id,
-                                started.elapsed().as_millis()
-                            ));
+                        match (above, raised_since) {
+                            (true, None) => raised_since = Some(std::time::Instant::now()),
+                            (false, Some(began)) => {
+                                raises.lock().expect("raise journal lock").push(
+                                    super::TransientRaise {
+                                        began,
+                                        held: began.elapsed(),
+                                        persisted: false,
+                                    },
+                                );
+                                raised_since = None;
+                            }
+                            _ => {}
                         }
-                        raised = above;
                     }
                     std::thread::sleep(Duration::from_millis(2));
+                }
+                if let Some(began) = raised_since {
+                    raises
+                        .lock()
+                        .expect("raise journal lock")
+                        .push(super::TransientRaise {
+                            began,
+                            held: began.elapsed(),
+                            persisted: true,
+                        });
                 }
             }));
             Ok(())
@@ -2146,12 +2248,54 @@ mod tests {
             before.clone(),
             before,
             DesktopJournal {
-                transient_raises: vec!["window 7 above pid 10 at +274 ms".to_owned()],
+                transient_raises: vec![TransientRaise::lasting(Duration::from_millis(30))],
                 ..DesktopJournal::default()
             },
         );
         assert!(delta.passed().is_empty());
         assert!(delta.violations()[0].contains("during the action"));
+    }
+
+    fn z_order_delta(raises: Vec<TransientRaise>, allowance: Duration) -> ObservationDelta {
+        let before = snapshot(10, TargetZ::BackgroundOccluded, (100.0, 100.0));
+        evaluate_with(
+            ObserverCapabilities {
+                z_order: true,
+                ..ObserverCapabilities::default()
+            },
+            &[OracleKind::ZOrder],
+            before.clone(),
+            before,
+            DesktopJournal {
+                transient_raises: raises,
+                ..DesktopJournal::default()
+            },
+            allowance,
+        )
+    }
+
+    #[test]
+    fn a_single_frame_raise_passes_only_inside_the_allowance() {
+        let allowance = Duration::from_millis(100);
+        let flash = TransientRaise::lasting(Duration::from_millis(40));
+        assert!(z_order_delta(vec![flash.clone()], allowance)
+            .violations()
+            .is_empty());
+        // No allowance, no tolerance: the default for every other cell.
+        assert_eq!(
+            z_order_delta(vec![flash], Duration::ZERO)
+                .violations()
+                .len(),
+            1
+        );
+        // A raise that outlasts the allowance fails, as does one never put back.
+        let long = TransientRaise::lasting(Duration::from_millis(101));
+        assert_eq!(z_order_delta(vec![long], allowance).violations().len(), 1);
+        let stuck = TransientRaise {
+            persisted: true,
+            ..TransientRaise::lasting(Duration::from_millis(10))
+        };
+        assert_eq!(z_order_delta(vec![stuck], allowance).violations().len(), 1);
     }
 
     #[test]

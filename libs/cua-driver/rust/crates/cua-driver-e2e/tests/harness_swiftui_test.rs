@@ -25,13 +25,19 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+// The shipped thresholds: how long the user must be idle, and how long a call
+// waits for that before it returns `user_busy`.
+use cua_driver_core::user_activity::{IDLE_THRESHOLD, WAIT_BOUND};
 use cua_driver_testkit::ax::{element_index_by_id, has_id, looks_empty};
 use cua_driver_testkit::e2e::{
     execute_case, native_background_case, native_foreground_case, native_readonly_case,
-    recording_evidence, DriverRoute, Evidence, Observation, OracleKind, RefusalCode, Targeting,
+    recording_evidence, DriverRoute, Evidence, Observation, OracleKind, Targeting,
 };
 use cua_driver_testkit::observer::TargetWindow;
-use cua_driver_testkit::sentinel::run_with_background_oracles;
+use cua_driver_testkit::sentinel::{
+    last_hid_key_at, run_with_background_oracles, run_with_background_oracles_allowing_raise,
+    run_with_user_activity,
+};
 use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
 
 fn harness_exe() -> PathBuf {
@@ -388,139 +394,331 @@ fn harness_swiftui_set_value_background() {
     );
 }
 
-/// A background press on a SwiftUI `Menu` (AXMenuButton) while the foreground
-/// sentinel covers the fixture. Opening the menu of an app that is not
-/// frontmost makes WindowServer order the menu's window group above the
-/// user's window for a frame or two before the key-focus guard puts it back
-/// (the z-order oracle samples the window order during the action and caught
-/// it). So the press is refused before anything is sent, like a popup button's,
-/// and the menu stays closed. The route it names is owned by
-/// `harness_swiftui_menu_button_after_bring_to_front`.
+/// The longest a background press on a SwiftUI `Menu` may leave its window above
+/// the user's window. Opening a menu in an app that is not frontmost makes
+/// WindowServer order the menu's window group to the front; the key-focus guard
+/// puts the user's window back on its next 20 ms order poll
+/// (`ORDER_POLL` in `key_focus_guard.rs`), so the raise is a frame or two. 100 ms
+/// is that poll plus the restore and this sampler's own period, and far below a
+/// raise that is never put back, which still fails the z-order oracle. Only this
+/// AXMenuButton cell tolerates a raise at all; every other cell tolerates none.
+/// The measured duration of each run is printed as `[testkit] z-order: ...`.
+const MENU_RAISE_ALLOWANCE: Duration = Duration::from_millis(100);
+
+fn press_menu_button(
+    driver: &mut McpDriver,
+    pid: u32,
+    wid: u64,
+    token: &str,
+    background: bool,
+) -> ToolResponse {
+    let mut args = serde_json::json!({
+        "pid": pid as i64,
+        "window_id": wid,
+        "element_token": token,
+        "action": "press",
+    });
+    if background {
+        args["delivery_mode"] = serde_json::json!("background");
+    }
+    driver.call("click", args)
+}
+
+fn menu_create_token(driver: &mut McpDriver, pid: u32, wid: u64) -> String {
+    let pre = snapshot_elements(driver, pid, wid);
+    assert!(
+        !pre.tree_text().contains("New Item"),
+        "menu item present before the menu opened"
+    );
+    let index = element_index_by_id(pre.tree_text(), "menu-create")
+        .expect("menu-create element_index not found");
+    pre.element_token(index).to_owned()
+}
+
+fn assert_menu_opened(driver: &mut McpDriver, pid: u32, wid: u64, response: &ToolResponse) {
+    assert!(
+        !response.is_error(),
+        "SwiftUI menu button press failed: {}",
+        response.text()
+    );
+    assert_eq!(
+        response.structured()["effect"],
+        "confirmed",
+        "menu press did not observe its menu: {}",
+        response.text()
+    );
+    assert!(
+        snapshot_elements(driver, pid, wid)
+            .tree_text()
+            .contains("New Item"),
+        "SwiftUI menu items absent from the snapshot taken right after the press"
+    );
+}
+
+/// #6082: a background press on a SwiftUI `Menu` (AXMenuButton) while the
+/// foreground sentinel covers the fixture opens its menu (a menu button has no
+/// `set_value` route, so refusing it would leave the agent unable to use it),
+/// and returns once the menu is in the AX tree, so a snapshot taken right after
+/// it finds the items without a caller-side sleep. The menu's window group
+/// rises over the sentinel for a frame before the key-focus guard puts it back:
+/// the z-order oracle allows that for [`MENU_RAISE_ALLOWANCE`] and no longer,
+/// the focus oracle requires the sentinel to end with key focus, and no input
+/// may reach the sentinel. The user being idle here, the press is not deferred.
 #[test]
 #[ignore]
 fn harness_swiftui_menu_button_background() {
-    let case = native_background_case(
-        "swiftui",
-        "menu_open",
-        Targeting::Ax,
-        DriverRoute::MacosAxAction,
-    )
-    .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
-    run_case(case, |pid, wid, driver| {
-        let (refused, passed) = run_with_background_oracles(
-            driver,
-            TargetWindow {
-                pid,
-                native_id: wid,
-            },
-            |driver| {
-                let pre = snapshot_elements(driver, pid, wid);
-                assert!(
-                    !pre.tree_text().contains("New Item"),
-                    "menu item present before the menu opened"
-                );
-                let index = element_index_by_id(pre.tree_text(), "menu-create")
-                    .expect("menu-create element_index not found");
-                let refused = driver.call(
-                    "click",
-                    serde_json::json!({
-                        "pid": pid as i64,
-                        "window_id": wid,
-                        "element_token": pre.element_token(index),
-                        "action": "press",
-                        "delivery_mode": "background"
-                    }),
-                );
-                assert!(
-                    !snapshot_elements(driver, pid, wid)
-                        .tree_text()
-                        .contains("New Item"),
-                    "a refused menu press opened the menu: {}",
-                    refused.raw
-                );
-                refused
-            },
-        )
-        .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
-        assert!(
-            refused.is_error(),
-            "a menu in a covered background window was opened instead of refused: {}",
-            refused.raw
-        );
-        assert_eq!(
-            refused.structured()["code"],
-            "background_unavailable",
-            "{}",
-            refused.raw
-        );
-        assert_eq!(
-            refused.structured()["reason"],
-            "popup_menu_would_raise_window",
-            "{}",
-            refused.raw
-        );
-        let mut passed = passed;
-        passed.push(OracleKind::FixtureState);
-        Observation::refused(
-            RefusalCode::BackgroundUnavailable,
-            passed,
-            refused.text(),
-            Evidence::default(),
-        )
-    });
+    run_case(
+        native_background_case(
+            "swiftui",
+            "menu_open",
+            Targeting::Ax,
+            DriverRoute::MacosAxAction,
+        ),
+        |pid, wid, driver| {
+            let (_, passed) = run_with_background_oracles_allowing_raise(
+                driver,
+                TargetWindow {
+                    pid,
+                    native_id: wid,
+                },
+                MENU_RAISE_ALLOWANCE,
+                |driver| {
+                    let token = menu_create_token(driver, pid, wid);
+                    let response = press_menu_button(driver, pid, wid, &token, true);
+                    assert_menu_opened(driver, pid, wid, &response);
+                },
+            )
+            .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            Observation::delivered_with_fixture_state(passed)
+        },
+    );
 }
 
-/// #6082: a press on a SwiftUI `Menu` (AXMenuButton) returns once its menu is
-/// in the AX tree, so a snapshot taken right after it finds the items without a
-/// caller-side sleep. This is the route the background refusal names: with the
-/// user's agreement the window comes forward (bring_to_front) first.
-#[test]
-#[ignore]
-fn harness_swiftui_menu_button_after_bring_to_front() {
-    run_foreground_case("menu_open", |pid, wid, driver| {
-        let fronted = driver.call(
-            "bring_to_front",
-            serde_json::json!({ "pid": pid as i64, "window_id": wid }),
+/// The cell for a test that plays the user: it sends real key input to the
+/// foreground window, so only the native desktop is judged (focus and z-order).
+fn user_activity_case(action: &str) -> cua_driver_testkit::e2e::CaseSpec {
+    let mut case =
+        native_background_case("swiftui", action, Targeting::Ax, DriverRoute::MacosAxAction);
+    case.oracles = vec![
+        OracleKind::FixtureState,
+        OracleKind::Focus,
+        OracleKind::ZOrder,
+    ];
+    case
+}
+
+/// A real key press at the HID layer, sent to whatever is frontmost (the
+/// sentinel) from its own daemon proxy, the way a user types into the window in
+/// front. The test process cannot post input itself (only the installed driver
+/// is granted that), so the driver stands in for the user's keyboard through
+/// its desktop-scope route, which posts at the HID tap. Returns the thread that
+/// sends it and, once the press is in the HID system state, when it happened
+/// (read back from that state, so no assertion depends on the call's latency).
+fn user_presses_a_key(driver: &McpDriver) -> (std::thread::JoinHandle<()>, std::time::Instant) {
+    // Unrecorded: the user's keyboard is not a trajectory the report should expect.
+    let mut keyboard = driver
+        .spawn_peer_unrecorded()
+        .expect("start the user's daemon proxy");
+    let keyboard = std::thread::spawn(move || {
+        let key = keyboard.call(
+            "press_key",
+            serde_json::json!({ "scope": "desktop", "key": "a" }),
         );
         assert!(
-            !fronted.is_error(),
-            "bring_to_front failed: {}",
-            fronted.text()
-        );
-        let pre = snapshot_elements(driver, pid, wid);
-        assert!(
-            !pre.tree_text().contains("New Item"),
-            "menu item present before the menu opened"
-        );
-        let index = element_index_by_id(pre.tree_text(), "menu-create")
-            .expect("menu-create element_index not found");
-        let response = driver.call(
-            "click",
-            serde_json::json!({
-                "pid": pid as i64,
-                "window_id": wid,
-                "element_token": pre.element_token(index),
-                "action": "press"
-            }),
-        );
-        assert!(
-            !response.is_error(),
-            "SwiftUI menu button press failed: {}",
-            response.text()
-        );
-        assert_eq!(
-            response.structured()["effect"],
-            "confirmed",
-            "menu press did not observe its menu: {}",
-            response.text()
-        );
-        assert!(
-            snapshot_elements(driver, pid, wid)
-                .tree_text()
-                .contains("New Item"),
-            "SwiftUI menu items absent from the snapshot taken right after the press"
+            !key.is_error(),
+            "the user's key press failed: {}",
+            key.text()
         );
     });
+    let waiting_since = std::time::Instant::now();
+    loop {
+        if let Some(at) = last_hid_key_at().filter(|at| at.elapsed() < Duration::from_millis(100)) {
+            return (keyboard, at);
+        }
+        assert!(
+            waiting_since.elapsed() < Duration::from_secs(10),
+            "the simulated user's key press never reached the HID system state"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The user-activity guard, idle case: the user pressed a key just before the
+/// agent presses a menu button in the background. The press must not raise
+/// anything over the user while their input is fresh. It waits for them to be
+/// idle for [`IDLE_THRESHOLD`] and then opens the menu. Nothing starts to rise
+/// before the threshold has passed since the key press, and the call does not
+/// return before it either (the second assertion needs no window sampling and
+/// is what fails when the guard is removed).
+#[test]
+#[ignore]
+fn harness_swiftui_menu_button_waits_for_the_user_to_go_idle() {
+    run_case(
+        user_activity_case("menu_open_after_user_input"),
+        |pid, wid, driver| {
+            let target = TargetWindow {
+                pid,
+                native_id: wid,
+            };
+            let slack = Duration::from_millis(30);
+            let (typed_at, passed, raises) =
+                run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, _user| {
+                    let token = menu_create_token(driver, pid, wid);
+                    let (keyboard, typed_at) = user_presses_a_key(driver);
+                    assert!(
+                        typed_at.elapsed() < Duration::from_millis(400),
+                        "the premise failed: the press began {:?} after the user's key, not while \
+                         their input was fresh",
+                        typed_at.elapsed()
+                    );
+                    let response = press_menu_button(driver, pid, wid, &token, true);
+                    let returned = std::time::Instant::now();
+                    keyboard.join().expect("the user's keyboard thread");
+                    assert_menu_opened(driver, pid, wid, &response);
+                    assert!(
+                        returned.duration_since(typed_at) + slack >= IDLE_THRESHOLD,
+                        "the press returned {:?} after the user's key, inside the {:?} the user \
+                         needs to be idle: {}",
+                        returned.duration_since(typed_at),
+                        IDLE_THRESHOLD,
+                        response.raw
+                    );
+                    typed_at
+                })
+                .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            for raise in &raises {
+                assert!(
+                    raise.began + slack >= typed_at + IDLE_THRESHOLD,
+                    "the window rose over the user {:?} after their key press, inside the \
+                     {IDLE_THRESHOLD:?} idle threshold",
+                    raise.began.duration_since(typed_at)
+                );
+            }
+            Observation::delivered_with_fixture_state(passed)
+        },
+    );
+}
+
+/// The user-activity guard, busy case: the user keeps typing for longer than
+/// the driver waits. Nothing may rise over their window while they type. The
+/// installed daemon serializes physical input calls, so here the press queues
+/// behind the typing call and reaches the guard once the user has stopped; the
+/// two outcomes are then a press that is deferred until the user has been idle
+/// and succeeds, or the exact retryable `user_busy`, and both are checked. The
+/// `user_busy` result itself is owned by the `user_activity` unit tests and the
+/// no-model gesture control (it cannot be produced here without a user who
+/// types without holding the daemon's input lane).
+#[test]
+#[ignore]
+fn harness_swiftui_menu_button_never_rises_while_the_user_types() {
+    run_case(
+        user_activity_case("menu_open_while_typing"),
+        |pid, wid, driver| {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
+            let target = TargetWindow {
+                pid,
+                native_id: wid,
+            };
+            let slack = Duration::from_millis(30);
+            // Longer than the press can wait (the bound) plus the idle threshold, with room
+            // for the typing to start late.
+            let typing_for = WAIT_BOUND + IDLE_THRESHOLD + Duration::from_secs(5);
+            let (last_key, passed, raises) =
+                run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, _user| {
+                    let token = menu_create_token(driver, pid, wid);
+                    let typing = Arc::new(AtomicBool::new(false));
+                    let last_key = Arc::new(Mutex::new(std::time::Instant::now()));
+                    // One desktop-scope type_text with a paced key every 200 ms
+                    // (its maximum delay) for longer than the driver waits: a
+                    // user typing steadily, with no gap near the idle threshold.
+                    let text = "x".repeat((typing_for.as_millis() / 200) as usize);
+                    let mut keyboard = driver
+                        .spawn_peer_unrecorded()
+                        .expect("start the typist's daemon proxy");
+                    let typist = {
+                        let (typing, last_key) = (Arc::clone(&typing), Arc::clone(&last_key));
+                        std::thread::spawn(move || {
+                            typing.store(true, Ordering::Release);
+                            let typed = keyboard.call(
+                                "type_text",
+                                serde_json::json!({
+                                    "scope": "desktop",
+                                    "text": text,
+                                    "delay_ms": 200
+                                }),
+                            );
+                            assert!(
+                                !typed.is_error(),
+                                "the user's typing failed: {}",
+                                typed.text()
+                            );
+                            *last_key.lock().unwrap() = last_hid_key_at()
+                                .expect("typing did not reach the HID system state");
+                        })
+                    };
+                    while !typing.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    // The typing starts after the proxy call's own latency: wait
+                    // until the HID system state shows keys arriving, so the
+                    // press is made against a user who is already typing. (A
+                    // press made before the first key finds an idle user and
+                    // goes ahead, as it should.)
+                    let waiting_since = std::time::Instant::now();
+                    while !last_hid_key_at()
+                        .is_some_and(|last| last.elapsed() < Duration::from_millis(300))
+                    {
+                        assert!(
+                            waiting_since.elapsed() < Duration::from_secs(10),
+                            "the simulated user's typing never reached the HID system state"
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let asked = std::time::Instant::now();
+                    let first = press_menu_button(driver, pid, wid, &token, true);
+                    let answered = asked.elapsed();
+                    if first.is_error() {
+                        let data = first.structured();
+                        assert_eq!(data["code"], "user_busy", "{}", first.raw);
+                        assert_eq!(data["retryable"], true, "{}", first.raw);
+                        assert!(
+                            !snapshot_elements(driver, pid, wid)
+                                .tree_text()
+                                .contains("New Item"),
+                            "a user_busy press opened the menu anyway: {}",
+                            first.raw
+                        );
+                        typist.join().expect("typist thread");
+                        // The user has stopped; the same press now goes through.
+                        std::thread::sleep(IDLE_THRESHOLD + Duration::from_millis(100));
+                        let retry = press_menu_button(driver, pid, wid, &token, true);
+                        assert_menu_opened(driver, pid, wid, &retry);
+                    } else {
+                        eprintln!(
+                            "[testkit] the press returned after {answered:?}, {:?} after the last key",
+                            last_hid_key_at().map(|at| at.elapsed())
+                        );
+                        assert_menu_opened(driver, pid, wid, &first);
+                        typist.join().expect("typist thread");
+                    }
+                    let last = *last_key.lock().unwrap();
+                    last
+                })
+                .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            // Nothing rose while the user was typing: every raise began after
+            // their last key press plus the idle threshold.
+            for raise in &raises {
+                assert!(
+                    raise.began + slack >= last_key + IDLE_THRESHOLD,
+                    "the window rose over the user while they were still typing (last key \
+                     {:?} before the raise)",
+                    raise.began.duration_since(last_key)
+                );
+            }
+            Observation::delivered_with_fixture_state(passed)
+        },
+    );
 }
 
 /// Popover activation: click the trigger and verify fixture-owned state changes.

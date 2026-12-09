@@ -11,8 +11,18 @@
 //! open one is refused with `background_unavailable` and nothing is sent.
 //! `set_value` first tries to choose a popup's item by typing its title into
 //! the closed popup (type-select), which opens no menu.
+//!
+//! A SwiftUI `Menu` (`AXMenuButton`) has no such route: its items exist only
+//! in the open menu, so refusing it would leave the agent unable to use it.
+//! Pressing it opens the menu, and the raise lasts the same frame or two
+//! before the key-focus guard puts the user's window back. That is allowed
+//! only when it cannot interrupt the user: [`defer_menu_button`] first waits,
+//! for a bounded time, until the user has stopped using the mouse and
+//! keyboard (`cua_driver_core::user_activity`), and returns the retryable
+//! `user_busy` result if they have not.
 
 use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::user_activity;
 
 use crate::ax::bindings::{copy_action_names, copy_string_attr, AXUIElementRef};
 
@@ -28,9 +38,6 @@ pub(super) enum Menu {
     Popup,
     /// A click or key that opens the popup's menu; `set_value` is the route.
     PopupOpen,
-    /// A press on a menu button (a SwiftUI `Menu`), which has no `set_value`
-    /// route: its items are chosen through the open menu.
-    Button,
     Context,
 }
 
@@ -70,13 +77,6 @@ pub(super) fn refusal(
              never opens the menu, and says when the item can't be chosen. If the user agrees \
              to this window coming forward, call bring_to_front for it first.",
         ),
-        Menu::Button => (
-            POPUP_MENU_WOULD_RAISE,
-            "opens its menu",
-            "Use the same command from the app's menu bar (invoke_menu) or its keyboard \
-             shortcut instead. If the user agrees to this window coming forward, call \
-             bring_to_front for it first, then press the button again.",
-        ),
         Menu::Context => (
             CONTEXT_MENU_WOULD_RAISE,
             "opens a context menu",
@@ -110,6 +110,37 @@ pub(super) fn refusal(
     )
 }
 
+/// A background press or show-menu on a menu button whose window another
+/// app covers. Blocks (call it from a blocking thread) until the user has been
+/// idle for [`user_activity::IDLE_THRESHOLD`], for at most
+/// [`user_activity::WAIT_BOUND`]. `None`: go ahead (the menu raises nothing, or
+/// the user is idle). `Some`: the user stayed busy, so nothing is sent and the
+/// caller returns this `user_busy` result.
+fn defer_menu_button(
+    pid: i32,
+    window_id: u32,
+    element_index: Option<usize>,
+    element: AXUIElementRef,
+) -> Option<ToolResult> {
+    if super::set_value::popup_menu_is_open(element)
+        || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+    {
+        return None;
+    }
+    let policy = user_activity::Policy::DEFAULT;
+    match user_activity::wait_until_idle(&policy, crate::focus_arbiter::user_activity) {
+        user_activity::Outcome::Idle { .. } => None,
+        user_activity::Outcome::Busy { waited } => Some(user_activity::busy_result(
+            &format!(
+                "pressing {}",
+                describe(element_index, "AXMenuButton", &label(element))
+            ),
+            waited,
+            &policy,
+        )),
+    }
+}
+
 /// `[3] AXButton "Copy"`, or `the AXButton "Copy" at that point` without an
 /// index.
 pub(super) fn describe(element_index: Option<usize>, role: &str, label: &str) -> String {
@@ -130,6 +161,9 @@ pub(super) fn background_menu_refusal(
     element: AXUIElementRef,
     context: bool,
 ) -> Option<ToolResult> {
+    if unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXMenuButton") {
+        return defer_menu_button(pid, window_id, element_index, element);
+    }
     if let Some(refusal) =
         super::set_value::background_popup_open_refusal(pid, window_id, element_index, element)
     {
@@ -225,25 +259,6 @@ mod tests {
         let data = refused.structured_content.expect("structured");
         assert_eq!(data["reason"], CONTEXT_MENU_WOULD_RAISE);
         assert!(data.get("current_value").is_none());
-    }
-
-    #[test]
-    fn a_refused_menu_button_does_not_point_at_set_value() {
-        let refused = refusal(
-            7,
-            42,
-            &describe(Some(2), "AXMenuButton", "Create"),
-            Menu::Button,
-            "clicking",
-            None,
-        );
-        let message = text(&refused);
-        assert!(message.contains("[2] AXMenuButton \"Create\""), "{message}");
-        assert!(!message.contains("set_value"), "{message}");
-        assert!(message.contains("bring_to_front"), "{message}");
-        let data = refused.structured_content.expect("structured");
-        assert_eq!(data["code"], "background_unavailable");
-        assert_eq!(data["reason"], POPUP_MENU_WOULD_RAISE);
     }
 
     #[test]

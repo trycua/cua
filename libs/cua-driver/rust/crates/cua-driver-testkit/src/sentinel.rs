@@ -418,6 +418,52 @@ impl ForegroundSentinel {
         self.observe_target(self.target, false, NativeObserver::new(), action)
     }
 
+    /// Like [`Self::observe_background`] for an action whose raise of the
+    /// target is allowed for at most `raise_allowance` (see
+    /// [`DesktopObserver::with_raise_allowance`]); a raise that lasts longer,
+    /// or is never put back, still fails the z-order oracle.
+    pub fn observe_background_allowing_raise<R>(
+        &self,
+        target: TargetWindow,
+        raise_allowance: Duration,
+        action: impl FnOnce() -> R,
+    ) -> Result<(R, Vec<OracleKind>), String> {
+        self.observe_target_with(
+            target,
+            true,
+            NativeObserver::new(),
+            Observe {
+                raise_allowance,
+                sentinel_input: true,
+            },
+            action,
+        )
+        .map(|(result, passed, _)| (result, passed))
+    }
+
+    /// Observe a background action while the test itself plays the user and
+    /// sends input to the foreground window. Only the native desktop is
+    /// judged (focus and z-order); the sentinel's input journal is not, since
+    /// the input it saw is the test's. Returns every stretch during which the
+    /// target sat above the foreground window, so the test can check when.
+    pub fn observe_background_while_user_active<R>(
+        &self,
+        target: TargetWindow,
+        raise_allowance: Duration,
+        action: impl FnOnce() -> R,
+    ) -> Result<(R, Vec<OracleKind>, Vec<crate::observer::TransientRaise>), String> {
+        self.observe_target_with(
+            target,
+            true,
+            NativeObserver::new(),
+            Observe {
+                raise_allowance,
+                sentinel_input: false,
+            },
+            action,
+        )
+    }
+
     fn observe_target<R>(
         &self,
         target: TargetWindow,
@@ -425,9 +471,31 @@ impl ForegroundSentinel {
         backend: impl crate::observer::ObserverBackend,
         action: impl FnOnce() -> R,
     ) -> Result<(R, Vec<OracleKind>), String> {
+        self.observe_target_with(
+            target,
+            require_occluded_target,
+            backend,
+            Observe {
+                raise_allowance: Duration::ZERO,
+                sentinel_input: true,
+            },
+            action,
+        )
+        .map(|(result, passed, _)| (result, passed))
+    }
+
+    fn observe_target_with<R>(
+        &self,
+        target: TargetWindow,
+        require_occluded_target: bool,
+        backend: impl crate::observer::ObserverBackend,
+        options: Observe,
+        action: impl FnOnce() -> R,
+    ) -> Result<(R, Vec<OracleKind>, Vec<crate::observer::TransientRaise>), String> {
         let mut native_evidence = String::new();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut observer = DesktopObserver::new(backend, target);
+            let mut observer =
+                DesktopObserver::new(backend, target).with_raise_allowance(options.raise_allowance);
             let before = observer.snapshot().map_err(|error| error.to_string())?;
             native_evidence = format!("{before:#?}");
             if require_occluded_target
@@ -460,13 +528,15 @@ impl ForegroundSentinel {
 
             let mut passed = delta.passed().to_vec();
             let mut violations = delta.violations().to_vec();
-            let (sentinel_passed, sentinel_violations) = self.observe();
-            passed.extend(sentinel_passed);
-            violations.extend(sentinel_violations);
+            if options.sentinel_input {
+                let (sentinel_passed, sentinel_violations) = self.observe();
+                passed.extend(sentinel_passed);
+                violations.extend(sentinel_violations);
+            }
             passed.sort();
             passed.dedup();
             if violations.is_empty() {
-                Ok((result, passed))
+                Ok((result, passed, delta.journal.transient_raises.clone()))
             } else {
                 Err(violations.join("; "))
             }
@@ -488,6 +558,14 @@ impl ForegroundSentinel {
             Err(payload) => std::panic::resume_unwind(payload),
         }
     }
+}
+
+/// How one observed background action is judged.
+#[derive(Clone, Copy)]
+struct Observe {
+    raise_allowance: Duration,
+    /// Also fail on input that reached the sentinel.
+    sentinel_input: bool,
 }
 
 /// Longest the sentinel launch waits for its accessibility tree to be readable.
@@ -1362,6 +1440,77 @@ pub fn run_with_background_oracles<D: Driver + BehaviorRecording, R>(
     driver.start_behavior_recording();
     sentinel.prepare_background_observation(driver, target)?;
     sentinel.observe_background(target, || action(driver))
+}
+
+/// [`run_with_background_oracles`] for an action that may raise the target for
+/// at most `raise_allowance` (a single frame, put back by the key-focus guard).
+pub fn run_with_background_oracles_allowing_raise<D: Driver + BehaviorRecording, R>(
+    driver: &mut D,
+    target: TargetWindow,
+    raise_allowance: Duration,
+    action: impl FnOnce(&mut D) -> R,
+) -> Result<(R, Vec<OracleKind>), String> {
+    let sentinel = ForegroundSentinel::launch(driver);
+    sentinel.assert_background_posture(target)?;
+    driver.start_behavior_recording();
+    sentinel.prepare_background_observation(driver, target)?;
+    sentinel.observe_background_allowing_raise(target, raise_allowance, || action(driver))
+}
+
+/// [`run_with_background_oracles`] for a test that plays the user: the action
+/// sends real input to the foreground window, so the sentinel's input journal
+/// is not judged. `action` gets the sentinel's window as well. Returns the
+/// stretches during which the target sat above the foreground window.
+pub fn run_with_user_activity<D: Driver + BehaviorRecording, R>(
+    driver: &mut D,
+    target: TargetWindow,
+    raise_allowance: Duration,
+    action: impl FnOnce(&mut D, TargetWindow) -> R,
+) -> Result<(R, Vec<OracleKind>, Vec<crate::observer::TransientRaise>), String> {
+    let sentinel = ForegroundSentinel::launch(driver);
+    sentinel.assert_background_posture(target)?;
+    driver.start_behavior_recording();
+    sentinel.prepare_background_observation(driver, target)?;
+    let foreground = sentinel.target;
+    sentinel.observe_background_while_user_active(target, raise_allowance, || {
+        action(driver, foreground)
+    })
+}
+
+/// When the user's hardware last sent a button, key, modifier or scroll event,
+/// read from the HID system state (the reading needs no permission). Events
+/// posted straight to a process never enter it; events at the HID tap, such as
+/// the installed driver's desktop-scope input, do. `None` when the OS reports
+/// none. Lets a test that plays the user know exactly when its input happened,
+/// instead of bounding it by the latency of the call that sent it.
+#[cfg(target_os = "macos")]
+pub fn last_hid_input_at() -> Option<Instant> {
+    last_hid_event_at(&[1u32, 2, 3, 4, 6, 7, 10, 11, 12, 22, 25, 26, 27])
+}
+
+/// Like [`last_hid_input_at`], but only for key down and key up events: the
+/// moment the simulated user last typed, not the last time anything touched the
+/// mouse or a modifier.
+#[cfg(target_os = "macos")]
+pub fn last_hid_key_at() -> Option<Instant> {
+    last_hid_event_at(&[10u32, 11])
+}
+
+#[cfg(target_os = "macos")]
+fn last_hid_event_at(kinds: &[u32]) -> Option<Instant> {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    }
+    const HID_SYSTEM_STATE: i32 = 1;
+    let now = Instant::now();
+    kinds
+        .iter()
+        .copied()
+        .map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, kind) })
+        .filter(|since| since.is_finite() && *since >= 0.0 && *since < 3600.0)
+        .min_by(f64::total_cmp)
+        .and_then(|since| now.checked_sub(Duration::from_secs_f64(since)))
 }
 
 struct ElectronFixture {

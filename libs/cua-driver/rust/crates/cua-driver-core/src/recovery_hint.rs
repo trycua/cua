@@ -625,6 +625,16 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["user_busy"],
+        build: |_| {
+            RecoveryHint::new(
+                "Nothing was sent: the user was typing or dragging, and this action would flash a window \
+                 over theirs. Retry the same action in a few seconds; do other work meanwhile. Not a failure \
+                 of the target.",
+            )
+        },
+    },
+    Rule {
         codes: &["desktop_coordinate_scope_required"],
         build: |_| {
             RecoveryHint::new(

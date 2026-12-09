@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.74.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.4...cua-driver-rs-v0.74.5) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** accept Brave's setup page on Linux and run Brave in the standalone browser E2E ([#9342](https://github.com/trycua/cua/issues/9342)) ([956891d](https://github.com/trycua/cua/commit/956891d6c8b976e7bed6c5402c01c0d5dc3a93e5))
+
 ## [0.74.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.3...cua-driver-rs-v0.74.4) (2026-12-09)
 
 

@@ -371,19 +371,15 @@ impl Tool for HotkeyTool {
         //
         // Routing:
         //   - No modifiers → PostMessage (no accelerator concern).
-        //   - Modifiers + Chromium-family target → PostMessage. Chromium
-        //     processes accelerators in `Browser::HandleKeyboardEvent`,
-        //     which reads modifier state from the WM_KEYDOWN LPARAM
-        //     directly (not via GetKeyState). Every Chromium browser
-        //     (Chrome/Edge/Brave/Arc/Vivaldi) AND every Electron app
-        //     (Slack/VS Code/Discord/Teams/Notion) detects as Chromium
-        //     via `is_chromium_target_window` and gets the no-foreground
-        //     path.
-        //   - Modifiers + non-Chromium Win32 → SendInput (the
+        //   - Modifiers + delivery_mode:"background" → background_unavailable
+        //     unless the target is proven to honour posted modifiers (see
+        //     `would_be_silently_dropped`); a posted chord otherwise lands as
+        //     its bare key (#7711).
+        //   - delivery_mode:"foreground" → SendInput (the
         //     TranslateAccelerator path). The foreground swap stays.
         let has_modifiers = !mods.is_empty();
         // delivery_mode:"background" — refuse if PostMessage of the key combo
-        // would be silently dropped on this target (Chromium with modifiers).
+        // would be silently dropped on this target.
         let event_kind = if has_modifiers {
             EventKind::KeyCombo
         } else {

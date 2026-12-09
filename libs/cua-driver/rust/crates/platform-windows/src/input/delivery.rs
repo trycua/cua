@@ -80,7 +80,8 @@ pub fn delivery_mode_schema() -> Value {
         "Input delivery mode. 'background' (default) never swaps foreground: \
          it routes through UIA Invoke / PostMessage and the window is never \
          raised. For targets whose input stack silently drops posted events \
-         (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators) \
+         (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators, \
+         modifier chords such as Ctrl+Z on classic Win32 controls) \
          the tool returns a structured background_unavailable error rather than \
          fronting. 'foreground' is the explicit escalation: a brief \
          SetForegroundWindow swap + SendInput, restoring the prior foreground \
@@ -154,7 +155,9 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // flag mouse clicks broadly. Canvas-style drag works in practice;
         // caller can still opt to retry with delivery_mode:"background" on the
         // drag path if the click error wasn't actually load-bearing.
-        return matches!(kind, MouseClick);
+        // GDK reads modifier state from the thread keyboard state, so a posted
+        // chord arrives without its modifiers like any other Win32 target.
+        return matches!(kind, MouseClick) || posted_modifiers_are_ignored(kind);
     }
     if is_vcl_target_window(hwnd) {
         // VCL (LibreOffice / OpenOffice family) routes accelerator keys
@@ -169,7 +172,19 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // of pretending to succeed.
         return matches!(kind, Keystroke | KeyCombo);
     }
-    false
+    // Every other Win32 target (classic Edit / RichEdit, dialogs, Notepad,
+    // WinForms, Qt, ...) reads modifiers through GetKeyState or
+    // TranslateAccelerator. A posted WM_KEYDOWN(VK_CONTROL) does not update
+    // that state, so Ctrl+Z arrives as a bare `z` and is typed into the
+    // document while PostMessage reports success (#7711).
+    posted_modifiers_are_ignored(kind)
+}
+
+/// A posted modifier key never reaches `GetKeyState`, so a background chord
+/// lands as its bare key on any target not proven to read modifiers from the
+/// message itself. Refuse it rather than type the wrong key.
+fn posted_modifiers_are_ignored(kind: EventKind) -> bool {
+    matches!(kind, EventKind::KeyCombo)
 }
 
 fn wpf_drops_event(kind: EventKind, target_is_foreground: bool) -> bool {

@@ -45,7 +45,7 @@ RETRYABLE_LANES=(
   swiftui-harness_swiftui_popover_foreground
   swiftui-harness_swiftui_menu_button_background
   swiftui-harness_swiftui_menu_button_waits_for_the_user_to_go_idle
-  swiftui-harness_swiftui_menu_button_returns_user_busy_while_the_user_types
+  swiftui-harness_swiftui_menu_button_never_rises_while_the_user_types
   swiftui-harness_swiftui_form_toggle_label
   swiftui-harness_swiftui_verify_state
 )

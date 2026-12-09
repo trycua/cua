@@ -305,29 +305,20 @@ pub fn hotkey(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     press_key(pid, key, modifiers)
 }
 
-/// Send a key combination to `pid` WITHOUT the auth-message envelope.
+/// Press and release a key or chord to `pid` WITHOUT the auth-message envelope.
 ///
-/// Required for NSMenu key equivalents: with the envelope, SLEventPostToPid
-/// forks onto a direct-mach path that bypasses IOHIDPostEvent — NSMenu never
-/// sees those events. Without the envelope the path goes through IOHIDPostEvent
-/// so NSApplication.sendEvent: dispatches NSMenu key equivalents.
-pub fn hotkey_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
-    let key_code = target_key_code(pid, key, modifiers)?;
-    let flags = modifier_flags(modifiers);
-    post_key_no_auth(pid, key_code, true, flags)?;
-    key_gap_sleep();
-    post_key_no_auth(pid, key_code, false, flags)?;
-    Ok(())
-}
-
-/// Press and release a single key to `pid` WITHOUT the auth-message envelope.
-/// Works for single keys as well as combinations (same as hotkey_no_auth for single key).
+/// Without the envelope SLEventPostToPid goes through IOHIDPostEvent, so
+/// NSApplication.sendEvent: dispatches NSMenu key equivalents; with it the
+/// events take a direct-mach path that NSMenu never sees.
+///
+/// The events are PID-routed like the background path, so the key-up drops
+/// Command the same way: see [`pid_key_press`].
 pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     let key_code = target_key_code(pid, key, modifiers)?;
-    let flags = modifier_flags(modifiers);
-    post_key_no_auth(pid, key_code, true, flags)?;
+    let [down, up] = pid_key_press(key_code, modifier_flags(modifiers));
+    post_key_no_auth(pid, down.0, down.1, down.2)?;
     key_gap_sleep();
-    post_key_no_auth(pid, key_code, false, flags)?;
+    post_key_no_auth(pid, up.0, up.1, up.2)?;
     Ok(())
 }
 
@@ -1517,6 +1508,10 @@ mod tests {
         );
     }
 
+    /// The foreground rung. A Mac Catalyst app repeats a key command while
+    /// UIKit believes its chord is held, so the base key goes up and then
+    /// every modifier in reverse order, and the last transition carries no
+    /// flags (#7758).
     #[test]
     fn bare_command_chord_orders_modifier_base_and_reverse_release() {
         let command = (55, CGEventFlags::CGEventFlagCommand);
@@ -1526,6 +1521,19 @@ mod tests {
                 (55, true, CGEventFlags::CGEventFlagCommand),
                 (9, true, CGEventFlags::CGEventFlagCommand),
                 (9, false, CGEventFlags::CGEventFlagCommand),
+                (55, false, CGEventFlags::CGEventFlagNull),
+            ]
+        );
+        let shift = (56, CGEventFlags::CGEventFlagShift);
+        let chord = modifier_flags(&["cmd", "shift"]);
+        assert_eq!(
+            bare_chord_transitions(33, &[command, shift]),
+            vec![
+                (55, true, CGEventFlags::CGEventFlagCommand),
+                (56, true, chord),
+                (33, true, chord),
+                (33, false, chord),
+                (56, false, CGEventFlags::CGEventFlagCommand),
                 (55, false, CGEventFlags::CGEventFlagNull),
             ]
         );

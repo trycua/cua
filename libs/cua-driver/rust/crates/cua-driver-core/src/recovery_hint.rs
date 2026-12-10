@@ -767,8 +767,9 @@ static RULES: &[Rule] = &[
         codes: &["browser_binding_stale"],
         build: |c| {
             RecoveryHint::new(
-                "The browser window or process changed since you bound it. Bind again with \
-                 get_browser_state (pid and window_id from list_windows) and use the new target_id and tab_id.",
+                "The binding is not live in this session: the driver may have restarted, or the \
+                 window may have changed. Bind again with get_browser_state (pid and window_id \
+                 from list_windows) and use the new target_id and tab_id.",
             )
             .call(c.bind_page())
         },

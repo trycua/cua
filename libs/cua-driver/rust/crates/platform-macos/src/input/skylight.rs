@@ -88,8 +88,20 @@ impl KeyFocus {
     /// `target` is key with nothing left to prime. A focused window without
     /// any focused element is a LibreOffice that has never been active: it
     /// drops every key until the window is primed (CUA-1767).
+    ///
+    /// An attached modal sheet (`own != root`, such as a remote XPC
+    /// `NSOpenPanel` / Go-to-Folder sheet) is already active and owns keyboard
+    /// focus for its parent window even when its cross-process focused element
+    /// exposes no `AXWindow` (`element_window == None`). Priming it would post
+    /// synthetic `0x0d` focus/defocus records between the sheet and its parent
+    /// window — and `WindowKeyScope::drop` would then defocus the parent window,
+    /// leaving Electron/VS Code stuck in a blurred state with window-scoped
+    /// menus permanently disabled until app reactivation.
     fn settled_on(self, target: u32) -> bool {
-        self.routes_to(target) && self.element_window.is_some()
+        let attached_sheet = self
+            .window
+            .is_some_and(|window| window.own != window.root && window.is(target));
+        self.routes_to(target) && (self.element_window.is_some() || attached_sheet)
     }
 }
 
@@ -2138,6 +2150,28 @@ mod key_prime_tests {
         for focused in [at(Some(9), Some(9)), at(None, None), at(Some(9), Some(7))] {
             let r = prime_exact_window_key(7, || focused, || true, || true);
             assert!(r.unwrap_err().contains("no keys were sent"));
+        }
+    }
+
+    /// A remote XPC modal sheet (`NSOpenPanel` / Go-to-Folder) attached to
+    /// `target` can report `element_window: None` while legitimately holding
+    /// keyboard focus for `target`. It must stay `AlreadyKey` so neither
+    /// entry nor `WindowKeyScope::drop` posts `0x0d` focus/defocus records to
+    /// the parent window.
+    #[test]
+    fn attached_sheet_with_unreadable_element_window_is_already_key() {
+        let sheet_focus = KeyFocus {
+            window: Some(AxWindowId { own: 55, root: 46 }),
+            element_window: None,
+        };
+        for target in [46, 55] {
+            let r = prime_exact_window_key(
+                target,
+                || sheet_focus,
+                || panic!("attached sheet must not post key records"),
+                || panic!("attached sheet must not rewrite AXFocusedWindow"),
+            );
+            assert_eq!(r, Ok(KeyPrime::AlreadyKey));
         }
     }
 }

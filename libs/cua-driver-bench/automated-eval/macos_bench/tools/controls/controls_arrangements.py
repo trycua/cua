@@ -187,6 +187,14 @@ ARRANGEMENTS: dict[str, Arr] = {
             state="occlude",
         ),
         Arr(
+            "A5-stage",
+            "Stage Manager on (`defaults write com.apple.WindowManager GloballyEnabled -bool true`, restart the Dock first); "
+            "the target is collapsed into the strip on display 2 by a second window that takes the stage",
+            display=["--side", "right"],
+            target="d2",
+            state="occlude",
+        ),
+        Arr(
             "A7-offscreen",
             "target moved off every display (x = +6000)",
             display=["--side", "right"],

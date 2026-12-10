@@ -2742,7 +2742,7 @@ impl ToolRegistry {
         if has_adapter(crate::security_prompt::ADAPTER_ID) {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
-        crate::tool_activity::note_tool_activity();
+        crate::tool_activity::note_tool_activity(resolved_name);
         let invoke = tool.invoke(args.clone());
         let mut result =
             crate::recording::scope_dispatch_click_capture(pending_turn.as_ref(), async {

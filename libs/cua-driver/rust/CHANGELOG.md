@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.74.8](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.7...cua-driver-rs-v0.74.8) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** give the macOS app icon transparent corners ([#9360](https://github.com/trycua/cua/issues/9360)) ([b708cf1](https://github.com/trycua/cua/commit/b708cf11e72d9222d00b795e7fb1965790e613c6))
+* **cua-driver:** reject invalid delegated CLI arguments ([#9362](https://github.com/trycua/cua/issues/9362)) ([528177e](https://github.com/trycua/cua/commit/528177e4d61238f3b0a6df21c9dc5c2c961f10c2))
+
 ## [0.74.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.6...cua-driver-rs-v0.74.7) (2026-12-10)
 
 

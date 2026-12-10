@@ -310,6 +310,110 @@ pub fn correlate_with_native_windows(
     }
 }
 
+/// Why a native window and its bound CDP window no longer correlate, so a
+/// refusal can name the cause and what fixes it instead of one generic line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorrelationLoss {
+    /// Stable machine-readable cause, reported as `detail.cause`.
+    pub cause: &'static str,
+    /// What the caller can do about it.
+    pub hint: &'static str,
+}
+
+/// The native window is a thumbnail: both sides are smaller than the
+/// browser's own frame for it, as in the macOS Stage Manager strip.
+pub const LOSS_NATIVE_WINDOW_THUMBNAIL: &str = "native_window_thumbnail";
+/// The native frame equals another browser window's frame, not the bound one.
+pub const LOSS_FRAME_SHARED: &str = "frame_shared_with_another_window";
+/// Several browser windows share the native frame and the titles cannot pick one.
+pub const LOSS_FRAMES_SHARED: &str = "windows_share_frame";
+/// The native frame differs from the bound browser window's frame.
+pub const LOSS_FRAME_MOVED: &str = "native_frame_differs";
+/// The platform cannot attest the native window's geometry.
+pub const LOSS_NATIVE_GEOMETRY_INEXACT: &str = "native_geometry_inexact";
+/// The browser no longer reports bounds for the bound window.
+pub const LOSS_CDP_BOUNDS_UNAVAILABLE: &str = "cdp_bounds_unavailable";
+
+const THUMBNAIL_HINT: &str = "the native window is shown smaller than the browser's own frame \
+     for it, as when the macOS Stage Manager moves it into its strip; bring the window back \
+     to the stage (or restore it to full size), then retry";
+
+/// Whether `native` is smaller than `cdp` on both sides by more than
+/// `tolerance`: a thumbnail of the window rather than the window itself.
+fn is_thumbnail_of(native: &Rect, cdp: &Rect, tolerance: f64) -> bool {
+    native.width + tolerance < cdp.width && native.height + tolerance < cdp.height
+}
+
+/// Classify why a bound window lost its geometric correlation. `bound` is the
+/// browser's current frame for the bound CDP window; `candidates` are every
+/// live page target, used to tell a frame shared with another window apart
+/// from a moved or shrunk one.
+pub fn diagnose_correlation_loss(
+    native: &NativeWindowInfo,
+    bound_window_id: Option<i64>,
+    bound: Option<Rect>,
+    candidates: &[CdpWindowCandidate],
+    tolerance: f64,
+) -> CorrelationLoss {
+    if !native.geometry_exact {
+        return CorrelationLoss {
+            cause: LOSS_NATIVE_GEOMETRY_INEXACT,
+            hint: "the platform cannot attest this window's geometry right now; retry, \
+                   or bind the window again",
+        };
+    }
+    let Some(bound) = bound else {
+        return CorrelationLoss {
+            cause: LOSS_CDP_BOUNDS_UNAVAILABLE,
+            hint: "the browser no longer reports this window's bounds; bind the window again",
+        };
+    };
+    if is_thumbnail_of(&native.bounds, &bound, tolerance) {
+        return CorrelationLoss {
+            cause: LOSS_NATIVE_WINDOW_THUMBNAIL,
+            hint: THUMBNAIL_HINT,
+        };
+    }
+    let shared = candidates.iter().any(|candidate| {
+        candidate.cdp_window_id != bound_window_id
+            && candidate
+                .bounds
+                .is_some_and(|bounds| bounds.approx_eq(&native.bounds, tolerance))
+    });
+    if shared {
+        return CorrelationLoss {
+            cause: LOSS_FRAME_SHARED,
+            hint: "another browser window now has this window's frame; move or resize one \
+                   of them so each has its own frame, or close the extra window, then bind again",
+        };
+    }
+    CorrelationLoss {
+        cause: LOSS_FRAME_MOVED,
+        hint: "the window was moved or resized and the browser's own frame for it no longer \
+               matches; retry once it settles, or bind the window again",
+    }
+}
+
+/// Classify a bind that found no correlating CDP window: a native thumbnail
+/// smaller than every browser window is the Stage Manager strip case.
+pub fn diagnose_unbound_window(
+    native: &NativeWindowInfo,
+    candidates: &[CdpWindowCandidate],
+    tolerance: f64,
+) -> Option<CorrelationLoss> {
+    let mut bounds = candidates
+        .iter()
+        .filter_map(|candidate| candidate.bounds)
+        .peekable();
+    bounds.peek()?;
+    (native.geometry_exact
+        && bounds.all(|bounds| is_thumbnail_of(&native.bounds, &bounds, tolerance)))
+    .then_some(CorrelationLoss {
+        cause: LOSS_NATIVE_WINDOW_THUMBNAIL,
+        hint: THUMBNAIL_HINT,
+    })
+}
+
 /// A complete bipartite matching, optionally excluding one native/CDP edge.
 /// Augmenting paths avoid enumerating the permutations of same-sized windows.
 fn window_matching(edges: &[Vec<usize>], excluded: Option<(usize, usize)>) -> Option<Vec<usize>> {
@@ -804,5 +908,65 @@ mod tests {
                 correlate(&a, &inconsistent, 4.0)
             );
         }
+    }
+
+    #[test]
+    fn correlation_loss_names_a_stage_manager_thumbnail() {
+        // Stage Manager shrinks the native window into its strip while the
+        // browser keeps reporting its full frame (trycua/cua#8714).
+        let thumb = native("Docs - Chrome", Rect::new(-262.0, 300.0, 190.0, 157.0));
+        let full = Rect::new(0.0, 25.0, 1200.0, 800.0);
+        let candidates = [cand("A", "Docs", full)];
+        let loss = diagnose_correlation_loss(&thumb, Some(1), Some(full), &candidates, 4.0);
+        assert_eq!(loss.cause, LOSS_NATIVE_WINDOW_THUMBNAIL);
+        assert!(loss.hint.contains("Stage Manager"), "{}", loss.hint);
+        assert_eq!(
+            diagnose_unbound_window(&thumb, &candidates, 4.0).map(|loss| loss.cause),
+            Some(LOSS_NATIVE_WINDOW_THUMBNAIL)
+        );
+    }
+
+    #[test]
+    fn correlation_loss_names_a_frame_shared_with_another_window() {
+        let frame = Rect::new(0.0, 25.0, 1200.0, 800.0);
+        let window = native("Docs - Chrome", frame);
+        let mut other = cand("B", "Mail", frame);
+        other.cdp_window_id = Some(2);
+        let candidates = [
+            cand("A", "Docs", Rect::new(40.0, 65.0, 1200.0, 800.0)),
+            other,
+        ];
+        let loss = diagnose_correlation_loss(
+            &window,
+            Some(1),
+            Some(Rect::new(40.0, 65.0, 1200.0, 800.0)),
+            &candidates,
+            4.0,
+        );
+        assert_eq!(loss.cause, LOSS_FRAME_SHARED);
+    }
+
+    #[test]
+    fn correlation_loss_separates_a_moved_window_and_missing_evidence() {
+        let window = native("Docs - Chrome", Rect::new(100.0, 100.0, 1200.0, 800.0));
+        let bound = Rect::new(0.0, 25.0, 1200.0, 800.0);
+        let candidates = [cand("A", "Docs", bound)];
+        assert_eq!(
+            diagnose_correlation_loss(&window, Some(1), Some(bound), &candidates, 4.0).cause,
+            LOSS_FRAME_MOVED
+        );
+        // A moved full-size window is not a thumbnail.
+        assert_eq!(diagnose_unbound_window(&window, &candidates, 4.0), None);
+        assert_eq!(
+            diagnose_correlation_loss(&window, Some(1), None, &candidates, 4.0).cause,
+            LOSS_CDP_BOUNDS_UNAVAILABLE
+        );
+        let mut inexact = window.clone();
+        inexact.geometry_exact = false;
+        assert_eq!(
+            diagnose_correlation_loss(&inexact, Some(1), Some(bound), &candidates, 4.0).cause,
+            LOSS_NATIVE_GEOMETRY_INEXACT
+        );
+        assert_eq!(diagnose_unbound_window(&inexact, &candidates, 4.0), None);
     }
 }

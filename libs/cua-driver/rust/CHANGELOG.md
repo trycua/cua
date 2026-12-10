@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.75.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.10...cua-driver-rs-v0.75.0) (2026-12-10)
+
+
+### Features
+
+* **cua-driver:** dock the macOS permission guide under System Settings ([#9393](https://github.com/trycua/cua/issues/9393)) ([de250c5](https://github.com/trycua/cua/commit/de250c5a246ef3f92d1971db31a0ad25bdbd66e1))
+
+
+### Bug Fixes
+
+* **cua-driver:** report session owner conflicts on start_session ([#9400](https://github.com/trycua/cua/issues/9400)) ([cc2a28d](https://github.com/trycua/cua/commit/cc2a28d096bf4ab8cb3f187dc5d56ddfc9de2e80))
+
 ## [0.74.10](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.9...cua-driver-rs-v0.74.10) (2026-12-10)
 
 

@@ -2028,7 +2028,7 @@ impl Tool for ClickTool {
                 );
                 refusal
                     .content
-                    .push(cua_driver_core::protocol::Content::text(hint));
+                    .push(cua_driver_core::protocol::Content::text(hint.clone()));
                 if let Some(structured) = refusal.structured_content.as_mut() {
                     structured["hint"] = json!(hint);
                     structured["path"] = json!("background_unavailable_pointer");

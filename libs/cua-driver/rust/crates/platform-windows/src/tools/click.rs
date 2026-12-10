@@ -1350,11 +1350,18 @@ mod pixel_click_transport_tests {
                 reason.contains(status),
                 "reason must name the UIA status: {reason}"
             );
+            // The foreground advice is written once, in the `Next:` line the
+            // dispatch seam adds, so the reason carries only the cause.
             assert!(
-                reason.contains("delivery_mode:\"foreground\""),
-                "reason must name the next rung: {reason}"
+                !reason.contains("delivery_mode"),
+                "reason must not repeat the foreground advice: {reason}"
             );
-            let text = match &result.content[0] {
+            let annotated = cua_driver_core::recovery_hint::assert_single_foreground_advice(
+                "click",
+                &serde_json::json!({"pid": 7, "window_id": 3}),
+                result.clone(),
+            );
+            let text = match &annotated.content[0] {
                 Content::Text { text, .. } => text,
                 _ => panic!("expected text content for {outcome:?}"),
             };

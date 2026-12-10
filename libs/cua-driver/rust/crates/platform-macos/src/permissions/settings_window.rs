@@ -14,6 +14,7 @@ use objc2::{class, msg_send};
 use objc2_foundation::NSRect;
 
 use super::dock::{self, Rect, Screen};
+use crate::windows::WindowInfo;
 
 const SETTINGS_BUNDLE_ID: &str = "com.apple.systempreferences";
 /// Smaller windows (sheets, popovers, the drag image) are not the main
@@ -25,17 +26,22 @@ const MIN_SIDE: f64 = 200.0;
 pub fn frame() -> Option<Rect> {
     let primary_height = screens().first()?.frame.height;
     settings_pids().into_iter().find_map(|pid| {
-        crate::windows::pid_on_screen_windows_any_layer(pid)
-            .into_iter()
-            .filter(|w| w.layer == 0 && w.bounds.width >= MIN_SIDE && w.bounds.height >= MIN_SIDE)
-            .min_by_key(|w| w.z_index)
-            .map(|w| {
-                dock::from_window_server(
-                    Rect::new(w.bounds.x, w.bounds.y, w.bounds.width, w.bounds.height),
-                    primary_height,
-                )
-            })
+        frontmost_main(&crate::windows::pid_on_screen_windows_any_layer(pid)).map(|w| {
+            dock::from_window_server(
+                Rect::new(w.bounds.x, w.bounds.y, w.bounds.width, w.bounds.height),
+                primary_height,
+            )
+        })
     })
+}
+
+/// The frontmost main window: layer 0, at least `MIN_SIDE` on each side.
+/// A higher `z_index` is nearer the front.
+fn frontmost_main(windows: &[WindowInfo]) -> Option<&WindowInfo> {
+    windows
+        .iter()
+        .filter(|w| w.layer == 0 && w.bounds.width >= MIN_SIDE && w.bounds.height >= MIN_SIDE)
+        .max_by_key(|w| w.z_index)
 }
 
 /// Every display, the primary (menu bar) one first, as AppKit lists them.
@@ -99,4 +105,43 @@ fn settings_pids() -> Vec<i32> {
         }
     }
     pids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::windows::WindowBounds;
+
+    fn window(window_id: u32, layer: i32, side: f64, z_index: usize) -> WindowInfo {
+        WindowInfo {
+            window_id,
+            pid: 1,
+            app_name: "System Settings".into(),
+            title: String::new(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: side,
+                height: side,
+            },
+            layer,
+            z_index: Some(z_index),
+            is_on_screen: true,
+            current_space_id: None,
+            on_current_space: None,
+            space_ids: None,
+        }
+    }
+
+    #[test]
+    fn the_frontmost_main_window_wins_over_sheets_and_back_windows() {
+        let windows = [
+            window(1, 0, 120.0, 3),
+            window(2, 0, 700.0, 2),
+            window(3, 0, 700.0, 0),
+            window(4, 3, 700.0, 1),
+        ];
+        assert_eq!(frontmost_main(&windows).map(|w| w.window_id), Some(2));
+        assert!(frontmost_main(&windows[..1]).is_none());
+    }
 }

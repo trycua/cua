@@ -219,7 +219,9 @@ def first_disturbance_ms(
     return min(times) if times else None
 
 
-def attribute(calls: list[dict[str, Any]], t: float | None, slack_ms: float = 400.0) -> dict[str, Any] | None:
+def attribute(
+    calls: list[dict[str, Any]], t: float | None, slack_ms: float = 400.0
+) -> dict[str, Any] | None:
     """The driver call whose [start, end + slack] contains t: the call that caused the disturbance (the driver's
     pointer restore and focus restore finish a little after its result returns, hence the slack)."""
     if t is None:

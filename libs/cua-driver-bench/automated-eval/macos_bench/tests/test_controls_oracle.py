@@ -297,15 +297,29 @@ class MultiMonOracle(unittest.TestCase):
 
 class ArrangementReport(unittest.TestCase):
     @staticmethod
-    def row(arr: str, verdict: str = "CLEAN", landed: bool | None = True, ok: bool = True, **kw) -> dict:
-        return {"arrangement": arr, "action": "click_token", "mode": "default", "variant": "drag", "trial": 0,
-                "verdict": verdict, "landed": landed, "ok": ok, **kw}
+    def row(
+        arr: str, verdict: str = "CLEAN", landed: bool | None = True, ok: bool = True, **kw
+    ) -> dict:
+        return {
+            "arrangement": arr,
+            "action": "click_token",
+            "mode": "default",
+            "variant": "drag",
+            "trial": 0,
+            "verdict": verdict,
+            "landed": landed,
+            "ok": ok,
+            **kw,
+        }
 
     def test_a_refusal_where_the_single_display_cell_completes_is_flagged(self) -> None:
         import controls_arrangements as arrs  # noqa: PLC0415
 
         rows = [self.row("A1-single") for _ in range(20)] + [
-            self.row("A2-d2-right", landed=False, ok=False, refusal_codes=["background_unavailable"]) for _ in range(20)
+            self.row(
+                "A2-d2-right", landed=False, ok=False, refusal_codes=["background_unavailable"]
+            )
+            for _ in range(20)
         ]
         md = arrs.report(rows)
         self.assertIn("CAPABILITY-REGRESSION vs A1", md)

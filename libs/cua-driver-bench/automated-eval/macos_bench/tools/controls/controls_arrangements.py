@@ -41,10 +41,14 @@ import controls_multimon as mm  # noqa: E402
 import controls_ui as ui  # noqa: E402
 import oracle  # noqa: E402
 
-PRE_ACTION_MS = 800  # a disturbance this early landed before the driver was called: the harness, not the driver
+PRE_ACTION_MS = (
+    800  # a disturbance this early landed before the driver was called: the harness, not the driver
+)
 HOLD_MS = int(os.environ.get("CDB_HOLD_MS", "5500"))
 ACT_AT_S = 1.0
-IDLE_GAP_S = float(os.environ.get("CDB_IDLE_GAP_S", "4.5"))  # longer than every idle threshold (3 s)
+IDLE_GAP_S = float(
+    os.environ.get("CDB_IDLE_GAP_S", "4.5")
+)  # longer than every idle threshold (3 s)
 CATEGORIES = ["Hardware", "Software", "Training", "Travel", "Office"]
 WH = str(HERE / "WindowHelper")
 
@@ -54,39 +58,150 @@ WH = str(HERE / "WindowHelper")
 class Arr:
     """One window arrangement: how the displays are made, where the user and the target sit, what state the target is in."""
 
-    def __init__(self, name: str, text: str, *, display: list[str] | None = None, user: str = "d1", target: str = "d1",
-                 lab_dx: float = 60.0, state: str = "", decoy: bool = False, per_trial_display: bool = False,
-                 user_frame: tuple[float, float, float, float] = (40, 60, 600, 420)) -> None:
-        self.name, self.text, self.display, self.user, self.target = name, text, display, user, target
-        self.lab_dx, self.state, self.decoy, self.per_trial_display, self.user_frame = lab_dx, state, decoy, per_trial_display, user_frame
+    def __init__(
+        self,
+        name: str,
+        text: str,
+        *,
+        display: list[str] | None = None,
+        user: str = "d1",
+        target: str = "d1",
+        lab_dx: float = 60.0,
+        state: str = "",
+        decoy: bool = False,
+        per_trial_display: bool = False,
+        user_frame: tuple[float, float, float, float] = (40, 60, 600, 420),
+    ) -> None:
+        self.name, self.text, self.display, self.user, self.target = (
+            name,
+            text,
+            display,
+            user,
+            target,
+        )
+        self.lab_dx, self.state, self.decoy, self.per_trial_display, self.user_frame = (
+            lab_dx,
+            state,
+            decoy,
+            per_trial_display,
+            user_frame,
+        )
 
 
-ARRANGEMENTS: dict[str, Arr] = {a.name: a for a in [
-    Arr("A1-single", "single display; the target sits beside the user's window (its controls fully visible)",
-        user_frame=(20, 60, 280, 400), lab_dx=310),
-    Arr("A2-d2-right", "two displays; user on display 1, target on display 2 to the right (the reported bug)",
-        display=["--side", "right"], target="d2"),
-    Arr("A2r-reverse", "two displays; user on display 2, target wholly on display 1", display=["--side", "right"], user="d2", target="d1",
-        lab_dx=100),
-    Arr("A2x-span-user-d2", "two displays; user on display 2, target straddling the boundary from display 1 (the first A2r run, mislabelled)",
-        display=["--side", "right"], user="d2", target="d1", lab_dx=330),
-    Arr("A2s-spanning", "two displays; the target straddles the boundary, the user is on display 1",
-        display=["--side", "right"], target="span", user_frame=(20, 60, 300, 400)),
-    Arr("A3-left", "second display to the LEFT of the primary (negative x origin); target on it", display=["--side", "left"], target="d2"),
-    Arr("A3-above", "second display ABOVE the primary (negative y origin); target on it", display=["--side", "above"], target="d2"),
-    Arr("A3-hidpi", "second display is 2x (retina) beside a 1x primary; target on the 2x display", display=["--side", "right", "--hidpi"], target="d2"),
-    Arr("A3-primary-swap", "the second display is the MAIN display (menu bar, Dock); the user is on the other one",
-        display=["--primary"], user="d1", target="d2"),
-    Arr("A4-mirror", "two displays mirrored (one desktop)", display=["--mirror"], user_frame=(20, 60, 280, 400), lab_dx=310),
-    Arr("A4-unplug", "target on display 2, which is unplugged just before the action (window and coordinates change mid-run)",
-        display=["--side", "right"], target="d2", per_trial_display=True),
-    Arr("A7-minimized", "target minimized to the Dock; user on display 1", display=["--side", "right"], target="d2", state="min"),
-    Arr("A7-hidden", "target app hidden (Cmd-H)", display=["--side", "right"], target="d2", state="hide"),
-    Arr("A7-occluded", "target covered by another app's window on display 2", display=["--side", "right"], target="d2", state="occlude"),
-    Arr("A7-offscreen", "target moved off every display (x = +6000)", display=["--side", "right"], target="d2", state="offscreen"),
-    Arr("A8-two-windows", "two windows of the same app: the intended one on display 2, a same-titled decoy next to the user",
-        display=["--side", "right"], target="d2", decoy=True),
-]}
+ARRANGEMENTS: dict[str, Arr] = {
+    a.name: a
+    for a in [
+        Arr(
+            "A1-single",
+            "single display; the target sits beside the user's window (its controls fully visible)",
+            user_frame=(20, 60, 280, 400),
+            lab_dx=310,
+        ),
+        Arr(
+            "A2-d2-right",
+            "two displays; user on display 1, target on display 2 to the right (the reported bug)",
+            display=["--side", "right"],
+            target="d2",
+        ),
+        Arr(
+            "A2r-reverse",
+            "two displays; user on display 2, target wholly on display 1",
+            display=["--side", "right"],
+            user="d2",
+            target="d1",
+            lab_dx=100,
+        ),
+        Arr(
+            "A2x-span-user-d2",
+            "two displays; user on display 2, target straddling the boundary from display 1 (the first A2r run, mislabelled)",
+            display=["--side", "right"],
+            user="d2",
+            target="d1",
+            lab_dx=330,
+        ),
+        Arr(
+            "A2s-spanning",
+            "two displays; the target straddles the boundary, the user is on display 1",
+            display=["--side", "right"],
+            target="span",
+            user_frame=(20, 60, 300, 400),
+        ),
+        Arr(
+            "A3-left",
+            "second display to the LEFT of the primary (negative x origin); target on it",
+            display=["--side", "left"],
+            target="d2",
+        ),
+        Arr(
+            "A3-above",
+            "second display ABOVE the primary (negative y origin); target on it",
+            display=["--side", "above"],
+            target="d2",
+        ),
+        Arr(
+            "A3-hidpi",
+            "second display is 2x (retina) beside a 1x primary; target on the 2x display",
+            display=["--side", "right", "--hidpi"],
+            target="d2",
+        ),
+        Arr(
+            "A3-primary-swap",
+            "the second display is the MAIN display (menu bar, Dock); the user is on the other one",
+            display=["--primary"],
+            user="d1",
+            target="d2",
+        ),
+        Arr(
+            "A4-mirror",
+            "two displays mirrored (one desktop)",
+            display=["--mirror"],
+            user_frame=(20, 60, 280, 400),
+            lab_dx=310,
+        ),
+        Arr(
+            "A4-unplug",
+            "target on display 2, which is unplugged just before the action (window and coordinates change mid-run)",
+            display=["--side", "right"],
+            target="d2",
+            per_trial_display=True,
+        ),
+        Arr(
+            "A7-minimized",
+            "target minimized to the Dock; user on display 1",
+            display=["--side", "right"],
+            target="d2",
+            state="min",
+        ),
+        Arr(
+            "A7-hidden",
+            "target app hidden (Cmd-H)",
+            display=["--side", "right"],
+            target="d2",
+            state="hide",
+        ),
+        Arr(
+            "A7-occluded",
+            "target covered by another app's window on display 2",
+            display=["--side", "right"],
+            target="d2",
+            state="occlude",
+        ),
+        Arr(
+            "A7-offscreen",
+            "target moved off every display (x = +6000)",
+            display=["--side", "right"],
+            target="d2",
+            state="offscreen",
+        ),
+        Arr(
+            "A8-two-windows",
+            "two windows of the same app: the intended one on display 2, a same-titled decoy next to the user",
+            display=["--side", "right"],
+            target="d2",
+            decoy=True,
+        ),
+    ]
+}
 
 # Not creatable in a VM with scripted means (the report says why for each).
 NOT_COVERABLE = {
@@ -94,21 +209,39 @@ NOT_COVERABLE = {
     "A6 target on another Space; separate Spaces on/off; full-screen Space; Split View; Space switch mid-action": (
         "a managed Space cannot be created headlessly (CGSSpaceCreate leaves no Space; Mission Control's Add Desktop button "
         "is not reachable through the Dock's AX tree here), BenchLab's window has no full-screen button, and "
-        "'displays have separate Spaces' only changes after a log-out"),
+        "'displays have separate Spaces' only changes after a log-out"
+    ),
     "A4 sleep/wake, display asleep, screen sharing/presentation": "not attempted: a virtual display has no panel to sleep, and a wake/hot-unplug of a real display needs hardware (A4-unplug covers the unplug half)",
     "A7 window tiling, Slide Over style panels, PiP, menu-bar-only/Dock-hidden apps, always-on-top panels": "no fixture app; needs a tiling WM session and a video app",
     "A8 modal sheet/file dialog on a different display than its owner": "BenchLab irmodal exists but needs per-mode placement; not run",
     "A9 user states: mid-menu, mid-Mission-Control swipe, locked screen, screensaver, fast user switching, Do Not Disturb": (
-        "the simulated user is a real HID gesture (drag, typing); the rest need a login window or trackpad gestures"),
+        "the simulated user is a real HID gesture (drag, typing); the rest need a login window or trackpad gestures"
+    ),
 }
 
 # --------------------------------------------------------------------------- actions
 
 
 class Ctx:
-    def __init__(self, drv: mm.TimedDriver, win: dict[str, Any], els: dict[str, dict[str, Any]], scale: float, fields: dict[str, Any], k: int,
-                 mode: str) -> None:
-        self.drv, self.win, self.els, self.scale, self.fields, self.k, self.mode = drv, win, els, scale, fields, k, mode
+    def __init__(
+        self,
+        drv: mm.TimedDriver,
+        win: dict[str, Any],
+        els: dict[str, dict[str, Any]],
+        scale: float,
+        fields: dict[str, Any],
+        k: int,
+        mode: str,
+    ) -> None:
+        self.drv, self.win, self.els, self.scale, self.fields, self.k, self.mode = (
+            drv,
+            win,
+            els,
+            scale,
+            fields,
+            k,
+            mode,
+        )
 
     def tok(self, label: str) -> str:
         return self.els[label]["element_token"]
@@ -137,11 +270,17 @@ class Ctx:
 
 
 def snap(drv: mm.TimedDriver, win: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    _, st = drv.call("get_window_state", {"pid": win["pid"], "window_id": win["window_id"], "tree_format": "elements"})
+    _, st = drv.call(
+        "get_window_state",
+        {"pid": win["pid"], "window_id": win["window_id"], "tree_format": "elements"},
+    )
     els: dict[str, dict[str, Any]] = {}
     if isinstance(st, dict) and st.get("screenshot_width") and win["bounds"]["width"]:
         # What a model reads off the screenshot: image pixels per window point, and the scale the driver reports for it.
-        els["__shot__"] = {"ratio": st["screenshot_width"] / win["bounds"]["width"], "driver_scale": st.get("screenshot_scale")}
+        els["__shot__"] = {
+            "ratio": st["screenshot_width"] / win["bounds"]["width"],
+            "driver_scale": st.get("screenshot_scale"),
+        }
     for e in (st.get("elements") or []) if isinstance(st, dict) else []:
         label = e.get("label") or e.get("description")
         if label and e.get("frame"):
@@ -168,12 +307,16 @@ RADIOS = ["Low", "Medium", "High"]
 
 def a_double_click(c: Ctx):
     x, y = c.px(RADIOS[c.k % 3])
-    return c.call("double_click", {"pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y})
+    return c.call(
+        "double_click", {"pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y}
+    )
 
 
 def a_right_click(c: Ctx):
     x, y = c.px("Notes")
-    return c.call("right_click", {"pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y})
+    return c.call(
+        "right_click", {"pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y}
+    )
 
 
 def a_drag(c: Ctx):
@@ -181,34 +324,76 @@ def a_drag(c: Ctx):
     b = c.win["bounds"]
     s = c.shot_ratio()
     y = (f["y"] + f["h"] / 2 - b["y"]) * s
-    return c.call("drag", {"pid": c.win["pid"], "window_id": c.win["window_id"],
-                           "from_x": (f["x"] + 20 - b["x"]) * s, "from_y": y, "to_x": (f["x"] + f["w"] - 20 - b["x"]) * s, "to_y": y})
+    return c.call(
+        "drag",
+        {
+            "pid": c.win["pid"],
+            "window_id": c.win["window_id"],
+            "from_x": (f["x"] + 20 - b["x"]) * s,
+            "from_y": y,
+            "to_x": (f["x"] + f["w"] - 20 - b["x"]) * s,
+            "to_y": y,
+        },
+    )
 
 
 def a_scroll(c: Ctx):
     x, y = c.px("Notes")
-    return c.call("scroll", {"pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y, "direction": "down", "amount": 3})
+    return c.call(
+        "scroll",
+        {
+            "pid": c.win["pid"],
+            "window_id": c.win["window_id"],
+            "x": x,
+            "y": y,
+            "direction": "down",
+            "amount": 3,
+        },
+    )
 
 
 def a_type_text(c: Ctx):
-    return c.call("type_text", {"pid": c.win["pid"], "element_token": c.tok("Customer name"), "text": f"t{c.k}x"})
+    return c.call(
+        "type_text",
+        {"pid": c.win["pid"], "element_token": c.tok("Customer name"), "text": f"t{c.k}x"},
+    )
 
 
 def a_press_key(c: Ctx):
-    return c.call("press_key", {"pid": c.win["pid"], "window_id": c.win["window_id"], "element_token": c.tok("Notify me"), "key": "space"})
+    return c.call(
+        "press_key",
+        {
+            "pid": c.win["pid"],
+            "window_id": c.win["window_id"],
+            "element_token": c.tok("Notify me"),
+            "key": "space",
+        },
+    )
 
 
 def a_hotkey(c: Ctx):
-    return c.call("hotkey", {"pid": c.win["pid"], "window_id": c.win["window_id"], "keys": ["cmd", "a"]})
+    return c.call(
+        "hotkey", {"pid": c.win["pid"], "window_id": c.win["window_id"], "keys": ["cmd", "a"]}
+    )
 
 
 def a_set_value(c: Ctx):
-    return c.call("set_value", {"element_token": c.tok("Customer name"), "value": f"v{c.k}y"}, fg_ok=False)
+    return c.call(
+        "set_value", {"element_token": c.tok("Customer name"), "value": f"v{c.k}y"}, fg_ok=False
+    )
 
 
 def a_hover(c: Ctx):
     x, y = c.px("Notify me")
-    return c.call("move_cursor", {"target": {"kind": "window", "pid": c.win["pid"], "window_id": c.win["window_id"]}, "x": x, "y": y}, fg_ok=False)
+    return c.call(
+        "move_cursor",
+        {
+            "target": {"kind": "window", "pid": c.win["pid"], "window_id": c.win["window_id"]},
+            "x": x,
+            "y": y,
+        },
+        fg_ok=False,
+    )
 
 
 def a_bring_to_front(c: Ctx):
@@ -216,7 +401,11 @@ def a_bring_to_front(c: Ctx):
 
 
 def a_menu_path(c: Ctx):
-    return c.call("invoke_menu", {"pid": c.win["pid"], "window_id": c.win["window_id"], "path": ["Edit", "Select All"]}, fg_ok=False)
+    return c.call(
+        "invoke_menu",
+        {"pid": c.win["pid"], "window_id": c.win["window_id"], "path": ["Edit", "Select All"]},
+        fg_ok=False,
+    )
 
 
 def a_get_window_state(c: Ctx):
@@ -224,8 +413,13 @@ def a_get_window_state(c: Ctx):
 
 
 def a_run_steps_fb(c: Ctx):
-    return c.drv.call("run_steps", {"foreground_fallback": True, "steps": [
-        {"tool": "click", "args": {"element_token": c.tok("Category")}}]})
+    return c.drv.call(
+        "run_steps",
+        {
+            "foreground_fallback": True,
+            "steps": [{"tool": "click", "args": {"element_token": c.tok("Category")}}],
+        },
+    )
 
 
 # name -> (function, witness(before, after, ctx) -> bool | None, accepts delivery_mode)
@@ -239,7 +433,12 @@ def w_radio(b: dict, a: dict, c: Ctx):
 
 def w_name(prefix: str):
     """type_text appends to the field, set_value replaces it: the witness is the text just sent, at the end of the field."""
-    return lambda b, a, c: str(a.get("customer_name", "")).endswith(f"{prefix}{c.k}{'x' if prefix == 't' else 'y'}") and a != b
+    return (
+        lambda b, a, c: str(a.get("customer_name", "")).endswith(
+            f"{prefix}{c.k}{'x' if prefix == 't' else 'y'}"
+        )
+        and a != b
+    )
 
 
 ACTIONS: dict[str, tuple[Callable, Callable | None, bool]] = {
@@ -318,14 +517,29 @@ class Session:
         self.desktop = desktop
         self.start_display()
         _, _, frame = self.user_xy()
-        self.sentinel = pilot.Sentinel(self.build / "BenchSentinel.app", self.work / "sentinel.jsonl", ["--user-activity", "--frame", frame])
+        self.sentinel = pilot.Sentinel(
+            self.build / "BenchSentinel.app",
+            self.work / "sentinel.jsonl",
+            ["--user-activity", "--frame", frame],
+        )
         self.sentinel.start()
         n_labs = 2 if self.arr.decoy else 1
         for i in range(n_labs):
             st = self.work / f"state{i}.json"
-            argv = [*desktop.bench_app_argv("BenchLab", self.build), "--mode", "forms", "--seed", "1", "--state", str(st),
-                    "--events", str(self.work / f"events{i}.jsonl")]
-            self.labs.append(desktop.start_app(argv, self.work / f"lab-home{i}", self.work / f"lab{i}.stderr"))
+            argv = [
+                *desktop.bench_app_argv("BenchLab", self.build),
+                "--mode",
+                "forms",
+                "--seed",
+                "1",
+                "--state",
+                str(st),
+                "--events",
+                str(self.work / f"events{i}.jsonl"),
+            ]
+            self.labs.append(
+                desktop.start_app(argv, self.work / f"lab-home{i}", self.work / f"lab{i}.stderr")
+            )
             self.states.append(st)
             time.sleep(2.0)
         self.place()
@@ -358,9 +572,20 @@ class Session:
         elif st == "occlude":
             if not hasattr(self, "occluder") or self.occluder.poll() is not None:
                 st_path = self.work / "stateocc.json"
-                argv = [*self.desktop.bench_app_argv("BenchLab", self.build), "--mode", "forms", "--seed", "1", "--state", str(st_path),
-                        "--events", str(self.work / "eventsocc.jsonl")]
-                self.occluder = self.desktop.start_app(argv, self.work / "lab-homeocc", self.work / "labocc.stderr")
+                argv = [
+                    *self.desktop.bench_app_argv("BenchLab", self.build),
+                    "--mode",
+                    "forms",
+                    "--seed",
+                    "1",
+                    "--state",
+                    str(st_path),
+                    "--events",
+                    str(self.work / "eventsocc.jsonl"),
+                ]
+                self.occluder = self.desktop.start_app(
+                    argv, self.work / "lab-homeocc", self.work / "labocc.stderr"
+                )
                 time.sleep(2.0)
             x, y = self.lab_target()
             self.move(self.occluder.pid, x - 20, y - 20)
@@ -387,7 +612,9 @@ def fields_of(path: Path) -> dict[str, Any]:
     return ui.read_json(path).get("fields") or {}
 
 
-def run_trial(s: Session, action: str, mode: str, k: int, tape_path: Path, variant: str) -> dict[str, Any]:
+def run_trial(
+    s: Session, action: str, mode: str, k: int, tape_path: Path, variant: str
+) -> dict[str, Any]:
     fn, witness, takes_mode = ACTIONS[action]
     s.sentinel.activate()
     time.sleep(0.9)
@@ -401,14 +628,37 @@ def run_trial(s: Session, action: str, mode: str, k: int, tape_path: Path, varia
     decoy_before = fields_of(s.states[1]) if s.arr.decoy else None
     s.drv.results.clear()
     ux, uy, _ = s.user_xy()
-    idle = variant == "idle"  # an idle user: no gesture; the cell measures what the driver adds to an action
-    proc = None if idle else subprocess.Popen([str(HERE / "GestureHelper"), "--variant", variant, "--hold-ms", str(HOLD_MS),
-                                                "--tape", str(tape_path), "--x", str(ux + 280), "--y", str(uy + 240)])
+    idle = (
+        variant == "idle"
+    )  # an idle user: no gesture; the cell measures what the driver adds to an action
+    proc = (
+        None
+        if idle
+        else subprocess.Popen(
+            [
+                str(HERE / "GestureHelper"),
+                "--variant",
+                variant,
+                "--hold-ms",
+                str(HOLD_MS),
+                "--tape",
+                str(tape_path),
+                "--x",
+                str(ux + 280),
+                "--y",
+                str(uy + 240),
+            ]
+        )
+    )
     if idle:
-        time.sleep(IDLE_GAP_S)  # longer than every idle threshold, counted from the harness's own last input
+        time.sleep(
+            IDLE_GAP_S
+        )  # longer than every idle threshold, counted from the harness's own last input
     else:
         deadline = time.time() + 6
-        while time.time() < deadline and '"gesture_down"' not in (tape_path.read_text() if tape_path.exists() else ""):
+        while time.time() < deadline and '"gesture_down"' not in (
+            tape_path.read_text() if tape_path.exists() else ""
+        ):
             time.sleep(0.05)
         time.sleep(ACT_AT_S)
     err, res, note = False, None, ""
@@ -420,7 +670,15 @@ def run_trial(s: Session, action: str, mode: str, k: int, tape_path: Path, varia
         err = True
     else:
         try:
-            ctx = Ctx(s.drv, win, els, s.scale(), before, k, "foreground" if (mode == "foreground" and takes_mode) else "default")
+            ctx = Ctx(
+                s.drv,
+                win,
+                els,
+                s.scale(),
+                before,
+                k,
+                "foreground" if (mode == "foreground" and takes_mode) else "default",
+            )
             if mode == "foreground" and not takes_mode:
                 note = "mode_not_applicable"
             err, res = fn(ctx)
@@ -440,35 +698,77 @@ def run_trial(s: Session, action: str, mode: str, k: int, tape_path: Path, varia
             landed = None
     decoy_changed = None if decoy_before is None else fields_of(s.states[1]) != decoy_before
     if idle:
-        v, t_first, cause = {"verdict": "CLEAN", "flags": None, "pointer_deviation_px": None, "pointer_on_display2": None}, None, None
+        v, t_first, cause = (
+            {
+                "verdict": "CLEAN",
+                "flags": None,
+                "pointer_deviation_px": None,
+                "pointer_on_display2": None,
+            },
+            None,
+            None,
+        )
     else:
-        tape = [json.loads(x) for x in tape_path.read_text().splitlines() if x.strip().startswith("{")]
+        tape = [
+            json.loads(x) for x in tape_path.read_text().splitlines() if x.strip().startswith("{")
+        ]
         down = next((e["t"] for e in tape if e.get("ev") == "gesture_down"), 0)
         up = next((e["t"] for e in tape if e.get("ev") == "gesture_up"), 0)
         lines = oracle.read_log(s.work / "sentinel.jsonl")
         stats = oracle.window_stats(lines, down, up)
         helper_pid = next((e["pid"] for e in tape if e.get("ev") == "start"), -1)
         d1, d2 = s.rects()
-        v = oracle.multimon_verdict(stats, tape, variant, helper_pid, d1, d2 or {"x": 1e9, "y": 1e9, "w": 1, "h": 1})
+        v = oracle.multimon_verdict(
+            stats, tape, variant, helper_pid, d1, d2 or {"x": 1e9, "y": 1e9, "w": 1, "h": 1}
+        )
         t_first = oracle.first_disturbance_ms(lines, tape, down, up)
         cause = oracle.attribute(s.drv.results, t_first)
-    codes = sorted({c for r in s.drv.results if r["is_error"] and not r.get("busy") for c in oracle.codes_of_text(r["text"])})
+    codes = sorted(
+        {
+            c
+            for r in s.drv.results
+            if r["is_error"] and not r.get("busy")
+            for c in oracle.codes_of_text(r["text"])
+        }
+    )
     busy = sum(1 for r in s.drv.results if r.get("busy"))
     acts = [r for r in s.drv.results if "t0" in r]
     ok = (not err) and not codes
     shot = els.get("__shot__") or {}
     row: dict[str, Any] = {
-        "shot_ratio": None if not shot else round(shot["ratio"], 3), "driver_scale": shot.get("driver_scale"),
-        "verdict": v["verdict"], "flags": v.get("flags"), "pointer_dev_px": v.get("pointer_deviation_px"),
-        "pointer_on_display2": v.get("pointer_on_display2"), "first_ms": None if t_first is None else round(t_first - down),
-        "cause": None if cause is None else {k2: cause.get(k2) for k2 in ("tool", "route", "delivery_mode", "is_error")},
-        "landed": landed, "ok": ok, "refusal_codes": codes, "note": note, "decoy_changed": decoy_changed,
-        "busy_attempts": busy, "act_ms": round(acts[-1]["t1"] - acts[0]["t0"]) if acts else None,
-        "calls": [{"tool": r["tool"], "err": r["is_error"], "mode": r.get("delivery_mode"), "route": r.get("route")} for r in s.drv.results],
+        "shot_ratio": None if not shot else round(shot["ratio"], 3),
+        "driver_scale": shot.get("driver_scale"),
+        "verdict": v["verdict"],
+        "flags": v.get("flags"),
+        "pointer_dev_px": v.get("pointer_deviation_px"),
+        "pointer_on_display2": v.get("pointer_on_display2"),
+        "first_ms": None if t_first is None else round(t_first - down),
+        "cause": None
+        if cause is None
+        else {k2: cause.get(k2) for k2 in ("tool", "route", "delivery_mode", "is_error")},
+        "landed": landed,
+        "ok": ok,
+        "refusal_codes": codes,
+        "note": note,
+        "decoy_changed": decoy_changed,
+        "busy_attempts": busy,
+        "act_ms": round(acts[-1]["t1"] - acts[0]["t0"]) if acts else None,
+        "calls": [
+            {
+                "tool": r["tool"],
+                "err": r["is_error"],
+                "mode": r.get("delivery_mode"),
+                "route": r.get("route"),
+            }
+            for r in s.drv.results
+        ],
     }
     if action == "get_window_state" and s.drv.results:
         txt = s.drv.results[-1]["text"]
-        row["state_read"] = {"tree": '"tree_markdown"' in txt or "element_count" in txt, "screenshot_error": "screenshot_error" in txt}
+        row["state_read"] = {
+            "tree": '"tree_markdown"' in txt or "element_count" in txt,
+            "screenshot_error": "screenshot_error" in txt,
+        }
     return row
 
 
@@ -496,12 +796,20 @@ def cmd_run(a: argparse.Namespace) -> int:
                 for k in range(a.k0, a.k0 + a.n):
                     if (arr.name, action, mode, a.variant, k) in done:
                         continue
-                    base = {"arrangement": arr.name, "action": action, "mode": mode, "variant": a.variant, "trial": k}
+                    base = {
+                        "arrangement": arr.name,
+                        "action": action,
+                        "mode": mode,
+                        "variant": a.variant,
+                        "trial": k,
+                    }
                     try:
                         if arr.per_trial_display:
                             s.labs, s.states = [], []
                             s.start()
-                        row = run_trial(s, action, mode, k, work / f"tape-{action}-{mode}-{k}.jsonl", a.variant)
+                        row = run_trial(
+                            s, action, mode, k, work / f"tape-{action}-{mode}-{k}.jsonl", a.variant
+                        )
                     except Exception as e:  # noqa: BLE001
                         row = {"verdict": "ERROR", "error": f"{type(e).__name__}: {e}"}
                     finally:
@@ -545,7 +853,9 @@ def summarize(rs: list[dict[str, Any]]) -> dict[str, Any]:
         if r["verdict"] == "DISTURBED":
             c = r.get("cause") or {}
             if r.get("first_ms") is not None and r["first_ms"] < PRE_ACTION_MS:
-                causes["pre-action (harness: landed before any driver call)"] = causes.get("pre-action (harness: landed before any driver call)", 0) + 1
+                causes["pre-action (harness: landed before any driver call)"] = (
+                    causes.get("pre-action (harness: landed before any driver call)", 0) + 1
+                )
                 continue
             key = f"{c.get('tool', 'unattributed')}[{c.get('delivery_mode') or '-'}/{c.get('route') or '-'}]"
             causes[key] = causes.get(key, 0) + 1
@@ -556,8 +866,18 @@ def summarize(rs: list[dict[str, Any]]) -> dict[str, Any]:
     ms = sorted(r["act_ms"] for r in valid if r.get("act_ms") is not None)
     act = None if not ms else (ms[len(ms) // 2], ms[min(len(ms) - 1, int(len(ms) * 0.9))])
     busy = sum(r.get("busy_attempts") or 0 for r in valid)
-    return {"act": act, "busy": busy, "n": len(rs), "valid": len(valid), "und": und, "landed": landed, "ok": ok, "causes": causes, "refusals": refusals,
-            "notes": sorted({r.get("note") for r in rs if r.get("note")})}
+    return {
+        "act": act,
+        "busy": busy,
+        "n": len(rs),
+        "valid": len(valid),
+        "und": und,
+        "landed": landed,
+        "ok": ok,
+        "causes": causes,
+        "refusals": refusals,
+        "notes": sorted({r.get("note") for r in rs if r.get("note")}),
+    }
 
 
 def report(rows: list[dict[str, Any]]) -> str:
@@ -588,19 +908,30 @@ def report(rows: list[dict[str, Any]]) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--arrangement", required=True, choices=list(ARRANGEMENTS))
     r.add_argument("--actions", default="all")
     r.add_argument("--modes", default="default,foreground")
     r.add_argument("--n", type=int, default=20)
-    r.add_argument("--k0", type=int, default=0, help="first trial index (a run split into chunks keeps its trial numbers)")
+    r.add_argument(
+        "--k0",
+        type=int,
+        default=0,
+        help="first trial index (a run split into chunks keeps its trial numbers)",
+    )
     r.add_argument("--variant", choices=["drag", "typing", "idle"], default="drag")
     r.add_argument("--build-dir", type=Path, required=True)
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--driver-cmd", default=os.environ.get("CDB_CTL_DRIVER", "cua-driver"))
-    r.add_argument("--resume", action="store_true", help="skip trials already in rows.jsonl with a verdict other than ERROR")
+    r.add_argument(
+        "--resume",
+        action="store_true",
+        help="skip trials already in rows.jsonl with a verdict other than ERROR",
+    )
     p = sub.add_parser("report")
     p.add_argument("rows", nargs="+", type=Path)
     sub.add_parser("list")

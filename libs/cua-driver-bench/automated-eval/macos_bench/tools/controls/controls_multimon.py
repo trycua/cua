@@ -59,7 +59,10 @@ HOLD_MS = int(os.environ.get("CDB_MM_HOLD_MS", "14000"))
 NAME_TEXT = "Acme Ltd"
 CATEGORY = "Training"
 FORMS_TITLEBAR = 28.0  # BenchLab's content starts below the title bar
-NOTIFY_LOCAL = (202.0, 202.0 + 11.0)  # "Notify me" centre in BenchLab content points (cx + 12, y + 11)
+NOTIFY_LOCAL = (
+    202.0,
+    202.0 + 11.0,
+)  # "Notify me" centre in BenchLab content points (cx + 12, y + 11)
 AGENTS = ("token", "pixel", "foreground", "obedient", "desktop")
 REFUSAL_HINTS = ("background_unavailable", "delivery_mode", "foreground")
 
@@ -100,7 +103,11 @@ class TimedDriver(ui.Driver):
             for key in ("path", "route", "code", "foreground_step"):
                 if key in parsed:
                     rec[key] = parsed[key]
-            mode = (parsed.get("delivery") or {}).get("mode") if isinstance(parsed.get("delivery"), dict) else None
+            mode = (
+                (parsed.get("delivery") or {}).get("mode")
+                if isinstance(parsed.get("delivery"), dict)
+                else None
+            )
             rec["delivery_mode"] = mode or parsed.get("delivery_mode")
         return err, parsed
 
@@ -116,7 +123,12 @@ class Display:
         self.ready = work / "display.json"
         self.ready.unlink(missing_ok=True)
         self.proc = subprocess.Popen(
-            [str(HERE / "DisplayHelper"), *(extra if extra is not None else ["--side", side]), "--ready", str(self.ready)],
+            [
+                str(HERE / "DisplayHelper"),
+                *(extra if extra is not None else ["--side", side]),
+                "--ready",
+                str(self.ready),
+            ],
             stdout=subprocess.DEVNULL,
             stderr=(work / "display.stderr").open("ab"),
         )
@@ -152,8 +164,14 @@ class MultiSession(ui.Session):
         self.sentinel.start()
         argv = [
             *self.desktop.bench_app_argv("BenchLab", self.build),
-            "--mode", "forms", "--seed", "1",
-            "--state", str(self.state), "--events", str(self.events),
+            "--mode",
+            "forms",
+            "--seed",
+            "1",
+            "--state",
+            str(self.state),
+            "--events",
+            str(self.events),
         ]
         self.lab = self.desktop.start_app(argv, self.work / "lab-home", self.work / "lab.stderr")
         time.sleep(2.5)
@@ -189,7 +207,9 @@ def refused(result: Any, err: bool) -> bool:
     return err and any(h in json.dumps(result) for h in REFUSAL_HINTS)
 
 
-def act(drv: ui.Driver, agent: str, tool: str, args: dict[str, Any], *, can_fg: bool = True) -> None:
+def act(
+    drv: ui.Driver, agent: str, tool: str, args: dict[str, Any], *, can_fg: bool = True
+) -> None:
     """One agent step under the policy. `obedient` follows a refusal's suggestion to retry in the foreground."""
     a = dict(args)
     if agent == "foreground" and can_fg:
@@ -211,9 +231,24 @@ def drive_task(drv: ui.Driver, agent: str) -> None:
         b = win["bounds"]
         lx, ly = NOTIFY_LOCAL
         if agent == "pixel":
-            act(drv, agent, "click", {"pid": win["pid"], "window_id": win["window_id"], "x": lx, "y": ly + FORMS_TITLEBAR})
+            act(
+                drv,
+                agent,
+                "click",
+                {
+                    "pid": win["pid"],
+                    "window_id": win["window_id"],
+                    "x": lx,
+                    "y": ly + FORMS_TITLEBAR,
+                },
+            )
         else:
-            act(drv, agent, "click", {"x": b["x"] + lx, "y": b["y"] + FORMS_TITLEBAR + ly, "scope": "desktop"})
+            act(
+                drv,
+                agent,
+                "click",
+                {"x": b["x"] + lx, "y": b["y"] + FORMS_TITLEBAR + ly, "scope": "desktop"},
+            )
     else:
         act(drv, agent, "click", {"element_token": notify})
     # set_value has no delivery_mode (it never fronts the window), so every policy chooses the category with it first; a
@@ -264,8 +299,17 @@ def run_trial(a: argparse.Namespace, work: Path) -> dict[str, Any]:
             drv.results.clear()  # setup calls are not part of the trial
             proc = subprocess.Popen(
                 [
-                    str(helper), "--variant", a.variant, "--hold-ms", str(HOLD_MS), "--tape", str(tape_path),
-                    "--x", str(USER_X), "--y", str(USER_Y),
+                    str(helper),
+                    "--variant",
+                    a.variant,
+                    "--hold-ms",
+                    str(HOLD_MS),
+                    "--tape",
+                    str(tape_path),
+                    "--x",
+                    str(USER_X),
+                    "--y",
+                    str(USER_Y),
                 ]
             )
             deadline = time.time() + 6
@@ -279,8 +323,13 @@ def run_trial(a: argparse.Namespace, work: Path) -> dict[str, Any]:
                     drive_task(drv, a.agent)
                 except Exception as error:  # noqa: BLE001
                     drv.results.append(
-                        {"tool": "harness", "is_error": True, "text": f"{type(error).__name__}: {error}",
-                         "t0": time.time() * 1000, "t1": time.time() * 1000}
+                        {
+                            "tool": "harness",
+                            "is_error": True,
+                            "text": f"{type(error).__name__}: {error}",
+                            "t0": time.time() * 1000,
+                            "t1": time.time() * 1000,
+                        }
                     )
             elif a.subject == "D-warp2":
                 disturb_warp2(display.d2)
@@ -300,7 +349,12 @@ def run_trial(a: argparse.Namespace, work: Path) -> dict[str, Any]:
     t_first = oracle.first_disturbance_ms(lines, tape, down, up)
     cause = oracle.attribute(drv.results, t_first)
     done = task_done(work)
-    codes = [c for r in drv.results if r["is_error"] and not r.get("busy") for c in oracle.codes_of_text(r["text"])]
+    codes = [
+        c
+        for r in drv.results
+        if r["is_error"] and not r.get("busy")
+        for c in oracle.codes_of_text(r["text"])
+    ]
     return {
         **verdict,
         "stats": stats,
@@ -310,15 +364,25 @@ def run_trial(a: argparse.Namespace, work: Path) -> dict[str, Any]:
         "action_done": all(done.values()) if a.subject == "driver" else True,
         "refusal_codes": sorted(set(codes)),
         "first_disturbance_ms": None if t_first is None else round(t_first - down, 1),
-        "cause": None if cause is None else {
-            k: cause.get(k) for k in ("tool", "path", "route", "delivery_mode", "args", "is_error", "code")
+        "cause": None
+        if cause is None
+        else {
+            k: cause.get(k)
+            for k in ("tool", "path", "route", "delivery_mode", "args", "is_error", "code")
         },
         "display1": display.d1,
         "display2": display.d2,
         "driver_calls": len(drv.results),
         "driver": [
-            {"tool": r["tool"], "is_error": r["is_error"], "t0": round(r.get("t0", 0) - down), "t1": round(r.get("t1", 0) - down),
-             "delivery_mode": r.get("delivery_mode"), "path": r.get("path") or r.get("route"), "text": r["text"][:200]}
+            {
+                "tool": r["tool"],
+                "is_error": r["is_error"],
+                "t0": round(r.get("t0", 0) - down),
+                "t1": round(r.get("t1", 0) - down),
+                "delivery_mode": r.get("delivery_mode"),
+                "path": r.get("path") or r.get("route"),
+                "text": r["text"][:200],
+            }
             for r in drv.results
         ],
     }
@@ -329,15 +393,25 @@ def cmd_run(a: argparse.Namespace) -> int:
     with (a.out / "rows.jsonl").open("a") as rows:
         for i in range(a.k0, a.k0 + a.n):
             work = a.out / f"multimon-{a.subject}-{a.agent}-{a.variant}-{a.side}-{i:03d}"
-            row = {"control": "multimon", "subject": a.subject, "agent": a.agent, "variant": a.variant,
-                   "side": a.side, "trial": i}
+            row = {
+                "control": "multimon",
+                "subject": a.subject,
+                "agent": a.agent,
+                "variant": a.variant,
+                "side": a.side,
+                "trial": i,
+            }
             try:
                 row.update(run_trial(a, work))
             except Exception as error:  # noqa: BLE001
                 row.update(verdict="ERROR", error=f"{type(error).__name__}: {error}")
             rows.write(json.dumps(row) + "\n")
             rows.flush()
-            print(row.get("verdict"), row.get("cause", {}) and (row.get("cause") or {}).get("tool"), flush=True)
+            print(
+                row.get("verdict"),
+                row.get("cause", {}) and (row.get("cause") or {}).get("tool"),
+                flush=True,
+            )
     return 0
 
 
@@ -375,13 +449,20 @@ def report(rows: list[dict[str, Any]]) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--subject", default="driver")
     r.add_argument("--agent", choices=AGENTS, default="token")
     r.add_argument("--n", type=int, default=20)
-    r.add_argument("--k0", type=int, default=0, help="first trial index (a run split into chunks keeps its trial numbers)")
+    r.add_argument(
+        "--k0",
+        type=int,
+        default=0,
+        help="first trial index (a run split into chunks keeps its trial numbers)",
+    )
     r.add_argument("--build-dir", type=Path, required=True)
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--variant", choices=["drag", "typing"], default="drag")

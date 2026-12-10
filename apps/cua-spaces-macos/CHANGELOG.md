@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.71](https://github.com/trycua/cua/compare/cua-spaces-v0.41.70...cua-spaces-v0.41.71) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-daemon:** wait for the Space's relay row to come online in relay_spaces test ([#9406](https://github.com/trycua/cua/issues/9406)) ([2cbfd89](https://github.com/trycua/cua/commit/2cbfd8935b1456d7d76f20d5edbb77c97e39ee66)), closes [#8039](https://github.com/trycua/cua/issues/8039)
+
 ## [0.41.70](https://github.com/trycua/cua/compare/cua-spaces-v0.41.69...cua-spaces-v0.41.70) (2026-12-10)
 
 

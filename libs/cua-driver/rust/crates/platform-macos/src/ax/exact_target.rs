@@ -175,25 +175,91 @@ unsafe fn element_in_app_menu_bar(app: AXUIElementRef, element: AXUIElementRef) 
     found
 }
 
-/// The window ids an AX window or sheet answers to: its own CGWindowID and
-/// the top-level window it is attached to. A window is both. A sheet is its
-/// own WindowServer window but is modal to its parent, so input addressed to
-/// the parent reaches it, while input addressed to the sheet must not reach
-/// the parent (issue #4392).
+/// The window ids an AX window or sheet answers to: its own CGWindowID, any
+/// intermediate attached sheets between it and the top-level window, and the
+/// top-level window it is attached to. A window is both `own` and `root`. A
+/// sheet is its own WindowServer window but is modal to its parent chain, so
+/// input addressed to the parent (or an enclosing sheet, such as `NSOpenPanel`
+/// hosting a Go-to-Folder sheet) reaches it, while input addressed to a sheet
+/// must not reach its parent (issue #4392).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AxWindowId {
     pub own: u32,
     pub root: u32,
+    intermediates: [u32; MAX_SHEET_NESTING],
+    intermediate_len: u8,
 }
 
 impl AxWindowId {
     pub fn window(id: u32) -> Self {
-        Self { own: id, root: id }
+        Self {
+            own: id,
+            root: id,
+            intermediates: [0; MAX_SHEET_NESTING],
+            intermediate_len: 0,
+        }
+    }
+
+    pub fn sheet(own: u32, root: u32) -> Self {
+        Self::nested_sheet(own, &[], root)
+    }
+
+    pub fn nested_sheet(own: u32, intermediates: &[u32], root: u32) -> Self {
+        if own == root {
+            return Self::window(own);
+        }
+        let mut buf = [0u32; MAX_SHEET_NESTING];
+        let mut len = 0usize;
+        for &id in intermediates {
+            if id == 0 || id == own || id == root || buf[..len].contains(&id) {
+                continue;
+            }
+            if len == MAX_SHEET_NESTING {
+                break;
+            }
+            buf[len] = id;
+            len += 1;
+        }
+        Self {
+            own,
+            root,
+            intermediates: buf,
+            intermediate_len: len as u8,
+        }
     }
 
     /// Whether a request addressed to `window_id` covers this window.
     pub fn is(self, window_id: u32) -> bool {
-        self.own == window_id || self.root == window_id
+        self.own == window_id
+            || self.root == window_id
+            || self.intermediates[..usize::from(self.intermediate_len)].contains(&window_id)
+    }
+
+    /// Whether `candidate` is `target` itself or an attached sheet strictly
+    /// above `target` in this window's sheet-to-parent chain.
+    ///
+    /// Used by `bring_to_front` so an active modal sheet attached over `target`
+    /// satisfies the front-window check for `target` without accepting a
+    /// sibling window or a parent window sitting underneath a sheet target.
+    pub fn covers_window(self, candidate: u32, target: u32) -> bool {
+        if candidate == target {
+            return true;
+        }
+        if !self.is(target) || self.own == target {
+            return false;
+        }
+        if self.own == candidate {
+            return true;
+        }
+        for &sheet in &self.intermediates[..usize::from(self.intermediate_len)] {
+            if sheet == target {
+                return false;
+            }
+            if sheet == candidate {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -444,9 +510,20 @@ fn resolve_owning_window<E>(
     let own = window_id(&start);
     let mut current = start;
     let mut root = None;
-    for _ in 0..=max_nesting {
+    let mut intermediates = [0u32; MAX_SHEET_NESTING];
+    let mut intermediate_len = 0usize;
+    for depth in 0..=max_nesting {
         match role(&current).as_deref() {
-            Some("AXSheet") => {}
+            Some("AXSheet") => {
+                if depth > 0 {
+                    if let Some(sheet_id) = window_id(&current) {
+                        if intermediate_len < MAX_SHEET_NESTING {
+                            intermediates[intermediate_len] = sheet_id;
+                            intermediate_len += 1;
+                        }
+                    }
+                }
+            }
             Some("AXWindow") => {
                 root = window_id(&current);
                 break;
@@ -459,7 +536,11 @@ fn resolve_owning_window<E>(
         }
     }
     match (own, root) {
-        (Some(own), Some(root)) => Some(AxWindowId { own, root }),
+        (Some(own), Some(root)) => Some(AxWindowId::nested_sheet(
+            own,
+            &intermediates[..intermediate_len],
+            root,
+        )),
         (Some(id), None) | (None, Some(id)) => Some(AxWindowId::window(id)),
         (None, None) => None,
     }
@@ -1009,13 +1090,7 @@ mod tests {
         ];
         let in_sheet = ids(&tree, 1);
         let in_parent = ids(&tree, 0);
-        assert_eq!(
-            in_sheet,
-            Some(AxWindowId {
-                own: 15304,
-                root: 167
-            })
-        );
+        assert_eq!(in_sheet, Some(AxWindowId::sheet(15304, 167)));
         // Addressed to the sheet: its own controls only, never the parent's.
         assert_eq!(
             element_ancestry(in_sheet, false, false, 15304),
@@ -1038,6 +1113,77 @@ mod tests {
         assert_eq!(
             element_ancestry(Some(AxWindowId::window(200)), false, false, 15304),
             OutsideTargetWindow
+        );
+    }
+
+    #[test]
+    fn nested_sheets_retain_intermediate_sheet_ids_when_root_window_is_proven() {
+        use super::element_ancestry;
+        use cua_driver_core::background_input::ElementAncestry::*;
+        // MainWindow 43 -> NSOpenPanel sheet 70 -> GoToWindow sheet 82.
+        let tree = [
+            ("AXWindow", None, Some(43)),
+            ("AXSheet", Some(0), Some(70)),
+            ("AXSheet", Some(1), Some(82)),
+        ];
+        let in_goto = ids(&tree, 2);
+        let in_open = ids(&tree, 1);
+        let in_main = ids(&tree, 0);
+
+        assert_eq!(in_goto, Some(AxWindowId::nested_sheet(82, &[70], 43)));
+        let goto = in_goto.unwrap();
+        assert!(goto.is(82));
+        assert!(goto.is(70));
+        assert!(goto.is(43));
+        assert!(!goto.is(99));
+
+        // Requests addressed to the main window, the Open panel, or GoToWindow
+        // all cover elements in the innermost GoToWindow sheet.
+        for target in [43, 70, 82] {
+            assert_eq!(
+                element_ancestry(in_goto, false, false, target),
+                ProvenDescendant,
+                "target {target}"
+            );
+        }
+        // Requests addressed to GoToWindow do not widen to its enclosing sheet
+        // or the main window.
+        assert_eq!(
+            element_ancestry(in_open, false, false, 82),
+            OutsideTargetWindow
+        );
+        assert_eq!(
+            element_ancestry(in_main, false, false, 82),
+            OutsideTargetWindow
+        );
+
+        // Order check: `covers_window` only accepts sheets strictly above target.
+        assert!(goto.covers_window(82, 43));
+        assert!(goto.covers_window(70, 43));
+        assert!(goto.covers_window(82, 70));
+        assert!(!goto.covers_window(43, 70));
+        assert!(!goto.covers_window(70, 82));
+        assert!(!goto.covers_window(43, 82));
+        assert!(!goto.covers_window(99, 43));
+
+        // Without a proven AXWindow root, intermediate sheets must NOT widen.
+        let orphan_chain = [
+            ("AXSheet", None, Some(70)),
+            ("AXSheet", Some(0), Some(82)),
+        ];
+        let orphan = ids(&orphan_chain, 1);
+        assert_eq!(orphan, Some(AxWindowId::window(82)));
+        assert!(!orphan.unwrap().is(70));
+
+        // Degenerate/cyclic own == root must collapse canonically to window(own)
+        // and ignore 0/intermediate ids.
+        assert_eq!(
+            AxWindowId::nested_sheet(43, &[70, 0], 43),
+            AxWindowId::window(43)
+        );
+        assert_eq!(
+            AxWindowId::nested_sheet(82, &[0, 70, 70], 43),
+            AxWindowId::nested_sheet(82, &[70], 43)
         );
     }
 

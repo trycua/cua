@@ -25,14 +25,33 @@
 //! Other desktops retain the Chromium signal for compatibility, and a caller
 //! can choose either policy explicitly with `CUA_DRIVER_RS_A11Y_ADVERTISE_MODE`.
 //!
+//! The advertisement is a lease. The bus launcher (`at-spi-bus-launcher`)
+//! mirrors every `org.a11y.Status` write into the user's gsettings keys
+//! (`org.gnome.desktop.a11y.applications screen-reader-enabled` and
+//! `org.gnome.desktop.interface toolkit-accessibility`) and reads them back at
+//! the next login, so a flag the driver leaves on outlives the driver (#4894,
+//! #7961). Each driver process therefore records, in a per-user ledger, which
+//! flags it needs and which flags a driver turned on. When the last live driver
+//! that needs a flag stops, the flag that a driver turned on is set back to
+//! false, which also sets both gsettings keys back. A flag that was already on
+//! when the driver started is never touched, and a flag is left on when a
+//! screen reader is running at release time. A driver that died without
+//! releasing (SIGKILL, crash) is pruned by the next driver that starts or stops.
+//!
 //! Everything here is best-effort. A session without an accessibility bus (some
 //! headless or minimal setups) just yields an error we log and ignore; enabling
 //! accessibility must never be able to fail daemon startup.
 
-use std::sync::Once;
+use std::collections::BTreeSet;
+use std::io::{Read as _, Seek as _, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use atspi::zbus;
+use serde::{Deserialize, Serialize};
 
 /// Well-known session-bus name of the freedesktop accessibility-bus launcher,
 /// which also carries the session's accessibility status.
@@ -41,10 +60,12 @@ const ACCESSIBILITY_BUS_SERVICE: &str = "org.a11y.Bus";
 const ACCESSIBILITY_BUS_OBJECT: &str = "/org/a11y/bus";
 /// Interface holding the session's accessibility-enabled / screen-reader flags.
 const ACCESSIBILITY_STATUS_INTERFACE: &str = "org.a11y.Status";
-/// Property Chromium watches to decide whether to build its AT-SPI tree.
-const SCREEN_READER_ENABLED_PROPERTY: &str = "ScreenReaderEnabled";
-/// Companion property GTK/Qt watch to load their AT-SPI bridges.
-const ACCESSIBILITY_IS_ENABLED_PROPERTY: &str = "IsEnabled";
+/// Upper bound on one round of status-bus work, so a wedged bus cannot hold
+/// startup, shutdown, or the ledger lock indefinitely.
+const STATUS_BUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Process names of screen readers that need the flags on. When one runs at
+/// release time the driver leaves every flag on.
+const SCREEN_READER_PROCESS_NAMES: &[&str] = &["orca", "odilia"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AdvertiseMode {
@@ -53,82 +74,495 @@ enum AdvertiseMode {
     None,
 }
 
-/// Advertise an assistive technology to the session exactly once per daemon
-/// process, so Chromium/Electron (including Electron AppImages), GTK, and Qt
-/// expose their accessibility trees to [`crate::atspi`]. Idempotent and
-/// best-effort: repeated calls do nothing, and any failure is logged and
-/// swallowed so it can never block startup.
-pub fn ensure_chromium_accessibility_enabled() {
-    static ADVERTISED: Once = Once::new();
-    ADVERTISED.call_once(|| {
-        let mode = advertise_mode_from(
-            std::env::var_os("CUA_DRIVER_RS_DISABLE_A11Y_ADVERTISE").is_some(),
-            std::env::var("CUA_DRIVER_RS_A11Y_ADVERTISE_MODE")
-                .ok()
-                .as_deref(),
-            std::env::var("XDG_CURRENT_DESKTOP")
-                .or_else(|_| std::env::var("XDG_SESSION_DESKTOP"))
-                .or_else(|_| std::env::var("DESKTOP_SESSION"))
-                .ok()
-                .as_deref(),
-        );
-        if mode == AdvertiseMode::None {
-            tracing::debug!(
-                "accessibility advertisement disabled; leaving session status untouched"
-            );
+/// One `org.a11y.Status` property. Ordered so `ScreenReaderEnabled` is
+/// restored before `IsEnabled`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+enum StatusFlag {
+    /// Property Chromium watches to decide whether to build its AT-SPI tree.
+    ScreenReaderEnabled,
+    /// Companion property GTK/Qt watch to load their AT-SPI bridges.
+    IsEnabled,
+}
+
+impl StatusFlag {
+    fn property(self) -> &'static str {
+        match self {
+            Self::ScreenReaderEnabled => "ScreenReaderEnabled",
+            Self::IsEnabled => "IsEnabled",
+        }
+    }
+}
+
+impl AdvertiseMode {
+    fn needed_flags(self) -> BTreeSet<StatusFlag> {
+        match self {
+            Self::All => [StatusFlag::ScreenReaderEnabled, StatusFlag::IsEnabled].into(),
+            Self::IsEnabledOnly => [StatusFlag::IsEnabled].into(),
+            Self::None => BTreeSet::new(),
+        }
+    }
+}
+
+/// Identity of one driver process, stable against pid reuse and reboots.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct ProcessIdentity {
+    pid: u32,
+    /// Start time in clock ticks since boot (`/proc/<pid>/stat` field 22).
+    start_ticks: u64,
+    boot_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Holder {
+    #[serde(flatten)]
+    process: ProcessIdentity,
+    needs: BTreeSet<StatusFlag>,
+}
+
+/// Per-user record shared by every driver process of the user.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+struct Ledger {
+    /// Flags a driver turned on and that no driver has set back yet.
+    #[serde(default)]
+    owned: BTreeSet<StatusFlag>,
+    /// Driver processes that advertise, with the flags each needs.
+    #[serde(default)]
+    holders: Vec<Holder>,
+}
+
+/// Read and write access to the session's `org.a11y.Status` flags.
+trait StatusFlags {
+    fn get(&mut self, flag: StatusFlag) -> anyhow::Result<bool>;
+    fn set(&mut self, flag: StatusFlag, value: bool) -> anyhow::Result<()>;
+}
+
+/// What the ledger logic needs to know about the host's processes.
+trait ProcessView {
+    fn is_alive(&self, process: &ProcessIdentity) -> bool;
+    fn screen_reader_running(&self) -> bool;
+}
+
+impl Ledger {
+    /// Register `holder`, turn on each flag it needs that is off, and restore
+    /// owned flags nobody needs any more (for example one left by a driver that
+    /// was killed).
+    fn acquire(
+        &mut self,
+        holder: Holder,
+        bus: &mut dyn StatusFlags,
+        processes: &dyn ProcessView,
+    ) -> anyhow::Result<()> {
+        self.holders
+            .retain(|existing| existing.process != holder.process);
+        let needs = holder.needs.clone();
+        self.holders.push(holder);
+        let mut first_error = None;
+        for flag in needs {
+            // Don't clobber a screen reader the user is already running: only
+            // write when a flag is currently false, so an active Orca session
+            // stays authoritative and is never recorded as ours.
+            let result = match bus.get(flag) {
+                Ok(true) => Ok(()),
+                // An unreadable flag is treated as unset, as before leases.
+                Ok(false) | Err(_) => bus.set(flag, true).map(|()| {
+                    self.owned.insert(flag);
+                }),
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Err(error) = self.reconcile(bus, processes) {
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Drop `process` from the holders and restore owned flags nobody needs.
+    fn release(
+        &mut self,
+        process: &ProcessIdentity,
+        bus: &mut dyn StatusFlags,
+        processes: &dyn ProcessView,
+    ) -> anyhow::Result<()> {
+        self.holders.retain(|holder| &holder.process != process);
+        self.reconcile(bus, processes)
+    }
+
+    /// Prune dead holders, then set each owned flag that no live holder needs
+    /// back to false. A flag stays owned when the bus cannot be read or
+    /// written, so a later start or stop retries it.
+    fn reconcile(
+        &mut self,
+        bus: &mut dyn StatusFlags,
+        processes: &dyn ProcessView,
+    ) -> anyhow::Result<()> {
+        self.holders
+            .retain(|holder| processes.is_alive(&holder.process));
+        let needed: BTreeSet<StatusFlag> = self
+            .holders
+            .iter()
+            .flat_map(|holder| holder.needs.iter().copied())
+            .collect();
+        let unneeded: Vec<StatusFlag> = self.owned.difference(&needed).copied().collect();
+        if unneeded.is_empty() {
+            return Ok(());
+        }
+        if processes.screen_reader_running() {
+            // A screen reader needs the flags now. Hand them over rather than
+            // turning them off under it.
+            for flag in unneeded {
+                self.owned.remove(&flag);
+            }
+            return Ok(());
+        }
+        let mut first_error = None;
+        for flag in unneeded {
+            let result = match bus.get(flag) {
+                Ok(true) => bus.set(flag, false),
+                // Someone else already turned it off.
+                Ok(false) => Ok(()),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => {
+                    self.owned.remove(&flag);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+/// Holds this process's accessibility advertisement. Dropping the last lease
+/// in the process releases it: each flag a driver turned on goes back to false
+/// once no other live driver needs it.
+#[must_use = "dropping the lease releases the accessibility advertisement"]
+pub struct AccessibilityAdvertisement {
+    _private: (),
+}
+
+impl Drop for AccessibilityAdvertisement {
+    fn drop(&mut self) {
+        let mut state = process_state().lock().unwrap_or_else(|e| e.into_inner());
+        state.leases = state.leases.saturating_sub(1);
+        if state.leases > 0 {
             return;
         }
-        if let Err(error) = advertise_accessibility_to_session(mode) {
-            tracing::debug!(
-                "skipped advertising accessibility to the session \
-                 (Chromium/Electron trees may stay empty): {error:#}"
-            );
+        let Some(registered) = state.registered.take() else {
+            return;
+        };
+        // Keep `state` locked so a lease taken meanwhile in this process
+        // registers after this release, not before it.
+        if let Err(error) =
+            with_ledger(|ledger, bus, processes| ledger.release(&registered, bus, processes))
+        {
+            tracing::debug!("could not restore the session accessibility flags: {error:#}");
         }
+    }
+}
+
+struct ProcessState {
+    leases: usize,
+    /// This process's ledger identity while it is registered as a holder.
+    registered: Option<ProcessIdentity>,
+}
+
+fn process_state() -> &'static Mutex<ProcessState> {
+    static STATE: Mutex<ProcessState> = Mutex::new(ProcessState {
+        leases: 0,
+        registered: None,
     });
+    &STATE
 }
 
-fn advertise_accessibility_to_session(mode: AdvertiseMode) -> anyhow::Result<()> {
-    // The daemon's tokio runtime is already driving this thread when the tool
-    // registry is built, and `block_on` panics if called from within a runtime.
-    // Run the one-shot bus work on a dedicated OS thread that owns a small
-    // runtime of its own, then join it — no nesting, torn down once it returns.
-    std::thread::Builder::new()
-        .name("cua-a11y-advertise".into())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(advertise_accessibility(mode))
-        })
-        .context("spawning the accessibility-advertise thread")?
-        .join()
-        .map_err(|_| anyhow!("accessibility-advertise thread panicked"))?
+/// Advertise an assistive technology to the session, so Chromium/Electron
+/// (including Electron AppImages), GTK, and Qt expose their accessibility
+/// trees to [`crate::atspi`]. Returns a lease to hold for as long as the
+/// driver runs; leases in one process share one advertisement. Best-effort:
+/// any failure is logged and swallowed so it can never block startup.
+pub fn advertise_accessibility() -> Option<AccessibilityAdvertisement> {
+    let mode = advertise_mode_from(
+        std::env::var_os("CUA_DRIVER_RS_DISABLE_A11Y_ADVERTISE").is_some(),
+        std::env::var("CUA_DRIVER_RS_A11Y_ADVERTISE_MODE")
+            .ok()
+            .as_deref(),
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .or_else(|_| std::env::var("XDG_SESSION_DESKTOP"))
+            .or_else(|_| std::env::var("DESKTOP_SESSION"))
+            .ok()
+            .as_deref(),
+    );
+    let mut state = process_state().lock().unwrap_or_else(|e| e.into_inner());
+    if mode == AdvertiseMode::None {
+        tracing::debug!("accessibility advertisement disabled; not advertising");
+        if state.leases == 0 {
+            // Still restore flags a killed driver left on that no live driver
+            // needs.
+            let _ = with_ledger(|ledger, bus, processes| ledger.reconcile(bus, processes));
+        }
+        return None;
+    }
+    state.leases += 1;
+    if state.leases == 1 {
+        match current_process_identity() {
+            Ok(process) => {
+                let holder = Holder {
+                    process: process.clone(),
+                    needs: mode.needed_flags(),
+                };
+                if let Err(error) =
+                    with_ledger(|ledger, bus, processes| ledger.acquire(holder, bus, processes))
+                {
+                    tracing::debug!(
+                        "skipped advertising accessibility to the session \
+                         (Chromium/Electron trees may stay empty): {error:#}"
+                    );
+                }
+                // Registered even after a partial failure, so release prunes
+                // the holder and restores whatever was turned on.
+                state.registered = Some(process);
+            }
+            Err(error) => {
+                tracing::debug!("skipped advertising accessibility to the session: {error:#}")
+            }
+        }
+    }
+    Some(AccessibilityAdvertisement { _private: () })
 }
 
-async fn advertise_accessibility(mode: AdvertiseMode) -> anyhow::Result<()> {
-    let session_bus = zbus::Connection::session().await?;
-    let status = zbus::Proxy::new(
-        &session_bus,
-        ACCESSIBILITY_BUS_SERVICE,
-        ACCESSIBILITY_BUS_OBJECT,
-        ACCESSIBILITY_STATUS_INTERFACE,
+/// Run one ledger transaction under the per-user ledger lock, against the
+/// live session bus and process table. Without a usable ledger file the
+/// transaction runs on an empty, unrecorded ledger: the driver still
+/// advertises, but cannot restore what it changed.
+fn with_ledger(
+    transaction: impl FnOnce(&mut Ledger, &mut dyn StatusFlags, &dyn ProcessView) -> anyhow::Result<()>
+        + Send,
+) -> anyhow::Result<()> {
+    let mut file = match ledger_path()
+        .context("no per-user state directory")
+        .and_then(|path| LockedLedgerFile::open(&path))
+    {
+        Ok(file) => Some(file),
+        Err(error) => {
+            tracing::debug!(
+                "accessibility ledger unavailable; flags the driver turns on \
+                 will not be restored: {error:#}"
+            );
+            None
+        }
+    };
+    let mut ledger = file
+        .as_mut()
+        .map(LockedLedgerFile::read)
+        .unwrap_or_default();
+    let before = ledger.clone();
+    let (ledger, outcome) = on_bus_thread(move |bus| {
+        let outcome = transaction(&mut ledger, bus, &HostProcesses);
+        (ledger, outcome)
+    })?;
+    if let Some(file) = file.as_mut().filter(|_| ledger != before) {
+        file.write(&ledger)?;
+    }
+    outcome
+}
+
+fn ledger_path() -> Option<PathBuf> {
+    // Persistent rather than in $XDG_RUNTIME_DIR: the gsettings keys survive a
+    // logout, so ownership of a flag left on by a killed driver must too.
+    Some(
+        dirs::state_dir()?
+            .join("cua-driver")
+            .join("a11y-advertisement.json"),
     )
-    .await?;
+}
 
-    // Don't clobber a screen reader the user is already running: only write when
-    // a flag is currently false, so an active Orca session stays authoritative
-    // and we avoid emitting a redundant PropertiesChanged.
-    if mode == AdvertiseMode::All && !is_flag_set(&status, SCREEN_READER_ENABLED_PROPERTY).await {
-        status
-            .set_property(SCREEN_READER_ENABLED_PROPERTY, true)
-            .await?;
+/// The ledger file, held under an exclusive `flock` for its lifetime.
+struct LockedLedgerFile {
+    file: std::fs::File,
+}
+
+impl LockedLedgerFile {
+    fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: `file` owns a valid descriptor for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("locking {}", path.display()));
+        }
+        Ok(Self { file })
     }
-    if !is_flag_set(&status, ACCESSIBILITY_IS_ENABLED_PROPERTY).await {
-        status
-            .set_property(ACCESSIBILITY_IS_ENABLED_PROPERTY, true)
-            .await?;
+
+    /// The recorded ledger. An empty or unreadable file is an empty ledger.
+    fn read(&mut self) -> Ledger {
+        let mut text = String::new();
+        if self.file.rewind().is_err() || self.file.read_to_string(&mut text).is_err() {
+            return Ledger::default();
+        }
+        if text.trim().is_empty() {
+            return Ledger::default();
+        }
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            tracing::warn!("ignoring an unreadable accessibility ledger: {error}");
+            Ledger::default()
+        })
     }
-    Ok(())
+
+    fn write(&mut self, ledger: &Ledger) -> anyhow::Result<()> {
+        let text = serde_json::to_vec(ledger)?;
+        self.file.set_len(0)?;
+        self.file.rewind()?;
+        self.file.write_all(&text)?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+}
+
+/// Run `work` against the session's `org.a11y.Status` on a dedicated thread.
+///
+/// The daemon's tokio runtime may already drive the calling thread, and
+/// `block_on` panics inside a runtime, so the bus work runs on its own OS
+/// thread with a small runtime of its own, then joins.
+fn on_bus_thread<T: Send>(
+    work: impl FnOnce(&mut dyn StatusFlags) -> T + Send,
+) -> anyhow::Result<T> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("cua-a11y-advertise".into())
+            .spawn_scoped(scope, move || -> anyhow::Result<T> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let mut bus = SessionStatusBus::connect(&runtime)?;
+                Ok(work(&mut bus))
+            })
+            .context("spawning the accessibility-advertise thread")?
+            .join()
+            .map_err(|_| anyhow!("accessibility-advertise thread panicked"))?
+    })
+}
+
+struct SessionStatusBus<'runtime> {
+    runtime: &'runtime tokio::runtime::Runtime,
+    status: zbus::Proxy<'static>,
+}
+
+impl<'runtime> SessionStatusBus<'runtime> {
+    fn connect(runtime: &'runtime tokio::runtime::Runtime) -> anyhow::Result<Self> {
+        // `timeout` needs the runtime's timer, so it is built inside `block_on`.
+        let status = runtime
+            .block_on(async {
+                tokio::time::timeout(STATUS_BUS_TIMEOUT, async {
+                    let session_bus = zbus::Connection::session().await?;
+                    anyhow::Ok(
+                        zbus::Proxy::new(
+                            &session_bus,
+                            ACCESSIBILITY_BUS_SERVICE,
+                            ACCESSIBILITY_BUS_OBJECT,
+                            ACCESSIBILITY_STATUS_INTERFACE,
+                        )
+                        .await?,
+                    )
+                })
+                .await
+            })
+            .context("timed out connecting to the session bus")??;
+        Ok(Self { runtime, status })
+    }
+}
+
+impl StatusFlags for SessionStatusBus<'_> {
+    fn get(&mut self, flag: StatusFlag) -> anyhow::Result<bool> {
+        let status = &self.status;
+        self.runtime.block_on(async {
+            tokio::time::timeout(
+                STATUS_BUS_TIMEOUT,
+                status.get_property::<bool>(flag.property()),
+            )
+            .await
+            .with_context(|| format!("timed out reading {}", flag.property()))?
+            .with_context(|| format!("reading {}", flag.property()))
+        })
+    }
+
+    fn set(&mut self, flag: StatusFlag, value: bool) -> anyhow::Result<()> {
+        let status = &self.status;
+        self.runtime.block_on(async {
+            tokio::time::timeout(
+                STATUS_BUS_TIMEOUT,
+                status.set_property(flag.property(), value),
+            )
+            .await
+            .with_context(|| format!("timed out writing {}", flag.property()))?
+            .with_context(|| format!("writing {}", flag.property()))
+        })
+    }
+}
+
+struct HostProcesses;
+
+impl ProcessView for HostProcesses {
+    fn is_alive(&self, process: &ProcessIdentity) -> bool {
+        read_boot_id().is_some_and(|boot_id| boot_id == process.boot_id)
+            && read_start_ticks(process.pid).is_some_and(|ticks| ticks == process.start_ticks)
+    }
+
+    fn screen_reader_running(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.bytes().all(|byte| byte.is_ascii_digit())
+                    && std::fs::read_to_string(entry.path().join("comm"))
+                        .is_ok_and(|comm| is_screen_reader_process_name(comm.trim()))
+            })
+        })
+    }
+}
+
+fn is_screen_reader_process_name(name: &str) -> bool {
+    SCREEN_READER_PROCESS_NAMES.contains(&name)
+}
+
+fn current_process_identity() -> anyhow::Result<ProcessIdentity> {
+    let pid = std::process::id();
+    Ok(ProcessIdentity {
+        pid,
+        start_ticks: read_start_ticks(pid).context("reading this process's start time")?,
+        boot_id: read_boot_id().context("reading the boot id")?,
+    })
+}
+
+fn read_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_owned())
+}
+
+fn read_start_ticks(pid: u32) -> Option<u64> {
+    parse_start_ticks(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Field 22 (`starttime`) of `/proc/<pid>/stat`. The command name in field 2
+/// may contain spaces and parentheses, so fields are counted after its last
+/// closing parenthesis.
+fn parse_start_ticks(stat: &str) -> Option<u64> {
+    let after_comm = &stat[stat.rfind(')')? + 1..];
+    after_comm.split_whitespace().nth(19)?.parse().ok()
 }
 
 fn advertise_mode_from(
@@ -181,15 +615,302 @@ fn desktop_default_mode(desktop: Option<&str>) -> AdvertiseMode {
     }
 }
 
-/// Read a boolean status property, treating an unreadable property as unset so
-/// the caller falls through to writing it.
-async fn is_flag_set(status: &zbus::Proxy<'_>, property: &str) -> bool {
-    status.get_property::<bool>(property).await.unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{advertise_mode_from, AdvertiseMode};
+    use super::{
+        advertise_mode_from, parse_start_ticks, AdvertiseMode, Holder, Ledger, LockedLedgerFile,
+        ProcessIdentity, ProcessView, StatusFlag, StatusFlags,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use StatusFlag::{IsEnabled, ScreenReaderEnabled};
+
+    /// `org.a11y.Status` with the write log, as the bus launcher would see it.
+    #[derive(Default)]
+    struct FakeBus {
+        flags: BTreeMap<StatusFlag, bool>,
+        writes: Vec<(StatusFlag, bool)>,
+        unreachable: bool,
+    }
+
+    impl FakeBus {
+        fn with(flags: &[(StatusFlag, bool)]) -> Self {
+            Self {
+                flags: flags.iter().copied().collect(),
+                ..Self::default()
+            }
+        }
+
+        fn flag(&self, flag: StatusFlag) -> bool {
+            self.flags.get(&flag).copied().unwrap_or(false)
+        }
+    }
+
+    impl StatusFlags for FakeBus {
+        fn get(&mut self, flag: StatusFlag) -> anyhow::Result<bool> {
+            anyhow::ensure!(!self.unreachable, "bus unreachable");
+            Ok(self.flag(flag))
+        }
+
+        fn set(&mut self, flag: StatusFlag, value: bool) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.unreachable, "bus unreachable");
+            self.flags.insert(flag, value);
+            self.writes.push((flag, value));
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeProcesses {
+        dead: Vec<u32>,
+        screen_reader: bool,
+    }
+
+    impl ProcessView for FakeProcesses {
+        fn is_alive(&self, process: &ProcessIdentity) -> bool {
+            !self.dead.contains(&process.pid)
+        }
+
+        fn screen_reader_running(&self) -> bool {
+            self.screen_reader
+        }
+    }
+
+    fn process(pid: u32) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            start_ticks: u64::from(pid) * 10,
+            boot_id: "boot".into(),
+        }
+    }
+
+    fn holder(pid: u32, mode: AdvertiseMode) -> Holder {
+        Holder {
+            process: process(pid),
+            needs: mode.needed_flags(),
+        }
+    }
+
+    fn all_off() -> FakeBus {
+        FakeBus::with(&[(ScreenReaderEnabled, false), (IsEnabled, false)])
+    }
+
+    #[test]
+    fn clean_stop_restores_every_flag_the_driver_turned_on() {
+        for mode in [AdvertiseMode::All, AdvertiseMode::IsEnabledOnly] {
+            let (mut ledger, mut bus, live) =
+                (Ledger::default(), all_off(), FakeProcesses::default());
+            ledger.acquire(holder(1, mode), &mut bus, &live).unwrap();
+            assert!(bus.flag(IsEnabled), "mode={mode:?}");
+            assert_eq!(bus.flag(ScreenReaderEnabled), mode == AdvertiseMode::All);
+
+            ledger.release(&process(1), &mut bus, &live).unwrap();
+            assert!(!bus.flag(IsEnabled), "mode={mode:?}");
+            assert!(!bus.flag(ScreenReaderEnabled), "mode={mode:?}");
+            assert_eq!(ledger, Ledger::default(), "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn flags_on_before_the_driver_started_stay_on() {
+        let mut ledger = Ledger::default();
+        let mut bus = FakeBus::with(&[(ScreenReaderEnabled, true), (IsEnabled, true)]);
+        let live = FakeProcesses::default();
+        ledger
+            .acquire(holder(1, AdvertiseMode::All), &mut bus, &live)
+            .unwrap();
+        ledger.release(&process(1), &mut bus, &live).unwrap();
+        assert!(bus.writes.is_empty(), "{:?}", bus.writes);
+    }
+
+    #[test]
+    fn only_the_last_driver_that_needs_a_flag_restores_it() {
+        let (mut ledger, mut bus, live) = (Ledger::default(), all_off(), FakeProcesses::default());
+        ledger
+            .acquire(holder(1, AdvertiseMode::All), &mut bus, &live)
+            .unwrap();
+        ledger
+            .acquire(holder(2, AdvertiseMode::IsEnabledOnly), &mut bus, &live)
+            .unwrap();
+
+        // The first driver stops: only the screen-reader flag lost its user.
+        ledger.release(&process(1), &mut bus, &live).unwrap();
+        assert!(!bus.flag(ScreenReaderEnabled));
+        assert!(bus.flag(IsEnabled));
+
+        ledger.release(&process(2), &mut bus, &live).unwrap();
+        assert!(!bus.flag(IsEnabled));
+    }
+
+    #[test]
+    fn a_driver_that_finds_a_flag_on_does_not_take_it_from_its_owner() {
+        let (mut ledger, mut bus, live) = (Ledger::default(), all_off(), FakeProcesses::default());
+        ledger
+            .acquire(holder(1, AdvertiseMode::All), &mut bus, &live)
+            .unwrap();
+        ledger
+            .acquire(holder(2, AdvertiseMode::All), &mut bus, &live)
+            .unwrap();
+        ledger.release(&process(2), &mut bus, &live).unwrap();
+        assert!(bus.flag(ScreenReaderEnabled) && bus.flag(IsEnabled));
+        ledger.release(&process(1), &mut bus, &live).unwrap();
+        assert!(!bus.flag(ScreenReaderEnabled) && !bus.flag(IsEnabled));
+    }
+
+    #[test]
+    fn a_running_screen_reader_keeps_the_flags_on() {
+        let (mut ledger, mut bus) = (Ledger::default(), all_off());
+        ledger
+            .acquire(
+                holder(1, AdvertiseMode::All),
+                &mut bus,
+                &FakeProcesses::default(),
+            )
+            .unwrap();
+        let orca = FakeProcesses {
+            screen_reader: true,
+            ..FakeProcesses::default()
+        };
+        ledger.release(&process(1), &mut bus, &orca).unwrap();
+        assert!(bus.flag(ScreenReaderEnabled) && bus.flag(IsEnabled));
+        // Ownership passes to the screen reader; a later driver never turns
+        // the flags off after it.
+        assert_eq!(ledger, Ledger::default());
+    }
+
+    #[test]
+    fn a_flag_turned_off_elsewhere_is_not_written_again() {
+        let (mut ledger, mut bus, live) = (Ledger::default(), all_off(), FakeProcesses::default());
+        ledger
+            .acquire(holder(1, AdvertiseMode::IsEnabledOnly), &mut bus, &live)
+            .unwrap();
+        bus.flags.insert(IsEnabled, false);
+        bus.writes.clear();
+        ledger.release(&process(1), &mut bus, &live).unwrap();
+        assert!(bus.writes.is_empty(), "{:?}", bus.writes);
+        assert!(ledger.owned.is_empty());
+    }
+
+    #[test]
+    fn the_next_driver_restores_flags_a_killed_driver_left_on() {
+        let (mut ledger, mut bus) = (Ledger::default(), all_off());
+        ledger
+            .acquire(
+                holder(1, AdvertiseMode::All),
+                &mut bus,
+                &FakeProcesses::default(),
+            )
+            .unwrap();
+        // Driver 1 is killed. Driver 2 needs only IsEnabled.
+        let after_kill = FakeProcesses {
+            dead: vec![1],
+            ..FakeProcesses::default()
+        };
+        ledger
+            .acquire(
+                holder(2, AdvertiseMode::IsEnabledOnly),
+                &mut bus,
+                &after_kill,
+            )
+            .unwrap();
+        assert!(
+            !bus.flag(ScreenReaderEnabled),
+            "stale flag restored at start"
+        );
+        assert!(bus.flag(IsEnabled));
+        // Driver 2 inherited the stale IsEnabled and restores it on stop.
+        ledger.release(&process(2), &mut bus, &after_kill).unwrap();
+        assert!(!bus.flag(IsEnabled));
+        assert_eq!(ledger, Ledger::default());
+    }
+
+    #[test]
+    fn a_non_advertising_driver_still_cleans_up_after_a_killed_one() {
+        let (mut ledger, mut bus) = (Ledger::default(), all_off());
+        ledger
+            .acquire(
+                holder(1, AdvertiseMode::All),
+                &mut bus,
+                &FakeProcesses::default(),
+            )
+            .unwrap();
+        let after_kill = FakeProcesses {
+            dead: vec![1],
+            ..FakeProcesses::default()
+        };
+        ledger.reconcile(&mut bus, &after_kill).unwrap();
+        assert!(!bus.flag(ScreenReaderEnabled) && !bus.flag(IsEnabled));
+    }
+
+    #[test]
+    fn an_unreachable_bus_keeps_ownership_for_a_later_retry() {
+        let (mut ledger, mut bus, live) = (Ledger::default(), all_off(), FakeProcesses::default());
+        ledger
+            .acquire(holder(1, AdvertiseMode::IsEnabledOnly), &mut bus, &live)
+            .unwrap();
+        bus.unreachable = true;
+        assert!(ledger.release(&process(1), &mut bus, &live).is_err());
+        assert_eq!(ledger.owned, BTreeSet::from([IsEnabled]));
+        bus.unreachable = false;
+        ledger.reconcile(&mut bus, &live).unwrap();
+        assert!(!bus.flag(IsEnabled));
+    }
+
+    #[test]
+    fn ledger_file_round_trips_and_treats_garbage_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("ledger.json");
+        let ledger = Ledger {
+            owned: BTreeSet::from([ScreenReaderEnabled]),
+            holders: vec![holder(7, AdvertiseMode::All)],
+        };
+        {
+            let mut file = LockedLedgerFile::open(&path).unwrap();
+            assert_eq!(file.read(), Ledger::default());
+            file.write(&ledger).unwrap();
+        }
+        assert_eq!(LockedLedgerFile::open(&path).unwrap().read(), ledger);
+        {
+            let mut file = LockedLedgerFile::open(&path).unwrap();
+            file.write(&Ledger::default()).unwrap();
+            assert_eq!(file.read(), Ledger::default(), "shorter write truncates");
+        }
+        std::fs::write(&path, "{not json").unwrap();
+        assert_eq!(
+            LockedLedgerFile::open(&path).unwrap().read(),
+            Ledger::default()
+        );
+    }
+
+    #[test]
+    fn start_ticks_are_read_after_a_command_name_with_spaces_and_parens() {
+        let stat =
+            "4242 (a b) c)) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
+        assert_eq!(parse_start_ticks(stat), Some(987_654));
+        assert_eq!(parse_start_ticks("4242 (short) S 1"), None);
+    }
+
+    #[test]
+    fn this_process_reads_as_alive_and_a_changed_start_time_as_dead() {
+        let me = super::current_process_identity().unwrap();
+        assert!(super::HostProcesses.is_alive(&me));
+        let reused = ProcessIdentity {
+            start_ticks: me.start_ticks + 1,
+            ..me.clone()
+        };
+        assert!(!super::HostProcesses.is_alive(&reused));
+        let other_boot = ProcessIdentity {
+            boot_id: "another-boot".into(),
+            ..me
+        };
+        assert!(!super::HostProcesses.is_alive(&other_boot));
+    }
+
+    #[test]
+    fn known_screen_readers_are_recognized_by_process_name() {
+        assert!(super::is_screen_reader_process_name("orca"));
+        assert!(!super::is_screen_reader_process_name("cua-driver"));
+    }
 
     #[test]
     fn gnome_default_does_not_claim_a_screen_reader() {

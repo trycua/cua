@@ -25,7 +25,11 @@ export class S1ServiceError extends Error {
 }
 
 type RequestLike = { capture_id?: unknown; candidates: Array<{ id: string }> };
-export type S1Choice = { choice: string | null; confidence: number; probabilities: Record<string, number> };
+export type S1Choice = {
+  choice: string | null;
+  confidence: number;
+  probabilities: Record<string, number>;
+};
 
 function isLoopback(host: string): boolean {
   const bare = host.replace(/^\[|\]$/g, '');
@@ -45,7 +49,12 @@ export function s1ServiceUrl(value?: string): string {
   } catch {
     throw new S1ServiceError(`${URL_ENV} must be an http:// URL on the loopback interface`);
   }
-  if (parsed.protocol !== 'http:' || !isLoopback(parsed.hostname) || parsed.username || parsed.password) {
+  if (
+    parsed.protocol !== 'http:' ||
+    !isLoopback(parsed.hostname) ||
+    parsed.username ||
+    parsed.password
+  ) {
     throw new S1ServiceError(`${URL_ENV} must be an http:// URL on the loopback interface`);
   }
   return url;
@@ -61,27 +70,35 @@ export function validateDecision(decision: unknown, request: RequestLike): Recor
     throw new S1ServiceError('response is not a cua.decision_choice_v1 decision');
   }
   const value = decision as Record<string, unknown>;
-  if (value.schema !== DECISION_SCHEMA) throw new S1ServiceError('response is not a cua.decision_choice_v1 decision');
+  if (value.schema !== DECISION_SCHEMA)
+    throw new S1ServiceError('response is not a cua.decision_choice_v1 decision');
   const kind = value.kind;
-  if (typeof kind !== 'string' || !DECISION_KINDS.has(kind)) throw new S1ServiceError('response kind is not supported');
-  if (value.capture_id !== request.capture_id) throw new S1ServiceError('response capture_id does not match the request');
-  if (kind === 'error') throw new S1ServiceError(`S1 decision failed: ${String(value.reason ?? 'unknown')}`);
+  if (typeof kind !== 'string' || !DECISION_KINDS.has(kind))
+    throw new S1ServiceError('response kind is not supported');
+  if (value.capture_id !== request.capture_id)
+    throw new S1ServiceError('response capture_id does not match the request');
+  if (kind === 'error')
+    throw new S1ServiceError(`S1 decision failed: ${String(value.reason ?? 'unknown')}`);
   const ids = request.candidates.map(({ id }) => id);
   const selected = value.selected_id;
   if (typeof selected !== 'string' || !ids.includes(selected)) {
     throw new S1ServiceError('S1 selected an ID that was not supplied');
   }
   const expectedKind = selected === 'reobserve' || selected === 'abstain' ? selected : 'selected';
-  if (kind !== expectedKind) throw new S1ServiceError('response kind does not match the selected ID');
+  if (kind !== expectedKind)
+    throw new S1ServiceError('response kind does not match the selected ID');
   const probabilities = value.probabilities;
   if (
-    typeof probabilities !== 'object' || probabilities === null || Array.isArray(probabilities)
-    || Object.keys(probabilities).length !== ids.length
-    || !ids.every((id) => finiteUnit((probabilities as Record<string, unknown>)[id]))
+    typeof probabilities !== 'object' ||
+    probabilities === null ||
+    Array.isArray(probabilities) ||
+    Object.keys(probabilities).length !== ids.length ||
+    !ids.every((id) => finiteUnit((probabilities as Record<string, unknown>)[id]))
   ) {
     throw new S1ServiceError('response probabilities do not match the candidate set');
   }
-  if (!finiteUnit(value.confidence)) throw new S1ServiceError('response confidence must be a finite number in [0, 1]');
+  if (!finiteUnit(value.confidence))
+    throw new S1ServiceError('response confidence must be a finite number in [0, 1]');
   return value;
 }
 
@@ -89,7 +106,7 @@ export function validateDecision(decision: unknown, request: RequestLike): Recor
 export async function chooseS1Service(
   request: Record<string, unknown>,
   url?: string,
-  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS
 ): Promise<S1Choice> {
   const validated = validateRequest(request);
   let response: Response;
@@ -106,7 +123,8 @@ export async function chooseS1Service(
   }
   if (!response.ok) throw new S1ServiceError(`S1 service returned HTTP ${response.status}`);
   const text = await response.text();
-  if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES) throw new S1ServiceError('S1 response is too large');
+  if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES)
+    throw new S1ServiceError('S1 response is too large');
   let decision: unknown;
   try {
     decision = JSON.parse(text);

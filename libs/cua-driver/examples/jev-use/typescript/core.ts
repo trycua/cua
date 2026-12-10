@@ -220,12 +220,20 @@ export function parseVisualRegions(
     if (x + width > screenshotWidth || y + height > screenshotHeight) {
       throw new Error('visual region is outside its source screenshot');
     }
-    if (typeof raw.confidence !== 'number' || !Number.isFinite(raw.confidence) || raw.confidence < 0 || raw.confidence > 1) {
+    if (
+      typeof raw.confidence !== 'number' ||
+      !Number.isFinite(raw.confidence) ||
+      raw.confidence < 0 ||
+      raw.confidence > 1
+    ) {
       throw new Error('visual result contains invalid confidence');
     }
     const text = raw.text === undefined || raw.text === null ? undefined : nonempty(raw.text);
     const label = raw.label === undefined || raw.label === null ? undefined : nonempty(raw.label);
-    if ((raw.kind === 'text' && text === undefined) || (raw.kind === 'icon' && label === undefined)) {
+    if (
+      (raw.kind === 'text' && text === undefined) ||
+      (raw.kind === 'icon' && label === undefined)
+    ) {
       throw new Error('visual region is missing content required by its kind');
     }
     if (typeof raw.interactive !== 'boolean') {
@@ -286,7 +294,8 @@ export function validateChoice(
   candidates: Candidate[],
   currentCaptureId?: string
 ): Candidate {
-  if (typeof choice !== 'string' || !choice) throw new Error('provider selected a malformed candidate ID');
+  if (typeof choice !== 'string' || !choice)
+    throw new Error('provider selected a malformed candidate ID');
   const ids = candidates.map((candidate) => candidate.id);
   if (new Set(ids).size !== ids.length) throw new Error('candidate set contains duplicate IDs');
   const candidate = candidates.find((item) => item.id === choice);

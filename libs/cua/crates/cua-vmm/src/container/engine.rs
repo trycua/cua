@@ -382,7 +382,7 @@ fn endpoint_uri(h: &str) -> String {
 fn bounded_output(bin: &Path, args: &[&str]) -> Option<String> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let mut child = Command::new(bin)
+    let mut child = host::no_window(&mut Command::new(bin))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

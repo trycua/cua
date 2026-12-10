@@ -14,9 +14,11 @@
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
 
-use super::batch::{NodeAttr, NodeAttributes};
+use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
+use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
+pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
@@ -40,12 +42,6 @@ pub const DEFAULT_MAX_DEPTH: usize = 25;
 /// Callers can override per-call via `walk_tree`'s `max_elements` parameter
 /// for large accessibility trees.
 pub const DEFAULT_MAX_ELEMENTS: usize = 2_000;
-
-/// Bound each native AX request. Tokio cannot cancel a blocked
-/// `AXUIElementCopyAttributeValue` after `spawn_blocking` starts, so the native
-/// messaging timeout is what keeps an unresponsive app from retaining a worker
-/// indefinitely.
-pub(crate) const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 2.0;
 
 /// Most windows of one app a walk brings up to date (see
 /// [`super::enablement::flush_pending_web_updates`]).
@@ -76,11 +72,13 @@ pub struct AXNode {
     pub identifier: Option<String>,
     pub help: Option<String>,
     pub actions: Vec<String>,
+    pub custom_actions: Vec<super::actions::CustomAction>,
     /// The raw AXUIElementRef pointer value, for caching.
     pub element_ptr: usize,
     /// Depth in the rendered markdown tree (matches the indent level used in
     /// `tree_markdown`). Unnamed AXScrollArea/AXGroup layout wrappers collapse
-    /// so children share the parent's depth; named ones keep their own row.
+    /// so children share the parent's depth; named ones, and unnamed ones
+    /// with a custom action, keep their own row.
     pub depth: usize,
     /// `element_index` of the nearest actionable ancestor, if any. Walks the
     /// rendered tree (so it skips collapsed layout containers).
@@ -103,6 +101,9 @@ pub struct AXNode {
     pub enabled: Option<bool>,
     /// AXSelected. `None` when the app doesn't report the attribute.
     pub selected: Option<bool>,
+    /// AXURL of a link — the target a press would navigate to. Read only for
+    /// actionable `AXLink` nodes; `None` everywhere else.
+    pub url: Option<String>,
     /// True when this node is an AX web-document root or descends from one.
     /// This trust marker is independent of actionable ancestry because
     /// AXWebArea is commonly non-actionable and therefore has no element index.
@@ -117,6 +118,14 @@ struct ControlState {
     max_value: Option<f64>,
     enabled: Option<bool>,
     selected: Option<bool>,
+    url: Option<String>,
+}
+
+/// Roles whose `AXURL` names a navigation target worth surfacing. `AXWebArea`
+/// also carries `AXURL` (the document URL) but is not actionable, so it never
+/// reaches the structured `elements` array.
+fn role_exposes_link_url(role: &str) -> bool {
+    role == "AXLink"
 }
 
 fn read_control_state_if_actionable<F>(is_actionable: bool, read: F) -> ControlState
@@ -160,6 +169,41 @@ fn read_identity_attrs(
     }
 }
 
+/// AXTitle, or, for a control with neither AXTitle nor AXDescription, the
+/// text of its AXTitleUIElement. A SwiftUI grouped `Form` names its toggles
+/// only through that separate label (#6697), and VoiceOver reads it the same
+/// way. Following it costs round trips only for unnamed controls.
+pub(crate) fn title_or_title_element(
+    title: Option<&str>,
+    description: Option<&str>,
+    title_element_text: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let named = |text: Option<&str>| text.is_some_and(|t| !t.trim().is_empty());
+    if named(title) || named(description) {
+        return title.map(str::to_owned);
+    }
+    title_element_text()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// The text of `element`'s AXTitleUIElement: its AXValue (a static text
+/// label), else its AXTitle.
+///
+/// # Safety
+///
+/// `element` must be a valid `AXUIElementRef`.
+pub(crate) unsafe fn copy_title_element_text(
+    element: AXUIElementRef,
+    timeout_seconds: f32,
+) -> Option<String> {
+    let label = copy_element_attr(element, "AXTitleUIElement")?;
+    AXUIElementSetMessagingTimeout(label, timeout_seconds);
+    let [value, title] = copy_string_attrs(label, ["AXValue", "AXTitle"]);
+    CFRelease(label as CFTypeRef);
+    value.filter(|v| !v.trim().is_empty()).or(title)
+}
+
 fn role_supports_value_addressing(role: &str) -> bool {
     matches!(
         role,
@@ -195,6 +239,36 @@ pub struct TreeWalkResult {
     /// [`WindowScope::Matched`] comes with an EMPTY walk, so `nodes` never
     /// describes a window other than the requested one.
     pub window_scope: Option<WindowScope>,
+    /// What the application AX element enumerated, set only when
+    /// `window_scope` is [`WindowScope::AxUnresolved`] after a read of the
+    /// application's top level (issue #4039). Diagnostic only: the walk
+    /// stays empty.
+    pub ax_enumeration: Option<AXEnumerationSummary>,
+}
+
+/// Counts read at the application AX element by a window-scoped walk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AXEnumerationSummary {
+    /// Elements in the application's `AXChildren`.
+    pub children_count: usize,
+    /// Elements in its `AXWindows`, plus a requested window recovered from
+    /// another Space.
+    pub windows_count: usize,
+    /// Top-level elements after the two lists are merged by AX identity.
+    pub union_count: usize,
+    /// Top-level elements whose role is `AXWindow`.
+    pub ax_window_count: usize,
+    /// `AXWindow` elements that `_AXUIElementGetWindow` mapped to any
+    /// CGWindowID.
+    pub mapped_window_count: usize,
+}
+
+impl AXEnumerationSummary {
+    fn count_windows(&mut self, candidates: &[TopLevelCandidate]) {
+        let windows = candidates.iter().filter(|c| c.role == "AXWindow");
+        self.ax_window_count = windows.clone().count();
+        self.mapped_window_count = windows.filter(|c| c.ax_window_id.is_some()).count();
+    }
 }
 
 /// Walk the AX tree of `pid`, optionally filtered to a specific window.
@@ -282,11 +356,14 @@ fn walk_tree_with_web_content(
     mut budget: WalkBudget,
     include_web_content: bool,
 ) -> TreeWalkResult {
+    super::responsiveness::install_default_messaging_timeout();
+
     let mut nodes: Vec<AXNode> = Vec::new();
     let mut lines: Vec<(usize, String)> = Vec::new(); // (depth, line)
     let mut index_counter = 0usize;
     let mut depth_truncated = false;
     let mut window_scope: Option<WindowScope> = None;
+    let mut ax_enumeration: Option<AXEnumerationSummary> = None;
 
     unsafe {
         let app_elem = AXUIElementCreateApplication(pid);
@@ -297,12 +374,11 @@ fn walk_tree_with_web_content(
                 truncated: false,
                 depth_truncated: false,
                 walk: budget.outcome(),
-                // No application AX element at all, so a requested window
-                // certainly did not resolve.
                 window_scope: window_id.map(|_| WindowScope::AxUnresolved {
                     ax_window_count: 0,
                     ax_windows_error: None,
                 }),
+                ax_enumeration: None,
             };
         }
         set_messaging_timeout(app_elem);
@@ -311,6 +387,32 @@ fn walk_tree_with_web_content(
         // the caller's budget, for the app to answer AX (see `super::launch`).
         let mut launch_wait = LaunchWait::new(budget.time_limit());
         let (top_level, walk_these) = loop {
+            // When a specific window is requested, validate WindowServer
+            // existence and PID ownership BEFORE any AX IPC. A stale or
+            // foreign window_id fails fast here without waiting 2s on a
+            // frozen app's Electron enablement or AXWindows fetch (#9253).
+            if let Some(wid) = window_id {
+                use super::window_scope::scope_from_owner;
+                let owner = crate::windows::resolve_window_owner(pid, wid);
+                if let Some(scope) = scope_from_owner(&owner) {
+                    CFRelease(app_elem as CFTypeRef);
+                    return TreeWalkResult {
+                        tree_markdown: String::new(),
+                        nodes,
+                        truncated: false,
+                        depth_truncated: false,
+                        walk: budget.outcome(),
+                        window_scope: Some(scope),
+                        ax_enumeration: None,
+                    };
+                }
+            }
+
+            // Record attempt start before Chromium enablement for
+            // launch_wait.step, so the attempt timestamp includes the
+            // enablement settle time.
+            let attempt_started = Instant::now();
+
             // Chromium/Electron apps (Arc, VS Code, Electron shells) ship their
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it. Without this, the first walk of such an app returns an
@@ -322,10 +424,10 @@ fn walk_tree_with_web_content(
             // the now-materialized (potentially large) tree bounded. An app that
             // has not started answering AX rejects the flip without caching the
             // refusal, so each launch-wait attempt asks again.
-            let attempt_started = Instant::now();
             super::enablement::ensure_chromium_ax_enabled(pid, app_elem);
 
-            let (mut top_level, ax_windows_error) = copy_top_level(app_elem, pid, window_id);
+            let (mut top_level, ax_windows_error, ax_windows_elapsed, mut enumeration) =
+                copy_top_level(app_elem, pid, window_id);
 
             // Scope: keep non-window children (menu bar) + the target window —
             // but ONLY once the target window has actually been identified. When
@@ -333,10 +435,32 @@ fn walk_tree_with_web_content(
             // and walks nothing; it must never fall back to "everything that isn't
             // a window", which is how issue #2237 returned menu bars as panels.
             let Some(wid) = window_id else {
+                // window_id == None: check whether the app is frozen. When
+                // copy_top_level returned an AXWindows error that waited out
+                // the messaging timeout, the app's main thread is blocked.
+                if ax_windows_error.is_some_and(|e| {
+                    super::responsiveness::waited_out_timeout(e, ax_windows_elapsed)
+                }) && !is_still_launching(pid)
+                {
+                    release_all(top_level);
+                    CFRelease(app_elem as CFTypeRef);
+                    budget.stop_for_app_unresponsive();
+                    let walk = budget.outcome();
+                    return TreeWalkResult {
+                        tree_markdown: walk.note().unwrap_or_default(),
+                        nodes,
+                        truncated: walk.truncated(),
+                        depth_truncated: false,
+                        walk,
+                        window_scope: None,
+                        ax_enumeration: None,
+                    };
+                }
                 let walk = top_level.clone();
                 break (top_level, walk);
             };
-            let decision = scope_top_level(&mut top_level, pid, wid, ax_windows_error);
+            let decision =
+                scope_top_level(&mut top_level, pid, wid, ax_windows_error, &mut enumeration);
             if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                 match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
                 {
@@ -348,7 +472,37 @@ fn walk_tree_with_web_content(
                     // Still unresolved because the app never finished
                     // launching: say so instead of blaming the window scope.
                     LaunchStep::TimedOut => budget.stop_for_app_lookup_timeout(),
-                    LaunchStep::Proceed => {}
+                    LaunchStep::Proceed => {
+                        // The app is past its launch. Classify app_unresponsive
+                        // from the real AXWindows fetch: if the fetch returned
+                        // kAXErrorCannotComplete after most of the messaging
+                        // timeout, the app's main thread is blocked. This
+                        // replaces the former upfront `app_unresponsive` probe,
+                        // avoiding a redundant AX IPC round-trip on every
+                        // healthy snapshot (#9253). WindowServer checks
+                        // (window_id_not_found, owner_pid_mismatch) are handled
+                        // by the upfront pre-check and take precedence.
+                        if ax_windows_error.is_some_and(|e| {
+                            super::responsiveness::waited_out_timeout(e, ax_windows_elapsed)
+                        }) {
+                            release_all(top_level);
+                            CFRelease(app_elem as CFTypeRef);
+                            budget.stop_for_app_unresponsive();
+                            let walk = budget.outcome();
+                            return TreeWalkResult {
+                                tree_markdown: walk.note().unwrap_or_default(),
+                                nodes,
+                                truncated: walk.truncated(),
+                                depth_truncated: false,
+                                walk,
+                                window_scope: Some(WindowScope::AxUnresolved {
+                                    ax_window_count: 0,
+                                    ax_windows_error: Some(kAXErrorCannotComplete),
+                                }),
+                                ax_enumeration: None,
+                            };
+                        }
+                    }
                 }
             }
             let walk = decision
@@ -356,6 +510,8 @@ fn walk_tree_with_web_content(
                 .iter()
                 .map(|&index| top_level[index])
                 .collect();
+            ax_enumeration =
+                matches!(decision.scope, WindowScope::AxUnresolved { .. }).then_some(enumeration);
             window_scope = Some(decision.scope);
             break (top_level, walk);
         };
@@ -371,13 +527,23 @@ fn walk_tree_with_web_content(
             }
         }
 
+        // A query read spends `max_elements` on matching rows only, so a
+        // match past a long run of other rows is still reached within
+        // `timeout_ms` (#6270).
+        if let Some(q) = query {
+            budget.count_matches(q);
+        }
+
         // Walk each top-level child at depth 0.
-        for child in walk_these {
+        let shares = SiblingShares::reserve(&mut budget, false, walk_these.len());
+        for (position, child) in walk_these.into_iter().enumerate() {
+            budget.release(shares.of(position));
             walk_element(
                 child,
                 0,
                 0,
                 None,
+                false,
                 false,
                 &mut nodes,
                 &mut lines,
@@ -395,14 +561,15 @@ fn walk_tree_with_web_content(
         CFRelease(app_elem as CFTypeRef);
     }
 
-    let walk = budget.outcome();
     prune_echo_text_rows(&mut lines);
-    let raw_markdown = render_lines(&lines);
+    // The capped filter cuts matches the walk could not charge in time (an
+    // echo row and its matching child confirm at one admission).
     let mut tree_markdown = if let Some(q) = query {
-        cua_driver_core::element_query::filter_tree(&raw_markdown, q)
+        budget.filter_query_rows(&lines, q)
     } else {
-        raw_markdown
+        render_lines(&lines)
     };
+    let walk = budget.outcome();
 
     if let Some(note) = walk.note() {
         tree_markdown.push('\n');
@@ -416,6 +583,7 @@ fn walk_tree_with_web_content(
         depth_truncated,
         walk,
         window_scope,
+        ax_enumeration,
     }
 }
 
@@ -424,19 +592,53 @@ fn walk_tree_with_web_content(
 /// `AXChildren` omits windows when the app isn't frontmost (AppKit
 /// limitation); `AXWindows` returns the window list regardless of activation
 /// state, so the union is the only way to see background windows. Every
-/// returned element is retained; release them with [`release_all`].
+/// returned element is retained; release them with [`release_all`]. The
+/// summary holds the list sizes; [`scope_top_level`] adds the window counts.
 unsafe fn copy_top_level(
     app_elem: AXUIElementRef,
     pid: i32,
     window_id: Option<u32>,
-) -> (Vec<AXUIElementRef>, Option<AXError>) {
-    let mut top_level = copy_children(app_elem);
+) -> (
+    Vec<AXUIElementRef>,
+    Option<AXError>,
+    std::time::Duration,
+    AXEnumerationSummary,
+) {
+    // Time copy_children separately: if it already waited out the timeout
+    // the app is frozen, and calling copy_ax_windows would just block for
+    // another 2s.
+    let children_started = Instant::now();
+    let (mut top_level, children_error) = match copy_children_checked(app_elem) {
+        Ok(children) => (children, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let children_elapsed = children_started.elapsed();
+    let children_count = top_level.len();
+
+    if children_error
+        .is_some_and(|e| super::responsiveness::waited_out_timeout(e, children_elapsed))
+    {
+        let enumeration = AXEnumerationSummary {
+            children_count,
+            ..AXEnumerationSummary::default()
+        };
+        return (top_level, children_error, children_elapsed, enumeration);
+    }
+
+    // Time ax_windows strictly around the AXWindows copy so
+    // copy_children time does not inflate the unresponsive check.
+    let ax_windows_started = Instant::now();
     // A requested window on another Space is absent from AXWindows; the
-    // `_including` variant recovers it by exact CGWindowID.
+    // `_including` variant recovers it by exact CGWindowID. Both branches
+    // preserve the AX error so the caller can detect app_unresponsive.
     let (from_windows, ax_windows_error) = match window_id {
         Some(wid) => copy_ax_windows_including_or_error(app_elem, pid, wid),
-        None => (copy_ax_windows(app_elem), None),
+        None => match copy_ax_windows_or_error(app_elem) {
+            Ok(windows) => (windows, None),
+            Err(error) => (Vec::new(), Some(error)),
+        },
     };
+    let windows_count = from_windows.len();
     for w in from_windows {
         // AXChildren and AXWindows can return different proxy pointers for
         // the same native window. CFEqual compares their AX identity;
@@ -452,7 +654,14 @@ unsafe fn copy_top_level(
             CFRelease(w as CFTypeRef);
         }
     }
-    (top_level, ax_windows_error)
+    let enumeration = AXEnumerationSummary {
+        children_count,
+        windows_count,
+        union_count: top_level.len(),
+        ..AXEnumerationSummary::default()
+    };
+    let ax_windows_elapsed = ax_windows_started.elapsed();
+    (top_level, ax_windows_error, ax_windows_elapsed, enumeration)
 }
 
 /// Decide which of `top_level` a walk scoped to `wid` covers.
@@ -466,11 +675,13 @@ unsafe fn scope_top_level(
     pid: i32,
     wid: u32,
     ax_windows_error: Option<AXError>,
+    enumeration: &mut AXEnumerationSummary,
 ) -> ScopeDecision {
     let mut candidates: Vec<TopLevelCandidate> = top_level
         .iter()
         .map(|&child| top_level_candidate(child))
         .collect();
+    enumeration.count_windows(&candidates);
     if !candidates
         .iter()
         .any(|candidate| candidate.ax_window_id == Some(wid))
@@ -503,9 +714,9 @@ unsafe fn scope_top_level(
 
 unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
     set_messaging_timeout(child);
-    let role = copy_string_attr(child, "AXRole").unwrap_or_default();
-    let subrole = copy_string_attr(child, "AXSubrole");
-    let identifier = copy_string_attr(child, "AXIdentifier");
+    let [role, subrole, identifier] =
+        copy_string_attrs(child, ["AXRole", "AXSubrole", "AXIdentifier"]);
+    let role = role.unwrap_or_default();
     // Match AX window element → CGWindowID via private SPI. Only windows and
     // sheets carry one, so skip the round-trip elsewhere.
     let ax_window_id = if matches!(role.as_str(), "AXWindow" | "AXSheet") {
@@ -532,14 +743,63 @@ fn is_layout_container(role: &str) -> bool {
     matches!(role, "AXGroup" | "AXScrollArea")
 }
 
-/// Whether an AXGroup/AXScrollArea is only a layout wrapper to collapse. A
-/// named one (AXTitle or AXDescription, such as a "Profile" or "Billing"
-/// section) keeps its row, so identical controls in different sections can be
-/// told apart.
-fn collapse_layout_container(role: &str, title: Option<&str>, description: Option<&str>) -> bool {
+/// Whether an AXGroup/AXScrollArea is only a layout wrapper to collapse. One
+/// that carries content (AXTitle or AXDescription, such as a "Profile" or
+/// "Billing" section, or a non-empty AXValue or AXHelp) keeps its row, so
+/// identical controls in different sections can be told apart, and its own
+/// actions (a SwiftUI row's press or custom actions) stay addressable. An
+/// unnamed one keeps its row too when it advertises an app's custom action,
+/// so that action stays reachable by name or envelope (#7714).
+/// `has_custom_action` reads the container's action names, so it runs only
+/// for a container that is otherwise a wrapper; one with only the standard
+/// actions (press, show menu, scroll) still collapses (#6270).
+fn collapse_layout_container(
+    role: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+    has_value_or_help: bool,
+    has_custom_action: impl FnOnce() -> bool,
+) -> bool {
     is_layout_container(role)
         && title.is_none_or(|text| text.trim().is_empty())
         && description.is_none_or(|text| text.trim().is_empty())
+        && !has_value_or_help
+        && !has_custom_action()
+}
+
+/// Whether a node gets a row of its own. A node with no action and nothing to
+/// show collapses into its parent, except a window or sheet, and a group or
+/// scroll area kept for its help: with no action it is an unindexed display
+/// row, and its help is the content that row shows.
+fn keeps_row(role: &str, is_actionable: bool, has_content: bool, has_help: bool) -> bool {
+    is_actionable
+        || has_content
+        || role == "AXWindow"
+        || role == "AXSheet"
+        || (has_help && is_layout_container(role))
+}
+
+/// The actions a node is addressable by. A named group or scroll area whose
+/// only actions are the generic menu and scroll ones every section carries
+/// (SwiftUI, Catalyst and web content) is a section label, not a target, so
+/// it stays an unindexed display row and indexes after it do not shift. One
+/// with an action of its own (a press, an app's custom action) is a target,
+/// and so is a group kept for its value or help, which only an indexed row
+/// shows.
+fn layout_group_actions(
+    role: &str,
+    named: bool,
+    mut advertised: super::actions::ElementActions,
+) -> super::actions::ElementActions {
+    let generic = |action: &String| action == "AXShowMenu" || action.starts_with("AXScroll");
+    if is_layout_container(role)
+        && named
+        && advertised.custom.is_empty()
+        && advertised.standard.iter().all(generic)
+    {
+        advertised.standard.clear();
+    }
+    advertised
 }
 
 /// `max_depth` budget a node's children are walked at. A named layout group
@@ -559,6 +819,7 @@ unsafe fn walk_element(
     depth: usize,
     walk_depth: usize,
     parent_index: Option<usize>,
+    in_native_menu: bool,
     in_web_content: bool,
     nodes: &mut Vec<AXNode>,
     lines: &mut Vec<(usize, String)>,
@@ -572,44 +833,122 @@ unsafe fn walk_element(
         *depth_truncated = true;
         return;
     }
-    // Node and time budget: a refused node is counted as discovered but not
-    // visited, and the walk unwinds with the partial tree it has.
     if !budget.admit() {
         return;
     }
 
-    // Messaging timeouts are per AX object, not inherited from the application
-    // element, so every descendant must be bounded before any attribute read.
     set_messaging_timeout(element);
 
-    // One round trip for every attribute this node can need (see
-    // `super::batch`); the reads below only convert the reply.
-    let attrs = NodeAttributes::read(element);
+    // Under a native menu subtree the children are deferred until
+    // `may_read_children` decides the menu is open.
+    let started = Instant::now();
+    let attrs = NodeAttributes::read(element, children_read_for(in_native_menu));
+    if let Some(error) = attrs.unanswered_error() {
+        if super::responsiveness::waited_out_timeout(error, started.elapsed()) {
+            budget.stop_for_app_unresponsive();
+            return;
+        }
+    }
     let role = attrs
         .string(NodeAttr::Role)
         .unwrap_or_else(|| "AXUnknown".into());
 
+    // A Single fallback whose circuit breaker tripped means the app stopped
+    // answering individual attribute reads. Stop the walk for the same reason
+    // as an Unanswered batch, so WalkBudget reports AppUnresponsive instead
+    // of letting siblings pay 2s each until plain Timeout.
+    if attrs.timed_out() {
+        budget.stop_for_app_unresponsive();
+        return;
+    }
+
+    // Compute in_web_content BEFORE the menu-read decision: ARIA
+    // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
+    // so its children must always be read inside web content.
     let in_web_content = in_web_content || is_web_content_role(&role);
     if in_web_content && !include_web_content {
         return;
     }
 
-    // Names decide whether a group is only a layout wrapper; a kept node
-    // reuses them below.
+    // Sticky: once inside a native menu subtree (outside web content),
+    // all descendants use Deferred so intermediate wrappers (AXGroup,
+    // AXScrollArea) cannot trigger batched AXChildren reads.
+    let in_native_menu = !in_web_content && (in_native_menu || is_native_menu_subtree_root(&role));
+
+    // In web content, always read children (ARIA menus are safe). In native
+    // menus, only read children of open (selected) items. An AXMenu under a
+    // closed AXPopUpButton/AXMenuButton has no screen rect (#9253).
+    let reads_children = if in_web_content {
+        true
+    } else {
+        may_read_children(
+            &role,
+            attrs.bool(NodeAttr::Selected),
+            attrs.screen_rect().is_some(),
+        )
+    };
+
+    // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
+    // the Swift reference: title → "title", description → (description).
+    // This is critical for Calculator where AXTitle="" but AXDescription="2"
+    // (digit buttons). Merging them would produce "2" (quoted) instead of (2)
+    // (parens), breaking _find_calc_button which searches for "(2)".
     let title = attrs.string(NodeAttr::Title);
+    // Read AXValue once with enough type information to preserve the existing
+    // string-only markdown while also exposing numeric/boolean control state.
+    let copied_value = attrs.stringish(NodeAttr::Value);
+    let value = copied_value
+        .as_ref()
+        .and_then(|copied| copied.string_value.clone());
+    let value = value.filter(|v| !v.trim().is_empty());
     let description = attrs.string(NodeAttr::Description);
-    if collapse_layout_container(&role, title.as_deref(), description.as_deref()) {
-        // Still recurse — children may be interesting. Layout containers
-        // collapse, so children inherit the parent's depth AND the same
-        // parent_index (no actionable node was emitted here).
-        let children = attrs.children();
+    let identifier = attrs.string(NodeAttr::Identifier);
+    let help = attrs
+        .string(NodeAttr::Help)
+        .filter(|h| !h.trim().is_empty());
+
+    // A Single fallback whose circuit breaker tripped on the scalar reads
+    // above (Selected, screen_rect, Title, Description, Value, Help) must
+    // stop the walk even when reads_children is false, which skips
+    // children_of and its own timed_out check.
+    if attrs.timed_out() {
+        budget.stop_for_app_unresponsive();
+        return;
+    }
+
+    // An otherwise-collapsible wrapper reads its action names first; keep
+    // them so a kept container does not read them twice.
+    let mut wrapper_actions = None;
+    if collapse_layout_container(
+        &role,
+        title.as_deref(),
+        description.as_deref(),
+        value.is_some() || help.is_some(),
+        || {
+            let actions = super::actions::split(copy_action_names(element));
+            let custom = !actions.custom.is_empty();
+            wrapper_actions = Some(actions);
+            custom
+        },
+    ) {
+        let (children, children_timed_out) = if reads_children {
+            attrs.children_of(element)
+        } else {
+            (Vec::new(), false)
+        };
+        if children_timed_out {
+            budget.stop_for_app_unresponsive();
+        }
         drop(attrs);
-        for child in children {
+        let shares = SiblingShares::reserve(budget, in_web_content, children.len());
+        for (position, child) in children.into_iter().enumerate() {
+            budget.release(shares.of(position));
             walk_element(
                 child,
                 depth,
                 walk_depth,
                 parent_index,
+                in_native_menu,
                 in_web_content,
                 nodes,
                 lines,
@@ -623,32 +962,13 @@ unsafe fn walk_element(
         }
         return;
     }
-
-    // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
-    // the Swift reference: title → "title", description → (description).
-    // This is critical for Calculator where AXTitle="" but AXDescription="2"
-    // (digit buttons). Merging them would produce "2" (quoted) instead of (2)
-    // (parens), breaking _find_calc_button which searches for "(2)".
-    // Read AXValue once with enough type information to preserve the existing
-    // string-only markdown while also exposing numeric/boolean control state.
-    let copied_value = attrs.stringish(NodeAttr::Value);
-    let value = copied_value
-        .as_ref()
-        .and_then(|copied| copied.string_value.clone());
-    let value = value.filter(|v| !v.trim().is_empty());
-    let identifier = attrs.string(NodeAttr::Identifier);
-    let help = attrs
-        .string(NodeAttr::Help)
-        .filter(|h| !h.trim().is_empty());
-    // A named group or scroll area kept above is a section label, not a
-    // target: its actions are generic scroll and menu ones (SwiftUI and
-    // Catalyst sections carry them), and indexing it would renumber every
-    // element after it. It stays a display row, as unaddressable as before.
-    let actions = if is_layout_container(&role) {
-        Vec::new()
-    } else {
-        copy_action_names(element)
-    };
+    let named = !title.as_deref().unwrap_or("").trim().is_empty()
+        || !description.as_deref().unwrap_or("").trim().is_empty();
+    let advertised = layout_group_actions(
+        &role,
+        named,
+        wrapper_actions.unwrap_or_else(|| super::actions::split(copy_action_names(element))),
+    );
 
     // Some native controls expose no AX action names but do expose a writable
     // AXValue. Finder's transient inline-rename field is the important case:
@@ -656,7 +976,7 @@ unsafe fn walk_element(
     // field but unable to call set_value on it. Probe writability only for the
     // small family of value controls so arbitrary display nodes do not pay an
     // extra AX round trip.
-    let value_settable = actions.is_empty()
+    let value_settable = advertised.is_empty()
         && role_supports_value_addressing(&role)
         && is_attribute_settable(element, "AXValue");
     // A disabled control is still indexed and published with `enabled: false`:
@@ -665,12 +985,19 @@ unsafe fn walk_element(
     // click, right_click, double_click, set_value and type_text re-read
     // AXEnabled before dispatch and refuse a disabled token target with
     // `element_disabled` (`tools::refuse_if_disabled`).
-    let enabled = if !actions.is_empty() || value_settable {
+    let enabled = if !advertised.is_empty() || value_settable {
         attrs.bool(NodeAttr::Enabled)
     } else {
         None
     };
-    let is_actionable = is_addressable(!actions.is_empty(), value_settable);
+    let is_actionable = is_addressable(!advertised.is_empty(), value_settable);
+    let title = if is_actionable {
+        title_or_title_element(title.as_deref(), description.as_deref(), || {
+            copy_title_element_text(element, AX_MESSAGING_TIMEOUT_SECONDS)
+        })
+    } else {
+        title
+    };
     let identity = read_identity_attrs(is_actionable, value.is_none(), |attr| attrs.string(attr));
     let value = value.or_else(|| identity.placeholder.clone());
 
@@ -681,15 +1008,30 @@ unsafe fn walk_element(
     let has_content =
         !visible_title.is_empty() || !visible_description.is_empty() || !visible_value.is_empty();
 
-    if !is_actionable && !has_content && role != "AXWindow" && role != "AXSheet" {
-        let children = attrs.children();
+    if !keeps_row(&role, is_actionable, has_content, help.is_some()) {
+        let (child_depth, child_walk_depth) = if is_layout_container(&role) {
+            (depth, walk_depth)
+        } else {
+            (depth + 1, walk_depth + 1)
+        };
+        let (children, children_timed_out) = if reads_children {
+            attrs.children_of(element)
+        } else {
+            (Vec::new(), false)
+        };
+        if children_timed_out {
+            budget.stop_for_app_unresponsive();
+        }
         drop(attrs);
-        for child in children {
+        let shares = SiblingShares::reserve(budget, in_web_content, children.len());
+        for (position, child) in children.into_iter().enumerate() {
+            budget.release(shares.of(position));
             walk_element(
                 child,
-                depth + 1,
-                walk_depth + 1,
+                child_depth,
+                child_walk_depth,
                 parent_index,
+                in_native_menu,
                 in_web_content,
                 nodes,
                 lines,
@@ -723,6 +1065,14 @@ unsafe fn walk_element(
         max_value: attrs.number(NodeAttr::MaxValue),
         enabled,
         selected: attrs.bool(NodeAttr::Selected),
+        url: if role_exposes_link_url(&role) {
+            attrs
+                .url(NodeAttr::Url)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        },
     });
     let node = if is_actionable {
         let idx = *counter;
@@ -752,7 +1102,8 @@ unsafe fn walk_element(
             subrole: identity.subrole,
             identifier: identifier.clone(),
             help: help.clone(),
-            actions: actions.clone(),
+            actions: advertised.standard,
+            custom_actions: advertised.custom,
             element_ptr,
             depth,
             parent_element_index: parent_index,
@@ -763,6 +1114,7 @@ unsafe fn walk_element(
             max_value: control_state.max_value,
             enabled: control_state.enabled,
             selected: control_state.selected,
+            url: control_state.url.clone(),
             in_web_content,
         }
     } else {
@@ -789,6 +1141,7 @@ unsafe fn walk_element(
             identifier: identifier.clone(),
             help: help.clone(),
             actions: vec![],
+            custom_actions: vec![],
             element_ptr,
             depth,
             parent_element_index: parent_index,
@@ -799,6 +1152,7 @@ unsafe fn walk_element(
             max_value: control_state.max_value,
             enabled: control_state.enabled,
             selected: control_state.selected,
+            url: control_state.url.clone(),
             in_web_content,
         }
     };
@@ -808,32 +1162,34 @@ unsafe fn walk_element(
     // indexed rows are addressable in click(element_index=N)).
     let next_parent = node.element_index.or(parent_index);
 
-    // A closed menu of the menu bar stays collapsed when the caller asked for
-    // it: its items are reachable through invoke_menu or a query, and walking
-    // them cost most of a read (94% of a Chrome window read in a VM check)
-    // and ate the node budget before the window content.
-    let collapse_here = role == "AXMenuBarItem"
-        && MENUS_COLLAPSED.with(std::cell::Cell::get)
-        && attrs.bool(NodeAttr::Selected) != Some(true);
-    let line = if role == "AXMenuBar" && MENUS_COLLAPSED.with(std::cell::Cell::get) {
+    // The menu bar row says how to reach the items of its closed menus.
+    let line = if role == "AXMenuBar" {
         format!("{} {COLLAPSED_MENU_NOTE}", format_node_line(&node))
     } else {
         format_node_line(&node)
     };
+    observe_surviving_row(budget, lines, depth, &line);
     lines.push((depth, line));
     nodes.push(node);
-    if collapse_here {
-        return;
-    }
 
-    let children = attrs.children();
+    let (children, children_timed_out) = if reads_children {
+        attrs.children_of(element)
+    } else {
+        (Vec::new(), false)
+    };
+    if children_timed_out {
+        budget.stop_for_app_unresponsive();
+    }
     drop(attrs);
-    for child in children {
+    let shares = SiblingShares::reserve(budget, in_web_content, children.len());
+    for (position, child) in children.into_iter().enumerate() {
+        budget.release(shares.of(position));
         walk_element(
             child,
             depth + 1,
             child_walk_depth(&role, walk_depth),
             next_parent,
+            in_native_menu,
             in_web_content,
             nodes,
             lines,
@@ -847,6 +1203,50 @@ unsafe fn walk_element(
     }
 }
 
+/// Most children a node holds nodes for (see [`SiblingShares`]). A pane,
+/// toolbar or button row is this small; a list or table is not.
+const MAX_RESERVED_SIBLINGS: usize = 16;
+
+/// Most nodes held for one sibling: enough for a later container's own row
+/// and a few controls nested in it (a button bar inside an unnamed group).
+const MAX_SHARE_PER_SIBLING: usize = 8;
+
+/// Nodes of the budget held for a native node's children before the first is
+/// walked, so a deep early child cannot use up `max_elements` before the
+/// children after it get rows. An Open panel's file browser holds hundreds of
+/// rows and took the whole default budget ahead of the panel's Cancel and Open
+/// buttons, so a read of the panel showed no way to answer it (#3351).
+///
+/// Each child's share is at most [`MAX_SHARE_PER_SIBLING`], spread evenly
+/// over what is free. Lists and tables (more than [`MAX_RESERVED_SIBLINGS`]
+/// children) and web content keep their depth-first order, so their first
+/// rows still show their cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SiblingShares {
+    held: usize,
+    children: usize,
+}
+
+impl SiblingShares {
+    fn reserve(budget: &mut WalkBudget, in_web_content: bool, children: usize) -> Self {
+        let held = if in_web_content || children > MAX_RESERVED_SIBLINGS {
+            0
+        } else {
+            budget.reserve(children * MAX_SHARE_PER_SIBLING)
+        };
+        Self { held, children }
+    }
+
+    /// The nodes held for the child at `position`; the walker releases them
+    /// just before walking it. The shares add up to `held`.
+    fn of(self, position: usize) -> usize {
+        if self.children == 0 {
+            return 0;
+        }
+        self.held / self.children + usize::from(position < self.held % self.children)
+    }
+}
+
 fn is_web_content_role(role: &str) -> bool {
     let normalized = role
         .chars()
@@ -854,6 +1254,54 @@ fn is_web_content_role(role: &str) -> bool {
         .flat_map(char::to_lowercase)
         .collect::<String>();
     normalized.contains("webarea") || normalized.contains("documentweb") || normalized == "document"
+}
+
+#[cfg(test)]
+mod sibling_reservation_tests {
+    use super::{SiblingShares, MAX_RESERVED_SIBLINGS, MAX_SHARE_PER_SIBLING};
+    use cua_driver_core::walk_budget::WalkBudget;
+
+    #[test]
+    fn a_pane_holds_nodes_for_each_child_but_a_list_does_not() {
+        let mut budget = WalkBudget::nodes_only(250);
+        let pane = SiblingShares::reserve(&mut budget, false, 5);
+        assert_eq!(pane.of(0), MAX_SHARE_PER_SIBLING);
+        let list = SiblingShares::reserve(&mut budget, false, MAX_RESERVED_SIBLINGS + 1);
+        assert_eq!(list.of(0), 0);
+        let web = SiblingShares::reserve(&mut budget, true, 5);
+        assert_eq!(web.of(0), 0);
+    }
+
+    #[test]
+    fn a_short_budget_is_spread_evenly_and_fully_released() {
+        let mut budget = WalkBudget::nodes_only(8);
+        assert!(budget.admit());
+        // 7 free nodes over 3 children: 3, 2, 2.
+        let shares = SiblingShares::reserve(&mut budget, false, 3);
+        assert_eq!((0..3).map(|i| shares.of(i)).collect::<Vec<_>>(), [3, 2, 2]);
+    }
+
+    /// A deep first child, then a group whose two buttons sit one level down:
+    /// the group's share leaves room for both buttons.
+    #[test]
+    fn a_later_group_keeps_rows_for_its_nested_controls() {
+        let mut budget = WalkBudget::nodes_only(40);
+        assert!(budget.admit(), "sheet");
+        let sheet = SiblingShares::reserve(&mut budget, false, 2);
+        budget.release(sheet.of(0));
+        let mut deep = 0;
+        while budget.admit() {
+            deep += 1;
+        }
+        assert!(deep > 0, "the file list still gets the free nodes");
+        budget.release(sheet.of(1));
+        assert!(budget.admit(), "button group");
+        let group = SiblingShares::reserve(&mut budget, false, 2);
+        for button in 0..2 {
+            budget.release(group.of(button));
+            assert!(budget.admit(), "button {button}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -900,8 +1348,14 @@ fn format_node_line(node: &AXNode) -> String {
         parts.push_str(&format!(" ({})", d));
     }
 
-    // Bracketed metadata block (identifier, help, actions).
-    if node.element_index.is_some() {
+    // Bracketed metadata block (identifier, help, actions). An unindexed row
+    // shows only its help, which a group kept for its help has no other way
+    // to show.
+    if node.element_index.is_none() {
+        if let Some(h) = &node.help {
+            parts.push_str(&format!(" [help=\"{}\"]", h));
+        }
+    } else {
         let mut attrs: Vec<String> = Vec::new();
         if let Some(id) = node
             .identifier
@@ -925,6 +1379,15 @@ fn format_node_line(node: &AXNode) -> String {
         if !shown.is_empty() {
             attrs.push(format!("actions=[{}]", shown.join(",")));
         }
+        if !node.custom_actions.is_empty() {
+            let action_str = node
+                .custom_actions
+                .iter()
+                .map(|action| serde_json::to_string(&action.name).expect("string serialization"))
+                .collect::<Vec<_>>()
+                .join(",");
+            attrs.push(format!("custom_actions=[{}]", action_str));
+        }
         if !attrs.is_empty() {
             parts.push_str(" [");
             parts.push_str(&attrs.join(" "));
@@ -935,23 +1398,12 @@ fn format_node_line(node: &AXNode) -> String {
     parts
 }
 
-thread_local! {
-    static MENUS_COLLAPSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Shown on the menu bar row of a read whose menus were not walked.
+/// Shown on the menu bar row. A read lists the menu titles and the items of
+/// an open menu only; the items of a closed menu are never read (see
+/// `super::menu_reads`).
 pub(crate) const COLLAPSED_MENU_NOTE: &str =
-    "(menus collapsed: run an item with invoke_menu path, or pass query to search menu items)";
-
-/// Run `walk` with the menu bar's closed menus collapsed (or not) on this
-/// thread. Only `get_window_state` collapses; every other walker keeps the
-/// full menu tree.
-pub fn with_menus_collapsed<T>(collapse: bool, walk: impl FnOnce() -> T) -> T {
-    let previous = MENUS_COLLAPSED.with(|flag| flag.replace(collapse));
-    let result = walk();
-    MENUS_COLLAPSED.with(|flag| flag.set(previous));
-    result
-}
+    "(menus collapsed: closed menus are not read; run an item with invoke_menu path, \
+     which lists a level's items when a segment is not found)";
 
 /// Actions every web-content element advertises. Listing them on each row
 /// cost about a third of a web tree's text and told the caller nothing; the
@@ -968,17 +1420,8 @@ fn prune_echo_text_rows(lines: &mut Vec<(usize, String)>) {
     let mut keep = vec![true; lines.len()];
     for i in 0..lines.len() {
         let (depth, line) = &lines[i];
-        let Some(text) = echo_text_of(line) else {
-            continue;
-        };
         let is_leaf = lines.get(i + 1).is_none_or(|(next, _)| next <= depth);
-        if !is_leaf || *depth == 0 {
-            continue;
-        }
-        let parent = lines[..i].iter().rev().find(|(d, _)| *d + 1 == *depth);
-        if parent.is_some_and(|(_, parent_line)| {
-            parent_line.starts_with("- [") && quoted_text_contains(parent_line, text)
-        }) {
+        if is_leaf && echoes_its_parent(&lines[..i], *depth, line) {
             keep[i] = false;
         }
     }
@@ -988,6 +1431,45 @@ fn prune_echo_text_rows(lines: &mut Vec<(usize, String)>) {
         index += 1;
         kept
     });
+}
+
+/// Whether `line`, about to follow `before`, is a bare static-text row whose
+/// text its indexed parent row already shows. [`prune_echo_text_rows`] drops
+/// such a row when it turns out to be a leaf.
+fn echoes_its_parent(before: &[(usize, String)], depth: usize, line: &str) -> bool {
+    let Some(text) = echo_text_of(line) else {
+        return false;
+    };
+    if depth == 0 {
+        return false;
+    }
+    before
+        .iter()
+        .rev()
+        .find(|(d, _)| *d + 1 == depth)
+        .is_some_and(|(_, parent_line)| {
+            parent_line.starts_with("- [") && quoted_text_contains(parent_line, text)
+        })
+}
+
+/// Report `line`, about to be pushed after `lines`, to a query budget the
+/// way the tree will show it: an echo row counts only once a child below it
+/// shows [`prune_echo_text_rows`] will keep it, so a pruned duplicate never
+/// spends one of `max_elements` (#6270).
+fn observe_surviving_row(
+    budget: &mut WalkBudget,
+    lines: &[(usize, String)],
+    depth: usize,
+    line: &str,
+) {
+    if let Some(((previous_depth, previous), before)) = lines.split_last() {
+        if depth > *previous_depth && echoes_its_parent(before, *previous_depth, previous) {
+            budget.observe_row(previous);
+        }
+    }
+    if !echoes_its_parent(lines, depth, line) {
+        budget.observe_row(line);
+    }
 }
 
 /// The text of a bare static-text row: `- [N] AXStaticText = "text"` with
@@ -1027,25 +1509,195 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    /// Issue #4039: an unresolved scope reports how many top-level AXWindows
+    /// the SPI mapped to any CGWindowID, apart from how many there were.
+    #[test]
+    fn enumeration_counts_windows_and_mapped_windows_only() {
+        let mut enumeration = AXEnumerationSummary {
+            children_count: 3,
+            windows_count: 2,
+            union_count: 4,
+            ..AXEnumerationSummary::default()
+        };
+        enumeration.count_windows(&[
+            TopLevelCandidate::new("AXMenuBar", None),
+            TopLevelCandidate::new("AXWindow", Some(11)),
+            TopLevelCandidate::new("AXWindow", None),
+            TopLevelCandidate::new("AXSheet", Some(12)),
+        ]);
+        assert_eq!(
+            enumeration,
+            AXEnumerationSummary {
+                children_count: 3,
+                windows_count: 2,
+                union_count: 4,
+                ax_window_count: 2,
+                mapped_window_count: 1,
+            }
+        );
+    }
+
     #[test]
     fn named_layout_groups_keep_their_row_and_unnamed_wrappers_collapse() {
+        // A container with content keeps its row without reading actions.
+        let unread = || -> bool { panic!("read the actions of a container with content") };
         for role in ["AXGroup", "AXScrollArea"] {
-            assert!(!collapse_layout_container(role, Some("Billing"), None));
-            assert!(!collapse_layout_container(role, None, Some("Profile")));
+            assert!(!collapse_layout_container(
+                role,
+                Some("Billing"),
+                None,
+                false,
+                unread
+            ));
+            assert!(!collapse_layout_container(
+                role,
+                None,
+                Some("Profile"),
+                false,
+                unread
+            ));
             assert!(!collapse_layout_container(
                 role,
                 Some("  "),
-                Some("Billing")
+                Some("Billing"),
+                false,
+                unread
             ));
-            assert!(collapse_layout_container(role, None, None));
-            assert!(collapse_layout_container(role, Some(" "), Some("\n\t")));
+            // An unnamed group with its own value or help is content, not a
+            // wrapper.
+            assert!(!collapse_layout_container(role, None, None, true, unread));
+            assert!(collapse_layout_container(role, None, None, false, || false));
+            assert!(collapse_layout_container(
+                role,
+                Some(" "),
+                Some("\n\t"),
+                false,
+                || false
+            ));
         }
-        assert!(!collapse_layout_container("AXButton", None, None));
-        assert!(!collapse_layout_container("AXWebArea", None, None));
-        // A kept group is a display row: its actions are not read, so it gets
-        // no element_index and indexes after it do not shift.
+        assert!(!collapse_layout_container(
+            "AXButton", None, None, false, unread
+        ));
+        assert!(!collapse_layout_container(
+            "AXWebArea",
+            None,
+            None,
+            false,
+            unread
+        ));
         assert!(is_layout_container("AXGroup") && is_layout_container("AXScrollArea"));
         assert!(!is_layout_container("AXButton"));
+    }
+
+    #[test]
+    fn an_unnamed_wrapper_with_a_custom_action_keeps_an_indexed_row() {
+        let advertised = |names: &[&str]| {
+            super::super::actions::split(names.iter().map(|n| (*n).to_owned()).collect())
+        };
+        let has_custom = |names: &[&str]| !advertised(names).custom.is_empty();
+        let archive = "Name:Archive Row\nTarget:0x0\nSelector:(null)";
+        for role in ["AXGroup", "AXScrollArea"] {
+            // Standard actions alone leave a pure layout wrapper (#6270).
+            for standard in [
+                &[][..],
+                &["AXPress", "AXShowMenu"][..],
+                &["AXScrollToVisible", "AXScrollDownByPage"][..],
+            ] {
+                assert!(collapse_layout_container(role, None, None, false, || {
+                    has_custom(standard)
+                }));
+            }
+            // An app's custom action keeps the container (#7714).
+            assert!(!collapse_layout_container(role, None, None, false, || {
+                has_custom(&[archive])
+            }));
+            let kept = layout_group_actions(role, false, advertised(&["AXShowMenu", archive]));
+            assert_eq!(kept.standard, ["AXShowMenu"]);
+            assert_eq!(kept.custom.len(), 1);
+            assert_eq!(kept.custom[0].name, "Archive Row");
+            assert_eq!(kept.custom[0].raw, archive);
+            assert!(keeps_row(
+                role,
+                is_addressable(!kept.is_empty(), false),
+                false,
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn a_kept_group_is_addressable_only_by_an_action_of_its_own() {
+        let actions = |names: &[&str]| {
+            super::super::actions::split(names.iter().map(|n| (*n).to_owned()).collect())
+        };
+        // Web and SwiftUI sections advertise only menu and scroll actions:
+        // the group stays a display row, so an echoing text child keeps
+        // its own index (#7780).
+        for generic in [
+            &["AXShowMenu", "AXScrollToVisible"][..],
+            &["AXScrollUpByPage", "AXScrollDownByPage"][..],
+            &[][..],
+        ] {
+            assert!(layout_group_actions("AXGroup", true, actions(generic)).is_empty());
+            assert!(layout_group_actions("AXScrollArea", true, actions(generic)).is_empty());
+        }
+        let pressable = layout_group_actions("AXGroup", true, actions(&["AXPress", "AXShowMenu"]));
+        assert_eq!(pressable.standard, ["AXPress", "AXShowMenu"]);
+        let custom = layout_group_actions(
+            "AXGroup",
+            true,
+            actions(&["AXShowMenu", "Name:Pin List\nTarget:0x0\nSelector:(null)"]),
+        );
+        assert_eq!(custom.standard, ["AXShowMenu"]);
+        assert_eq!(custom.custom.len(), 1);
+        // A group kept for its help or value has no name to show as a
+        // display row, so it keeps its actions and its index.
+        let help_only = layout_group_actions("AXGroup", false, actions(&["AXShowMenu"]));
+        assert_eq!(help_only.standard, ["AXShowMenu"]);
+        // Other roles keep every action they advertise.
+        let menu_only = layout_group_actions("AXImage", true, actions(&["AXShowMenu"]));
+        assert_eq!(menu_only.standard, ["AXShowMenu"]);
+    }
+
+    #[test]
+    fn a_help_only_group_with_no_action_keeps_an_unindexed_row() {
+        for role in ["AXGroup", "AXScrollArea"] {
+            assert!(keeps_row(role, false, false, true));
+            assert!(!keeps_row(role, false, false, false));
+        }
+        // Help alone does not keep a row for another role's empty node.
+        assert!(!keeps_row("AXImage", false, false, true));
+        assert!(keeps_row("AXWindow", false, false, false));
+
+        let node = AXNode {
+            element_index: None,
+            role: "AXGroup".into(),
+            title: None,
+            value: None,
+            description: None,
+            placeholder: None,
+            subrole: None,
+            identifier: Some("grp-help-only".into()),
+            help: Some("Swipe left to archive.".into()),
+            actions: vec![],
+            custom_actions: vec![],
+            element_ptr: 0,
+            depth: 1,
+            parent_element_index: None,
+            frame: None,
+            value_state: None,
+            value_description: None,
+            min_value: None,
+            max_value: None,
+            enabled: None,
+            selected: None,
+            url: None,
+            in_web_content: false,
+        };
+        assert_eq!(
+            format_node_line(&node),
+            "- AXGroup [help=\"Swipe left to archive.\"]"
+        );
     }
 
     #[test]
@@ -1071,6 +1723,7 @@ mod tests {
             identifier: None,
             help: None,
             actions: vec!["AXPress".into()],
+            custom_actions: vec![],
             element_ptr: 0,
             depth: 2,
             parent_element_index: None,
@@ -1081,12 +1734,54 @@ mod tests {
             max_value: None,
             enabled: Some(false),
             selected: None,
+            url: None,
             in_web_content: false,
         };
         assert_eq!(
             format_node_line(&node),
             "- [7] AXCheckBox \"Reset\" [enabled=false actions=[press]]"
         );
+    }
+
+    #[test]
+    fn a_custom_action_name_cannot_add_tree_rows() {
+        let node = AXNode {
+            element_index: Some(4),
+            role: "AXCell".into(),
+            title: None,
+            value: None,
+            description: None,
+            placeholder: None,
+            subrole: None,
+            identifier: None,
+            help: None,
+            actions: vec!["AXPress".into()],
+            custom_actions: crate::ax::actions::split(vec![
+                "Name:Pin List\nTarget:0x0\nSelector:(null)".into(),
+                "Name:Move Down\nTarget:0x0\nSelector:(null)".into(),
+            ])
+            .custom,
+            element_ptr: 0,
+            depth: 0,
+            parent_element_index: None,
+            frame: None,
+            value_state: None,
+            value_description: None,
+            min_value: None,
+            max_value: None,
+            enabled: Some(true),
+            selected: None,
+            url: None,
+            in_web_content: false,
+        };
+        let rendered = format_node_line(&node);
+        assert_eq!(rendered.lines().count(), 1, "{rendered}");
+        assert!(rendered.contains("actions=[press]"), "{rendered}");
+        assert!(
+            rendered.contains("custom_actions=[\"Pin List\",\"Move Down\"]"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Selector"), "{rendered}");
     }
 
     #[test]
@@ -1160,6 +1855,34 @@ mod tests {
     }
 
     #[test]
+    fn an_unnamed_control_takes_its_title_element_text() {
+        let label = || Some(" Launch at login ".to_owned());
+        assert_eq!(
+            title_or_title_element(None, None, label).as_deref(),
+            Some("Launch at login")
+        );
+        assert_eq!(
+            title_or_title_element(Some(" "), Some(""), label).as_deref(),
+            Some("Launch at login")
+        );
+        assert_eq!(title_or_title_element(None, None, || None), None);
+        assert_eq!(
+            title_or_title_element(None, None, || Some("  ".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_named_control_never_reads_its_title_element() {
+        let unread = || -> Option<String> { panic!("AXTitleUIElement read for a named control") };
+        assert_eq!(
+            title_or_title_element(Some("Save"), None, unread).as_deref(),
+            Some("Save")
+        );
+        assert_eq!(title_or_title_element(None, Some("2"), unread), None);
+    }
+
+    #[test]
     fn actionable_nodes_read_placeholder_and_subrole_once() {
         for value_is_empty in [false, true] {
             let (reads, identity) = identity_reads(true, value_is_empty);
@@ -1171,14 +1894,92 @@ mod tests {
             assert_eq!(identity.subrole.as_deref(), Some("raw AXSubrole"));
         }
     }
+
+    #[test]
+    fn link_url_is_read_only_for_links() {
+        assert!(role_exposes_link_url("AXLink"));
+        for role in [
+            "AXWebArea",
+            "AXButton",
+            "AXStaticText",
+            "AXImage",
+            "AXTextField",
+        ] {
+            assert!(!role_exposes_link_url(role), "{role}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod lean_row_tests {
-    use super::{echo_text_of, prune_echo_text_rows};
+    use super::{echo_text_of, observe_surviving_row, prune_echo_text_rows};
+    use cua_driver_core::walk_budget::WalkBudget;
 
     fn rows(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
         lines.iter().map(|(d, l)| (*d, l.to_string())).collect()
+    }
+
+    /// A query budget counts the rows pruning keeps: an echo of a matching
+    /// button does not spend a slot, so a later match still fits (#6270).
+    #[test]
+    fn a_query_budget_counts_only_rows_that_survive_pruning() {
+        let mut budget = WalkBudget::new(60_000, 2);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        let mut push = |budget: &mut WalkBudget, depth: usize, line: &str| {
+            assert!(budget.admit(), "{line}");
+            observe_surviving_row(budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        };
+        push(&mut budget, 0, "- AXWindow \"Doc\"");
+        push(
+            &mut budget,
+            1,
+            "- [0] AXButton \"Save\" [actions=[AXPress]]",
+        );
+        push(&mut budget, 2, "- AXStaticText = \"Save\"");
+        push(
+            &mut budget,
+            1,
+            "- [1] AXButton \"Save As\" [actions=[AXPress]]",
+        );
+        assert!(!budget.admit(), "two surviving matches spend the budget");
+        prune_echo_text_rows(&mut lines);
+        assert_eq!(lines.len(), 3);
+
+        // An echo row that has a child is kept, and counts once it does.
+        let mut budget = WalkBudget::new(60_000, 2);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        for (depth, line) in [
+            (0, "- [0] AXButton \"Save\" [actions=[AXPress]]"),
+            (1, "- AXStaticText = \"Save\""),
+        ] {
+            assert!(budget.admit());
+            observe_surviving_row(&mut budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        }
+        assert!(budget.admit(), "the leaf echo has not counted");
+        observe_surviving_row(&mut budget, &lines, 2, "- AXImage");
+        assert!(!budget.admit(), "its child made it count");
+
+        // A matching child confirms its echo parent at the same admission,
+        // so the walk ends one match over; the capped filter cuts it.
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        for (depth, line) in [
+            (0, "- [0] AXButton \"Save\" [actions=[AXPress]]"),
+            (1, "- AXStaticText = \"Save\""),
+            (2, "- AXStaticText = \"Save draft\""),
+        ] {
+            observe_surviving_row(&mut budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        }
+        prune_echo_text_rows(&mut lines);
+        let tree = budget.filter_query_rows(&lines, "Save");
+        assert_eq!(tree.lines().count(), 1, "{tree}");
+        assert!(budget.outcome().truncated());
     }
 
     #[test]
@@ -1224,16 +2025,15 @@ mod lean_row_tests {
         assert_eq!(lines.len(), 5);
     }
 
+    /// A query can no longer reach a closed menu's items (reading them runs
+    /// the app's menu delegate, #9253), so the menu bar note must not offer
+    /// one: it points at invoke_menu, which opens a menu path on purpose.
     #[test]
-    fn menu_collapsing_is_scoped_to_the_wrapped_walk() {
-        use super::{with_menus_collapsed, MENUS_COLLAPSED};
-        assert!(!MENUS_COLLAPSED.with(std::cell::Cell::get));
-        let inside = with_menus_collapsed(true, || {
-            let nested = with_menus_collapsed(false, || MENUS_COLLAPSED.with(std::cell::Cell::get));
-            (MENUS_COLLAPSED.with(std::cell::Cell::get), nested)
-        });
-        assert_eq!(inside, (true, false));
-        assert!(!MENUS_COLLAPSED.with(std::cell::Cell::get));
+    fn the_menu_bar_note_points_at_invoke_menu_not_a_query() {
+        let note = super::COLLAPSED_MENU_NOTE;
+        assert!(note.contains("invoke_menu"), "{note}");
+        assert!(note.contains("closed menus are not read"), "{note}");
+        assert!(!note.contains("query"), "{note}");
     }
 
     #[test]

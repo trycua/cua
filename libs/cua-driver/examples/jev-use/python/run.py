@@ -10,10 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-
-from driver_env import driver_environment
+from browser_provider import BACKENDS, browser_decision_request
 from core import (
     Candidate,
     VisualDelivery,
@@ -23,13 +20,15 @@ from core import (
     parse_visual_regions,
     validate_choice,
 )
+from driver_env import driver_environment
 from guarded_completion import (
     GuardedCompletionPlan,
     plan_guarded_completion,
     resolve_guarded_completion,
 )
-from browser_provider import BACKENDS, browser_decision_request
 from jev_adapter import choose_live_for_task, choose_mock_for_task
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from s1_service import choose_s1_service, s1_service_url
 from tasks import (
     FixtureFormTask,
@@ -88,32 +87,39 @@ class Driver:
 
     async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         result = await self.session.call_tool(name, {**arguments, "session": self.label})
-        if result.isError:
-            structured = getattr(result, "structuredContent", None)
-            structured = structured if isinstance(structured, dict) else {}
-            code = structured.get("code")
-            refusal = structured.get("refusal")
-            if not code and isinstance(refusal, dict):
+        structured = getattr(result, "structuredContent", None)
+        data = structured if isinstance(structured, dict) else {}
+        # All refusal envelopes must preserve the same recovery metadata.
+        failed = bool(result.isError) or data.get("effect") == "refused"
+        if failed or data.get("status") == "refused" or data.get("refusal"):
+            error = data.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if not isinstance(code, str) or not code:
+                code = data.get("code")
+            refusal = data.get("refusal")
+            if (not isinstance(code, str) or not code) and isinstance(refusal, dict):
                 code = refusal.get("code")
-            escalation = structured.get("escalation")
-            recommended = escalation.get("recommended") if isinstance(escalation, dict) else None
+            escalation = data.get("escalation")
+            # A present canonical target wins, including malformed values: do
+            # not turn an invalid/session target into a legacy foreground hint.
+            recommended = (
+                escalation.get("target", escalation.get("recommended"))
+                if isinstance(escalation, dict)
+                else None
+            )
+            message = (
+                f"{name} failed: {getattr(result, 'content', None)}"
+                if failed
+                else f"{name} refused: {data.get('refusal', data)}"
+            )
             raise DriverToolError(
-                f"{name} failed: {getattr(result, 'content', None)}",
+                message,
                 code if isinstance(code, str) and code else None,
                 recommended if isinstance(recommended, str) and recommended else None,
             )
-        data = result.structuredContent
-        if not isinstance(data, dict):
+        if not isinstance(structured, dict):
             raise RuntimeError(f"{name} returned no structured result")
-        if data.get("status") == "refused" or data.get("refusal"):
-            refusal = data.get("refusal")
-            code = refusal.get("code") if isinstance(refusal, dict) else None
-            # DriverToolError is a RuntimeError, so existing handlers still match.
-            raise DriverToolError(
-                f"{name} refused: {data.get('refusal', data)}",
-                code if isinstance(code, str) and code else None,
-            )
-        return data
+        return structured
 
 
 def supports_capture_bound_click(tools: list[Any]) -> bool:
@@ -132,7 +138,8 @@ def background_refusal_code(candidate: Candidate, error: BaseException) -> str |
     """Return Driver's code when it refused a background visual click.
 
     Only a structured refusal counts: a ``background_*`` error code or an explicit
-    ``escalation.recommended == "foreground"``. Anything else stays a failure.
+    foreground target (``escalation.target`` or legacy ``recommended``).
+    Anything else stays a failure.
     """
     if candidate.tool != "click" or candidate.arguments.get("delivery_mode") != "background":
         return None
@@ -226,9 +233,7 @@ async def optional_visual_observation(
     available_tools: set[str],
     capture_bound_click: bool,
 ) -> VisualObservation | None:
-    visual, _ = await observe_visual(
-        driver, pid, window_id, available_tools, capture_bound_click
-    )
+    visual, _ = await observe_visual(driver, pid, window_id, available_tools, capture_bound_click)
     return visual
 
 
@@ -442,7 +447,12 @@ async def run(args: argparse.Namespace) -> str:
                 if not candidates:
                     write_event(
                         log_path,
-                        {"event": "outcome", "outcome": "abstained", "step": step, "visual": visual_record},
+                        {
+                            "event": "outcome",
+                            "outcome": "abstained",
+                            "step": step,
+                            "visual": visual_record,
+                        },
                     )
                     return "abstained"
 
@@ -608,7 +618,9 @@ async def run(args: argparse.Namespace) -> str:
                                 "decision_route": decision_route,
                                 "backend": backend,
                                 **guarded_record,
-                                "action_ms": round((time.perf_counter() - action_started) * 1000, 2),
+                                "action_ms": round(
+                                    (time.perf_counter() - action_started) * 1000, 2
+                                ),
                                 "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
                                 "dry_run": args.dry_run,
                                 "tool": candidate.tool,
@@ -669,9 +681,7 @@ async def run(args: argparse.Namespace) -> str:
                     for _ in range(20):
                         outcome = task.classify(task.read_oracle(), steps=step)
                         if outcome in {"verified", "refuted"}:
-                            write_event(
-                                log_path, {"event": "outcome", "outcome": outcome}
-                            )
+                            write_event(log_path, {"event": "outcome", "outcome": outcome})
                             return outcome
                         await asyncio.sleep(0.1)
 

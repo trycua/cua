@@ -14,6 +14,7 @@ use std::time::Duration;
 const MAX_CREATE_COUNT: u32 = 8;
 /// How long a tool that takes an app name waits for that app's window: `launch_app` answers when
 /// the process starts, a moment before its window exists.
+#[cfg(feature = "spaces-stream")]
 const APP_WINDOW_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) fn args<T: DeserializeOwned>(tool: &str, value: Value) -> Result<T> {
@@ -267,6 +268,8 @@ async fn dispatch(
             let runtime =
                 cua_sandbox_core::placement::Runtime::parse(a.runtime.as_deref().unwrap_or(""))
                     .map_err(place)?;
+            let keep_files = cua_sandbox_core::parse_files(a.files.as_deref().unwrap_or(""))
+                .map_err(Error::invalid)?;
             let count = a.count.unwrap_or(1);
             if !(1..=MAX_CREATE_COUNT).contains(&count) {
                 return Err(Error::invalid(format!(
@@ -294,6 +297,7 @@ async fn dispatch(
                 on: on.clone(),
                 kind,
                 runtime: runtime.clone(),
+                keep_files,
                 name,
                 cpus: a.cpus,
                 memory_mb: a.memory_mb,

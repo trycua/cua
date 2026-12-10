@@ -10,16 +10,59 @@
 //! only projects the protocol response to the indexed rows the filtered tree
 //! renders.
 
-use serde_json::Value;
+use cua_driver_contract::WindowObservation;
+use serde_json::{json, Value};
 use std::collections::HashSet;
+
+/// Hard cap on `observations` rows in one response.
+pub const MAX_OBSERVATIONS: usize = 500;
+
+/// Publish a walk's display-only rows as `observations`.
+///
+/// A `query` read keeps the rows whose role, label or value contains the
+/// query (case-insensitive, `a|b` for either), as its filtered Markdown does. The
+/// list stops at [`MAX_OBSERVATIONS`] and then says so with
+/// `observations_truncated: true`.
+pub fn publish_observations(
+    structured: &mut Value,
+    rows: Vec<WindowObservation>,
+    query: Option<&str>,
+) {
+    let query = query.map(Query::parse);
+    let mut kept: Vec<WindowObservation> = rows
+        .into_iter()
+        .filter(|row| {
+            query.as_ref().is_none_or(|query| {
+                [
+                    Some(row.role.as_str()),
+                    row.label.as_deref(),
+                    row.value.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|text| query.matches(text))
+            })
+        })
+        .collect();
+    if kept.len() > MAX_OBSERVATIONS {
+        kept.truncate(MAX_OBSERVATIONS);
+        structured["observations_truncated"] = json!(true);
+    }
+    structured["observations"] = serde_json::to_value(kept).expect("WindowObservation serializes");
+}
 
 /// A parsed `query`: lowercase alternatives, any one of which must occur in a
 /// row. Blank alternatives (`"a||b"`, a trailing `|`) are dropped; a query with
 /// no non-blank alternative is matched literally.
-struct Query(Vec<String>);
+///
+/// Walkers use it to count matching rows while they walk (see
+/// [`crate::walk_budget::WalkBudget::count_matches`]), so the same predicate
+/// bounds the walk and filters its tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query(Vec<String>);
 
 impl Query {
-    fn parse(query: &str) -> Self {
+    pub fn parse(query: &str) -> Self {
         let lower = query.to_lowercase();
         let alternatives: Vec<String> = lower
             .split('|')
@@ -34,7 +77,15 @@ impl Query {
         }
     }
 
-    fn matches(&self, line: &str) -> bool {
+    /// Whether a rendered row matches: one of its physical lines (a
+    /// multi-line label or value spans several) contains an alternative, as
+    /// [`filter_tree`] tests each line. [`filter_rows`] keeps a row by this.
+    pub fn matches_row(&self, row: &str) -> bool {
+        row.lines().any(|line| self.matches(line))
+    }
+
+    /// Whether `line` contains any alternative, ignoring case.
+    pub fn matches(&self, line: &str) -> bool {
         let line = line.to_lowercase();
         self.0.iter().any(|alt| line.contains(alt.as_str()))
     }
@@ -76,6 +127,60 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
     let mut result = output.join("\n");
     result.push('\n');
     result
+}
+
+/// A walk's rows, each `(depth, row)` as the walker emitted it, filtered to
+/// those matching `query` ([`Query::matches_row`]) plus their ancestors, and
+/// rendered with two spaces of indent per depth. Working on the walker's own
+/// rows rather than rendered text tells a row from a continuation line, so a
+/// row counts once against `max_rows` exactly as the walk charged it. Only
+/// the first `max_rows` matching rows are kept; the flag says whether a
+/// later one was cut.
+///
+/// Every kept row shows its first line, which carries its index, so
+/// [`project_elements_for_query`] keeps its element; a matching row adds the
+/// continuation lines that match, as [`filter_tree`] shows them, and never a
+/// blank one. An ancestor is the nearest shallower row, as the indent shows
+/// it.
+pub fn filter_rows(rows: &[(usize, String)], query: &Query, max_rows: usize) -> (String, bool) {
+    let mut chain: Vec<Option<usize>> = Vec::new();
+    let mut emitted = vec![false; rows.len()];
+    let mut output = String::new();
+    let mut matched = 0usize;
+    let mut cut = false;
+    for (position, (depth, row)) in rows.iter().enumerate() {
+        chain.truncate(*depth);
+        chain.resize(*depth, None);
+        chain.push(Some(position));
+        if !query.matches_row(row) {
+            continue;
+        }
+        if matched >= max_rows {
+            cut = true;
+            break;
+        }
+        matched += 1;
+        for &at in chain.iter().flatten() {
+            if emitted[at] {
+                continue;
+            }
+            emitted[at] = true;
+            let (depth, row) = &rows[at];
+            for (number, line) in row.lines().enumerate() {
+                // The first line carries the row's index and role; a kept
+                // row adds the continuation lines that match.
+                let shown = number == 0 || (at == position && query.matches(line));
+                if shown {
+                    if number == 0 {
+                        output.push_str(&"  ".repeat(*depth));
+                    }
+                    output.push_str(line);
+                    output.push('\n');
+                }
+            }
+        }
+    }
+    (output, cut)
 }
 
 /// Rows of a rendered tree that match `query` themselves, not counting the
@@ -153,6 +258,85 @@ mod tests {
         assert_eq!(matching_rows(&filtered, "Build | plugin|"), 2);
     }
 
+    fn rows(rows: &[(usize, &str)]) -> Vec<(usize, String)> {
+        rows.iter().map(|(d, r)| (*d, (*r).to_owned())).collect()
+    }
+
+    /// Filtering a walk's own rows keeps a multi-line row whole and counts
+    /// it once, even when a continuation line looks like a row (#6270).
+    #[test]
+    fn filtering_rows_counts_each_matching_row_once() {
+        let save = Query::parse("save");
+        let walked = rows(&[
+            (0, "- [0] Window \"Doc\""),
+            (1, "- [1] Edit value=\"Save\nSave as\n- Save copy\""),
+            (1, "- [2] Button \"Save\""),
+            (1, "- [3] Button \"Cancel\""),
+        ]);
+        let (tree, cut) = filter_rows(&walked, &save, 2);
+        assert!(!cut);
+        assert_eq!(
+            tree,
+            "- [0] Window \"Doc\"\n  - [1] Edit value=\"Save\nSave as\n- Save copy\"\n  - [2] Button \"Save\"\n"
+        );
+        assert_eq!(
+            matching_rows(&tree, "save"),
+            3,
+            "filter_tree's reading of it"
+        );
+        let (tree, cut) = filter_rows(&walked, &save, 1);
+        assert!(cut);
+        assert!(!tree.contains("[2]"), "{tree}");
+
+        // A row shows the lines that match, as filter_tree does, so a blank
+        // line inside its value never ends the tree early.
+        let notes = rows(&[
+            (0, "- [0] Edit value=\"Notes\n\nApply\""),
+            (0, "- [1] Button \"OK\""),
+        ]);
+        let (tree, _) = filter_rows(&notes, &Query::parse("apply"), usize::MAX);
+        assert_eq!(tree, "- [0] Edit value=\"Notes\nApply\"\n");
+        assert_eq!(matching_rows(&tree, "apply"), 1);
+
+        // A row matched only by a continuation line keeps its indexed first
+        // line, so its element survives the projection.
+        let edit = rows(&[
+            (0, "- [0] Window \"W\""),
+            (1, "- [1] Edit value=\"Notes\n    Apply\""),
+        ]);
+        let (tree, _) = filter_rows(&edit, &Query::parse("apply"), usize::MAX);
+        assert_eq!(
+            tree,
+            "- [0] Window \"W\"\n  - [1] Edit value=\"Notes\n    Apply\"\n"
+        );
+        let elements = (0..2).map(|i| json!({ "element_index": i })).collect();
+        let kept = project_elements_for_query(elements, Some("apply"), &tree);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+
+        // A match never spans lines.
+        let split = Query::parse("Alpha\nBeta|Save");
+        assert!(!split.matches_row("- AXStaticText = \"Alpha\nBeta\""));
+        assert!(split.matches_row("- [1] AXButton \"Save\""));
+    }
+
+    /// An ancestor is the nearest shallower row, even across a depth gap
+    /// left by a wrapper with no row.
+    #[test]
+    fn filtering_rows_keeps_the_true_ancestors() {
+        let walked = rows(&[
+            (0, "- [0] Window \"W\""),
+            (1, "- [1] Group \"Left\""),
+            (2, "- [2] Button \"Old\""),
+            (2, "- Text = \"x\""),
+            (3, "- [3] Button \"Apply\""),
+        ]);
+        let (tree, _) = filter_rows(&walked, &Query::parse("apply"), usize::MAX);
+        assert_eq!(
+            tree,
+            "- [0] Window \"W\"\n  - [1] Group \"Left\"\n    - Text = \"x\"\n      - [3] Button \"Apply\"\n"
+        );
+    }
+
     #[test]
     fn a_query_that_matches_nothing_yields_an_empty_tree() {
         assert_eq!(filter_tree(TREE, "Settings|Preferences"), "");
@@ -178,6 +362,90 @@ mod tests {
             .map(|entry| entry["element_index"].as_u64().unwrap())
             .collect();
         assert_eq!(indices, vec![0, 1, 3]);
+    }
+
+    fn text(role: &str, value: &str) -> WindowObservation {
+        WindowObservation {
+            role: role.into(),
+            depth: 1,
+            label: Some(value.into()),
+            value: Some(value.into()),
+            frame: None,
+            parent_index: Some(0),
+            in_web_content: None,
+        }
+    }
+
+    #[test]
+    fn observations_carry_no_action_handle() {
+        let mut structured = json!({});
+        publish_observations(&mut structured, vec![text("AXStaticText", "6")], None);
+        let row = &structured["observations"][0];
+        assert_eq!(row["role"], "AXStaticText");
+        assert_eq!(row["value"], "6");
+        assert_eq!(row["parent_index"], 0);
+        assert!(row.get("element_index").is_none());
+        assert!(row.get("element_token").is_none());
+        assert!(structured.get("observations_truncated").is_none());
+    }
+
+    #[test]
+    fn a_query_keeps_matching_observations_only() {
+        let mut structured = json!({});
+        publish_observations(
+            &mut structured,
+            vec![
+                text("AXStaticText", "4+2"),
+                text("AXStaticText", "Result 6"),
+            ],
+            Some("result"),
+        );
+        let rows = structured["observations"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["value"], "Result 6");
+
+        let mut by_role = json!({});
+        publish_observations(
+            &mut by_role,
+            vec![text("AXStaticText", "6")],
+            Some("statictext"),
+        );
+        assert_eq!(by_role["observations"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_alternative_query_keeps_observations_matching_either() {
+        let mut structured = json!({});
+        publish_observations(
+            &mut structured,
+            vec![
+                text("AXStaticText", "Total 6"),
+                text("AXStaticText", "4+2"),
+                text("AXStaticText", "Error: none"),
+            ],
+            Some("total|ERROR"),
+        );
+        let values: Vec<&str> = structured["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, vec!["Total 6", "Error: none"]);
+    }
+
+    #[test]
+    fn observations_stop_at_the_cap_and_say_so() {
+        let mut structured = json!({});
+        let rows = (0..MAX_OBSERVATIONS + 3)
+            .map(|n| text("AXStaticText", &n.to_string()))
+            .collect();
+        publish_observations(&mut structured, rows, None);
+        assert_eq!(
+            structured["observations"].as_array().unwrap().len(),
+            MAX_OBSERVATIONS
+        );
+        assert_eq!(structured["observations_truncated"], true);
     }
 
     #[test]

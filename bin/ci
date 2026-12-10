@@ -15,7 +15,9 @@ workflow stops running one of them, so the two cannot drift apart unseen.
                          generators), then check again
   bin/ci --list          show the plan without running it
   bin/ci --only ID,...   run only these checks (ids from --list)
-  bin/ci --signoff       after a green run, set the `local-ci` commit status
+  bin/ci --signoff       after a green run, set the `local-ci` commit status. `bin/ci --quick --signoff` is
+                         the normal sign-off: --quick leaves the build tier to GitHub CI by design, and the
+                         status says so. A check skipped because a tool is missing still blocks a sign-off.
   bin/ci --install-hook  run bin/ci before every git push (opt-in)
 
 Disk safety: heavy checks (cargo test/clippy/build, cross-target checks) run one
@@ -120,6 +122,10 @@ class Check:
     isolate_home: bool = False  # run with an empty HOME, as on a fresh CI runner
     classify: Optional[Callable[[str, int], Tuple[str, str]]] = None  # (log, rc) -> (status, detail)
     skip_reason: Optional[str] = None  # planned but cannot run here
+    # Why it is skipped. "profile": the chosen mode leaves it to GitHub CI on purpose (--quick skips the build tier);
+    # that is part of the mode's contract and does not stop a sign-off. "unavailable": this machine cannot run a
+    # check the mode requires (tool missing, low disk, guard tripped), so the run proves less than the mode promises.
+    skip_kind: str = "unavailable"
 
 
 @dataclass
@@ -649,6 +655,13 @@ LOCKFILE_RX = r"(^|/)(Cargo\.(toml|lock)|package(-lock)?\.json|pnpm-lock\.yaml|p
 TSX = "node docs/node_modules/tsx/dist/cli.mjs"
 # The pre-commit hook's Prettier.
 PRETTIER = "npx -y prettier@3.6.2"
+JEV_USE = "libs/cua-driver/examples/jev-use"
+JEV_USE_FORMAT_RX = r"^libs/cua-driver/examples/jev-use/(.*\.(py|ts)|pyproject\.toml)$"
+# The pre-commit hook's formatters, at its pins.
+JEV_USE_FORMAT_CHECK = (f"{PRETTIER} --check '{JEV_USE}/**/*.ts' && uvx isort==7.0.0 --profile black --check-only {JEV_USE} && "
+                        f"uvx black==25.9.0 --check {JEV_USE} && uvx ruff@0.14.1 format --check {JEV_USE}")
+JEV_USE_FORMAT_FIX = (f"{PRETTIER} --write '{JEV_USE}/**/*.ts' && uvx isort==7.0.0 --profile black {JEV_USE} && "
+                      f"uvx black==25.9.0 {JEV_USE} && uvx ruff@0.14.1 format {JEV_USE}")
 SPACES_APPS = "apps/cua-spaces/ apps/cua-spaces-web/ apps/cua-spaces-desktop/ apps/cua-spaces-mobile/"
 SPACES_PRETTIER_RX = r"^apps/cua-spaces(-web|-desktop|-mobile)?/.*\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|json|md|ya?ml|css|html)$"
 # CI's pnpm/action-setup reads the root package.json packageManager for docs.
@@ -723,7 +736,7 @@ SYNC_REFS: List[Tuple[str, str, str]] = [
 # Checks whose standalone GitHub workflow was deleted because `CI: Quick` runs them (CUA-3558). On a
 # runner (CUA_CI_REQUIRE_TOOLS=1, set by ci-quick.yml) a missing tool fails them instead of skipping
 # them, so a runner image change can never turn one of these checks into a silent pass.
-QUICK_COVERED_IDS = "spdx,spdx-driver,spaces-prettier,lockfiles,actionlint,larger-runners,image-refs,image-tests,python,rust-fmt,docs-image-refs"
+QUICK_COVERED_IDS = "spdx,spdx-driver,spaces-prettier,jev-use-format,lockfiles,actionlint,larger-runners,image-refs,image-tests,python,rust-fmt,docs-image-refs"
 REQUIRED_TOOL_CHECKS = set(QUICK_COVERED_IDS.split(",")) if os.environ.get("CUA_CI_REQUIRE_TOOLS") == "1" else set()
 
 
@@ -747,6 +760,13 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
                  f"git ls-files -z --others --exclude-standard -- {SPACES_APPS}; }} | {{ grep -zE '{SPACES_PRETTIER_RX}' || true; }} | sort -zu | xargs -0 -r ")
         add(Check("spaces-prettier", "Prettier on the changed Cua Spaces app files", f"{files}{PRETTIER} --check",
                   fix=f"{files}{PRETTIER} --write", safe_fix=True, tools=("npx",)))
+
+    # The jev-use example is formatted as a whole with the pre-commit hook's tools and pins, so a change
+    # there can never pick up another file's formatting churn (#7704).
+    if changes.touches(JEV_USE_FORMAT_RX):
+        add(Check("jev-use-format", "Prettier, isort, black and ruff format on the jev-use example",
+                  JEV_USE_FORMAT_CHECK, fix=JEV_USE_FORMAT_FIX,
+                  safe_fix=True, tools=("npx", "uvx")))
 
     lock_hits = changes.touches(LOCKFILE_RX)
     if lock_hits:
@@ -1108,6 +1128,7 @@ def build_plan(changes: Changes, ctx: Context) -> List[Check]:
             continue
         if ctx.args.quick and c.tier != "quick":
             c.skip_reason = "--quick"
+            c.skip_kind = "profile"
             continue
         missing = [t for t in c.tools if not have(t)]
         if missing and c.id.split(":")[0] in REQUIRED_TOOL_CHECKS:
@@ -1346,7 +1367,10 @@ def save_state(results: List[Result], mode: str, seconds: float) -> dict:
         "seconds": round(seconds, 1),
         "passed": [r.check.id for r in results if r.status in ("pass", "fixed")],
         "failed": [r.check.id for r in results if r.status == "FAIL"],
-        "skipped": [r.check.id for r in results if r.status == "skip"],
+        # Skips that mean the run proved less than its mode promises (a missing tool, low disk): they block a sign-off.
+        "skipped": [r.check.id for r in results if r.status == "skip" and r.check.skip_kind != "profile"],
+        # Checks the mode leaves to GitHub CI by design (the build tier under --quick); recorded, never blocking.
+        "deferred": [r.check.id for r in results if r.status == "skip" and r.check.skip_kind == "profile"],
         "at": int(time.time()),
     }
     (state_dir() / "last-run.json").write_text(json.dumps(data, indent=2))
@@ -1360,7 +1384,9 @@ def github_repo() -> Optional[str]:
 
 
 def signoff(state: dict) -> int:
-    if state["failed"] or not state["passed"]:
+    # A quick run whose every check is a build-tier one has nothing to run locally: GitHub CI runs them all.
+    nothing_to_run = not state["passed"] and not (state["mode"] == "quick" and state.get("deferred"))
+    if state["failed"] or nothing_to_run:
         print("bin/ci: not signing off: the run is not green")
         return 1
     if not state["clean"]:
@@ -1374,6 +1400,8 @@ def signoff(state: dict) -> int:
         print("bin/ci: not signing off: needs the gh CLI and a GitHub origin")
         return 1
     desc = f"bin/ci {state['mode']}: {len(state['passed'])} checks passed in {fmt_secs(state['seconds'])} ({sys.platform})"
+    if state.get("deferred"):
+        desc += f"; {len(state['deferred'])} build check(s) left to CI"
     out = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{state['head']}", "-f", "state=success",
                           "-f", f"context={STATUS_CONTEXT}", "-f", f"description={desc[:140]}"], capture_output=True, text=True)
     if out.returncode != 0:

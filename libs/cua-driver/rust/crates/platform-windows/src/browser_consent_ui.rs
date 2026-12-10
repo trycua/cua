@@ -470,7 +470,13 @@ pub async fn handle(
         })?;
         match exact_allow_button(&tree.0) {
             Ok(Some(element)) => {
-                let invoked = request.action.perform(|| unsafe { invoke(element) });
+                // UIA Invoke is a synchronous cross-process call that can
+                // block for seconds on a busy browser; keep the runtime
+                // running meanwhile, with no await between the declared
+                // consent boundary and the invoke.
+                let invoked = cua_driver_core::blocking::run_blocking_section(|| {
+                    request.action.perform(|| unsafe { invoke(element) })
+                });
                 drop(tree);
                 invoked?;
                 return Ok(BrowserConsentOutcome::Accepted);
@@ -509,6 +515,7 @@ mod tests {
             actions: actions.iter().map(|value| (*value).to_owned()).collect(),
             enabled: None,
             selected: None,
+            is_password: None,
             element_ptr: 0,
             center_x: 0,
             center_y: 0,

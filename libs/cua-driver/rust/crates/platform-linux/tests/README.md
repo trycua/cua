@@ -32,13 +32,17 @@ its owner drops and exits on its own after 90 seconds.
 
 - A rejected `SetTextContents` falls back to `InsertText` at the caret, with the
   length in the toolkit's unit: a Unicode sentence, ASCII, emoji, combining
-  marks, empty text, and a Unicode prefix at a nonzero character caret.
+  marks, empty text, and a Unicode prefix at a nonzero caret.
+- Offsets in the toolkit's unit: for `Qt` the fixture reports `CaretOffset`
+  and reads `InsertText` offsets in UTF-16 units, as Qt's bridge uses QString
+  indices; for the others it counts characters. Rows with one and two
+  supplementary characters before the caret check the insert lands at the
+  caret in both units.
 - With no toolkit name, non-ASCII text is never inserted and `set_value` fails
   with the exact `no_value_route` error; ASCII is still inserted.
 - `SetTextContents` accepted or raising, a caret read error, and an
   `InsertText` error or `false` answer.
 
 It is protocol evidence against a scripted application, not a run against real
-GTK or Qt widgets. The fixture counts caret offsets in characters for every
-toolkit. The driver hands `CaretOffset` back to `InsertText` unchanged, so this
-checks that round trip, not Qt's own offset unit.
+GTK or Qt widgets. The driver hands `CaretOffset` back to `InsertText`
+unchanged, and these rows check that this is right when the two units differ.

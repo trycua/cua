@@ -11,6 +11,7 @@ The Mac with Lume has an installed wrapper, `~/.local/bin/lume-e2e`, configured 
 ```bash
 H=.cursor/skills/verify-cua-driver/scripts/verify-macos.sh
 $H doctor                                              # host + seed readiness, no VM started
+$H prune [--dry-run]                                   # run-store retention only; see Host notes
 $H --source /abs/clean/checkout focus <cell>           # one registered cell, one attempt
 $H --source /abs/clean/checkout full                   # full matrix (about an hour)
 $H --source /abs/clean/checkout full --standalone-browser
@@ -18,7 +19,7 @@ $H --source /abs/clean/checkout full --standalone-browser
 
 `--source` defaults to this checkout. The source must be a clean git root, and its `HEAD` is the SHA under test. Use a detached worktree at the PR head, not a working branch with edits. The helper runs `lume-e2e --doctor` first. The wrapper prints `evidence=<run dir>` before it clones and `result.json` at the end. Exit 0 means the runner passed and the wrapper verified the evidence and the standard-daemon restore. Exit 1 means a test or infrastructure failure. Exit 2 means it was blocked before execution.
 
-Main has no `scripts/ci/macos/appkit-cells.tsv` yet, so on main an AppKit change runs `full`. The cells you can focus on main are `macos-textedit-type-text-ax-background`, `macos-{electron,tauri,wkwebview}-scroll-ax-{foreground,background}` and `macos-{electron,tauri,wkwebview}-left-click-ax-background-typed-sdk`. Pick the one whose route the diff changes. On a branch that carries the manifest, its AppKit names can be focused too. A focused pass is `mode: focused`, `focused_passing_cells: 1`. It is evidence for that cell only, never full-matrix certification.
+The cells you can focus are the AppKit cell IDs in `scripts/ci/macos/appkit-cells.tsv`, `macos-textedit-type-text-ax-background`, `macos-{electron,tauri,wkwebview}-scroll-ax-{foreground,background}` and `macos-{electron,tauri,wkwebview}-left-click-ax-background-typed-sdk`. Pick the one whose route the diff changes. A SHA older than the manifest has no focusable AppKit cell, so an AppKit change there runs `full`. A focused pass is `mode: focused`, `focused_passing_cells: 1`. It is evidence for that cell only, never full-matrix certification.
 
 A Mac without the wrapper has to follow the runner README by hand: clone a worker, run `sync-vm-worktree.sh push`, run `run-all.sh` in the guest Terminal, run `pull-artifacts`, then stop the worker.
 
@@ -45,6 +46,11 @@ On the relay Mac mini:
 - **Root-owned `~/.npm`.** Host-side `npm ci` and `npm install` fail with `EACCES`. Pass a private cache, for example `npm ci --cache "$(mktemp -d)"`, and delete it afterwards. The guest is unaffected.
 - `lume ls` lists every past `cua-e2e-*` worker. The wrapper only stops them, so don't treat a stopped worker as the seed, and don't prune VMs from a verify run.
 - **Blocked before a VM starts.** Doctor refuses under `minimum_free_gib` (80) of free disk, and a second run refuses while another holds `run.lock`. Report the lane as blocked with that reason, not as having no guest.
+- **Run store retention.** The wrapper keeps every run under `~/.local/share/cua-lume-e2e/runs` and deletes nothing. `$H focus` and `$H full` first apply `scripts/prune-macos-runs.sh`; `$H prune` applies it alone, and `$H prune --dry-run` lists what it would remove. `doctor` removes nothing. The policy:
+  - A run that holds `run.lock` or has no `result.json` is running or uncollected, and is never touched.
+  - Every run keeps `result.json`.
+  - A collected run drops `source.tar`, which `git archive` rebuilds from its SHA, and drops `evidence.tar` when the extracted `evidence/` is present, so one copy of the evidence stays.
+  - A collected run whose `result.json` is older than 7 days (`CUA_LUME_E2E_RETENTION_DAYS`) keeps only `result.json`, unless an open `trycua/cua` pull request or issue cites it: its SHA is an open PR head, or an open PR or issue body names its run dir, full SHA or short SHA. When `gh` cannot list them, no run is pruned for age.
 - **Lume 0.5.3 `lume stop` kills itself, not the VM,** so the run ends `worker_stopped: false` and `incomplete` even when every cell passed. Read `runner_exit` and `summary.md` for the test result. Stop that worker with `kill -TERM` on its exact `lume run <worker>` pid, never `lume serve`. Lume on main finds the owner from a recorded file instead, so updating the installed lume fixes it.
 
 ## Report

@@ -76,6 +76,14 @@ fn every_hint_variant_stays_within_the_length_limit() {
             json!({"code": "background_unavailable", "reason": "pointer_reading_toolkit"}),
         ),
         (
+            "set_value",
+            json!({"code": "background_unavailable", "reason": "popup_menu_would_raise_window"}),
+        ),
+        (
+            "right_click",
+            json!({"code": "background_unavailable", "reason": "context_menu_would_raise_window"}),
+        ),
+        (
             "click",
             json!({"code": "background_unavailable", "reason": "windowserver_connection_invalid"}),
         ),
@@ -1066,4 +1074,16 @@ fn an_unanswered_browser_prompt_asks_the_user_to_allow_and_retries_the_attach() 
         json!({"status": "refused", "refusal": {"code": "browser_consent_required"}}),
     );
     assert!(hint.hint.contains("Retrying will not"), "{}", hint.hint);
+}
+
+#[test]
+fn a_busy_user_is_told_to_retry_not_to_go_foreground() {
+    let hint = hint_for(
+        "click",
+        &window_seed(),
+        true,
+        json!({"code": "user_busy", "retryable": true, "effect": "refused"}),
+    );
+    assert!(hint.hint.contains("Retry the same action"), "{}", hint.hint);
+    assert!(!hint.hint.contains("foreground"), "{}", hint.hint);
 }

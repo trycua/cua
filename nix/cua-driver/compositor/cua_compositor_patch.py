@@ -481,8 +481,11 @@ static bool cua_button(struct tinywl_server *server, struct tinywl_toplevel *t, 
 	struct wlr_seat_client *sc = wlr_seat_client_for_wl_client(server->seat, wl_resource_get_client(surface->resource));
 	if (!sc || wl_list_empty(&sc->pointers)) return false;
 	if (idx == 0) {
+		/* wlroots 0.19 takes enum wl_pointer_button_state here, not
+		 * enum wlr_button_state; passing the latter only compiles because the
+		 * two enums happen to share values. */
 		wlr_seat_pointer_notify_button(server->seat, cua_now_ms(), button,
-			pressed ? WLR_BUTTON_PRESSED : WLR_BUTTON_RELEASED);
+			pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
 		/* See cua_motion: there is no hardware cursor-frame callback for the
 		 * virtual device, so each injected command must close its own batch. */
 		wlr_seat_pointer_notify_frame(server->seat);

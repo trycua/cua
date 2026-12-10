@@ -455,12 +455,21 @@ static bool cua_motion(struct tinywl_server *server, struct tinywl_toplevel *t, 
 	return true;
 }
 /* Resolve an output-layout point through the compositor scene, preserving
- * subsurface offsets and output scaling. This is the desktop-scope path. */
-static struct tinywl_toplevel *cua_desktop_motion(struct tinywl_server *server, double x, double y) {
+ * subsurface offsets and output scaling. This is the desktop-scope path.
+ * Returns the toplevel under the point. With no toplevel there, it returns
+ * NULL and sets *empty: the pointer leaves every surface, so a following
+ * button or wheel reaches no client, as on a bare X11 root window. A NULL
+ * without *empty means the client under the point bound no wl_pointer. */
+static struct tinywl_toplevel *cua_desktop_motion(struct tinywl_server *server, double x, double y, bool *empty) {
 	double sx = 0, sy = 0;
 	struct wlr_surface *surface = NULL;
 	struct tinywl_toplevel *t = desktop_toplevel_at(server, x, y, &surface, &sx, &sy);
-	if (!t || !surface) return NULL;
+	*empty = !t || !surface;
+	if (*empty) {
+		wlr_seat_pointer_notify_clear_focus(server->seat);
+		cua_ptr[0].entered = NULL;
+		return NULL;
+	}
 	struct wlr_seat_client *sc = wlr_seat_client_for_wl_client(server->seat, wl_resource_get_client(surface->resource));
 	if (!sc || wl_list_empty(&sc->pointers)) return NULL;
 	/* Desktop scope also uses logical device 0. Keep wlroots' seat pointer
@@ -708,8 +717,10 @@ static const char *cua_handle_cmd(struct tinywl_server *server, char *line) {
 	struct tinywl_toplevel *t;
 	if (!strcmp(cmd, "d")) {
 		double x, y; unsigned count, btn;
+		bool empty;
 		if (sscanf(line, "d %lf %lf %u %u", &x, &y, &count, &btn) != 4) return "bad-args";
-		if (!(t = cua_desktop_motion(server, x, y))) return "no-surface-at-point";
+		/* A click on empty desktop is delivered to nothing, not refused. */
+		if (!(t = cua_desktop_motion(server, x, y, &empty))) return empty ? NULL : "no-pointer-resource";
 		for (unsigned i = 0; i < (count ? count : 1); i++) {
 			if (!cua_button(server, t, 0, btn, true)) return "no-pointer-resource";
 			if (!cua_button(server, t, 0, btn, false)) return "no-pointer-resource";
@@ -718,10 +729,10 @@ static const char *cua_handle_cmd(struct tinywl_server *server, char *line) {
 	} else if (!strcmp(cmd, "e")) {
 		/* Desktop wheel: the scene hit-test picks the surface under the point,
 		 * as for `d`. The driver cannot know the stacking order itself. */
-		double x, y, value; unsigned axis;
+		double x, y, value; unsigned axis; bool empty;
 		if (sscanf(line, "e %lf %lf %u %lf", &x, &y, &axis, &value) != 4 || axis > 1
 			|| !isfinite(x) || !isfinite(y) || !isfinite(value) || value == 0) return "bad-args";
-		if (!(t = cua_desktop_motion(server, x, y))) return "no-surface-at-point";
+		if (!(t = cua_desktop_motion(server, x, y, &empty))) return empty ? NULL : "no-pointer-resource";
 		if (!cua_axis(server, t, 0, axis, value)) return "no-pointer-resource";
 		return NULL;
 	} else if (!strcmp(cmd, "m")) {

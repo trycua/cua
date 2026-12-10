@@ -545,11 +545,10 @@ impl BrowserPointerTool {
                     && value.pointer("/result/value").and_then(Value::as_str)
                         == Some("drop_not_accepted") =>
             {
-                BrowserRefusal::new(
+                Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserActionUnavailable,
                     "the destination did not accept the drag; no drop was dispatched",
-                )
-                .to_tool_result()
+                ))
             }
             Ok(value)
                 if value.get("exceptionDetails").is_none()

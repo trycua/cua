@@ -465,17 +465,14 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// future is first polled: call it before the daemon publishes its
 /// discovery file, or a SIGTERM sent as soon as the daemon is visible still
 /// meets the default action and kills the process without a clean stop.
+#[cfg(unix)]
 pub fn stop_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
-    #[cfg(unix)]
-    let signals = {
-        use tokio::signal::unix::{SignalKind, signal};
-        (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        )
-    };
+    use tokio::signal::unix::{SignalKind, signal};
+    let signals = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    );
     async move {
-        #[cfg(unix)]
         match signals {
             (Ok(mut term), Ok(mut int)) => {
                 tokio::select! {
@@ -487,11 +484,13 @@ pub fn stop_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
                 let _ = tokio::signal::ctrl_c().await;
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
     }
+}
+
+/// Resolves on the first Ctrl-C.
+#[cfg(not(unix))]
+pub async fn stop_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 impl Drop for DaemonHandle {

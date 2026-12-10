@@ -76,6 +76,38 @@ impl GuideStep {
             },
         }
     }
+
+    /// [`copy`](Self::copy) in `language`.
+    pub fn copy_in(self, language: Language) -> StepCopy {
+        if language == Language::English {
+            return self.copy();
+        }
+        let how = "在“系统设置”中，打开 Cua Driver 旁边的开关。";
+        match self {
+            Self::Accessibility => StepCopy {
+                counter: "第 1 步，共 2 步",
+                title: "允许 Cua Driver 使用鼠标和键盘",
+                why: "这样 Cua Driver 才能替你的智能体在 App 中点按和输入。",
+                how,
+                note: "",
+            },
+            Self::ScreenRecording => StepCopy {
+                counter: "第 2 步，共 2 步",
+                title: "允许 Cua Driver 查看你的屏幕",
+                why: "这样 Cua Driver 才能截屏，让智能体看到自己在做什么。",
+                how,
+                note: "如果 macOS 询问是否退出并重新打开 Cua Driver，请点按“退出并重新打开”。\
+                       之后这个窗口会回来完成设置。",
+            },
+            Self::Done => StepCopy {
+                counter: "",
+                title: Words::of(language).done_title,
+                why: "你可以关闭“系统设置”了。",
+                how: "",
+                note: "",
+            },
+        }
+    }
 }
 
 /// Words a newcomer reads for one step.
@@ -95,6 +127,8 @@ pub const OPEN_SETTINGS_BUTTON: &str = "Open System Settings";
 pub const NOT_NOW_BUTTON: &str = "Not Now";
 pub const ADD_HINT: &str =
     "If Cua Driver isn't in the list, click + under it and choose Cua Driver in Applications.";
+pub const ADD_HINT_AT: &str =
+    "If Cua Driver isn't in the list, click + under it and choose {path}.";
 pub const OR_DRAG: &str = " Or drag this into it:";
 pub const TILE_NAME: &str = "Cua Driver";
 pub const TILE_DRAG_LABEL: &str = "Drag";
@@ -121,18 +155,110 @@ pub fn macos_major(product_version: &str) -> Option<u32> {
 /// The line under Open System Settings: the + route with the app's exact
 /// path (`bundle`, when the host runs from one), plus the drag tile's
 /// prompt where the list still takes a drop.
-pub fn add_hint(app: &str, bundle: Option<&Path>, drops: bool) -> String {
-    let mut hint = for_app(ADD_HINT, app);
-    if let Some(path) = bundle {
-        hint = hint.replace(
-            &format!(" choose {app} in Applications."),
-            &format!(" choose {}.", path.display()),
-        );
-    }
+pub fn add_hint(language: Language, app: &str, bundle: Option<&Path>, drops: bool) -> String {
+    let words = Words::of(language);
+    let mut hint = match bundle {
+        Some(path) => {
+            for_app(words.add_hint_at, app).replace("{path}", &path.display().to_string())
+        }
+        None => for_app(words.add_hint, app),
+    };
     if drops {
-        hint.push_str(OR_DRAG);
+        hint.push_str(words.or_drag);
     }
     hint
+}
+
+/// The languages the guide's words come in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Language {
+    #[default]
+    English,
+    SimplifiedChinese,
+}
+
+impl Language {
+    /// The first of the person's preferred languages (BCP 47 tags in
+    /// order, as `NSLocale.preferredLanguages` lists them) that the guide
+    /// has words for; English when none is.
+    pub fn from_preferred<S: AsRef<str>>(tags: &[S]) -> Self {
+        tags.iter()
+            .find_map(|tag| Self::from_tag(tag.as_ref()))
+            .unwrap_or_default()
+    }
+
+    fn from_tag(tag: &str) -> Option<Self> {
+        let tag = tag.replace('_', "-").to_ascii_lowercase();
+        let mut parts = tag.split('-');
+        match parts.next()? {
+            "en" => Some(Self::English),
+            // `zh-Hans-CN`, and the region-only tags older macOS lists for
+            // Simplified Chinese. Traditional Chinese (`zh-Hant`, `zh-TW`,
+            // `zh-HK`, `zh-MO`) has no words here, so the next preferred
+            // language decides.
+            "zh" => match parts.next() {
+                Some("hans" | "cn" | "sg") | None => Some(Self::SimplifiedChinese),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// The guide's fixed words in one language. Each names the app as
+/// [`APP_NAME`], which [`for_app`] swaps for the host app's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Words {
+    pub window_title: &'static str,
+    pub done_title: &'static str,
+    pub open_settings_button: &'static str,
+    pub not_now_button: &'static str,
+    pub add_hint: &'static str,
+    /// `add_hint` with the app's exact path in place of `{path}`.
+    pub add_hint_at: &'static str,
+    pub or_drag: &'static str,
+    pub tile_name: &'static str,
+    pub tile_drag_label: &'static str,
+    pub tile_tooltip: &'static str,
+    pub waiting_line: &'static str,
+    pub turned_on_line: &'static str,
+}
+
+impl Words {
+    pub fn of(language: Language) -> Self {
+        match language {
+            Language::English => Self {
+                window_title: WINDOW_TITLE,
+                done_title: DONE_TITLE,
+                open_settings_button: OPEN_SETTINGS_BUTTON,
+                not_now_button: NOT_NOW_BUTTON,
+                add_hint: ADD_HINT,
+                add_hint_at: ADD_HINT_AT,
+                or_drag: OR_DRAG,
+                tile_name: TILE_NAME,
+                tile_drag_label: TILE_DRAG_LABEL,
+                tile_tooltip: TILE_TOOLTIP,
+                waiting_line: WAITING_LINE,
+                turned_on_line: TURNED_ON_LINE,
+            },
+            // System Settings' own Simplified Chinese names: 系统设置,
+            // 应用程序, 退出并重新打开.
+            Language::SimplifiedChinese => Self {
+                window_title: "设置 Cua Driver",
+                done_title: "全部设置好了。Cua Driver 现在可以使用这台 Mac。",
+                open_settings_button: "打开“系统设置”",
+                not_now_button: "以后再说",
+                add_hint: "如果列表中没有 Cua Driver，请点按列表下方的 +，然后选择“应用程序”中的 Cua Driver。",
+                add_hint_at: "如果列表中没有 Cua Driver，请点按列表下方的 +，然后选择 {path}。",
+                or_drag: "也可以把它拖进去：",
+                tile_name: TILE_NAME,
+                tile_drag_label: "拖移",
+                tile_tooltip: "把 Cua Driver 拖进“系统设置”中的列表。",
+                waiting_line: "正在等待开关打开…",
+                turned_on_line: "已打开。",
+            },
+        }
+    }
 }
 
 /// What the guide must do after reading a status.
@@ -693,7 +819,14 @@ mod tests {
 
     #[test]
     fn every_name_in_the_copy_follows_the_host_app() {
-        let mut all = vec![WINDOW_TITLE, DONE_TITLE, ADD_HINT, TILE_NAME, TILE_TOOLTIP];
+        let mut all = vec![
+            WINDOW_TITLE,
+            DONE_TITLE,
+            ADD_HINT,
+            ADD_HINT_AT,
+            TILE_NAME,
+            TILE_TOOLTIP,
+        ];
         for step in [
             GuideStep::Accessibility,
             GuideStep::ScreenRecording,
@@ -718,20 +851,123 @@ mod tests {
     fn add_hint_gives_the_plus_route_and_the_exact_path() {
         let bundle = Path::new("/Applications/CuaDriver.app");
         assert_eq!(
-            add_hint(APP_NAME, Some(bundle), false),
+            add_hint(Language::English, APP_NAME, Some(bundle), false),
             "If Cua Driver isn't in the list, click + under it and choose \
              /Applications/CuaDriver.app."
         );
         assert_eq!(
-            add_hint("Host App", Some(Path::new("/Users/u/Apps/Host.app")), true),
+            add_hint(
+                Language::English,
+                "Host App",
+                Some(Path::new("/Users/u/Apps/Host.app")),
+                true
+            ),
             "If Host App isn't in the list, click + under it and choose \
              /Users/u/Apps/Host.app. Or drag this into it:"
         );
         assert_eq!(
-            add_hint(APP_NAME, None, false),
+            add_hint(Language::English, APP_NAME, None, false),
             "If Cua Driver isn't in the list, click + under it and choose \
              Cua Driver in Applications."
         );
+    }
+
+    #[test]
+    fn add_hint_in_simplified_chinese_gives_the_same_route() {
+        assert_eq!(
+            add_hint(
+                Language::SimplifiedChinese,
+                "Host App",
+                Some(Path::new("/Users/u/Apps/Host.app")),
+                true
+            ),
+            "如果列表中没有 Host App，请点按列表下方的 +，然后选择 \
+             /Users/u/Apps/Host.app。也可以把它拖进去："
+        );
+        assert_eq!(
+            add_hint(Language::SimplifiedChinese, APP_NAME, None, false),
+            "如果列表中没有 Cua Driver，请点按列表下方的 +，然后选择“应用程序”中的 Cua Driver。"
+        );
+    }
+
+    #[test]
+    fn the_first_preferred_language_with_words_wins() {
+        let cases: [(&[&str], Language); 9] = [
+            (&["zh-Hans-CN", "en-US"], Language::SimplifiedChinese),
+            (&["zh-Hans"], Language::SimplifiedChinese),
+            (&["zh-CN"], Language::SimplifiedChinese),
+            (&["zh_CN"], Language::SimplifiedChinese),
+            (&["en-GB", "zh-Hans-CN"], Language::English),
+            // No words for Traditional Chinese or Japanese: the next one.
+            (&["zh-Hant-TW", "zh-Hans-CN"], Language::SimplifiedChinese),
+            (&["zh-Hant-HK", "en-US"], Language::English),
+            (&["ja-JP", "fr-FR"], Language::English),
+            (&[], Language::English),
+        ];
+        for (tags, expected) in cases {
+            assert_eq!(Language::from_preferred(tags), expected, "{tags:?}");
+        }
+    }
+
+    #[test]
+    fn simplified_chinese_has_every_word_english_has() {
+        let english = Words::of(Language::English);
+        let chinese = Words::of(Language::SimplifiedChinese);
+        assert_eq!(english.window_title, WINDOW_TITLE);
+        let pairs = [
+            (english.window_title, chinese.window_title),
+            (english.done_title, chinese.done_title),
+            (english.open_settings_button, chinese.open_settings_button),
+            (english.not_now_button, chinese.not_now_button),
+            (english.add_hint, chinese.add_hint),
+            (english.add_hint_at, chinese.add_hint_at),
+            (english.or_drag, chinese.or_drag),
+            (english.tile_drag_label, chinese.tile_drag_label),
+            (english.tile_tooltip, chinese.tile_tooltip),
+            (english.waiting_line, chinese.waiting_line),
+            (english.turned_on_line, chinese.turned_on_line),
+        ];
+        for (en, zh) in pairs {
+            assert!(!zh.is_empty(), "no Chinese for {en:?}");
+            assert_ne!(en, zh, "{en:?} is not translated");
+        }
+        assert!(chinese.add_hint_at.contains("{path}"));
+        // The app keeps its name; macOS lists it as Cua Driver.
+        assert_eq!(chinese.tile_name, TILE_NAME);
+        let mut named = vec![
+            chinese.window_title,
+            chinese.done_title,
+            chinese.add_hint,
+            chinese.add_hint_at,
+            chinese.tile_tooltip,
+        ];
+        for step in [
+            GuideStep::Accessibility,
+            GuideStep::ScreenRecording,
+            GuideStep::Done,
+        ] {
+            let en = step.copy();
+            let zh = step.copy_in(Language::SimplifiedChinese);
+            assert_eq!(step.copy_in(Language::English), en);
+            for (en, zh) in [
+                (en.counter, zh.counter),
+                (en.title, zh.title),
+                (en.why, zh.why),
+                (en.how, zh.how),
+                (en.note, zh.note),
+            ] {
+                assert_eq!(en.is_empty(), zh.is_empty(), "{en:?} / {zh:?}");
+            }
+            named.extend([zh.title, zh.why, zh.how, zh.note]);
+        }
+        // Every name follows the host app, as in English.
+        for text in named {
+            assert!(!for_app(text, "Host App").contains(APP_NAME), "{text:?}");
+        }
+        assert!(GuideStep::ScreenRecording
+            .copy_in(Language::SimplifiedChinese)
+            .note
+            .contains("退出并重新打开"));
     }
 
     #[test]

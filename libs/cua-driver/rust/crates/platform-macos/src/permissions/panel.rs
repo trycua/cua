@@ -46,7 +46,7 @@
 //! gate before the cursor overlay starts `NSApp.run()`, and `NSTimer`
 //! callbacks fire on the main run loop.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use objc2::runtime::{AnyObject, Bool, Sel};
@@ -55,7 +55,7 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
 use crate::permissions::gate::MissingPermission;
 use crate::permissions::guide::{
-    self, GuideEffect, GuideMachine, GuideStep, PollCadence, PollSchedule,
+    self, GuideEffect, GuideMachine, GuideStep, Language, PollCadence, PollSchedule, Words,
 };
 use crate::permissions::status::PermissionsStatus;
 
@@ -351,6 +351,43 @@ thread_local! {
     static OUTCOME: RefCell<Option<PanelOutcome>> = const { RefCell::new(None) };
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
     static TILE_BUNDLE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    static LANGUAGE: Cell<Language> = const { Cell::new(Language::English) };
+}
+
+/// The language this guide shows its words in.
+fn language() -> Language {
+    LANGUAGE.with(Cell::get)
+}
+
+fn words() -> Words {
+    Words::of(language())
+}
+
+/// The guide's language, from the person's preferred languages as they
+/// order them in System Settings → General → Language & Region.
+unsafe fn preferred_language() -> Language {
+    let mut tags = Vec::new();
+    let languages: *mut AnyObject = msg_send![class!(NSLocale), preferredLanguages];
+    if !languages.is_null() {
+        // Through the enumerator: the array may be a Swift-bridged one whose
+        // `count` is typed `Int`, which `msg_send!`'s type check rejects.
+        let enumerator: *mut AnyObject = msg_send![languages, objectEnumerator];
+        while !enumerator.is_null() {
+            let tag: *mut AnyObject = msg_send![enumerator, nextObject];
+            if tag.is_null() {
+                break;
+            }
+            let utf8: *const std::ffi::c_char = msg_send![tag, UTF8String];
+            if !utf8.is_null() {
+                tags.push(
+                    std::ffi::CStr::from_ptr(utf8)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    Language::from_preferred(&tags)
 }
 
 fn ptr(u: usize) -> *mut AnyObject {
@@ -360,6 +397,7 @@ fn ptr(u: usize) -> *mut AnyObject {
 unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOutcome> {
     // AppKit uses Text Input Sources on this thread from here on.
     crate::input::input_source::main_thread_runs_event_loop();
+    LANGUAGE.with(|cell| cell.set(preferred_language()));
     let app_name = host_app_name();
     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
     let _: bool = msg_send![app, setActivationPolicy: 1i64];
@@ -397,7 +435,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     // there.
     let _: () = msg_send![window, setLevel: 3i64];
     let _: () =
-        msg_send![window, setTitle: ns_string(&guide::for_app(guide::WINDOW_TITLE, &app_name))];
+        msg_send![window, setTitle: ns_string(&guide::for_app(words().window_title, &app_name))];
     let target = target_instance();
     let _: () = msg_send![window, setDelegate: target];
 
@@ -430,7 +468,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let _: () = msg_send![spinner, startAnimation: std::ptr::null::<AnyObject>()];
     let _: () = msg_send![step_view, addSubview: spinner];
     let waiting = label(
-        guide::WAITING_LINE,
+        words().waiting_line,
         13.0,
         false,
         rect(PAD + 24.0, 142.0, CONTENT_W - 24.0, 18.0),
@@ -439,7 +477,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let _: () = msg_send![step_view, addSubview: waiting];
 
     let open_btn = button(
-        guide::OPEN_SETTINGS_BUTTON,
+        words().open_settings_button,
         rect(PAD, 172.0, 200.0, 32.0),
         objc2::sel!(openSettings:),
         target,
@@ -454,7 +492,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
             .and_then(guide::macos_major),
     );
     let hint = label(
-        &guide::add_hint(&app_name, bundle.as_deref(), drops),
+        &guide::add_hint(language(), &app_name, bundle.as_deref(), drops),
         12.0,
         false,
         rect(PAD, 228.0, CONTENT_W, 18.0),
@@ -472,7 +510,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let _: () = msg_send![step_view, addSubview: note];
 
     let not_now = button(
-        guide::NOT_NOW_BUTTON,
+        words().not_now_button,
         rect(WIN_W - PAD - 110.0, WIN_H - 16.0 - 32.0, 110.0, 32.0),
         objc2::sel!(notNow:),
         target,
@@ -503,7 +541,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let _: () = msg_send![check, setContentTintColor: green];
     let _: () = msg_send![done_view, addSubview: check];
     let done_title = label(
-        &guide::for_app(guide::DONE_TITLE, &app_name),
+        &guide::for_app(words().done_title, &app_name),
         17.0,
         true,
         rect(PAD, 184.0, CONTENT_W, 24.0),
@@ -513,7 +551,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     center_text(done_title);
     let _: () = msg_send![done_view, addSubview: done_title];
     let done_why = label(
-        GuideStep::Done.copy().why,
+        GuideStep::Done.copy_in(language()).why,
         13.0,
         false,
         rect(PAD, 190.0 + done_title_h, CONTENT_W, 18.0),
@@ -626,7 +664,7 @@ unsafe fn render(views: &Views, step: GuideStep, app: &str) {
 
 /// Put `step`'s words in the step view's labels.
 unsafe fn set_words(views: &Views, step: GuideStep, app: &str) {
-    let copy = step.copy();
+    let copy = step.copy_in(language());
     let _: () = msg_send![ptr(views.counter), setStringValue: ns_string(copy.counter)];
     let _: () =
         msg_send![ptr(views.title), setStringValue: ns_string(&guide::for_app(copy.title, app))];
@@ -636,7 +674,7 @@ unsafe fn set_words(views: &Views, step: GuideStep, app: &str) {
         msg_send![ptr(views.how), setStringValue: ns_string(&guide::for_app(copy.how, app))];
     let _: () =
         msg_send![ptr(views.note), setStringValue: ns_string(&guide::for_app(copy.note, app))];
-    let _: () = msg_send![ptr(views.window), setTitle: ns_string(&guide::for_app(guide::WINDOW_TITLE, app))];
+    let _: () = msg_send![ptr(views.window), setTitle: ns_string(&guide::for_app(words().window_title, app))];
 }
 
 // ── Timer, buttons, window close ─────────────────────────────────────────
@@ -815,7 +853,7 @@ fn target_class() -> &'static objc2::runtime::AnyClass {
 unsafe fn drag_tile(width: f64, bundle: Option<&std::path::Path>, app: &str) -> *mut AnyObject {
     let name_w = width - ICON - 120.0;
     let name = label(
-        &guide::for_app(guide::TILE_NAME, app),
+        &guide::for_app(words().tile_name, app),
         15.0,
         false,
         rect(0.0, 0.0, name_w, 20.0),
@@ -881,7 +919,7 @@ unsafe fn drag_tile(width: f64, bundle: Option<&std::path::Path>, app: &str) -> 
     let _: () = msg_send![hand, setContentTintColor: secondary];
     let _: () = msg_send![tile, addSubview: hand];
     let drag = label(
-        guide::TILE_DRAG_LABEL,
+        words().tile_drag_label,
         10.0,
         false,
         NSRect {
@@ -900,7 +938,7 @@ unsafe fn drag_tile(width: f64, bundle: Option<&std::path::Path>, app: &str) -> 
     let _: () = msg_send![tile, addSubview: drag];
 
     // Tooltip, and the role VoiceOver reads.
-    let _: () = msg_send![tile, setToolTip: ns_string(&guide::for_app(guide::TILE_TOOLTIP, app))];
+    let _: () = msg_send![tile, setToolTip: ns_string(&guide::for_app(words().tile_tooltip, app))];
     tile
 }
 

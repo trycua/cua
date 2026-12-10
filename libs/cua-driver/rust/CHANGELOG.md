@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.74.9](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.8...cua-driver-rs-v0.74.9) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** add a native Hyprland check for user-admitted Qt 6 apps ([#9371](https://github.com/trycua/cua/issues/9371)) ([07a9dc0](https://github.com/trycua/cua/commit/07a9dc0f3c5ee3b38cd1129e6753e830517d8f00)), closes [#7870](https://github.com/trycua/cua/issues/7870)
+
 ## [0.74.8](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.7...cua-driver-rs-v0.74.8) (2026-12-10)
 
 

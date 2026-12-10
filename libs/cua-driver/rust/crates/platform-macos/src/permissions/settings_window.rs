@@ -28,7 +28,7 @@ pub fn frame() -> Option<Rect> {
         crate::windows::pid_on_screen_windows_any_layer(pid)
             .into_iter()
             .filter(|w| w.layer == 0 && w.bounds.width >= MIN_SIDE && w.bounds.height >= MIN_SIDE)
-            .min_by_key(|w| w.z_index)
+            .max_by_key(|w| w.z_index)
             .map(|w| {
                 dock::from_window_server(
                     Rect::new(w.bounds.x, w.bounds.y, w.bounds.width, w.bounds.height),

@@ -145,8 +145,12 @@ pub fn menu_open_would_raise(pid: i32, window_id: u32) -> bool {
     if crate::apps::frontmost_pid() == Some(pid) {
         return false;
     }
+    // The driver's own windows (the agent cursor's overlay spans every display
+    // at the normal layer, above everything) are not the user's: raising the
+    // target under them shows the user nothing.
     window_below_another_app(
         &crate::windows::on_screen_windows_any_layer(),
+        std::process::id() as i32,
         &crate::tools::bring_to_front::active_display_bounds(),
         pid,
         window_id,
@@ -160,6 +164,7 @@ pub fn menu_open_would_raise(pid: i32, window_id: u32) -> bool {
 /// refuse. With no display list the old rule holds: any window above counts.
 fn window_below_another_app(
     windows: &[crate::windows::WindowInfo],
+    own_pid: i32,
     displays: &[crate::windows::WindowBounds],
     pid: i32,
     window_id: u32,
@@ -177,6 +182,7 @@ fn window_below_another_app(
         .collect();
     windows.iter().any(|w| {
         w.pid != pid
+            && w.pid != own_pid
             && w.layer == 0
             && w.is_on_screen
             && w.bounds.width > 1.0
@@ -927,15 +933,15 @@ mod tests {
     fn a_menu_would_raise_a_window_that_another_app_covers() {
         // The target's window 3 sits under the user's window 5.
         let covered = [win(42, 0, 3), win(7, 0, 5)];
-        assert!(window_below_another_app(&covered, &[], 42, 3));
+        assert!(window_below_another_app(&covered, 0, &[], 42, 3));
         // Already in front of every other app's window: nothing moves.
         let on_top = [win(7, 0, 3), win(42, 0, 5)];
-        assert!(!window_below_another_app(&on_top, &[], 42, 5));
+        assert!(!window_below_another_app(&on_top, 0, &[], 42, 5));
         // The target's own windows, menus and the menu bar do not count.
         let own_and_menus = [win(42, 0, 3), win(42, 0, 4), win(7, 101, 6), win(7, 25, 7)];
-        assert!(!window_below_another_app(&own_and_menus, &[], 42, 3));
+        assert!(!window_below_another_app(&own_and_menus, 0, &[], 42, 3));
         // A window that is not on screen is not judged here.
-        assert!(!window_below_another_app(&covered, &[], 42, 99));
+        assert!(!window_below_another_app(&covered, 0, &[], 42, 99));
     }
 
     fn at(mut w: crate::windows::WindowInfo, x: f64) -> crate::windows::WindowInfo {
@@ -953,25 +959,34 @@ mod tests {
     }
 
     #[test]
+    fn the_drivers_own_overlay_window_is_not_a_window_that_covers_the_target() {
+        // The agent cursor's overlay (the driver's own pid) sits above everything.
+        let overlay = [win(42, 0, 3), win(99, 0, 8)];
+        assert!(window_below_another_app(&overlay, 7, &[], 42, 3));
+        assert!(!window_below_another_app(&overlay, 99, &[], 42, 3));
+    }
+
+    #[test]
     fn a_window_on_another_display_cannot_be_covered_by_the_raise() {
         let displays = [display(0.0), display(1000.0)];
         // The target is on display 2; the user's window above it is on display 1.
         let elsewhere = [at(win(42, 0, 3), 1100.0), at(win(7, 0, 5), 100.0)];
-        assert!(!window_below_another_app(&elsewhere, &displays, 42, 3));
+        assert!(!window_below_another_app(&elsewhere, 0, &displays, 42, 3));
         // The same window on the target's display still counts, overlapping the
         // target or not (a menu opens outside its window's frame).
         let same_overlapping = [at(win(42, 0, 3), 1100.0), at(win(7, 0, 5), 1200.0)];
         assert!(window_below_another_app(
             &same_overlapping,
+            0,
             &displays,
             42,
             3
         ));
         let same_apart = [at(win(42, 0, 3), 1100.0), at(win(7, 0, 5), 1550.0)];
-        assert!(window_below_another_app(&same_apart, &displays, 42, 3));
+        assert!(window_below_another_app(&same_apart, 0, &displays, 42, 3));
         // A window straddling the boundary reaches the target's display.
         let straddling = [at(win(42, 0, 3), 1100.0), at(win(7, 0, 5), 800.0)];
-        assert!(window_below_another_app(&straddling, &displays, 42, 3));
+        assert!(window_below_another_app(&straddling, 0, &displays, 42, 3));
     }
 
     /// The target's tap hides only the driver's own id lookup: AppKit closes

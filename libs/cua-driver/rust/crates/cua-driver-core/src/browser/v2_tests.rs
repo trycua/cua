@@ -5987,6 +5987,11 @@ async fn same_bounds_peer_duplicate_selected_title_still_refuses() {
     let f = fixture_with(|st| same_bounds_peer_fixture(st, "Fixture - Chrome")).await;
     let s = bind_result(&f).await;
     assert_eq!(s["refusal"]["code"], "browser_binding_ambiguous", "{s}");
+    // The refusal names the cause so the caller can fix it (trycua/cua#8714).
+    assert_eq!(
+        s["refusal"]["detail"]["cause"], "windows_share_frame",
+        "{s}"
+    );
     assert!(!f
         .state
         .lock()

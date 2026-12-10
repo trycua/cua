@@ -38,8 +38,9 @@ use uuid::Uuid;
 use crate::session::register_scoped_fallible_session_end_hook;
 
 use super::binding::{
-    cardinality_exact_candidate, correlate, correlate_with_native_windows, selected_tab_target_id,
-    BindingOutcome, CdpWindowCandidate,
+    cardinality_exact_candidate, correlate, correlate_with_native_windows,
+    diagnose_ambiguous_window, diagnose_correlation_loss, diagnose_unbound_window,
+    selected_tab_target_id, BindingOutcome, CdpWindowCandidate,
 };
 use super::cdp_ws::{CdpConnection, CdpPool};
 use super::grant::{Attachment, ExistingProfileGrant, ExistingProfileGrants, GrantLookup};
@@ -1740,12 +1741,20 @@ impl BrowserEngine {
                 }
             }
             BindingOutcome::Ambiguous(candidate_count) => {
+                let loss = diagnose_ambiguous_window(&native, &candidates, BOUNDS_TOLERANCE_PX);
                 return Err(refuse(
                     BrowserRefusalCode::BrowserBindingAmbiguous,
-                    "multiple CDP targets match the native window and the title \
-                     tie-break cannot pick a unique one",
+                    format!(
+                        "multiple CDP targets match the native window and the title \
+                         tie-break cannot pick a unique one: {}",
+                        loss.hint
+                    ),
                 )
-                .with_detail(json!({ "candidate_count": candidate_count })));
+                .with_detail(json!({
+                    "candidate_count": candidate_count,
+                    "cause": loss.cause,
+                    "native_bounds": native.bounds,
+                })));
             }
             BindingOutcome::None => {
                 let only_native_window = self
@@ -1755,13 +1764,26 @@ impl BrowserEngine {
                 match cardinality_exact_candidate(&native.title, &candidates, only_native_window) {
                     Some(exact) => (exact, BindingQuality::Exact),
                     None => {
-                        return Err(refuse(
-                            BrowserRefusalCode::BrowserWrongTargetRefused,
-                            format!(
-                                "no CDP target correlates with native window {window_id} of \
-                                 pid {pid} — refusing rather than guessing"
-                            ),
-                        ));
+                        let message = format!(
+                            "no CDP target correlates with native window {window_id} of \
+                             pid {pid} — refusing rather than guessing"
+                        );
+                        return Err(
+                            match diagnose_unbound_window(&native, &candidates, BOUNDS_TOLERANCE_PX)
+                            {
+                                Some(loss) => refuse(
+                                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                                    format!("{message}: {}", loss.hint),
+                                )
+                                .with_detail(json!({
+                                    "cause": loss.cause,
+                                    "native_bounds": native.bounds,
+                                })),
+                                None => {
+                                    refuse(BrowserRefusalCode::BrowserWrongTargetRefused, message)
+                                }
+                            },
+                        );
                     }
                 }
             }
@@ -2023,11 +2045,26 @@ impl BrowserEngine {
                     .is_some_and(|candidate| candidate.cdp_window_id == Some(bound_window_id))
             };
             if !correlation_still_exact {
+                let loss = diagnose_correlation_loss(
+                    &native,
+                    Some(bound_window_id),
+                    live.bounds,
+                    &candidates,
+                    BOUNDS_TOLERANCE_PX,
+                );
                 return Err(refuse(
                     BrowserRefusalCode::BrowserWrongTargetRefused,
-                    "CDP window no longer has an exact geometry or singleton-cardinality \
-                     correlation with the native window — refusing to mutate it",
-                ));
+                    format!(
+                        "CDP window no longer has an exact geometry or singleton-cardinality \
+                         correlation with the native window — refusing to mutate it: {}",
+                        loss.hint
+                    ),
+                )
+                .with_detail(json!({
+                    "cause": loss.cause,
+                    "native_bounds": native.bounds,
+                    "browser_window_bounds": live.bounds,
+                })));
             }
         } else if candidates.len() != 1
             || live.cdp_window_id.is_some()

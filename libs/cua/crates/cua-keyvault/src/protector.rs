@@ -83,6 +83,11 @@ pub struct ProtectorRecord {
     /// the user's default keychain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keychain_path: Option<String>,
+    /// Current-user Windows DPAPI-protected KEK (base64), used when Windows
+    /// Credential Manager refuses a write (for example Win32 error 8,
+    /// `ERROR_NOT_ENOUGH_MEMORY`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpapi_kek: Option<String>,
 }
 
 /// Associated data binding a wrapped VMK to its vault and protector.
@@ -125,6 +130,7 @@ pub(crate) fn wrap_for(
         service: None,
         account: None,
         keychain_path: None,
+        dpapi_kek: None,
     })
 }
 
@@ -520,10 +526,153 @@ mod linux {
 
 #[cfg(target_os = "windows")]
 mod windows {
+    use base64::Engine as _;
+    use zeroize::Zeroize as _;
+
     use super::*;
 
-    /// Windows Credential Manager (DPAPI, current user) holds the KEK.
+    /// Windows Credential Manager (DPAPI, current user) holds the KEK, falling
+    /// back to a current-user Windows DPAPI blob (`CryptProtectData` with
+    /// `CRYPTPROTECT_UI_FORBIDDEN`) in the protector record when Credential
+    /// Manager refuses a write (for example Win32 error 8,
+    /// `ERROR_NOT_ENOUGH_MEMORY`).
     pub struct CredentialProtector;
+
+    fn dpapi_entropy(vault_id: &str) -> Vec<u8> {
+        format!("cua-keyvault/v1/dpapi-kek|{vault_id}").into_bytes()
+    }
+
+    pub(super) fn protect_dpapi(plain: &[u8], vault_id: &str) -> Result<Vec<u8>> {
+        use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+        use windows_sys::Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+        };
+        let entropy = dpapi_entropy(vault_id);
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(plain.len())
+                .map_err(|_| Error::Os("KEK exceeds DPAPI size limit".into()))?,
+            pbData: plain.as_ptr() as *mut u8,
+        };
+        let ent = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(entropy.len())
+                .map_err(|_| Error::Os("DPAPI entropy exceeds size limit".into()))?,
+            pbData: entropy.as_ptr() as *mut u8,
+        };
+        let mut out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let descr: Vec<u16> = "Cua Keyvault KEK\0".encode_utf16().collect();
+        // SAFETY: `input`, `ent`, and `descr` stay live during the call; user
+        // scope only (no CRYPTPROTECT_LOCAL_MACHINE); `out.pbData` freed below.
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                descr.as_ptr(),
+                &ent,
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(Error::Os(format!(
+                "CryptProtectData failed (Win32 error {code})"
+            )));
+        }
+        let data = if out.cbData == 0 || out.pbData.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: on success `out.pbData` points to `out.cbData` bytes.
+            unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec()
+        };
+        if !out.pbData.is_null() {
+            unsafe { LocalFree(out.pbData as _) };
+        }
+        Ok(data)
+    }
+
+    pub(super) fn unprotect_dpapi(blob: &[u8], vault_id: &str) -> Result<Zeroizing<Vec<u8>>> {
+        use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+        use windows_sys::Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+        };
+        let entropy = dpapi_entropy(vault_id);
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(blob.len())
+                .map_err(|_| Error::Os("DPAPI blob exceeds size limit".into()))?,
+            pbData: blob.as_ptr() as *mut u8,
+        };
+        let ent = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(entropy.len())
+                .map_err(|_| Error::Os("DPAPI entropy exceeds size limit".into()))?,
+            pbData: entropy.as_ptr() as *mut u8,
+        };
+        let mut out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        // SAFETY: `input` and `ent` stay live during the call; plaintext in
+        // `out.pbData` is zeroized before `LocalFree`.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                &ent,
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(Error::Os(format!(
+                "CryptUnprotectData failed (Win32 error {code})"
+            )));
+        }
+        let data = if out.cbData == 0 || out.pbData.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: on success `out.pbData` owns `out.cbData` mutable bytes.
+            let slice = unsafe { std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize) };
+            let copy = slice.to_vec();
+            slice.zeroize();
+            copy
+        };
+        if !out.pbData.is_null() {
+            unsafe { LocalFree(out.pbData as _) };
+        }
+        Ok(Zeroizing::new(data))
+    }
+
+    pub(super) fn enroll_dpapi_with_kek(
+        vault_id: &str,
+        kek: &SecretKey,
+        vmk: &SecretKey,
+    ) -> Result<ProtectorRecord> {
+        let protected = protect_dpapi(kek.expose(), vault_id)?;
+        let mut rec = wrap_for(
+            ProtectorKind::WindowsCredential,
+            "Windows DPAPI",
+            vault_id,
+            kek,
+            vmk,
+        )?;
+        rec.dpapi_kek = Some(base64::engine::general_purpose::STANDARD.encode(protected));
+        Ok(rec)
+    }
+
+    #[cfg(test)]
+    pub(super) fn enroll_dpapi_fallback(
+        vault_id: &str,
+        vmk: &SecretKey,
+    ) -> Result<ProtectorRecord> {
+        let kek = SecretKey::generate()?;
+        enroll_dpapi_with_kek(vault_id, &kek, vmk)
+    }
 
     impl Protector for CredentialProtector {
         fn kind(&self) -> ProtectorKind {
@@ -532,25 +681,47 @@ mod windows {
 
         fn enroll(&self, vault_id: &str, vmk: &SecretKey) -> Result<ProtectorRecord> {
             let kek = SecretKey::generate()?;
-            let entry = keyring::Entry::new(OS_SECRET_SERVICE, vault_id)
-                .map_err(|e| Error::Os(e.to_string()))?;
-            entry
-                .set_secret(kek.expose())
-                .map_err(|e| Error::Os(e.to_string()))?;
-            let mut rec = wrap_for(
-                ProtectorKind::WindowsCredential,
-                "Windows Credential Manager",
-                vault_id,
-                &kek,
-                vmk,
-            )?;
-            rec.service = Some(OS_SECRET_SERVICE.into());
-            rec.account = Some(vault_id.into());
-            Ok(rec)
+            let credman = keyring::Entry::new(OS_SECRET_SERVICE, vault_id)
+                .and_then(|entry| entry.set_secret(kek.expose()));
+            match credman {
+                Ok(()) => {
+                    let mut rec = wrap_for(
+                        ProtectorKind::WindowsCredential,
+                        "Windows Credential Manager",
+                        vault_id,
+                        &kek,
+                        vmk,
+                    )?;
+                    rec.service = Some(OS_SECRET_SERVICE.into());
+                    rec.account = Some(vault_id.into());
+                    Ok(rec)
+                }
+                Err(cred_err) => {
+                    tracing::warn!(
+                        target: "cua_keyvault::windows_protector",
+                        event = "credman_enroll_fallback_dpapi",
+                        error = %cred_err,
+                        "Windows Credential Manager refused vault key write; falling back to Windows DPAPI"
+                    );
+                    enroll_dpapi_with_kek(vault_id, &kek, vmk).map_err(|dpapi_err| {
+                        Error::Os(format!(
+                            "Windows Credential Manager write failed ({cred_err}); Windows DPAPI fallback failed ({dpapi_err})"
+                        ))
+                    })
+                }
+            }
         }
 
         fn unwrap(&self, vault_id: &str, record: &ProtectorRecord) -> Result<SecretKey> {
-            let entry = keyring::Entry::new(OS_SECRET_SERVICE, vault_id)
+            if let Some(b64) = record.dpapi_kek.as_deref() {
+                let blob = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|_| Error::Corrupt("invalid base64 in Windows DPAPI KEK".into()))?;
+                let raw = unprotect_dpapi(&blob, vault_id)?;
+                return unwrap_for(&SecretKey::from_bytes(&raw)?, vault_id, record);
+            }
+            let account = record.account.as_deref().unwrap_or(vault_id);
+            let entry = keyring::Entry::new(OS_SECRET_SERVICE, account)
                 .map_err(|e| Error::Os(e.to_string()))?;
             let raw = Zeroizing::new(entry.get_secret().map_err(|e| Error::Os(e.to_string()))?);
             unwrap_for(&SecretKey::from_bytes(&raw)?, vault_id, record)
@@ -675,5 +846,43 @@ mod tests {
                 "{s:?} must be refused"
             );
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_dpapi_fallback_protector_round_trips_and_binds_vault_id() {
+        let vmk = SecretKey::generate().unwrap();
+        let rec = windows::enroll_dpapi_fallback("vault-win-dpapi", &vmk).unwrap();
+        assert_eq!(rec.kind, ProtectorKind::WindowsCredential);
+        assert_eq!(rec.label, "Windows DPAPI");
+        assert!(rec.dpapi_kek.is_some());
+        assert!(rec.service.is_none() && rec.account.is_none());
+
+        // Serializes and deserializes cleanly through vault.json format.
+        let json = serde_json::to_string(&rec).unwrap();
+        let loaded: ProtectorRecord = serde_json::from_str(&json).unwrap();
+        let p = windows::CredentialProtector;
+        assert_eq!(
+            p.unwrap("vault-win-dpapi", &loaded).unwrap().expose(),
+            vmk.expose()
+        );
+
+        // Wrong vault_id fails DPAPI entropy check.
+        assert!(p.unwrap("vault-other", &loaded).is_err());
+
+        // Tampered DPAPI ciphertext fails integrity check.
+        let mut tampered = loaded;
+        let mut bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            tampered.dpapi_kek.as_ref().unwrap(),
+        )
+        .unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        tampered.dpapi_kek = Some(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            bytes,
+        ));
+        assert!(p.unwrap("vault-win-dpapi", &tampered).is_err());
     }
 }

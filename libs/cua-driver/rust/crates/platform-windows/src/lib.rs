@@ -27,6 +27,8 @@
 use cua_driver_core::tool::ToolRegistry;
 
 pub mod diagnostics;
+#[cfg(target_os = "windows")]
+pub mod dpi;
 pub mod health_report;
 pub mod overlay;
 pub mod recording_hooks;
@@ -93,6 +95,12 @@ pub mod browser_platform;
 #[cfg(any(target_os = "windows", test))]
 mod browser_isolated_selection;
 
+// Machine policy that forces extensions on an isolated browser; the key
+// choice and policy assembly are cfg-independent so their unit tests run on
+// any host.
+#[cfg(any(target_os = "windows", test))]
+mod browser_managed_policy;
+
 // Pure path normalization and reparse-point resolution for the isolated
 // browser installation check; cfg-independent so its unit tests run on any
 // host.
@@ -133,6 +141,11 @@ mod clipboard;
 
 #[cfg(target_os = "windows")]
 pub mod wgc;
+
+// DXGI Desktop Duplication fast path for fullscreen flip-model Direct3D
+// windows, whose content DWM does not keep up to date for PrintWindow.
+#[cfg(target_os = "windows")]
+mod dxgi_duplication;
 
 #[cfg(target_os = "windows")]
 pub mod launch_uwp;

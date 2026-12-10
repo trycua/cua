@@ -274,10 +274,32 @@ fn reserve(kind: PortKind, port: u16) -> bool {
     true
 }
 
+/// Windows: start a console helper (`qemu --version`, `taskkill`, PowerShell)
+/// without a console window. The Spaces app and the daemon have no console of
+/// their own, so Windows would otherwise open one per call (#7641).
+pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// [`no_window`] for a tokio command.
+pub fn no_window_async(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Run a host command to completion and return stdout; errors carry stderr.
 pub async fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<String> {
     let program = program.as_ref();
-    let out = tokio::process::Command::new(program)
+    let out = no_window_async(&mut tokio::process::Command::new(program))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -515,7 +537,7 @@ pub fn signal(pid: u32, sig: &str) {
     {
         // No `kill` on Windows: a TERM or KILL ends the process (and its children).
         let _ = sig;
-        let _ = std::process::Command::new("taskkill")
+        let _ = no_window(&mut std::process::Command::new("taskkill"))
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

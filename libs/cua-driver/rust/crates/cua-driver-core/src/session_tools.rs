@@ -209,7 +209,7 @@ impl Tool for StartSessionTool {
         // Tombstone removal and owner binding are one atomic lifecycle
         // transition. A guessed public label cannot be claimed in the gap
         // between revival and activation.
-        let revived = match crate::session::activate_or_revive_session_for_owner_checked(
+        let revived = match crate::session::activate_or_revive_session_for_owner(
             &id,
             public_label.as_deref(),
             &owner,
@@ -219,7 +219,7 @@ impl Tool for StartSessionTool {
             lifecycle_idle_ttl_of(&args),
         ) {
             Ok(revived) => revived,
-            Err(crate::session::StartSessionRefusal::OwnedByOtherTransport(holder)) => {
+            Err(crate::session::DispatchRefusal::OwnedByOtherTransport(holder)) => {
                 return crate::tool::session_owned_by_other_transport_refusal(
                     public_label.as_deref(),
                     holder,
@@ -268,6 +268,7 @@ impl Tool for StartSessionTool {
             active: true,
             revived,
             cursor_motion: input.cursor_motion.clone(),
+            cursor_badge: input.cursor_badge.clone(),
         })
         .expect("start_session output serializes");
         ToolResult::text(format!(

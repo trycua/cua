@@ -15,7 +15,10 @@
 hyprland_foreground_test::foreground_action_refused_while_independent_virtual_pointer_holds_primary_grab | Manual native-Hyprland gate: needs a live Hyprland compositor with the Cua plugin; RFC 3550 foreground grab refusal
 hyprland_foreground_test::foreground_drag_focus_loss_does_not_release_into_successor | Manual native-Hyprland gate: needs a live Hyprland compositor with the Cua plugin; RFC 3550 drag focus-loss safety
 hyprland_foreground_test::foreground_drag_focus_loss_does_not_release_into_same_client_sibling | Manual native-Hyprland gate: needs a live Hyprland compositor with the Cua plugin; RFC 3550 drag focus-loss safety
+hyprland_element_reveal_test::background_element_click_reveals_cursor_at_element_output_coordinates | Manual native-Hyprland gate: needs a live Hyprland compositor, the GTK3 harness and a single output; a background element click reveals the agent cursor at the element's output coordinates, not window-local ones (#3554)
 hyprland_native_observation_test::native_window_capture_and_background_ax_keep_exact_identity | Manual native-Hyprland gate: needs a live Hyprland compositor; exact-identity capture and owner-mismatch refusals
+hyprland_overlay_focus_test::native_overlay_never_maps_an_active_hyprland_client | Manual native-Hyprland gate: needs a live Hyprland compositor; the layer-shell cursor overlay maps once per output and never takes focus or switches workspace
+hyprland_user_admission_test::a_user_listed_qt6_app_takes_background_text_without_moving_focus | Manual native-Hyprland gate: needs a live Hyprland compositor with the production Cua plugin and PyQt6; a Qt 6 app listed in hyprland-apps.txt takes background type_text with admission "user" and the user's window keeps focus (#7870)
 kwin_native_capture_test::same_pid_same_title_windows_capture_exact_surfaces_without_a_helper | Manual native-KWin capture gate: needs a KWin Wayland session and Python GTK3; opens two fullscreen color fixtures to prove same-PID/title and occluded-window identity, and that raw input refuses
 
 # KWin has no automated lane. Run it in a disposable KWin session, in each layout it should hold for.
@@ -23,13 +26,6 @@ kwin_logical_frame_test::a_screenshot_pixel_lands_on_target_on_every_output | Ma
 
 # Optional external-app suite: the canonical Windows image has no LibreOffice.
 harness_libreoffice_test::harness_lo_vcl_font_color_expand_opens_picker | Optional Windows suite that needs LibreOffice Writer installed; under review in the lane-3 prune (#4094)
-
-
-# macOS-only browser regressions that failed on their first routed run. Restore
-# them to the Darwin list in scripts/ci/run-rust-standalone-browser-e2e.sh with
-# the product fix.
-standalone_browser_behavior_test::standalone_browser_generic_type_text_completion | Fails on first routed run: native snapshot omits the page editor (#4126)
-standalone_browser_behavior_test::standalone_browser_web_type_text_verification | Fails on first routed run: native snapshot omits the page editor (#4126)
 
 # Experimental motion-policy isolated-browser test, pending native qualification.
 standalone_browser_behavior_test::standalone_browser_reduced_motion_policy | Manual driver-owned Chromium/isolated-profile E2E: no canonical host runner selects this experimental policy row; run with disposable desktop and source-built Driver
@@ -57,3 +53,4 @@ authorized_live_jev_use_demo_test::authorized_visual_only_window_demo | Needs th
 
 # Packaged Notepad reads VK_PACKET ahead of translation (#4830). Manual on the Windows Space image.
 installed_app_notepad_windows_test::foreground_type_text_round_trips_through_notepad_save | Windows Space gate: packaged Notepad VK_PACKET read-ahead (#4830); record build, Notepad version, layout and IME
+installed_app_notepad_windows_test::background_key_chord_is_refused_without_typing_the_bare_key | Windows Space gate: background Ctrl+Z on Notepad's native editor refuses instead of typing `z` (#7711); record build and Notepad version

@@ -107,8 +107,114 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
     }
 }
 
+// Printable evdev positions only: Chromium can apply a control key's physical
+// meaning even when a virtual keymap assigns it a printable keysym (#9301).
+const TEXT_CODES: [u32; 48] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 57,
+];
+
+fn text_keymap(chars: &[char]) -> String {
+    use std::fmt::Write as _;
+    let mut map =
+        String::from("xkb_keymap { xkb_keycodes { minimum = 8; maximum = 255; <PRIM> = 50;");
+    for (i, code) in TEXT_CODES.iter().take(chars.len()).enumerate() {
+        write!(map, " <T{i}> = {};", code + 8).unwrap();
+    }
+    map.push_str(" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { key <PRIM> { [ Shift_L ] }; modifier_map Shift { <PRIM> };");
+    for (i, ch) in chars.iter().enumerate() {
+        let symbol = match ch {
+            '\n' => "Return".to_owned(),
+            '\t' => "Tab".to_owned(),
+            c => format!("U{:04X}", u32::from(*c)),
+        };
+        write!(map, " key <T{i}> {{ [ {symbol} ] }};").unwrap();
+    }
+    map.push_str(" }; };");
+    map
+}
+
+/// Literal text on printable physical keys, in one virtual-keyboard lifetime.
+/// Each keymap is bounded; it changes only between completed key pairs.
+pub(super) fn type_text(text: &str, gap: std::time::Duration) -> crate::routes::Outcome<()> {
+    use crate::routes::Outcome;
+    // KWin's bound input filter observes only libei, never virtual keyboards.
+    if super::kwin_gate::armed() {
+        return Outcome::NotApplicable;
+    }
+    let text = match super::text_keys::typable_text(text) {
+        Ok(text) => text,
+        Err(error) => return Outcome::Refused(error),
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let Some(first) = chars.chunks(TEXT_CODES.len()).next() else {
+        return Outcome::Done(());
+    };
+    let mut started = false;
+    let result = with_keyboard(&text_keymap(first), |keyboard, queue, state| {
+        started = true;
+        // Match the wlroots first-event settle used by wtype_hotkey_args:
+        // the compositor round trip does not acknowledge Chromium's own
+        // keyboard/focus handoff. Prime once per keyboard, not per keymap.
+        send_key(keyboard, queue, state, 42, KEY_PRESSED)?;
+        send_key(keyboard, queue, state, 42, KEY_RELEASED)?;
+        crate::interaction::pause(std::time::Duration::from_millis(30));
+        for (part, chars) in chars.chunks(TEXT_CODES.len()).enumerate() {
+            if part > 0 {
+                let map = text_keymap(chars);
+                let file = keymap_file(&map)?;
+                keyboard.keymap(1, file.as_fd(), map.len() as u32 + 1);
+                queue.roundtrip(state)?;
+            }
+            for code in TEXT_CODES.iter().take(chars.len()) {
+                send_key(keyboard, queue, state, *code, KEY_PRESSED)?;
+                send_key(keyboard, queue, state, *code, KEY_RELEASED)?;
+                crate::interaction::pause(gap);
+            }
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Outcome::Done(()),
+        Err(error) if started => Outcome::Refused(
+            error.context("text input may be partial; read the field before retrying"),
+        ),
+        Err(_) => Outcome::NotApplicable,
+    }
+}
+
 pub(super) fn hotkey(modifiers: &[String], key: &str) -> anyhow::Result<()> {
     let transitions = hotkey_transitions(modifiers, key)?;
+    with_keyboard(XKB_KEYMAP, |keyboard, queue, state| {
+        send_key(keyboard, queue, state, 42, KEY_PRESSED)?;
+        send_key(keyboard, queue, state, 42, KEY_RELEASED)?;
+        for transition in transitions {
+            send_key(
+                keyboard,
+                queue,
+                state,
+                transition.keycode,
+                if transition.pressed {
+                    KEY_PRESSED
+                } else {
+                    KEY_RELEASED
+                },
+            )?;
+            keyboard.modifiers(transition.modifier_mask, 0, 0, 0);
+            queue.roundtrip(state)?;
+        }
+        Ok(())
+    })
+}
+
+fn with_keyboard(
+    map: &str,
+    work: impl FnOnce(
+        &ZwpVirtualKeyboardV1,
+        &mut wayland_client::EventQueue<State>,
+        &mut State,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
@@ -126,32 +232,17 @@ pub(super) fn hotkey(modifiers: &[String], key: &str) -> anyhow::Result<()> {
         .clone()
         .ok_or_else(|| anyhow::anyhow!("compositor exposes no zwp_virtual_keyboard_manager_v1"))?;
     let keyboard = manager.create_virtual_keyboard(&seat, &qh, ());
-    let keymap = keymap_file()?;
-    keyboard.keymap(1, keymap.as_fd(), XKB_KEYMAP.len() as u32 + 1);
+    let keymap = keymap_file(map)?;
+    keyboard.keymap(1, keymap.as_fd(), map.len() as u32 + 1);
     queue.roundtrip(&mut state)?;
 
-    // A harmless Shift tap absorbs the first-event loss seen on fresh
-    // headless wlroots seats without changing the requested chord.
-    send_key(&keyboard, &mut queue, &mut state, 42, KEY_PRESSED)?;
-    send_key(&keyboard, &mut queue, &mut state, 42, KEY_RELEASED)?;
-    for transition in transitions {
-        send_key(
-            &keyboard,
-            &mut queue,
-            &mut state,
-            transition.keycode,
-            if transition.pressed {
-                KEY_PRESSED
-            } else {
-                KEY_RELEASED
-            },
-        )?;
-        keyboard.modifiers(transition.modifier_mask, 0, 0, 0);
-        queue.roundtrip(&mut state)?;
-    }
+    let result = work(&keyboard, &mut queue, &mut state);
     keyboard.destroy();
-    queue.roundtrip(&mut state)?;
-    Ok(())
+    let cleanup = queue
+        .roundtrip(&mut state)
+        .map(|_| ())
+        .map_err(anyhow::Error::from);
+    result.and(cleanup)
 }
 
 fn send_key(
@@ -167,14 +258,14 @@ fn send_key(
     Ok(())
 }
 
-fn keymap_file() -> anyhow::Result<File> {
+fn keymap_file(map: &str) -> anyhow::Result<File> {
     let name = CString::new("cua-driver-keymap")?;
     let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(XKB_KEYMAP.as_bytes())?;
+    file.write_all(map.as_bytes())?;
     file.write_all(&[0])?;
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
@@ -235,6 +326,50 @@ fn hotkey_transitions(modifiers: &[String], key: &str) -> anyhow::Result<Vec<Key
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_keymaps_compile_and_keep_symbols_on_printable_positions() {
+        use crate::wayland::xkb;
+        let text: Vec<char> = "Alpha Desk! Az@#$ 123 user@example.com\n\té中"
+            .chars()
+            .collect();
+        for chars in text.chunks(TEXT_CODES.len()) {
+            let context = xkb::Context::new(0);
+            let map = xkb::Keymap::new_from_string(
+                &context,
+                text_keymap(chars),
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .expect("literal keymap compiles");
+            for (code, ch) in TEXT_CODES.iter().zip(chars) {
+                assert!(![1, 14, 15, 28, 29, 42, 54, 56, 58].contains(code));
+                let symbols = map.key_get_syms_by_level(xkb::Keycode::new(code + 8), 0, 0);
+                let expected = match ch {
+                    '\n' => 0xff0d,
+                    '\t' => 0xff09,
+                    c if u32::from(*c) <= 0xff => u32::from(*c),
+                    c => 0x0100_0000 | u32::from(*c),
+                };
+                assert_eq!(
+                    symbols.iter().map(|s| s.raw()).collect::<Vec<_>>(),
+                    [expected]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn printable_positions_are_unique_and_each_map_is_bounded() {
+        let mut codes = TEXT_CODES.to_vec();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), TEXT_CODES.len());
+        let chars: Vec<char> = (0x20..0x120).filter_map(char::from_u32).collect();
+        for part in chars.chunks(TEXT_CODES.len()) {
+            assert!(text_keymap(part).len() < 8192);
+        }
+    }
 
     #[test]
     fn chord_uses_physical_digit7_and_balanced_modifiers() {

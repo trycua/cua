@@ -6609,3 +6609,63 @@ standalone_browser_test!(
     standalone_browser_window_collision,
     run_two_window_collision
 );
+
+/// #9301: a printable keysym on a physical Backspace code can delete text.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated Sway desktop and installed Chromium"]
+fn standalone_wayland_literal_text_preserves_punctuation() {
+    assert!(
+        std::env::var_os("SWAYSOCK").is_some(),
+        "run on an isolated Sway desktop"
+    );
+    for spec in browser_specs() {
+        let html = r#"<!doctype html><html><head>
+<title>cua-driver Web Harness</title></head><body>
+<textarea id="wayland-literal-editor" autofocus></textarea>
+<script>
+addEventListener('load', () => fetch(window.__CUA_E2E_FIXTURE_JOURNAL_URL, {
+  method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({marker: 'WEB_HARNESS_MARKER_v1'})
+}));
+</script></body></html>"#
+            .to_owned();
+        let mut fixture = launch_browser_with_html(&spec, "wayland-literal-text", html);
+        let ws = cdp_page_websocket_for_url(fixture.cdp_port, fixture.server.page_url());
+        let cases = [
+            "Alpha Desk! Az@#$ 123 user@example.com".to_owned(),
+            "abcdefghijklm?XYZ".to_owned(),
+            (32u8..127).map(char::from).collect::<String>().repeat(3),
+            "é ñ Ω 中 日本語 café".repeat(10),
+        ];
+        for delay in [0, 1] {
+            for text in &cases {
+                harness_cdp_call_at_url(
+                    &ws,
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": "(()=>{const e=document.getElementById('wayland-literal-editor');e.value='';e.focus();})()",
+                        "returnByValue": true,
+                    }),
+                );
+                let result = fixture.driver.call(
+                    "type_text",
+                    serde_json::json!({
+                        "pid":fixture.pid, "window_id":fixture.window_id,
+                        "delivery_mode":"foreground", "text":text, "delay_ms":delay,
+                    }),
+                );
+                assert!(!result.is_error(), "type_text failed: {}", result.raw);
+                let value = harness_cdp_call_at_url(
+                    &ws,
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": "document.getElementById('wayland-literal-editor').value",
+                        "returnByValue": true,
+                    }),
+                );
+                assert_eq!(value["result"]["value"].as_str(), Some(text.as_str()));
+            }
+        }
+    }
+}

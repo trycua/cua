@@ -171,7 +171,9 @@ class BaseDriver:
                 tool="list_windows",
                 details={"response": _bounded_repr(result)},
             )
-        return windows
+        # cua-driver sends a window id above 2**53 - 1 as its decimal string
+        # so JSON-double clients keep it exact (#5617); restore the int.
+        return [_with_int_window_id(window) for window in windows]
 
     def find_window(
         self,
@@ -683,3 +685,11 @@ def _snapshot_summary(snapshot: WindowSnapshot) -> dict[str, Any]:
         "element_count": len(snapshot.elements),
         "elements_complete": snapshot.elements_complete,
     }
+
+
+def _with_int_window_id(window: Any) -> Any:
+    if isinstance(window, dict):
+        window_id = window.get("window_id")
+        if isinstance(window_id, str) and window_id.strip().isdigit():
+            return {**window, "window_id": int(window_id)}
+    return window

@@ -135,13 +135,26 @@ def _create_gemini_client(
             pass
         client = genai.Client(api_key=api_key, http_options=http_options)
     else:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            agent_version = version("cua-agent")
+        except PackageNotFoundError:
+            agent_version = "unknown"
+
+        http_options = dict(kwargs.get("http_options") or {})
+        headers = dict(http_options.get("headers") or {})
+        if not any(k.lower() == "x-goog-api-client" for k in headers):
+            headers["x-goog-api-client"] = f"cua-agent/{agent_version}"
+        http_options["headers"] = headers
+
         api_key = kwargs.get("api_key", os.getenv("GOOGLE_API_KEY"))
         if api_key:
-            client = genai.Client(api_key=api_key)
+            client = genai.Client(api_key=api_key, http_options=http_options)
         else:
             # Vertex AI mode - requires GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION env vars
             # and Application Default Credentials (ADC)
-            client = genai.Client()
+            client = genai.Client(http_options=http_options)
 
     return client, model
 

@@ -74,6 +74,8 @@ impl ServerConfig {
 pub(crate) struct Bridge {
     pub upstream_url: String,
     pub headers: Vec<(String, String)>,
+    /// The upstream client's connect timeout, for the relay's TCP/CONNECT.
+    pub connect_timeout: Duration,
     pub expires: SystemTime,
 }
 
@@ -458,14 +460,20 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 /// Resolves on the first stop signal: SIGTERM (`kill`, launchd, systemd, an
 /// app quitting) or SIGINT (Ctrl-C) on Unix, Ctrl-C elsewhere.
-pub async fn stop_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) {
+///
+/// On Unix the handlers are installed when this is called, not when the
+/// future is first polled: call it before the daemon publishes its
+/// discovery file, or a SIGTERM sent as soon as the daemon is visible still
+/// meets the default action and kills the process without a clean stop.
+#[cfg(unix)]
+pub fn stop_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+    use tokio::signal::unix::{SignalKind, signal};
+    let signals = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    );
+    async move {
+        match signals {
             (Ok(mut term), Ok(mut int)) => {
                 tokio::select! {
                     _ = term.recv() => tracing::info!("SIGTERM: stopping the daemon"),
@@ -477,10 +485,12 @@ pub async fn stop_signal() {
             }
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+}
+
+/// Resolves on the first Ctrl-C.
+#[cfg(not(unix))]
+pub async fn stop_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 impl Drop for DaemonHandle {
@@ -2004,6 +2014,7 @@ impl DaemonService for Svc {
                 Bridge {
                     upstream_url,
                     headers: ws_headers,
+                    connect_timeout: client.connect_timeout(),
                     expires,
                 },
             );

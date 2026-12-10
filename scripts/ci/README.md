@@ -62,7 +62,7 @@ selection: Chrome when installed, otherwise Chromium, plus Edge when present.
 Maintainer certification runs can request an exact product set:
 
 ```bash
-CUA_E2E_BROWSER_PRODUCTS=chrome,chromium,edge \
+CUA_E2E_BROWSER_PRODUCTS=chrome,chromium,edge,brave \
   scripts/ci/run-rust-standalone-browser-e2e.sh
 ```
 
@@ -121,7 +121,7 @@ never certify.
 | `scripts/ci/windows/run-rust-e2e.ps1 -RequireGui` | `e2e-rust-windows.yml`, GitHub-hosted, when its strict desktop preflight passes | Canonical: Windows |
 | `libs/cua-driver/tests/runners/macos-lume/run-all.sh` | Logged-in, TCC-authorized Lume worker; every complete run includes the standalone-browser matrix | Canonical: macOS |
 | `scripts/ci/macos/run-rust-e2e.sh` | Called by the Lume wrapper and the hosted macOS script | Matrix implementation behind the macOS rows; refuses to run without the wrapper's unrestricted daemon |
-| `scripts/ci/run-rust-standalone-browser-e2e.sh`, `scripts/ci/windows/run-rust-standalone-browser-e2e.ps1` | `e2e-rust-standalone-browsers.yml`; the macOS Lume wrapper runs it as well | Scoped gate: installed Chrome and Edge, required for browser-facing changes |
+| `scripts/ci/run-rust-standalone-browser-e2e.sh`, `scripts/ci/windows/run-rust-standalone-browser-e2e.ps1` | `e2e-rust-standalone-browsers.yml`; the macOS Lume wrapper runs it as well | Scoped gate: installed Chrome and Edge, plus Brave from Brave's apt repository on Linux X11, required for browser-facing changes. On Windows, `build-standalone-browser-e2e.ps1` builds the driver, test binary, report binary and Electron sentinel once; the Chrome and Edge jobs run them with `-PrebuiltDir` |
 | `scripts/ci/linux/run-rust-e2e-wayland.sh`, `run-rust-e2e-inject.sh` | `e2e-rust-linux-wayland.yml` (`sway`, `sway-xwayland`, `cua-compositor`, `niri`) | Scoped gate: native Wayland compositor lanes, kept separate from X11 |
 | `run-rust-e2e.sh` in a native Hyprland desktop, plus the allowlisted `hyprland_*` rows | Maintainer's prepared native Hyprland desktop | Scoped gate: native Hyprland; no automated lane |
 | `scripts/ci/macos/run-hosted-rust-e2e.sh` | `e2e-rust-macos.yml` with `mode=hosted` | Supporting: supplemental hosted macOS matrix; does not replace Lume |
@@ -444,7 +444,7 @@ Use this runbook when the canary issue opens, or when users report that default 
 
 The stable tag run certifies the exact tag commit with every desktop E2E lane (Linux, Windows, macOS hosted, standalone browsers). `E2E: Cua Driver release gate` (`.github/workflows/e2e-cua-driver-release-gate.yml`) runs the same lanes earlier, without publishing. It has two sizes:
 
-- **Quick lane (pull requests).** The core paths on each OS, on the Electron harness: the `shared` lane on Windows, Linux and hosted macOS (click, type, scroll, drag, focus, background input), plus the Linux verification-skill proof that `E2E: Rust Linux interactive` already runs on PRs. The Tauri, WebView2, WPF, WinUI3 and GTK harnesses, the capture and installer lanes and the standalone browser lanes are left to the full run. The quick lane passes `lane: shared` and `harness_filter: electron` to the Windows and Linux workflows, and `quick=true` to the hosted macOS dispatch (not a certification: its result artifact is named `rust-macos-hosted-quick-result-*`).
+- **Quick lane (pull requests).** The core paths on each OS, on the Electron harness: the `shared` lane on Windows, Linux and hosted macOS (click, type, scroll, drag, focus, background input), plus, on hosted macOS, the WKWebView harness next to Electron (Electron is the Chromium engine; `type_text` into both broke in #8089) and the whole `native` lane (`launch_app`, focus and installed-app tests, which the Electron filter would skip), plus the Linux verification-skill proof that `E2E: Rust Linux interactive` already runs on PRs. The Tauri, WebView2, WPF, WinUI3 and GTK harnesses, the capture and installer lanes and the standalone browser lanes are left to the full run. The quick lane passes `lane: shared` and `harness_filter: electron` to the Windows and Linux workflows, and `quick=true` to the hosted macOS dispatch (not a certification: its result artifact is named `rust-macos-hosted-quick-result-*`).
 - **Full suite.** Every lane, 26 to 47 minutes each. It runs after merge and at release.
 
 | Trigger | When | Size | Result |
@@ -452,11 +452,11 @@ The stable tag run certifies the exact tag commit with every desktop E2E lane (L
 | Push to `main` | The pushed commits touch a gated path (`.github/scripts/cua_driver_e2e_gate_paths.py`). Runs queue; a burst of merges leaves one pending run for the newest commit | full | A failure alerts (`workflow-failure-alerts.yml`, Alertmanager) and opens or updates the issue below |
 | Nightly, 06:00 UTC | main's HEAD | full | Same. The first fully clean full run closes the issue |
 | Stable tag run | The exact release commit (`cd-rust-cua-driver.yml`) | full | Blocks publishing until every lane is green |
-| Pull request | The `e2e-gate` label is present, or the PR touches the cursor overlay, focus, background input or browser routing paths. release-please PRs skip the lanes (the tag gate runs them on the release commit) unless labelled | quick | The quick lanes run on the PR merge commit. |
+| Pull request | The `e2e-gate` label is present, or the PR touches any Cua Driver crate, test app, build input or fixture, or the gate itself (docs and changelogs excluded; `.github/scripts/cua_driver_e2e_gate_paths.py`). A narrower name-based list let #8089 and #8220 ship unseen. Fork PRs cannot dispatch the hosted macOS lane (it needs a same-repo branch and `actions: write`), so it is skipped for them without exposing any secret; a maintainer pushes the branch or relabels to get it. release-please PRs skip the lanes (the tag gate runs them on the release commit) unless labelled | quick | The quick lanes run on the PR merge commit. |
 | Other pull requests | Everything else | none | The lanes are skipped and `E2E gate / result` passes at once. |
 
 A failed full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)" (the title predates the post-merge run). The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. A break the quick lane could not see, a Windows break included, is already on `main` when the full run finds it, so it is **fixed forward** with a new PR; the stable tag gate blocks a release until `main` is green again.
 
 **Retry once.** Inside each lane a failed case is rerun once (`lib/e2e-retry-once.sh`, and `Invoke-CargoTest` in the Windows runner). A pass on the retry is flaky: it is listed under "Flaky cases" in the job summary and in the tracking issue, and does not fail the gate. Two failures are a real failure. The first attempt's rows, videos and log are kept under `retried-attempts/` in the lane artifact.
 
-**Required check.** Branch protection cannot require a check by path, so the workflow always runs and `E2E gate / result` is the one check to require on `main`. It is green when the lanes are not needed. A repository admin has to add it under Settings, Branches. Until then the gate is advisory on pull requests; the label, path and release-PR triggers still run the quick lanes.
+**Required check.** Branch protection cannot require a check by path, so the workflow always runs and `E2E gate / result` is the one check to require on `main`. It is green when the lanes are not needed. A repository admin has to add it under Settings, Branches. Until then the gate is advisory on pull requests; the label, path and release-PR triggers still run the quick lanes. The hosted macOS quick lanes take about 40 to 45 minutes (`shared`, Electron and WKWebView) and 45 minutes (`native`) in parallel, so a gated PR waits roughly 45 to 50 minutes.

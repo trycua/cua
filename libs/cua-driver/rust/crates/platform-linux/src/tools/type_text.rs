@@ -78,7 +78,7 @@ fn a_failed_focus_out_never_hides_a_write_that_was_sent() {
         let written = write_with_synthetic_focus(|| Ok(()), || write, failing_focus_out)
             .expect("the FocusOut error is kept beside the write, not returned");
         assert!(written.focus_out.is_some());
-        synthetic_focus_write_result(written, DeliveryMode::Background, || {
+        synthetic_focus_write_result(written, DeliveryMode::BackgroundPreferred, || {
             ToolResult::text("Typed 5 character(s) (via AT-SPI with focus workaround).")
                 .with_structured(type_text_structured("ax", 5, false))
         })
@@ -344,6 +344,7 @@ impl Tool for TypeTextTool {
                     "window_id":{"type":"integer","description":"Window id from list_windows. Required with x/y; optional with element_token (the token carries it)."},
                     "text":{"type":"string","description":"Text to type."},
                     "delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"Milliseconds between characters. Default 0 sends batched key events (up to 16 per batch; Return and Tab stay real key presses). A positive value sends one key per character with this pause, for debounced search boxes and autocomplete."},
+                    "literal":{"type":"boolean","description":"Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
                     "x":{"type":"number","description":"Pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the AX path can't reach. Window-local pixels of the target window's own get_window_state screenshot by default (same convention as click); for get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\") — a bare pid+x/y is otherwise misinterpreted as window-local and can focus the wrong widget."},
                     "y":{"type":"number","description":"Pixel Y of the field (see x)."},
@@ -367,9 +368,8 @@ impl Tool for TypeTextTool {
                 Ok(input) => input,
                 Err(result) => return result,
             };
-            let text =
-                cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&input.text)
-                    .into_owned();
+            let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
+                .into_owned();
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -402,8 +402,8 @@ impl Tool for TypeTextTool {
         };
         // Strip trailing agent-protocol closing tags — see
         // cua_driver_core::text_sanitize docs for rationale.
-        let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
-            .into_owned();
+        let text =
+            cua_driver_core::text_sanitize::strip_unless_literal(&text_raw, &args).into_owned();
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
             Ok(r) => r,
             Err(e) => return e,
@@ -754,21 +754,20 @@ impl Tool for TypeTextTool {
                                     "AT-SPI Component.GrabFocus returned false for element {idx}"
                                 );
                                 }
-                                wayland_focused_paced(&text_w, pacing)
+                                crate::wayland::keyboard_route::tracked(|| {
+                                    wayland_focused_paced(&text_w, pacing)
+                                })
                             },
                         )
                     },
                 )
                 .await;
                 return match result {
-                    Ok(Ok(())) => ToolResult::text(format!(
-                        "Typed {text_len} character(s) (via Wayland virtual-keyboard)."
+                    Ok(Ok(((), route))) => ToolResult::text(format!(
+                        "Typed {text_len} character(s){}.",
+                        crate::wayland::keyboard_route::via(route)
                     ))
-                    .with_structured(type_text_structured(
-                        "key_events",
-                        text_len,
-                        false,
-                    )),
+                    .with_structured(type_text_structured("key_events", text_len, false)),
                     Ok(Err(error)) => stale_observed_element("type_text", idx, &error)
                         .unwrap_or_else(|| ToolResult::error(error.to_string())),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
@@ -847,15 +846,18 @@ impl Tool for TypeTextTool {
                                     );
                                 }
                             }
-                            wayland_focused_paced(&text_w, pacing)
+                            crate::wayland::keyboard_route::tracked(|| {
+                                wayland_focused_paced(&text_w, pacing)
+                            })
                         },
                     )
                 },
             )
             .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Typed {text_len} character(s) (via Wayland virtual-keyboard)."
+                Ok(Ok(((), route))) => ToolResult::text(format!(
+                    "Typed {text_len} character(s){}.",
+                    crate::wayland::keyboard_route::via(route)
                 ))
                 .with_structured(type_text_structured(
                     "key_events",
@@ -910,7 +912,7 @@ impl Tool for TypeTextTool {
                 // Background: real key events through the XI2 virtual master
                 // keyboard (xterm/gnome-terminal accept them like physical input).
                 match background_text_route(&cursor_id, pid, xid, &text_t, pacing)? {
-                    Some(KeyRoute::Mpx(report)) => Ok((crate::input::MPX_UINPUT_PATH, Some(report))),
+                    Some(KeyRoute::Mpx(report)) => Ok((crate::input::MPX_UINPUT_PATH, Some(*report))),
                     _ => Ok(("background_unavailable", None)),
                 }
             })
@@ -1002,7 +1004,7 @@ impl Tool for TypeTextTool {
             .await;
             match result {
                 Ok(Ok(Some(KeyRoute::Mpx(report)))) => {
-                    return type_text_mpx_result(text_len, report)
+                    return type_text_mpx_result(text_len, *report)
                 }
                 Ok(Err(e)) => return input_error_result(e),
                 Err(e) => return ToolResult::error(format!("Task error: {e}")),
@@ -1048,7 +1050,7 @@ impl Tool for TypeTextTool {
                         "Typed {text_len} character(s) into the focused terminal (pty)."
                     ))
                     .with_structured(type_text_structured("key_events", text_len, false)),
-                    Ok(Ok(Some(KeyRoute::Mpx(report)))) => type_text_mpx_result(text_len, report),
+                    Ok(Ok(Some(KeyRoute::Mpx(report)))) => type_text_mpx_result(text_len, *report),
                     Ok(Ok(_)) => background_keyboard_refusal(atspi_up()),
                     Ok(Err(e)) => input_error_result(e),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -1187,7 +1189,7 @@ impl Tool for TypeTextTool {
             // No a11y editable, no pty: real key events through the XI2 virtual
             // master keyboard are the last focus-free route.
             match background_text_route(&cursor_id, pid, xid, &text, pacing)? {
-                Some(KeyRoute::Mpx(report)) => Ok((crate::input::MPX_UINPUT_PATH, Some(report))),
+                Some(KeyRoute::Mpx(report)) => Ok((crate::input::MPX_UINPUT_PATH, Some(*report))),
                 _ => Ok(("background_unavailable", None)),
             }
         })
@@ -1239,7 +1241,7 @@ fn background_text_route(
     }) {
         Ok((mut report, guard)) => {
             report.focus_guard = guard;
-            Ok(Some(KeyRoute::Mpx(report)))
+            Ok(Some(KeyRoute::Mpx(Box::new(report))))
         }
         Err(error) if crate::input::is_uinput_unavailable(&error) => Err(error),
         Err(error) if is_popup_keyboard_grab(&error) => Err(error),

@@ -3,6 +3,8 @@
 
 //! macOS app enumeration via NSWorkspace and NSRunningApplication.
 
+pub(crate) mod launch_env;
+pub mod launch_helper;
 mod names;
 pub mod nsworkspace;
 
@@ -387,10 +389,10 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
 /// Replaces a prior `open -g -b` shell-out. The NSWorkspace path:
 ///   * honors `activates = false` so LaunchServices doesn't bring the
 ///     target frontmost,
-///   * attaches an `aevt/oapp` AppleEvent descriptor so cold-launched
-///     apps (Calculator, etc) get their window-creation handler invoked
-///     reliably (the shell-out path silently skipped this for state-
-///     restored apps),
+///   * attaches an `aevt/oapp` descriptor for a cold launch or an
+///     `aevt/rapp` descriptor when the target is already running, so the
+///     app's window-creation handler is invoked reliably without relying on
+///     activation,
 ///   * returns the actual `NSRunningApplication.processIdentifier`
 ///     without needing a separate `list_running_apps` lookup, so we
 ///     can't race a same-bundle-id helper that happens to be running.
@@ -400,28 +402,25 @@ pub fn launch_app(bundle_id: &str) -> anyhow::Result<i32> {
     // NSURL verbatim. Going via a `path` string and back loses the
     // alias/cryptex metadata Safari (and other Cryptex-installed apps)
     // need to relaunch from `/System/Cryptexes/App/...`.
-    let cfg = nsworkspace::OpenConfig {
-        apple_event_bundle_id: Some(bundle_id.to_owned()),
-        ..Default::default()
-    };
-    let running = nsworkspace::open_application(bundle_id, &cfg)
-        .with_context(|| format!("Failed to launch {bundle_id}"))?;
-    let pid: i32 = unsafe { running.processIdentifier() };
-    Ok(pid)
+    let cfg = background_launch_config(Some(bundle_id.to_owned()));
+    nsworkspace::open_application(bundle_id, &cfg)
+        .with_context(|| format!("Failed to launch {bundle_id}"))
 }
 
 /// Launch the app a name resolved to via NSWorkspace. Background-only.
 /// Returns the pid on success.
 pub(crate) fn launch_located(located: AppLocator) -> anyhow::Result<i32> {
     let (app_ref, bid) = located.app_ref_and_bundle_id();
-    let cfg = nsworkspace::OpenConfig {
-        apple_event_bundle_id: bid,
+    let cfg = background_launch_config(bid);
+    nsworkspace::open_application(&app_ref, &cfg)
+        .with_context(|| format!("Failed to launch '{app_ref}'"))
+}
+
+fn background_launch_config(apple_event_bundle_id: Option<String>) -> nsworkspace::OpenConfig {
+    nsworkspace::OpenConfig {
+        apple_event_bundle_id,
         ..Default::default()
-    };
-    let running = nsworkspace::open_application(&app_ref, &cfg)
-        .with_context(|| format!("Failed to launch '{app_ref}'"))?;
-    let pid: i32 = unsafe { running.processIdentifier() };
-    Ok(pid)
+    }
 }
 
 /// Launch a bundle with URL handoff. Mirrors Swift's
@@ -463,14 +462,12 @@ pub fn launch_with_urls_by_bundle(
             None
         },
     };
-    let running = if urls.is_empty() {
+    let launched = if urls.is_empty() {
         nsworkspace::open_application(bundle_id, &cfg)
     } else {
         nsworkspace::open_urls_with_application(urls, bundle_id, &cfg)
-    }
-    .with_context(|| format!("Failed to launch {bundle_id}"))?;
-    let pid: i32 = unsafe { running.processIdentifier() };
-    Ok(pid)
+    };
+    launched.with_context(|| format!("Failed to launch {bundle_id}"))
 }
 
 /// Launch the app a name resolved to, with URL handoff. Same contract as
@@ -500,14 +497,12 @@ pub(crate) fn launch_with_urls_located(
         creates_new_instance,
         apple_event_bundle_id: if urls.is_empty() { bid } else { None },
     };
-    let running = if urls.is_empty() {
+    let launched = if urls.is_empty() {
         nsworkspace::open_application(&app_ref, &cfg)
     } else {
         nsworkspace::open_urls_with_application(urls, &app_ref, &cfg)
-    }
-    .with_context(|| format!("Failed to launch '{app_ref}'"))?;
-    let pid: i32 = unsafe { running.processIdentifier() };
-    Ok(pid)
+    };
+    launched.with_context(|| format!("Failed to launch '{app_ref}'"))
 }
 
 pub(crate) fn finder_folder_handoff(bundle_id: &str, urls: &[String]) -> bool {
@@ -1086,6 +1081,16 @@ pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
     }
 }
 
+/// The `.app` bundle path of the running process `pid`, if it has one.
+pub fn bundle_path_for_pid(pid: i32) -> Option<std::path::PathBuf> {
+    use objc2_app_kit::NSRunningApplication;
+    unsafe {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        let path = app.bundleURL()?.path()?;
+        Some(std::path::PathBuf::from(path.to_string()))
+    }
+}
+
 /// Return the localized application name for a running process by PID: the
 /// command name `ps -p {pid} -o comm=` prints, without its path.
 /// Returns `None` if the PID is unknown or the command fails.
@@ -1132,6 +1137,34 @@ pub(crate) fn bundle_name_for_pid(pid: i32) -> Option<String> {
     let app_path = bundle_root_of_executable(&exec_path)?;
     let plist = format!("{app_path}/Contents/Info.plist");
     read_app_plist(std::path::Path::new(&plist)).map(|info| info.name)
+}
+
+/// The names `pid`'s bundle has before localization: its `.app` file name and
+/// the display, bundle and executable names in its Info.plist. WindowServer
+/// names a window's owner in the system language (`计算器` on a Chinese Mac),
+/// while these stay the names `list_apps` and `launch_app` report
+/// (`Calculator`). Empty when the process is not in an app bundle.
+pub(crate) fn bundle_names_for_pid(pid: i32) -> Vec<String> {
+    path_of_pid(pid)
+        .and_then(|path| bundle_root_of_executable(&path).map(bundle_names_at))
+        .unwrap_or_default()
+}
+
+fn bundle_names_at(app_path: &str) -> Vec<String> {
+    let app_path = std::path::Path::new(app_path);
+    let mut names: Vec<String> = app_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .into_iter()
+        .collect();
+    if let Some(info) = read_bundle_plist(&app_path.join("Contents/Info.plist")) {
+        for key in ["CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"] {
+            names.extend(plist_string(&info, key));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    names
 }
 
 /// `argv[0]` of `pid` from `KERN_PROCARGS2`, or `None` when the kernel does
@@ -1218,7 +1251,10 @@ pub fn format_app_list(apps: &[AppInfo]) -> String {
 
 #[cfg(test)]
 mod plist_tests {
-    use super::{bundle_id_for_app_path, is_background_bundle, read_app_plist, read_bundle_plist};
+    use super::{
+        bundle_id_for_app_path, bundle_names_at, is_background_bundle, read_app_plist,
+        read_bundle_plist,
+    };
     use core_foundation::{
         base::TCFType,
         propertylist::{create_data, kCFPropertyListBinaryFormat_v1_0},
@@ -1290,6 +1326,26 @@ mod plist_tests {
         let app = read_app_plist(&path).unwrap();
         assert_eq!(app.bundle_id.as_deref(), Some("com.changed"));
         assert_eq!(app.name, "Fixture");
+    }
+
+    #[test]
+    fn bundle_names_are_the_unlocalized_file_plist_and_executable_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_plist(
+            temp.path(),
+            "<dict><key>CFBundleIdentifier</key><string>com.apple.calculator</string>\
+             <key>CFBundleName</key><string>Calculator</string>\
+             <key>CFBundleExecutable</key><string>CalculatorBin</string></dict>",
+        );
+        let app = path.parent().unwrap().parent().unwrap();
+        assert_eq!(
+            bundle_names_at(app.to_str().unwrap()),
+            ["Fixture", "Calculator", "CalculatorBin"]
+        );
+        assert_eq!(
+            bundle_names_at(temp.path().join("Missing.app").to_str().unwrap()),
+            ["Missing"]
+        );
     }
 
     #[test]

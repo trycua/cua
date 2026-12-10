@@ -27,8 +27,10 @@ import { avcCodecFromAnnexB } from "./h264";
 import {
   closeAction,
   coalesceText,
+  CommandSides,
   decodeControl,
   encodeControl,
+  HeldKeys,
   InputSequencer,
   keyEventToInput,
   MAX_INPUT_BATCH,
@@ -100,7 +102,8 @@ export interface MediaSessionOptions {
    * rebuilt in software from the next keyframe. */
   hardwareAcceleration?: HardwareAcceleration;
   /** Send the host's ⌘ as Control (a Mac viewing a Linux or Windows guest,
-   * where ⌘ would arrive as Super: ⌘C would type "c"). */
+   * where ⌘ would arrive as Super: ⌘C would type "c"). The right ⌘ held
+   * alone still goes as Super (`CommandSides`). */
   metaAsControl?: boolean;
   /** Send a ⌘ chord's press and release together (a Mac host): Chromium
    * does not fire the key-up of a key pressed with ⌘ held, and a press with
@@ -187,6 +190,7 @@ export class MediaSession {
   private flushScheduled = false;
   private lastMove = 0;
   private readonly detachInput: Array<() => void> = [];
+  private readonly heldKeys = new HeldKeys();
   private geometryRevision = 0;
 
   // audio
@@ -263,6 +267,10 @@ export class MediaSession {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    // Input still queued goes out before the socket closes, and the Space
+    // must not keep a key held past this session.
+    this.flushInput();
+    this.releaseHeldKeys();
     for (const off of this.detachInput.splice(0)) off();
     this.discardDecoder();
     this.audioPlayer?.close();
@@ -759,19 +767,46 @@ export class MediaSession {
       },
       { passive: false },
     );
-    const send = (input: InteractiveInputEvent | null) => {
-      if (input) this.queueInput(this.options.metaAsControl ? commandAsControl(input) : input);
+    const sides = new CommandSides();
+    const send = (input: InteractiveInputEvent | null, asSuper: boolean) => {
+      if (!input) return;
+      const sent = this.options.metaAsControl && !asSuper ? commandAsControl(input) : input;
+      this.heldKeys.note(sent);
+      this.queueInput(sent);
     };
     on("keydown", (event) => {
       event.preventDefault();
-      send(keyEventToInput(event, "down"));
-      if (this.options.wholeCommandChords && event.metaKey && !MODIFIER_KEYS.has(event.key)) send(keyEventToInput(event, "up"));
+      const asSuper = sides.rightOnly(event, "down");
+      send(keyEventToInput(event, "down"), asSuper);
+      if (this.options.wholeCommandChords && event.metaKey && !MODIFIER_KEYS.has(event.key)) {
+        send(keyEventToInput(event, "up"), asSuper);
+      }
     });
     on("keyup", (event) => {
       event.preventDefault();
-      const input = keyEventToInput(event, "up");
-      if (input) this.queueInput(this.options.metaAsControl ? commandAsControl(input) : input);
+      send(keyEventToInput(event, "up"), sides.rightOnly(event, "up"));
     });
+    // Focus loss (a click elsewhere, the window deactivated, a host shortcut
+    // such as Super+N that moves focus away): the key-ups go elsewhere, so
+    // the Space would keep those keys held. Release them now.
+    on("blur", () => {
+      sides.reset();
+      this.releaseHeldKeys();
+    });
+  }
+
+  /** Sends the key-up of every key this viewer pressed and has not released,
+   * each in a batch of its own after the input already queued: a guest stops
+   * a batch at its first failed event (a key it can't map), and that must not
+   * keep the other keys held. */
+  private releaseHeldKeys(): void {
+    const releases = this.heldKeys.releaseAll();
+    if (releases.length === 0) return;
+    this.flushInput();
+    for (const event of releases) {
+      this.queueInput(event);
+      this.flushInput();
+    }
   }
 }
 

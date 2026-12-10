@@ -1818,7 +1818,8 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             } else {
                 cua_auth::Flow::Auto
             };
-            let tokens = host::SetupTokens::session_or_sign_in(flow);
+            let setup = matches!(&cmd, host::HostCmd::Setup { .. });
+            let tokens = host::SetupTokens::session_or_sign_in(flow, setup);
             let device = devices_cmd::device_auth(&host::relay_url(None, &home)).ok();
             let code =
                 host::run_host(cmd, &home, &tokens, device.as_deref(), None, json, out).await?;
@@ -1887,29 +1888,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         Command::Spaces(cmd @ host::SpacesCmd::Add { host: true, .. }) => {
             return host::run_add_host(cmd, &util::cua_home(), json, out).await;
         }
-        Command::Spaces(
-            cmd @ (host::SpacesCmd::Add { .. }
-            | host::SpacesCmd::Rm { .. }
-            | host::SpacesCmd::Create { .. }
-            | host::SpacesCmd::Cancel { .. }
-            | host::SpacesCmd::Gpus { .. }
-            | host::SpacesCmd::Delete { .. }
-            | host::SpacesCmd::Stop { .. }
-            | host::SpacesCmd::Suspend { .. }
-            | host::SpacesCmd::Resize { .. }
-            | host::SpacesCmd::Start { .. }
-            | host::SpacesCmd::Egress { .. }
-            | host::SpacesCmd::Children { .. }
-            | host::SpacesCmd::Budget { .. }
-            | host::SpacesCmd::Orphans
-            | host::SpacesCmd::Service(..)
-            | host::SpacesCmd::Prewarm { .. }
-            | host::SpacesCmd::Share { .. }
-            | host::SpacesCmd::Unshare { .. }
-            | host::SpacesCmd::Shares { .. }
-            | host::SpacesCmd::RelayRegister { .. }
-            | host::SpacesCmd::RelayUnregister { .. }),
-        ) => {
+        Command::Spaces(cmd) if cmd.runs_through_sdk() => {
             // The SDK handle (the daemon when one runs): the same registry
             // the daemon's Spaces runtime and `cua mcp` use.
             let sharing = matches!(
@@ -2825,6 +2804,11 @@ async fn daemon_start(
         ),
     };
     let health_runtime = runtime.clone();
+    // SIGTERM and Ctrl-C stop it cleanly, within a bounded time. The
+    // handlers go in before `start` writes the discovery file: a supervisor
+    // that signals the daemon as soon as it is visible must not meet the
+    // default action, which kills it without a clean stop.
+    let stop = cua_daemon::server::stop_signal();
     let h = cua_daemon::server::start(runtime, cfg).await;
     drop(starting);
     {
@@ -2875,10 +2859,9 @@ async fn daemon_start(
             .unwrap_or_default(),
         h.loopback_url.clone().unwrap_or_default()
     );
-    // SIGTERM and Ctrl-C stop it cleanly, within a bounded time.
     let trigger = h.shutdown_trigger();
     tokio::spawn(async move {
-        cua_daemon::server::stop_signal().await;
+        stop.await;
         let _ = trigger.send(true);
     });
     if !h.wait_bounded(cua_daemon::server::SHUTDOWN_GRACE).await {

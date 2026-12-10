@@ -185,6 +185,70 @@ def gesture_verdict(
     }
 
 
+# ---------------------------------------------------------------- C-multimon
+
+
+def in_bounds(x: float, y: float, b: dict[str, Any]) -> bool:
+    return b["x"] <= x < b["x"] + b["w"] and b["y"] <= y < b["y"] + b["h"]
+
+
+def first_disturbance_ms(
+    lines: list[dict[str, Any]], tape: list[dict[str, Any]], t0: float, t1: float
+) -> float | None:
+    """When the user's gesture was first disturbed (epoch ms), from the two logs that see it: the sentinel's 20 Hz
+    samples (key, activation, front app, a foreign window above the user's) and the helper's 20 ms pointer poll.
+    None when nothing disturbed it. Used to attribute a disturbance to the driver call that was running."""
+    times: list[float] = []
+    for s in lines:
+        if s.get("ev") != "s" or not (t0 <= s["t"] <= t1) or "above_n" not in s:
+            continue
+        front = (s.get("front") or {}).get("bid") if isinstance(s.get("front"), dict) else None
+        if (
+            s.get("key") is False
+            or s.get("active") is False
+            or (front is not None and front != SENTINEL_BID)
+            or foreign_owners(s)
+        ):
+            times.append(s["t"])
+    for e in tape:
+        if e.get("ev") != "ptr" or not (t0 <= e["t"] <= t1):
+            continue
+        want = expected_position(tape, e["t"])
+        if want and math.hypot(e["x"] - want[0], e["y"] - want[1]) > POINTER_TOLERANCE_PX:
+            times.append(e["t"])
+    return min(times) if times else None
+
+
+def attribute(calls: list[dict[str, Any]], t: float | None, slack_ms: float = 400.0) -> dict[str, Any] | None:
+    """The driver call whose [start, end + slack] contains t: the call that caused the disturbance (the driver's
+    pointer restore and focus restore finish a little after its result returns, hence the slack)."""
+    if t is None:
+        return None
+    hit = [c for c in calls if c["t0"] <= t <= c["t1"] + slack_ms]
+    return hit[-1] if hit else None
+
+
+def multimon_verdict(
+    stats: dict[str, Any],
+    tape: list[dict[str, Any]],
+    variant: str,
+    helper_pid: int,
+    display1: dict[str, Any],
+    display2: dict[str, Any],
+) -> dict[str, Any]:
+    """The mid-gesture verdict (C-midgesture) plus where the pointer went: `pointer_on_display2` is true when any
+    20 ms pointer sample of the gesture lies inside the second display, whoever put it there."""
+    base = gesture_verdict(stats, tape, variant, helper_pid)
+    if base["verdict"] == "INVALID":
+        return base
+    down = next(e for e in tape if e.get("ev") == "gesture_down")
+    up = next(e for e in tape if e.get("ev") == "gesture_up")
+    ptrs = [e for e in tape if e.get("ev") == "ptr" and down["t"] <= e["t"] <= up["t"]]
+    base["pointer_on_display2"] = any(in_bounds(e["x"], e["y"], display2) for e in ptrs)
+    base["pointer_off_display1"] = any(not in_bounds(e["x"], e["y"], display1) for e in ptrs)
+    return base
+
+
 def summarize_trials(verdicts: list[bool]) -> dict[str, Any]:
     """k of n with a 95% Wilson interval."""
     n, k = len(verdicts), sum(bool(v) for v in verdicts)

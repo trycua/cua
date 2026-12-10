@@ -115,17 +115,20 @@ pub struct ScriptRefusal {
 /// handler. Arguments never become script source, so a file name cannot
 /// inject AppleScript. Returns the script's result text.
 pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<String, ScriptRefusal> {
-    let mut child = Command::new("/usr/bin/osascript")
-        .arg("-")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| ScriptRefusal {
-            code: "automation_failed",
-            reason: format!("osascript could not start: {error}"),
-        })?;
+    // A script that tells an app which is not running makes LaunchServices
+    // start it with osascript's environment; never hand it the driver's.
+    let mut child =
+        crate::apps::launch_env::isolate_command(&mut Command::new("/usr/bin/osascript"))
+            .arg("-")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| ScriptRefusal {
+                code: "automation_failed",
+                reason: format!("osascript could not start: {error}"),
+            })?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(script.as_bytes());
     }

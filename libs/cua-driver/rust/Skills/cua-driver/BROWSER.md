@@ -197,7 +197,10 @@ browser_prepare
 ```
 
 For long-running service use, place `--grant existing-profile` on
-`cua-driver serve`. An embedding application may instead provide
+`cua-driver serve`. A grant applies only to a newly started driver: if a
+driver is already running without it, stop it with `cua-driver stop` first.
+`cua-driver serve` started from a terminal uses Cua Driver's own macOS
+permissions, the same as when the app starts it. An embedding application may instead provide
 `DriverAuthorizationHost`. Bounded mode uses a reviewed manifest with
 `resources.browser.profiles: [{kind: existing_profile}]`. Unrestricted mode
 requires `--dangerously-bypass-approvals`.
@@ -229,6 +232,15 @@ only sees the targets it bound. The shared connection closes after 30 minutes
 without a session, 8 hours after the prompt that opened it, when the daemon
 restarts, on `cua-driver revoke --all`, or when the driver turns remote
 debugging back off; the next session after that prompts once again.
+
+Chrome approves one connection per prompt and holds that connection until the
+prompt is answered. The driver presses the exact **Allow** itself when it can
+read the prompt. When it cannot, an attach the user can see keeps that same
+connection open for up to two minutes, so a person's **Allow** attaches it.
+**Cancel** refuses with `browser_consent_revoked`. No answer refuses with
+`browser_consent_required` and `detail.reason: "browser_consent_unanswered"`.
+On either refusal the driver closes the prompt it raised: an answer given after
+the connection is gone would attach nothing.
 When the Chrome window is on another Space than the user's, the attach runs in
 the background: the driver turns remote debugging on without bringing Chrome
 forward, and reverts Chrome's own brief activations (its consent window opens
@@ -239,8 +251,14 @@ refuses with `background_unavailable` before it opens a tab or connects. Keep
 or put Chrome on another Space, or pass `delivery_mode:"foreground"` only when
 nobody is using the screen or the user agreed to Chrome coming forward; the
 driver then brings the previous app back and reports
-`side_effects.restored_frontmost_app`. If the user is working in another app,
-read the Chrome window with `get_window_state` instead.
+`side_effects.restored_frontmost_app`. When Chrome comes to the front during
+the call, including its own activation for the consent prompt,
+`side_effects.foregrounded_window` is `true`. A guarded attach counts every
+activation the driver reverted. Any other attach, including one that starts
+with Chrome already in front, counts what macOS reported before the call
+returned, so an activation the user switched away from in the last moments of
+the call can still be missed. If the user is working in
+another app, read the Chrome window with `get_window_state` instead.
 
 Chrome 144 and later can expose its agent auto-connect bridge from the running
 profile. After approval, Cua reads the exact port and browser WebSocket path
@@ -308,14 +326,70 @@ get_browser_state
     "include_screenshot":true}'
 ```
 
-The result includes a PNG image part, the flat compatibility fields
+The result includes an image part, the flat compatibility fields
 `screenshot_width`, `screenshot_height`, and `screenshot_mime_type`, plus a
 structured `screenshot` object. That object identifies the coordinate space as
 `viewport_css_px` and reports `viewport_css_width`, `viewport_css_height`,
 `pixel_to_css_scale_x`, and `pixel_to_css_scale_y`. When grounding a coordinate
-action from the PNG, convert image pixels to the browser action space with
+action from the image, convert image pixels to the browser action space with
 `css_x = png_x * pixel_to_css_scale_x` and
 `css_y = png_y * pixel_to_css_scale_y`; do not assume device scale factor 1.
+
+Without further options the image is the viewport PNG at native resolution
+(device pixels, so twice the CSS size on a Retina display). For a small image,
+such as review evidence, add `screenshot_format:"jpeg"`,
+`screenshot_quality` (1-95, default 85) and `max_image_dimension` (a long-edge
+cap in pixels; 0 means native). The scale fields always describe the delivered
+image. Read the format from `screenshot_mime_type`: the CLI's
+`screenshot_png_b64` field keeps its name when it carries a JPEG. These options
+apply only with `include_screenshot:true` in snapshot mode; anywhere else the
+call refuses with `invalid_arguments`, and so does `include_screenshot:true`
+on a bind call.
+
+```text
+get_browser_state
+  '{"target_id":"<target>","tab_id":"<tab>","session":"browser-run-1",
+    "include_screenshot":true,"screenshot_format":"jpeg",
+    "screenshot_quality":80,"max_image_dimension":1280}'
+```
+
+When only the picture is needed, add `include_snapshot:false` with
+`include_screenshot:true`: the driver takes the screenshot without walking the
+DOM. The response carries `mode:"screenshot"` and the image, with no `refs`,
+`snapshot_id`, or `url`, and the refs from the tab's current snapshot stay
+valid. It refuses with `invalid_arguments` without `include_screenshot:true`,
+with `snapshot_format`, `scope_ref`, `query`, or `continuation`, and on a bind
+call.
+
+```text
+get_browser_state
+  '{"target_id":"<target>","tab_id":"<tab>","session":"browser-run-1",
+    "include_snapshot":false,"include_screenshot":true,
+    "screenshot_format":"jpeg","max_image_dimension":1280}'
+```
+
+To capture one region, such as a dialog or a block of a review page, add
+`screenshot_clip:{"x":…,"y":…,"width":…,"height":…}` in viewport CSS pixels
+from the viewport's top-left corner. Read the numbers off a viewport screenshot
+with the conversion above. The response then reports `screenshot.scope:"clip"`
+and the captured `screenshot.clip`, and image pixels map back to the viewport
+with `css_x = clip.x + img_x * pixel_to_css_scale_x` and
+`css_y = clip.y + img_y * pixel_to_css_scale_y`. A region that runs past the
+right or bottom edge is cut to the viewport (`clip_clamped:true`). A region
+with no visible part refuses with `invalid_arguments`, so scroll it into view
+first. The capture shows the rendered pixels: content behind an overlay keeps
+the overlay's tint.
+
+```text
+get_browser_state
+  '{"target_id":"<target>","tab_id":"<tab>","session":"browser-run-1",
+    "include_snapshot":false,"include_screenshot":true,
+    "screenshot_format":"jpeg","screenshot_clip":
+    {"x":0,"y":0,"width":640,"height":180}}'
+```
+
+From the CLI, add `--screenshot-out-file /absolute/run-dir/page.jpg` to write
+the image to a file instead of printing it as base64.
 
 Cua Driver captures the exact tab viewport through CDP. It does not select the
 tab or foreground the browser window. Capture is opt-in because authenticated
@@ -388,8 +462,15 @@ browser_click
 ```
 
 `trusted` is the default and models browser input through CDP's Input domain.
-Before dispatch, the driver refreshes the element box and hit-tests the point.
-It refuses stale, covered, or ambiguous targets.
+A trusted event lands on whatever the page renders at its point, so for a ref
+the driver scrolls the element into view, takes its box center, and hit-tests
+that point before dispatch. A point outside the visible viewport, or one where
+another element (a sticky header, a modal, an overlay) is rendered on top,
+returns `browser_input_trust_unavailable` with `hit_test` set to
+`outside_viewport` or `covered` and nothing sent. Refresh page state, or use
+`dom_event`, which dispatches on the element itself. Coordinate clicks are
+sent where you aim and are not hit-tested. This applies to `browser_pointer`
+refs on the trusted route too.
 
 Standalone Chromium on Linux can activate its native window when trusted CDP
 pointer input is used. CUA Driver detects that limitation and returns
@@ -529,6 +610,12 @@ error and `structuredContent.truncated` reports whether the bounded AX walk was
 cut short. A direct WKWebView/Tauri AX read has no `fallback_error` because no
 JavaScript or CDP route was attempted.
 
+The AX fallback for `query_dom` applies only bare tag selectors (`a`, `link`,
+`button`, `input`, `h1`-`h6`, `p`, `li`, `img`, `select`, `*`); a blank selector
+counts as `*`. Any other selector, such as `select#model` or `nav`, fails with
+an error saying the selector was not applied, instead of returning every
+element of the window.
+
 ## Support boundaries
 
 | Surface                                    | Typed state and mutation                                                 | Important boundary                                              |
@@ -586,7 +673,9 @@ return arbitrary DOM attributes.
   action; never treat a readable `content_ref` as clickable or editable.
 - `browser_input_trust_unavailable`: either request `dom_event` when its
   semantics are acceptable or use the native action ladder. Do not foreground
-  the browser while calling the action background.
+  the browser while calling the action background. When `detail.hit_test` is
+  `covered` or `outside_viewport`, the ref's point did not reach the element;
+  snapshot again first, since the page may have changed under it.
 - closed tab, moved tab, browser restart, or reconnect: discard capabilities
   and bind again.
 

@@ -690,6 +690,16 @@ pub fn shape_key(spec: &StartSpec, backend: BackendKind, spacesd: bool) -> Optio
         && !spec.pool_member
         // A fork source's RAM is a shared file; a member's is not.
         && !spec.forkable
+        // A member's runtime is fixed when it is prepared, with this
+        // machine's default for whether a container keeps its files: a
+        // Space that asks for the other way does not claim one.
+        && spec.keep_files.is_none_or(|keep| {
+            keep == cua_vmm::container::keep_files_from(
+                std::env::var(cua_vmm::container::snapshot::FILES_ENV)
+                    .ok()
+                    .as_deref(),
+            )
+        })
         && TOKEN_ENV.iter().any(|k| spec.env.contains_key(*k));
     let image = match &spec.image {
         cua_vmm::ImageSource::Oci { reference } => reference.as_str(),
@@ -3123,6 +3133,26 @@ mod tests {
         let mut img = spec("a", "t");
         img.image = ImageSource::oci("ghcr.io/trycua/linux@sha256:fedcba9876543210");
         assert_ne!(k(&a), k(&img), "another digest is another shape");
+    }
+
+    /// A member is made with the machine's default for `files`; a Space that
+    /// asks for the other way must not claim one (it would be told it kept, or
+    /// discarded, its files and not be).
+    #[test]
+    fn a_space_asking_for_the_other_files_setting_does_not_pool() {
+        let k = |s: &StartSpec| shape_key(s, BackendKind::Container, true);
+        let default_keep = cua_vmm::container::keep_files_from(
+            std::env::var(cua_vmm::container::snapshot::FILES_ENV)
+                .ok()
+                .as_deref(),
+        );
+        let mut same = spec("a", "t");
+        same.keep_files = Some(default_keep);
+        let mut other = spec("a", "t");
+        other.keep_files = Some(!default_keep);
+        assert!(k(&spec("a", "t")).is_some(), "the default pools");
+        assert!(k(&same).is_some(), "asking for the default pools");
+        assert!(k(&other).is_none(), "the other way does not");
     }
 
     #[test]

@@ -625,6 +625,16 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["user_busy"],
+        build: |_| {
+            RecoveryHint::new(
+                "Nothing was sent: the user was typing or dragging, and this action would flash a window \
+                 over theirs. Retry the same action in a few seconds; do other work meanwhile. Not a failure \
+                 of the target.",
+            )
+        },
+    },
+    Rule {
         codes: &["desktop_coordinate_scope_required"],
         build: |_| {
             RecoveryHint::new(
@@ -896,6 +906,17 @@ fn background_unavailable(c: &Ctx) -> RecoveryHint {
              menu item or keyboard route). {foreground}"
         ))
         .call(c.read_window()),
+        (_, Some("popup_menu_would_raise_window")) => RecoveryHint::new(format!(
+            "Nothing changed: this popup's menu would raise its window over the user's. Use \
+             set_value (it never opens the menu); if refused too, bring_to_front then \
+             set_value, {FOREGROUND_CONDITION}; else report blocked."
+        )),
+        (_, Some("context_menu_would_raise_window")) => RecoveryHint::new(format!(
+            "Nothing changed: this context menu would raise its window above the user's. Run the \
+             same command with invoke_menu or its keyboard shortcut. bring_to_front first \
+             {FOREGROUND_CONDITION}."
+        ))
+        .call(c.read_window()),
         (_, Some("pointer_reading_toolkit")) => RecoveryHint::new(format!(
             "This app's toolkit reads the real pointer, so background pixel clicks miss. Act by element \
              (get_window_state, then element_token) or invoke_menu. {foreground}"
@@ -954,6 +975,18 @@ fn background_unavailable(c: &Ctx) -> RecoveryHint {
 }
 
 fn browser_consent_required(c: &Ctx) -> RecoveryHint {
+    let reason = c
+        .refusal_detail()
+        .and_then(|detail| detail.get("reason"))
+        .and_then(Value::as_str);
+    if c.tool == "browser_prepare" && reason == Some("browser_consent_unanswered") {
+        return RecoveryHint::new(
+            "Nobody answered the browser's \"Allow remote debugging?\" prompt in time, so the driver \
+             closed it. Ask the user to click Allow, then retry browser_prepare once. Meanwhile read \
+             the page with get_window_state.",
+        )
+        .call(c.attach_browser());
+    }
     if c.tool == "browser_prepare" {
         return RecoveryHint::new(
             "Attaching to this browser needs authorization from the user or the host. Retrying will not \

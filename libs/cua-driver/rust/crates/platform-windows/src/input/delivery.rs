@@ -80,7 +80,8 @@ pub fn delivery_mode_schema() -> Value {
         "Input delivery mode. 'background' (default) never swaps foreground: \
          it routes through UIA Invoke / PostMessage and the window is never \
          raised. For targets whose input stack silently drops posted events \
-         (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators) \
+         (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators, \
+         modifier chords such as Ctrl+Z on classic Win32 controls) \
          the tool returns a structured background_unavailable error rather than \
          fronting. 'foreground' is the explicit escalation: a brief \
          SetForegroundWindow swap + SendInput, restoring the prior foreground \
@@ -154,7 +155,9 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // flag mouse clicks broadly. Canvas-style drag works in practice;
         // caller can still opt to retry with delivery_mode:"background" on the
         // drag path if the click error wasn't actually load-bearing.
-        return matches!(kind, MouseClick);
+        // GDK reads modifier state from the thread keyboard state, so a posted
+        // chord arrives without its modifiers like any other Win32 target.
+        return matches!(kind, MouseClick) || posted_modifiers_are_ignored(kind);
     }
     if is_vcl_target_window(hwnd) {
         // VCL (LibreOffice / OpenOffice family) routes accelerator keys
@@ -169,7 +172,19 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // of pretending to succeed.
         return matches!(kind, Keystroke | KeyCombo);
     }
-    false
+    // Every other Win32 target (classic Edit / RichEdit, dialogs, Notepad,
+    // WinForms, Qt, ...) reads modifiers through GetKeyState or
+    // TranslateAccelerator. A posted WM_KEYDOWN(VK_CONTROL) does not update
+    // that state, so Ctrl+Z arrives as a bare `z` and is typed into the
+    // document while PostMessage reports success (#7711).
+    posted_modifiers_are_ignored(kind)
+}
+
+/// A posted modifier key never reaches `GetKeyState`, so a background chord
+/// lands as its bare key on any target not proven to read modifiers from the
+/// message itself. Refuse it rather than type the wrong key.
+fn posted_modifiers_are_ignored(kind: EventKind) -> bool {
+    matches!(kind, EventKind::KeyCombo)
 }
 
 fn wpf_drops_event(kind: EventKind, target_is_foreground: bool) -> bool {
@@ -331,8 +346,33 @@ pub fn background_unavailable_error_with_cause(
     kind: EventKind,
     cause: impl Into<String>,
 ) -> cua_driver_core::protocol::ToolResult {
+    refusal_with_cause(hwnd, kind, cause.into(), "refused")
+}
+
+/// Build the refusal for a failed background coordinate injection. A stroke
+/// that failed after it began may already have reached the target, so its
+/// effect is `unverifiable`; a failure before any input was sent stays
+/// `refused`.
+pub fn background_injection_error(
+    hwnd: u64,
+    kind: EventKind,
+    error: &anyhow::Error,
+) -> cua_driver_core::protocol::ToolResult {
+    let effect = if error.is::<crate::input::inject::StrokeInterrupted>() {
+        "unverifiable"
+    } else {
+        "refused"
+    };
+    refusal_with_cause(hwnd, kind, error.to_string(), effect)
+}
+
+fn refusal_with_cause(
+    hwnd: u64,
+    kind: EventKind,
+    cause: String,
+    effect: &str,
+) -> cua_driver_core::protocol::ToolResult {
     let class = read_class_name(hwnd);
-    let cause = cause.into();
     let cause_lower = cause.to_ascii_lowercase();
     let code = if cause_lower.contains("occluded") {
         "background_occluded"
@@ -357,6 +397,7 @@ pub fn background_unavailable_error_with_cause(
             "target_class": class,
             "event_kind": kind.name(),
             "cause": cause,
+            "effect": effect,
         }),
     )
 }
@@ -443,6 +484,23 @@ mod tests {
                 .as_ref()
                 .and_then(|v| v["code"].as_str()),
             Some("background_uipi_blocked")
+        );
+    }
+
+    #[test]
+    fn background_injection_error_reports_an_interrupted_stroke_as_unverifiable() {
+        let effect = |error: anyhow::Error| {
+            background_injection_error(0, EventKind::MouseMove, &error)
+                .structured_content
+                .and_then(|v| v["effect"].as_str().map(str::to_owned))
+        };
+        let interrupted = crate::input::inject::StrokeInterrupted(
+            "InjectSyntheticPointerInput(touch drag): failed".into(),
+        );
+        assert_eq!(effect(interrupted.into()).as_deref(), Some("unverifiable"));
+        assert_eq!(
+            effect(anyhow::anyhow!("target is occluded by another window")).as_deref(),
+            Some("refused")
         );
     }
 }

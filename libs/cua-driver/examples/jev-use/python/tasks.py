@@ -23,7 +23,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Mapping, Protocol
 from urllib.request import Request, urlopen
 
-from sources import BrowserSemanticSource, Candidate, NativeAccessibilitySource, VisualRegionSource
+from sources import (
+    BrowserSemanticSource,
+    Candidate,
+    NativeAccessibilitySource,
+    VisualRegionSource,
+)
 
 if TYPE_CHECKING:
     from core import VisualDelivery, VisualObservation, VisualRegion
@@ -153,9 +158,7 @@ def classify(submitted: str | None, token: str, *, steps: int, max_steps: int) -
     return "unknown"
 
 
-def history_entry(
-    step: int, candidate_id: str, *, refusal: str | None = None
-) -> dict[str, Any]:
+def history_entry(step: int, candidate_id: str, *, refusal: str | None = None) -> dict[str, Any]:
     """Build the compact decision-history item shown to the model.
 
     It records what each step did, not timings or model probabilities, so earlier
@@ -343,9 +346,11 @@ def fixture_sources(
     """Build one step's sources from a browser snapshot and optional visual parse."""
     return TaskSources(
         BrowserSemanticSource(snapshot),
-        None
-        if visual is None
-        else VisualRegionSource(visual, visual_delivery, capture_bound_click),
+        (
+            None
+            if visual is None
+            else VisualRegionSource(visual, visual_delivery, capture_bound_click)
+        ),
         visual_path,
     )
 

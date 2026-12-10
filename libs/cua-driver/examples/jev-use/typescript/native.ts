@@ -161,7 +161,9 @@ function inMacosMenuBar(item: WindowElement, byIndex: Map<number, WindowElement>
 
 /** An unlabeled, valueless button directly under the window root (close, minimize, zoom). */
 function isMacosWindowButton(item: WindowElement, byIndex: Map<number, WindowElement>): boolean {
-  const parent = Number.isInteger(item.parent_index) ? byIndex.get(item.parent_index as number) : undefined;
+  const parent = Number.isInteger(item.parent_index)
+    ? byIndex.get(item.parent_index as number)
+    : undefined;
   return (
     normalizedOf(item) === 'button' &&
     Boolean(parent) &&
@@ -180,7 +182,11 @@ function indexElements(observation: NativeObservation): Map<number, WindowElemen
 }
 
 /** Whether an ancestor of `item` is a window-chrome container. */
-function inWindowChrome(item: WindowElement, byIndex: Map<number, WindowElement>, platform: Platform): boolean {
+function inWindowChrome(
+  item: WindowElement,
+  byIndex: Map<number, WindowElement>,
+  platform: Platform
+): boolean {
   const seen = new Set<number>();
   let parent = item.parent_index;
   while (Number.isInteger(parent) && byIndex.has(parent as number) && !seen.has(parent as number)) {
@@ -193,12 +199,20 @@ function inWindowChrome(item: WindowElement, byIndex: Map<number, WindowElement>
 }
 
 /** Whether any element is window content (mirrors native.py has_application_elements). */
-export function hasApplicationElements(observation: NativeObservation, platform: Platform): boolean {
+export function hasApplicationElements(
+  observation: NativeObservation,
+  platform: Platform
+): boolean {
   const byIndex = indexElements(observation);
   return observation.elements.some((item) => {
     if (WINDOW_ROOT_ROLES.has(normalizedOf(item))) return false;
-    if (isWindowChrome(item.role, platform) || inWindowChrome(item, byIndex, platform)) return false;
-    if (platform === 'macos' && (inMacosMenuBar(item, byIndex) || isMacosWindowButton(item, byIndex))) return false;
+    if (isWindowChrome(item.role, platform) || inWindowChrome(item, byIndex, platform))
+      return false;
+    if (
+      platform === 'macos' &&
+      (inMacosMenuBar(item, byIndex) || isMacosWindowButton(item, byIndex))
+    )
+      return false;
     return true;
   });
 }
@@ -209,7 +223,10 @@ export function parseWindowState(
   expectedWindowId: number
 ): NativeObservation {
   if (payload.pid !== expectedPid || payload.window_id !== expectedWindowId) {
-    throw new NativeObservationError('window state belongs to a different window', 'window_mismatch');
+    throw new NativeObservationError(
+      'window state belongs to a different window',
+      'window_mismatch'
+    );
   }
   const raw = payload.elements ?? [];
   if (!Array.isArray(raw) || !raw.every((item) => item && typeof item === 'object')) {
@@ -267,7 +284,11 @@ export function eligibleControls(
     const path: [string, string][] = [];
     const seen = new Set<number>();
     let parent = item.parent_index;
-    while (Number.isInteger(parent) && byIndex.has(parent as number) && !seen.has(parent as number)) {
+    while (
+      Number.isInteger(parent) &&
+      byIndex.has(parent as number) &&
+      !seen.has(parent as number)
+    ) {
       seen.add(parent as number);
       const ancestor = byIndex.get(parent as number)!;
       const rawRole = str(ancestor.role) ?? '';
@@ -277,7 +298,12 @@ export function eligibleControls(
     return path.reverse();
   };
 
-  const pending: { item: WindowElement; klass: RoleClass; label: string; path: [string, string][] }[] = [];
+  const pending: {
+    item: WindowElement;
+    klass: RoleClass;
+    label: string;
+    path: [string, string][];
+  }[] = [];
   for (const item of observation.elements) {
     const klass = roleClass(item.role, platform);
     if (!klass) {

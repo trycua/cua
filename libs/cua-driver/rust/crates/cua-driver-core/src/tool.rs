@@ -516,7 +516,28 @@ pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> R
     normalize_key_args(tool_name, args);
     normalize_menu_args(tool_name, args);
     normalize_scroll_args(tool_name, args)?;
+    validate_window_state_args(tool_name, args)?;
     normalize_set_config_args(tool_name, args)
+}
+
+/// Backends clamp the legacy `max_dimension` cap to 1, so a 0 the schema
+/// forbids would return a 1x1 capture (#8010). Zero is native resolution only
+/// for `max_image_dimension`.
+fn validate_window_state_args(tool_name: &str, args: &Value) -> Result<(), String> {
+    if tool_name != "get_window_state" {
+        return Ok(());
+    }
+    match args.get("max_dimension") {
+        None | Some(Value::Null) => Ok(()),
+        Some(value)
+            if value
+                .as_u64()
+                .is_some_and(|cap| (1..=u64::from(u32::MAX)).contains(&cap)) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err("max_dimension must be an integer between 1 and 4294967295".into()),
+    }
 }
 
 /// `{key, value}` is unadvertised; rewrite it before the closed schema rejects `key`.
@@ -2187,24 +2208,6 @@ impl ToolRegistry {
         // Normalize deprecated public argument spellings before any policy,
         // consent, recording, or implementation layer interprets the call.
         coerce_string_scalars(&tool.def().input_schema, &mut args);
-        // Enforce the legacy screenshot cap before any platform lookup or
-        // capture. Zero is native resolution only for max_image_dimension.
-        if resolved_name == "get_window_state" {
-            if let Some(value) = args.get("max_dimension").filter(|value| !value.is_null()) {
-                if !value
-                    .as_u64()
-                    .is_some_and(|cap| (1..=u64::from(u32::MAX)).contains(&cap))
-                {
-                    let detail = "max_dimension must be an integer between 1 and 4294967295";
-                    return ToolResult::error(format!("get_window_state: {detail}"))
-                        .with_structured(serde_json::json!({
-                            "code": "invalid_arguments",
-                            "tool": "get_window_state",
-                            "detail": detail,
-                        }));
-                }
-            }
-        }
         normalize_delivery_mode_args(tool.def(), &mut args);
         if let Err(detail) = normalize_argument_aliases(resolved_name, &mut args) {
             return ToolResult::error(format!("{resolved_name}: {detail}")).with_structured(

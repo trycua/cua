@@ -516,7 +516,28 @@ pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> R
     normalize_key_args(tool_name, args);
     normalize_menu_args(tool_name, args);
     normalize_scroll_args(tool_name, args)?;
+    validate_window_state_args(tool_name, args)?;
     normalize_set_config_args(tool_name, args)
+}
+
+/// Backends clamp the legacy `max_dimension` cap to 1, so a 0 the schema
+/// forbids would return a 1x1 capture (#8010). Zero is native resolution only
+/// for `max_image_dimension`.
+fn validate_window_state_args(tool_name: &str, args: &Value) -> Result<(), String> {
+    if tool_name != "get_window_state" {
+        return Ok(());
+    }
+    match args.get("max_dimension") {
+        None | Some(Value::Null) => Ok(()),
+        Some(value)
+            if value
+                .as_u64()
+                .is_some_and(|cap| (1..=u64::from(u32::MAX)).contains(&cap)) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err("max_dimension must be an integer between 1 and 4294967295".into()),
+    }
 }
 
 /// `{key, value}` is unadvertised; rewrite it before the closed schema rejects `key`.

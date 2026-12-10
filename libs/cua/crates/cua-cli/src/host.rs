@@ -445,6 +445,12 @@ Examples:
         /// auto, or an engine the location offers (lume, runc, gvisor, qemu).
         #[arg(long)]
         runtime: Option<String>,
+        /// Whether a local container Space keeps its files when it stops:
+        /// `keep` (default; `/tmp` is memory and starts empty) or `discard`
+        /// (it starts warm and can take memory checkpoints, and its root
+        /// filesystem is gone after a stop). Other kinds keep their disk.
+        #[arg(long, value_name = "keep|discard")]
+        files: Option<String>,
         /// vCPUs.
         #[arg(long)]
         cpus: Option<u32>,
@@ -941,6 +947,41 @@ Examples:
         /// Space id, address or display name.
         space: String,
     },
+}
+
+impl SpacesCmd {
+    /// Whether the command goes through the SDK handle (the daemon when one
+    /// runs), which shares the registry the daemon's Spaces runtime and
+    /// `cua mcp` use. `ls` and `default` have their own routes. No wildcard:
+    /// a new command has to pick a route here.
+    pub(crate) fn runs_through_sdk(&self) -> bool {
+        match self {
+            Self::Ls { .. } | Self::Default { .. } => false,
+            Self::Add { .. }
+            | Self::Create { .. }
+            | Self::Prewarm { .. }
+            | Self::Egress { .. }
+            | Self::Children { .. }
+            | Self::Budget { .. }
+            | Self::Orphans
+            | Self::Service(..)
+            | Self::Cancel { .. }
+            | Self::Gpus { .. }
+            | Self::Delete { .. }
+            | Self::Stop { .. }
+            | Self::Suspend { .. }
+            | Self::Resize { .. }
+            | Self::Start { .. }
+            | Self::Rm { .. }
+            | Self::Share { .. }
+            | Self::Unshare { .. }
+            | Self::Shares { .. }
+            | Self::RelayRegister { .. }
+            | Self::RelayUnregister { .. }
+            | Self::Rename { .. }
+            | Self::Set { .. } => true,
+        }
+    }
 }
 
 /// Checks a `cua spaces share` before it goes to a running daemon. The
@@ -1706,6 +1747,7 @@ pub async fn run_spaces_sdk(
             name,
             kind,
             runtime,
+            files,
             cpus,
             memory_mb,
             disk_gb,
@@ -1765,6 +1807,7 @@ pub async fn run_spaces_sdk(
                 on: on.clone(),
                 kind: kind.clone(),
                 runtime: runtime.clone(),
+                files: files.clone(),
                 name,
                 cpus,
                 memory_mb,
@@ -2020,9 +2063,11 @@ impl SetupTokens {
     }
 
     /// The stored session, else an interactive sign-in that is not saved.
-    pub fn session_or_sign_in(flow: cua_auth::Flow) -> Self {
+    /// `setup` (for `cua host setup`) refuses that sign-in at once when it
+    /// could never finish (see [`headless_sign_in_refusal`]).
+    pub fn session_or_sign_in(flow: cua_auth::Flow, setup: bool) -> Self {
         Self::new(Arc::new(SessionTokens), move || {
-            Box::pin(sign_in_for_setup(flow))
+            Box::pin(sign_in_for_setup(flow, setup))
         })
     }
 
@@ -2058,7 +2103,12 @@ impl AccountTokens for SetupTokens {
 }
 
 /// Signs in for `cua host setup` without storing the session.
-async fn sign_in_for_setup(flow: cua_auth::Flow) -> cua_host::Result<String> {
+async fn sign_in_for_setup(flow: cua_auth::Flow, setup: bool) -> cua_host::Result<String> {
+    use std::io::IsTerminal;
+    let can_prompt = !setup || std::io::stdin().is_terminal();
+    if let Some(e) = headless_sign_in_refusal(flow, can_prompt) {
+        return Err(e);
+    }
     let unauth = |e: cua_auth::Error| cua_host::Error::Unauthenticated(e.to_string());
     let mut pending = auth::session().begin_login(flow).await.map_err(unauth)?;
     pending.return_to = Some(cua_auth::ReturnTo::Terminal);
@@ -2069,6 +2119,22 @@ async fn sign_in_for_setup(flow: cua_auth::Flow) -> cua_host::Result<String> {
     }
     let creds = pending.complete().await.map_err(unauth)?;
     Ok(creds.access_token)
+}
+
+/// Why `cua host setup` must not start a browser sign-in: with no terminal
+/// on stdin (`can_prompt` false: an SSH command, a script) nobody can
+/// finish it, and it would wait forever. The device flow (`--remote`)
+/// prints a code to finish on another device, so it still runs.
+fn headless_sign_in_refusal(flow: cua_auth::Flow, can_prompt: bool) -> Option<cua_host::Error> {
+    if flow == cua_auth::Flow::Device || can_prompt {
+        return None;
+    }
+    Some(cua_host::Error::Unauthenticated(
+        "signing in to cua.ai needs a terminal, and stdin is not one; run \
+         `cua host setup --pair <code>` with a pairing code from cua.ai, or \
+         `cua host setup --remote` to sign in from another device"
+            .into(),
+    ))
 }
 
 /// The `cua auth login` session as account tokens (refreshed on use).
@@ -3050,6 +3116,7 @@ pub async fn run_host_to(
                     let code =
                         setup_unchanged(&host, state, &want, pair.is_some(), json, out).await?;
                     warn_setup_runner(&host, requested_runner, detected, json, out, err)?;
+                    warn_setup_logon(&host, json, out, err)?;
                     return Ok(code);
                 }
             }
@@ -3078,6 +3145,7 @@ pub async fn run_host_to(
                 })?;
             emit(&s, json, out)?;
             warn_setup_runner(&host, requested_runner, detected, json, out, err)?;
+            warn_setup_logon(&host, json, out, err)?;
             if s.provide_spaces && !json {
                 line(
                     out,
@@ -3398,6 +3466,28 @@ fn warn_setup_runner(
         return Ok(());
     };
     if let Some(text) = cua_host::service::auto_fallback_warning(requested, &config.runner) {
+        hint_line(if json { err } else { out }, text);
+    }
+    Ok(())
+}
+
+/// Warns after `cua host setup` on Windows when the host starts from a logon
+/// task and the computer does not sign in by itself (a headless VM: the host
+/// would not come back after a restart). To `out`, or `err` with `--json`.
+fn warn_setup_logon(
+    host: &Host,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CuaError> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let Some(config) = host.config().map_err(host_err)? else {
+        return Ok(());
+    };
+    let auto = cua_host::service::windows_auto_logon();
+    if let Some(text) = cua_host::service::windows_logon_warning(&config.runner, auto) {
         hint_line(if json { err } else { out }, text);
     }
     Ok(())
@@ -5352,6 +5442,22 @@ mod tests {
         assert!(parse_spaces(&["set"]).is_err());
     }
 
+    /// #7589: `cua spaces set` and `cua spaces rename` fell through to the
+    /// registry-only route, which answers every command but `ls` with
+    /// "only 'cua spaces ls' runs over the registry directly".
+    #[test]
+    fn only_ls_and_default_skip_the_sdk() {
+        for args in [
+            &["set", "local:studio", "--clipboard", "viewing"][..],
+            &["rename", "local:studio", "design-review"],
+            &["rm", "local:studio"],
+        ] {
+            let cmd = parse_spaces(args).unwrap();
+            assert!(cmd.runs_through_sdk(), "{args:?}");
+        }
+        assert!(!parse_spaces(&["ls"]).unwrap().runs_through_sdk());
+    }
+
     #[test]
     fn spaces_share_parses_roles_and_unshare_needs_who_or_all() {
         match parse_spaces(&["share", "local:studio", "bob@example.com"]).unwrap() {
@@ -5777,6 +5883,60 @@ mod tests {
         });
         assert_eq!(stored.access_token().await.unwrap(), "acct");
         assert!(!stored.used_ephemeral());
+    }
+
+    /// A well-formed pairing code the relay refuses (unknown, used or
+    /// expired) fails with the relay's pairing error and never falls back
+    /// to the interactive sign-in.
+    #[tokio::test]
+    async fn setup_with_a_refused_pairing_code_never_signs_in() {
+        let relay = FakeRelay::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".cua");
+        let driver = dir.path().join("drv");
+        std::fs::write(&driver, b"x").unwrap();
+        let tokens = SetupTokens::new(Arc::new(cua_host::NoAccount), || {
+            Box::pin(async { panic!("--pair must not sign in") })
+        });
+        let mut out = Vec::new();
+        let error = run_host(
+            parse(&[
+                "setup",
+                "--relay",
+                &relay.url,
+                "--driver-bin",
+                driver.to_str().unwrap(),
+                "--pair",
+                "K7QM-4XPB-2RHD",
+            ]),
+            &home,
+            &tokens,
+            None,
+            Some(Arc::new(FakeServiceManager::default())),
+            true,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&error, CuaError::Unauthenticated(_)), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("pairing code is not valid"), "{text}");
+        assert!(!tokens.used_ephemeral());
+    }
+
+    /// With no terminal on stdin, setup refuses the browser sign-in at once
+    /// and names `--pair` and `--remote`; the device flow still runs.
+    #[test]
+    fn headless_setup_refuses_the_browser_sign_in() {
+        use cua_auth::Flow;
+        let e = headless_sign_in_refusal(Flow::Auto, false).unwrap();
+        assert!(matches!(&e, cua_host::Error::Unauthenticated(_)));
+        let text = e.to_string();
+        assert!(text.contains("cua host setup --pair <code>"), "{text}");
+        assert!(text.contains("cua host setup --remote"), "{text}");
+        assert!(headless_sign_in_refusal(Flow::Browser, false).is_some());
+        assert!(headless_sign_in_refusal(Flow::Device, false).is_none());
+        assert!(headless_sign_in_refusal(Flow::Auto, true).is_none());
     }
 
     /// The CLI keeps the core's failure stage without changing its error

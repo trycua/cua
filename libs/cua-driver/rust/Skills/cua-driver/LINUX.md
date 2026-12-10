@@ -172,6 +172,65 @@ application's window (a drag dropped onto VLC) reports that window's title
 change and the windows its pid opened as `foreign_window` / `window_change`
 evidence; the focus guard alone only watches the target pid.
 
+**Master pairs.** Background pointer and key input takes an XInput2 master
+pair (a pointer and a keyboard) for its session. By default the pairs are
+pooled: when a session ends or stays idle, its pair is parked and kept for the
+X server's lifetime, because removing a master device crashes every running
+Qt 6.5+ client (QTBUG-146876, #7325). With `CUA_DRIVER_RS_REMOVE_MPX_MASTERS=1`
+in the environment of `cua-driver serve`, the pairs this driver takes are
+removed when released, never pooled: each session adds a fresh pair, the pair
+is removed when the session ends or stays idle (after a popup its click opened
+has closed), and startup removes the pairs left by a driver that is gone. Only
+the value `1` turns it on, and it is read once per process; a daemon started
+without it keeps the pooling. Choose it when a master keyboard left on the
+server costs more than the Qt crash: Chrome on X11 drops core keyboard input,
+the user's typing included, while an extra master keyboard exists. The flag
+does not shorten that time: a session's pair, and with it the Chrome loss,
+exists for the session's whole life, so a client that ends its input session
+right after each action keeps it short, and one that leaves sessions open keeps
+the pair up to the 30-minute idle timeout. That timeout also removes a pair
+whose click opened a popup that is still mapped, as before #7358.
+
+## Hover in the background (X11)
+
+`move_cursor` with `target:{kind:"window", pid, window_id}` and x,y in window
+screenshot pixels hovers the app through a **second XInput2 master pointer** of
+Cua's own (no uinput device is needed; verified on Xvfb + xfwm4).
+The user's core pointer, its position, the keyboard focus and the stacking
+order do not change; GTK shows its tooltip, hover-only controls appear.
+
+The call is **atomic**: it moves the hover pointer, waits `dwell_ms` (default
+900 ms; it returns early once a tooltip has appeared and painted) and returns
+what the hover caused, in the reply text (the action contract's `summary`):
+the tooltip text when AT-SPI exposes it (GTK3 does not publish its tooltip window, so read the attached pixels), the new popups (a PNG crop of each is
+attached), the share of pixels that changed around the point, and whether the
+user's pointer or focus moved. The user
+may move their own pointer at any time, so no later call may rely on where a
+pointer was left: a click after a hover carries its own target (an
+`element_token` or x/y). Hover-revealed controls stay revealed while the hover
+pointer rests on them, so read them with `get_window_state` right away.
+
+`get_window_state` rows end with `@(cx,cy) WxH` (centre and size in window
+screenshot pixels, the x,y that `click` and `move_cursor` take), so a
+text-only model can aim a hover from the text alone.
+
+The hover pointer rests where it was put until the next hover or the end of
+the session (`end_session`, or 30 minutes idle), because moving it away would
+hide the controls it revealed. A window opened later at the same place starts
+out hovered; hover somewhere inert, or end the session, to release it.
+
+Limits, stated rather than papered over:
+
+| Surface | Background hover |
+|---|---|
+| X11 / XWayland client, XFCE or any EWMH WM | yes (second master pointer); refuses `target_occluded` / `point_outside_window` before sending anything |
+| X11, `move_cursor {scope:"desktop", x, y, dwell_ms}` | warps the user's REAL pointer with XTEST (desktop screenshot pixels), waits and returns the same observation; the way to see a GTK3 tooltip |
+| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat as `move_cursor {scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
+| Hyprland with the Cua plugin | yes (agent seat), unchanged |
+| XWayland clients under a compositor | not verified: XWayland masters are driven by the compositor, so `XIWarpPointer` on an added master may not move; treat as `hover_unavailable` unless the reply says `hover_delivered` |
+| Other Wayland compositors (GNOME, KDE, niri, sway) | no per-window hover without moving the compositor's pointer: the reply has `hover_delivered:false`, `code:"hover_unavailable"`; only the drawn agent cursor moved |
+| Chromium/Electron, Qt, an app holding a pointer grab (open menu) | not verified yet; read the reply's `popups`/`region_changed_pct` and fall back to `browser_pointer` hover for web content |
+
 ## Native application menus
 
 Use `invoke_menu({pid, window_id, path:[...]})` for a known GTK/Qt application
@@ -251,20 +310,30 @@ genuine background limitation, and `foreground` is the documented escalation.)
 
 ## Wayland
 
-Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` to enable native Wayland support. The
-driver selects a backend from compositor capabilities:
+Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` to enable native Wayland support. It
+must be in the daemon's own environment: an export in an interactive shell
+does not reach a daemon that a user service started. The driver selects a
+backend from compositor capabilities:
 
 - Sway and other wlroots compositors use foreign-toplevel discovery,
   wlr-screencopy, virtual pointer, and virtual keyboard protocols.
 - Hyprland has separate discovery and capture adapters. Its optional plugin
   defaults to discovery-only; the opt-in input v3 source candidate has the
   qualification and validation limits below. Do not inherit Sway coverage.
-- GNOME/Mutter uses the bundled WinRects Shell helper for target geometry and
-  activation, plus portal/libei for foreground raw input.
+- GNOME/Mutter uses the bundled WinRects Shell helper for target geometry,
+  activation and window capture, plus portal/libei for foreground raw input.
+  Window capture needs helper API 9 or newer; with an older helper loaded,
+  `get_window_state` returns the tree and `surface_identity_unproven`, whose
+  reason names the API the helper reports, if any. Ask the user to re-run the Cua Driver
+  installer and log in again; `get_desktop_state` still works meanwhile.
 - KDE/KWin uses AT-SPI and portal facilities where available. Where the
   operator has enabled it, it also gets exact window geometry, stacking,
   capture of a covered window, and `bring_to_front`; otherwise window capture
-  returns `surface_identity_unproven`. Raw input at a window refuses with
+  returns `surface_identity_unproven`. Raw input at a window runs only in the
+  foreground, with the optional Cua KWin helper's input gate (protocol 2)
+  loaded: the input then reaches that window or nothing, and a call whose
+  input was held back because focus left the window fails with
+  `input_interrupted`. Without the gate it refuses with
   `foreground_unavailable`.
 - The optional `cua-compositor` is a separate nested session enabled
   explicitly for controlled automation. GNOME and KDE never switch into it.
@@ -329,6 +398,47 @@ before dispatch. If
 the compositor has no target-addressable activation or input backend, the call
 refuses before sending input. Reconstructing coordinates alone does not make
 raw background PX possible on a standard compositor.
+
+### GNOME/Mutter
+
+- **Supported Shell versions.** The WinRects helper supports GNOME Shell 45
+  to 49. On GNOME Shell 50 or newer, keep it disabled. If an older copy is
+  still active, leave disabling it to the user or trusted host before any
+  helper diagnostics.
+- **Shell attestation.** The driver uses the WinRects helper only when its
+  bus owner also owns `org.gnome.Shell` and runs a root-owned `gnome-shell`
+  image that no other user can write.
+- **Helper API and window capture.** Standard window screenshots use the
+  helper's `CaptureWindow` on API 9 or later, which captures the window's own
+  content even when another window covers it. With an older helper, the
+  window image is a crop of the Shell stage and shows whatever covers the
+  window. Shell loads a new helper version only at the next login, so query
+  the running helper's version, not the files on disk:
+  `gdbus call --session --dest org.cua.WinRects --object-path /org/cua/WinRects --method org.cua.WinRects.GetVersion`.
+- **Window scope.** AT-SPI publishes one tree per process and can omit a
+  window the Shell has mapped. Element tokens, pixel hit-tests and element
+  bounds are bound to one exact Shell window only when the driver proves
+  which AT-SPI top-level belongs to it, by geometry correlation or because the
+  helper lists that window as the process's only window. Otherwise
+  `get_window_state` marks the tree `degraded`
+  (`accessibility_window_identity_unproven`) and omits element tokens. Treat
+  any returned element frames as unverified. Using a token invalidated by
+  that read returns `stale_element_token`. A token that
+  still resolves but whose window membership cannot be proved refuses with
+  `window_scope_unproven` before any input, and a background pixel click
+  returns `background_unavailable`. Read that exact window again after its
+  other windows (often a menu or popover) close, or use an authorized
+  foreground pixel click. Without the helper, an application with one AT-SPI
+  top-level can still use the window handle from the AT-SPI window list for
+  semantic reads and actions.
+- **Shell prompts.** Polkit authentication and keyring prompts are drawn by
+  the Shell, not by an application window, so the helper's window list does
+  not include them. While one is open, its input grab blocks ordinary pointer
+  and keyboard delivery to application windows; it does not prove that an
+  AT-SPI action had no effect. When full-display capture is authorized, find
+  the prompt with `get_desktop_state` (pass `screenshot_out_file` to write the
+  PNG to disk). Leave the prompt to the user or trusted host under the
+  [permission-prompt rule](SKILL.md#rules).
 
 ### Hyprland input v3 source candidate
 
@@ -492,9 +602,10 @@ If a tool call surprises you on Linux:
    anything, and one that arrives sooner waits only for the rest of it.
    Retry once the worker has stopped. A worker that never stops, such as
    one blocked on a compositor or X server that stopped answering, keeps
-   every later desktop action refusing until the driver restarts. An
-   `input_busy` that names a pid is different: text input to that process is
-   already running.
+   every later desktop action refusing until the driver restarts. The
+   refusal's `lane` says which kind it is: `{"kind": "desktop"}` here, and
+   `{"kind": "pid", "pid": N}` when text input to that process is already
+   running.
 
 ## Forbidden vectors
 
@@ -516,7 +627,7 @@ ask the user.
 | Sway/wlroots            | AT-SPI, native discovery, full-display and cropped-window screencopy, foreground input, semantic background actions, and video | Raw background pointer and keyboard input remains focus-bound                                                                                                                                                  |
 | Hyprland/Omarchy        | Experimental source candidate with separate discovery-foundation and bounded two-seat app evidence                             | Default plugin is discovery-only; raw background v3 qualification is limited to the exact native Calc/Inkscape packages and a private agent US keymap; user Caps-to-Ctrl/Super remaps do not alter agent semantics; complete native harness and release acceptance are separate gates |
 | GNOME/Mutter            | AT-SPI, WinRects geometry and activation, capture, and portal/libei foreground input                                           | Requires the helper and portal grant; portal video parity remains open                                                                                                                                         |
-| KDE/KWin                | AT-SPI and generic discovery where exposed; where the operator enabled it, exact window geometry, capture and `bring_to_front` | Raw input at a window refuses with `foreground_unavailable`; otherwise window capture returns `surface_identity_unproven`; video needs a `portal-capture` build and a portal monitor grant                     |
+| KDE/KWin                | AT-SPI and generic discovery where exposed; where the operator enabled it, exact window geometry, capture and `bring_to_front` | Raw input at a window runs only in the foreground with the KWin helper's input gate loaded, else refuses with `foreground_unavailable`; otherwise window capture returns `surface_identity_unproven`; video needs a `portal-capture` build and a portal monitor grant                     |
 | Nested `cua-compositor` | Versioned direct per-surface input, native GTK 31/31, capture/scope 5/5, and partial Electron coverage                         | The complete shared matrix remains experimental; do not infer standard-Wayland support                                                                                                                         |
 
 See [WORKFLOW.md](WORKFLOW.md) for exact targeting and verification and `RECORDING.md` for session

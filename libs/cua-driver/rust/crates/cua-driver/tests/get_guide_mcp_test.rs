@@ -106,6 +106,7 @@ fn an_agent_with_no_skill_installed_can_fetch_the_drag_and_browser_guidance() {
         );
         assert!(body.len() > 500, "{topic} returned almost nothing");
         assert_eq!(result["structuredContent"]["topic"], topic);
+        assert_eq!(result["structuredContent"]["text"], body.as_str());
     }
     let drag = text(&call(&mut driver, json!({"topic": "drag"})));
     assert!(drag.contains("`drag`"), "{drag}");

@@ -3555,6 +3555,24 @@ async fn logs(
             return Ok(0);
         }
         if let Some(id) = container {
+            // The engine the Space runs on: the built-in runtime's when it
+            // exists, else the one `docker` would use (Docker Desktop and
+            // the built-in runtime both answer on a Windows host).
+            let mut engines: Vec<String> = Vec::new();
+            if cua_vmm::managed::exists() {
+                engines.push(cua_vmm::managed::endpoint());
+            }
+            if let Some(ep) = cua_vmm::container::engine::discover()
+                && !engines.contains(&ep.uri)
+            {
+                engines.push(ep.uri);
+            }
+            for uri in &engines {
+                if let Ok(Some(text)) = cua_vmm::container::console_log(uri, &id, tail).await {
+                    out.write_all(text.as_bytes()).ok();
+                    return Ok(0);
+                }
+            }
             let o = tokio::process::Command::new("docker")
                 .args(["logs", "--tail", &tail.to_string(), &id])
                 .output()

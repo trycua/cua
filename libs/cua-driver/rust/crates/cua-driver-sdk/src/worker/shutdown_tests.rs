@@ -62,17 +62,20 @@ fn fixture() {
 }
 
 fn fixture_client(mode: &str, requests: &std::path::Path) -> Arc<PrivateWorkerClient> {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "worker::shutdown_tests::fixture", "--nocapture"])
-        .env("CUA_SHUTDOWN_TEST_FIXTURE", mode)
-        .env("CUA_SHUTDOWN_TEST_REQUESTS", requests)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
+    let mut child = ManagedChild::builder()
+        .reap_on_drop()
+        .spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "worker::shutdown_tests::fixture", "--nocapture"])
+                .env("CUA_SHUTDOWN_TEST_FIXTURE", mode)
+                .env("CUA_SHUTDOWN_TEST_REQUESTS", requests)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+        )
         .unwrap();
-    let stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let stdin = child.take_stdin().unwrap();
+    let mut stdout = BufReader::new(child.take_stdout().unwrap());
     // Bound readiness with an owned reader thread; failed readiness kills and
     // reaps this exact child before joining the reader.
     let (tx, rx) = mpsc::sync_channel(1);
@@ -251,7 +254,14 @@ fn timerless_shutdown_deadline_allows_graceful_exit() {
 
 fn shutdown_deadline_allows_graceful_exit_on(rt: tokio::runtime::Runtime) {
     let dir = tempfile::tempdir().unwrap();
-    let client = fixture_client("graceful", &dir.path().join("requests"));
+    let mut client = fixture_client("graceful", &dir.path().join("requests"));
+    // This test asserts that a prompt graceful exit is reported as success, not
+    // that the production budget is tight (the other tests cover that). The
+    // fixture needs a real process wakeup, request parse and exit, which can
+    // exceed the 100 ms BUDGET on a loaded CI host and flip the result to a
+    // deadline error. Give it ample headroom; it still returns as soon as the
+    // child exits, so the test stays fast.
+    Arc::get_mut(&mut client).unwrap().shutdown_timeout = Duration::from_secs(30);
     rt.block_on(client.shutdown()).unwrap();
     assert!(assert_reaped(&client).success());
 }
@@ -395,26 +405,114 @@ fn shutdown_deadline_bounds_its_own_blocked_write_on(rt: tokio::runtime::Runtime
     assert_interrupted(result, ActionCompletion::Unknown);
 }
 
-#[test]
-fn shutdown_deadline_cancellation_releases_watchdog() {
-    let ShutdownDeadline {
-        _cancel: cancel,
-        mut expired,
-    } = ShutdownDeadline::new(Instant::now() + Duration::from_secs(60)).unwrap();
-    drop(cancel);
+fn assert_watchdog_released(
+    client: &Arc<PrivateWorkerClient>,
+    transmission: &AtomicU8,
+    mut expired: tokio::sync::oneshot::Receiver<DriverError>,
+) {
     let deadline = Instant::now() + LIMIT;
     loop {
         match expired.try_recv() {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            Ok(()) => panic!("cancelled watchdog reported expiry"),
+            Ok(error) => panic!("released watchdog reported expiry: {error:?}"),
         }
+        assert!(Instant::now() < deadline, "released watchdog kept sleeping");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The watchdog releases its client reference when it exits.
+    while Arc::strong_count(client) != 1 {
         assert!(
             Instant::now() < deadline,
-            "cancelled watchdog kept sleeping"
+            "released watchdog kept its client"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(transmission.load(Ordering::Acquire), 0);
+    assert!(!client.cleanup_started.load(Ordering::Acquire));
+    assert!(
+        client.child.lock().unwrap().try_wait().unwrap().is_none(),
+        "released watchdog killed the worker"
+    );
+}
+
+#[test]
+fn shutdown_deadline_stand_down_releases_watchdog() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = fixture_client("graceful", &dir.path().join("requests"));
+    let transmission = Arc::new(AtomicU8::new(0));
+    let ShutdownDeadline {
+        signal, expired, ..
+    } = ShutdownDeadline::new(
+        &client,
+        Instant::now() + Duration::from_secs(60),
+        &transmission,
+    )
+    .unwrap();
+    signal.send(WatchdogSignal::Arm).unwrap();
+    signal.send(WatchdogSignal::StandDown).unwrap();
+    assert_watchdog_released(&client, &transmission, expired);
+}
+
+#[test]
+fn shutdown_deadline_of_caller_that_lost_admission_never_kills() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = fixture_client("graceful", &dir.path().join("requests"));
+    let transmission = Arc::new(AtomicU8::new(0));
+    let ShutdownDeadline {
+        signal, expired, ..
+    } = ShutdownDeadline::new(
+        &client,
+        Instant::now() + Duration::from_millis(20),
+        &transmission,
+    )
+    .unwrap();
+    // A caller preempted past its own deadline before the admission swap, which
+    // another caller then wins, must not kill the worker during the winner's
+    // graceful budget.
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(!client.cleanup_started.load(Ordering::Acquire));
+    drop(signal);
+    assert_watchdog_released(&client, &transmission, expired);
+}
+
+#[test]
+fn dropped_shutdown_future_still_kills_queued_worker_by_deadline() {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests");
+    let client = fixture_client("graceful", &path);
+    let rt = runtime();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let blocker = rt.spawn_blocking(move || {
+        entered_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let start = Instant::now();
+    rt.block_on(async {
+        let mut shutdown = Box::pin(client.shutdown());
+        // One poll submits the shutdown task behind the occupied pool thread;
+        // dropping the future then cancels only the caller's wait.
+        poll_fn(|cx| {
+            assert!(shutdown.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    });
+    assert!(!client.is_available());
+    // Left alone, the graceful fixture would exit successfully once the queued
+    // request reached it after the blocker; the deadline must kill it first.
+    assert!(
+        !assert_reaped_by(&client, start + LIMIT).success(),
+        "worker was not killed by the deadline"
+    );
+    rt.block_on(blocker).unwrap();
+    // Drain queued shutdown work before checking its observable side effect.
+    rt.block_on(rt.spawn_blocking(|| ())).unwrap();
+    assert!(!path.exists(), "expired queued shutdown was transmitted");
 }
 
 #[test]

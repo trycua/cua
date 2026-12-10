@@ -22,20 +22,23 @@ import os
 import sys
 import time
 import uuid
-from pathlib import Path
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-
 from choose_action import validate_request
-from core import Candidate, VisualObservationError, parse_visual_regions, validate_choice
+from core import (
+    Candidate,
+    VisualObservationError,
+    parse_visual_regions,
+    validate_choice,
+)
 from decision_models import DecisionRequest, TypeSafeDecisionModel, choose
 from driver_env import driver_environment
 from jev_adapter import choose_mock_for_task
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from native import NativeObservation, NativeObservationError
-from no_progress import NoProgressGuard
 from native_roles import Platform
 from native_tasks import (
     NATIVE_TASK_IDS,
@@ -44,12 +47,11 @@ from native_tasks import (
     WindowScope,
     check_intermediate_effect,
     has_declared_steps_remaining,
-    native_task,
     native_choice_request,
+    native_task,
     visual_fallback_reason,
 )
-from tasks import Outcome, TaskSources
-from s1_service import S1ServiceError, choose_s1_service, s1_service_url
+from no_progress import NoProgressGuard
 from run import (
     Driver,
     DriverToolError,
@@ -57,7 +59,9 @@ from run import (
     decision_timing_fields,
     supports_capture_bound_click,
 )
+from s1_service import S1ServiceError, choose_s1_service, s1_service_url
 from sources import NativeAccessibilitySource, VisualRegionSource
+from tasks import Outcome, TaskSources
 
 STALE_TOKEN_CODES = frozenset({"stale_element_token"})
 # A partial or truncated tree is observed once more with this walk budget.
@@ -201,12 +205,13 @@ async def observe_step(
     build_started = time.perf_counter()
     sources = build(first)
     observation = sources.ax.observation  # type: ignore[union-attr]
-    native_count = sum(
-        1 for candidate in task.plan(sources).candidates if candidate.source == "ax"
-    )
+    native_count = sum(1 for candidate in task.plan(sources).candidates if candidate.source == "ax")
     add_phase(phase_timings, "candidate_build_ms", build_started)
     if observation.truncated or (observation.partial and native_count == 0):
-        record = {"reobserved": True, "reason": "truncated" if observation.truncated else "partial_empty"}
+        record = {
+            "reobserved": True,
+            "reason": "truncated" if observation.truncated else "partial_empty",
+        }
         observe_started = time.perf_counter()
         second = await observe(driver, task.scope, pid, window_id, timeout_ms=REOBSERVE_TIMEOUT_MS)
         add_phase(phase_timings, "semantic_observe_ms", observe_started)
@@ -268,7 +273,11 @@ async def maybe_visual(
     except DriverToolError as error:
         # A failed parse still cost time; ``parse_ms`` is reported only on success.
         add_phase(phase_timings, "visual_observe_ms", started)
-        return sources, {"status": "error", "reason": reason, "error_code": error.code or "driver_error"}
+        return sources, {
+            "status": "error",
+            "reason": reason,
+            "error_code": error.code or "driver_error",
+        }
     except VisualObservationError as error:
         add_phase(phase_timings, "visual_observe_ms", started)
         return sources, {"status": "error", "reason": reason, "error_code": error.code}
@@ -284,7 +293,12 @@ async def maybe_visual(
     parse_ms = round(add_phase(phase_timings, "visual_observe_ms", started), 2)
     return (
         visual_sources,
-        {"status": "ok", "reason": reason, "region_count": len(visual.regions), "parse_ms": parse_ms},
+        {
+            "status": "ok",
+            "reason": reason,
+            "region_count": len(visual.regions),
+            "parse_ms": parse_ms,
+        },
     )
 
 
@@ -373,14 +387,23 @@ async def run_task(args: argparse.Namespace, task: NativeTask) -> str:
             window_id = int(window["window_id"])
             write_event(
                 log_path,
-                {"event": "start", "task": task.id, "language": "python", "provider": args.provider,
-                 "platform": platform, "pid": args.pid, "window_id": window_id},
+                {
+                    "event": "start",
+                    "task": task.id,
+                    "language": "python",
+                    "provider": args.provider,
+                    "platform": platform,
+                    "pid": args.pid,
+                    "window_id": window_id,
+                },
             )
             for step in range(1, task.max_steps + 1):
                 oracle_state = task.read_oracle()
                 current = task.classify(oracle_state, steps=step - 1)
                 if current in {"verified", "refuted"}:
-                    write_event(log_path, {"event": "outcome", "outcome": current, "step": step - 1})
+                    write_event(
+                        log_path, {"event": "outcome", "outcome": current, "step": step - 1}
+                    )
                     return current
                 if (stop := no_progress.before_step(oracle_state)) is not None:
                     write_event(
@@ -399,7 +422,12 @@ async def run_task(args: argparse.Namespace, task: NativeTask) -> str:
                 started = time.perf_counter()
                 phase_timings: dict[str, float] = {}
                 sources, observed = await observe_step(
-                    driver, task, args.pid, window_id, platform, frozenset(foreground_ids),
+                    driver,
+                    task,
+                    args.pid,
+                    window_id,
+                    platform,
+                    frozenset(foreground_ids),
                     phase_timings,
                 )
                 sources, visual_record = await maybe_visual(
@@ -424,19 +452,31 @@ async def run_task(args: argparse.Namespace, task: NativeTask) -> str:
                     except S1ServiceError as error:
                         # A tied or malformed score is not an action; fail closed
                         # with a logged outcome instead of a traceback.
-                        write_event(log_path, {"event": "outcome", "outcome": "unknown",
-                                               "phase": "decide", "step": step,
-                                               "candidate_count": len(plan.candidates),
-                                               "expected_ids": task.expected_next(history),
-                                               "error": "S1ServiceError", "reason": str(error)[:128]})
+                        write_event(
+                            log_path,
+                            {
+                                "event": "outcome",
+                                "outcome": "unknown",
+                                "phase": "decide",
+                                "step": step,
+                                "candidate_count": len(plan.candidates),
+                                "expected_ids": task.expected_next(history),
+                                "error": "S1ServiceError",
+                                "reason": str(error)[:128],
+                            },
+                        )
                         return "unknown"
                 else:
-                    choice, confidence, probabilities = await asyncio.to_thread(choose_live, request)
+                    choice, confidence, probabilities = await asyncio.to_thread(
+                        choose_live, request
+                    )
                 decide_ms = round((time.perf_counter() - decide_started) * 1000, 2)
                 # Measurement (#4312): the declared steps due now, and whether the
                 # candidate set offered one. IDs only; no values.
                 expected_ids = task.expected_next(history)
-                offered = {candidate.id.removesuffix(":foreground") for candidate in plan.candidates}
+                offered = {
+                    candidate.id.removesuffix(":foreground") for candidate in plan.candidates
+                }
                 base_event = {
                     "event": "step",
                     "step": step,
@@ -453,11 +493,15 @@ async def run_task(args: argparse.Namespace, task: NativeTask) -> str:
                 }
                 if choice is None:
                     base_event.update(native_timing_fields(started, phase_timings, decide_ms))
-                    write_event(log_path, {**base_event, "event": "outcome", "outcome": "abstained"})
+                    write_event(
+                        log_path, {**base_event, "event": "outcome", "outcome": "abstained"}
+                    )
                     return "abstained"
                 visual = sources.visual.observation if sources.visual is not None else None
                 candidate = validate_choice(
-                    choice, plan.candidates, current_capture_id=visual.capture_id if visual else None
+                    choice,
+                    plan.candidates,
+                    current_capture_id=visual.capture_id if visual else None,
                 )
                 assert_in_scope(candidate, args.pid, window_id)
                 base_event.update(native_timing_fields(started, phase_timings, decide_ms))
@@ -467,11 +511,21 @@ async def run_task(args: argparse.Namespace, task: NativeTask) -> str:
                 if candidate.id == "reobserve":
                     history.append(task.history_entry(step, candidate.id))
                     no_progress.note("reobserve", candidate.id)
-                    write_event(log_path, {**base_event, "tool": None, "act_ms": 0.0, "action_ms": 0.0,
-                                           "total_step_ms": round((time.perf_counter() - started) * 1000, 2)})
+                    write_event(
+                        log_path,
+                        {
+                            **base_event,
+                            "tool": None,
+                            "act_ms": 0.0,
+                            "action_ms": 0.0,
+                            "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
+                        },
+                    )
                     continue
                 if candidate.id == "abstain":
-                    write_event(log_path, {**base_event, "event": "outcome", "outcome": "abstained"})
+                    write_event(
+                        log_path, {**base_event, "event": "outcome", "outcome": "abstained"}
+                    )
                     return "abstained"
 
                 pre_oracle = task.read_oracle()
@@ -485,48 +539,87 @@ async def run_task(args: argparse.Namespace, task: NativeTask) -> str:
                         # Nothing else is dispatched; the next step observes again.
                         history.append(task.history_entry(step, candidate.id, stale=True))
                         no_progress.note("stale", candidate.id)
-                        write_event(log_path, {**base_event, "tool": candidate.tool,
-                                               "act_ms": act_ms, "action_ms": act_ms,
-                                               "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
-                                               "action_error": "stale_element_token"})
+                        write_event(
+                            log_path,
+                            {
+                                **base_event,
+                                "tool": candidate.tool,
+                                "act_ms": act_ms,
+                                "action_ms": act_ms,
+                                "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
+                                "action_error": "stale_element_token",
+                            },
+                        )
                         continue
                     refusal = background_refusal_code(candidate, error)
                     if refusal is not None:
                         foreground_ids.add(candidate.id)
                         history.append(task.history_entry(step, candidate.id, refusal=refusal))
                         no_progress.note("refused", candidate.id)
-                        write_event(log_path, {**base_event, "tool": candidate.tool, "act_ms": act_ms,
-                                               "action_ms": act_ms,
-                                               "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
-                                               "action_error": refusal,
-                                               "escalation": {"from": "background", "to": "foreground",
-                                                              "allowed": task.allow_foreground}})
+                        write_event(
+                            log_path,
+                            {
+                                **base_event,
+                                "tool": candidate.tool,
+                                "act_ms": act_ms,
+                                "action_ms": act_ms,
+                                "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
+                                "action_error": refusal,
+                                "escalation": {
+                                    "from": "background",
+                                    "to": "foreground",
+                                    "allowed": task.allow_foreground,
+                                },
+                            },
+                        )
                         continue
-                    write_event(log_path, {**base_event, "event": "outcome", "outcome": "unknown",
-                                           "phase": "action", "error": type(error).__name__,
-                                           "tool": candidate.tool})
+                    write_event(
+                        log_path,
+                        {
+                            **base_event,
+                            "event": "outcome",
+                            "outcome": "unknown",
+                            "phase": "action",
+                            "error": type(error).__name__,
+                            "tool": candidate.tool,
+                        },
+                    )
                     return "unknown"
                 act_ms = round((time.perf_counter() - act_started) * 1000, 2)
                 history.append(
                     task.history_entry(step, candidate.id, outcome=plan.outcomes.get(candidate.id))
                 )
                 no_progress.note("performed", candidate.id)
-                write_event(log_path, {**base_event, "tool": candidate.tool, "act_ms": act_ms,
-                                       "action_ms": act_ms,
-                                       "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
-                                       "delivery_mode": candidate.arguments.get("delivery_mode")})
-                poll_result = await poll_oracle(task, step, candidate=candidate, pre_oracle=pre_oracle, history=history)
+                write_event(
+                    log_path,
+                    {
+                        **base_event,
+                        "tool": candidate.tool,
+                        "act_ms": act_ms,
+                        "action_ms": act_ms,
+                        "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
+                        "delivery_mode": candidate.arguments.get("delivery_mode"),
+                    },
+                )
+                poll_result = await poll_oracle(
+                    task, step, candidate=candidate, pre_oracle=pre_oracle, history=history
+                )
                 if poll_result.outcome in {"verified", "refuted"}:
-                    write_event(log_path, {"event": "outcome", "outcome": poll_result.outcome, "step": step})
+                    write_event(
+                        log_path, {"event": "outcome", "outcome": poll_result.outcome, "step": step}
+                    )
                     return poll_result.outcome
                 if not poll_result.can_continue:
-                    write_event(log_path, {
-                        "event": "outcome",
-                        "outcome": poll_result.outcome,
-                        "step": step,
-                        "phase": "verification",
-                        "reason": poll_result.status,
-                    })
+                    write_event(
+                        log_path,
+                        {
+                            "event": "outcome",
+                            "outcome": poll_result.outcome,
+                            "step": step,
+                            "phase": "verification",
+                            "reason": poll_result.status,
+                        },
+                    )
                     return poll_result.outcome
 
             outcome = task.classify(task.read_oracle(), steps=task.max_steps)
@@ -538,7 +631,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", choices=NATIVE_TASK_IDS, required=True)
     parser.add_argument(
-        "--provider", choices=("mock", "live", "s1"), default="mock",
+        "--provider",
+        choices=("mock", "live", "s1"),
+        default="mock",
         help="s1 reads the loopback decide URL from CUA_S1_DECISION_URL",
     )
     parser.add_argument("--pid", type=int, required=True, help="the running harness process")
@@ -564,8 +659,10 @@ def main() -> None:
     try:
         outcome = asyncio.run(run_task(args, task_from_args(args)))
     except (OracleError, NativeObservationError) as error:
-        write_event(Path(args.log) if args.log else None,
-                    {"event": "outcome", "outcome": "unknown", "error": type(error).__name__})
+        write_event(
+            Path(args.log) if args.log else None,
+            {"event": "outcome", "outcome": "unknown", "error": type(error).__name__},
+        )
         raise SystemExit(1) from None
     raise SystemExit(0 if outcome == "verified" else 1)
 

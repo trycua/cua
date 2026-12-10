@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Native-window ↔ CDP-target correlation (pure, side-effect free).
 //!
 //! The native entrypoint is `pid + window_id`. CDP exposes page targets
@@ -11,7 +14,9 @@
 //! 3. Exactly one bounds match → **Exact** binding.
 //! 4. Multiple distinct CDP windows can share maximized bounds. One unique
 //!    active-tab title match disambiguates them; duplicate or absent title
-//!    matches remain ambiguous.
+//!    matches remain ambiguous. A complete native-window snapshot can
+//!    additionally resolve them when every one-to-one window assignment
+//!    maps the requested native window to the same CDP window.
 //! 5. No bounds match → a unique title match degrades to **Heuristic**
 //!    (read-only); otherwise **None**.
 
@@ -204,6 +209,289 @@ pub fn correlate(
             }
         }
     }
+}
+
+/// Resolve an otherwise ambiguous window using a complete native-window
+/// snapshot. Unsupported platforms retain the original unique-or-refuse result.
+pub fn correlate_with_native_windows(
+    native: &NativeWindowInfo,
+    candidates: &[CdpWindowCandidate],
+    windows: &[NativeWindowInfo],
+    tolerance: f64,
+) -> BindingOutcome {
+    let original = correlate(native, candidates, tolerance);
+    if !matches!(original, BindingOutcome::Ambiguous(_)) {
+        return original;
+    }
+    // Bound the matching work; missing or excessive evidence cannot improve
+    // a refusal. A native surface and a CDP window must form a bijection.
+    if windows.is_empty() || windows.len() > 32 || !native.geometry_exact {
+        return original;
+    }
+    let mut window_ids = Vec::new();
+    let mut geometries = std::collections::HashMap::new();
+    for candidate in candidates {
+        let Some(id) = candidate.cdp_window_id else {
+            return original;
+        };
+        let Some(bounds) = candidate.bounds else {
+            return original;
+        };
+        if geometries
+            .insert(id, bounds)
+            .is_some_and(|previous| previous != bounds)
+        {
+            // The window moved during collection; mixing tab geometries can
+            // manufacture a unique mapping that no single snapshot proves.
+            return original;
+        }
+        if !window_ids.contains(&id) {
+            window_ids.push(id);
+        }
+    }
+    if window_ids.len() != windows.len() {
+        return original;
+    }
+    let mut native_ids = std::collections::HashSet::new();
+    if windows.iter().any(|window| {
+        window.pid != native.pid
+            || window.ownership.owner_pid != native.pid
+            || !window.geometry_exact
+            || !native_ids.insert(window.window_id)
+    }) {
+        return original;
+    }
+    let Some(requested) = windows.iter().position(|window| {
+        window.window_id == native.window_id
+            && window.title == native.title
+            && window.bounds == native.bounds
+    }) else {
+        return original;
+    };
+    let edges = windows
+        .iter()
+        .map(|window| {
+            window_ids
+                .iter()
+                .enumerate()
+                .filter_map(|(index, id)| {
+                    candidates
+                        .iter()
+                        .any(|candidate| {
+                            candidate.cdp_window_id == Some(*id)
+                                && candidate.bounds.is_some_and(|bounds| {
+                                    bounds.approx_eq(&window.bounds, tolerance)
+                                })
+                                && title_matches(&window.title, &candidate.title)
+                        })
+                        .then_some(index)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let Some(matching) = window_matching(&edges, None) else {
+        return original;
+    };
+    let selected = matching[requested];
+    // If a complete mapping still exists without this edge, the requested
+    // window has another possible owner. Do not let target order decide.
+    if window_matching(&edges, Some((requested, selected))).is_some() {
+        return original;
+    }
+    let representative = window_representatives(&native.title, candidates)
+        .into_iter()
+        .find(|candidate| candidate.cdp_window_id == Some(window_ids[selected]));
+    match representative {
+        Some(candidate) => BindingOutcome::Bound {
+            candidate,
+            quality: BindingQuality::Exact,
+        },
+        None => original,
+    }
+}
+
+/// Why a native window and its bound CDP window no longer correlate, so a
+/// refusal can name the cause and what fixes it instead of one generic line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorrelationLoss {
+    /// Stable machine-readable cause, reported as `detail.cause`.
+    pub cause: &'static str,
+    /// What the caller can do about it.
+    pub hint: &'static str,
+}
+
+/// The native window is a thumbnail: both sides are smaller than the
+/// browser's own frame for it, as in the macOS Stage Manager strip.
+pub const LOSS_NATIVE_WINDOW_THUMBNAIL: &str = "native_window_thumbnail";
+/// The native frame equals another browser window's frame, not the bound one.
+pub const LOSS_FRAME_SHARED: &str = "frame_shared_with_another_window";
+/// Several browser windows share the native frame and the titles cannot pick one.
+pub const LOSS_FRAMES_SHARED: &str = "windows_share_frame";
+/// No frame matched and several browser windows hold a tab whose title the
+/// native window shows.
+pub const LOSS_TITLES_AMBIGUOUS: &str = "titles_ambiguous";
+/// The native frame differs from the bound browser window's frame.
+pub const LOSS_FRAME_MOVED: &str = "native_frame_differs";
+/// The platform cannot attest the native window's geometry.
+pub const LOSS_NATIVE_GEOMETRY_INEXACT: &str = "native_geometry_inexact";
+/// The browser no longer reports bounds for the bound window.
+pub const LOSS_CDP_BOUNDS_UNAVAILABLE: &str = "cdp_bounds_unavailable";
+
+const THUMBNAIL_HINT: &str = "the native window is shown smaller than the browser's own frame \
+     for it, as when the macOS Stage Manager moves it into its strip; bring the window back \
+     to the stage (or restore it to full size), then retry";
+
+/// Whether `native` is smaller than `cdp` on both sides by more than
+/// `tolerance`: a thumbnail of the window rather than the window itself.
+fn is_thumbnail_of(native: &Rect, cdp: &Rect, tolerance: f64) -> bool {
+    native.width + tolerance < cdp.width && native.height + tolerance < cdp.height
+}
+
+/// Classify why a bound window lost its geometric correlation. `bound` is the
+/// browser's current frame for the bound CDP window; `candidates` are every
+/// live page target, used to tell a frame shared with another window apart
+/// from a moved or shrunk one.
+pub fn diagnose_correlation_loss(
+    native: &NativeWindowInfo,
+    bound_window_id: Option<i64>,
+    bound: Option<Rect>,
+    candidates: &[CdpWindowCandidate],
+    tolerance: f64,
+) -> CorrelationLoss {
+    if !native.geometry_exact {
+        return CorrelationLoss {
+            cause: LOSS_NATIVE_GEOMETRY_INEXACT,
+            hint: "the platform cannot attest this window's geometry right now; retry, \
+                   or bind the window again",
+        };
+    }
+    let Some(bound) = bound else {
+        return CorrelationLoss {
+            cause: LOSS_CDP_BOUNDS_UNAVAILABLE,
+            hint: "the browser no longer reports this window's bounds; bind the window again",
+        };
+    };
+    if is_thumbnail_of(&native.bounds, &bound, tolerance) {
+        return CorrelationLoss {
+            cause: LOSS_NATIVE_WINDOW_THUMBNAIL,
+            hint: THUMBNAIL_HINT,
+        };
+    }
+    let shared = candidates.iter().any(|candidate| {
+        candidate.cdp_window_id.is_some()
+            && candidate.cdp_window_id != bound_window_id
+            && candidate
+                .bounds
+                .is_some_and(|bounds| bounds.approx_eq(&native.bounds, tolerance))
+    });
+    if shared {
+        return CorrelationLoss {
+            cause: LOSS_FRAME_SHARED,
+            hint: "another browser window now has this window's frame; move or resize one \
+                   of them so each has its own frame, or close the extra window, then bind again",
+        };
+    }
+    CorrelationLoss {
+        cause: LOSS_FRAME_MOVED,
+        hint: "the window was moved or resized and the browser's own frame for it no longer \
+               matches; retry once it settles, or bind the window again",
+    }
+}
+
+/// Classify a bind that found no correlating CDP window: a native thumbnail
+/// smaller than every browser window is the Stage Manager strip case.
+pub fn diagnose_unbound_window(
+    native: &NativeWindowInfo,
+    candidates: &[CdpWindowCandidate],
+    tolerance: f64,
+) -> Option<CorrelationLoss> {
+    let mut bounds = candidates
+        .iter()
+        .filter_map(|candidate| candidate.bounds)
+        .peekable();
+    bounds.peek()?;
+    (native.geometry_exact
+        && bounds.all(|bounds| is_thumbnail_of(&native.bounds, &bounds, tolerance)))
+    .then_some(CorrelationLoss {
+        cause: LOSS_NATIVE_WINDOW_THUMBNAIL,
+        hint: THUMBNAIL_HINT,
+    })
+}
+
+/// Classify an ambiguous bind. [`correlate`] is ambiguous either because
+/// several browser windows share the native frame, or because no frame matched
+/// and the title fallback found several windows; only the first is a shared
+/// frame, and the second may be a Stage Manager thumbnail.
+pub fn diagnose_ambiguous_window(
+    native: &NativeWindowInfo,
+    candidates: &[CdpWindowCandidate],
+    tolerance: f64,
+) -> CorrelationLoss {
+    let frame_matches = window_representatives(&native.title, candidates)
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .bounds
+                .is_some_and(|bounds| bounds.approx_eq(&native.bounds, tolerance))
+        })
+        .count();
+    if native.geometry_exact && frame_matches > 1 {
+        return CorrelationLoss {
+            cause: LOSS_FRAMES_SHARED,
+            hint: "several browser windows share this window's frame and their titles do not \
+                   single one out; move or resize one of them so each has its own frame, or \
+                   close the extra windows, then bind again",
+        };
+    }
+    diagnose_unbound_window(native, candidates, tolerance).unwrap_or(CorrelationLoss {
+        cause: LOSS_TITLES_AMBIGUOUS,
+        hint: "no browser window's frame matches this window and several windows hold a tab \
+               with its title; give the window a distinct title or frame, or close the extra \
+               windows, then bind again",
+    })
+}
+
+/// A complete bipartite matching, optionally excluding one native/CDP edge.
+/// Augmenting paths avoid enumerating the permutations of same-sized windows.
+fn window_matching(edges: &[Vec<usize>], excluded: Option<(usize, usize)>) -> Option<Vec<usize>> {
+    fn assign(
+        left: usize,
+        edges: &[Vec<usize>],
+        excluded: Option<(usize, usize)>,
+        seen: &mut [bool],
+        owners: &mut [Option<usize>],
+    ) -> bool {
+        for &right in &edges[left] {
+            if excluded == Some((left, right)) || seen[right] {
+                continue;
+            }
+            seen[right] = true;
+            if owners[right].is_none()
+                || assign(owners[right].unwrap(), edges, excluded, seen, owners)
+            {
+                owners[right] = Some(left);
+                return true;
+            }
+        }
+        false
+    }
+    let mut owners = vec![None; edges.len()];
+    for left in 0..edges.len() {
+        if !assign(
+            left,
+            edges,
+            excluded,
+            &mut vec![false; edges.len()],
+            &mut owners,
+        ) {
+            return None;
+        }
+    }
+    let mut matching = vec![0; edges.len()];
+    for (right, left) in owners.into_iter().enumerate() {
+        matching[left?] = right;
+    }
+    Some(matching)
 }
 
 #[cfg(test)]
@@ -526,5 +814,230 @@ mod tests {
             }
             other => panic!("expected t2 exact, got {other:?}"),
         }
+    }
+
+    fn shared_bounds_fixture() -> (
+        NativeWindowInfo,
+        Vec<NativeWindowInfo>,
+        Vec<CdpWindowCandidate>,
+    ) {
+        let a = native("Page X - Chrome", B);
+        let mut b = native("Other page - Chrome", B);
+        b.window_id = 8;
+        let mut b_selected = cand("b-selected", "Other page", B);
+        b_selected.cdp_window_id = Some(2);
+        let mut b_background = cand("b-background", "Page X", B);
+        b_background.cdp_window_id = Some(2);
+        (
+            a.clone(),
+            vec![a, b],
+            vec![cand("a-selected", "Page X", B), b_selected, b_background],
+        )
+    }
+
+    #[test]
+    fn peer_native_titles_disambiguate_a_duplicate_background_tab() {
+        let (a, windows, candidates) = shared_bounds_fixture();
+        assert_eq!(
+            correlate(&a, &candidates, 4.0),
+            BindingOutcome::Ambiguous(2)
+        );
+        for candidates in [candidates.clone(), candidates.into_iter().rev().collect()] {
+            let result = correlate_with_native_windows(&a, &candidates, &windows, 4.0);
+            assert!(
+                matches!(result, BindingOutcome::Bound { candidate, quality: BindingQuality::Exact }
+                if candidate.cdp_window_id == Some(1) && candidate.cdp_target_id == "a-selected")
+            );
+        }
+    }
+
+    #[test]
+    fn peer_proof_requires_complete_current_owned_geometry() {
+        let (a, windows, candidates) = shared_bounds_fixture();
+        let assert_ambiguous = |windows: &[NativeWindowInfo]| {
+            assert_eq!(
+                correlate_with_native_windows(&a, &candidates, windows, 4.0),
+                BindingOutcome::Ambiguous(2)
+            );
+        };
+        assert_ambiguous(&windows[..1]);
+        for mutate in [0, 1, 2, 3, 4, 5] {
+            let mut invalid = windows.clone();
+            match mutate {
+                0 => invalid[1].ownership.owner_pid = 99,
+                1 => invalid[1].pid = 99,
+                2 => invalid[1].geometry_exact = false,
+                3 => invalid[0].title = "changed while enumerating".into(),
+                4 => invalid[1].window_id = a.window_id,
+                _ => invalid[1].bounds = OTHER,
+            }
+            assert_ambiguous(&invalid);
+        }
+    }
+
+    #[test]
+    fn peer_proof_does_not_change_an_existing_exact_binding() {
+        let a = native("Page X - Chrome", B);
+        let candidates = vec![cand("a-selected", "Page X", B)];
+        assert_eq!(
+            correlate_with_native_windows(&a, &candidates, &[], 4.0),
+            correlate(&a, &candidates, 4.0)
+        );
+    }
+
+    #[test]
+    fn requested_window_can_be_forced_while_peers_remain_ambiguous() {
+        let (a, mut windows, mut candidates) = shared_bounds_fixture();
+        let mut third = windows[1].clone();
+        third.window_id = 9;
+        windows.push(third);
+        let mut third_tab = cand("third", "Other page", B);
+        third_tab.cdp_window_id = Some(3);
+        candidates.push(third_tab);
+        assert!(
+            matches!(correlate_with_native_windows(&a, &candidates, &windows, 4.0),
+            BindingOutcome::Bound { candidate, quality: BindingQuality::Exact } if candidate.cdp_window_id == Some(1))
+        );
+    }
+
+    #[test]
+    fn matching_agrees_with_every_three_by_three_assignment() {
+        let permutations = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for bits in 0..512 {
+            let edges = (0..3)
+                .map(|left| {
+                    (0..3)
+                        .filter(|right| bits & (1 << (left * 3 + right)) != 0)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            for excluded in [None, Some((0, 0)), Some((0, 1)), Some((0, 2))] {
+                let expected = permutations.iter().any(|assignment| {
+                    (0..3).all(|left| {
+                        edges[left].contains(&assignment[left])
+                            && excluded != Some((left, assignment[left]))
+                    })
+                });
+                assert_eq!(
+                    window_matching(&edges, excluded).is_some(),
+                    expected,
+                    "bits={bits}, excluded={excluded:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn peer_proof_refuses_missing_or_inconsistent_cdp_geometry() {
+        let (a, windows, candidates) = shared_bounds_fixture();
+        for bounds in [None, Some(OTHER)] {
+            let mut inconsistent = candidates.clone();
+            inconsistent[2].bounds = bounds;
+            assert_eq!(
+                correlate_with_native_windows(&a, &inconsistent, &windows, 4.0),
+                correlate(&a, &inconsistent, 4.0)
+            );
+        }
+    }
+
+    #[test]
+    fn correlation_loss_names_a_stage_manager_thumbnail() {
+        // Stage Manager shrinks the native window into its strip while the
+        // browser keeps reporting its full frame (trycua/cua#8714).
+        let thumb = native("Docs - Chrome", Rect::new(-262.0, 300.0, 190.0, 157.0));
+        let full = Rect::new(0.0, 25.0, 1200.0, 800.0);
+        let candidates = [cand("A", "Docs", full)];
+        let loss = diagnose_correlation_loss(&thumb, Some(1), Some(full), &candidates, 4.0);
+        assert_eq!(loss.cause, LOSS_NATIVE_WINDOW_THUMBNAIL);
+        assert!(loss.hint.contains("Stage Manager"), "{}", loss.hint);
+        assert_eq!(
+            diagnose_unbound_window(&thumb, &candidates, 4.0).map(|loss| loss.cause),
+            Some(LOSS_NATIVE_WINDOW_THUMBNAIL)
+        );
+    }
+
+    #[test]
+    fn correlation_loss_names_a_frame_shared_with_another_window() {
+        let frame = Rect::new(0.0, 25.0, 1200.0, 800.0);
+        let window = native("Docs - Chrome", frame);
+        let mut other = cand("B", "Mail", frame);
+        other.cdp_window_id = Some(2);
+        let candidates = [
+            cand("A", "Docs", Rect::new(40.0, 65.0, 1200.0, 800.0)),
+            other,
+        ];
+        let loss = diagnose_correlation_loss(
+            &window,
+            Some(1),
+            Some(Rect::new(40.0, 65.0, 1200.0, 800.0)),
+            &candidates,
+            4.0,
+        );
+        assert_eq!(loss.cause, LOSS_FRAME_SHARED);
+    }
+
+    #[test]
+    fn correlation_loss_separates_a_moved_window_and_missing_evidence() {
+        let window = native("Docs - Chrome", Rect::new(100.0, 100.0, 1200.0, 800.0));
+        let bound = Rect::new(0.0, 25.0, 1200.0, 800.0);
+        let candidates = [cand("A", "Docs", bound)];
+        assert_eq!(
+            diagnose_correlation_loss(&window, Some(1), Some(bound), &candidates, 4.0).cause,
+            LOSS_FRAME_MOVED
+        );
+        // A moved full-size window is not a thumbnail.
+        assert_eq!(diagnose_unbound_window(&window, &candidates, 4.0), None);
+        assert_eq!(
+            diagnose_correlation_loss(&window, Some(1), None, &candidates, 4.0).cause,
+            LOSS_CDP_BOUNDS_UNAVAILABLE
+        );
+        let mut inexact = window.clone();
+        inexact.geometry_exact = false;
+        assert_eq!(
+            diagnose_correlation_loss(&inexact, Some(1), Some(bound), &candidates, 4.0).cause,
+            LOSS_NATIVE_GEOMETRY_INEXACT
+        );
+        assert_eq!(diagnose_unbound_window(&inexact, &candidates, 4.0), None);
+    }
+
+    #[test]
+    fn ambiguous_bind_names_a_shared_frame_only_when_frames_match() {
+        let frame = Rect::new(0.0, 25.0, 1200.0, 800.0);
+        let mut second = cand("B", "Docs", frame);
+        second.cdp_window_id = Some(2);
+        let shared = [cand("A", "Docs", frame), second.clone()];
+        let window = native("Docs - Chrome", frame);
+        assert_eq!(
+            diagnose_ambiguous_window(&window, &shared, 4.0).cause,
+            LOSS_FRAMES_SHARED
+        );
+        // A thumbnail whose title two windows hold is title-only ambiguity,
+        // not a shared frame (trycua/cua#8714).
+        let thumb = native("Docs - Chrome", Rect::new(-262.0, 300.0, 190.0, 157.0));
+        assert!(matches!(
+            correlate(&thumb, &shared, 4.0),
+            BindingOutcome::Ambiguous(2)
+        ));
+        assert_eq!(
+            diagnose_ambiguous_window(&thumb, &shared, 4.0).cause,
+            LOSS_NATIVE_WINDOW_THUMBNAIL
+        );
+        let mut moved = second;
+        moved.bounds = Some(Rect::new(300.0, 300.0, 900.0, 700.0));
+        let apart = [
+            cand("A", "Docs", Rect::new(500.0, 25.0, 1000.0, 800.0)),
+            moved,
+        ];
+        assert_eq!(
+            diagnose_ambiguous_window(&window, &apart, 4.0).cause,
+            LOSS_TITLES_AMBIGUOUS
+        );
     }
 }

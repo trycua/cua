@@ -6,9 +6,12 @@ name: "CD: Docs Pin Dispatch"
 # best-effort: repository_dispatch events can be dropped, so the cloud cron
 # still converges the pin if a notification is lost.
 #
-# The App token mirrors the identity cd-cua-driver-docs.yml already uses for
-# release-time repo writes; the same App installation covers trycua/cloud, and
-# the dispatch endpoint needs contents write on that repository.
+# The dispatch uses the release GitHub App (RELEASE_APP_ID /
+# RELEASE_APP_PRIVATE_KEY, as cd-cua-spaces.yml and cd-rust-cua-driver.yml use
+# it to dispatch on trycua/cloud), downscoped to contents write on
+# trycua/cloud. It used to use the Copybara App from AWS Secrets Manager; that
+# App lost its installation on 5 Nov 2026 (it lists no installations), so
+# every run failed with "Not Found" while minting the token.
 
 on:
   push:
@@ -19,7 +22,8 @@ on:
       - "docs/public/**"
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 
 # Collapse bursts of docs merges into the newest dispatch; the cloud updater
 # always resolves the latest docs commit itself, so older events are redundant.
@@ -31,14 +35,16 @@ jobs:
   dispatch:
     name: Notify trycua/cloud
     runs-on: ubuntu-latest
+    if: github.repository == 'trycua/cua'  # public repo only: needs its release secrets
+    timeout-minutes: 5
     steps:
-      - name: Generate GitHub App token
+      - name: Mint GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
+          owner: trycua
           repositories: cloud
           permission-contents: write
 

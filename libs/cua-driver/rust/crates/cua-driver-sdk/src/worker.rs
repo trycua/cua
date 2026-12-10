@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Private supervised-worker transport for the typed SDK.
 //!
 //! The worker owns one runtime in a directly spawned child process. Its only
@@ -9,12 +12,14 @@ use crate::{
     ConfiguredDriverOptions, DriverError, DriverMetadata, EmbeddedEnvironmentVariable,
     TrustedSessionOptions,
 };
+use cua_driver_core::process::ManagedChild;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const PRIVATE_WORKER_PROTOCOL_VERSION: u32 = 1;
@@ -110,7 +115,7 @@ pub(crate) struct ValidatedWorkerOptions {
 }
 
 struct WorkerProcess {
-    child: Child,
+    child: Arc<Mutex<ManagedChild>>,
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
     next_request_id: u64,
@@ -120,21 +125,109 @@ struct WorkerProcess {
 impl WorkerProcess {
     fn stop_and_reap(&mut self) {
         self.stdin.take();
-        match self.child.try_wait() {
+        let mut child = self.child.lock().unwrap();
+        match child.try_wait() {
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
         self.stopped = true;
     }
 }
 
+// Use an OS-thread deadline rather than the host runtime's optional time driver
+// or its potentially saturated blocking pool. The thread, not the caller's
+// future, owns the expiry path: once armed it gates transmission, aborts queued
+// shutdown work and schedules cleanup even if the caller stops waiting. Only
+// the caller that wins shutdown admission arms it, so a losing caller's earlier
+// deadline can never kill the worker during the winner's graceful budget. Only
+// the shutdown task's completion stands an armed watchdog down, so a graceful
+// shutdown does not retain a sleeping thread for its budget.
+// The queued task's abort handle and the expiry share one lock, so whichever of
+// registration and expiry comes second performs the abort.
+enum AbortSlot {
+    Pending,
+    Registered(tokio::task::AbortHandle),
+    Expired,
+}
+
+enum WatchdogSignal {
+    Arm,
+    StandDown,
+}
+
+struct ShutdownDeadline {
+    signal: std::sync::mpsc::Sender<WatchdogSignal>,
+    abort: Arc<Mutex<AbortSlot>>,
+    expired: tokio::sync::oneshot::Receiver<DriverError>,
+}
+
+impl ShutdownDeadline {
+    fn new(
+        client: &Arc<PrivateWorkerClient>,
+        deadline: Instant,
+        transmission: &Arc<AtomicU8>,
+    ) -> std::io::Result<Self> {
+        let (signal, signals) = std::sync::mpsc::channel();
+        let (notify, expired) = tokio::sync::oneshot::channel();
+        let abort = Arc::new(Mutex::new(AbortSlot::Pending));
+        let client = Arc::clone(client);
+        let transmission = Arc::clone(transmission);
+        let task = Arc::clone(&abort);
+        std::thread::Builder::new()
+            .name("cua-private-worker-deadline".into())
+            .spawn(move || {
+                // The caller arms or drops this sender synchronously right after
+                // spawning, so this wait is brief. Without admission, never kill.
+                if !matches!(signals.recv(), Ok(WatchdogSignal::Arm)) {
+                    return;
+                }
+                // A disconnect without a stand-down means the shutdown task was
+                // dropped unfinished, so expire now rather than at the deadline.
+                if matches!(
+                    signals.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Ok(WatchdogSignal::StandDown)
+                ) {
+                    return;
+                }
+                let started = transmission.swap(2, Ordering::AcqRel) == 1;
+                // Abort removes queued work; an already-running closure retains
+                // its Arc until it returns. Cleanup does not use Tokio's pool.
+                if let AbortSlot::Registered(task) = std::mem::replace(
+                    &mut *task
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    AbortSlot::Expired,
+                ) {
+                    task.abort();
+                }
+                let error = match client.schedule_cleanup() {
+                    Ok(()) => PrivateWorkerClient::shutdown_deadline_error(started),
+                    Err(error) => error,
+                };
+                let _ = notify.send(error);
+            })?;
+        Ok(Self {
+            signal,
+            abort,
+            expired,
+        })
+    }
+}
+
 pub(crate) struct PrivateWorkerClient {
     generation: String,
     process: Mutex<WorkerProcess>,
+    // Keep the exact owned Child accessible even while a request holds the pipe
+    // lock in a blocking write/read. No PID lookup or process-group signalling.
+    child: Arc<Mutex<ManagedChild>>,
+    shutdown_started: AtomicBool,
+    cleanup_started: AtomicBool,
     shutdown_timeout: Duration,
+    #[cfg(test)]
+    fail_cleanup_spawn: AtomicBool,
 }
 
 impl PrivateWorkerClient {
@@ -157,25 +250,34 @@ impl PrivateWorkerClient {
             command.env(variable.name, variable.value);
         }
 
-        let mut child = command.spawn().map_err(|error| DriverError::Worker {
-            reason: format!("spawn private worker {}: {error}", options.binary_path),
-        })?;
-        let stdin = child.stdin.take().ok_or_else(|| DriverError::Worker {
+        let mut child = ManagedChild::builder()
+            .reap_on_drop()
+            .spawn(&mut command)
+            .map_err(|error| DriverError::Worker {
+                reason: format!("spawn private worker {}: {error}", options.binary_path),
+            })?;
+        let stdin = child.take_stdin().ok_or_else(|| DriverError::Worker {
             reason: "private worker stdin was not piped".into(),
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| DriverError::Worker {
+        let stdout = child.take_stdout().ok_or_else(|| DriverError::Worker {
             reason: "private worker stdout was not piped".into(),
         })?;
+        let child = Arc::new(Mutex::new(child));
         let client = Arc::new(Self {
             generation,
             process: Mutex::new(WorkerProcess {
-                child,
+                child: Arc::clone(&child),
                 stdin: Some(stdin),
                 stdout: Some(BufReader::new(stdout)),
                 next_request_id: 1,
                 stopped: false,
             }),
+            child,
+            shutdown_started: AtomicBool::new(false),
+            cleanup_started: AtomicBool::new(false),
             shutdown_timeout: options.shutdown_timeout,
+            #[cfg(test)]
+            fail_cleanup_spawn: AtomicBool::new(false),
         });
 
         let host_bundle_id = options.host_bundle_id.clone();
@@ -209,11 +311,15 @@ impl PrivateWorkerClient {
     }
 
     pub(crate) fn is_available(&self) -> bool {
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return false;
+        }
         let mut process = self.process.lock().unwrap();
         if process.stopped {
             return false;
         }
-        match process.child.try_wait() {
+        let status = process.child.lock().unwrap().try_wait();
+        match status {
             Ok(None) => true,
             Ok(Some(_)) | Err(_) => {
                 process.stopped = true;
@@ -274,36 +380,214 @@ impl PrivateWorkerClient {
     }
 
     pub(crate) async fn shutdown(self: &Arc<Self>) -> Result<(), DriverError> {
-        let client = self.clone();
-        tokio::task::spawn_blocking(move || client.shutdown_sync())
-            .await
-            .map_err(|error| DriverError::Worker {
-                reason: format!("join private worker shutdown: {error}"),
-            })?
+        let deadline = Instant::now()
+            .checked_add(self.shutdown_timeout)
+            .ok_or_else(|| DriverError::Configuration {
+                reason: "private-worker shutdown timeout exceeds the platform clock range".into(),
+            })?;
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return Err(DriverError::Shutdown);
+        }
+        // 0 = not transmitted, 1 = transmission may have started, 2 = expired.
+        // The expiry gate also prevents a queued task from writing after timeout.
+        let transmission = Arc::new(AtomicU8::new(0));
+        // Allocate the fallible watchdog before retiring the client or submitting
+        // work. A thread-spawn failure leaves admission open for a later retry.
+        let ShutdownDeadline {
+            signal,
+            abort,
+            mut expired,
+        } = ShutdownDeadline::new(self, deadline, &transmission).map_err(|error| {
+            DriverError::Worker {
+                reason: format!("schedule private worker shutdown deadline: {error}"),
+            }
+        })?;
+        if self.shutdown_started.swap(true, Ordering::AcqRel) {
+            // Dropping the unarmed sender releases this watchdog without cleanup.
+            return Err(DriverError::Shutdown);
+        }
+        let _ = signal.send(WatchdogSignal::Arm);
+        let client = Arc::clone(self);
+        let progress = Arc::clone(&transmission);
+        // No await separates arming the watchdog from submitting this task, so
+        // dropping the caller's future afterwards only stops it waiting.
+        let mut task = tokio::task::spawn_blocking(move || {
+            let result = client.shutdown_sync_until(deadline, &progress);
+            let _ = signal.send(WatchdogSignal::StandDown);
+            result
+        });
+        {
+            let mut slot = abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*slot, AbortSlot::Expired) {
+                task.abort();
+            } else {
+                *slot = AbortSlot::Registered(task.abort_handle());
+            }
+        }
+        tokio::select! {
+            // Preserve timeout_at's preference for a completed task; the task
+            // itself only reports success after observing exit by the deadline.
+            biased;
+            result = &mut task => match result {
+                Ok(result) => result,
+                // The watchdog aborted queued work at expiry; report its outcome.
+                Err(error) if error.is_cancelled() => match expired.await {
+                    Ok(error) => Err(error),
+                    Err(_) => {
+                        self.schedule_cleanup()?;
+                        Err(Self::shutdown_deadline_error(
+                            transmission.load(Ordering::Acquire) == 1,
+                        ))
+                    }
+                },
+                Err(error) => {
+                    self.schedule_cleanup()?;
+                    Err(DriverError::Worker {
+                        reason: format!("join private worker shutdown: {error}"),
+                    })
+                }
+            },
+            Ok(error) = &mut expired => Err(error),
+        }
     }
 
-    fn shutdown_sync(&self) -> Result<(), DriverError> {
-        let response = self.request_sync("shutdown", None, None, None);
-        let mut process = self.process.lock().unwrap();
-        process.stdin.take();
-        let deadline = std::time::Instant::now() + self.shutdown_timeout;
+    fn shutdown_deadline_error(started: bool) -> DriverError {
+        DriverError::ActionInterrupted {
+            completion: if started {
+                ActionCompletion::Unknown
+            } else {
+                ActionCompletion::NotStarted
+            },
+            reason: if started {
+                "private worker shutdown exceeded its deadline; graceful exit was not observed"
+            } else {
+                "private worker shutdown deadline expired before transmission"
+            }
+            .into(),
+        }
+    }
+
+    fn lock_process_until(&self, deadline: Instant) -> Option<MutexGuard<'_, WorkerProcess>> {
         loop {
-            match process.child.try_wait() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match self.process.try_lock() {
+                Ok(process) => return Some(process),
+                Err(TryLockError::Poisoned(error)) => return Some(error.into_inner()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(
+                    Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                ),
+            }
+        }
+    }
+
+    fn schedule_cleanup(&self) -> Result<(), DriverError> {
+        if self.cleanup_started.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let child = Arc::clone(&self.child);
+        // The cleanup thread retains the Child through wait(), including when
+        // the caller's deadline expires or its last client reference is dropped.
+        // Never hold the request/pipe lock while waiting to acquire this owner.
+        if let Err(error) = self.spawn_cleanup_thread(move || {
+            let mut child = child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }) {
+            // Every caller has already retired admission, so no later shutdown
+            // retries this. Kill the child now rather than leaving it running
+            // until the last client reference drops; Drop still reaps it.
+            // Request I/O never holds this lock across a pipe read or write,
+            // so this cannot wait behind a blocked pipe.
+            {
+                let mut child = self
+                    .child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.kill();
+                    let _ = child.try_wait();
+                }
+            }
+            self.cleanup_started.store(false, Ordering::Release);
+            return Err(DriverError::Worker {
+                reason: format!(
+                    "schedule private worker cleanup: {error}; the worker was killed and is reaped when the client is dropped"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn spawn_cleanup_thread(&self, body: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_cleanup_spawn.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(
+                "injected cleanup-thread spawn failure",
+            ));
+        }
+        std::thread::Builder::new()
+            .name("cua-private-worker-cleanup".into())
+            .spawn(body)
+            .map(drop)
+    }
+
+    fn shutdown_sync_until(
+        &self,
+        deadline: Instant,
+        transmission: &AtomicU8,
+    ) -> Result<(), DriverError> {
+        let response = self.request_with_deadline(
+            ChannelRequest {
+                protocol_version: PRIVATE_WORKER_PROTOCOL_VERSION,
+                request_id: 0, // Assigned under the request lock below.
+                generation: self.generation.clone(),
+                operation: "shutdown".into(),
+                name: None,
+                arguments: None,
+                session_handle: None,
+            },
+            self.shutdown_timeout,
+            Some((deadline, transmission)),
+        );
+        if let Err(error) = response {
+            self.schedule_cleanup()?;
+            return Err(error);
+        }
+        let Some(mut process) = self.lock_process_until(deadline) else {
+            self.schedule_cleanup()?;
+            return Err(Self::shutdown_deadline_error(true));
+        };
+        process.stdin.take();
+        loop {
+            let status = self.child.lock().unwrap().try_wait();
+            if Instant::now() >= deadline || self.cleanup_started.load(Ordering::Acquire) {
+                self.schedule_cleanup()?;
+                return Err(Self::shutdown_deadline_error(true));
+            }
+            match status {
                 Ok(Some(_)) => {
                     process.stopped = true;
-                    return response.map(|_| ());
+                    return Ok(());
                 }
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    drop(process);
-                    std::thread::sleep(Duration::from_millis(20));
-                    process = self.process.lock().unwrap();
-                }
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(
+                    Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                ),
                 Ok(None) => {
-                    process.stop_and_reap();
-                    return response.map(|_| ());
+                    self.schedule_cleanup()?;
+                    return Err(Self::shutdown_deadline_error(true));
                 }
                 Err(error) => {
-                    process.stopped = true;
+                    self.schedule_cleanup()?;
                     return Err(DriverError::Worker {
                         reason: format!("wait for private worker: {error}"),
                     });
@@ -337,6 +621,9 @@ impl PrivateWorkerClient {
         arguments: Option<Value>,
         session_handle: Option<String>,
     ) -> Result<Value, DriverError> {
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return Err(DriverError::Shutdown);
+        }
         let request_id = {
             let mut process = self.process.lock().unwrap();
             let request_id = process.next_request_id;
@@ -362,11 +649,40 @@ impl PrivateWorkerClient {
         request: ChannelRequest,
         timeout: Duration,
     ) -> Result<Value, DriverError> {
-        let mut process = self.process.lock().unwrap();
+        self.request_with_deadline(request, timeout, None)
+    }
+
+    fn request_with_deadline(
+        &self,
+        mut request: ChannelRequest,
+        timeout: Duration,
+        shutdown: Option<(Instant, &AtomicU8)>,
+    ) -> Result<Value, DriverError> {
+        let mut process = if let Some((deadline, _)) = shutdown {
+            self.lock_process_until(deadline)
+                .ok_or_else(|| Self::shutdown_deadline_error(false))?
+        } else {
+            self.process.lock().unwrap()
+        };
+        if shutdown.is_none() && self.shutdown_started.load(Ordering::Acquire) {
+            return Err(DriverError::Shutdown);
+        }
+        if shutdown.is_some() {
+            request.request_id = process.next_request_id;
+            process.next_request_id = process.next_request_id.saturating_add(1);
+        }
         if process.stopped {
             return Err(DriverError::Shutdown);
         }
-        if process.child.try_wait().ok().flatten().is_some() {
+        if process
+            .child
+            .lock()
+            .unwrap()
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some()
+        {
             process.stopped = true;
             return Err(DriverError::ActionInterrupted {
                 completion: ActionCompletion::NotStarted,
@@ -378,6 +694,15 @@ impl PrivateWorkerClient {
             reason: format!("serialize private worker request: {error}"),
         })?;
         let stdin = process.stdin.as_mut().ok_or(DriverError::Shutdown)?;
+        if let Some((deadline, transmission)) = shutdown {
+            if Instant::now() >= deadline
+                || transmission
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                return Err(Self::shutdown_deadline_error(false));
+            }
+        }
         if let Err(error) = stdin
             .write_all(line.as_bytes())
             .and_then(|()| stdin.write_all(b"\n"))
@@ -396,15 +721,25 @@ impl PrivateWorkerClient {
             reason: "private worker response reader is unavailable".into(),
         })?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             let mut stdout = stdout;
             let mut line = String::new();
             let result = stdout.read_line(&mut line);
             let _ = tx.send((stdout, result, line));
         });
-        let (stdout, read, response_line) = match rx.recv_timeout(timeout) {
+        let remaining = shutdown.map_or(timeout, |(deadline, _)| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let (stdout, read, response_line) = match rx.recv_timeout(remaining) {
             Ok(response) => response,
             Err(_) => {
+                if shutdown.is_some() {
+                    self.schedule_cleanup()?;
+                    // Retain this running shutdown task and its client until
+                    // the blocking reader releases its pipe after termination.
+                    let _ = reader.join();
+                    return Err(Self::shutdown_deadline_error(true));
+                }
                 process.stop_and_reap();
                 return Err(DriverError::ActionInterrupted {
                     completion: ActionCompletion::Unknown,
@@ -544,6 +879,9 @@ pub(crate) fn validate_worker_options(
         inherit_stderr,
     })
 }
+
+#[cfg(test)]
+mod shutdown_tests;
 
 #[cfg(test)]
 mod tests {

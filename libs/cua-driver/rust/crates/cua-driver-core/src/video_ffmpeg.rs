@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! ffmpeg-subprocess video backend (Windows + Linux).
 //!
 //! macOS uses native ScreenCaptureKit in `platform_macos::video_sckit`
@@ -12,12 +15,17 @@
 //! Encoder is `libx264 -preset ultrafast -pix_fmt yuv420p` everywhere.
 //! Lifecycle: spawn → caller stays alive → send `q\n` on stdin for a
 //! clean shutdown that finalizes the moov atom (force-kill on stall).
+//!
+//! The encoder is spawned with `kill_with_owner`, because the `ffmpeg` on
+//! PATH is often a package-manager shim (Chocolatey) whose real encoder is a
+//! child process. Killing only the shim leaves that encoder running.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::process::ManagedChild;
 use crate::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
 
 pub struct FfmpegVideoBackendFactory;
@@ -28,8 +36,15 @@ impl VideoBackendFactory for FfmpegVideoBackendFactory {
     }
 }
 
+/// How long a clean shutdown may take after `q`. ffmpeg reads stdin between
+/// frames, so a stalled desktop grab (gdigrab can block for seconds while the
+/// desktop changes) delays the read; a three-second deadline killed encoders
+/// that went on to finalize (#3713). Stays well under callers' tool-call
+/// timeouts.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct FfmpegVideoBackend {
-    child: Child,
+    child: ManagedChild,
     output_path: PathBuf,
     started_at: Instant,
     /// Drains ffmpeg's stderr so its pipe doesn't fill up and block the
@@ -85,11 +100,13 @@ impl FfmpegVideoBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
+        let mut child = ManagedChild::builder()
+            .kill_with_owner()
+            .reap_on_drop()
+            .spawn(&mut cmd)
             .map_err(|e| anyhow::anyhow!("Failed to spawn ffmpeg ({}): {e}", ffmpeg.display()))?;
 
-        let stderr_thread = child.stderr.take().map(|mut stderr| {
+        let stderr_thread = child.take_stderr().map(|mut stderr| {
             std::thread::spawn(move || -> Vec<u8> {
                 use std::io::Read;
                 let mut buf = Vec::with_capacity(4096);
@@ -138,51 +155,46 @@ impl FfmpegVideoBackend {
 impl VideoBackend for FfmpegVideoBackend {
     fn stop(mut self: Box<Self>) -> anyhow::Result<VideoMetadata> {
         let elapsed = self.started_at.elapsed();
-        let finalized;
-
-        if let Some(mut stdin) = self.child.stdin.take() {
+        if let Some(mut stdin) = self.child.take_stdin() {
             let _ = stdin.write_all(b"q\n");
             let _ = stdin.flush();
         }
 
-        let deadline = Instant::now() + Duration::from_millis(3000);
-        loop {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let result = loop {
             match self.child.try_wait()? {
+                Some(status) if status.success() => break Ok(()),
                 Some(status) => {
-                    finalized = status.success();
-                    break;
+                    let cause = status
+                        .code()
+                        .map_or_else(|| status.to_string(), |code| format!("code {code}"));
+                    break Err(anyhow::anyhow!("ffmpeg exited with {cause}"));
                 }
-                None => {
-                    if Instant::now() > deadline {
-                        // Polite shutdown stalled — force kill. mp4 will lack
-                        // a moov atom and won't be playable; `finalized:
-                        // false` tells the caller.
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
-                        finalized = false;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(80));
+                None if Instant::now() > deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break Err(anyhow::anyhow!(
+                        "ffmpeg shutdown timed out after {} ms",
+                        SHUTDOWN_TIMEOUT.as_millis()
+                    ));
                 }
+                None => std::thread::sleep(Duration::from_millis(80)),
+            }
+        };
+        if let Some(handle) = self.stderr_thread.take() {
+            let stderr = handle.join().unwrap_or_default();
+            if let Err(error) = &result {
+                tracing::warn!(target: "recording",
+                    %error,
+                    stderr_tail = %String::from_utf8_lossy(&stderr),
+                    "ffmpeg shutdown failed");
             }
         }
-
-        if !finalized {
-            if let Some(handle) = self.stderr_thread.take() {
-                if let Ok(buf) = handle.join() {
-                    let tail = String::from_utf8_lossy(&buf);
-                    tracing::warn!(target: "recording",
-                        "ffmpeg did not finalize cleanly. Last stderr tail:\n{tail}");
-                }
-            }
-        } else if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
-
+        result?;
         Ok(VideoMetadata {
             path: self.output_path,
             duration_ms: elapsed.as_millis() as u64,
-            finalized,
+            finalized: true,
         })
     }
 }
@@ -212,7 +224,9 @@ pub fn find_ffprobe() -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn find_ffmpeg() -> Option<PathBuf> {
+/// Locate `ffmpeg`, preferring PATH and falling back to the winget install
+/// location on Windows. Shared by every subprocess-encoding video backend.
+pub fn find_ffmpeg() -> Option<PathBuf> {
     if Command::new("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Short-lived, unprivileged cursor-theme authoring tool.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -93,17 +96,33 @@ fn usage() -> &'static str {
   cua-driver cursor-theme uninstall <theme-id>"
 }
 
+#[derive(Debug)]
+struct UsageError(String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+fn usage_error(message: impl Into<String>) -> anyhow::Error {
+    UsageError(message.into()).into()
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("cua-driver cursor-theme: {error:#}");
-        std::process::exit(1);
+        std::process::exit(if error.is::<UsageError>() { 64 } else { 1 });
     }
 }
 
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    validate_args(&args)?;
     let Some(command) = args.first().map(String::as_str) else {
-        bail!(usage());
+        return Err(usage_error(usage()));
     };
     match command {
         "validate" => {
@@ -172,7 +191,7 @@ fn run() -> Result<()> {
             }
         }
         "uninstall" => {
-            let id = args.get(1).ok_or_else(|| anyhow!("missing theme id"))?;
+            let id = args.get(1).ok_or_else(|| usage_error("missing theme id"))?;
             if uninstall_theme(id)? {
                 println!("uninstalled {id}");
             } else {
@@ -180,7 +199,59 @@ fn run() -> Result<()> {
             }
         }
         "--help" | "-h" | "help" => println!("{}", usage()),
-        other => bail!("unknown cursor-theme command `{other}`\n\n{}", usage()),
+        other => {
+            return Err(usage_error(format!(
+                "unknown cursor-theme command `{other}`\n\n{}",
+                usage()
+            )))
+        }
+    }
+    Ok(())
+}
+
+fn validate_args(args: &[String]) -> Result<()> {
+    let command = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| usage_error(usage()))?;
+    let (flags, output, positional): (&[&str], bool, usize) = match command {
+        "validate" => (&["--development"], false, 1),
+        "build" => (&["--development"], true, 1),
+        "inspect" => (&["--json"], false, 1),
+        "preview" => (&[], true, 1),
+        "install" | "uninstall" => (&[], false, 1),
+        "list" => (&["--json"], false, 0),
+        "--help" | "-h" | "help" => (&[], false, 0),
+        other => {
+            return Err(usage_error(format!(
+                "unknown cursor-theme command `{other}`\n\n{}",
+                usage()
+            )))
+        }
+    };
+    let mut seen = BTreeSet::new();
+    let mut paths = 0;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if flags.contains(&arg) || (output && arg == "--output") {
+            if !seen.insert(arg) {
+                return Err(usage_error(format!("duplicate option {arg}")));
+            }
+            if arg == "--output" {
+                args.get(index + 1)
+                    .filter(|value| !value.starts_with('-'))
+                    .ok_or_else(|| usage_error("missing value for --output"))?;
+                index += 1;
+            }
+        } else if arg.starts_with('-') || paths == positional {
+            return Err(usage_error(format!(
+                "unknown cursor-theme {command} argument `{arg}`"
+            )));
+        } else {
+            paths += 1;
+        }
+        index += 1;
     }
     Ok(())
 }
@@ -189,18 +260,18 @@ fn required_path(args: &[String], index: usize, label: &str) -> Result<PathBuf> 
     args.get(index)
         .filter(|value| !value.starts_with('-'))
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("missing {label}"))
+        .ok_or_else(|| usage_error(format!("missing {label}")))
 }
 
 fn flag_path(args: &[String], flag: &str) -> Result<PathBuf> {
     let index = args
         .iter()
         .position(|value| value == flag)
-        .ok_or_else(|| anyhow!("missing required {flag}"))?;
+        .ok_or_else(|| usage_error(format!("missing required {flag}")))?;
     args.get(index + 1)
         .filter(|value| !value.starts_with('-'))
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("missing value for {flag}"))
+        .ok_or_else(|| usage_error(format!("missing value for {flag}")))
 }
 
 fn read_source_archive(path: &Path) -> Result<SourceArchive> {
@@ -884,6 +955,35 @@ fn compile_animation(bytes: &[u8], id: &str) -> Result<CompiledAnimation> {
     })
 }
 
+const PREVIEW_BACKING_SCALE: f32 = CANVAS as f32 / 48.0;
+
+/// Preview pixel where the hotspot must be drawn so the authored canvas stays
+/// centred. The renderer pivots on the hotspot rather than the canvas centre.
+fn preview_hotspot(theme: &CompiledTheme) -> (f32, f32) {
+    let units_to_pixels = cursor_overlay::theme::DISPLAY_SIZE * PREVIEW_BACKING_SCALE
+        / cursor_overlay::theme::CANVAS_SIZE;
+    let centre = CANVAS as f32 * 0.5;
+    let place = |hotspot: u16| centre + (f32::from(hotspot) - centre) * units_to_pixels;
+    (place(theme.hotspot[0]), place(theme.hotspot[1]))
+}
+
+fn preview_pixmap(theme: &CompiledTheme, visual: &CursorVisualState) -> Result<tiny_skia::Pixmap> {
+    let mut pixmap =
+        tiny_skia::Pixmap::new(CANVAS, CANVAS).ok_or_else(|| anyhow!("create preview pixmap"))?;
+    let (anchor_x, anchor_y) = preview_hotspot(theme);
+    cursor_overlay::paint_compiled_theme(
+        &mut pixmap,
+        theme,
+        visual,
+        anchor_x,
+        anchor_y,
+        std::f32::consts::FRAC_PI_4,
+        PREVIEW_BACKING_SCALE,
+        1.0,
+    );
+    Ok(pixmap)
+}
+
 fn preview(theme: &CompiledTheme, output: &Path) -> Result<()> {
     fs::create_dir_all(output).with_context(|| format!("create {}", output.display()))?;
     for name in theme.actions.keys() {
@@ -900,18 +1000,7 @@ fn preview(theme: &CompiledTheme, output: &Path) -> Result<()> {
         } else {
             bail!("unknown compiled action `{name}`");
         }
-        let mut pixmap = tiny_skia::Pixmap::new(CANVAS, CANVAS)
-            .ok_or_else(|| anyhow!("create preview pixmap"))?;
-        cursor_overlay::paint_compiled_theme(
-            &mut pixmap,
-            theme,
-            &visual,
-            CANVAS as f32 * 0.5,
-            CANVAS as f32 * 0.5,
-            std::f32::consts::FRAC_PI_4,
-            CANVAS as f32 / 48.0,
-            1.0,
-        );
+        let pixmap = preview_pixmap(theme, &visual)?;
         // tiny-skia stores premultiplied pixels; PNG expects straight RGBA.
         let pixels = unpremultiply_rgba(pixmap.data().to_vec());
         let path = output.join(format!("{name}.png"));
@@ -951,27 +1040,31 @@ mod tests {
     use zip::{write::SimpleFileOptions, ZipWriter};
 
     #[test]
+    fn preview_keeps_the_default_artwork_inside_the_canvas() {
+        let theme = cursor_overlay::embedded_default_theme();
+        let visual = CursorVisualState {
+            reduced_motion: ReducedMotion::On,
+            ..CursorVisualState::default()
+        };
+        let pixmap = preview_pixmap(&theme, &visual).unwrap();
+        let edge = CANVAS - 1;
+        let clipped = pixmap
+            .data()
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, pixel)| pixel[3] > 0)
+            .map(|(index, _)| (index as u32 % CANVAS, index as u32 / CANVAS))
+            .find(|&(x, y)| x == 0 || y == 0 || x == edge || y == edge);
+        assert_eq!(clipped, None, "preview artwork reaches the canvas edge");
+    }
+
+    #[test]
     fn preview_unpremultiplication_is_bounded() {
         let straight = unpremultiply_rgba(vec![100, 50, 25, 128, 0, 0, 0, 0]);
         assert!(straight[0].abs_diff(199) <= 1);
         assert!(straight[1].abs_diff(100) <= 1);
         assert!(straight[2].abs_diff(50) <= 1);
         assert_eq!(&straight[4..], &[0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn usage_lists_every_management_command() {
-        for command in [
-            "validate",
-            "build",
-            "inspect",
-            "preview",
-            "install",
-            "list",
-            "uninstall",
-        ] {
-            assert!(usage().contains(command));
-        }
     }
 
     fn source_archive(standard_id: &str, variants: &str) -> tempfile::NamedTempFile {

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! `cua-driver doctor` — environment + install diagnostic probes.
 //!
 //! The doctor subcommand runs a battery of platform-aware probes and emits
@@ -23,6 +26,8 @@
 //!   script), plus a hint to run `cua-driver diagnose` for a full
 //!   TCC / cdhash / install layout dump.
 
+use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 /// Probe outcome.
@@ -152,6 +157,9 @@ impl Report {
         serde_json::json!({
             "ok": !self.has_errors(),
             "probes": probes,
+            // The running binary's identity (source revision, sha256 of the
+            // executable): what `cua doctor --expect cua-driver=...` checks.
+            "build": cua_driver_core::build_info::current(),
         })
     }
 }
@@ -163,7 +171,20 @@ impl Report {
 fn probe_version() -> Probe {
     let version = env!("CARGO_PKG_VERSION");
     let target = build_target_triple();
-    Probe::ok("binary", format!("cua-driver {version} ({target})"))
+    let build = cua_driver_core::build_info::current();
+    let git = if build.git_sha.is_empty() {
+        "unknown".to_owned()
+    } else {
+        build.git_sha.chars().take(12).collect()
+    };
+    Probe::ok("binary", format!("cua-driver {version} ({target})")).with_detail(format!(
+        "git: {git}\nsha256: {}",
+        if build.exe_sha256.is_empty() {
+            "unreadable"
+        } else {
+            &build.exe_sha256
+        }
+    ))
 }
 
 /// Build-time target triple. We don't have a `built` crate dependency, so
@@ -194,24 +215,29 @@ fn probe_install_layout() -> Probe {
     }
 }
 
-/// Probe: package-home directory (`~/.cua-driver`) — counts cached
-/// release dirs so the user can sanity-check
-/// `CUA_DRIVER_RS_KEEP_VERSIONS` is doing the right thing. Renamed from
-/// `.cua-driver-rs/` in v0.2.16 to match the install-path rename (PR #1644).
-fn probe_home_dir() -> Probe {
-    let home = match home_dir() {
-        Some(h) => h,
-        None => return Probe::warn("home dir", "neither HOME nor USERPROFILE set"),
+/// Probe: the package home (`~/.cua-driver`, or `CUA_DRIVER_RS_HOME` as the
+/// installers honor it) — counts cached release dirs so the user can
+/// sanity-check `CUA_DRIVER_RS_KEEP_VERSIONS` is doing the right thing, and
+/// names where `config.json` lives when that is somewhere else.
+fn probe_home_dir(cua_home: Option<&Path>, config_home: Option<&Path>) -> Probe {
+    let Some(cua_home) = cua_home else {
+        return Probe::warn("home dir", "neither HOME nor USERPROFILE set");
     };
-    let cua_home = home.join(crate::bundle::user_home_subdirectory());
+    let with_config = |probe: Probe| match config_home {
+        Some(config_home) if config_home != cua_home => probe.with_detail(format!(
+            "config.json: {}",
+            config_home.join("config.json").display()
+        )),
+        _ => probe,
+    };
     if !cua_home.exists() {
-        return Probe::warn(
+        return with_config(Probe::warn(
             "home dir",
             format!(
                 "{} does not exist yet (created on first run)",
                 cua_home.display()
             ),
-        );
+        ));
     }
     let releases = cua_home.join("packages").join("releases");
     // Only count subdirectories — bare files inside `releases/` (stray
@@ -225,19 +251,18 @@ fn probe_home_dir() -> Probe {
                 .count()
         })
         .unwrap_or(0);
-    Probe::ok(
+    with_config(Probe::ok(
         "home dir",
         format!(
             "{} ({release_count} release dir{} cached)",
             cua_home.display(),
             if release_count == 1 { "" } else { "s" },
         ),
-    )
+    ))
 }
 
 /// Probe the same effective persisted/environment state as `telemetry status`.
-fn probe_telemetry() -> Probe {
-    let status = crate::telemetry::status();
+fn probe_telemetry(status: &crate::telemetry::TelemetryStatus) -> Probe {
     if status.enabled {
         let identity = if status.installation_id_present {
             "install-id present"
@@ -254,13 +279,6 @@ fn probe_telemetry() -> Probe {
             format!("disabled via {} (installation ID retained)", status.source),
         )
     }
-}
-
-/// `$HOME` on Unix, `%USERPROFILE%` on Windows.
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
 }
 
 // ── Platform-specific probe entry-points ──────────────────────────────────
@@ -281,7 +299,7 @@ fn append_platform_probes(report: &mut Report) {
             report.push(
                 Probe::warn(
                     "interactive session",
-                    "running in Session 0 (services); window-driving tools (list_windows, click, type_text, screenshot, get_window_state) will return empty results — these APIs need an attached interactive desktop.",
+                    "running in Session 0 (services); window-driving tools (list_windows, click, type_text, get_window_state, get_desktop_state) will return empty results — these APIs need an attached interactive desktop.",
                 )
                 .with_detail(
                     "re-run cua-driver from an interactive logon (RDP, console, or a scheduled task in the user's session) for the GUI tools to function.",
@@ -340,16 +358,7 @@ fn append_platform_probes(report: &mut Report) {
     };
 
     // COM / UI Automation availability.
-    match diag::ui_automation_available() {
-        Ok(()) => report.push(Probe::ok(
-            "UI Automation",
-            "CoCreateInstance(CUIAutomation) succeeded",
-        )),
-        Err(e) => report.push(Probe::err(
-            "UI Automation",
-            format!("CoCreateInstance(CUIAutomation) failed: {e}"),
-        )),
-    }
+    report.push(ui_automation_probe());
 
     // EnumWindows count — cross-check the session probe. When Session 0
     // is in play, this almost always reports zero visible windows, which
@@ -367,6 +376,31 @@ fn append_platform_probes(report: &mut Report) {
         probe
     };
     report.push(probe);
+}
+
+#[cfg(target_os = "windows")]
+fn ui_automation_probe() -> Probe {
+    use platform_windows::diagnostics as diag;
+
+    match diag::ui_automation_available() {
+        Ok(()) => ui_automation_probe_from(Ok(()), false),
+        Err(e) => {
+            let degraded = diag::is_degraded_ui_automation_error(&e);
+            ui_automation_probe_from(Err(e), degraded)
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn ui_automation_probe_from(result: Result<(), String>, degraded: bool) -> Probe {
+    match result {
+        Ok(()) => Probe::ok("UI Automation", "CoCreateInstance(CUIAutomation) succeeded"),
+        Err(e) if degraded => Probe::warn("UI Automation", e),
+        Err(e) => Probe::err(
+            "UI Automation",
+            format!("CoCreateInstance(CUIAutomation) failed: {e}"),
+        ),
+    }
 }
 
 /// Run `gdbus introspect` against the AT-SPI accessibility bus and report
@@ -458,7 +492,7 @@ fn append_platform_probes(report: &mut Report) {
                 format!("Wayland only (WAYLAND_DISPLAY={w}, DISPLAY unset)"),
             )
             .with_detail(
-                "X11 tools (list_windows, screenshot) need XWayland — start your session with XWayland enabled.",
+                "X11 window discovery and capture (list_windows, get_window_state) need XWayland — start your session with XWayland enabled.",
             ),
         ),
         (Some(d), Some(w)) => report.push(Probe::ok(
@@ -526,14 +560,28 @@ fn append_platform_probes(report: &mut Report) {
     // existing users on stale installs still get the cleanup, but the
     // output is now structured.
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let legacy_plist = format!("{home}/Library/LaunchAgents/com.trycua.cua_driver_updater.plist");
-    let legacy_script = "/usr/local/bin/cua-driver-update";
+    let legacy_plist = PathBuf::from(format!(
+        "{home}/Library/LaunchAgents/com.trycua.cua_driver_updater.plist"
+    ));
+    append_legacy_cleanup_probes(
+        report,
+        &legacy_plist,
+        Path::new("/usr/local/bin/cua-driver-update"),
+    );
+}
+
+/// Remove a stale legacy updater LaunchAgent and script, reporting each.
+#[cfg(target_os = "macos")]
+fn append_legacy_cleanup_probes(report: &mut Report, legacy_plist: &Path, legacy_script: &Path) {
+    let legacy_plist_text = legacy_plist.display().to_string();
+    let legacy_plist = legacy_plist_text.as_str();
+    let legacy_script_text = legacy_script.display().to_string();
 
     if std::path::Path::new(&legacy_plist).exists() {
         let _ = std::process::Command::new("launchctl")
-            .args(["unload", &legacy_plist])
+            .args(["unload", legacy_plist])
             .status();
-        match std::fs::remove_file(&legacy_plist) {
+        match std::fs::remove_file(legacy_plist) {
             Ok(()) => report.push(Probe::ok(
                 "legacy LaunchAgent",
                 format!("removed stale {legacy_plist}"),
@@ -547,6 +595,7 @@ fn append_platform_probes(report: &mut Report) {
         report.push(Probe::ok("legacy LaunchAgent", "not present"));
     }
 
+    let legacy_script = legacy_script_text.as_str();
     if std::path::Path::new(legacy_script).exists() {
         match std::fs::remove_file(legacy_script) {
             Ok(()) => report.push(Probe::ok(
@@ -583,14 +632,83 @@ fn append_platform_probes(report: &mut Report) {
 
 // ── Public entry point ────────────────────────────────────────────────────
 
-/// Run every probe and return the aggregated report.
-pub fn run() -> Report {
+/// Run every probe and return the aggregated report. `fix` also repairs what
+/// can be repaired safely: on macOS it makes LaunchServices forget every other
+/// copy of the app (no files are deleted).
+pub fn run(fix: bool) -> Report {
+    let paths = crate::bundle::app_paths();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut report = assemble(
+        paths.package_home.as_deref(),
+        paths.home.as_deref(),
+        &crate::telemetry::status(),
+        append_platform_probes,
+    );
+    #[cfg(target_os = "macos")]
+    append_install_hygiene_probes(&mut report, fix);
+    #[cfg(not(target_os = "macos"))]
+    let _ = fix;
+    report
+}
+
+/// macOS: other copies of the app that macOS can launch instead of the
+/// installed one, and permission rows tied to another path or version.
+#[cfg(target_os = "macos")]
+fn append_install_hygiene_probes(report: &mut Report, fix: bool) {
+    use crate::duplicate_copies as copies;
+
+    let active = PathBuf::from(crate::bundle::app_bundle_path());
+    let bundle_id = crate::bundle::bundle_id();
+    let (registered, indexed_only): (Vec<_>, Vec<_>) =
+        copies::discover(&active, bundle_id, &copies::run_program)
+            .into_iter()
+            .partition(|copy| copy.registered);
+    let fixed = if fix && !registered.is_empty() {
+        let outcomes = copies::unregister(&registered, &copies::run_program);
+        // What LaunchServices still has registered after the fix.
+        let remaining: Vec<_> = copies::discover(&active, bundle_id, &copies::run_program)
+            .into_iter()
+            .filter(|copy| copy.registered)
+            .collect();
+        Some((outcomes, remaining))
+    } else {
+        None
+    };
+    report.push(copies::duplicate_probe(
+        &active,
+        crate::bundle::app_name(),
+        &registered,
+        &indexed_only,
+        fixed
+            .as_ref()
+            .map(|(outcomes, remaining)| (outcomes.as_slice(), remaining.as_slice())),
+    ));
+
+    let executable = active
+        .join("Contents/MacOS")
+        .join(crate::bundle::cli_name());
+    let rows = crate::bundle::app_paths()
+        .user_home
+        .ok_or_else(|| "HOME is not set".to_owned())
+        .and_then(|home| copies::read_tcc_rows(&home, &copies::run_program));
+    report.push(copies::permission_row_probe(&executable, rows, |bundle| {
+        copies::bundle_version_of(bundle, &copies::run_program)
+    }));
+}
+
+/// The cross-platform probes over explicit host inputs, then `platform`'s.
+fn assemble(
+    cua_home: Option<&Path>,
+    config_home: Option<&Path>,
+    telemetry: &crate::telemetry::TelemetryStatus,
+    platform: impl FnOnce(&mut Report),
+) -> Report {
     let mut report = Report::default();
     report.push(probe_version());
     report.push(probe_install_layout());
-    report.push(probe_home_dir());
-    report.push(probe_telemetry());
-    append_platform_probes(&mut report);
+    report.push(probe_home_dir(cua_home, config_home));
+    report.push(probe_telemetry(telemetry));
+    platform(&mut report);
     report
 }
 
@@ -656,24 +774,126 @@ mod tests {
         child.wait().unwrap();
     }
 
+    fn telemetry_status() -> crate::telemetry::TelemetryStatus {
+        crate::telemetry::TelemetryStatus {
+            enabled: false,
+            source: "test",
+            installation_id_present: false,
+            installation_id: None,
+            registration_recorded: false,
+            current_release_recorded: false,
+        }
+    }
+
+    // Every probe runs over explicit inputs: a test must never read the real
+    // home, run the telemetry home migration, or remove a real LaunchAgent.
     #[test]
     fn cross_platform_probes_always_emit_something() {
         // Smoke test: run the cross-platform probes and confirm they all
         // produced a probe (no silent dropouts).
+        let home = tempfile::tempdir().unwrap();
         let v = probe_version();
         assert_eq!(v.label, "binary");
         let i = probe_install_layout();
         assert_eq!(i.label, "install dir");
-        let h = probe_home_dir();
+        let h = probe_home_dir(Some(home.path()), Some(home.path()));
         assert_eq!(h.label, "home dir");
-        let t = probe_telemetry();
+        assert_eq!(probe_home_dir(None, None).status, Status::Warn);
+        let t = probe_telemetry(&telemetry_status());
         assert_eq!(t.label, "telemetry");
     }
 
     #[test]
+    fn home_dir_probe_reports_the_package_home_and_where_config_lives() {
+        let package_home = tempfile::tempdir().unwrap();
+        let config_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(package_home.path().join("packages/releases/1.0.0")).unwrap();
+
+        let split = probe_home_dir(Some(package_home.path()), Some(config_home.path()));
+        assert_eq!(split.status, Status::Ok);
+        assert_eq!(
+            split.message,
+            format!("{} (1 release dir cached)", package_home.path().display())
+        );
+        assert_eq!(
+            split.detail.as_deref(),
+            Some(
+                format!(
+                    "config.json: {}",
+                    config_home.path().join("config.json").display()
+                )
+                .as_str()
+            )
+        );
+
+        let missing = package_home.path().join("not-yet");
+        let warned = probe_home_dir(Some(&missing), Some(config_home.path()));
+        assert_eq!(warned.status, Status::Warn);
+        assert_eq!(split.detail, warned.detail);
+
+        let same = probe_home_dir(Some(package_home.path()), Some(package_home.path()));
+        assert_eq!(same.detail, None);
+    }
+
+    #[test]
     fn run_emits_at_least_cross_platform_probes() {
-        let report = run();
-        // 4 cross-platform + at least 1 platform-specific.
-        assert!(report.probes.len() >= 5, "got {}", report.probes.len());
+        let home = tempfile::tempdir().unwrap();
+        let report = assemble(Some(home.path()), None, &telemetry_status(), |report| {
+            report.push(Probe::ok("platform", "probed"))
+        });
+        // 4 cross-platform + the platform-specific ones.
+        assert_eq!(report.probes.len(), 5);
+        assert_eq!(report.probes[4].label, "platform");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_cleanup_removes_only_the_given_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("absent.plist");
+        let script = dir.path().join("cua-driver-update");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let mut report = Report::default();
+        append_legacy_cleanup_probes(&mut report, &plist, &script);
+        assert!(!script.exists(), "the stale script is removed");
+        let labels: Vec<_> = report.probes.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "legacy LaunchAgent",
+                "legacy update script",
+                "TCC + cdhash report"
+            ]
+        );
+        assert_eq!(report.probes[0].message, "not present");
+        assert!(report.probes[1].message.starts_with("removed stale "));
+    }
+
+    #[test]
+    fn degraded_ui_automation_does_not_fail_doctor() {
+        let mut report = Report::default();
+        for error in [
+            "UI Automation desktop enumeration exceeded 4000ms; a UIA provider may be hung.",
+            "UI Automation is busy with an earlier timed-out provider call; window tools are temporarily using Win32-only enumeration.",
+        ] {
+            let probe = ui_automation_probe_from(Err(error.to_owned()), true);
+            assert_eq!(probe.status, Status::Warn);
+            assert_eq!(probe.message, error);
+            report.push(probe);
+        }
+        assert!(!report.has_errors());
+        assert_eq!(report.to_json()["ok"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn genuine_ui_automation_failures_still_fail_doctor() {
+        let probe = ui_automation_probe_from(
+            Err("CoCreateInstance(CUIAutomation) failed".to_owned()),
+            false,
+        );
+        assert_eq!(probe.status, Status::Err);
+        assert!(probe
+            .message
+            .contains("CoCreateInstance(CUIAutomation) failed"));
     }
 }

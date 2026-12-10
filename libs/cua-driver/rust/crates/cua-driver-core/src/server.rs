@@ -379,6 +379,7 @@ pub enum ToolOperation {
     BrowserSnapshotDomRefsV1,
     BrowserSnapshotSemanticV2,
     BrowserScreenshot,
+    BrowserDomQuery,
     BrowserClickTrusted,
     BrowserClickDomEvent,
     BrowserTypeInsertText,
@@ -413,6 +414,7 @@ impl ToolOperation {
             Self::BrowserSnapshotDomRefsV1 => "browser_snapshot_dom_refs_v1",
             Self::BrowserSnapshotSemanticV2 => "browser_snapshot_semantic_v2",
             Self::BrowserScreenshot => "browser_screenshot",
+            Self::BrowserDomQuery => "browser_dom_query",
             Self::BrowserClickTrusted => "browser_click_trusted",
             Self::BrowserClickDomEvent => "browser_click_dom_event",
             Self::BrowserTypeInsertText => "browser_type_insert_text",
@@ -458,7 +460,12 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
                 Some(serde_json::Value::String(text)) => text.trim().eq_ignore_ascii_case("false"),
                 _ => false,
             };
-            if string_arg("target_id").is_some() && screenshot_only {
+            let dom_query = args
+                .and_then(|value| value.get("dom_query"))
+                .is_some_and(|value| !value.is_null());
+            if string_arg("target_id").is_some() && dom_query {
+                ToolOperation::BrowserDomQuery
+            } else if string_arg("target_id").is_some() && screenshot_only {
                 ToolOperation::BrowserScreenshot
             } else if string_arg("target_id").is_some() {
                 match string_arg("snapshot_format") {
@@ -1895,6 +1902,12 @@ mod observation_tests {
                 ToolOperation::BrowserSnapshotDomRefsV1
             );
         }
+        let query = json!({"target_id": "bt-1", "tab_id": "tab-1",
+            "dom_query": {"selector": "a", "attributes": ["href"]}});
+        assert_eq!(
+            tool_operation("get_browser_state", Some(&query)),
+            ToolOperation::BrowserDomQuery
+        );
         let bind = json!({"pid": 1, "window_id": 2, "include_snapshot": false});
         assert_eq!(
             tool_operation("get_browser_state", Some(&bind)),

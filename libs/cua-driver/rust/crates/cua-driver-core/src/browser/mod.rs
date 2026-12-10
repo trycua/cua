@@ -42,6 +42,7 @@ pub(crate) mod action_outcome;
 mod adapter_support;
 pub mod binding;
 pub mod cdp_ws;
+mod dom_query;
 pub mod download;
 pub mod engine;
 mod grant;

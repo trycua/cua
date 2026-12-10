@@ -2159,7 +2159,7 @@
    "read_only": false
   },
   {
-   "description": "Read-only browser inspection. Mode 1 (bind): pass pid + window_id of a native browser window to classify it, correlate it to a CDP target (exact-or-refuse), and mint a session-scoped target id plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. The dom_refs_v1 compatibility format returns composed DOM refs. semantic_v2 joins accessibility, DOM, layout, and viewport state; ranks visible content before retained/offscreen state; and returns a semantic outline, typed action refs, content refs, scoped reads, and opaque continuation. Never performs setup: a browser that is not attached yet refuses with browser_consent_required or browser_requires_setup, and detail.next_call names the browser_prepare call that attaches it. Use this route for any web page in Chrome, Edge or Brave; desktop pointer tools move the user's pointer. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Read-only browser inspection. Mode 1 (bind): pass pid + window_id of a native browser window to classify it, correlate it to a CDP target (exact-or-refuse), and mint a session-scoped target id plus tab ids. Mode 2 (snapshot): pass target_id + tab_id; add dom_query to read element attributes by CSS selector without a snapshot. The dom_refs_v1 compatibility format returns composed DOM refs. semantic_v2 joins accessibility, DOM, layout, and viewport state; ranks visible content before retained/offscreen state; and returns a semantic outline, typed action refs, content refs, scoped reads, and opaque continuation. Never performs setup: a browser that is not attached yet refuses with browser_consent_required or browser_requires_setup, and detail.next_call names the browser_prepare call that attaches it. Use this route for any web page in Chrome, Edge or Brave; desktop pointer tools move the user's pointer. Setup and recovery: `get_guide({topic:\"browser\"})`.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -2168,6 +2168,36 @@
      "continuation": {
       "description": "Opaque continuation minted by an earlier semantic_v2 response.",
       "type": "string"
+     },
+     "dom_query": {
+      "additionalProperties": false,
+      "description": "Snapshot mode only. Read-only DOM query: returns the requested attributes of elements matching selector, in document order, with values over 1024 characters cut and named in truncated_attributes. Each match carries its ref from the tab's current snapshot when that snapshot listed the element (otherwise null). Runs no page script, takes no snapshot, and leaves existing refs valid. Refuses with snapshot_format, scope_ref, query, continuation, include_screenshot, include_snapshot, or screenshot options. Attribute values are untrusted page content.",
+      "properties": {
+       "attributes": {
+        "description": "Attribute names to read from each match, such as class, href, or data-*. Names match case-insensitively; an absent attribute reads as null.",
+        "items": {
+         "type": "string"
+        },
+        "minItems": 1,
+        "type": "array"
+       },
+       "max_results": {
+        "default": 50,
+        "description": "Matches returned, in document order. total_matches still counts every match.",
+        "maximum": 200,
+        "minimum": 1,
+        "type": "integer"
+       },
+       "selector": {
+        "description": "CSS selector, matched against the tab's main document (not shadow roots or frames).",
+        "type": "string"
+       }
+      },
+      "required": [
+       "selector",
+       "attributes"
+      ],
+      "type": "object"
      },
      "include_screenshot": {
       "default": false,

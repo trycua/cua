@@ -557,7 +557,8 @@ impl GetBrowserStateTool {
             description: "Read-only browser inspection. Mode 1 (bind): pass pid + \
                 window_id of a native browser window to classify it, correlate it to \
                 a CDP target (exact-or-refuse), and mint a session-scoped target id \
-                plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. The \
+                plus tab ids. Mode 2 (snapshot): pass target_id + tab_id; add dom_query \
+                to read element attributes by CSS selector without a snapshot. The \
                 dom_refs_v1 compatibility format returns composed DOM refs. \
                 semantic_v2 joins accessibility, DOM, layout, and viewport state; \
                 ranks visible content before retained/offscreen state; and returns a \
@@ -626,6 +627,22 @@ impl GetBrowserStateTool {
                         },
                         "description": "Capture only this region of the viewport, in viewport CSS pixels from its top-left corner (the space of pixel_to_css_scale_x/y and browser_pointer). A region running past the right or bottom edge is cut to the viewport and reported with clip_clamped:true. A region with no visible part refuses. Requires include_screenshot:true."
                     },
+                    "dom_query": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["selector", "attributes"],
+                        "properties": {
+                            "selector": { "type": "string", "description": "CSS selector, matched against the tab's main document (not shadow roots or frames)." },
+                            "attributes": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": { "type": "string" },
+                                "description": "Attribute names to read from each match, such as class, href, or data-*. Names match case-insensitively; an absent attribute reads as null."
+                            },
+                            "max_results": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Matches returned, in document order. total_matches still counts every match." }
+                        },
+                        "description": "Snapshot mode only. Read-only DOM query: returns the requested attributes of elements matching selector, in document order, with values over 1024 characters cut and named in truncated_attributes. Each match carries its ref from the tab's current snapshot when that snapshot listed the element (otherwise null). Runs no page script, takes no snapshot, and leaves existing refs valid. Refuses with snapshot_format, scope_ref, query, continuation, include_screenshot, include_snapshot, or screenshot options. Attribute values are untrusted page content."
+                    },
                     "max_image_dimension": {
                         "type": "integer",
                         "minimum": 0,
@@ -643,7 +660,87 @@ impl GetBrowserStateTool {
     }
 }
 
+/// Fields of a snapshot or screenshot read that a `dom_query` call refuses.
+const DOM_QUERY_EXCLUSIVE_FIELDS: [&str; 10] = [
+    "snapshot_format",
+    "scope_ref",
+    "query",
+    "continuation",
+    "include_screenshot",
+    "include_snapshot",
+    "screenshot_format",
+    "screenshot_quality",
+    "max_image_dimension",
+    "screenshot_clip",
+];
+
 impl GetBrowserStateTool {
+    /// `dom_query`: a read-only selector and attribute query. It takes no
+    /// snapshot, so refs minted earlier stay resolvable.
+    async fn dom_query(
+        &self,
+        args: &Value,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+    ) -> ToolResult {
+        if let Some(field) = DOM_QUERY_EXCLUSIVE_FIELDS.iter().find(|field| {
+            // An explicit include_screenshot:false asks for nothing extra.
+            present(args, field)
+                && !(**field == "include_screenshot" && args[**field] == Value::Bool(false))
+        }) {
+            return invalid_browser_state_arguments(format!(
+                "dom_query cannot be combined with {field}: query the DOM and take \
+                 snapshots or screenshots in separate calls"
+            ));
+        }
+        let request = match super::dom_query::parse_dom_query(&args["dom_query"]) {
+            Ok(request) => request,
+            Err(detail) => return invalid_browser_state_arguments(detail),
+        };
+        match self
+            .engine
+            .query_tab_dom(session, target_id, tab_id, &request)
+            .await
+        {
+            Ok(outcome) => {
+                let returned = outcome.matches.len();
+                let matches = outcome
+                    .matches
+                    .iter()
+                    .map(super::dom_query::dom_query_match_value)
+                    .collect::<Vec<_>>();
+                ToolResult::text(format!(
+                    "dom query on {}: {returned} of {} match(es) for {:?} (no snapshot taken; \
+                     existing refs unchanged)",
+                    outcome.url, outcome.total_matches, request.selector
+                ))
+                .with_structured(json!({
+                    "status": "ok",
+                    "mode": "dom_query",
+                    "target_id": target_id,
+                    "tab_id": tab_id,
+                    "page": { "url": outcome.url },
+                    "dom_query": {
+                        "selector": request.selector,
+                        "attributes": request.attributes,
+                        "scope": "main_document",
+                        "total_matches": outcome.total_matches,
+                        "returned": returned,
+                        "max_results": request.max_results,
+                        "truncated": outcome.total_matches > returned,
+                        "ref_snapshot": outcome.ref_snapshot_id.map(|id| format!("p{id}")),
+                    },
+                    "matches": matches,
+                }))
+            }
+            Err(super::dom_query::DomQueryError::InvalidArguments(detail)) => {
+                invalid_browser_state_arguments(detail)
+            }
+            Err(super::dom_query::DomQueryError::Refusal(refusal)) => refusal.to_tool_result(),
+        }
+    }
+
     /// `include_snapshot: false`: capture the viewport without a DOM walk.
     /// The tab's stored snapshots are neither read nor replaced, so refs
     /// minted earlier stay resolvable.
@@ -741,6 +838,9 @@ impl Tool for GetBrowserStateTool {
                     .to_tool_result()
                 }
             };
+            if present(&args, "dom_query") {
+                return self.dom_query(&args, &session, &target_id, &tab_id).await;
+            }
             if screenshot_options_present(&args) && !include_screenshot {
                 return invalid_browser_state_arguments(
                     "screenshot_format, screenshot_quality, max_image_dimension, and \
@@ -942,6 +1042,12 @@ impl Tool for GetBrowserStateTool {
         if include_snapshot.is_some() {
             return invalid_browser_state_arguments(
                 "include_snapshot applies only in snapshot mode (target_id + tab_id)",
+            );
+        }
+        if present(&args, "dom_query") {
+            return invalid_browser_state_arguments(
+                "dom_query requires snapshot mode: call get_browser_state again with the \
+                 returned target_id and tab_id",
             );
         }
         let pid = match args.require_i64("pid") {

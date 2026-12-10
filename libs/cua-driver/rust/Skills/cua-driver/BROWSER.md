@@ -431,6 +431,32 @@ snapshot. Navigation and newer snapshots invalidate old refs. A stale-ref
 refusal means snapshot again; it is not permission to fall back to a CSS
 selector or coordinate remembered from an earlier page.
 
+### Read element attributes by selector
+
+Snapshots return roles, names, text, and refs, not arbitrary attributes. To
+check `data-*` values, `class`, or which stylesheets are loaded, add a
+`dom_query` to a snapshot-mode call:
+
+```text
+get_browser_state
+  '{"target_id":"<target>","tab_id":"<tab>","session":"browser-run-1",
+    "dom_query":{"selector":"link[rel=stylesheet]",
+                 "attributes":["href","data-plugin"],"max_results":50}}'
+```
+
+The selector runs through CDP's DOM agent against the tab's main document
+(not shadow roots or frames); no page script runs. Matches come back in
+document order with the requested attributes (`null` when absent), up to
+`max_results` (default 50, at most 200); `dom_query.total_matches` counts
+every match and `dom_query.truncated` says some were left out. Values over
+1024 characters are cut and named in the match's `truncated_attributes`. A
+`dom_query` call takes no snapshot, so existing refs stay valid, and each
+match carries its `ref` from the tab's current snapshot when that snapshot is
+of the live document and listed the element; otherwise `ref` is `null`. It
+cannot be combined with `snapshot_format`, `scope_ref`, `query`,
+`continuation`, or screenshot fields. An invalid selector refuses with
+`invalid_arguments`.
+
 Snapshots traverse the main document, open shadow roots, same-process frames,
 and capability-tested out-of-process frames. Each ref reports its frame kind.
 If an out-of-process frame cannot be independently attached and proven, it is

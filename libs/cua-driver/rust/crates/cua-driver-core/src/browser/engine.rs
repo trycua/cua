@@ -43,6 +43,9 @@ use super::binding::{
     selected_tab_target_id, BindingOutcome, CdpWindowCandidate,
 };
 use super::cdp_ws::{CdpConnection, CdpPool};
+use super::dom_query::{
+    select_attributes, DomQueryError, DomQueryMatch, DomQueryOutcome, DomQueryRequest,
+};
 use super::grant::{Attachment, ExistingProfileGrant, ExistingProfileGrants, GrantLookup};
 use super::mutation::{MutationGates, MutationKey};
 use super::platform::{
@@ -2773,6 +2776,156 @@ impl BrowserEngine {
             refs: listed,
             truncated,
             oopif,
+        })
+    }
+
+    /// Run a read-only CSS selector query on one tab's main document and
+    /// read the requested attributes of the first `max_results` matches.
+    /// Uses only DOM-agent reads (`DOM.querySelectorAll`,
+    /// `DOM.describeNode`): no page script runs, and the tab's snapshots
+    /// are neither read for mutation nor replaced. A match carries the ref
+    /// its element has in the tab's current snapshot, when that snapshot
+    /// is of the live main document and listed the element.
+    pub(crate) async fn query_tab_dom(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+        request: &DomQueryRequest,
+    ) -> Result<DomQueryOutcome, DomQueryError> {
+        let record = self.store.get_target(session, target_id)?;
+        let tab = record.tabs.get(tab_id).cloned().ok_or_else(|| {
+            refuse(
+                BrowserRefusalCode::BrowserTabNotFound,
+                format!("tab {tab_id} is not known for target {target_id}"),
+            )
+        })?;
+        let conn = self.connection_for_record(session, &record).await?;
+        let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
+
+        let doc = conn
+            .call(Some(&cdp_session), "DOM.getDocument", json!({ "depth": 0 }))
+            .await
+            .map_err(|e| route_err("DOM.getDocument failed", e))?;
+        let root_node_id = doc
+            .pointer("/root/nodeId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                route_err(
+                    "DOM.getDocument returned malformed data",
+                    "missing root nodeId",
+                )
+            })?;
+        let url = doc
+            .pointer("/root/documentURL")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+
+        let found = match conn
+            .call(
+                Some(&cdp_session),
+                "DOM.querySelectorAll",
+                json!({ "nodeId": root_node_id, "selector": request.selector }),
+            )
+            .await
+        {
+            Ok(found) => found,
+            // Chromium's answer for a selector the CSS parser rejects.
+            Err(error) if error.to_string().contains("DOM Error while querying") => {
+                return Err(DomQueryError::InvalidArguments(format!(
+                    "dom_query.selector {:?} is not a valid CSS selector",
+                    request.selector
+                )))
+            }
+            Err(error) => return Err(route_err("DOM.querySelectorAll failed", error).into()),
+        };
+        let node_ids = found
+            .get("nodeIds")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                route_err(
+                    "DOM.querySelectorAll returned malformed data",
+                    "missing nodeIds",
+                )
+            })?
+            .iter()
+            .filter_map(Value::as_i64)
+            .collect::<Vec<_>>();
+
+        // Refs line up only with a snapshot of this binding generation whose
+        // main-document identity is still the live one.
+        let live_main = match self.local_frame_tree(&conn, &cdp_session).await {
+            Ok(tree) => Some(tree.main_identity()),
+            Err(FrameTreeError::Unsupported) => None,
+            Err(FrameTreeError::Failed(e)) => {
+                return Err(route_err("Page.getFrameTree failed", e).into())
+            }
+        };
+        let mut ref_snapshot_id = None;
+        let mut refs_by_backend: HashMap<i64, u32> = HashMap::new();
+        if let Some(live_main) = &live_main {
+            if let Some(snapshot) = tab
+                .snapshots
+                .values()
+                .filter(|snapshot| snapshot.generation == record.generation)
+                .max_by_key(|snapshot| snapshot.id)
+            {
+                ref_snapshot_id = Some(snapshot.id);
+                for (index, entry) in &snapshot.refs {
+                    if entry.frame.kind == FrameKind::Main
+                        && entry.frame.identity.as_ref() == Some(live_main)
+                    {
+                        // The lowest index when a snapshot lists an
+                        // element twice (action and content ref).
+                        refs_by_backend
+                            .entry(entry.backend_node_id)
+                            .and_modify(|existing| *existing = (*existing).min(*index))
+                            .or_insert(*index);
+                    }
+                }
+            }
+        }
+
+        let mut matches = Vec::with_capacity(node_ids.len().min(request.max_results));
+        for node_id in node_ids.iter().take(request.max_results) {
+            let described = conn
+                .call(
+                    Some(&cdp_session),
+                    "DOM.describeNode",
+                    json!({ "nodeId": node_id, "depth": 0 }),
+                )
+                .await
+                .map_err(|e| route_err("DOM.describeNode failed", e))?;
+            let node = described.get("node").cloned().unwrap_or(Value::Null);
+            let flat = node
+                .get("attributes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let (attributes, truncated_attributes) = select_attributes(&flat, &request.attributes);
+            let reference = node
+                .get("backendNodeId")
+                .and_then(Value::as_i64)
+                .and_then(|backend| refs_by_backend.get(&backend))
+                .zip(ref_snapshot_id)
+                .map(|(index, snapshot_id)| format_ref(snapshot_id, *index));
+            matches.push(DomQueryMatch {
+                node_name: node
+                    .get("nodeName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                reference,
+                attributes,
+                truncated_attributes,
+            });
+        }
+        Ok(DomQueryOutcome {
+            url,
+            total_matches: node_ids.len(),
+            matches,
+            ref_snapshot_id: ref_snapshot_id.filter(|_| !refs_by_backend.is_empty()),
         })
     }
 

@@ -1440,7 +1440,7 @@ thread_local! {
     static HOLDS_FOREGROUND_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-struct ForegroundTurn {
+pub(crate) struct ForegroundTurn {
     _guard: Option<std::sync::MutexGuard<'static, ()>>,
     /// Marks the thread as past the user-activity gate for the turn.
     _gated: Option<crate::user_gate::GatedTurn>,
@@ -1492,6 +1492,14 @@ fn foreground_turn() -> Result<ForegroundTurn, crate::user_gate::UserBusy> {
     // window watch, no longer undo an activation.
     crate::focus_arbiter::note_intentional();
     Ok(turn)
+}
+
+/// Take the foreground turn (the user-activity gate, then the lock) for the caller's scope. For an activation that
+/// happens outside [`with_foreground_assist`] (the browser typing rung activates the window exactly as
+/// `bring_to_front` does, before it fronts), so that activation waits for the user as well. `with_foreground_assist`
+/// called inside the scope is nested and passes. `Err(UserBusy)` is the retryable `user_busy`; nothing has been fronted.
+pub(crate) fn hold_foreground_turn() -> Result<ForegroundTurn, crate::user_gate::UserBusy> {
+    foreground_turn()
 }
 
 /// Tool-agnostic foreground-assist: briefly front `window_id`, wait for the

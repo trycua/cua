@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.74.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.6...cua-driver-rs-v0.74.7) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** name the cause when a browser window's geometry correlation is lost ([#9354](https://github.com/trycua/cua/issues/9354)) ([451c87b](https://github.com/trycua/cua/commit/451c87b17bbd02010ed3f964e2167e563a92baac))
+* **cua-driver:** skip UIA SetFocus on an already focused element before Windows foreground keyboard input ([#9355](https://github.com/trycua/cua/issues/9355)) ([7d42fbf](https://github.com/trycua/cua/commit/7d42fbff476184405c93d0beef1b125f57297613)), closes [#8722](https://github.com/trycua/cua/issues/8722)
+
 ## [0.74.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.5...cua-driver-rs-v0.74.6) (2026-12-09)
 
 

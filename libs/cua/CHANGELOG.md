@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.21](https://github.com/trycua/cua/compare/cua-sdk-v0.31.20...cua-sdk-v0.31.21) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua:** install the daemon's SIGTERM handler before it publishes daemon.json ([#9396](https://github.com/trycua/cua/issues/9396)) ([1f2d89e](https://github.com/trycua/cua/commit/1f2d89e7774a7bbeec393753203529ecaf4bcfc4))
+
 ## [0.31.20](https://github.com/trycua/cua/compare/cua-sdk-v0.31.19...cua-sdk-v0.31.20) (2026-12-10)
 
 

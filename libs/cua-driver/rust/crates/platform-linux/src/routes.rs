@@ -157,7 +157,8 @@ pub(crate) enum KeyboardRoute {
     Niri,
     /// In-process zwp_virtual_keyboard_v1, chords only. A failure passes on.
     VirtualKeyboard,
-    /// `wtype`, then libei on a portal-input build. Terminal.
+    /// Terminal fallback: native virtual-keyboard text, `wtype` named keys
+    /// and chords, then libei on a portal-input build if unavailable.
     Wtype,
 }
 

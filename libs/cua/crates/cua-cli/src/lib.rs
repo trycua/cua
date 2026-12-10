@@ -2804,6 +2804,11 @@ async fn daemon_start(
         ),
     };
     let health_runtime = runtime.clone();
+    // SIGTERM and Ctrl-C stop it cleanly, within a bounded time. The
+    // handlers go in before `start` writes the discovery file: a supervisor
+    // that signals the daemon as soon as it is visible must not meet the
+    // default action, which kills it without a clean stop.
+    let stop = cua_daemon::server::stop_signal();
     let h = cua_daemon::server::start(runtime, cfg).await;
     drop(starting);
     {
@@ -2854,10 +2859,9 @@ async fn daemon_start(
             .unwrap_or_default(),
         h.loopback_url.clone().unwrap_or_default()
     );
-    // SIGTERM and Ctrl-C stop it cleanly, within a bounded time.
     let trigger = h.shutdown_trigger();
     tokio::spawn(async move {
-        cua_daemon::server::stop_signal().await;
+        stop.await;
         let _ = trigger.send(true);
     });
     if !h.wait_bounded(cua_daemon::server::SHUTDOWN_GRACE).await {

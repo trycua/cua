@@ -460,14 +460,23 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 /// Resolves on the first stop signal: SIGTERM (`kill`, launchd, systemd, an
 /// app quitting) or SIGINT (Ctrl-C) on Unix, Ctrl-C elsewhere.
-pub async fn stop_signal() {
+///
+/// On Unix the handlers are installed when this is called, not when the
+/// future is first polled: call it before the daemon publishes its
+/// discovery file, or a SIGTERM sent as soon as the daemon is visible still
+/// meets the default action and kills the process without a clean stop.
+pub fn stop_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    {
+    let signals = {
         use tokio::signal::unix::{SignalKind, signal};
-        match (
+        (
             signal(SignalKind::terminate()),
             signal(SignalKind::interrupt()),
-        ) {
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        match signals {
             (Ok(mut term), Ok(mut int)) => {
                 tokio::select! {
                     _ = term.recv() => tracing::info!("SIGTERM: stopping the daemon"),
@@ -478,10 +487,10 @@ pub async fn stop_signal() {
                 let _ = tokio::signal::ctrl_c().await;
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 

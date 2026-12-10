@@ -16,12 +16,18 @@ fn discovery_pid(h: &Home) -> Option<u32> {
     v["pid"].as_u64().map(|p| p as u32)
 }
 
+/// Returns as soon as the discovery file names `pid`. It polls tightly on
+/// purpose: the SIGTERM that follows lands right after the daemon becomes
+/// visible, which is when a supervisor may first signal it, so a daemon
+/// that publishes itself before its stop handler is installed dies of the
+/// signal instead of stopping cleanly (#8026).
 async fn wait_for_discovery(h: &Home, pid: u32) {
-    for _ in 0..300 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
         if discovery_pid(h) == Some(pid) {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     panic!("daemon {pid} did not start");
 }

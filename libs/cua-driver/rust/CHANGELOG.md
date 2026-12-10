@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.75.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.0...cua-driver-rs-v0.75.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** correlate Sway windows with their AT-SPI top-level ([#9407](https://github.com/trycua/cua/issues/9407)) ([8ebb091](https://github.com/trycua/cua/commit/8ebb0917008fc8a857d65aab31d6368b13aa49f8))
+
 ## [0.75.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.10...cua-driver-rs-v0.75.0) (2026-12-10)
 
 

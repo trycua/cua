@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.74.10](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.9...cua-driver-rs-v0.74.10) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** deliver desktop input on the empty cua-compositor desktop ([#9381](https://github.com/trycua/cua/issues/9381)) ([ce4afa6](https://github.com/trycua/cua/commit/ce4afa6b90ff7a9360ff28aaa98f4367232c7ca9))
+* **cua-driver:** do not count an unapplied AX insert as typed when the field already holds the text ([#9380](https://github.com/trycua/cua/issues/9380)) ([80ad95f](https://github.com/trycua/cua/commit/80ad95ff29567a2669006f2e8ac374b70ea2514d))
+
 ## [0.74.9](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.8...cua-driver-rs-v0.74.9) (2026-12-10)
 
 

@@ -1359,7 +1359,8 @@ mod pixel_click_transport_tests {
             let annotated = cua_driver_core::recovery_hint::assert_single_foreground_advice(
                 "click",
                 &serde_json::json!({"pid": 7, "window_id": 3}),
-                result.clone(),
+                finish_pixel_uia_attempt(outcome, 7, 3, 4)
+                    .expect("unavailable UIA must stop the route without fallback"),
             );
             let text = match &annotated.content[0] {
                 Content::Text { text, .. } => text,

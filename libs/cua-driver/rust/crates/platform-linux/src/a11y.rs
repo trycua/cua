@@ -63,6 +63,8 @@ const ACCESSIBILITY_STATUS_INTERFACE: &str = "org.a11y.Status";
 /// Upper bound on one round of status-bus work, so a wedged bus cannot hold
 /// startup, shutdown, or the ledger lock indefinitely.
 const STATUS_BUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on waiting for another driver's ledger transaction.
+const LEDGER_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Process names of screen readers that need the flags on. When one runs at
 /// release time the driver leaves every flag on.
 const SCREEN_READER_PROCESS_NAMES: &[&str] = &["orca", "odilia"];
@@ -163,10 +165,11 @@ impl Ledger {
             // stays authoritative and is never recorded as ours.
             let result = match bus.get(flag) {
                 Ok(true) => Ok(()),
-                // An unreadable flag is treated as unset, as before leases.
-                Ok(false) | Err(_) => bus.set(flag, true).map(|()| {
+                Ok(false) => bus.set(flag, true).map(|()| {
                     self.owned.insert(flag);
                 }),
+                // An unreadable flag may be on for someone else; never claim it.
+                Err(error) => Err(error),
             };
             if let Err(error) = result {
                 first_error.get_or_insert(error);
@@ -299,9 +302,10 @@ pub fn advertise_accessibility() -> Option<AccessibilityAdvertisement> {
     let mut state = process_state().lock().unwrap_or_else(|e| e.into_inner());
     if mode == AdvertiseMode::None {
         tracing::debug!("accessibility advertisement disabled; not advertising");
-        if state.leases == 0 {
-            // Still restore flags a killed driver left on that no live driver
-            // needs.
+        // Still restore flags a killed driver left on that no live driver
+        // needs. Without a ledger there is nothing to restore, so leave the
+        // bus and the state directory alone.
+        if state.leases == 0 && ledger_path().is_some_and(|path| path.exists()) {
             let _ = with_ledger(|ledger, bus, processes| ledger.reconcile(bus, processes));
         }
         return None;
@@ -398,12 +402,23 @@ impl LockedLedgerFile {
             .truncate(false)
             .open(path)
             .with_context(|| format!("opening {}", path.display()))?;
-        // SAFETY: `file` owns a valid descriptor for the duration of the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("locking {}", path.display()));
+        // Bounded, so a driver stopped while holding the lock (SIGSTOP)
+        // cannot hang every other driver's startup or shutdown.
+        let deadline = std::time::Instant::now() + LEDGER_LOCK_TIMEOUT;
+        loop {
+            // SAFETY: `file` owns a valid descriptor for the duration of the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Self { file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(error).with_context(|| format!("locking {}", path.display()));
+            }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("timed out waiting for the lock on {}", path.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(Self { file })
     }
 
     /// The recorded ledger. An empty or unreadable file is an empty ledger.
@@ -446,7 +461,12 @@ fn on_bus_thread<T: Send>(
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                let mut bus = SessionStatusBus::connect(&runtime)?;
+                // Connects on first use, so a transaction with nothing to change
+                // never waits on a stalled session bus.
+                let mut bus = SessionStatusBus {
+                    runtime: &runtime,
+                    status: None,
+                };
                 Ok(work(&mut bus))
             })
             .context("spawning the accessibility-advertise thread")?
@@ -457,13 +477,22 @@ fn on_bus_thread<T: Send>(
 
 struct SessionStatusBus<'runtime> {
     runtime: &'runtime tokio::runtime::Runtime,
-    status: zbus::Proxy<'static>,
+    /// The connection, or why it failed: one failed connect is not retried in
+    /// the same transaction, so a stalled bus costs one timeout, not one per
+    /// flag.
+    status: Option<Result<zbus::Proxy<'static>, String>>,
 }
 
-impl<'runtime> SessionStatusBus<'runtime> {
-    fn connect(runtime: &'runtime tokio::runtime::Runtime) -> anyhow::Result<Self> {
+impl SessionStatusBus<'_> {
+    fn status(&mut self) -> anyhow::Result<zbus::Proxy<'static>> {
+        match &self.status {
+            Some(Ok(status)) => return Ok(status.clone()),
+            Some(Err(error)) => return Err(anyhow!("{error}")),
+            None => {}
+        }
         // `timeout` needs the runtime's timer, so it is built inside `block_on`.
-        let status = runtime
+        let status = self
+            .runtime
             .block_on(async {
                 tokio::time::timeout(STATUS_BUS_TIMEOUT, async {
                     let session_bus = zbus::Connection::session().await?;
@@ -479,14 +508,21 @@ impl<'runtime> SessionStatusBus<'runtime> {
                 })
                 .await
             })
-            .context("timed out connecting to the session bus")??;
-        Ok(Self { runtime, status })
+            .context("timed out connecting to the session bus")
+            .and_then(|connected| connected);
+        self.status = Some(
+            status
+                .as_ref()
+                .cloned()
+                .map_err(|error| format!("{error:#}")),
+        );
+        status
     }
 }
 
 impl StatusFlags for SessionStatusBus<'_> {
     fn get(&mut self, flag: StatusFlag) -> anyhow::Result<bool> {
-        let status = &self.status;
+        let status = self.status()?;
         self.runtime.block_on(async {
             tokio::time::timeout(
                 STATUS_BUS_TIMEOUT,
@@ -499,7 +535,7 @@ impl StatusFlags for SessionStatusBus<'_> {
     }
 
     fn set(&mut self, flag: StatusFlag, value: bool) -> anyhow::Result<()> {
-        let status = &self.status;
+        let status = self.status()?;
         self.runtime.block_on(async {
             tokio::time::timeout(
                 STATUS_BUS_TIMEOUT,
@@ -854,6 +890,20 @@ mod tests {
         bus.unreachable = false;
         ledger.reconcile(&mut bus, &live).unwrap();
         assert!(!bus.flag(IsEnabled));
+    }
+
+    #[test]
+    fn an_unreadable_flag_is_neither_written_nor_claimed() {
+        let (mut ledger, live) = (Ledger::default(), FakeProcesses::default());
+        let mut bus = FakeBus {
+            unreachable: true,
+            ..all_off()
+        };
+        assert!(ledger
+            .acquire(holder(1, AdvertiseMode::All), &mut bus, &live)
+            .is_err());
+        assert!(bus.writes.is_empty(), "{:?}", bus.writes);
+        assert!(ledger.owned.is_empty());
     }
 
     #[test]

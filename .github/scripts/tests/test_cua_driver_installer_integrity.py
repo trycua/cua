@@ -87,7 +87,7 @@ case "${1:-}" in -m) echo x86_64 ;; *) echo Linux ;; esac
 
 # Programs the installer probes for. A test that wants one adds a shim; the
 # host's own copy is never visible.
-PROBED = frozenset({"kwin_wayland"})
+PROBED = frozenset({"cosign", "kwin_wayland"})
 
 HOST_TOOL_DIRS = (Path("/usr/bin"), Path("/bin"))
 

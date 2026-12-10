@@ -327,6 +327,9 @@ pub const LOSS_NATIVE_WINDOW_THUMBNAIL: &str = "native_window_thumbnail";
 pub const LOSS_FRAME_SHARED: &str = "frame_shared_with_another_window";
 /// Several browser windows share the native frame and the titles cannot pick one.
 pub const LOSS_FRAMES_SHARED: &str = "windows_share_frame";
+/// No frame matched and several browser windows hold a tab whose title the
+/// native window shows.
+pub const LOSS_TITLES_AMBIGUOUS: &str = "titles_ambiguous";
 /// The native frame differs from the bound browser window's frame.
 pub const LOSS_FRAME_MOVED: &str = "native_frame_differs";
 /// The platform cannot attest the native window's geometry.
@@ -375,7 +378,8 @@ pub fn diagnose_correlation_loss(
         };
     }
     let shared = candidates.iter().any(|candidate| {
-        candidate.cdp_window_id != bound_window_id
+        candidate.cdp_window_id.is_some()
+            && candidate.cdp_window_id != bound_window_id
             && candidate
                 .bounds
                 .is_some_and(|bounds| bounds.approx_eq(&native.bounds, tolerance))
@@ -411,6 +415,39 @@ pub fn diagnose_unbound_window(
     .then_some(CorrelationLoss {
         cause: LOSS_NATIVE_WINDOW_THUMBNAIL,
         hint: THUMBNAIL_HINT,
+    })
+}
+
+/// Classify an ambiguous bind. [`correlate`] is ambiguous either because
+/// several browser windows share the native frame, or because no frame matched
+/// and the title fallback found several windows; only the first is a shared
+/// frame, and the second may be a Stage Manager thumbnail.
+pub fn diagnose_ambiguous_window(
+    native: &NativeWindowInfo,
+    candidates: &[CdpWindowCandidate],
+    tolerance: f64,
+) -> CorrelationLoss {
+    let frame_matches = window_representatives(&native.title, candidates)
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .bounds
+                .is_some_and(|bounds| bounds.approx_eq(&native.bounds, tolerance))
+        })
+        .count();
+    if native.geometry_exact && frame_matches > 1 {
+        return CorrelationLoss {
+            cause: LOSS_FRAMES_SHARED,
+            hint: "several browser windows share this window's frame and their titles do not \
+                   single one out; move or resize one of them so each has its own frame, or \
+                   close the extra windows, then bind again",
+        };
+    }
+    diagnose_unbound_window(native, candidates, tolerance).unwrap_or(CorrelationLoss {
+        cause: LOSS_TITLES_AMBIGUOUS,
+        hint: "no browser window's frame matches this window and several windows hold a tab \
+               with its title; give the window a distinct title or frame, or close the extra \
+               windows, then bind again",
     })
 }
 
@@ -968,5 +1005,39 @@ mod tests {
             LOSS_NATIVE_GEOMETRY_INEXACT
         );
         assert_eq!(diagnose_unbound_window(&inexact, &candidates, 4.0), None);
+    }
+
+    #[test]
+    fn ambiguous_bind_names_a_shared_frame_only_when_frames_match() {
+        let frame = Rect::new(0.0, 25.0, 1200.0, 800.0);
+        let mut second = cand("B", "Docs", frame);
+        second.cdp_window_id = Some(2);
+        let shared = [cand("A", "Docs", frame), second.clone()];
+        let window = native("Docs - Chrome", frame);
+        assert_eq!(
+            diagnose_ambiguous_window(&window, &shared, 4.0).cause,
+            LOSS_FRAMES_SHARED
+        );
+        // A thumbnail whose title two windows hold is title-only ambiguity,
+        // not a shared frame (trycua/cua#8714).
+        let thumb = native("Docs - Chrome", Rect::new(-262.0, 300.0, 190.0, 157.0));
+        assert!(matches!(
+            correlate(&thumb, &shared, 4.0),
+            BindingOutcome::Ambiguous(2)
+        ));
+        assert_eq!(
+            diagnose_ambiguous_window(&thumb, &shared, 4.0).cause,
+            LOSS_NATIVE_WINDOW_THUMBNAIL
+        );
+        let mut moved = second;
+        moved.bounds = Some(Rect::new(300.0, 300.0, 900.0, 700.0));
+        let apart = [
+            cand("A", "Docs", Rect::new(500.0, 25.0, 1000.0, 800.0)),
+            moved,
+        ];
+        assert_eq!(
+            diagnose_ambiguous_window(&window, &apart, 4.0).cause,
+            LOSS_TITLES_AMBIGUOUS
+        );
     }
 }

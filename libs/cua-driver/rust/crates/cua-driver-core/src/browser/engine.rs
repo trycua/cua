@@ -39,8 +39,8 @@ use crate::session::register_scoped_fallible_session_end_hook;
 
 use super::binding::{
     cardinality_exact_candidate, correlate, correlate_with_native_windows,
-    diagnose_correlation_loss, diagnose_unbound_window, selected_tab_target_id, BindingOutcome,
-    CdpWindowCandidate, LOSS_FRAMES_SHARED,
+    diagnose_ambiguous_window, diagnose_correlation_loss, diagnose_unbound_window,
+    selected_tab_target_id, BindingOutcome, CdpWindowCandidate,
 };
 use super::cdp_ws::{CdpConnection, CdpPool};
 use super::grant::{Attachment, ExistingProfileGrant, ExistingProfileGrants, GrantLookup};
@@ -1741,18 +1741,19 @@ impl BrowserEngine {
                 }
             }
             BindingOutcome::Ambiguous(candidate_count) => {
+                let loss = diagnose_ambiguous_window(&native, &candidates, BOUNDS_TOLERANCE_PX);
                 return Err(refuse(
                     BrowserRefusalCode::BrowserBindingAmbiguous,
                     format!(
-                        "{candidate_count} browser windows share this native window's frame \
-                         and the title tie-break cannot pick a unique one; move or resize one \
-                         of them so each has its own frame, or close the extra windows, then \
-                         bind again"
+                        "multiple CDP targets match the native window and the title \
+                         tie-break cannot pick a unique one: {}",
+                        loss.hint
                     ),
                 )
                 .with_detail(json!({
                     "candidate_count": candidate_count,
-                    "cause": LOSS_FRAMES_SHARED,
+                    "cause": loss.cause,
+                    "native_bounds": native.bounds,
                 })));
             }
             BindingOutcome::None => {

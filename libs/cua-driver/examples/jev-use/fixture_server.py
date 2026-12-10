@@ -10,7 +10,6 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-
 PAGE = b"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><title>Cua Driver Jev fixture</title>
 <style>
@@ -32,9 +31,9 @@ output { display:block; margin-top:20px; font-family:monospace; }
 # only the capture-bound visual candidate can submit the form.
 VISUAL_SUBMIT = (
     b'<div role="presentation" style="display:inline-block;box-sizing:border-box;'
-    b'font:inherit;margin:8px;padding:16px 28px;background:#e5e5e5;'
+    b"font:inherit;margin:8px;padding:16px 28px;background:#e5e5e5;"
     b'border:1px solid #999;cursor:pointer" '
-    b'onclick="this.closest(\'form\').requestSubmit()">Submit</div>'
+    b"onclick=\"this.closest('form').requestSubmit()\">Submit</div>"
 )
 VISUAL_PAGE = PAGE.replace(b'<button type="submit">Submit</button>', VISUAL_SUBMIT)
 assert VISUAL_PAGE != PAGE

@@ -443,6 +443,66 @@ export function keyEventToInput(
   };
 }
 
+/**
+ * Which ⌘ keys are held, from the key events that press and release them.
+ * A Mac viewer sends the left ⌘ to a Linux or Windows guest as Control
+ * (`metaAsControl`) and the right ⌘ held alone as Super, so a desktop
+ * driven by Super (Hyprland) can be used from a Mac keyboard.
+ */
+export class CommandSides {
+  private left = false;
+  private right = false;
+
+  /** Notes the ⌘ key this event presses or releases, and whether its ⌘ is
+   * the right one alone (on a release, as it was before the release). */
+  rightOnly(event: { code: string; metaKey: boolean }, state: "down" | "up"): boolean {
+    if (state === "down") this.note(event, true);
+    const only = this.right && !this.left;
+    if (state === "up") this.note(event, false);
+    return only;
+  }
+
+  /** Forgets both keys (focus loss: their releases go elsewhere). */
+  reset(): void {
+    this.left = this.right = false;
+  }
+
+  private note(event: { code: string; metaKey: boolean }, down: boolean): void {
+    if (event.code === "MetaLeft") this.left = down;
+    else if (event.code === "MetaRight") this.right = down;
+    else if (!event.metaKey) this.left = this.right = false;
+  }
+}
+
+/** Keys that only change the modifiers, as `keyEventToInput` names them. */
+const MODIFIER_KEY_NAMES = new Set(["meta", "os", "shift", "alt", "control"]);
+
+/**
+ * The keys a viewer has pressed on the Space and not yet released. When the
+ * viewer loses the keyboard their key-ups go elsewhere, so it releases them
+ * itself (`releaseAll`): otherwise the Space keeps the key held, and a held
+ * Super turns every later keystroke into a Super chord.
+ */
+export class HeldKeys {
+  private readonly held = new Set<string>();
+
+  /** Notes a key event about to be sent. */
+  note(event: InteractiveInputEvent): void {
+    if (event.kind !== "key") return;
+    if (event.state === "down") this.held.add(event.key);
+    else this.held.delete(event.key);
+  }
+
+  /** The key-ups that release every held key, other keys before modifiers,
+   * and forgets them. */
+  releaseAll(): InteractiveInputEvent[] {
+    const keys = [...this.held];
+    this.held.clear();
+    const order = [...keys.filter((k) => !MODIFIER_KEY_NAMES.has(k)), ...keys.filter((k) => MODIFIER_KEY_NAMES.has(k))];
+    return order.map((key) => ({ kind: "key" as const, key, state: "up" as const, modifiers: [], repeat: false }));
+  }
+}
+
 /** Coalesce adjacent text commits without crossing other events (keeps a
  * burst of typing to one event). */
 export function coalesceText(events: readonly InteractiveInputEvent[]): InteractiveInputEvent[] {

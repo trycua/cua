@@ -377,7 +377,8 @@ pub fn with_free(words: &[String], free_mb: &[u64], reserved_mb: u64) -> Vec<Str
 }
 
 fn command_output(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(cmd)
+    // `nvidia-smi` is a console program: no window from the app or daemon (#7641).
+    let out = cua_host::service::no_window(&mut std::process::Command::new(cmd))
         .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

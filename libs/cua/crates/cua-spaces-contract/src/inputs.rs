@@ -184,6 +184,14 @@ pub struct CreateSpace {
     /// else fails with `invalid_placement`, listing the valid values.
     #[serde(default)]
     pub runtime: Option<String>,
+    /// Whether a local container Space keeps its files when it stops:
+    /// `keep` (default; they are there after `start_space`, except `/tmp`,
+    /// which gVisor keeps in memory) or `discard` (the Space starts warm and
+    /// can take memory checkpoints, and its root filesystem is gone after a
+    /// stop). Other kinds keep their disk, and a Space on a cloud or another
+    /// computer ignores it. Anything else fails with `invalid_input`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
     /// Name. Default: a generated friendly name such as `brave-otter`.
     #[serde(default)]
     pub name: Option<String>,
@@ -1428,6 +1436,18 @@ pub struct NotificationsAck {
     /// Ids to mark read. Default: every notification.
     #[serde(default)]
     pub ids: Vec<String>,
+}
+
+/// `notifications_delete`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct NotificationsDelete {
+    /// Ids to delete. Unknown ids are ignored; an empty list deletes nothing
+    /// unless `all` is set.
+    #[serde(default)]
+    pub ids: Vec<String>,
+    /// Delete every notification. Default false.
+    #[serde(default)]
+    pub all: Option<bool>,
 }
 
 /// `computer_access_grant`.

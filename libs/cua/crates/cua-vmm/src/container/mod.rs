@@ -138,6 +138,14 @@ pub struct ContainerConfig {
     /// the engine supports them ([`snapshot`]). On unless
     /// `CUA_GVISOR_WARM=0`.
     pub warm: bool,
+    /// A gVisor Space keeps its files across `stop` and `start`: a fresh start
+    /// runs on plain `runsc` registered with `--overlay2=none`, not under the
+    /// `cua-runsc` wrapper (whose root overlay is gone when the sandbox exits).
+    /// That gives up warm starts and memory checkpoints of its own. A restore
+    /// of a memory checkpoint always runs under the wrapper. On unless
+    /// `CUA_GVISOR_FILES=discard`, and only where the engine registers `runsc`
+    /// that way; otherwise Spaces run as before.
+    pub keep_files: bool,
 }
 
 /// Set to `1` (shared pool hosts do): a Space never runs on `runc` when
@@ -158,6 +166,7 @@ impl Default for ContainerConfig {
             require_gvisor: require_gvisor_from(std::env::var(REQUIRE_GVISOR_ENV).ok().as_deref()),
             stop_timeout: 10,
             warm: std::env::var(snapshot::WARM_ENV).map_or(true, |v| v != "0"),
+            keep_files: keep_files_from(std::env::var(snapshot::FILES_ENV).ok().as_deref()),
         }
     }
 }
@@ -173,6 +182,32 @@ pub struct ContainerRuntime {
     engine_cpus: Mutex<Option<i64>>,
     /// Memory checkpoints on this engine ([`snapshot`]), probed once.
     snap: tokio::sync::OnceCell<snapshot::Support>,
+    /// Whether the engine's `runsc` keeps a Space's files ([`gvisor::keeps_files`]), probed once.
+    runsc_files: tokio::sync::OnceCell<bool>,
+    /// What the engine host's nftables supports, with when it was asked
+    /// ([`egress::EngineCaps`]).
+    engine_caps: tokio::sync::Mutex<Option<(std::time::Instant, egress::EngineCaps)>>,
+}
+
+/// Whether saving a container's root filesystem needs it streamed out through
+/// `exec tar`: a running gVisor container whose writes a `docker commit`
+/// cannot see (not a plain `runsc` that keeps its root on the engine's disk).
+fn stream_rootfs(gvisor: bool, running: bool, commit_sees_writes: bool) -> bool {
+    gvisor && running && !commit_sees_writes
+}
+
+/// Whether a computer keeps a container Space's files by default: unless the
+/// value of `CUA_GVISOR_FILES` is `discard`.
+pub fn keep_files_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "discard")
+}
+
+/// Whether a gVisor Space runs under the `cua-runsc` wrapper (memory
+/// checkpoints, warm starts; its root overlay is gone when the sandbox exits)
+/// rather than plain `runsc`: always to restore a memory checkpoint, else only
+/// when its files are not kept.
+fn wants_wrapper(restoring: bool, keeps_files: bool) -> bool {
+    restoring || !keeps_files
 }
 
 /// The OOM score adjustment of a Space's container (higher dies first).
@@ -287,20 +322,29 @@ impl ContainerRuntime {
             _ => {}
         }
         let docker = connect_uri(&endpoint.uri).await?;
-        docker.ping().await.map_err(|e| match check {
-            // Something accepts on the socket but does not speak the
-            // Docker API as expected: an engine error, not a stopped one.
-            Some(engine::SocketCheck::Accepting) => {
-                VmmError::Engine(format!("{at} did not answer ping: {e}"))
-            }
-            _ => VmmError::NotRunning {
-                what: at,
-                hint: format!(
-                    "it did not answer ({e}); {}",
-                    engine::start_hint(&endpoint.kind)
-                ),
-            },
-        })?;
+        // An engine that is still starting (Colima's VM, Docker Desktop)
+        // accepts on its socket before it answers the API: give it a few
+        // seconds instead of failing the create at once.
+        let patience = match check {
+            Some(engine::SocketCheck::Accepting) => PING_ATTEMPTS,
+            _ => 1,
+        };
+        ping_patiently(|| docker.ping(), patience, PING_PAUSE)
+            .await
+            .map_err(|e| match check {
+                // Something accepts on the socket but does not speak the
+                // Docker API as expected: an engine error, not a stopped one.
+                Some(engine::SocketCheck::Accepting) => {
+                    VmmError::Engine(format!("{at} did not answer ping: {e}"))
+                }
+                _ => VmmError::NotRunning {
+                    what: at,
+                    hint: format!(
+                        "it did not answer ({e}); {}",
+                        engine::start_hint(&endpoint.kind)
+                    ),
+                },
+            })?;
         Ok(Self {
             docker,
             endpoint,
@@ -308,6 +352,8 @@ impl ContainerRuntime {
             oci_runtime: Mutex::new(None),
             engine_cpus: Mutex::new(None),
             snap: tokio::sync::OnceCell::new(),
+            engine_caps: tokio::sync::Mutex::new(None),
+            runsc_files: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -405,6 +451,47 @@ impl ContainerRuntime {
             .unwrap_or_default()
             .remove(name)
             .map(|r| r.runtime_args.unwrap_or_default()))
+    }
+
+    /// Whether a fresh gVisor Space starts on plain `runsc` so its files
+    /// survive a stop: wanted ([`ContainerConfig::keep_files`]) and the engine
+    /// registers `runsc` with `--overlay2=none`.
+    pub(crate) async fn keeps_files(&self, spec: &StartSpec) -> bool {
+        if !spec.keep_files.unwrap_or(self.cfg.keep_files) {
+            return false;
+        }
+        self.runsc_keeps_files().await
+    }
+
+    /// Whether the engine registers `runsc` with `--overlay2=none`.
+    async fn runsc_keeps_files(&self) -> bool {
+        *self
+            .runsc_files
+            .get_or_init(|| async {
+                self.runtime_args("runsc")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| gvisor::keeps_files(&a))
+            })
+            .await
+    }
+
+    /// Whether a running gVisor container's root filesystem has to be
+    /// streamed out through `exec tar` to be saved, because `docker commit`
+    /// cannot see its writes: under the `cua-runsc` wrapper, or `runsc` with
+    /// its default `--overlay2=root:self`, they are in a private filestore. A
+    /// plain `runsc` registered with `--overlay2=none` (a Space that keeps its
+    /// files) has its root on the engine's disk, and a commit saves it in a
+    /// fraction of the time: minutes for a desktop image otherwise.
+    async fn needs_rootfs_stream(&self, i: &bollard::models::ContainerInspectResponse) -> bool {
+        let plain_runsc =
+            i.host_config.as_ref().and_then(|h| h.runtime.as_deref()) == Some("runsc");
+        stream_rootfs(
+            Self::isolation_from(i) == Isolation::Gvisor,
+            Self::status_from(i) == Status::Running,
+            plain_runsc && self.runsc_keeps_files().await,
+        )
     }
 
     /// Decide `runsc` vs `runc`, provisioning gVisor when permitted.
@@ -536,12 +623,33 @@ impl ContainerRuntime {
             ledger::PullLedger::default().touch(reference);
             return Ok(());
         }
-        // The engine stores images in its own VM or data root; on this host
-        // that grows the engine's disk image, so the host volume is checked.
-        crate::disk::ensure_space(
-            &crate::host::cua_home(),
+        // The engine writes images under its own data root. For dockerd
+        // directly on this Linux host that root is a host path, so its
+        // filesystem is the one checked. An engine in a VM (Colima, Lima,
+        // Docker Desktop, OrbStack) reports a root inside the VM that is no
+        // host path; the image then grows the VM's disk image on the host
+        // volume holding CUA_HOME, so that volume stays the one checked.
+        let root = self
+            .docker
+            .info()
+            .await
+            .ok()
+            .and_then(|i| i.docker_root_dir);
+        let target = pull_space_path(
+            &self.endpoint.kind,
+            std::env::consts::OS,
+            root.as_deref(),
+            &crate::disk::SystemProbe,
+            crate::host::cua_home(),
+        );
+        let cfg = crate::disk::CacheConfig::load();
+        crate::disk::ensure_space_in(
+            &crate::disk::GlobalProbe,
+            &target,
             crate::disk::CONTAINER_PULL_ESTIMATE,
             &format!("pull {reference}"),
+            cfg.min_free,
+            cfg.warn_free,
         )?;
         let creds = creds
             .filter(|c| c.applies_to(registry_of(reference)))
@@ -840,7 +948,26 @@ impl ContainerRuntime {
         }
         // gVisor Spaces run under the cua-runsc wrapper where the engine
         // has it, so they can be checkpointed with memory and restored.
-        let engine_runtime = if runtime == "runsc" && self.support().await.ok() {
+        // A Space that keeps its files starts on plain runsc, whose root is on
+        // the engine's disk (the wrapper's overlay is gone when the sandbox
+        // exits); restoring a memory checkpoint needs the wrapper.
+        // Asking to keep the files where the engine cannot is refused, not
+        // quietly lost: a default start on such an engine runs as before.
+        if spec.keep_files == Some(true)
+            && runtime == "runsc"
+            && restore.is_none()
+            && !self.runsc_keeps_files().await
+        {
+            return Err(VmmError::invalid(
+                "files: keep needs an engine whose runsc is registered with \
+                 --overlay2=none --host-uds=create (`cua runtime doctor` shows how); \
+                 this one loses a container Space's files when it stops",
+            ));
+        }
+        let engine_runtime = if runtime == "runsc"
+            && wants_wrapper(restore.is_some(), self.keeps_files(spec).await)
+            && self.support().await.ok()
+        {
             snapshot::WRAPPER_RUNTIME.to_string()
         } else {
             runtime
@@ -1168,6 +1295,28 @@ fn registry_credentials(_reference: &str) -> Option<bollard::auth::DockerCredent
         password: Some(pass),
         ..Default::default()
     })
+}
+
+/// The last `tail` lines of container `id`'s console (its stdout and
+/// stderr) on the engine at `endpoint`. `Ok(None)` when that engine has no
+/// such container, so the caller can ask the next engine.
+pub async fn console_log(endpoint: &str, id: &str, tail: u32) -> Result<Option<String>> {
+    let docker = connect_uri(endpoint).await?;
+    let opts = bollard::query_parameters::LogsOptionsBuilder::default()
+        .stdout(true)
+        .stderr(true)
+        .tail(&tail.to_string())
+        .build();
+    let mut stream = docker.logs(id, Some(opts));
+    let mut out = String::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(chunk) => out.push_str(&String::from_utf8_lossy(&chunk.into_bytes())),
+            Err(e) if is_not_found(&e) => return Ok(None),
+            Err(e) => return Err(VmmError::Engine(format!("logs of {id}: {e}"))),
+        }
+    }
+    Ok(Some(out))
 }
 
 fn connect_uri_once(uri: &str) -> std::result::Result<Docker, bollard::errors::Error> {
@@ -1655,9 +1804,7 @@ impl Runtime for ContainerRuntime {
         let mut spec = StartSpec::new(new_name, ImageSource::Existing);
         let image = if let Some(i) = src {
             let tag = format!("fork-{new_name}");
-            if Self::isolation_from(&i) == Isolation::Gvisor
-                && Self::status_from(&i) == Status::Running
-            {
+            if self.needs_rootfs_stream(&i).await {
                 self.export_import(source, &i, &tag).await?;
             } else {
                 self.commit(source, CKPT_REPO, &tag, true).await?;
@@ -1720,9 +1867,7 @@ impl Runtime for ContainerRuntime {
                 .await?;
             rec.name = checkpoint.to_string();
             snapshot::write_record("checkpoints", &rec)?;
-        } else if Self::isolation_from(&i) == Isolation::Gvisor
-            && Self::status_from(&i) == Status::Running
-        {
+        } else if self.needs_rootfs_stream(&i).await {
             self.export_import(name, &i, checkpoint).await?;
         } else {
             self.commit(name, CKPT_REPO, checkpoint, true).await?;
@@ -1744,10 +1889,10 @@ impl Runtime for ContainerRuntime {
             .inspect(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
-        // The root filesystem as it is now. gVisor keeps its writes in its
-        // own overlay, which a commit cannot see: the rootfs is streamed out.
-        if Self::isolation_from(&i) == Isolation::Gvisor && Self::status_from(&i) == Status::Running
-        {
+        // The root filesystem as it is now. Under the wrapper gVisor keeps its
+        // writes in its own overlay, which a commit cannot see: the rootfs is
+        // streamed out ([`Self::needs_rootfs_stream`]).
+        if self.needs_rootfs_stream(&i).await {
             self.export_import_as(name, PREPARED_REPO, tag, config_changes(i.config.as_ref()))
                 .await?;
         } else {
@@ -2208,6 +2353,27 @@ fn token_tar(token: &str) -> Result<Vec<u8>> {
     Ok(b.into_inner()?)
 }
 
+/// The path whose filesystem receives a pulled image: the engine's data
+/// root when dockerd runs directly on this Linux host and the root is
+/// measurable here, otherwise `home` (an engine in a VM reports a root that
+/// is not a host path, and its disk image lives under the host's home).
+fn pull_space_path(
+    kind: &EngineKind,
+    os: &str,
+    root: Option<&str>,
+    probe: &dyn crate::disk::SpaceProbe,
+    home: std::path::PathBuf,
+) -> std::path::PathBuf {
+    if *kind == EngineKind::NativeLinux
+        && os == "linux"
+        && let Some(root) = root.filter(|r| std::path::Path::new(r).is_absolute())
+        && probe.space(std::path::Path::new(root)).is_ok()
+    {
+        return std::path::PathBuf::from(root);
+    }
+    home
+}
+
 impl ContainerRuntime {
     /// Whether the engine runs in a VM whose published ports a forwarder
     /// opens on this machine under the same number (Colima and the built-in
@@ -2218,6 +2384,10 @@ impl ContainerRuntime {
     fn forwards_ports_by_number(&self) -> bool {
         matches!(self.endpoint.kind, EngineKind::Colima { .. })
             || (cfg!(target_os = "macos") && crate::managed::is_endpoint(&self.endpoint.uri))
+            // The Hyper-V runtime's own forwarder ([`crate::managed::hyperv`]).
+            || (cfg!(windows)
+                && crate::managed::hyperv::provisioned()
+                && crate::managed::is_endpoint(&self.endpoint.uri))
     }
 
     /// Writes a container's Spaces token to [`TOKEN_FILE`] in its rootfs on
@@ -2874,6 +3044,33 @@ impl GuestExec for DockerExec {
 /// Gives every binding of `bindings` without a host port one this machine
 /// has free on loopback now (see
 /// [`ContainerRuntime::forwards_ports_by_number`]).
+/// Pings of an engine whose socket accepts but does not answer yet.
+const PING_ATTEMPTS: u32 = 5;
+/// The pause between those pings (about 8 s in all).
+const PING_PAUSE: Duration = Duration::from_secs(2);
+
+/// Runs `ping` up to `attempts` times, pausing `pause` between tries, and
+/// returns the first success or the last error.
+async fn ping_patiently<T, E, F, Fut>(
+    mut ping: F,
+    attempts: u32,
+    pause: Duration,
+) -> std::result::Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match ping().await {
+            Ok(v) => return Ok(v),
+            Err(e) if tries >= attempts.max(1) => return Err(e),
+            Err(_) => tokio::time::sleep(pause).await,
+        }
+    }
+}
+
 /// Starts of one container that may meet a taken host port
 /// ([`is_port_conflict`]).
 const PORT_CONFLICT_ATTEMPTS: u32 = 3;
@@ -3295,6 +3492,99 @@ fn pull_fraction(download: Option<f64>, extract: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    /// A Space that keeps its files starts on plain runsc; restoring a memory
+    /// checkpoint, or discarding files, runs under the cua-runsc wrapper.
+    #[test]
+    fn a_space_that_keeps_its_files_skips_the_wrapper_unless_it_restores() {
+        assert!(
+            !wants_wrapper(false, true),
+            "a fresh start that keeps files"
+        );
+        assert!(
+            wants_wrapper(true, true),
+            "a restore always needs the wrapper"
+        );
+        assert!(
+            wants_wrapper(false, false),
+            "files discarded: today's behavior"
+        );
+        assert!(wants_wrapper(true, false));
+    }
+
+    /// A checkpoint of a Space that keeps its files is a `docker commit`: the
+    /// stream through `exec tar` took 46 s to 6 minutes for a desktop image.
+    #[test]
+    fn only_a_gvisor_root_a_commit_cannot_see_is_streamed() {
+        assert!(
+            !stream_rootfs(true, true, true),
+            "plain runsc, files kept: commit"
+        );
+        assert!(
+            stream_rootfs(true, true, false),
+            "wrapper or root:self: stream"
+        );
+        assert!(!stream_rootfs(true, false, false), "not running: commit");
+        assert!(!stream_rootfs(false, true, false), "runc: commit");
+    }
+
+    #[test]
+    fn files_are_kept_unless_discard_is_asked_for() {
+        assert!(
+            keep_files_from(None) && keep_files_from(Some("keep")) && keep_files_from(Some(""))
+        );
+        assert!(!keep_files_from(Some("discard")) && !keep_files_from(Some(" discard ")));
+    }
+
+    /// An engine that does not know the container says so (`Ok(None)`, so the
+    /// caller asks the next engine); one that has it returns its console.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn console_log_tells_a_missing_container_from_a_present_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = c.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let reply = if req.contains("/containers/present/logs") {
+                        // One stdout frame (multiplexed stream): "hello\n".
+                        let mut body = vec![1u8, 0, 0, 0, 0, 0, 0, 6];
+                        body.extend_from_slice(b"hello\n");
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.docker.raw-stream\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend(body);
+                        r
+                    } else {
+                        let body = br#"{"message":"No such container: absent"}"#;
+                        let mut r = format!(
+                            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(body);
+                        r
+                    };
+                    let _ = c.write_all(&reply).await;
+                });
+            }
+        });
+        let uri = format!("unix://{}", sock.display());
+        assert_eq!(console_log(&uri, "absent", 10).await.unwrap(), None);
+        assert_eq!(
+            console_log(&uri, "present", 10).await.unwrap().as_deref(),
+            Some("hello\n")
+        );
+    }
     use super::*;
 
     #[test]
@@ -3304,6 +3594,65 @@ mod tests {
         assert!(!require_gvisor_from(Some("0")));
         assert!(!require_gvisor_from(Some("")));
         assert!(!require_gvisor_from(None));
+    }
+
+    struct NoSpace;
+    impl crate::disk::SpaceProbe for NoSpace {
+        fn space(&self, _: &std::path::Path) -> std::io::Result<crate::disk::Space> {
+            Err(std::io::Error::other("unreadable"))
+        }
+    }
+    struct Roomy;
+    impl crate::disk::SpaceProbe for Roomy {
+        fn space(&self, _: &std::path::Path) -> std::io::Result<crate::disk::Space> {
+            Ok(crate::disk::Space {
+                available: 1 << 40,
+                total: 1 << 41,
+            })
+        }
+    }
+
+    #[test]
+    fn pull_space_follows_the_engine_data_root_only_on_a_native_host() {
+        let home = std::path::PathBuf::from("/home/u/.cua");
+        let root = Some("/var/lib/docker");
+        let pick = |k: &EngineKind, os, r, p: &dyn crate::disk::SpaceProbe| {
+            pull_space_path(k, os, r, p, home.clone())
+        };
+        assert_eq!(
+            pick(&EngineKind::NativeLinux, "linux", root, &Roomy),
+            std::path::PathBuf::from("/var/lib/docker")
+        );
+        // Unknown root, unreadable root, or an engine in a VM: the host check.
+        assert_eq!(pick(&EngineKind::NativeLinux, "linux", None, &Roomy), home);
+        assert_eq!(
+            pick(&EngineKind::NativeLinux, "linux", root, &NoSpace),
+            home
+        );
+        assert_eq!(pick(&EngineKind::NativeLinux, "macos", root, &Roomy), home);
+        let colima = EngineKind::Colima {
+            profile: "default".into(),
+        };
+        assert_eq!(pick(&colima, "linux", root, &Roomy), home);
+        assert_eq!(
+            pick(&EngineKind::DockerDesktop, "macos", root, &Roomy),
+            home
+        );
+    }
+
+    #[test]
+    fn pull_space_path_rejects_a_relative_root() {
+        let home = std::path::PathBuf::from("/h");
+        assert_eq!(
+            pull_space_path(
+                &EngineKind::NativeLinux,
+                "linux",
+                Some("docker"),
+                &Roomy,
+                home.clone()
+            ),
+            home
+        );
     }
 
     #[tokio::test]
@@ -3625,6 +3974,50 @@ mod tests {
         assert_eq!(req[0].driver.as_deref(), Some("nvidia"));
         assert_eq!(req[0].count, Some(-1), "all of them");
         assert_eq!(req[0].capabilities, Some(vec![vec!["gpu".to_string()]]));
+    }
+
+    #[tokio::test]
+    async fn a_slow_engine_gets_more_pings_before_the_create_fails() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = AtomicU32::new(0);
+        // Answers on the third ping, like an engine still starting.
+        let r: std::result::Result<&str, &str> = ping_patiently(
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                async move { if n < 3 { Err("starting") } else { Ok("OK") } }
+            },
+            5,
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(r, Ok("OK"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // One that never answers stops at the limit and keeps the last error.
+        let calls = AtomicU32::new(0);
+        let r: std::result::Result<(), u32> = ping_patiently(
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                async move { Err(n) }
+            },
+            4,
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(r, Err(4));
+
+        // One attempt (a socket that is not even accepting) does not wait.
+        let calls = AtomicU32::new(0);
+        let _: std::result::Result<(), ()> = ping_patiently(
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err(()) }
+            },
+            1,
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

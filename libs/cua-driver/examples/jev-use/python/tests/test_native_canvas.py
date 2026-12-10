@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import replace
 import tempfile
 import unittest
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -44,13 +44,17 @@ CANVAS_FIXTURES = {"linux": "canvas-linux", "windows": "canvas-windows", "macos"
 
 
 def observation(name: str) -> NativeObservation:
-    payload = json.loads((FIXTURES / f"{name}-window-state-initial-v1.json").read_text(encoding="utf-8"))
+    payload = json.loads(
+        (FIXTURES / f"{name}-window-state-initial-v1.json").read_text(encoding="utf-8")
+    )
     return NativeObservation.from_window_state(
         payload, expected_pid=payload["pid"], expected_window_id=payload["window_id"]
     )
 
 
-def canvas_sources(platform: str, *, visual: bool = True, foreground_ids=frozenset()) -> TaskSources:
+def canvas_sources(
+    platform: str, *, visual: bool = True, foreground_ids=frozenset()
+) -> TaskSources:
     observed = observation(CANVAS_FIXTURES[platform])
     ax = NativeAccessibilitySource.from_observation(observed, platform)
     if not visual:
@@ -61,8 +65,14 @@ def canvas_sources(platform: str, *, visual: bool = True, foreground_ids=frozens
     )
     regions += (VisualRegion("r9", "text", "CHOOSE A SIGNAL", None, 0.95, False, 40, 30, 300, 30),)
     parsed = VisualObservation(
-        observed.capture_id or "", "ref", 762, 492, observed.pid, observed.window_id,
-        (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), regions,
+        observed.capture_id or "",
+        "ref",
+        762,
+        492,
+        observed.pid,
+        observed.window_id,
+        (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        regions,
     )
     return TaskSources(
         ax=ax,
@@ -87,19 +97,32 @@ class ApplicationElementsTest(unittest.TestCase):
     def test_recorded_harness_trees_have_application_elements(self) -> None:
         for harness in ("appkit", "wpf", "winui3", "gtk3"):
             with self.subTest(harness=harness):
-                self.assertTrue(has_application_elements(observation(harness), HARNESSES[harness].platform))
+                self.assertTrue(
+                    has_application_elements(observation(harness), HARNESSES[harness].platform)
+                )
 
     def test_windows_title_bar_counts_as_chrome_only_on_windows(self) -> None:
         # Linux has no chrome rule, so the same buttons count as application elements.
         self.assertTrue(has_application_elements(observation("canvas-windows"), "linux"))
 
     def test_macos_menu_bar_and_window_buttons_are_not_content(self) -> None:
-        payload = json.loads((FIXTURES / "canvas-macos-window-state-initial-v1.json").read_text(encoding="utf-8"))
+        payload = json.loads(
+            (FIXTURES / "canvas-macos-window-state-initial-v1.json").read_text(encoding="utf-8")
+        )
         # The menu bar and unlabeled window buttons count as content on other platforms.
         self.assertTrue(has_application_elements(observation("canvas-macos"), "linux"))
         cases = {
-            "labeled window button": {"element_index": 90, "parent_index": 0, "role": "AXButton", "label": "Save"},
-            "unlabeled nested button": {"element_index": 91, "parent_index": 92, "role": "AXButton"},
+            "labeled window button": {
+                "element_index": 90,
+                "parent_index": 0,
+                "role": "AXButton",
+                "label": "Save",
+            },
+            "unlabeled nested button": {
+                "element_index": 91,
+                "parent_index": 92,
+                "role": "AXButton",
+            },
             "group": {"element_index": 92, "parent_index": 0, "role": "AXGroup"},
         }
         for name, extra in cases.items():
@@ -109,7 +132,8 @@ class ApplicationElementsTest(unittest.TestCase):
                     elements.append(cases["group"])
                 observed = NativeObservation.from_window_state(
                     {**payload, "elements": elements},
-                    expected_pid=payload["pid"], expected_window_id=payload["window_id"],
+                    expected_pid=payload["pid"],
+                    expected_window_id=payload["window_id"],
                 )
                 self.assertTrue(has_application_elements(observed, "macos"))
 
@@ -120,7 +144,9 @@ class FallbackRuleTest(unittest.TestCase):
         for platform in CANVAS_FIXTURES:
             with self.subTest(platform=platform):
                 sources = canvas_sources(platform, visual=False)
-                self.assertEqual(visual_fallback_reason(sources, task, 0), "no_application_elements")
+                self.assertEqual(
+                    visual_fallback_reason(sources, task, 0), "no_application_elements"
+                )
 
     def test_partial_tree_with_application_elements_never_falls_back(self) -> None:
         task = native_task(CANVAS_TASK_ID, Path("/tmp/none.json"))
@@ -130,11 +156,15 @@ class FallbackRuleTest(unittest.TestCase):
 
     def test_truncated_or_uncaptured_trees_never_fall_back(self) -> None:
         task = native_task(CANVAS_TASK_ID, Path("/tmp/none.json"))
-        payload = json.loads((FIXTURES / "canvas-linux-window-state-initial-v1.json").read_text(encoding="utf-8"))
+        payload = json.loads(
+            (FIXTURES / "canvas-linux-window-state-initial-v1.json").read_text(encoding="utf-8")
+        )
         for change in ({"truncated": True}, {"capture_id": None}):
             with self.subTest(change=change):
                 observed = NativeObservation.from_window_state(
-                    {**payload, **change}, expected_pid=payload["pid"], expected_window_id=payload["window_id"]
+                    {**payload, **change},
+                    expected_pid=payload["pid"],
+                    expected_window_id=payload["window_id"],
                 )
                 ax = NativeAccessibilitySource.from_observation(observed, "linux")
                 self.assertIsNone(visual_fallback_reason(TaskSources(ax=ax), task, 0))
@@ -156,7 +186,9 @@ class CanvasTaskTest(unittest.TestCase):
         low = [replace(region, confidence=0.75) for region in sources.visual.observation.regions]
         observed = replace(sources.visual.observation, regions=tuple(low))
         self.assertIsNone(VisualRegionSource(observed, "background", True).find("button", "Save"))
-        self.assertIsNotNone(VisualRegionSource(observed, "background", True, 0.7).find("button", "Save"))
+        self.assertIsNotNone(
+            VisualRegionSource(observed, "background", True, 0.7).find("button", "Save")
+        )
 
     def test_registry(self) -> None:
         self.assertIn(CANVAS_TASK_ID, NATIVE_TASK_IDS)
@@ -172,7 +204,9 @@ class CanvasTaskTest(unittest.TestCase):
             with self.subTest(platform=platform):
                 sources = canvas_sources(platform)
                 step = task.plan(sources)
-                self.assertEqual([c.id for c in step.candidates], ["visual:cancel", "reobserve", "abstain"])
+                self.assertEqual(
+                    [c.id for c in step.candidates], ["visual:cancel", "reobserve", "abstain"]
+                )
                 save = step.candidates[0]
                 self.assertEqual(save.source, "visual")
                 self.assertEqual(save.tool, "click")
@@ -190,10 +224,14 @@ class CanvasTaskTest(unittest.TestCase):
         refused = frozenset({"visual:cancel"})
         allowed = native_task(CANVAS_TASK_ID, Path("/tmp/none.json"), allow_foreground=True)
         step = allowed.plan(canvas_sources("linux", foreground_ids=refused))
-        self.assertEqual([c.id for c in step.candidates], ["visual:cancel:foreground", "reobserve", "abstain"])
+        self.assertEqual(
+            [c.id for c in step.candidates], ["visual:cancel:foreground", "reobserve", "abstain"]
+        )
         self.assertEqual(step.candidates[0].arguments["delivery_mode"], "foreground")
         self.assertEqual(
-            choose_mock_for_task(allowed, canvas_sources("linux", foreground_ids=refused), step.candidates, [])[0],
+            choose_mock_for_task(
+                allowed, canvas_sources("linux", foreground_ids=refused), step.candidates, []
+            )[0],
             "visual:cancel:foreground",
         )
         denied = native_task(CANVAS_TASK_ID, Path("/tmp/none.json"))
@@ -219,16 +257,22 @@ class JournalTest(unittest.TestCase):
             state = Path(work) / "state.json"
             url, close = verify_native.start_journal(verify_native.HARNESSES["canvas"], state)
             try:
-                for published in ({"pid": 5, "selected": None, "action_count": 0},
-                                  {"pid": 5, "selected": "save", "action_count": 1}):
+                for published in (
+                    {"pid": 5, "selected": None, "action_count": 0},
+                    {"pid": 5, "selected": "save", "action_count": 1},
+                ):
                     request = urllib.request.Request(
-                        url, data=json.dumps(published).encode(), method="POST",
+                        url,
+                        data=json.dumps(published).encode(),
+                        method="POST",
                         headers={"Content-Type": "application/json"},
                     )
                     with urllib.request.urlopen(request, timeout=5) as response:
                         self.assertEqual(response.status, 204)
                     written = json.loads(state.read_text(encoding="utf-8"))
-                    self.assertEqual(written, {**published, "schema": "cua.visual_canvas_task_state_v1"})
+                    self.assertEqual(
+                        written, {**published, "schema": "cua.visual_canvas_task_state_v1"}
+                    )
             finally:
                 close()
         self.assertTrue(url.startswith("http://127.0.0.1:"))

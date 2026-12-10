@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "python"))
 
 from driver_env import driver_environment  # noqa: E402
 
-
 REQUIRED_TOOLS = {
     "browser_click",
     "browser_navigate",
@@ -21,6 +20,8 @@ REQUIRED_TOOLS = {
     "get_browser_state",
     "list_windows",
 }
+
+
 async def verify() -> None:
     params = StdioServerParameters(
         command=os.getenv("CUA_DRIVER_BIN", "cua-driver"), args=["mcp"], env=driver_environment()
@@ -40,9 +41,7 @@ async def verify() -> None:
             click_properties = (
                 click_schema.get("properties", {}) if isinstance(click_schema, dict) else {}
             )
-            visual_available = (
-                "parse_visual_regions" in names and "capture_id" in click_properties
-            )
+            visual_available = "parse_visual_regions" in names and "capture_id" in click_properties
             print(
                 f"MCP initialize and tools/list verified {len(REQUIRED_TOOLS)} required tools; "
                 f"capture-bound visual adapter available: {visual_available}"

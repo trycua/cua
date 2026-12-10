@@ -2,6 +2,8 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 
 import { REQUEST_SCHEMA_V2 } from './choose_action.js';
 import {
@@ -67,10 +69,7 @@ test('config is explicit and bounded', () => {
 });
 
 test('API key requires HTTPS and URL credentials are rejected', () => {
-  assert.throws(
-    () => validateOpenJevBaseUrl('http://jev.example', true),
-    /https/
-  );
+  assert.throws(() => validateOpenJevBaseUrl('http://jev.example', true), /https/);
   assert.throws(
     () => validateOpenJevBaseUrl('https://user:pass@jev.example', false),
     /embed credentials/
@@ -84,14 +83,8 @@ test('API key requires HTTPS and URL credentials are rejected', () => {
 });
 
 test('System One endpoint is canonical', () => {
-  assert.equal(
-    openJevSystemOneUrl('https://jev.example/v1'),
-    'https://jev.example/v1/systemone'
-  );
-  assert.equal(
-    openJevSystemOneUrl('https://jev.example'),
-    'https://jev.example/v1/systemone'
-  );
+  assert.equal(openJevSystemOneUrl('https://jev.example/v1'), 'https://jev.example/v1/systemone');
+  assert.equal(openJevSystemOneUrl('https://jev.example'), 'https://jev.example/v1/systemone');
   assert.equal(
     openJevSystemOneUrl('https://jev.example/v1/systemone'),
     'https://jev.example/v1/systemone'
@@ -149,7 +142,7 @@ test('unknown candidate is rejected', async () => {
   };
   const model = new OpenJevDecisionModel(
     { baseUrl: 'https://jev.example', apiKey: '', model: 'openjev', timeoutMs: 1000 },
-    async () => bad,
+    async () => bad
   );
   await assert.rejects(model.score(request()), OpenJevError);
 });
@@ -165,7 +158,7 @@ test('bad probability mass and argmax are rejected', async () => {
   };
   const model = new OpenJevDecisionModel(
     { baseUrl: 'https://jev.example', apiKey: '', model: 'openjev', timeoutMs: 1000 },
-    async () => bad,
+    async () => bad
   );
   await assert.rejects(model.score(request()), /argmax/);
 });
@@ -173,7 +166,7 @@ test('bad probability mass and argmax are rejected', async () => {
 test('missing answers is bounded invalid_response', async () => {
   const model = new OpenJevDecisionModel(
     { baseUrl: 'https://jev.example', apiKey: '', model: 'openjev', timeoutMs: 1000 },
-    async () => ({ model: 'x' }),
+    async () => ({ model: 'x' })
   );
   await assert.rejects(
     model.score(request()),
@@ -188,9 +181,7 @@ type Deferred<T> = {
 };
 
 function deferred<T>(): Deferred<T> {
-  return (
-    Promise as PromiseConstructor & { withResolvers<T>(): Deferred<T> }
-  ).withResolvers<T>();
+  return (Promise as PromiseConstructor & { withResolvers<T>(): Deferred<T> }).withResolvers<T>();
 }
 
 type Loopback = {
@@ -342,10 +333,19 @@ test('loopback body that stalls past the timeout is a bounded timeout', async ()
       model: 'openjev',
       timeoutMs: 200,
     });
-    await assert.rejects(
-      model.score(request()),
-      (error: unknown) => error instanceof OpenJevError && error.code === 'timeout'
-    );
+    // Collect garbage while the body stalls: the timeout must not depend on
+    // an unreferenced signal or abort hook surviving GC.
+    setFlagsFromString('--expose-gc');
+    const gc = runInNewContext('gc') as () => void;
+    const collector = setInterval(gc, 10);
+    try {
+      await assert.rejects(
+        model.score(request()),
+        (error: unknown) => error instanceof OpenJevError && error.code === 'timeout'
+      );
+    } finally {
+      clearInterval(collector);
+    }
     assert.deepEqual(hits, ['/v1/systemone']);
   } finally {
     server.closeAllConnections();

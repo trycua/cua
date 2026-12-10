@@ -2438,6 +2438,7 @@ impl VmmLocal {
         s.container_runtime = spec.container_runtime.clone();
         s.restrict_network = spec.restrict_network;
         s.forkable = spec.forkable;
+        s.keep_files = spec.keep_files;
         s.egress = spec.egress.clone();
         s.network = spec.network.clone();
         s.tree = spec.tree.clone();
@@ -2996,6 +2997,7 @@ impl LocalRuntime for VmmLocal {
         }
         s.env = spec.env.clone();
         s.forkable = spec.forkable;
+        s.keep_files = spec.keep_files;
         let inst = rt.start(&s).await.map_err(rt_err)?;
         Ok(LocalInstance {
             backend: runtime_label(&inst),
@@ -4529,10 +4531,15 @@ mod tests {
         if !managed::in_use() {
             assert_eq!(local.power_control("gvisor"), Some(PowerControl::Suspend));
         }
-        assert_eq!(
-            local.power_control("firecracker"),
-            Some(PowerControl::Suspend)
-        );
+        // On Windows the "firecracker" microVM is a QEMU VM with no
+        // snapshots, so power_control() deliberately stops it (see the
+        // `"firecracker" if cfg!(windows)` arm); elsewhere it pauses in memory.
+        let firecracker = if cfg!(windows) {
+            PowerControl::Stop
+        } else {
+            PowerControl::Suspend
+        };
+        assert_eq!(local.power_control("firecracker"), Some(firecracker));
     }
 
     /// A Mac's microVMs under cua-vz: found by their label, paused when
@@ -4739,6 +4746,7 @@ mod tests {
             warm: None,
             mounts: vec![],
             forkable: false,
+            keep_files: None,
         };
         let got = VmmLocal::default().prepare(&spec).await;
         cua_image::resolve::set_source(None);

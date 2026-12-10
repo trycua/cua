@@ -42,10 +42,9 @@ use crate::browser_standard_user::{
     browser_launch_context, require_profile_writable, spawn_with_token, with_impersonation,
     BrowserLaunchContext,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, E_ACCESSDENIED, FILETIME, HWND, LPARAM, NO_ERROR,
-    RECT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, E_ACCESSDENIED, FILETIME, HWND, LPARAM, NO_ERROR, RECT,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
@@ -53,7 +52,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
+    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::Storage::FileSystem::{
@@ -160,6 +159,12 @@ fn isolated_browser_candidates_from_roots(
             program_files_x86.to_owned(),
             "CN=Microsoft Corporation",
             "O=Microsoft Corporation",
+        ),
+        (
+            program_files.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            program_files.to_owned(),
+            "CN=Brave Software, Inc.",
+            "O=Brave Software, Inc.",
         ),
     ]
 }
@@ -647,6 +652,7 @@ fn trusted_windows_installation(
 fn isolated_browser_product_name(executable: &std::path::Path) -> &'static str {
     match browser_product(&executable.to_string_lossy()) {
         BrowserProduct::MicrosoftEdge => "Edge",
+        BrowserProduct::Brave => "Brave",
         _ => "Chrome",
     }
 }
@@ -1092,7 +1098,7 @@ fn physical_displays() -> Vec<PhysicalDisplay> {
     let mut displays: Vec<PhysicalDisplay> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(collect),
             LPARAM(&mut displays as *mut Vec<PhysicalDisplay> as isize),
@@ -1221,11 +1227,14 @@ fn overlay_window_and_scale(window_id: u64) -> Option<(u64, f64)> {
     Some((overlay_window, scale))
 }
 
+/// Rows come from the listener-only table, so neither `dwState` nor the remote
+/// endpoint is kept: on Windows 11 10.0.26300.9818 `dwState` is unreliable
+/// there (live listeners report 0, 1, 2 or 6), and Windows documents the
+/// remote fields of a listening row as having no meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TcpOwnerRow {
     local_ip: IpAddr,
     local_port: u16,
-    state: u32,
     owner_pid: u32,
 }
 
@@ -1239,11 +1248,7 @@ const TCP_OWNER_TABLE_READ_ATTEMPTS: usize = 3;
 fn select_loopback_listeners(rows: &[TcpOwnerRow], allowed_pids: &[u32]) -> Vec<(u16, u32)> {
     let mut listeners = rows
         .iter()
-        .filter(|row| {
-            row.state == MIB_TCP_STATE_LISTEN.0 as u32
-                && row.local_ip.is_loopback()
-                && allowed_pids.contains(&row.owner_pid)
-        })
+        .filter(|row| row.local_ip.is_loopback() && allowed_pids.contains(&row.owner_pid))
         .map(|row| (row.local_port, row.owner_pid))
         .collect::<Vec<_>>();
     listeners.sort_unstable();
@@ -1412,7 +1417,6 @@ fn windows_loopback_listeners_with(
             .map(|row| TcpOwnerRow {
                 local_ip: IpAddr::V4(Ipv4Addr::from(u32::from_be(row.dwLocalAddr))),
                 local_port: network_port(row.dwLocalPort),
-                state: row.dwState,
                 owner_pid: row.dwOwningPid,
             }),
         );
@@ -1429,7 +1433,6 @@ fn windows_loopback_listeners_with(
             .map(|row| TcpOwnerRow {
                 local_ip: IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr)),
                 local_port: network_port(row.dwLocalPort),
-                state: row.dwState,
                 owner_pid: row.dwOwningPid,
             }),
         );
@@ -1441,7 +1444,7 @@ fn windows_loopback_listeners(allowed_pids: &[u32]) -> Result<Vec<(u16, u32)>, B
     windows_loopback_listeners_with(allowed_pids, query_tcp_owner_table)
 }
 
-fn system_directory_path() -> Result<PathBuf, BrowserRefusal> {
+pub(crate) fn system_directory_path() -> Result<PathBuf, BrowserRefusal> {
     let mut buffer = [0u16; 32768];
     let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
     if length == 0 || length >= buffer.len() {
@@ -1982,6 +1985,10 @@ impl BrowserPlatform for WindowsBrowserPlatform {
             )
             .with_detail(serde_json::json!({ "candidates": diagnostics }))),
         }
+    }
+
+    fn managed_extension_policy(&self, executable: &str) -> Option<String> {
+        crate::browser_managed_policy::managed_extension_policy(executable)
     }
 
     fn spawn_isolated_browser(
@@ -2594,6 +2601,24 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         })
     }
 
+    async fn dismiss_abandoned_existing_profile_consent(
+        &self,
+        pid: i64,
+        window_id: u64,
+    ) -> Result<bool, BrowserRefusal> {
+        let Ok(pid) = u32::try_from(pid) else {
+            return Ok(false);
+        };
+        tokio::task::spawn_blocking(move || crate::browser_consent_ui::dismiss(pid, window_id))
+            .await
+            .unwrap_or_else(|join_error| {
+                Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    format!("could not close the abandoned browser consent prompt: {join_error}"),
+                ))
+            })
+    }
+
     async fn handle_existing_profile_consent(
         &self,
         request: BrowserConsentRequest,
@@ -2654,6 +2679,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE_LISTEN;
 
     fn display(left: i32, top: i32, right: i32, bottom: i32, scale: f64) -> PhysicalDisplay {
         PhysicalDisplay {
@@ -2782,7 +2808,7 @@ mod tests {
             std::path::Path::new(r"D:\Apps"),
             std::path::Path::new(r"E:\Apps32"),
         );
-        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates.len(), 5);
         assert_eq!(
             candidates[0].0,
             PathBuf::from(r"D:\Apps\Google\Chrome\Application\chrome.exe")
@@ -2795,6 +2821,15 @@ mod tests {
             candidates[2].0,
             PathBuf::from(r"D:\Apps\Microsoft\Edge\Application\msedge.exe")
         );
+        assert_eq!(
+            candidates[4].0,
+            PathBuf::from(r"D:\Apps\BraveSoftware\Brave-Browser\Application\brave.exe")
+        );
+        assert_eq!(
+            (candidates[4].2, candidates[4].3),
+            ("CN=Brave Software, Inc.", "O=Brave Software, Inc.")
+        );
+        assert_eq!(isolated_browser_product_name(&candidates[4].0), "Brave");
     }
 
     #[test]
@@ -2829,6 +2864,12 @@ mod tests {
                 "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
                 "CN=Microsoft Corporation",
                 "O=Microsoft Corporation",
+            ),
+            (
+                // the comma in the name is quoted in Windows' rendering
+                r#"CN="Brave Software, Inc.", O="Brave Software, Inc.", L=San Francisco, S=California, C=US"#,
+                "CN=Brave Software, Inc.",
+                "O=Brave Software, Inc.",
             ),
         ] {
             let details = format!("Valid\r\n{subject}\r\n");
@@ -3209,37 +3250,27 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn native_listener_selection_requires_loopback_listen_state_and_process_tree() {
+    fn native_listener_selection_requires_loopback_and_process_tree() {
         let rows = [
             TcpOwnerRow {
                 local_ip: "127.0.0.1".parse().unwrap(),
                 local_port: 9222,
-                state: MIB_TCP_STATE_LISTEN.0 as u32,
                 owner_pid: 42,
             },
             TcpOwnerRow {
                 local_ip: "0.0.0.0".parse().unwrap(),
                 local_port: 9333,
-                state: MIB_TCP_STATE_LISTEN.0 as u32,
                 owner_pid: 43,
             },
             TcpOwnerRow {
                 local_ip: "::1".parse().unwrap(),
                 local_port: 9444,
-                state: MIB_TCP_STATE_LISTEN.0 as u32,
                 owner_pid: 43,
             },
             TcpOwnerRow {
                 local_ip: "127.0.0.1".parse().unwrap(),
                 local_port: 9555,
-                state: MIB_TCP_STATE_LISTEN.0 as u32,
                 owner_pid: 7,
-            },
-            TcpOwnerRow {
-                local_ip: "127.0.0.1".parse().unwrap(),
-                local_port: 9666,
-                state: 5,
-                owner_pid: 42,
             },
         ];
         assert_eq!(
@@ -3253,7 +3284,6 @@ mod tests {
         let row = TcpOwnerRow {
             local_ip: "127.0.0.1".parse().unwrap(),
             local_port: 9222,
-            state: MIB_TCP_STATE_LISTEN.0 as u32,
             owner_pid: 43,
         };
         assert_eq!(
@@ -3362,6 +3392,81 @@ mod tests {
         })
         .unwrap();
         assert_eq!(listeners, vec![(9222, 42)]);
+    }
+
+    #[test]
+    fn native_listener_discovery_ignores_unreliable_row_states() {
+        // 10.0.26300.9818 reports live listeners as 0, 1 or 6, and the remote
+        // fields of a listening row have no documented meaning.
+        const LISTEN: u32 = MIB_TCP_STATE_LISTEN.0 as u32;
+        let ipv4_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let row = |state: u32, local_port: u16, remote_addr: Ipv4Addr, remote_port: u16| {
+            MIB_TCPROW_OWNER_PID {
+                dwState: state,
+                dwLocalAddr: u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()),
+                dwLocalPort: u32::from(local_port.to_be()),
+                dwRemoteAddr: u32::from_ne_bytes(remote_addr.octets()),
+                dwRemotePort: u32::from(remote_port.to_be()),
+                dwOwningPid: 42,
+            }
+        };
+        let ipv4 = owner_table_bytes(
+            ipv4_offset,
+            &[
+                row(0, 9222, Ipv4Addr::UNSPECIFIED, 0),
+                row(1, 9223, Ipv4Addr::UNSPECIFIED, 0),
+                row(6, 9224, Ipv4Addr::UNSPECIFIED, 0),
+                row(LISTEN, 9225, Ipv4Addr::UNSPECIFIED, 0),
+                row(LISTEN, 9226, Ipv4Addr::new(10, 0, 0, 1), 50_000),
+            ],
+        );
+        let ipv6_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+        let ipv6 = owner_table_bytes(
+            ipv6_offset,
+            &[
+                MIB_TCP6ROW_OWNER_PID {
+                    ucLocalAddr: Ipv6Addr::LOCALHOST.octets(),
+                    dwLocalScopeId: 0,
+                    dwLocalPort: u32::from(9227_u16.to_be()),
+                    ucRemoteAddr: Ipv6Addr::UNSPECIFIED.octets(),
+                    dwRemoteScopeId: 0,
+                    dwRemotePort: 0,
+                    dwState: 0,
+                    dwOwningPid: 42,
+                },
+                MIB_TCP6ROW_OWNER_PID {
+                    ucLocalAddr: Ipv6Addr::LOCALHOST.octets(),
+                    dwLocalScopeId: 0,
+                    dwLocalPort: u32::from(9228_u16.to_be()),
+                    ucRemoteAddr: Ipv6Addr::LOCALHOST.octets(),
+                    dwRemoteScopeId: 0,
+                    dwRemotePort: u32::from(50_001_u16.to_be()),
+                    dwState: LISTEN,
+                    dwOwningPid: 42,
+                },
+            ],
+        );
+
+        let listeners = windows_loopback_listeners_with(&[42], |family| {
+            if family == u32::from(AF_INET.0) {
+                Ok(ipv4.clone())
+            } else {
+                Ok(ipv6.clone())
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            listeners,
+            vec![
+                (9222, 42),
+                (9223, 42),
+                (9224, 42),
+                (9225, 42),
+                (9226, 42),
+                (9227, 42),
+                (9228, 42)
+            ]
+        );
     }
 
     #[test]

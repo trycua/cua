@@ -122,7 +122,7 @@ fn check_permissions_output(driver_bin: &Path) -> Option<Vec<u8>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = PERMISSION_CHECK_TIMEOUT;
-        let out = std::process::Command::new(driver_bin)
+        let out = crate::service::no_window(&mut std::process::Command::new(driver_bin))
             .arg("check-permissions")
             .output()
             .ok()?;

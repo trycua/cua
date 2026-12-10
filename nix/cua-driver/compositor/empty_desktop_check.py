@@ -1,9 +1,10 @@
 """Install check: desktop pointer input on an empty desktop is delivered.
 
-With no window under the point, a desktop-scope click (`d`) or wheel (`e`)
-reaches no client, the same as a click on a bare X11 root window. The
-compositor must acknowledge it with `ok` instead of refusing it. A refusal
-breaks desktop-scope input on the empty headless desktop (#7966).
+With no window under the point, a desktop-scope click (`d`), wheel (`e`)
+or drag (`n` motions around a `p` press and release) reaches no client, the
+same as a click on a bare X11 root window. The compositor must acknowledge
+each with `ok` instead of refusing it. A refusal breaks desktop-scope
+input on the empty headless desktop (#7966).
 
 Usage: empty_desktop_check.py <control socket path>
 """
@@ -18,6 +19,11 @@ COMMANDS = (
     "d 640 512 1 272",
     # One vertical wheel line at the same point.
     "e 640 512 0 15.0",
+    # A desktop drag: move, press, move, release.
+    "n 600 500",
+    "p 600 500 272 1",
+    "n 700 540",
+    "p 700 540 272 0",
 )
 
 

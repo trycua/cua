@@ -2155,7 +2155,7 @@ mod key_prime_tests {
     #[test]
     fn attached_sheet_with_unreadable_element_window_is_already_key() {
         let sheet_focus = KeyFocus {
-            window: Some(AxWindowId { own: 55, root: 46 }),
+            window: Some(AxWindowId::sheet(55, 46)),
             element_window: None,
         };
         for target in [46, 55] {
@@ -2167,6 +2167,25 @@ mod key_prime_tests {
             );
             assert_eq!(r, Ok(KeyPrime::AlreadyKey));
         }
+
+        // Nested sheet chain (GoToWindow 82 -> NSOpenPanel 70 -> MainWindow 43)
+        // also stays AlreadyKey for any window in its ancestor chain.
+        let nested_focus = KeyFocus {
+            window: Some(AxWindowId::nested_sheet(82, &[70], 43)),
+            element_window: None,
+        };
+        for target in [43, 70, 82] {
+            let r = prime_exact_window_key(
+                target,
+                || nested_focus,
+                || panic!("nested sheet must not post key records"),
+                || panic!("nested sheet must not rewrite AXFocusedWindow"),
+            );
+            assert_eq!(r, Ok(KeyPrime::AlreadyKey));
+        }
+        // A sibling window is still refused.
+        let sibling = prime_exact_window_key(99, || nested_focus, || true, || true);
+        assert!(sibling.unwrap_err().contains("no keys were sent"));
     }
 }
 

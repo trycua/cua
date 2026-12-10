@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-setup"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-threads"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agents"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "base64 0.22.1",
  "cua-agent-setup",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "cua-auth"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "cua-chromium-storage"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "base64 0.22.1",
  "cua-teleport-bundle",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "cua-cluster"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "cua-connections"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "serde",
  "serde_json",
@@ -1352,14 +1352,14 @@ dependencies = [
 
 [[package]]
 name = "cua-create-failure"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "cua-daemon"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "axum",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "cua-daemon-core"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "cua-disk"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "bollard",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "cua-home"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "cua-host"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "cua-hotspot"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "futures-util",
  "tokio",
@@ -1497,7 +1497,7 @@ dependencies = [
 
 [[package]]
 name = "cua-icon-cache"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "cua-home",
  "hex",
@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "cua-image"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "cua-keyvault"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "cua-machine-seal"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "cua-home",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "cua-media-client"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "cua-media-protocol",
  "cua-media-transport",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "cua-media-protocol"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "serde",
  "serde_json",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "cua-media-transport"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "cua-media-protocol",
  "quinn",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "cua-mesh"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "cua-microvm-init"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -1646,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "cua-proto"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "pbjson",
  "pbjson-build",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "cua-push"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1678,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "cua-repo-cache"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "cua-home",
  "cua-telemetry",
@@ -1694,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "cua-sandbox-core"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "cua-share"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "bytes",
  "cua-sandbox-core",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "cua-snapshot-sync"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spaces"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "axum",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spaces-contract"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -1833,7 +1833,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spaces-ext"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-client"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "cua-teleport"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "aes 0.8.4",
  "block2",
@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "cua-teleport-bundle"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "cua-vmm"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "backhand",
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "cua-volume"
-version = "0.31.19"
+version = "0.31.20"
 dependencies = [
  "async-trait",
  "cua-home",

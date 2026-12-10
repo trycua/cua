@@ -4228,7 +4228,15 @@ mod gate_tests {
             "{after:?}"
         );
         assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 2);
-        let reverse = send("call", Some("start_session"), Some("ra-transport"), mcp).await;
+        // The closed MCP transport binds no label again, so a second MCP
+        // connection checks the reverse direction.
+        let reverse = send(
+            "call",
+            Some("start_session"),
+            Some("ra-transport"),
+            "mcp-owned-test-4724-second",
+        )
+        .await;
         assert_eq!(refusal(&reverse)["owner_transport"], "cli");
         assert_eq!(
             refusal(&reverse)["code"],

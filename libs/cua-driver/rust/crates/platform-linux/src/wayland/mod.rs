@@ -3164,12 +3164,9 @@ impl DesktopPointerRoute {
     }
 }
 
-/// Type Unicode text into the focused Wayland surface through the virtual
-/// keyboard protocol, keeping printable text off physical control-key codes.
-/// foreign-toplevel exposes no pid and Wayland delivers keys to the *focused*
-/// surface, so this is window_id-free; pair it with `click`/`activate` to put
-/// the intended window in focus first. Under niri, text goes out on niri's
-/// own keymap instead (see [`niri::keyboard`]).
+/// Type Unicode text into `window_id`, activating the surface first.
+/// The wlroots route uses printable virtual-keyboard positions; under niri,
+/// text uses the compositor's own keymap (see [`niri::keyboard`]).
 pub fn type_text(window_id: u64, text: &str) -> anyhow::Result<()> {
     type_into(Some(window_id), text)
 }

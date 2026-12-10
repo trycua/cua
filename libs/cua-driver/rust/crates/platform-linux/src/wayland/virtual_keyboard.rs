@@ -107,6 +107,8 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
     }
 }
 
+// Printable-keycode strategy adapted from wtype (MIT), by Tijs Zwinkels:
+// https://github.com/atx/wtype/commit/82bca82b2b27e3d044c7cd5c22a471c8c60df72e
 // Printable evdev positions only: Chromium can apply a control key's physical
 // meaning even when a virtual keymap assigns it a printable keysym (#9301).
 const TEXT_CODES: [u32; 48] = [

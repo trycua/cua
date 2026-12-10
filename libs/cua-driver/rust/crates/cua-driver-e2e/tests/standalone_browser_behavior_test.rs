@@ -6637,6 +6637,7 @@ addEventListener('load', () => fetch(window.__CUA_E2E_FIXTURE_JOURNAL_URL, {
             "abcdefghijklm?XYZ".to_owned(),
             (32u8..127).map(char::from).collect::<String>().repeat(3),
             "é ñ Ω 中 日本語 café".repeat(10),
+            "first line\nsecond line".to_owned(),
         ];
         for delay in [0, 1] {
             for text in &cases {
@@ -6656,15 +6657,27 @@ addEventListener('load', () => fetch(window.__CUA_E2E_FIXTURE_JOURNAL_URL, {
                     }),
                 );
                 assert!(!result.is_error(), "type_text failed: {}", result.raw);
-                let value = harness_cdp_call_at_url(
-                    &ws,
-                    "Runtime.evaluate",
-                    serde_json::json!({
-                        "expression": "document.getElementById('wayland-literal-editor').value",
-                        "returnByValue": true,
-                    }),
-                );
-                assert_eq!(value["result"]["value"].as_str(), Some(text.as_str()));
+                // Tool completion acknowledges delivery, not Chromium's event
+                // processing. Wait for exact DOM content without replaying input.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let value = harness_cdp_call_at_url(
+                        &ws,
+                        "Runtime.evaluate",
+                        serde_json::json!({
+                            "expression": "document.getElementById('wayland-literal-editor').value",
+                            "returnByValue": true,
+                        }),
+                    );
+                    if value["result"]["value"].as_str() == Some(text.as_str()) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "typed value did not settle (delay_ms={delay}): expected {text:?}, got {value}"
+                    );
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }

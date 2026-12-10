@@ -3084,7 +3084,19 @@ impl DesktopPointerRoute {
             ))
         };
         match self {
-            DesktopPointerRoute::Injected => Outcome::NotApplicable,
+            DesktopPointerRoute::Injected => {
+                if !is_inject_mode() {
+                    return Outcome::NotApplicable;
+                }
+                inject_drag_desktop(
+                    from,
+                    to,
+                    steps as u32,
+                    duration_ms,
+                    evdev_button(button as u32),
+                )
+                .into()
+            }
             DesktopPointerRoute::VirtualPointer => {
                 let (from, to) = match layout() {
                     Ok(points) => points,
@@ -3306,7 +3318,18 @@ impl KeyboardRoute {
     /// Type `text` on this route.
     pub(crate) fn type_text(self, window: Option<u64>, text: &str) -> Outcome<()> {
         match self {
-            KeyboardRoute::Injected | KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
+            // cua-compositor has no virtual keyboard for `wtype`; window-less
+            // text goes to the verified foreground target, as keys do.
+            KeyboardRoute::Injected => {
+                if window.is_some() || !is_inject_mode() {
+                    return Outcome::NotApplicable;
+                }
+                inject_focused_target()
+                    .and_then(|(pid, window_id)| inject_type_text(pid, window_id, text))
+                    .inspect(|()| note_route(KeyboardVia::Compositor))
+                    .into()
+            }
+            KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
             KeyboardRoute::Niri => {
                 if !niri::is_session() {
                     return Outcome::NotApplicable;
@@ -4053,6 +4076,55 @@ fn inject_scroll_desktop_lines(
 
 fn inject_scroll_desktop(x: i32, y: i32, direction: &str, amount: u32) -> anyhow::Result<()> {
     inject_send(&inject_scroll_desktop_lines(x, y, direction, amount)?)
+}
+
+/// Desktop drag lines for the nested compositor: move to `from`, press,
+/// `steps` motions toward `to` ending on it, release there. The compositor
+/// hit-tests the press like a desktop click and keeps the motions and the
+/// release on the pressed surface.
+fn inject_drag_desktop_lines(
+    from: (i32, i32),
+    to: (i32, i32),
+    steps: u32,
+    btn: u32,
+) -> Vec<String> {
+    let n = steps.clamp(1, MAX_DRAG_STEPS);
+    let mut lines = vec![
+        format!("n {} {}", from.0, from.1),
+        format!("p {} {} {btn} 1", from.0, from.1),
+    ];
+    lines.extend((1..=n).map(|s| {
+        let t = f64::from(s) / f64::from(n);
+        let x = f64::from(from.0) + (f64::from(to.0) - f64::from(from.0)) * t;
+        let y = f64::from(from.1) + (f64::from(to.1) - f64::from(from.1)) * t;
+        format!("n {} {}", x.round() as i64, y.round() as i64)
+    }));
+    lines.push(format!("p {} {} {btn} 0", to.0, to.1));
+    lines
+}
+
+/// Send [`inject_drag_desktop_lines`] spread over `duration_ms`. A failed
+/// line after the press still sends the release, so no button stays held.
+fn inject_drag_desktop(
+    from: (i32, i32),
+    to: (i32, i32),
+    steps: u32,
+    duration_ms: u64,
+    btn: u32,
+) -> anyhow::Result<()> {
+    let lines = inject_drag_desktop_lines(from, to, steps, btn);
+    let (release, lines) = lines.split_last().expect("a drag has a release line");
+    let gap = std::time::Duration::from_millis(duration_ms / (lines.len() as u64).max(1));
+    let mut result = Ok(());
+    for line in lines {
+        result = inject_send(std::slice::from_ref(line));
+        if result.is_err() {
+            break;
+        }
+        crate::interaction::pause(gap);
+    }
+    let released = inject_send(std::slice::from_ref(release));
+    result.and(released)
 }
 
 /// Reject any character the nested compositor cannot type before it reaches the
@@ -6076,6 +6148,27 @@ mod tests {
         assert_eq!(
             (window.x, window.y, window.width, window.height),
             (40, 50, 560, 757)
+        );
+    }
+
+    #[test]
+    fn desktop_drag_sends_press_motions_and_release_at_the_endpoints() {
+        assert_eq!(
+            inject_drag_desktop_lines((10, 20), (50, -20), 4, 272),
+            vec![
+                "n 10 20",
+                "p 10 20 272 1",
+                "n 20 10",
+                "n 30 0",
+                "n 40 -10",
+                "n 50 -20",
+                "p 50 -20 272 0",
+            ]
+        );
+        // Zero steps still reaches the endpoint before the release.
+        assert_eq!(
+            inject_drag_desktop_lines((1, 2), (3, 4), 0, 273),
+            vec!["n 1 2", "p 1 2 273 1", "n 3 4", "p 3 4 273 0"]
         );
     }
 

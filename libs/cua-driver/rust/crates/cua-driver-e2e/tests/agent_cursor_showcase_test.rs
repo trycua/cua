@@ -187,6 +187,18 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
                 "type_text on the empty niri desktop did not refuse exactly: {}",
                 typed.text()
             );
+        } else if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
+            // cua-compositor types only into a window the driver brought to
+            // the front, and this session brought none, so it refuses.
+            assert!(
+                typed.is_error()
+                    && typed.text().starts_with(
+                        "foreground_unavailable: cua-compositor has no verified foreground \
+                         target; call bring_to_front before desktop keyboard input"
+                    ),
+                "type_text on the empty cua-compositor desktop did not refuse exactly: {}",
+                typed.text()
+            );
         } else {
             assert!(!typed.is_error(), "type_text failed: {}", typed.text());
         }

@@ -285,7 +285,11 @@ fn scroll() -> ToolContract {
     contract::<ScrollInput, ActionResult>(
         "scroll",
         "Scroll at an absolute point in get_desktop_state coordinates.",
-        &["input.pointer.scroll", "accessibility.element_tokens"],
+        &[
+            "input.pointer.scroll",
+            "accessibility.element_tokens",
+            "input.delivery_mode",
+        ],
         ToolAnnotations {
             read_only: false,
             destructive: false,

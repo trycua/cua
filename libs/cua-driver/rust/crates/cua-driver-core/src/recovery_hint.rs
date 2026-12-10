@@ -625,6 +625,16 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["user_busy"],
+        build: |_| {
+            RecoveryHint::new(
+                "Nothing was sent: the user was typing or dragging, and this action would flash a window \
+                 over theirs. Retry the same action in a few seconds; do other work meanwhile. Not a failure \
+                 of the target.",
+            )
+        },
+    },
+    Rule {
         codes: &["desktop_coordinate_scope_required"],
         build: |_| {
             RecoveryHint::new(
@@ -894,6 +904,17 @@ fn background_unavailable(c: &Ctx) -> RecoveryHint {
         (_, Some("electron_main_process_unavailable")) => RecoveryHint::new(format!(
             "This Electron window cannot take a background drag. Use the app's own controls (button, \
              menu item or keyboard route). {foreground}"
+        ))
+        .call(c.read_window()),
+        (_, Some("popup_menu_would_raise_window")) => RecoveryHint::new(format!(
+            "Nothing changed: this popup's menu would raise its window over the user's. Use \
+             set_value (it never opens the menu); if refused too, bring_to_front then \
+             set_value, {FOREGROUND_CONDITION}; else report blocked."
+        )),
+        (_, Some("context_menu_would_raise_window")) => RecoveryHint::new(format!(
+            "Nothing changed: this context menu would raise its window above the user's. Run the \
+             same command with invoke_menu or its keyboard shortcut. bring_to_front first \
+             {FOREGROUND_CONDITION}."
         ))
         .call(c.read_window()),
         (_, Some("pointer_reading_toolkit")) => RecoveryHint::new(format!(

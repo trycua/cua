@@ -246,6 +246,9 @@ fn detail_json(e: &E2b, r: &Record) -> Value {
         "diskSizeMB": r.disk_mb,
         "metadata": r.metadata,
         "state": state_name(r),
+        // Newer SDKs require both keys; neither limit is modelled, so both are null.
+        "pausedRetentionSeconds": Value::Null,
+        "expiresAt": Value::Null,
         "allowInternetAccess": if r.extra.get("internet_set").is_some() { json!(r.internet) } else { Value::Null },
         "lifecycle": {
             "autoResume": r.auto_resume,
@@ -286,6 +289,8 @@ fn listed_json(r: &Record) -> Value {
         "metadata": r.metadata,
         "state": state_name(r),
         "envdVersion": ENVD_VERSION,
+        "pausedRetentionSeconds": Value::Null,
+        "expiresAt": Value::Null,
     });
     if let Some(a) = &r.alias {
         v["alias"] = json!(a);

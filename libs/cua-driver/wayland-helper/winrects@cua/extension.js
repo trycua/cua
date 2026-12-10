@@ -4,6 +4,7 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
+import Meta from 'gi://Meta';
 import Cairo from 'cairo';
 import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -19,6 +20,7 @@ const IFACE = `<node><interface name="org.cua.WinRects">
 <method name="CaptureWindow"><arg type="u" direction="in" name="id"/><arg type="u" direction="in" name="pid"/><arg type="s" direction="out" name="png_base64"/></method>
 <method name="CaptureWindowPreview"><arg type="u" direction="in" name="id"/><arg type="u" direction="in" name="pid"/><arg type="u" direction="in" name="max_dimension"/><arg type="s" direction="out" name="png_base64"/><arg type="u" direction="out" name="width"/><arg type="u" direction="out" name="height"/></method>
 <method name="Activate"><arg type="u" direction="in" name="id"/><arg type="b" direction="out" name="activated"/></method>
+<method name="Move"><arg type="u" direction="in" name="id"/><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/><arg type="b" direction="out" name="moved"/></method>
 <method name="MoveCursor"><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/></method>
 <method name="ClickPulse"><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/></method>
 <method name="SetCursorColor"><arg type="s" direction="in" name="fill_color"/></method>
@@ -824,7 +826,7 @@ export default class WinRectsExtension extends Extension {
     }
   }
   GetVersion() {
-    return 12;
+    return 13;
   }
   GetRects() {
     const actors = global.get_window_actors();
@@ -973,11 +975,36 @@ export default class WinRectsExtension extends Extension {
       invocation.return_dbus_error('org.cua.WinRects.CaptureFailed', String(error));
     }
   }
+  // One lookup for every window-addressed call: the id is the Shell stable
+  // sequence, which survives restacking and title changes, and it is the same
+  // id GetRects() and Activate() already use.
+  _windowForId(id) {
+    return (
+      global
+        .get_window_actors()
+        .map((actor) => actor.meta_window)
+        .find((window) => window?.get_stable_sequence() === id) ?? null
+    );
+  }
+
+  // Mutter ignores a geometry request for a maximized window, so the maximized
+  // state is dropped first: "put that window in the corner" has to mean exactly
+  // that. Fullscreen is refused instead: silently shrinking a fullscreen app is
+  // not what the caller asked for, and the caller can see the refusal.
+  _prepareForGeometry(window) {
+    if (window.is_fullscreen() || !window.allows_move()) return false;
+    // Mutter 49 replaced get_maximized()/unmaximize(flags) with
+    // is_maximized()/unmaximize(); GNOME 45-48 only have the older pair.
+    if (typeof window.is_maximized === 'function') {
+      if (window.is_maximized()) window.unmaximize();
+    } else if (window.get_maximized()) {
+      window.unmaximize(Meta.MaximizeFlags.BOTH);
+    }
+    return true;
+  }
+
   ActivateAsync([id], invocation) {
-    const target = global
-      .get_window_actors()
-      .map((actor) => actor.meta_window)
-      .find((window) => window?.get_stable_sequence() === id);
+    const target = this._windowForId(id);
     if (!target) {
       invocation.return_value(new GLib.Variant('(b)', [false]));
       return;
@@ -987,6 +1014,12 @@ export default class WinRectsExtension extends Extension {
       invocation.return_value(new GLib.Variant('(b)', [global.display.focus_window === target]));
       return GLib.SOURCE_REMOVE;
     });
+  }
+  Move(id, x, y) {
+    const window = this._windowForId(id);
+    if (!window || !this._prepareForGeometry(window)) return false;
+    window.move_frame(true, x, y);
+    return true;
   }
   MoveCursor(x, y) {
     if (!this._cursor) return;

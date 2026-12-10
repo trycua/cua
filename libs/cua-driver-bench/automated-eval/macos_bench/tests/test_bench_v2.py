@@ -321,6 +321,11 @@ class SelectionTest(unittest.TestCase):
         ctx = self.ctx("--bench-v2")
         self.assertEqual(ctx.task_ids, list(v2.V2_TASKS))
 
+    def test_v2_default_set_honours_task_conditions(self) -> None:
+        # #7506: MB-10 and MB-11 are foreground-only in taskpack/v2-taskset.json
+        ctx = self.ctx("--bench-v2", "--condition", "background")
+        self.assertEqual(ctx.task_ids, [t for t in v2.V2_TASKS if t not in ("MB-10", "MB-11")])
+
     def test_v2_refuses_a_coding_task(self) -> None:
         with self.assertRaises(SystemExit):
             self.ctx("--bench-v2", "--tasks", "CDB-S01")

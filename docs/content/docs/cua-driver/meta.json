@@ -17,6 +17,7 @@
     "guides/hermes",
     "guides/openclaw",
     "guides/local-models",
+    "guides/aimlapi",
     "---Set up---",
     "guides/permissions",
     "guides/use-the-sdk",

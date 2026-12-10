@@ -416,6 +416,7 @@ fn post_hid_key(event: &CGEvent) {
     if hid_sink::record() {
         return;
     }
+    crate::user_gate::note_hid_post(event.get_type() as u32);
     event.post(core_graphics::event::CGEventTapLocation::HID);
 }
 

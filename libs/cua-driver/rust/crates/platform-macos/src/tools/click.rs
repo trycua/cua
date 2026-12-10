@@ -830,7 +830,9 @@ impl ClickTool {
                 // turn the foreground contract back into background delivery.
                 let modifier_refs: Vec<&str> =
                     desktop_modifiers.iter().map(String::as_str).collect();
-                crate::input::mouse::click_at_xy_desktop_with_modifiers(
+                // The user's pointer goes back where it was once the click is
+                // delivered (unless they moved it meanwhile).
+                crate::input::mouse::click_at_xy_desktop_with_modifiers_preserving_cursor(
                     prompt,
                     sx,
                     sy,

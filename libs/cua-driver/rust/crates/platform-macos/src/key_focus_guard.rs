@@ -147,22 +147,34 @@ pub fn menu_open_would_raise(pid: i32, window_id: u32) -> bool {
     }
     window_below_another_app(
         &crate::windows::on_screen_windows_any_layer(),
+        &crate::tools::bring_to_front::active_display_bounds(),
         pid,
         window_id,
     )
 }
 
+/// Whether another app's normal window sits above `window_id` where the raise
+/// could show: over the window, or anywhere on a display the window is on (a
+/// menu opens outside its window's frame, but never off its display). A window
+/// on another display cannot be covered by the raise, so it is no reason to
+/// refuse. With no display list the old rule holds: any window above counts.
 fn window_below_another_app(
     windows: &[crate::windows::WindowInfo],
+    displays: &[crate::windows::WindowBounds],
     pid: i32,
     window_id: u32,
 ) -> bool {
+    use crate::windows::overlap_area;
     let Some(target) = windows
         .iter()
         .find(|w| w.window_id == window_id && w.pid == pid && w.is_on_screen)
     else {
         return false;
     };
+    let target_displays: Vec<_> = displays
+        .iter()
+        .filter(|display| overlap_area(&target.bounds, display) > 0.0)
+        .collect();
     windows.iter().any(|w| {
         w.pid != pid
             && w.layer == 0
@@ -170,6 +182,11 @@ fn window_below_another_app(
             && w.bounds.width > 1.0
             && w.bounds.height > 1.0
             && w.z_index > target.z_index
+            && (target_displays.is_empty()
+                || overlap_area(&w.bounds, &target.bounds) > 0.0
+                || target_displays
+                    .iter()
+                    .any(|display| overlap_area(&w.bounds, display) > 0.0))
     })
 }
 
@@ -910,15 +927,51 @@ mod tests {
     fn a_menu_would_raise_a_window_that_another_app_covers() {
         // The target's window 3 sits under the user's window 5.
         let covered = [win(42, 0, 3), win(7, 0, 5)];
-        assert!(window_below_another_app(&covered, 42, 3));
+        assert!(window_below_another_app(&covered, &[], 42, 3));
         // Already in front of every other app's window: nothing moves.
         let on_top = [win(7, 0, 3), win(42, 0, 5)];
-        assert!(!window_below_another_app(&on_top, 42, 5));
+        assert!(!window_below_another_app(&on_top, &[], 42, 5));
         // The target's own windows, menus and the menu bar do not count.
         let own_and_menus = [win(42, 0, 3), win(42, 0, 4), win(7, 101, 6), win(7, 25, 7)];
-        assert!(!window_below_another_app(&own_and_menus, 42, 3));
+        assert!(!window_below_another_app(&own_and_menus, &[], 42, 3));
         // A window that is not on screen is not judged here.
-        assert!(!window_below_another_app(&covered, 42, 99));
+        assert!(!window_below_another_app(&covered, &[], 42, 99));
+    }
+
+    fn at(mut w: crate::windows::WindowInfo, x: f64) -> crate::windows::WindowInfo {
+        w.bounds.x = x;
+        w
+    }
+
+    fn display(x: f64) -> crate::windows::WindowBounds {
+        crate::windows::WindowBounds {
+            x,
+            y: 0.0,
+            width: 1000.0,
+            height: 800.0,
+        }
+    }
+
+    #[test]
+    fn a_window_on_another_display_cannot_be_covered_by_the_raise() {
+        let displays = [display(0.0), display(1000.0)];
+        // The target is on display 2; the user's window above it is on display 1.
+        let elsewhere = [at(win(42, 0, 3), 1100.0), at(win(7, 0, 5), 100.0)];
+        assert!(!window_below_another_app(&elsewhere, &displays, 42, 3));
+        // The same window on the target's display still counts, overlapping the
+        // target or not (a menu opens outside its window's frame).
+        let same_overlapping = [at(win(42, 0, 3), 1100.0), at(win(7, 0, 5), 1200.0)];
+        assert!(window_below_another_app(
+            &same_overlapping,
+            &displays,
+            42,
+            3
+        ));
+        let same_apart = [at(win(42, 0, 3), 1100.0), at(win(7, 0, 5), 1550.0)];
+        assert!(window_below_another_app(&same_apart, &displays, 42, 3));
+        // A window straddling the boundary reaches the target's display.
+        let straddling = [at(win(42, 0, 3), 1100.0), at(win(7, 0, 5), 800.0)];
+        assert!(window_below_another_app(&straddling, &displays, 42, 3));
     }
 
     /// The target's tap hides only the driver's own id lookup: AppKit closes

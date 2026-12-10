@@ -119,10 +119,10 @@ pub enum ForegroundCost {
 pub fn foreground_retry_advice(cost: ForegroundCost) -> &'static str {
     match cost {
         ForegroundCost::Window => {
-            "Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward."
+            "Wait and retry in the background first. Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward."
         }
         ForegroundCost::Pointer => {
-            "Retry with delivery_mode:\"foreground\" only if the user allows the pointer to move."
+            "Wait and retry in the background first. Retry with delivery_mode:\"foreground\" only if the user allows the pointer to move."
         }
     }
 }
@@ -133,7 +133,7 @@ pub const FOREGROUND_CONDITION: &str = "only if the user allows the window to co
 
 /// The `suggestion` every background refusal carries.
 pub const FOREGROUND_RETRY_SUGGESTION: &str =
-    "Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.";
+    "Wait and retry in the background first. Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.";
 
 /// Phrases a refusal message must not use to promise or order a foreground
 /// retry. The advice lives in [`foreground_retry_advice`] only.
@@ -363,7 +363,7 @@ mod tests {
                 "effect": "refused",
                 "code": "background_occluded",
                 "event_kind": "mouse_click",
-                "suggestion": "Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.",
+                "suggestion": "Wait and retry in the background first. Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.",
                 "escalation": {
                     "recommended": "foreground",
                     "reason": "the target is occluded",

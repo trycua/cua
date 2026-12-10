@@ -39,12 +39,16 @@ impl PromptProtected {
     }
 }
 
-/// The refusal carried by a primitive's error, if that is why it failed.
+/// The refusal carried by a primitive's error, if that is why it failed: a
+/// prompt the input would have landed on, or a user still busy at the mouse
+/// or keyboard (the retryable `user_busy`, see [`crate::user_gate`]). Every
+/// input tool already maps its primitive's error through here.
 pub fn tool_result(error: &anyhow::Error) -> Option<ToolResult> {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<PromptProtected>())
         .map(PromptProtected::result)
+        .or_else(|| crate::user_gate::tool_result(error))
 }
 
 /// Refuse input addressed to a window or element of `pid` when `pid` draws

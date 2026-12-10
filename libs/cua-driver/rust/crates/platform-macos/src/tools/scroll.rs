@@ -303,7 +303,9 @@ impl Tool for ScrollTool {
                     }
                     Ok(Ok((false, _))) => {}
                     Ok(Err(error)) => {
-                        return ToolResult::error(format!("Native AX scroll failed: {error}"));
+                        return crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
+                            ToolResult::error(format!("Native AX scroll failed: {error}"))
+                        });
                     }
                     Err(error) => {
                         return ToolResult::error(format!("Native AX scroll task failed: {error}"));
@@ -610,7 +612,8 @@ impl Tool for ScrollTool {
                 .with_structured(serde_json::json!({
                     "path": if fg { "cgevent_fg" } else { "cgevent" }, "verified": false, "effect": "unverifiable"
                 })),
-                Ok(Err(e)) => ToolResult::error(format!("Wheel scroll failed: {e}")),
+                Ok(Err(e)) => crate::security_prompt::tool_result(&e)
+                    .unwrap_or_else(|| ToolResult::error(format!("Wheel scroll failed: {e}"))),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -702,7 +705,8 @@ impl Tool for ScrollTool {
                 changes.result_suffix()
             ))
             .with_structured(serde_json::json!({ "path": "key_events", "verified": false })),
-            Ok(Err(e)) => ToolResult::error(format!("Scroll failed: {e}")),
+            Ok(Err(e)) => crate::security_prompt::tool_result(&e)
+                .unwrap_or_else(|| ToolResult::error(format!("Scroll failed: {e}"))),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }

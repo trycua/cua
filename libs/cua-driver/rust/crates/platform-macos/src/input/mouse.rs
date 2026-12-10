@@ -76,7 +76,10 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
             crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
         }
         PostRoute::PublicPid => event.post_to_pid(pid as libc::pid_t),
-        PostRoute::Hid => event.post(core_graphics::event::CGEventTapLocation::HID),
+        PostRoute::Hid => {
+            crate::user_gate::note_hid_post(event.get_type() as u32);
+            event.post(core_graphics::event::CGEventTapLocation::HID)
+        }
         PostRoute::SkyLightAndPublic => {
             crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
             event.post_to_pid(pid as libc::pid_t);
@@ -91,6 +94,47 @@ fn warp_cursor(point: CGPoint) -> Result<(), core_graphics::base::CGError> {
         return Ok(());
     }
     core_graphics::display::CGDisplay::warp_mouse_cursor_position(point)
+}
+
+/// Puts the user's pointer back where it was when the guard was made, once a
+/// pixel action that had to move the real pointer is over, unless the user
+/// touched the pointer or a button meanwhile (then it is theirs and stays).
+/// The gate has already waited out a held button, so the restore never
+/// interrupts a drag.
+struct PointerRestore {
+    prior: Option<CGPoint>,
+    started: std::time::Instant,
+}
+
+impl PointerRestore {
+    fn capture() -> Self {
+        let prior = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+            .ok()
+            .and_then(|source| CGEvent::new(source).ok())
+            .map(|event| event.location());
+        Self {
+            prior,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for PointerRestore {
+    fn drop(&mut self) {
+        let Some(prior) = self.prior else { return };
+        if crate::user_gate::user_pointer_input_since(self.started) {
+            return;
+        }
+        let _ = warp_cursor(prior);
+        unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+    }
+}
+
+/// Wait for the user to stop using the mouse before the driver moves the real
+/// pointer. `Err(UserBusy)` becomes the retryable `user_busy` result.
+fn await_user_idle_for_pointer(doing: &str) -> anyhow::Result<()> {
+    crate::user_gate::await_idle(doing, crate::user_gate::Takes::Pointer)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -196,17 +240,10 @@ fn click_at_xy_desktop_inner(
     preserve_cursor: bool,
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, x, y)?;
+    await_user_idle_for_pointer("this click")?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
-    let prior = if preserve_cursor {
-        Some(
-            CGEvent::new(source.clone())
-                .map_err(|_| anyhow::anyhow!("CGEvent::new failed"))?
-                .location(),
-        )
-    } else {
-        None
-    };
+    let _restore = preserve_cursor.then(PointerRestore::capture);
     let point = CGPoint::new(x, y);
     let (down_ty, up_ty, btn) = match button {
         "right" => (
@@ -280,10 +317,6 @@ fn click_at_xy_desktop_inner(
     // Let AppKit consume the up event before the pointer is restored. The
     // exact foreground guard remains active around this entire helper.
     std::thread::sleep(std::time::Duration::from_millis(40));
-    if let Some(prior) = prior {
-        let _ = warp_cursor(prior);
-        unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
-    }
     result
 }
 
@@ -295,6 +328,13 @@ fn click_at_xy_desktop_inner(
 /// hover-revealed controls stay hidden. Follow the warp with a `MouseMoved`
 /// at the same point through the HID tap, as a physical mouse would.
 pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
+    await_user_idle_for_pointer("this pointer move")?;
+    restore_cursor_desktop(x, y)
+}
+
+/// [`move_cursor_desktop`] without the wait for the user: only for handing the
+/// pointer back to where the user left it, which must not be deferred.
+pub fn restore_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
     let point = CGPoint::new(x, y);
     warp_cursor(point)
         .map_err(|error| anyhow::anyhow!("CGWarpMouseCursorPosition failed: {error:?}"))?;
@@ -335,7 +375,9 @@ pub fn scroll_wheel_desktop(
     use core_graphics::event::ScrollEventUnit;
 
     crate::security_prompt::refuse_point(prompt, x, y)?;
-    move_cursor_desktop(x, y)?;
+    await_user_idle_for_pointer("this scroll")?;
+    let _restore = PointerRestore::capture();
+    restore_cursor_desktop(x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(40));
     for _ in 0..ticks.max(1) {
         // AppKit does not reliably consume synthetic LINE-unit events posted
@@ -1450,6 +1492,8 @@ where
         ),
     };
     refuse_drag_points(prompt, (from_x, from_y), (to_x, to_y))?;
+    await_user_idle_for_pointer("this drag")?;
+    let _restore = PointerRestore::capture();
     let events = foreground_drag_events(from_x, from_y, to_x, to_y, steps);
     let steps = steps.max(1);
     let step_delay_ms = if steps > 1 {

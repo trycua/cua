@@ -31,7 +31,7 @@ use crate::protocol::{Content, ToolResult};
 
 /// Longest `hint`, in characters. Hints stay short so they cost few tokens and
 /// get read.
-pub const MAX_HINT_CHARS: usize = 240;
+pub const MAX_HINT_CHARS: usize = 280;
 
 /// A call the agent can make next. Serialized as `{"tool", "arguments"}`.
 #[derive(Debug, Clone, PartialEq)]

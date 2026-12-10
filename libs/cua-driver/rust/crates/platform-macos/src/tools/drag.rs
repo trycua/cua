@@ -660,9 +660,10 @@ impl DragTool {
         // drop has finished, see `await_drag_session_end`); this step promised
         // to hand it back, so put it where the user left it.
         if let Some((x, y)) = pointer_before {
-            let _ =
-                tokio::task::spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y))
-                    .await;
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::input::mouse::restore_cursor_desktop(x, y)
+            })
+            .await;
         }
         let pointer_after = tokio::task::spawn_blocking(super::cursor_tools::pointer_location)
             .await

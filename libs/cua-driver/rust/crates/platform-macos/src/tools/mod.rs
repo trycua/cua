@@ -4,7 +4,7 @@
 //! MCP tool implementations for macOS.
 
 mod agent_display;
-mod bring_to_front;
+pub(crate) mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
 mod click;

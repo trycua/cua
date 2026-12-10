@@ -6646,7 +6646,7 @@ resources:
                     serde_json::json!({
                         "code": "background_unavailable",
                         "effect": "refused",
-                        "suggestion": "Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.",
+                        "suggestion": "Wait and retry in the background first. Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.",
                         "escalation": {
                             "recommended": "foreground",
                             "reason": reason,

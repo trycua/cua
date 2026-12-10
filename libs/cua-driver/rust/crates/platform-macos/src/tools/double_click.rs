@@ -195,7 +195,8 @@ impl Tool for DoubleClickTool {
 
             return match result {
                 Ok(Ok(msg)) => ToolResult::text(format!("{msg}{}", changes.result_suffix())),
-                Ok(Err(e)) => super::element_disabled_error(pid, wid, &e, foreground)
+                Ok(Err(e)) => crate::security_prompt::tool_result(&e)
+                    .or_else(|| super::element_disabled_error(pid, wid, &e, foreground))
                     .unwrap_or_else(|| ToolResult::error(format!("double_click failed: {e}"))),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };

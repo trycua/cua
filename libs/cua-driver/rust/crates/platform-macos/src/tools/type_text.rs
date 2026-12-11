@@ -67,7 +67,7 @@ fn def() -> &'static ToolDef {
         name: "type_text".into(),
         description: "Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron) or unsafe (LibreOffice), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.\n\
             \n\
-            Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab use the `page` tool. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
+            Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab the text is sent but never confirmed: check the screenshot, or use `browser_type` (after `get_browser_state`), `set_value` on the field, or `press_key`. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
             When key events are needed, an `element_token` target whose keyboard focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key sent.".into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -513,8 +513,10 @@ impl Tool for TypeTextTool {
                         "The pixel-focus rung already ran, so do not repeat it; verify the \
                          result via the screenshot."
                     } else {
-                        "For a browser tab use the `page` tool (it drives the DOM); for an \
-                         embedded web view, re-type with the px form (x,y)."
+                        "Nothing confirmed that the text landed: check the screenshot before \
+                         relying on it. For a browser tab use `browser_type` (it drives the \
+                         DOM), `set_value` on the field, or `press_key`; for an embedded web \
+                         view, re-type with the px form (x,y)."
                     };
                     (
                         "📨 Sent (unverified)",
@@ -583,16 +585,13 @@ impl Tool for TypeTextTool {
                                 )),
                                 Some("page") => Some((
                                     "page",
-                                    "Browser web content — AXValue read-back cannot prove \
-                                 that the DOM observed the input (and AX type_text on a \
-                                 contenteditable is racy). Drive the tab's DOM with the \
-                                 `page` tool: execute_javascript + el.value/innerText for a \
-                                 plain input; for a rich-text contenteditable \
-                                 (Draft.js/Lexical/Slate-style editors can silently discard \
-                                 a one-shot DOM write on their next render) try insert_text \
-                                 first (one CDP call, cheap), then type_keystrokes if that \
-                                 also gets discarded (real per-character keyboard events, \
-                                 slower but most durable). Or confirm via the screenshot.",
+                                    "Browser web content: nothing confirmed that the DOM \
+                                 observed the input (AXValue read-back cannot prove it, and AX \
+                                 type_text on a contenteditable is racy). Check the screenshot. To \
+                                 be sure, drive the tab's DOM with get_browser_state then \
+                                 browser_type (rich-text editors that discard a one-shot write \
+                                 take its real key events), or write a plain input with \
+                                 set_value, or send keys with press_key.",
                                 )),
                                 _ => None,
                             };
@@ -1355,6 +1354,28 @@ pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     is_chromium_identity(&bundle_id) || crate::browser::electron_js::ElectronJs::is_electron(pid)
 }
 
+/// Longest text sent as one key pair per character (about 20 ms each, so 40 s): a longer text keeps the
+/// batched Unicode path, whose cost does not grow per character, as before.
+const REAL_KEY_MAX_CHARS: usize = 2000;
+
+/// Whether the CGEvent rung sends each character as its real key code (see
+/// `type_text_while_keys`): only a Chromium browser in the background (no foreground settle) with no
+/// exact-window key loop. A foreground delivery, an Electron app (whose bundle is not a browser's), a
+/// terminal and every other app keep the Unicode payload.
+fn sends_real_key_codes(
+    settle_ms: u64,
+    is_terminal_target: bool,
+    exact_keys_window: Option<u32>,
+    bundle_id: &str,
+    chars: usize,
+) -> bool {
+    settle_ms == 0
+        && chars <= REAL_KEY_MAX_CHARS
+        && !is_terminal_target
+        && exact_keys_window.is_none()
+        && is_chromium_identity(bundle_id)
+}
+
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
     bundle_id
         .to_ascii_lowercase()
@@ -1455,10 +1476,22 @@ fn cgevent_type_verified(
 ) -> anyhow::Result<(bool, Option<usize>)> {
     // Every key press first checks that no sibling window holds the focus; a
     // send stopped that way returns how many characters it posted.
+    // A Chromium browser in the background drops Unicode-payload keys on key
+    // code 0 but takes real key codes (see `type_text_while_keys`).
+    let real_keys = sends_real_key_codes(
+        settle_ms,
+        is_terminal_target,
+        exact_keys_window,
+        &bundle_id_of(pid),
+        text.chars().count(),
+    );
     let send = |text: &str, delay_ms: u64| match exact_keys_window {
         Some(wid) => crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
             !crate::input::skylight::sibling_window_focused(pid, wid)
         }),
+        None if real_keys => {
+            crate::input::keyboard::type_text_while_keys(pid, text, delay_ms, || true)
+        }
         None => crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)
             .map(|()| text.chars().count()),
     };
@@ -2851,6 +2884,42 @@ mod tests {
         // Plain text still inserts (with a note); other surfaces are untouched.
         assert!(super::chromium_native_field_submit_refusal(true, "example.com").is_none());
         assert!(super::chromium_native_field_submit_refusal(false, "example.com\n").is_none());
+    }
+
+    /// `page` is read-only now: a browser tab's typing is steered to the tools that write.
+    #[test]
+    fn the_description_steers_a_browser_tab_to_the_tools_that_write() {
+        let description = &super::def().description;
+        assert!(!description.contains("`page` tool"), "{description}");
+        for tool in ["browser_type", "set_value", "press_key"] {
+            assert!(description.contains(tool), "{tool}: {description}");
+        }
+    }
+
+    #[test]
+    fn only_a_background_chromium_browser_gets_real_key_codes() {
+        let chrome = "com.google.Chrome";
+        assert!(super::sends_real_key_codes(0, false, None, chrome, 5));
+        // Foreground delivery settles after fronting: unchanged.
+        assert!(!super::sends_real_key_codes(250, false, None, chrome, 5));
+        // The exact-window key loop and terminals keep their own paths.
+        assert!(!super::sends_real_key_codes(0, false, Some(7), chrome, 5));
+        assert!(!super::sends_real_key_codes(0, true, None, chrome, 5));
+        // A very long text keeps the batched Unicode path (its cost does not grow per character).
+        assert!(super::sends_real_key_codes(0, false, None, chrome, 2000));
+        assert!(!super::sends_real_key_codes(0, false, None, chrome, 2001));
+        // Electron apps and every other app: unchanged.
+        for id in [
+            "com.github.Electron",
+            "com.microsoft.VSCode",
+            "com.tinyspeck.slackmacgap",
+            "com.apple.Safari",
+            "com.apple.TextEdit",
+            "org.mozilla.firefox",
+            "",
+        ] {
+            assert!(!super::sends_real_key_codes(0, false, None, id, 5), "{id}");
+        }
     }
 
     #[test]

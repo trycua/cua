@@ -60,6 +60,33 @@ fn every_covered_code_has_a_short_non_empty_hint() {
 }
 
 #[test]
+fn foreign_process_termination_denial_names_the_routes_that_work() {
+    let seed = window_seed();
+    for value in [
+        json!({"code": "foreign_process_termination_denied"}),
+        json!({"status": "refused", "refusal": {"code": "foreign_process_termination_denied", "message": "m"}}),
+    ] {
+        let hint = hint_for("kill_app", &seed, true, value);
+        assert!(
+            hint.hint.contains("session label"),
+            "must name the session-label retry: {}",
+            hint.hint
+        );
+        assert!(
+            hint.hint.contains("invoke_menu") && hint.hint.contains("cooperatively"),
+            "must name the cooperative quit route: {}",
+            hint.hint
+        );
+        assert!(
+            !hint.hint.contains("ask them to allow it"),
+            "permission rules cannot allow this: {}",
+            hint.hint
+        );
+        assert!(hint.hint.chars().count() <= MAX_HINT_CHARS, "{}", hint.hint);
+    }
+}
+
+#[test]
 fn every_hint_variant_stays_within_the_length_limit() {
     let seed = window_seed();
     let variants = [

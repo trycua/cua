@@ -73,7 +73,15 @@ class Target:
             self.procs.clear()
         home = self.work / "target-home"
         if self.kind == "dnd":
-            argv = [str(HERE / "DndFixture"), "--state", str(self.state), "--x", str(int(x)), "--y", str(int(y))]
+            argv = [
+                str(HERE / "DndFixture"),
+                "--state",
+                str(self.state),
+                "--x",
+                str(int(x)),
+                "--y",
+                str(int(y)),
+            ]
         elif self.kind == "chrome":
             argv = [
                 CHROME,
@@ -184,7 +192,11 @@ def a_dnd_drag(c: arr.Ctx):
     )
 
 
-arr.ACTIONS["dnd_drag"] = (a_dnd_drag, lambda b, a, c: (a.get("dropped") or 0) > (b.get("dropped") or 0), True)
+arr.ACTIONS["dnd_drag"] = (
+    a_dnd_drag,
+    lambda b, a, c: (a.get("dropped") or 0) > (b.get("dropped") or 0),
+    True,
+)
 
 
 def wait_page(drv: ui.Driver, pid: int, tries: int = 12) -> None:
@@ -210,7 +222,9 @@ def apply_extra_state(drv: ui.Driver, pid: int, name: str) -> None:
     if not name:
         return
     wh = str(HERE / "WindowHelper")
-    cmd = {"min": "min", "hide": "hide", "fullscreen": "fullscreen", "otherspace": "fullscreen"}[name]
+    cmd = {"min": "min", "hide": "hide", "fullscreen": "fullscreen", "otherspace": "fullscreen"}[
+        name
+    ]
     r = subprocess.run([wh, cmd, str(pid)], capture_output=True, text=True, timeout=30)
     if r.returncode:
         raise RuntimeError(f"WindowHelper {cmd}: {r.stderr.strip()}")
@@ -367,7 +381,9 @@ def main() -> int:
     for name in ("arrangement", "policy"):
         r = sub.add_parser(name)
         r.add_argument("--target", choices=["chrome", "electron", "dnd"], required=True)
-        r.add_argument("--electron-app", type=Path, default=Path.home() / "mm/electron/Electron.app")
+        r.add_argument(
+            "--electron-app", type=Path, default=Path.home() / "mm/electron/Electron.app"
+        )
         r.add_argument("--n", type=int, default=10)
         r.add_argument("--k0", type=int, default=0)
         r.add_argument("--build-dir", type=Path, required=True)
@@ -379,7 +395,9 @@ def main() -> int:
             r.add_argument("--modes", default="default,foreground")
             r.add_argument("--variant", choices=["drag", "typing", "idle"], default="drag")
             r.add_argument("--resume", action="store_true")
-            r.add_argument("--state", choices=["", "min", "hide", "fullscreen", "otherspace"], default="")
+            r.add_argument(
+                "--state", choices=["", "min", "hide", "fullscreen", "otherspace"], default=""
+            )
         else:
             r.add_argument("--agent", choices=mm.AGENTS, default="token")
             r.add_argument("--variant", choices=["drag", "typing"], default="drag")

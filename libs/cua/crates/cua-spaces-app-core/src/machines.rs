@@ -39,6 +39,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::THIS_MACHINE_ID;
 use crate::model::{Space, SpaceOs, SpaceProvider, SpaceStatus};
+use crate::spaces::feature::DESKTOP_STREAM;
+use crate::spaces::has_feature;
+use crate::spaces::sidebar::HOST_SPACES_FEATURE;
 
 /// A device whose last session is this recent counts as online.
 pub const DEVICE_ONLINE_SECS: u64 = 15 * 60;
@@ -357,7 +360,8 @@ pub struct MachinePageRow {
     pub online: bool,
     /// `macos`, `linux`, `windows`, or empty when unknown.
     pub os: String,
-    /// `local` (this machine) or `relay`.
+    /// `local` (this machine), `relay` (a machine on the relay), or
+    /// `direct` (a machine added by its address, `cua spaces add --host`).
     pub via: String,
     /// The machine this app runs on.
     pub current: bool,
@@ -366,9 +370,9 @@ pub struct MachinePageRow {
     /// A device that is none of the machines: listed, never a "Run on"
     /// choice, and it has no Spaces or desktop of its own here.
     pub device_only: bool,
-    /// The Spaces list's row that is this machine's own desktop
-    /// (`this-mac`, `relay:<machine>`), when there is one: the classic
-    /// UI's detail for it.
+    /// The Spaces list's record this row is about (`this-mac`,
+    /// `relay:<machine>`, or the `direct:<addr>:<port>` of a host added by
+    /// address), when there is one: the classic UI's detail for it.
     pub space_id: Option<String>,
     /// Online, but its owner stopped sharing it.
     pub stopped_sharing: bool,
@@ -433,15 +437,19 @@ pub fn desktop_spaces_label(n: u32) -> String {
 
 /// The Spaces on a machine: this machine's local Spaces, or those another
 /// machine provides (the classic UI's `hosted_rows`). A machine's own
-/// desktop is not one of them.
-fn spaces_on(spaces: &[Space], id: &str, current: bool) -> u32 {
+/// desktop is not one of them. A host added by address has no machine id in
+/// `host`: its Spaces name its own record, passed as `record` for those rows
+/// only (a relay machine's routed Spaces name `relay:<id>`).
+fn spaces_on(spaces: &[Space], id: &str, record: Option<&str>, current: bool) -> u32 {
     let n = spaces
         .iter()
         .filter(|s| {
             if current {
                 s.provider == Some(SpaceProvider::Local) && s.id != THIS_MACHINE_ID
             } else {
-                s.host.as_deref() == Some(id)
+                s.host
+                    .as_deref()
+                    .is_some_and(|h| h == id || Some(h) == record)
             }
         })
         .count();
@@ -495,6 +503,29 @@ fn own_desktop(space: &Space) -> Option<&str> {
         .filter(|own| !own.is_empty() && !own.contains('/') && !own.starts_with("space-"))
 }
 
+/// A machine added by its address that provides Spaces (`cua spaces add
+/// <addr> --host`): a `direct:` record of its own with `host_spaces` among
+/// its spacesd features. Its name is its machine id, which is what the SDK
+/// resolves `on="host:<id>"` to for a host added by address.
+///
+/// The name is the one the record was registered with: with `--name` (as
+/// the docs show) the registry and the record share it. Without one, the
+/// record keeps the name the address reported while the registry keeps the
+/// name the host gave itself, so `on="host:<id>"` may miss — a page row
+/// cannot see the registry to prefer the other one.
+///
+/// A record `cua spaces add <addr>` made against a daemon that serves
+/// Spaces looks the same here (the feature is the daemon's, not the
+/// registration's), and is listed as a computer too: creating on it needs
+/// the `--host` registration that makes the machine a `host:<name>` target.
+fn direct_host(space: &Space) -> Option<&str> {
+    if space.provider != Some(SpaceProvider::Direct) || space.host.is_some() {
+        return None;
+    }
+    (!space.name.trim().is_empty() && has_feature(space, HOST_SPACES_FEATURE))
+        .then_some(space.name.as_str())
+}
+
 /// A Space's system as a machine's `os`: empty when unknown, so it never
 /// keeps a machine and its device apart.
 fn os_word(os: SpaceOs) -> String {
@@ -506,7 +537,7 @@ fn os_word(os: SpaceOs) -> String {
 
 /// The Machines page: this machine first, then the machines the Spaces
 /// list shows (in its order), then the account's devices that are none
-/// of them; each computer once ([`merge`]).
+/// of them; each record once ([`merge`]), a host added by address of its own.
 pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
     struct Extra {
         via: &'static str,
@@ -533,6 +564,15 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
         stopped_sharing: false,
         listed_offline: false,
     }];
+    // Hosts added by address (`cua spaces add <addr> --host`) are computers
+    // of their own, listed after the machines the Spaces list shows. The
+    // Spaces they provide name the host's own record in `host`, so a child
+    // adds no row of its own (the loop below skips it).
+    let direct: Vec<&Space> = input
+        .spaces
+        .iter()
+        .filter(|s| direct_host(s).is_some())
+        .collect();
     for space in &input.spaces {
         if let Some(own) = own_desktop(space) {
             // A machine that refused because its owner stopped sharing it
@@ -569,6 +609,9 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
         let Some(host) = space.host.as_deref().filter(|h| !h.is_empty()) else {
             continue;
         };
+        if direct.iter().any(|h| h.id == host) {
+            continue;
+        }
         if machines.iter().any(|m| m.id == host) {
             continue;
         }
@@ -582,6 +625,37 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
             via: "relay",
             space_id: None,
             stopped_sharing: false,
+            listed_offline: false,
+        });
+    }
+    // A host added by address: one row per record, with the Spaces it
+    // provides. It is not merged with a relay machine of the same name —
+    // the record's name is the one the host gave itself and the relay's is
+    // the one the machine reported, so equal names are the exception, and
+    // merging on them would count the record's Spaces on no row at all.
+    for space in &direct {
+        let Some(name) = direct_host(space) else {
+            continue;
+        };
+        if machines.iter().any(|m| m.id == name) {
+            // A row id is one computer's: a host named after this machine
+            // (or after a machine already listed) cannot be a second row of
+            // that id, and `host:<name>` would resolve to the other one.
+            continue;
+        }
+        let stopped = says_stopped_sharing(space);
+        let online = matches!(space.status, SpaceStatus::Running | SpaceStatus::Local) || stopped;
+        machines.push(MachineIn {
+            id: name.into(),
+            name: space.name.clone(),
+            online,
+            os: os_word(space.os),
+            ..Default::default()
+        });
+        extra.push(Extra {
+            via: "direct",
+            space_id: Some(space.id.clone()),
+            stopped_sharing: stopped,
             listed_offline: false,
         });
     }
@@ -639,13 +713,30 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
                 m.os.clone()
             };
             let stopped_sharing = extra[i].stopped_sharing && r.online;
-            let spaces = spaces_on(&input.spaces, &r.id, r.current);
-            let desktop = shares_own_desktop(
-                &input.spaces,
-                extra[i].space_id.as_deref(),
-                r.current,
-                r.online && !stopped_sharing,
-            );
+            // Only a host added by address needs its record id: the Spaces
+            // it provides name that record. A relay machine's children name
+            // its machine id (or, routed, `relay:<id>`), which must not
+            // count through `space_id` (`create_on_host_routed` writes that
+            // for Spaces routed through the host).
+            let record = if extra[i].via == "direct" {
+                extra[i].space_id.as_deref()
+            } else {
+                None
+            };
+            let spaces = spaces_on(&input.spaces, &r.id, record, r.current);
+            let live = r.online && !stopped_sharing;
+            let desktop = if extra[i].via == "direct" {
+                // A host added by address shares a desktop only when its
+                // spacesd advertised it; its record is no relay machine's.
+                extra[i]
+                    .space_id
+                    .as_deref()
+                    .and_then(|id| input.spaces.iter().find(|s| s.id == id))
+                    .is_some_and(|s| has_feature(s, DESKTOP_STREAM))
+                    && live
+            } else {
+                shares_own_desktop(&input.spaces, extra[i].space_id.as_deref(), r.current, live)
+            };
             MachinePageRow {
                 os,
                 via: extra[i].via.into(),
@@ -931,6 +1022,222 @@ mod tests {
                 ("Offline", ""),
             ]
         );
+    }
+
+    fn direct_host(name: &str, features: &[&str], status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": "direct:10.0.0.7:3211", "name": name, "os": "linux",
+            "status": status, "provider": "direct",
+            "sdk": {"features": features, "spacesdVersion": "0.17.2", "reachable": status == "running"}
+        })
+    }
+
+    #[test]
+    fn a_host_added_by_address_that_provides_spaces_is_a_computer() {
+        // `cua spaces add <addr> --host`: a record of its own, no `host`
+        // above it, and `host_spaces` in its spacesd features.
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![
+                space(this_mac_space("local")),
+                space(direct_host("box-linux", &["host_spaces"], "running")),
+            ],
+            now: NOW,
+            ..Default::default()
+        });
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let r = &rows[1];
+        // Its id is its name: what the SDK resolves `host:<id>` to for a
+        // host added by address.
+        assert_eq!(
+            (
+                r.id.as_str(),
+                r.via.as_str(),
+                r.online,
+                r.status.as_str(),
+                r.os.as_str()
+            ),
+            ("box-linux", "direct", true, ONLINE, "linux")
+        );
+        assert_eq!((r.spaces, r.spaces_label.as_str()), (0, "No Spaces"));
+        assert_eq!(run_on_ids(&merge_rows(&rows)), ["box-linux"]);
+    }
+
+    #[test]
+    fn a_host_added_by_address_counts_the_spaces_it_provides() {
+        // The Spaces it provides name its own record in `host` (the id
+        // `cua spaces ls --json` prints), not its machine id: they count
+        // on its row and add none of their own.
+        let child = |port: u32, status: &str| {
+            space(serde_json::json!({
+                "id": format!("direct:10.0.0.7:{port}"), "name": format!("s{port}"),
+                "status": status, "provider": "direct",
+                "host": "direct:10.0.0.7:3211", "hostName": "box-linux"
+            }))
+        };
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![
+                space(direct_host("box-linux", &["host_spaces"], "running")),
+                child(4100, "running"),
+                child(4101, "suspended"),
+            ],
+            now: NOW,
+            ..Default::default()
+        });
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["this-mac", "box-linux"]);
+        assert_eq!(
+            (rows[1].spaces, rows[1].spaces_label.as_str()),
+            (2, "2 Spaces")
+        );
+    }
+
+    #[test]
+    fn a_host_added_by_address_shares_a_desktop_only_when_it_says_so() {
+        let label = |features: &[&str]| {
+            let rows = page_rows(&MachinesPageInput {
+                spaces: vec![space(direct_host("box-linux", features, "running"))],
+                now: NOW,
+                ..Default::default()
+            });
+            rows[1].spaces_label.clone()
+        };
+        // Its record is not a relay machine's desktop: "Desktop shared"
+        // only when its spacesd advertised the desktop stream.
+        assert_eq!(label(&["host_spaces"]), "No Spaces");
+        assert_eq!(label(&["desktop_stream", "host_spaces"]), "Desktop shared");
+    }
+
+    #[test]
+    fn a_host_added_by_address_that_is_offline_stays_a_computer() {
+        // Its last handshake said it provides Spaces: the page still lists
+        // it, reading Offline, rather than letting it vanish.
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![space(direct_host(
+                "box-linux",
+                &["host_spaces"],
+                "suspended",
+            ))],
+            now: NOW,
+            ..Default::default()
+        });
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(
+            (
+                rows[1].via.as_str(),
+                rows[1].online,
+                rows[1].status.as_str()
+            ),
+            ("direct", false, OFFLINE)
+        );
+    }
+
+    #[test]
+    fn a_machine_set_up_both_ways_keeps_both_records() {
+        // A relay machine and a record `cua spaces add --host` made for the
+        // same computer: the record's name is the one the host gave itself,
+        // the relay's is the one the machine reported, so they need not
+        // match and neither row can be dropped without losing the Spaces it
+        // provides. Each record keeps its own row.
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![
+                space(serde_json::json!({
+                    "id": "relay:b695", "name": "Adas-MacBook-Pro.local", "os": "macos",
+                    "status": "running", "provider": "relay",
+                    "sdk": {"features": ["host_spaces"], "spacesdVersion": "", "reachable": true}
+                })),
+                space(direct_host(
+                    "Ada's MacBook Pro",
+                    &["host_spaces"],
+                    "running",
+                )),
+                // A Space the host provides: its `host` is the host's own
+                // record, so it is counted on that record's row only.
+                space(serde_json::json!({
+                    "id": "direct:10.0.0.7:4100", "name": "dev", "status": "running",
+                    "provider": "direct", "host": "direct:10.0.0.7:3211",
+                    "hostName": "Ada's MacBook Pro"
+                })),
+            ],
+            now: NOW,
+            ..Default::default()
+        });
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["this-mac", "b695", "Ada's MacBook Pro"]);
+        assert_eq!(
+            (rows[1].via.as_str(), rows[1].spaces),
+            ("relay", 0),
+            "the relay row is not the record's host"
+        );
+        assert_eq!(
+            (rows[2].via.as_str(), rows[2].spaces),
+            ("direct", 1),
+            "the host's Space is counted on its own row"
+        );
+    }
+
+    #[test]
+    fn a_space_routed_through_a_relay_machine_does_not_count_twice() {
+        // `create_on_host_routed` records `host: relay:<machine>` for a
+        // Space routed through a relay host. It still names a row of its own
+        // (as before); it must not also count on the machine row through
+        // that row's own desktop record.
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![
+                space(serde_json::json!({
+                    "id": "relay:b695", "name": "Adas-MacBook-Pro.local", "os": "macos",
+                    "status": "running", "provider": "relay",
+                    "sdk": {"features": ["host_spaces"], "spacesdVersion": "", "reachable": true}
+                })),
+                // `create_on_host_routed`: a `direct:` id on the host's
+                // routed authority, recording the relay machine as its host.
+                space(serde_json::json!({
+                    "id": "direct:b695.via.cua:40123", "name": "routed", "status": "running",
+                    "provider": "direct", "host": "relay:b695", "hostName": "Adas-MacBook-Pro.local"
+                })),
+            ],
+            now: NOW,
+            ..Default::default()
+        });
+        let machine = rows.iter().find(|r| r.id == "b695").expect("b695");
+        assert_eq!((machine.via.as_str(), machine.spaces), ("relay", 0));
+    }
+
+    #[test]
+    fn a_space_added_by_address_to_a_spaces_daemon_is_a_computer() {
+        // `cua spaces add <addr>` without `--host` against a daemon that
+        // serves Spaces: the record is the only sign of that computer, so
+        // it is listed. Creating on it still needs the `--host` registration
+        // that makes it a `host:<name>` target (see `direct_host`).
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![space(serde_json::json!({
+                "id": "direct:10.0.0.7:3211", "name": "10.0.0.7", "os": "linux",
+                "status": "running", "provider": "direct",
+                "sdk": {"features": ["host_spaces"], "spacesdVersion": "0.17.2", "reachable": true}
+            }))],
+            now: NOW,
+            ..Default::default()
+        });
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(
+            (rows[1].id.as_str(), rows[1].via.as_str()),
+            ("10.0.0.7", "direct")
+        );
+    }
+
+    #[test]
+    fn a_space_added_by_address_without_hosting_stays_a_space() {
+        // `cua spaces add <addr>` (no `--host`) is a desktop of its own,
+        // not a computer that provides Spaces.
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![space(serde_json::json!({
+                "id": "direct:10.0.0.7:9000", "name": "spare-desktop", "os": "linux",
+                "status": "running", "provider": "direct",
+                "sdk": {"features": ["desktop_stream"], "spacesdVersion": "", "reachable": true}
+            }))],
+            now: NOW,
+            ..Default::default()
+        });
+        assert_eq!(rows.len(), 1, "{rows:?}");
     }
 
     /// CUA-1617: your other Mac stopped sharing; the relay lists its

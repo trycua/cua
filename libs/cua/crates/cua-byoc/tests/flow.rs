@@ -538,3 +538,201 @@ async fn a_connections_own_limits_refuse_a_machine_before_any_cloud_call() {
     assert_eq!(w.fake.calls().len(), before, "{:?}", w.fake.calls());
     assert!(store.resources().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn abort_create_ends_the_instance_of_a_create_that_died_before_recording_it() {
+    let w = world(Tier::Vm).await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = cua_byoc::Store::new(w.dir.path());
+    let owner = store.owner_id().unwrap();
+    let machine = "cloud-00000000000000bb";
+    // The record the create wrote before its cloud call. The client died
+    // before the cloud answered, so the record has no instance id: the
+    // journal leaves the rest to reconciling against the cloud's tags.
+    store
+        .record(Resource {
+            provider: "aws".into(),
+            resource_type: "instance".into(),
+            name: "cua-aws-0000000000ff".into(),
+            sandbox: "aws:cancelled".into(),
+            machine: machine.into(),
+            created: model::now(),
+            tags: model::tags(&owner, "cancelled", machine, 0),
+            state: "pending".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    // What the cloud shows: the launched instance, tagged for that sandbox,
+    // and no record of its id here.
+    w.fake.account.lock().unwrap().resources.insert(
+        "i-1".into(),
+        Resource {
+            provider: "aws".into(),
+            id: "i-1".into(),
+            resource_type: "instance".into(),
+            name: "cua-aws-0000000000ff".into(),
+            region: "us-west-2".into(),
+            created: model::now(),
+            tags: model::tags(&owner, "cancelled", machine, 0),
+            state: "pending".into(),
+            ..Default::default()
+        },
+    );
+    w.sandboxes
+        .contrib_provider("aws")
+        .unwrap()
+        .abort_create("cancelled")
+        .await
+        .unwrap();
+    assert!(
+        w.fake.account.lock().unwrap().resources.is_empty(),
+        "{:?}",
+        w.fake.account.lock().unwrap().resources
+    );
+    assert!(
+        w.fake.calls().iter().any(|c| c == "delete i-1"),
+        "{:?}",
+        w.fake.calls()
+    );
+    assert!(clouds.status(None).await.unwrap().resources.is_empty());
+}
+
+#[tokio::test]
+async fn abort_create_leaves_a_working_sandbox_of_another_name_alone() {
+    let w = world(Tier::Vm).await;
+    guest_joins(&w);
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let keep = w.sandboxes.create(create("keep")).await.unwrap();
+    let keep_machine = keep.provider_details()[DETAIL_RELAY_MACHINE].clone();
+    // The next create never joins: aborting it must not touch `keep`.
+    w.fake.on_boot(Arc::new(|_, _| {}));
+    let sandboxes = w.sandboxes.clone();
+    let create = tokio::spawn(async move { sandboxes.create(create("cancelled")).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while w.fake.account.lock().unwrap().specs.len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "never provisioned");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    create.abort();
+    let _ = create.await;
+    w.sandboxes
+        .contrib_provider("aws")
+        .unwrap()
+        .abort_create("cancelled")
+        .await
+        .unwrap();
+    assert!(w.sandboxes.get("keep").await.is_ok(), "keep still runs");
+    assert!(w.relay.machine(&keep_machine).is_some());
+    let rows = clouds.status(None).await.unwrap().resources;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].sandbox, "aws:keep");
+}
+
+/// A cancelled create takes only what it made: a sandbox of the same name
+/// that was already running, and the instance an earlier create of that name
+/// launched, are not its to remove.
+#[tokio::test]
+async fn abort_create_since_leaves_a_sandbox_of_the_same_name_that_came_before() {
+    let w = world(Tier::Vm).await;
+    guest_joins(&w);
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let running = w.sandboxes.create(create("dup")).await.unwrap();
+    let running_machine = running.provider_details()[DETAIL_RELAY_MACHINE].clone();
+    let store = cua_byoc::Store::new(w.dir.path());
+    let owner = store.owner_id().unwrap();
+    // The create that is cancelled began after everything below existed.
+    let since = model::now() + 1;
+    // An earlier create of the same name died before the cloud answered: its
+    // record has no id and is older than this create.
+    let earlier = "cloud-00000000000000dd";
+    store
+        .record(Resource {
+            provider: "aws".into(),
+            resource_type: "instance".into(),
+            name: "cua-aws-0000000000aa".into(),
+            sandbox: "aws:dup".into(),
+            machine: earlier.into(),
+            created: since - 60,
+            tags: model::tags(&owner, "dup", earlier, 0),
+            state: "pending".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    w.fake.account.lock().unwrap().resources.insert(
+        "i-earlier".into(),
+        Resource {
+            provider: "aws".into(),
+            id: "i-earlier".into(),
+            resource_type: "instance".into(),
+            name: "cua-aws-0000000000aa".into(),
+            region: "us-west-2".into(),
+            created: since - 60,
+            tags: model::tags(&owner, "dup", earlier, 0),
+            state: "pending".into(),
+            ..Default::default()
+        },
+    );
+    // This create's own record, written before its cloud call, and the
+    // instance the cloud launched for it.
+    let cancelled = "cloud-00000000000000cc";
+    store
+        .record(Resource {
+            provider: "aws".into(),
+            resource_type: "instance".into(),
+            name: "cua-aws-0000000000bb".into(),
+            sandbox: "aws:dup".into(),
+            machine: cancelled.into(),
+            created: since,
+            tags: model::tags(&owner, "dup", cancelled, 0),
+            state: "pending".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    w.fake.account.lock().unwrap().resources.insert(
+        "i-cancelled".into(),
+        Resource {
+            provider: "aws".into(),
+            id: "i-cancelled".into(),
+            resource_type: "instance".into(),
+            name: "cua-aws-0000000000bb".into(),
+            region: "us-west-2".into(),
+            created: since,
+            tags: model::tags(&owner, "dup", cancelled, 0),
+            state: "pending".into(),
+            ..Default::default()
+        },
+    );
+    w.sandboxes
+        .contrib_provider("aws")
+        .unwrap()
+        .abort_create_since("dup", since)
+        .await
+        .unwrap();
+    assert!(
+        w.sandboxes.get("dup").await.is_ok(),
+        "the running sandbox stays"
+    );
+    assert!(w.relay.machine(&running_machine).is_some());
+    let left = store.resources().unwrap();
+    assert!(
+        left.iter().any(|r| r.machine == running_machine),
+        "{left:?}"
+    );
+    assert!(left.iter().any(|r| r.machine == earlier), "{left:?}");
+    assert!(!left.iter().any(|r| r.machine == cancelled), "{left:?}");
+    let ids: Vec<String> = w
+        .fake
+        .account
+        .lock()
+        .unwrap()
+        .resources
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&"i-earlier".to_string()), "{ids:?}");
+    assert!(!ids.contains(&"i-cancelled".to_string()), "{ids:?}");
+}

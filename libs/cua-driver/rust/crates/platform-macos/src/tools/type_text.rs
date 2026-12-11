@@ -67,7 +67,7 @@ fn def() -> &'static ToolDef {
         name: "type_text".into(),
         description: "Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron) or unsafe (LibreOffice), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.\n\
             \n\
-            Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab the text is sent but never confirmed: check the screenshot, or use `browser_type` (after `get_browser_state`), `set_value` on the field, or `press_key`. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
+            Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and for Electron web content an element_token is typed by pixel-focusing the field first (the same route as `x, y`). For a browser tab the text is sent but never confirmed: check the screenshot, or use `browser_type` (after `get_browser_state`), `set_value` on the field, or `press_key`. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
             When key events are needed, an `element_token` target whose keyboard focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key sent.".into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -230,15 +230,49 @@ impl Tool for TypeTextTool {
         // Argument-shape errors are reported before any gating or retained
         // lookups: a malformed call must fail the same way regardless of
         // background-target state.
-        let px = args.get("x").and_then(|v| v.as_f64());
-        let py = args.get("y").and_then(|v| v.as_f64());
+        let mut px = args.get("x").and_then(|v| v.as_f64());
+        let mut py = args.get("y").and_then(|v| v.as_f64());
         if px.is_some() && py.is_some() && element_index.is_some() {
             return ToolResult::error(
                 "Pass either element_token (ax) or x,y (px) to type_text, not both.",
             );
         }
 
-        let element_guard = element_guard.zip(element_index);
+        let mut element_guard = element_guard.zip(element_index);
+
+        // An element token into Electron web content, background: an AX write there is an echo the
+        // renderer never sees, so the token used to be refused. The pixel form below lands (it focuses
+        // the field, then types real key events into the key window), so the token takes that route
+        // from the element's own centre. This runs before the exact-target gate so the gate judges the
+        // call as the pixel form it has become.
+        if let (Some((element, _)), Some(wid), false, None) = (
+            element_guard.as_ref(),
+            window_id,
+            delivery_mode.is_foreground(),
+            px,
+        ) {
+            let ptr = element.as_ptr();
+            if crate::browser::electron_js::ElectronJs::is_electron(pid)
+                && electron_background_ax_ancestry_is_unsafe(classify_target_web_area(
+                    pid,
+                    Some((ptr, None)),
+                    window_id,
+                ))
+            {
+                let center = tokio::task::spawn_blocking(move || unsafe {
+                    crate::ax::bindings::element_screen_center(ptr as AXUIElementRef)
+                })
+                .await
+                .ok()
+                .flatten();
+                let frame = super::px_frame::resolve_window_px_frame(wid).ok();
+                if let (Some((sx, sy)), Some(frame)) = (center, frame) {
+                    px = Some((sx - frame.bounds.x) * frame.scale);
+                    py = Some((sy - frame.bounds.y) * frame.scale);
+                    element_guard = None;
+                }
+            }
+        }
 
         // ── Exact-target background gate (macOS background input v1) ──
         // A window-addressed background insert must prove exact delivery

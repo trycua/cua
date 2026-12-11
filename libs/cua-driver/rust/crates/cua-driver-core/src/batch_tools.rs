@@ -1885,6 +1885,17 @@ fn parse_action(
         .map_err(|message| PlanError::step(index, format!("{tool}: {message}")))?;
     crate::tool::normalize_argument_aliases(tool, &mut args)
         .map_err(|message| PlanError::step(index, format!("{tool}: {message}")))?;
+    if has_typed_target(&args)
+        && (window.app.is_some() || window.title.is_some() || !element.is_empty())
+    {
+        return Err(PlanError::step(
+            index,
+            format!(
+                "{tool}: `target` names the window; drop `app`, `window`, role and name, \
+                 or drop `target`"
+            ),
+        ));
+    }
     if !element.is_empty() {
         if tool == "drag" {
             return Err(PlanError::step(

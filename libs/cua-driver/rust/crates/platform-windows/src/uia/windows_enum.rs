@@ -197,7 +197,8 @@ impl PatternActionStart {
     }
 }
 
-/// Run a pattern action on its own thread and wait at most `timeout` for it.
+/// Run a pattern action on its own COM (MTA) thread and wait at most `timeout`
+/// for it.
 ///
 /// This stays outside the process-wide UIA gate: a handler blocked on a modal
 /// dialog can hold its thread for as long as the dialog stays open, and the
@@ -218,6 +219,9 @@ where
     let spawn = thread::Builder::new()
         .name(format!("cua-uia-{stage}"))
         .spawn(crate::dpi::owned_thread(move || {
+            // `f` releases every interface it holds before it returns, so
+            // they all drop before CoUninitialize.
+            let _com = ComInit::new();
             let _ = tx.send(f(&start));
         }));
     if let Err(e) = spawn {

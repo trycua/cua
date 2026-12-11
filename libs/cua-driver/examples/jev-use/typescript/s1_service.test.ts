@@ -162,7 +162,8 @@ test('chooseS1Service bounds a body that stalls past the timeout', async () => {
     try {
       await assert.rejects(
         chooseS1Service(REQUEST, `http://127.0.0.1:${port}/decide`, 200),
-        (error: unknown) => error instanceof S1ServiceError && error.message === 'S1 service timed out',
+        (error: unknown) =>
+          error instanceof S1ServiceError && error.message === 'S1 service timed out'
       );
     } finally {
       clearInterval(collector);

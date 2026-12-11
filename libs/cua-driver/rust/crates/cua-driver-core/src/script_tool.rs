@@ -613,7 +613,7 @@ impl<'a> Api<'a> {
                 if found.len() >= MAX_QUERY_MATCHES {
                     return Err(HostError::new(
                         format!(
-                            "app.query matched more than {MAX_QUERY_MATCHES} matches; narrow the selector with role, name, or text"
+                            "app.query found more than {MAX_QUERY_MATCHES} matches; narrow the selector with role, name, or text"
                         ),
                         "query_limit",
                     ));

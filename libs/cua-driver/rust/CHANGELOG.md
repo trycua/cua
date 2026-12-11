@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.75.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.1...cua-driver-rs-v0.75.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cua-driver:** reject invalid legacy screenshot dimensions ([#9411](https://github.com/trycua/cua/issues/9411)) ([9eca2fc](https://github.com/trycua/cua/commit/9eca2fccf89f129d9c016319a10e401eedefa2eb))
+
 ## [0.75.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.0...cua-driver-rs-v0.75.1) (2026-12-10)
 
 

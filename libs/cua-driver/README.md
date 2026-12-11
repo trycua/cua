@@ -41,20 +41,22 @@ see the extension contract for the stable codes.
 
 ## Get Cua Driver
 
-**Get Cua Driver with Cua Spaces (recommended on a Mac).** Cua Spaces for Mac
-(macOS 26 or later) carries Cua Driver, runs it in the background, keeps it up
-to date and connects Claude Code and Codex to it. Download it from
-[cua.ai/download](https://cua.ai/download). Permissions are granted to Cua Spaces,
-and its Cua Driver page shows whether Cua Driver is running, with **Repair** and
-**Test now**. See [how the install works](https://cua.ai/docs/cua-driver/guides/cua-spaces).
-
-**Install Cua Driver on its own.** For Windows, Linux, older macOS, or if you
-don't want Cua Spaces:
+**Install Cua Driver on its own.** Cua Driver is a standalone product: it needs
+no Cua Spaces, no VM and no sandbox. It runs on macOS 14 or later, Windows and
+Linux, and works on the real desktop of the computer it is installed on.
 
 ```bash
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"   # macOS and Linux
 irm https://cua.ai/driver/install.ps1 | iex                       # Windows (PowerShell)
 ```
+
+**Optional on a Mac: get Cua Driver with Cua Spaces.** Cua Spaces for Mac
+(macOS 26 or later) is a separate product that can carry Cua Driver, run it in
+the background, keep it up to date and connect Claude Code and Codex to it.
+Download it from
+[cua.ai/download](https://cua.ai/download). Permissions are granted to Cua Spaces,
+and its Cua Driver page shows whether Cua Driver is running, with **Repair** and
+**Test now**. See [how the install works](https://cua.ai/docs/cua-driver/guides/cua-spaces).
 
 ## Integration surfaces
 
@@ -229,6 +231,23 @@ tool surface, so delete it from older registrations and use the command above.
 There is no standalone `screenshot` tool. Use `get_window_state` for a window
 tree plus screenshot, `get_desktop_state` for a full-display screenshot, and
 `zoom` for a cropped region.
+
+### Text-only models
+
+Some model endpoints reject any request that carries an image, and one
+screenshot in the history ends the session. Start the server with
+`--text-only` for those models:
+
+```bash
+claude mcp add --transport stdio cua-driver -- cua-driver mcp --text-only
+```
+
+The MCP process then sends every tool that accepts `include_screenshot` a
+`false` value and replaces any image the driver still returns (for example
+from `zoom` or `get_desktop_state`) with a text note. Text, `snapshot_id`, and
+`element_token` values are unchanged, so the model works from the
+accessibility tree. `--text-only` cannot be combined with
+`CUA_DRIVER_MCP_ENVELOPES=1`.
 
 ## macOS process identity and permissions
 

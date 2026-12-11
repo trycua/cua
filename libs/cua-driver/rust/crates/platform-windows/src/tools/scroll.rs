@@ -49,7 +49,7 @@ impl Tool for ScrollTool {
                     "y":{"type":"number","description":"With pid/window_id: window-local screenshot Y used to target a nested scroll surface in foreground mode. Without pid/window_id: screen-absolute Y for desktop scope. Must be paired with x."},
                     "window_id":{"type":"integer","description":"HWND of the target window. Omit when element_token is supplied; otherwise auto-resolves the pid's first visible window."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for screen-absolute coordinates from get_desktop_state. Default \"window\"."},
+                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for screen-absolute coordinates from get_desktop_state; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\"). Default \"window\"."},
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
             }),
@@ -160,13 +160,9 @@ impl Tool for ScrollTool {
         // WebView2/Tauri hosts can expose the indexed scroll container through
         // UIA while their top-level HWND ignores WM_VSCROLL. Prefer the
         // accessibility channel for an indexed target; the message path below
-        // remains the fallback for native Win32 scrollbars.
-        if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
-            return crate::input::delivery::background_unavailable_error(
-                hwnd,
-                EventKind::MouseScroll,
-            );
-        }
+        // remains the fallback for native Win32 scrollbars. A Chromium top
+        // level is refused only after this route fails (see the
+        // `would_be_silently_dropped` check below), never before it.
         if let Some(idx) = elem_idx {
             let prev_fg_addr = if delivery.is_background() {
                 Some(unsafe {
@@ -183,6 +179,29 @@ impl Tool for ScrollTool {
                 None
             };
             let direction_for_uia = direction.clone();
+            // Shield the host from self-activating while the scroll is handled
+            // (same mechanism as the UIA Invoke path). Skipped when the target
+            // already is the foreground window: nothing can be stolen then, and
+            // disabling the window the user is in would swallow their input.
+            let shield_hwnd = match prev_fg_addr {
+                Some(previous) => {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+                    let target_root = unsafe { GetAncestor(HWND(hwnd as *mut _), GA_ROOT) };
+                    let previous_root = unsafe { GetAncestor(HWND(previous as *mut _), GA_ROOT) };
+                    if target_root.0.is_null() || target_root == previous_root {
+                        0
+                    } else {
+                        hwnd as isize
+                    }
+                }
+                None => 0,
+            };
+            let settle = if delivery.is_background() {
+                std::time::Duration::from_millis(50)
+            } else {
+                std::time::Duration::ZERO
+            };
             let uia_result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
@@ -198,6 +217,8 @@ impl Tool for ScrollTool {
                             retained.as_ptr(),
                             &direction_for_uia,
                             amount,
+                            shield_hwnd,
+                            settle,
                         )
                     }
                 }
@@ -205,9 +226,9 @@ impl Tool for ScrollTool {
             .await;
             if matches!(uia_result, Ok(Ok(()))) {
                 if delivery.is_background() {
-                    // Keep WS_EX_NOACTIVATE armed through any WebView handler
-                    // queued by the UIA operation.
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    // The shield and WS_EX_NOACTIVATE stayed armed through the
+                    // settle inside the UIA call; this only repairs a host that
+                    // still got activated (never expected, kept as a fail-safe).
                     if let Some(previous_addr) = prev_fg_addr {
                         use windows::Win32::Foundation::HWND;
                         use windows::Win32::UI::WindowsAndMessaging::{

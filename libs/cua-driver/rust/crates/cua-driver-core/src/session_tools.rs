@@ -219,6 +219,12 @@ impl Tool for StartSessionTool {
             lifecycle_idle_ttl_of(&args),
         ) {
             Ok(revived) => revived,
+            Err(crate::session::DispatchRefusal::OwnedByOtherTransport(holder)) => {
+                return crate::tool::session_owned_by_other_transport_refusal(
+                    public_label.as_deref(),
+                    holder,
+                );
+            }
             Err(_) => {
                 return ToolResult::error("session is not available to this transport")
                     .with_structured(json!({ "code": "session_unavailable" }));
@@ -262,6 +268,7 @@ impl Tool for StartSessionTool {
             active: true,
             revived,
             cursor_motion: input.cursor_motion.clone(),
+            cursor_badge: input.cursor_badge.clone(),
         })
         .expect("start_session output serializes");
         ToolResult::text(format!(
@@ -695,7 +702,10 @@ mod tests {
 
         let stolen = StartSessionTool.invoke(foreign).await;
         assert_eq!(stolen.is_error, Some(true));
-        assert_eq!(result_code(&stolen), Some("session_unavailable"));
+        assert_eq!(
+            stolen.structured_content.as_ref().unwrap()["refusal"]["code"],
+            "session_owned_by_other_transport"
+        );
 
         EndSessionTool.invoke(owned_args).await;
     }

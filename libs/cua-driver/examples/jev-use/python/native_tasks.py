@@ -72,14 +72,36 @@ NATIVE_RESERVED = (
 
 # Words too common to make a control relevant to a goal (#4312).
 _RELEVANCE_STOPWORDS = frozenset(
-    {"the", "and", "then", "once", "per", "step", "stop", "into", "with", "for", "from",
-     "this", "that", "its", "each", "exactly", "starts", "set", "option", "field", "button"}
+    {
+        "the",
+        "and",
+        "then",
+        "once",
+        "per",
+        "step",
+        "stop",
+        "into",
+        "with",
+        "for",
+        "from",
+        "this",
+        "that",
+        "its",
+        "each",
+        "exactly",
+        "starts",
+        "set",
+        "option",
+        "field",
+        "button",
+    }
 )
 
 
 def _relevance_words(text: str) -> frozenset[str]:
     return frozenset(
-        word for word in re.findall(r"[a-z0-9]+", text.lower())
+        word
+        for word in re.findall(r"[a-z0-9]+", text.lower())
         if len(word) >= 3 and word not in _RELEVANCE_STOPWORDS
     )
 
@@ -255,7 +277,9 @@ class NativeStep:
 
 
 def _quoted(label: str, limit: int = 60) -> str:
-    return json.dumps(label if len(label) <= limit else label[: limit - 1] + "…", ensure_ascii=False)
+    return json.dumps(
+        label if len(label) <= limit else label[: limit - 1] + "…", ensure_ascii=False
+    )
 
 
 @dataclass(frozen=True)
@@ -288,7 +312,9 @@ class NativeTask:
     # order, as before. Both present the kept candidates in element order.
     cap_order: Literal["relevance", "depth_first"] = "relevance"
     # The oracle is polled after every action, so no candidate is special.
-    intermediate_effect: Callable[[str, Mapping[str, Any] | None, Mapping[str, Any]], bool | None] | None = None
+    intermediate_effect: (
+        Callable[[str, Mapping[str, Any] | None, Mapping[str, Any]], bool | None] | None
+    ) = None
     completion_candidate_ids: frozenset[str] = field(default=frozenset(), init=False)
 
     def __post_init__(self) -> None:
@@ -376,7 +402,9 @@ class NativeTask:
                     "refused background delivery for this control."
                 )
             candidates.append(
-                ax.click(control, candidate_id=candidate_id, description=description, delivery=delivery)
+                ax.click(
+                    control, candidate_id=candidate_id, description=description, delivery=delivery
+                )
             )
             outcomes[candidate_id] = f"{_VERBS[native.action]} {label}"
             labels[candidate_id] = native.label
@@ -389,7 +417,9 @@ class NativeTask:
             now = "checked" if native.selected else "unchecked"
             after = "unchecked" if native.selected else "checked"
             noun = "switch" if kind == "toggle" else "checkbox"
-            return f"Toggle the {noun} {label}. It is currently {now}; afterward it will be {after}."
+            return (
+                f"Toggle the {noun} {label}. It is currently {now}; afterward it will be {after}."
+            )
         if native.action == "select":
             return f"Select the radio option {label}. It is currently not selected."
         if native.action == "open_menu":
@@ -561,9 +591,7 @@ class NativeTask:
             ]
             if pending:
                 return (
-                    " The task requires this only after: "
-                    + "; ".join(pending)
-                    + " (not done yet)."
+                    " The task requires this only after: " + "; ".join(pending) + " (not done yet)."
                 )
             remaining = task_step.times - counts.get(base, 0)
             return f" The task still requires this {remaining} more time(s)."
@@ -728,23 +756,39 @@ class HarnessSpec:
 
 HARNESSES: Mapping[str, HarnessSpec] = {
     "appkit": HarnessSpec(
-        "appkit", "macos", "CuaTestHarness AppKit", "cua.appkit_task_state_v1",
-        "CUA_APPKIT_TASK_STATE", bundle_id="com.trycua.harness.appkit",
+        "appkit",
+        "macos",
+        "CuaTestHarness AppKit",
+        "cua.appkit_task_state_v1",
+        "CUA_APPKIT_TASK_STATE",
+        bundle_id="com.trycua.harness.appkit",
     ),
     # WPF, WinUI3, and GTK3 show a dedicated task window in task mode: their
     # ordinary main windows scroll, so most controls would be off screen (and
     # excluded).
     "wpf": HarnessSpec(
-        "wpf", "windows", "CuaTestHarness WPF Tasks", "cua.wpf_task_state_v1",
-        "CUA_WPF_TASK_STATE", process_name="CuaTestHarness.Wpf",
+        "wpf",
+        "windows",
+        "CuaTestHarness WPF Tasks",
+        "cua.wpf_task_state_v1",
+        "CUA_WPF_TASK_STATE",
+        process_name="CuaTestHarness.Wpf",
     ),
     "winui3": HarnessSpec(
-        "winui3", "windows", "CuaTestHarness WinUI3 Tasks", "cua.winui3_task_state_v1",
-        "CUA_WINUI3_TASK_STATE", process_name="CuaTestHarness.WinUI3",
+        "winui3",
+        "windows",
+        "CuaTestHarness WinUI3 Tasks",
+        "cua.winui3_task_state_v1",
+        "CUA_WINUI3_TASK_STATE",
+        process_name="CuaTestHarness.WinUI3",
     ),
     "gtk3": HarnessSpec(
-        "gtk3", "linux", "CuaTestHarness GTK3 Tasks", "cua.gtk3_task_state_v1",
-        "CUA_GTK3_TASK_STATE", process_name="python3",
+        "gtk3",
+        "linux",
+        "CuaTestHarness GTK3 Tasks",
+        "cua.gtk3_task_state_v1",
+        "CUA_GTK3_TASK_STATE",
+        process_name="python3",
     ),
 }
 
@@ -862,7 +906,10 @@ def harness_task_ids(harness: str) -> tuple[str, ...]:
 # The cross-platform visual-only canvas has no accessibility tree, so it is not
 # a form harness: it has one task, reached only through the visual fallback.
 CANVAS = HarnessSpec(
-    "canvas", "any", "Cua Visual-Only Canvas Fixture", "cua.visual_canvas_task_state_v1",
+    "canvas",
+    "any",
+    "Cua Visual-Only Canvas Fixture",
+    "cua.visual_canvas_task_state_v1",
     "CUA_CANVAS_TASK_STATE",
 )
 CANVAS_TASK_ID = "canvas-cancel"
@@ -940,7 +987,9 @@ def native_task(
             max_steps=COUNTER_TARGET + 3,
             mock_preferences=("ax:button:increment",),
             steps=(
-                TaskStep('Press the button labeled "Increment"', "ax:button:increment", COUNTER_TARGET),
+                TaskStep(
+                    'Press the button labeled "Increment"', "ax:button:increment", COUNTER_TARGET
+                ),
             ),
             intermediate_effect=_counter_intermediate_effect,
         )

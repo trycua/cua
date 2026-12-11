@@ -384,8 +384,8 @@ use super::{
     check_permissions::CheckPermissionsTool,
     click::ClickTool,
     cursor_tools::{
-        GetAgentCursorStateV2Tool, SetAgentCursorEnabledV2Tool, SetAgentCursorMotionV2Tool,
-        SetAgentCursorThemeTool,
+        GetAgentCursorStateV2Tool, SetAgentCursorBadgeTool, SetAgentCursorEnabledV2Tool,
+        SetAgentCursorMotionV2Tool, SetAgentCursorThemeTool,
     },
     debug_window_info::DebugWindowInfoTool,
     double_click::DoubleClickTool,
@@ -410,7 +410,6 @@ use super::{
     set_value::SetValueTool,
     set_window_frame::SetWindowFrameTool,
     type_text::TypeTextTool,
-    type_text_chars::TypeTextCharsTool,
     zoom::ZoomTool,
 };
 
@@ -631,6 +630,7 @@ pub fn load_driver_config() -> DriverConfig {
             cfg.max_image_dimension = v32;
         }
     }
+    cua_driver_core::walk_defaults::load_active(super::get_window_state::WALK_LIMITS);
     cfg
 }
 
@@ -647,8 +647,12 @@ impl ToolState {
     pub fn new(
         capture_service: Option<Arc<cua_driver_core::capture_runtime::CaptureService>>,
     ) -> Arc<Self> {
+        let snapshots = Arc::new(Snapshots::new());
+        // A dialog is its own window but its UIA elements are nested in the
+        // owner's tree, so the owner's tokens must accept the dialog's id.
+        snapshots.set_window_owner_resolver(Arc::new(crate::win32::window_owner));
         Arc::new(Self {
-            snapshots: Arc::new(Snapshots::new()),
+            snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
             config: Arc::new(RwLock::new(load_driver_config())),
             capture_bridge: capture_service
@@ -1024,6 +1028,11 @@ fn wait_for_cached_element_keyboard_focus(
 /// in that case a real click at the accessibility-derived center is the
 /// bounded fallback. Both routes require `CurrentHasKeyboardFocus` read-back
 /// before any keyboard input is allowed to leave the driver.
+///
+/// An element that already reports keyboard focus is left alone: in
+/// Chromium/CEF apps a repeated `SetFocus` on the focused control is not a
+/// no-op and can collapse transient UI such as an expanding search box
+/// (#8722). `false` or an unreadable focus state keeps the `SetFocus` path.
 pub(crate) fn focus_cached_element_for_foreground(
     admitted: &Option<crate::uia::snapshot::RetainedElement>,
     hwnd: u64,
@@ -1036,19 +1045,52 @@ pub(crate) fn focus_cached_element_for_foreground(
     // which would make the enclosing verify-before-SendInput transaction
     // fail closed. The foreground route has already activated the exact HWND,
     // so focus the cached element directly and verify it below.
-    let set_focus = admitted
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("missing admitted element"))
-        .and_then(|element| element.focus_element());
-    if set_focus.is_ok()
-        && wait_for_cached_element_keyboard_focus(admitted, std::time::Duration::from_millis(350))
-    {
+    focus_element_for_foreground_with(
+        || {
+            admitted
+                .as_ref()
+                .and_then(|element| element.element_has_keyboard_focus())
+        },
+        || {
+            admitted
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing admitted element"))
+                .and_then(|element| element.focus_element())
+        },
+        |timeout| wait_for_cached_element_keyboard_focus(admitted, timeout),
+        click_point.map(|(x, y)| {
+            move || crate::input::send_click_synthesized_active_mods(hwnd, x, y, 1, "left", &[])
+        }),
+        hwnd,
+        element_index,
+    )
+}
+
+/// The focus decision behind [`focus_cached_element_for_foreground`], with
+/// the UIA read-back, `SetFocus`, focus wait, and fallback click passed in.
+fn focus_element_for_foreground_with<Click>(
+    has_keyboard_focus: impl FnOnce() -> Option<bool>,
+    set_focus: impl FnOnce() -> anyhow::Result<()>,
+    wait_for_focus: impl Fn(std::time::Duration) -> bool,
+    click: Option<Click>,
+    hwnd: u64,
+    element_index: usize,
+) -> anyhow::Result<()>
+where
+    Click: FnOnce() -> anyhow::Result<()>,
+{
+    if has_keyboard_focus() == Some(true) {
         return Ok(());
     }
 
-    if let Some((x, y)) = click_point {
-        crate::input::send_click_synthesized_active_mods(hwnd, x, y, 1, "left", &[])?;
-        if wait_for_cached_element_keyboard_focus(admitted, std::time::Duration::from_millis(500)) {
+    let set_focus = set_focus();
+    if set_focus.is_ok() && wait_for_focus(std::time::Duration::from_millis(350)) {
+        return Ok(());
+    }
+
+    if let Some(click) = click {
+        click()?;
+        if wait_for_focus(std::time::Duration::from_millis(500)) {
             return Ok(());
         }
     }
@@ -1461,6 +1503,7 @@ pub fn build_registry_with_provider(
     r.register(Box::new(SetAgentCursorThemeTool {
         state: state.clone(),
     }));
+    r.register(Box::new(SetAgentCursorBadgeTool));
     r.register(Box::new(CheckPermissionsTool));
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Windows skips
@@ -1480,16 +1523,8 @@ pub fn build_registry_with_provider(
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));
-    // `type_text_chars` is intentionally NOT registered — Swift treats it
-    // as a deprecated alias for `type_text` resolved at invoke time in
-    // mcp-server's `ToolRegistry::invoke`. Keeping it out of the registry
-    // means it doesn't show up in `tools/list` either, matching Swift's
-    // ToolRegistry.swift (`type_text_chars` not in `handlers`).
-    let _: &TypeTextCharsTool = &TypeTextCharsTool {
-        _state: state.clone(),
-    }; // touch struct so it stays in this crate for now
-       // Cross-platform `page` tool definition lives in mcp-server; Windows plugs
-       // in its UIA TextPattern + FindAll backend.
+    // Cross-platform `page` tool definition lives in mcp-server; Windows plugs
+    // in its UIA TextPattern + FindAll backend.
     r.register(Box::new(cua_driver_core::page::PageTool::new(
         std::sync::Arc::new(super::page::WindowsPageBackend::new()),
     )));
@@ -1556,5 +1591,81 @@ mod pid_window_target_tests {
             PidWindowTargetResolution::Ambiguous(windows)
                 if windows.iter().map(|window| window.window_id).collect::<Vec<_>>() == [7, 8]
         ));
+    }
+}
+
+#[cfg(test)]
+mod foreground_element_focus_tests {
+    use super::focus_element_for_foreground_with;
+    use std::cell::Cell;
+
+    type Click = fn() -> anyhow::Result<()>;
+
+    /// #8722: an element that already has keyboard focus must not be
+    /// re-focused, because Chromium/CEF treats the repeated `SetFocus` as a
+    /// real focus change and collapses transient UI.
+    #[test]
+    fn already_focused_element_is_not_refocused() {
+        let set_focus_calls = Cell::new(0);
+        let result = focus_element_for_foreground_with(
+            || Some(true),
+            || {
+                set_focus_calls.set(set_focus_calls.get() + 1);
+                Ok(())
+            },
+            |_| panic!("an already focused element needs no focus wait"),
+            Some(|| -> anyhow::Result<()> {
+                panic!("an already focused element must not be clicked")
+            }),
+            0x10,
+            3,
+        );
+        assert!(result.is_ok());
+        assert_eq!(set_focus_calls.get(), 0);
+    }
+
+    #[test]
+    fn unfocused_or_unknown_element_still_gets_set_focus() {
+        for focused in [Some(false), None] {
+            let set_focus_calls = Cell::new(0);
+            let result = focus_element_for_foreground_with(
+                || focused,
+                || {
+                    set_focus_calls.set(set_focus_calls.get() + 1);
+                    Ok(())
+                },
+                |_| true,
+                None::<Click>,
+                0x10,
+                3,
+            );
+            assert!(result.is_ok(), "{focused:?}");
+            assert_eq!(set_focus_calls.get(), 1, "{focused:?}");
+        }
+    }
+
+    #[test]
+    fn unconfirmed_focus_refuses_with_foreground_unavailable() {
+        let clicks = Cell::new(0);
+        let error = focus_element_for_foreground_with(
+            || Some(false),
+            || anyhow::bail!("provider refused"),
+            |_| false,
+            Some(|| -> anyhow::Result<()> {
+                clicks.set(clicks.get() + 1);
+                Ok(())
+            }),
+            0x10,
+            3,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(
+            error,
+            "foreground_unavailable: Windows did not confirm keyboard focus on exact UIA \
+             element [3] in HWND 0x10; UIA SetFocus failed: provider refused; no keyboard \
+             input was sent"
+        );
     }
 }

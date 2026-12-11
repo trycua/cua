@@ -11,6 +11,8 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::routes::LinuxPointer as _;
+
 use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
     desktop_to_window_local, explicit_keyboard_cursor_target, foreground_budget,
@@ -262,7 +264,7 @@ impl Tool for ScrollTool {
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
                     "x":{"type":"number","description":"Window-local screenshot-pixel X of the scroll target. Pass with y and without element_token."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y of the scroll target. Pass with x and without element_token."},
-                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates. Default \"window\"."},
+                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\"). Default \"window\"."},
                     "coordinate_frame": coordinate_frame_schema(),
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
@@ -313,11 +315,13 @@ impl Tool for ScrollTool {
                 "desktop scroll",
                 foreground_budget(ticks as usize),
                 move || {
-                    if wayland {
-                        crate::wayland::scroll_desktop(&space, x, y, &direction, ticks)
-                    } else {
-                        crate::input::send_scroll_xtest_desktop(x, y, &direction, amount)
-                    }
+                    crate::routes::routes().scroll_desktop(
+                        &space,
+                        (x, y),
+                        &direction,
+                        ticks,
+                        amount,
+                    )
                 },
             )
             .await;

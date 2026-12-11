@@ -2,7 +2,7 @@
 name: cua-driver
 description: Drive a native GUI app (macOS, Windows, Linux) via the cua-driver CLI (default) or MCP server; snapshot its accessibility tree, act through snapshot-bound element tokens, native menu paths, exact window geometry, or pixel coordinates, and verify from fresh state. Use when the user asks you to operate, drive, automate, or perform a GUI task in a real application on the host.
 metadata:
-  version: 0.57.0 # x-release-please-version
+  version: 0.75.2 # x-release-please-version
   openclaw:
     requires:
       bins:
@@ -41,7 +41,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 2. Act by `element_token`: row `[N]` of a read is `<snapshot_id>:N` (for example `"s0000002a:11"`, not `"11"`). Use pixels only for surfaces missing from the tree.
 3. Act through `run_steps` with `observe:{}`, even for a single step, and put every action you already know in the same call (fill three fields, click, see the result: one call, not five). It stops at the first failure and returns only what changed since your last read, so never follow it with a separate read; see [Workflow](WORKFLOW.md#batch-known-actions). When the flow needs logic between actions (a loop, a branch on what the app shows, a retry), write it as one `run_script` instead; see [Workflow](WORKFLOW.md#script-a-flow).
 4. To re-read a window, pass `since:"latest"`: you get the changed rows, not the whole tree. To just look, use `include_accessibility_tree:false` where advertised (it keeps the current tokens valid). Do not use `max_elements:1` or a junk `query` to get a picture.
-5. Verify at checkpoints (after a meaningful state change, before finishing), not after every action. One `verify_state` or one targeted `get_window_state` is usually enough.
+5. Verify at checkpoints (after a meaningful state change, before finishing), not after every action. One `verify_state` or one targeted `get_window_state` is usually enough. When a dialog, sheet or overlay interrupts an action (a consent banner that blocks a submit), the action may not have happened: after handling the dialog, check whether it took effect and redo it if not, before reporting done.
 
 ## Act
 

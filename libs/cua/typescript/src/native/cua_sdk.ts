@@ -19874,6 +19874,15 @@ export type SpaceCreateOptions = {
      */
     forkable?: boolean,
     /**
+     * Whether a local container Space keeps its files when it stops: `keep`
+     * (the default; they are there after `start`, except `/tmp`, which gVisor
+     * keeps in memory) or `discard` (it starts warm and can take memory
+     * checkpoints, and its root filesystem is gone after a stop). Other kinds
+     * keep their disk, and a Space on a cloud or another computer ignores it.
+     * Anything else is an `InvalidArgument`.
+     */
+    files?: string,
+    /**
      * Build an image first (cached when unchanged), then fork the result.
      * `image` must be unset.
      */
@@ -19968,6 +19977,7 @@ export const SpaceCreateOptions = (() => {
         profile: undefined,
         headless: undefined,
         forkable: undefined,
+        files: undefined,
         build: undefined,
         volumes: [],
         network: undefined,
@@ -20016,6 +20026,7 @@ const FfiConverterTypeSpaceCreateOptions = (() => {
                 profile: FfiConverterOptionalString.read(from),
                 headless: FfiConverterOptionalBoolean.read(from),
                 forkable: FfiConverterOptionalBoolean.read(from),
+                files: FfiConverterOptionalString.read(from),
                 build: FfiConverterOptionalTypeBuildOptions.read(from),
                 volumes: FfiConverterSequenceTypeVolumeMount.read(from),
                 network: FfiConverterOptionalString.read(from),
@@ -20051,6 +20062,7 @@ const FfiConverterTypeSpaceCreateOptions = (() => {
             FfiConverterOptionalString.write(value.profile, into);
             FfiConverterOptionalBoolean.write(value.headless, into);
             FfiConverterOptionalBoolean.write(value.forkable, into);
+            FfiConverterOptionalString.write(value.files, into);
             FfiConverterOptionalTypeBuildOptions.write(value.build, into);
             FfiConverterSequenceTypeVolumeMount.write(value.volumes, into);
             FfiConverterOptionalString.write(value.network, into);
@@ -20085,6 +20097,7 @@ const FfiConverterTypeSpaceCreateOptions = (() => {
              FfiConverterOptionalString.allocationSize(value.profile) +
              FfiConverterOptionalBoolean.allocationSize(value.headless) +
              FfiConverterOptionalBoolean.allocationSize(value.forkable) +
+             FfiConverterOptionalString.allocationSize(value.files) +
              FfiConverterOptionalTypeBuildOptions.allocationSize(value.build) +
              FfiConverterSequenceTypeVolumeMount.allocationSize(value.volumes) +
              FfiConverterOptionalString.allocationSize(value.network) +

@@ -26,10 +26,14 @@ pub mod enablement;
 pub mod exact_target;
 pub mod launch;
 pub(crate) mod main_thread;
+pub(crate) mod menu_reads;
+pub(crate) mod popup_host;
+pub mod responsiveness;
 pub mod reveal_scroll;
 pub mod snapshot;
 pub mod tree;
 pub(crate) mod web_effect;
+pub(crate) mod web_popup;
 pub mod window_scope;
 
 pub use snapshot::Snapshots;

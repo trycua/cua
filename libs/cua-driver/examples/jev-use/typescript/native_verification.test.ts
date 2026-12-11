@@ -23,29 +23,73 @@ import { parseArgs, pollOracle, runTask } from './run_native.js';
 test('checkIntermediateEffect for counter', () => {
   const task = appkitTask('appkit-counter', '/tmp/none.json', { pid: 42 });
   // Expected exact +1 increment
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: 1 }), true);
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 1 }, { counter: 2 }), true);
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: 1 }),
+    true
+  );
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 1 }, { counter: 2 }),
+    true
+  );
   // Stale counter (not yet incremented)
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: 0 }), false);
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 1 }, { counter: 1 }), false);
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: 0 }),
+    false
+  );
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 1 }, { counter: 1 }),
+    false
+  );
   // Missing or invalid pre/post counter
   assert.equal(checkIntermediateEffect(task, 'ax:button:increment', null, { counter: 1 }), false);
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 'bad' }, { counter: 1 }), false);
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: 'bad' }), false);
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 'bad' }, { counter: 1 }),
+    false
+  );
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: 'bad' }),
+    false
+  );
 });
 
 test('checkIntermediateEffect counter rejects boolean, fractional, and non-finite values', () => {
   const task = appkitTask('appkit-counter', '/tmp/none.json', { pid: 42 });
   // Boolean values must be rejected
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: false }, { counter: true }), false);
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: true }), false);
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: false }, { counter: 1 }), false);
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: false }, { counter: true }),
+    false
+  );
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: true }),
+    false
+  );
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: false }, { counter: 1 }),
+    false
+  );
   // Fractional numbers must be rejected
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: 1.5 }), false);
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 0.5 }, { counter: 1.5 }), false);
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: 1.5 }),
+    false
+  );
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 0.5 }, { counter: 1.5 }),
+    false
+  );
   // Non-finite values must be rejected
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: Number.NaN }), false);
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: Number.POSITIVE_INFINITY }), false);
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', { counter: 0 }, { counter: Number.NaN }),
+    false
+  );
+  assert.equal(
+    checkIntermediateEffect(
+      task,
+      'ax:button:increment',
+      { counter: 0 },
+      { counter: Number.POSITIVE_INFINITY }
+    ),
+    false
+  );
 });
 
 test('checkIntermediateEffect for choose-size', () => {
@@ -87,9 +131,18 @@ test('custom task with familiar candidate IDs retains baseline polling', async (
     });
 
     assert.equal(customTask.intermediateEffect, null);
-    assert.equal(checkIntermediateEffect(customTask, 'ax:button:increment', { counter: 0 }, { counter: 1 }), null);
+    assert.equal(
+      checkIntermediateEffect(customTask, 'ax:button:increment', { counter: 0 }, { counter: 1 }),
+      null
+    );
 
-    const candidate: Candidate = { id: 'ax:button:increment', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:button:increment',
+      source: 'ax',
+      tool: 'press',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     const history = [customTask.historyEntry(1, candidate.id)];
 
     let reads = 0;
@@ -118,7 +171,13 @@ test('pollOracle intermediate immediate effect short-circuits', async () => {
       'utf8'
     );
     const task = appkitTask('appkit-counter', statePath, { pid: 42 });
-    const candidate: Candidate = { id: 'ax:button:increment', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:button:increment',
+      source: 'ax',
+      tool: 'press',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     const history = [task.historyEntry(1, candidate.id)];
 
     let reads = 0;
@@ -148,7 +207,13 @@ test('pollOracle delayed intermediate effect waits until witnessed', async () =>
       'utf8'
     );
     const task = appkitTask('appkit-counter', statePath, { pid: 42 });
-    const candidate: Candidate = { id: 'ax:button:increment', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:button:increment',
+      source: 'ax',
+      tool: 'press',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     const history = [task.historyEntry(1, candidate.id)];
 
     let reads = 0;
@@ -179,7 +244,13 @@ test('pollOracle intermediate effect never applied times out conservatively', as
       'utf8'
     );
     const task = appkitTask('appkit-counter', statePath, { pid: 42 });
-    const candidate: Candidate = { id: 'ax:button:increment', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:button:increment',
+      source: 'ax',
+      tool: 'press',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     const history = [task.historyEntry(1, candidate.id)];
 
     let reads = 0;
@@ -203,10 +274,14 @@ test('foreground retry owes the same intermediate effect', async () => {
   const task = appkitTask('appkit-counter', '/tmp/none.json', { pid: 42, allowForeground: true });
   assert.equal(
     checkIntermediateEffect(task, 'ax:button:increment:foreground', { counter: 0 }, { counter: 1 }),
-    true,
+    true
   );
   const candidate: Candidate = {
-    id: 'ax:button:increment:foreground', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 },
+    id: 'ax:button:increment:foreground',
+    source: 'ax',
+    tool: 'press',
+    description: 'test',
+    arguments: { pid: 42 },
   };
   const history = [task.historyEntry(1, candidate.id)];
   task.readOracle = async () => ({ schema: 'cua.appkit_task_state_v1', pid: 42, counter: 0 });
@@ -221,7 +296,13 @@ test('terminal action with satisfied low-level effect waits for terminal oracle'
   const statePath = join(dir, 'state.json');
   try {
     const task = appkitTask('appkit-counter', statePath, { pid: 42 });
-    const candidate: Candidate = { id: 'ax:button:increment', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:button:increment',
+      source: 'ax',
+      tool: 'press',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     // 3 increments performed (no declared steps remain)
     const history = [
       task.historyEntry(1, candidate.id),
@@ -268,7 +349,13 @@ test('no-steps fallback retains baseline polling', async () => {
       steps: [],
       intermediateEffect: baseTask.intermediateEffect,
     });
-    const candidate: Candidate = { id: 'ax:button:increment', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:button:increment',
+      source: 'ax',
+      tool: 'press',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     const history = [noStepsTask.historyEntry(1, candidate.id)];
 
     let reads = 0;
@@ -297,7 +384,13 @@ test('pollOracle refuted state dominance over intermediate increment', async () 
       'utf8'
     );
     const task = appkitTask('appkit-counter', statePath, { pid: 42 });
-    const candidate: Candidate = { id: 'ax:button:increment', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:button:increment',
+      source: 'ax',
+      tool: 'press',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     const history = [task.historyEntry(1, candidate.id)];
 
     const result = await pollOracle(task, 1, candidate, { counter: COUNTER_TARGET }, history);
@@ -319,7 +412,13 @@ test('pollOracle early terminal success on step 1', async () => {
       'utf8'
     );
     const task = appkitTask('appkit-counter', statePath, { pid: 42 });
-    const candidate: Candidate = { id: 'ax:button:increment', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:button:increment',
+      source: 'ax',
+      tool: 'press',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     const history = [task.historyEntry(1, candidate.id)];
 
     const result = await pollOracle(task, 1, candidate, { counter: 0 }, history);
@@ -341,7 +440,13 @@ test('pollOracle foreign PID and schema failures propagate', async () => {
       'utf8'
     );
     const task = appkitTask('appkit-counter', statePath, { pid: 42 });
-    const candidate: Candidate = { id: 'ax:button:increment', source: 'ax', tool: 'press', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:button:increment',
+      source: 'ax',
+      tool: 'press',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     const history = [task.historyEntry(1, candidate.id)];
 
     await assert.rejects(pollOracle(task, 1, candidate, { counter: 0 }, history), OracleError);
@@ -367,7 +472,13 @@ test('pollOracle unsupported save-note text entry retains full polling', async (
       'utf8'
     );
     const task = appkitTask('appkit-save-note', statePath, { pid: 42 });
-    const candidate: Candidate = { id: 'ax:text_input:note:set:note', source: 'ax', tool: 'set_text', description: 'test', arguments: { pid: 42 } };
+    const candidate: Candidate = {
+      id: 'ax:text_input:note:set:note',
+      source: 'ax',
+      tool: 'set_text',
+      description: 'test',
+      arguments: { pid: 42 },
+    };
     const history = [task.historyEntry(1, candidate.id)];
 
     let reads = 0;
@@ -392,7 +503,10 @@ test('discriminator fails stale counter mutant and dispatch-only mutant', () => 
   const currentOracle = { counter: 1 };
 
   // Production check rejects stale counter
-  assert.equal(checkIntermediateEffect(task, 'ax:button:increment', preOracle, currentOracle), false);
+  assert.equal(
+    checkIntermediateEffect(task, 'ax:button:increment', preOracle, currentOracle),
+    false
+  );
 
   // Stale counter mutant checks counter > 0
   const staleMutant = (_task: NativeTask, cand: string, _pre: any, curr: any) =>
@@ -405,7 +519,10 @@ test('runTask public boundary integration succeeds', async () => {
   const statePath = join(dir, 'state.json');
   const logPath = join(dir, 'run.log');
   const initialWs = JSON.parse(
-    await readFile(join(__dirname, '../fixtures/native/appkit-window-state-initial-v1.json'), 'utf8')
+    await readFile(
+      join(__dirname, '../fixtures/native/appkit-window-state-initial-v1.json'),
+      'utf8'
+    )
   );
   const pid = initialWs.pid;
 
@@ -415,7 +532,16 @@ test('runTask public boundary integration succeeds', async () => {
     'utf8'
   );
   const task = appkitTask('appkit-counter', statePath, { pid });
-  const args = parseArgs(['--task', 'appkit-counter', '--pid', String(pid), '--state-file', statePath, '--log', logPath]);
+  const args = parseArgs([
+    '--task',
+    'appkit-counter',
+    '--pid',
+    String(pid),
+    '--state-file',
+    statePath,
+    '--log',
+    logPath,
+  ]);
 
   // Mock external transport and Driver.call
   const origConnect = Client.prototype.connect;
@@ -429,11 +555,20 @@ test('runTask public boundary integration succeeds', async () => {
     Client.prototype.connect = async function () {};
     Client.prototype.close = async function () {};
     Client.prototype.listTools = async function () {
-      return { tools: [{ name: 'click', inputSchema: {} as any }, { name: 'get_window_state', inputSchema: {} as any }] };
+      return {
+        tools: [
+          { name: 'click', inputSchema: {} as any },
+          { name: 'get_window_state', inputSchema: {} as any },
+        ],
+      };
     };
     Driver.prototype.call = async function (name: string, callArgs: Record<string, unknown>) {
       if (name === 'list_windows') {
-        return { windows: [{ title: task.scope.windowTitle, window_id: initialWs.window_id, is_on_screen: true }] };
+        return {
+          windows: [
+            { title: task.scope.windowTitle, window_id: initialWs.window_id, is_on_screen: true },
+          ],
+        };
       }
       if (name === 'get_window_state') {
         return initialWs;
@@ -467,7 +602,10 @@ test('runTask public boundary stops safely on intermediate timeout without secon
   const statePath = join(dir, 'state.json');
   const logPath = join(dir, 'run.log');
   const initialWs = JSON.parse(
-    await readFile(join(__dirname, '../fixtures/native/appkit-window-state-initial-v1.json'), 'utf8')
+    await readFile(
+      join(__dirname, '../fixtures/native/appkit-window-state-initial-v1.json'),
+      'utf8'
+    )
   );
   const pid = initialWs.pid;
 
@@ -477,7 +615,16 @@ test('runTask public boundary stops safely on intermediate timeout without secon
     'utf8'
   );
   const task = appkitTask('appkit-counter', statePath, { pid });
-  const args = parseArgs(['--task', 'appkit-counter', '--pid', String(pid), '--state-file', statePath, '--log', logPath]);
+  const args = parseArgs([
+    '--task',
+    'appkit-counter',
+    '--pid',
+    String(pid),
+    '--state-file',
+    statePath,
+    '--log',
+    logPath,
+  ]);
 
   const origConnect = Client.prototype.connect;
   const origClose = Client.prototype.close;
@@ -490,11 +637,20 @@ test('runTask public boundary stops safely on intermediate timeout without secon
     Client.prototype.connect = async function () {};
     Client.prototype.close = async function () {};
     Client.prototype.listTools = async function () {
-      return { tools: [{ name: 'click', inputSchema: {} as any }, { name: 'get_window_state', inputSchema: {} as any }] };
+      return {
+        tools: [
+          { name: 'click', inputSchema: {} as any },
+          { name: 'get_window_state', inputSchema: {} as any },
+        ],
+      };
     };
     Driver.prototype.call = async function (name: string, callArgs: Record<string, unknown>) {
       if (name === 'list_windows') {
-        return { windows: [{ title: task.scope.windowTitle, window_id: initialWs.window_id, is_on_screen: true }] };
+        return {
+          windows: [
+            { title: task.scope.windowTitle, window_id: initialWs.window_id, is_on_screen: true },
+          ],
+        };
       }
       if (name === 'get_window_state') {
         return initialWs;
@@ -523,9 +679,15 @@ test('runTask public boundary stops safely on intermediate timeout without secon
 test('budget exhausted retains terminal polling despite witnessed effect', async () => {
   const base = appkitTask('appkit-counter', '/unused', { pid: 42 });
   const task = new NativeTask({
-    id: base.id, goal: base.goal, scope: base.scope, allowedActions: base.allowedActions,
-    oracle: base.oracle, check: base.check, steps: base.steps,
-    intermediateEffect: base.intermediateEffect, maxSteps: 1,
+    id: base.id,
+    goal: base.goal,
+    scope: base.scope,
+    allowedActions: base.allowedActions,
+    oracle: base.oracle,
+    check: base.check,
+    steps: base.steps,
+    intermediateEffect: base.intermediateEffect,
+    maxSteps: 1,
   });
   let reads = 0;
   task.readOracle = async () => {
@@ -533,9 +695,15 @@ test('budget exhausted retains terminal polling despite witnessed effect', async
     return { counter: 1 };
   };
   const candidate: Candidate = {
-    id: 'ax:button:increment', source: 'ax', tool: 'click', description: 'increment', arguments: { pid: 42 },
+    id: 'ax:button:increment',
+    source: 'ax',
+    tool: 'click',
+    description: 'increment',
+    arguments: { pid: 42 },
   };
-  const result = await pollOracle(task, 1, candidate, { counter: 0 }, [task.historyEntry(1, candidate.id)]);
+  const result = await pollOracle(task, 1, candidate, { counter: 0 }, [
+    task.historyEntry(1, candidate.id),
+  ]);
   assert.equal(result.outcome, 'budget_exhausted');
   assert.equal(reads, 20);
 });

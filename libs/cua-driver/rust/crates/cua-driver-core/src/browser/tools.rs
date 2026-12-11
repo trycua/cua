@@ -16,16 +16,19 @@ use serde_json::{json, Value};
 
 use crate::action_record::{
     effect_from_value_readback, ActionEffect, ActionEscalation, ActionEvidence,
-    ActionExecutionRecord, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind,
-    RequestedDelivery,
+    ActionExecutionRecord, ActualDelivery, EscalationKind, EvidenceKind,
 };
 use crate::protocol::{Content, ToolResult};
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef, ToolRegistry};
 use crate::tool_args::ArgsExt;
 
+use super::action_outcome::BrowserAction;
 use super::cdp_ws::CdpConnection;
 use super::download::BrowserDownloadTool;
-use super::engine::{BrowserEngine, BrowserTabScreenshot, DIALOG_SUBSCRIPTION_TIMEOUT};
+use super::engine::{
+    BrowserEngine, BrowserTabScreenshot, CaptureTabScreenshotError, TabScreenshotRequest,
+    ViewportClip, DIALOG_SUBSCRIPTION_TIMEOUT,
+};
 use super::input::{confirm_ref_point, ref_point, refuse_in_focus_emulation, trusted_ref_point};
 use super::motion_policy::BrowserMotionPolicy;
 use super::platform::{
@@ -88,6 +91,8 @@ const DOM_CLICK_READBACK_INTERVAL: Duration = Duration::from_millis(25);
 struct DomClickObservation {
     effect: ActionEffect,
     readback_available: bool,
+    /// The click's own handlers changed the page outside the target.
+    page_changed: bool,
 }
 
 async fn read_dom_click_state(
@@ -132,6 +137,7 @@ async fn observe_dom_click(
         return DomClickObservation {
             effect: effect_from_value_readback(false, false, false),
             readback_available: false,
+            page_changed: false,
         };
     };
     let started = Instant::now();
@@ -140,6 +146,7 @@ async fn observe_dom_click(
             return DomClickObservation {
                 effect: ActionEffect::Unverifiable,
                 readback_available: true,
+                page_changed: false,
             };
         }
         // The window only decides whether to start another read; each read
@@ -153,12 +160,14 @@ async fn observe_dom_click(
                 return DomClickObservation {
                     effect: effect_from_value_readback(true, true, true),
                     readback_available: true,
+                    page_changed: false,
                 };
             }
         } else {
             return DomClickObservation {
                 effect: effect_from_value_readback(false, false, false),
                 readback_available: false,
+                page_changed: false,
             };
         }
         tokio::time::sleep(DOM_CLICK_READBACK_INTERVAL).await;
@@ -167,19 +176,16 @@ async fn observe_dom_click(
 
 fn click_readback_action_record(
     observation: &DomClickObservation,
-    transport: ActionTransport,
+    action: BrowserAction,
     delivery: ActualDelivery,
 ) -> ActionExecutionRecord {
-    let mut builder = ActionExecutionRecord::builder(
-        observation.effect,
-        transport,
-        RequestedDelivery::NotApplicable,
-    )
-    .actual_delivery(delivery);
+    let mut builder = action.record(observation.effect).actual_delivery(delivery);
     if observation.readback_available {
         builder = builder.evidence(ActionEvidence {
             kind: EvidenceKind::BrowserReadback,
-            detail: if observation.effect == ActionEffect::Confirmed {
+            detail: if observation.page_changed {
+                "the click's own handlers changed the page outside the target".to_owned()
+            } else if observation.effect == ActionEffect::Confirmed {
                 "bounded semantic target state changed".to_owned()
             } else {
                 "bounded semantic target state remained unchanged".to_owned()
@@ -398,8 +404,8 @@ fn with_tab_screenshot(mut result: ToolResult, screenshot: BrowserTabScreenshot)
     if let Some(structured) = result.structured_content.as_mut() {
         structured["screenshot"] = json!({
             "source": "cdp_tab",
-            "scope": "viewport",
-            "mime_type": "image/png",
+            "scope": if screenshot.clip.is_some() { "clip" } else { "viewport" },
+            "mime_type": screenshot.mime_type,
             "width": screenshot.width,
             "height": screenshot.height,
             "coordinate_space": "viewport_css_px",
@@ -410,14 +416,131 @@ fn with_tab_screenshot(mut result: ToolResult, screenshot: BrowserTabScreenshot)
             "tab_activation": "not_requested",
             "window_foregrounding": "not_requested",
         });
+        if let Some(clip) = screenshot.clip {
+            structured["screenshot"]["clip"] = json!({
+                "x": clip.x,
+                "y": clip.y,
+                "width": clip.width,
+                "height": clip.height,
+            });
+            structured["screenshot"]["clip_clamped"] = json!(clip.clamped);
+        }
         structured["screenshot_width"] = json!(screenshot.width);
         structured["screenshot_height"] = json!(screenshot.height);
-        structured["screenshot_mime_type"] = json!("image/png");
+        structured["screenshot_mime_type"] = json!(screenshot.mime_type);
     }
+    let image = if screenshot.mime_type == "image/jpeg" {
+        Content::image_jpeg(screenshot.data_base64)
+    } else {
+        Content::image_png(screenshot.data_base64)
+    };
+    result.content.insert(0, image);
     result
-        .content
-        .insert(0, Content::image_png(screenshot.data_base64));
-    result
+}
+
+/// Screenshot option fields of `get_browser_state`. They apply only to a
+/// snapshot-mode call that sets `include_screenshot: true`.
+const SCREENSHOT_OPTION_FIELDS: [&str; 4] = [
+    "screenshot_format",
+    "screenshot_quality",
+    "max_image_dimension",
+    "screenshot_clip",
+];
+
+/// Map a failed tab capture onto the tool's two error shapes.
+fn capture_error_result(error: CaptureTabScreenshotError) -> ToolResult {
+    match error {
+        CaptureTabScreenshotError::InvalidArguments(detail) => {
+            invalid_browser_state_arguments(detail)
+        }
+        CaptureTabScreenshotError::Refusal(refusal) => refusal.to_tool_result(),
+    }
+}
+
+/// Validate `screenshot_clip`: exactly `x`, `y`, `width`, `height`, all
+/// finite, with a non-negative origin and a positive size.
+fn screenshot_clip(args: &Value) -> Result<Option<ViewportClip>, ToolResult> {
+    let value = match args.get("screenshot_clip") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    let shape = || {
+        invalid_browser_state_arguments(format!(
+            "screenshot_clip must be an object with exactly x, y, width, and height as \
+             finite numbers, got {value}"
+        ))
+    };
+    let fields = value.as_object().ok_or_else(shape)?;
+    if fields.len() != 4 {
+        return Err(shape());
+    }
+    let number = |key: &str| {
+        fields
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|number| number.is_finite())
+            .ok_or_else(shape)
+    };
+    let clip = ViewportClip {
+        x: number("x")?,
+        y: number("y")?,
+        width: number("width")?,
+        height: number("height")?,
+    };
+    if clip.x < 0.0 || clip.y < 0.0 || clip.width <= 0.0 || clip.height <= 0.0 {
+        return Err(invalid_browser_state_arguments(format!(
+            "screenshot_clip needs x >= 0, y >= 0, width > 0, and height > 0, got {value}"
+        )));
+    }
+    Ok(Some(clip))
+}
+
+fn invalid_browser_state_arguments(detail: impl Into<String>) -> ToolResult {
+    let detail = detail.into();
+    ToolResult::error(format!("get_browser_state: {detail}")).with_structured(json!({
+        "code": "invalid_arguments",
+        "tool": "get_browser_state",
+        "detail": detail,
+    }))
+}
+
+fn present(args: &Value, field: &str) -> bool {
+    args.get(field).is_some_and(|value| !value.is_null())
+}
+
+fn screenshot_options_present(args: &Value) -> bool {
+    SCREENSHOT_OPTION_FIELDS
+        .iter()
+        .any(|field| present(args, field))
+}
+
+/// Resolve the long-edge cap and encoding for a requested tab screenshot.
+/// Omitted fields keep the native-resolution PNG.
+fn screenshot_request(args: &Value) -> Result<TabScreenshotRequest, ToolResult> {
+    let encoding = crate::image_utils::ScreenshotEncoding::from_args(
+        "screenshot_format",
+        args.get("screenshot_format"),
+        "screenshot_quality",
+        args.get("screenshot_quality"),
+    )
+    .map_err(invalid_browser_state_arguments)?;
+    let max_dim = match args.get("max_image_dimension") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value
+            .as_u64()
+            .and_then(|dim| u32::try_from(dim).ok())
+            .ok_or_else(|| {
+                invalid_browser_state_arguments(format!(
+                    "max_image_dimension must be an integer from 0 to {}, got {value}",
+                    u32::MAX
+                ))
+            })?,
+    };
+    Ok(TabScreenshotRequest {
+        max_dim,
+        encoding,
+        clip: screenshot_clip(args)?,
+    })
 }
 
 // ── get_browser_state ────────────────────────────────────────────────────────
@@ -473,7 +596,40 @@ impl GetBrowserStateTool {
                     "include_screenshot": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Capture the exact tab viewport as PNG through CDP without selecting the tab or foregrounding its native window. The request refuses if capture cannot be completed."
+                        "description": "Capture the exact tab viewport through CDP without selecting the tab or foregrounding its native window. Snapshot mode only. The request refuses if capture cannot be completed."
+                    },
+                    "include_snapshot": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Snapshot mode only. false returns just the requested screenshot: no DOM walk, no refs, and the tab's current snapshot and refs stay valid. Requires include_screenshot:true; refuses with snapshot_format, scope_ref, query, or continuation."
+                    },
+                    "screenshot_format": {
+                        "type": "string",
+                        "enum": ["png", "jpeg"],
+                        "description": "Encoding of the requested screenshot: \"png\" (default) or \"jpeg\". Requires include_screenshot:true."
+                    },
+                    "screenshot_quality": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 95,
+                        "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85."
+                    },
+                    "screenshot_clip": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["x", "y", "width", "height"],
+                        "properties": {
+                            "x": { "type": "number", "minimum": 0, "description": "Left edge, CSS px from the viewport's left." },
+                            "y": { "type": "number", "minimum": 0, "description": "Top edge, CSS px from the viewport's top." },
+                            "width": { "type": "number", "description": "Width in CSS px, greater than 0." },
+                            "height": { "type": "number", "description": "Height in CSS px, greater than 0." }
+                        },
+                        "description": "Capture only this region of the viewport, in viewport CSS pixels from its top-left corner (the space of pixel_to_css_scale_x/y and browser_pointer). A region running past the right or bottom edge is cut to the viewport and reported with clip_clamped:true. A region with no visible part refuses. Requires include_screenshot:true."
+                    },
+                    "max_image_dimension": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Long-edge cap for the requested screenshot, in pixels. Omitted or 0 returns the native viewport resolution. pixel_to_css_scale_x/y describe the delivered image. Requires include_screenshot:true."
                     },
                 },
                 "additionalProperties": true
@@ -484,6 +640,39 @@ impl GetBrowserStateTool {
             open_world: false,
         };
         Self { def, engine }
+    }
+}
+
+impl GetBrowserStateTool {
+    /// `include_snapshot: false`: capture the viewport without a DOM walk.
+    /// The tab's stored snapshots are neither read nor replaced, so refs
+    /// minted earlier stay resolvable.
+    async fn screenshot_only(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+        request: TabScreenshotRequest,
+    ) -> ToolResult {
+        match self
+            .engine
+            .capture_tab_screenshot(session, target_id, tab_id, request)
+            .await
+        {
+            Ok(screenshot) => with_tab_screenshot(
+                ToolResult::text(format!(
+                    "screenshot of {tab_id} (no snapshot taken; existing refs unchanged)"
+                ))
+                .with_structured(json!({
+                    "status": "ok",
+                    "mode": "screenshot",
+                    "target_id": target_id,
+                    "tab_id": tab_id,
+                })),
+                screenshot,
+            ),
+            Err(error) => capture_error_result(error),
+        }
     }
 }
 
@@ -520,6 +709,22 @@ impl Tool for GetBrowserStateTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let include_screenshot = match args.get("include_screenshot") {
+            None => false,
+            Some(Value::Bool(include)) => *include,
+            Some(_) => {
+                return ToolResult::error(
+                    "Field include_screenshot has wrong type: expected boolean",
+                )
+            }
+        };
+        let include_snapshot = match args.get("include_snapshot") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(include)) => Some(*include),
+            Some(_) => {
+                return ToolResult::error("Field include_snapshot has wrong type: expected boolean")
+            }
+        };
         // Snapshot mode: target_id (+ tab_id) — uses existing capabilities.
         if let Some(target_id) = args.opt_str("target_id") {
             let session = match require_explicit_session(&args) {
@@ -536,18 +741,38 @@ impl Tool for GetBrowserStateTool {
                     .to_tool_result()
                 }
             };
+            if screenshot_options_present(&args) && !include_screenshot {
+                return invalid_browser_state_arguments(
+                    "screenshot_format, screenshot_quality, max_image_dimension, and \
+                     screenshot_clip apply only with include_screenshot: true",
+                );
+            }
+            let screenshot = match screenshot_request(&args) {
+                Ok(request) => request,
+                Err(error) => return error,
+            };
+            if include_snapshot == Some(false) {
+                if !include_screenshot {
+                    return invalid_browser_state_arguments(
+                        "include_snapshot: false requires include_screenshot: true",
+                    );
+                }
+                if ["snapshot_format", "scope_ref", "query", "continuation"]
+                    .iter()
+                    .any(|field| present(&args, field))
+                {
+                    return invalid_browser_state_arguments(
+                        "snapshot_format, scope_ref, query, and continuation cannot be combined \
+                         with include_snapshot: false",
+                    );
+                }
+                return self
+                    .screenshot_only(&session, &target_id, &tab_id, screenshot)
+                    .await;
+            }
             let snapshot_format = args
                 .opt_str("snapshot_format")
                 .unwrap_or_else(|| "dom_refs_v1".into());
-            let include_screenshot = match args.get("include_screenshot") {
-                None => false,
-                Some(Value::Bool(include)) => *include,
-                Some(_) => {
-                    return ToolResult::error(
-                        "Field include_screenshot has wrong type: expected boolean",
-                    )
-                }
-            };
             if snapshot_format != "dom_refs_v1" && snapshot_format != "semantic_v2" {
                 return ToolResult::error(format!(
                     "snapshot_format must be \"dom_refs_v1\" or \"semantic_v2\", got {snapshot_format:?}"
@@ -637,11 +862,11 @@ impl Tool for GetBrowserStateTool {
                 if include_screenshot {
                     return match self
                         .engine
-                        .capture_tab_screenshot(&session, &target_id, &tab_id)
+                        .capture_tab_screenshot(&session, &target_id, &tab_id, screenshot)
                         .await
                     {
                         Ok(screenshot) => with_tab_screenshot(snapshot, screenshot),
-                        Err(refusal) => refusal.to_tool_result(),
+                        Err(error) => capture_error_result(error),
                     };
                 }
                 return snapshot;
@@ -690,17 +915,35 @@ impl Tool for GetBrowserStateTool {
             if include_screenshot {
                 return match self
                     .engine
-                    .capture_tab_screenshot(&session, &target_id, &tab_id)
+                    .capture_tab_screenshot(&session, &target_id, &tab_id, screenshot)
                     .await
                 {
                     Ok(screenshot) => with_tab_screenshot(snapshot, screenshot),
-                    Err(refusal) => refusal.to_tool_result(),
+                    Err(error) => capture_error_result(error),
                 };
             }
             return snapshot;
         }
 
-        // Bind mode: pid + window_id.
+        // Bind mode: pid + window_id. Binding never captures, so a capture
+        // request refuses instead of silently returning no image.
+        if include_screenshot {
+            return invalid_browser_state_arguments(
+                "include_screenshot requires snapshot mode: call get_browser_state \
+                 again with the returned target_id and tab_id",
+            );
+        }
+        if screenshot_options_present(&args) {
+            return invalid_browser_state_arguments(
+                "screenshot_format, screenshot_quality, max_image_dimension, and \
+                 screenshot_clip require snapshot mode with include_screenshot: true",
+            );
+        }
+        if include_snapshot.is_some() {
+            return invalid_browser_state_arguments(
+                "include_snapshot applies only in snapshot mode (target_id + tab_id)",
+            );
+        }
         let pid = match args.require_i64("pid") {
             Ok(v) => v,
             Err(e) => return e,
@@ -1378,8 +1621,9 @@ impl BrowserClickTool {
                         "description": "\"trusted\" (default): Input.dispatchMouseEvent. \
                             It refuses rather than foregrounding a standalone browser. \
                             \"dom_event\": synthetic full-background DOM click, only \
-                            when explicitly requested. Dispatch does not prove the \
-                            control activated; refresh page state and verify the \
+                            when explicitly requested. Its effect is confirmed when the \
+                            target's own state changes or the click's handlers change \
+                            the page; otherwise refresh page state and verify the \
                             expected postcondition."
                     },
                 },
@@ -1426,65 +1670,66 @@ impl Tool for BrowserClickTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let action = BrowserAction::pointer(&args);
+        action.finish(self.run(args, action).await)
+    }
+}
+
+impl BrowserClickTool {
+    async fn run(&self, args: Value, action: BrowserAction) -> Result<ToolResult, BrowserRefusal> {
         let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id"))
         {
             (Ok(t), Ok(tab)) => (t, tab),
-            (Err(e), _) | (_, Err(e)) => return e,
+            (Err(e), _) | (_, Err(e)) => return Ok(e),
         };
         let session = match require_explicit_session(&args) {
             Ok(s) => s,
-            Err(e) => return e,
+            Err(e) => return Ok(e),
         };
         let route = args
             .opt_str("input_route")
             .unwrap_or_else(|| "trusted".into());
         if route != "trusted" && route != "dom_event" {
-            return ToolResult::error(format!(
+            return Ok(ToolResult::error(format!(
                 "input_route must be \"trusted\" or \"dom_event\", got {route:?}"
-            ));
+            )));
         }
         let ext_ref = args.opt_str("ref");
         let coords = match (args.opt_f64("x"), args.opt_f64("y")) {
             (Some(x), Some(y)) => Some((x, y)),
             (None, None) => None,
-            _ => return ToolResult::error("pass both x and y, or neither"),
+            _ => return Ok(ToolResult::error("pass both x and y, or neither")),
         };
         if ext_ref.is_none() && coords.is_none() {
-            return ToolResult::error("browser_click needs a ref or x/y coordinates");
+            return Ok(ToolResult::error(
+                "browser_click needs a ref or x/y coordinates",
+            ));
         }
         if route == "dom_event" && ext_ref.is_none() {
-            return ToolResult::error("input_route=dom_event requires a ref");
+            return Ok(ToolResult::error("input_route=dom_event requires a ref"));
         }
         let foreground = match parse_delivery_mode(&args) {
             Ok(f) => f,
-            Err(e) => return ToolResult::error(e),
+            Err(e) => return Ok(ToolResult::error(e)),
         };
 
         // Resolve the ref BEFORE revalidation? No — revalidate first so a
         // stale binding refuses before we touch the page at all.
-        let _mutation = match self
+        let _mutation = self
             .engine
             .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
+            .await?;
+        let validated = self
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(v) => v,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
+            .await?;
         if route == "trusted" && !foreground && validated.record.cdp_window_id.is_some() {
             if let Some(limitation) = self
                 .engine
                 .platform
                 .standalone_trusted_input_background_limitation()
             {
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserInputTrustUnavailable,
                     format!(
                         "{limitation}; use input_route=\"dom_event\" with a ref for a synthetic full-background click, or delivery_mode=\"foreground\" to accept that the browser window may activate"
@@ -1497,8 +1742,7 @@ impl Tool for BrowserClickTool {
                     "alternative_requires_ref": true,
                     "alternative_delivery_mode": "foreground",
                     "trusted_delivery_attempted": false,
-                }))
-                .to_tool_result();
+                })));
             }
         }
 
@@ -1513,37 +1757,31 @@ impl Tool for BrowserClickTool {
             } else {
                 "resolve it with browser_dialog before clicking"
             };
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserActionUnavailable,
                 format!(
                     "a {} dialog is already open on the exact tab; {remedy}",
                     open.kind
                 ),
             )
-            .with_detail(json!({ "dialog": dialog_block(&open) }))
-            .to_tool_result();
+            .with_detail(json!({ "dialog": dialog_block(&open) })));
         }
 
         // Ref path: re-prove the ref's frame/document identity and get
         // the session (tab or contained OOPIF child) its node lives in.
         let (backend_node_id, frame_kind, cdp_session) = match &ext_ref {
             Some(r) => {
-                let entry = match self
+                let entry = self
                     .engine
                     .store
-                    .resolve_ref(&session, &target_id, &tab_id, r)
-                {
-                    Ok(entry) => entry,
-                    Err(refusal) => return refusal.to_tool_result(),
-                };
+                    .resolve_ref(&session, &target_id, &tab_id, r)?;
                 if entry.semantic && !entry.actions.contains(&BrowserActionKind::Click) {
-                    return BrowserRefusal::new(
+                    return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserActionUnavailable,
                         format!("semantic ref {r} does not declare the click action"),
-                    )
-                    .to_tool_result();
+                    ));
                 }
-                let frame_session = match self
+                let frame_session = self
                     .engine
                     .frame_session_for_mutation(
                         &session,
@@ -1552,11 +1790,7 @@ impl Tool for BrowserClickTool {
                         &validated,
                         &entry.frame,
                     )
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(refusal) => return refusal.to_tool_result(),
-                };
+                    .await?;
                 (
                     Some(entry.backend_node_id),
                     Some(entry.frame.kind.as_str()),
@@ -1583,11 +1817,10 @@ impl Tool for BrowserClickTool {
             {
                 Ok(v) => v,
                 Err(_) => {
-                    return BrowserRefusal::new(
+                    return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserRefStale,
                         "the ref's node no longer resolves in the live page",
-                    )
-                    .to_tool_result()
+                    ))
                 }
             };
             let object_id = match resolved
@@ -1597,11 +1830,10 @@ impl Tool for BrowserClickTool {
             {
                 Some(o) => o.to_owned(),
                 None => {
-                    return BrowserRefusal::new(
+                    return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserRefStale,
                         "the ref's node has no live object in the page",
-                    )
-                    .to_tool_result()
+                    ))
                 }
             };
             // Cursor feedback is best-effort and visual-only. A missing box
@@ -1626,15 +1858,38 @@ impl Tool for BrowserClickTool {
                 json!({
                     "objectId": object_id,
                     "functionDeclaration": DOM_EVENT_CLICK_SEQUENCE,
+                    "awaitPromise": true,
+                    "returnByValue": true,
                 }),
             );
-            let outcome = call_until_dialog(conn, cdp_target_id, click)
-                .await
-                .unwrap_or(Ok(json!({})));
+            // A sequence that threw counts nothing: its handlers' mutations
+            // may not include the click's.
+            let outcome = match call_until_dialog(conn, cdp_target_id, click).await {
+                Ok(Ok(reply)) if reply.get("exceptionDetails").is_none() => Ok(reply
+                    .pointer("/result/value/pageMutations")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)),
+                Ok(Ok(_)) | Err(_) => Ok(0),
+                Ok(Err(error)) => Err(error),
+            };
             return match (outcome, conn.dialog_state(cdp_target_id)) {
-                (Ok(_), None) => {
-                    let observation = observe_dom_click(conn, cdp, &object_id, before).await;
+                (Ok(count), None) => {
+                    let page_changed = count > 0;
+                    let observation = if page_changed {
+                        DomClickObservation {
+                            effect: ActionEffect::Confirmed,
+                            readback_available: true,
+                            page_changed,
+                        }
+                    } else {
+                        observe_dom_click(conn, cdp, &object_id, before).await
+                    };
                     let text = match observation.effect {
+                        ActionEffect::Confirmed if observation.page_changed => format!(
+                            "dispatched synthetic DOM click on {} in {tab_id}; its own handlers \
+                             changed the page outside the target",
+                            ext_ref.as_deref().unwrap_or("?")
+                        ),
                         ActionEffect::Confirmed => format!(
                             "dispatched synthetic DOM click on {} in {tab_id}; bounded semantic \
                              readback confirmed a target-state change",
@@ -1655,10 +1910,10 @@ impl Tool for BrowserClickTool {
                     };
                     let action_record = click_readback_action_record(
                         &observation,
-                        ActionTransport::BrowserCdpRuntimeFunction,
+                        action,
                         ActualDelivery::Background,
                     );
-                    ToolResult::text(text).with_action_record(action_record)
+                    Ok(ToolResult::text(text).with_action_record(action_record))
                 }
                 (Ok(_), Some(open)) => {
                     let text = format!(
@@ -1670,32 +1925,27 @@ impl Tool for BrowserClickTool {
                         dialog_capability_id(open.generation)
                     );
                     // The dialog blocks the renderer, so no readback can run.
-                    ToolResult::text(text).with_structured(json!({
-                        "status": "ok",
-                        "effect": "unverifiable",
-                        "route": "dom_event",
-                        "target_id": target_id,
-                        "tab_id": tab_id,
-                        "ref": ext_ref,
-                        "frame": frame_kind,
-                        "dialog": dialog_block(&open),
-                        "escalation": {
-                            "recommended": "page",
-                            "reason": "the click opened a page-owned JavaScript dialog; resolve it with browser_dialog, then refresh page state",
-                        },
-                    }))
+                    Ok(ToolResult::text(text)
+                        .with_structured(json!({
+                            "status": "ok",
+                            "effect": "unverifiable",
+                            "route": "dom_event",
+                            "target_id": target_id,
+                            "tab_id": tab_id,
+                            "ref": ext_ref,
+                            "frame": frame_kind,
+                            "dialog": dialog_block(&open),
+                        }))
+                        .with_action_record(action.opened_dialog(ActualDelivery::Background)))
                 }
-                (Err(e), _) => ToolResult::error(format!("DOM click failed: {e}")),
+                (Err(e), _) => Ok(ToolResult::error(format!("DOM click failed: {e}"))),
             };
         }
 
         // Trusted route: resolve a click point, then Input.dispatchMouseEvent.
         // A ref's point must hit-test to the ref, or the event lands elsewhere.
         let (x, y) = match (backend_node_id, coords) {
-            (Some(backend), _) => match trusted_ref_point(conn, cdp, backend).await {
-                Ok(point) => point,
-                Err(refusal) => return refusal.to_tool_result(),
-            },
+            (Some(backend), _) => trusted_ref_point(conn, cdp, backend).await?,
             (None, Some(pt)) => pt,
             (None, None) => unreachable!("validated above"),
         };
@@ -1747,20 +1997,17 @@ impl Tool for BrowserClickTool {
             )
             .await
         {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!(
                     "the target tab could not enter CDP focus emulation for trusted input: {error}"
                 ),
-            )
-            .to_tool_result();
+            ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         if let Some(backend) = backend_node_id {
             if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
-                return refuse_in_focus_emulation(conn, cdp, refusal)
-                    .await
-                    .to_tool_result();
+                return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
             }
         }
 
@@ -1811,25 +2058,28 @@ impl Tool for BrowserClickTool {
         if let Some(error) = delivery_error {
             // Trusted input is the contract; we never silently fall back to
             // synthetic events. Focus emulation has already been unwound.
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!(
                     "trusted Input route failed ({error}) — re-run with \
                      input_route=\"dom_event\" to explicitly request a synthetic click"
                 ),
-            )
-            .to_tool_result();
+            ));
         }
         if let Some(error) = cleanup_error {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!(
                     "trusted click was acknowledged but CDP focus emulation could not be restored ({error}); delivery is unknown and must not be retried automatically"
                 ),
             )
-            .with_detail(json!({ "delivery": "unknown", "retryable": false }))
-            .to_tool_result();
+            .with_detail(json!({ "delivery": "unknown", "retryable": false })));
         }
+        let delivery = if foreground {
+            ActualDelivery::Foreground
+        } else {
+            ActualDelivery::Background
+        };
         let mut structured = json!({
             "status": "ok",
             "route": "trusted",
@@ -1844,13 +2094,20 @@ impl Tool for BrowserClickTool {
         let Some(open) = opened else {
             let text = format!("clicked ({x:.0}, {y:.0}) in {tab_id}");
             if !ref_targeted {
-                return ToolResult::text(text).with_structured(structured);
+                let action_record = action
+                    .unverifiable(delivery)
+                    .build()
+                    .expect("a coordinate click record satisfies the stable contract");
+                return Ok(ToolResult::text(text)
+                    .with_structured(structured)
+                    .with_action_record(action_record));
             }
             let observation = match readback_object.as_deref() {
                 Some(object_id) => observe_dom_click(conn, cdp, object_id, before).await,
                 None => DomClickObservation {
                     effect: effect_from_value_readback(false, false, false),
                     readback_available: false,
+                    page_changed: false,
                 },
             };
             let text = match observation.effect {
@@ -1867,26 +2124,13 @@ impl Tool for BrowserClickTool {
                      was unavailable. Refresh page state and verify the expected postcondition"
                 ),
             };
-            let delivery = if foreground {
-                ActualDelivery::Foreground
-            } else {
-                ActualDelivery::Background
-            };
-            let action_record = click_readback_action_record(
-                &observation,
-                ActionTransport::BrowserCdpInputMouse,
-                delivery,
-            );
-            return ToolResult::text(text)
+            let action_record = click_readback_action_record(&observation, action, delivery);
+            return Ok(ToolResult::text(text)
                 .with_structured(structured)
-                .with_action_record(action_record);
+                .with_action_record(action_record));
         };
         structured["dialog"] = dialog_block(&open);
-        structured["escalation"] = json!({
-            "recommended": "page",
-            "reason": "the click opened a page-owned JavaScript dialog; resolve it with browser_dialog, then refresh page state",
-        });
-        ToolResult::text(format!(
+        Ok(ToolResult::text(format!(
             "clicked ({x:.0}, {y:.0}) in {tab_id}; its handler opened a {} dialog that is \
              blocking the page. Inspect and resolve it with browser_dialog (dialog_id {}) \
              before any other action on this tab",
@@ -1894,6 +2138,7 @@ impl Tool for BrowserClickTool {
             dialog_capability_id(open.generation)
         ))
         .with_structured(structured)
+        .with_action_record(action.opened_dialog(delivery)))
     }
 }
 
@@ -1942,7 +2187,30 @@ fn dialog_block(dialog: &super::cdp_ws::CdpDialogState) -> Value {
 /// a real click, `preventDefault()` on `pointerdown` suppresses the
 /// compatibility mouse events, and on `mousedown` suppresses the focus move.
 /// The events stay untrusted (`isTrusted === false`).
-const DOM_EVENT_CLICK_SEQUENCE: &str = "function() { \
+///
+/// The phases run in one call, with a task boundary between hover, press and
+/// release. The microtask checkpoint before each boundary runs every microtask
+/// the previous phase's handlers queued, so hover and focus handlers, however
+/// deep their promise chains, settle outside both counts. A handler that
+/// re-renders between phases cannot move the press or click: all of them go
+/// to the point and descendant hit-tested first. A dialog a handler opens
+/// pauses the call, and the rest of the sequence runs once it is dismissed.
+///
+/// The press count covers `pointerdown` and `mousedown`, then focus moves; the
+/// release count covers `pointerup`, `mouseup` and `click`. Each count is the
+/// DOM mutations on nodes still in the page, outside the node's own subtree
+/// and its ancestors' attributes (across shadow roots to their hosts, as the
+/// node sits when the phase starts), from the phase's first event until the
+/// microtasks its handlers queued ran. No other task can run in that span, so
+/// those mutations are the handlers' own, for example a button that reveals
+/// fields elsewhere without changing its own state. Each count waits a bounded 256 microtask turns, not for a later
+/// task: a task boundary would let unrelated timers and network callbacks
+/// change the page inside the count. A handler whose change comes later than
+/// that leaves the click `unverifiable`, never falsely `confirmed`.
+///
+/// The boundary is a `MessageChannel` message, which background-tab timer
+/// throttling does not delay.
+const DOM_EVENT_CLICK_SEQUENCE: &str = "async function() { \
     const el = this; \
     const doc = el.ownerDocument; \
     const view = doc.defaultView; \
@@ -1959,18 +2227,46 @@ const DOM_EVENT_CLICK_SEQUENCE: &str = "function() { \
           width: 1, height: 1, pressure: buttons ? 0.5 : 0, ...extra })); \
     const M = (type, buttons, extra) => target.dispatchEvent(new view.MouseEvent(type, \
         { ...base, buttons, detail: 0, ...extra })); \
+    const nextTask = () => new Promise(resolve => { \
+        const channel = new view.MessageChannel(); \
+        channel.port1.onmessage = () => { channel.port1.close(); resolve(); }; \
+        channel.port2.postMessage(null); \
+    }); \
+    const counted = async phase => { \
+        const ancestors = new Set(); \
+        for (let node = el; node; node = node.parentNode || node.host) ancestors.add(node); \
+        const records = []; \
+        const observer = new view.MutationObserver(batch => { records.push(...batch); }); \
+        for (const scope of new Set([el.ownerDocument, el.getRootNode()])) observer.observe(scope, \
+            { subtree: true, childList: true, attributes: true, characterData: true }); \
+        const result = phase(); \
+        for (let turn = 0; turn < 256; turn++) await null; \
+        records.push(...observer.takeRecords()); \
+        observer.disconnect(); \
+        const mutations = records.filter(m => m.target.isConnected && !el.contains(m.target) \
+            && !(m.type === 'attributes' && ancestors.has(m.target))).length; \
+        return { result, mutations }; \
+    }; \
     P('pointerover', 0); P('pointerenter', 0, { bubbles: false, cancelable: false }); \
     M('mouseover', 0); M('mouseenter', 0, { bubbles: false, cancelable: false }); \
     P('pointermove', 0); M('mousemove', 0); \
-    const compat = P('pointerdown', 1); \
-    if (compat && M('mousedown', 1, { detail: 1 })) { \
-        const focusable = target.closest('a[href],button,input,select,textarea,summary,[tabindex],[contenteditable=\"\"],[contenteditable=\"true\"]'); \
-        if (focusable && typeof focusable.focus === 'function') focusable.focus({ preventScroll: true }); \
-    } \
-    P('pointerup', 0); \
-    if (compat) M('mouseup', 0, { detail: 1 }); \
-    M('click', 0, { detail: 1 }); \
-    return true; \
+    await nextTask(); \
+    const press = await counted(() => { \
+        const compat = P('pointerdown', 1); \
+        const focusable = (compat && M('mousedown', 1, { detail: 1 })) \
+            ? target.closest('a[href],button,input,select,textarea,summary,[tabindex],[contenteditable=\"\"],[contenteditable=\"true\"]') \
+            : null; \
+        return { compat, focusable }; \
+    }); \
+    const { compat, focusable } = press.result; \
+    if (focusable && typeof focusable.focus === 'function') focusable.focus({ preventScroll: true }); \
+    await nextTask(); \
+    const release = await counted(() => { \
+        P('pointerup', 0); \
+        if (compat) M('mouseup', 0, { detail: 1 }); \
+        M('click', 0, { detail: 1 }); \
+    }); \
+    return { pageMutations: press.mutations + release.mutations }; \
 }";
 
 // ── browser_type ─────────────────────────────────────────────────────────────
@@ -2275,72 +2571,62 @@ impl Tool for BrowserTypeTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let action = BrowserAction::keys(&args);
+        action.finish(self.run(args, action).await)
+    }
+}
+
+impl BrowserTypeTool {
+    async fn run(&self, args: Value, action: BrowserAction) -> Result<ToolResult, BrowserRefusal> {
         let (target_id, tab_id, text) = match (
             args.require_str("target_id"),
             args.require_str("tab_id"),
             args.require_str("text"),
         ) {
             (Ok(t), Ok(tab), Ok(x)) => (t, tab, x),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Ok(e),
         };
         let session = match require_explicit_session(&args) {
             Ok(s) => s,
-            Err(e) => return e,
+            Err(e) => return Ok(e),
         };
         let mode = args.opt_str("mode").unwrap_or_else(|| "insert_text".into());
         if mode != "insert_text" && mode != "keystrokes" {
-            return ToolResult::error(format!(
+            return Ok(ToolResult::error(format!(
                 "mode must be \"insert_text\" or \"keystrokes\", got {mode:?}"
-            ));
+            )));
         }
         let replace = args.opt_bool("replace").unwrap_or(false);
 
-        let _mutation = match self
+        let _mutation = self
             .engine
             .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
+            .await?;
+        let validated = self
             .engine
             .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(v) => v,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
+            .await?;
 
         let ext_ref = match args.require_str("ref") {
             Ok(value) => value,
-            Err(error) => return error,
+            Err(error) => return Ok(error),
         };
-        let entry = match self
+        let entry = self
             .engine
             .store
-            .resolve_ref(&session, &target_id, &tab_id, &ext_ref)
-        {
-            Ok(e) => e,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
+            .resolve_ref(&session, &target_id, &tab_id, &ext_ref)?;
         if entry.semantic && !entry.actions.contains(&BrowserActionKind::Type) {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserActionUnavailable,
                 format!("semantic ref {ext_ref} does not declare the type action"),
-            )
-            .to_tool_result();
+            ));
         }
         // Re-prove the ref's frame identity; typing routes to the frame's
         // own session (tab, or the contained OOPIF child session).
-        let cdp_session = match self
+        let cdp_session = self
             .engine
             .frame_session_for_mutation(&session, &target_id, &tab_id, &validated, &entry.frame)
-            .await
-        {
-            Ok(s) => s,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
+            .await?;
         let conn = &validated.conn;
         let cdp = cdp_session.as_str();
 
@@ -2352,11 +2638,10 @@ impl Tool for BrowserTypeTool {
             )
             .await
         {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRefStale,
                 "the ref's node can no longer be focused — re-snapshot the tab",
-            )
-            .to_tool_result();
+            ));
         }
         // Frame- and shadow-aware editability check: evaluated on the
         // ref's own node so it works identically for the main document,
@@ -2379,11 +2664,10 @@ impl Tool for BrowserTypeTool {
             }) {
             Some(o) => o,
             None => {
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserRefStale,
                     "the ref's node no longer resolves in the live page",
-                )
-                .to_tool_result()
+                ))
             }
         };
         let editable = conn
@@ -2401,11 +2685,10 @@ impl Tool for BrowserTypeTool {
             editable,
             Ok(ref value) if value["result"]["value"].as_bool() == Some(true)
         ) {
-            return BrowserRefusal::new(
+            return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 "the requested ref is not a focused editable element",
-            )
-            .to_tool_result();
+            ));
         }
 
         // A trailing newline on a single-line field is the usual way to type
@@ -2434,12 +2717,11 @@ impl Tool for BrowserTypeTool {
                     Some(true) => (rest.to_string(), true),
                     Some(false) => (text, false),
                     None => {
-                        return BrowserRefusal::new(
+                        return Err(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserInputTrustUnavailable,
                             "could not tell whether the ref is a single-line field, so the \
                              trailing newline was not sent; nothing was typed",
-                        )
-                        .to_tool_result()
+                        ))
                     }
                 }
             }
@@ -2472,11 +2754,10 @@ impl Tool for BrowserTypeTool {
                 if let Err(detail) =
                     enter_focus_emulation(conn, cdp, entry.backend_node_id, &object_id).await
                 {
-                    return BrowserRefusal::new(
+                    return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserInputTrustUnavailable,
                         format!("the inactive tab could not prepare trusted key input: {detail}"),
-                    )
-                    .to_tool_result();
+                    ));
                 }
             }
             if replace {
@@ -2490,11 +2771,10 @@ impl Tool for BrowserTypeTool {
                                 json!({ "enabled": false }),
                             )
                             .await;
-                        return BrowserRefusal::new(
+                        return Err(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserActionUnavailable,
                             format!("replace=true could not select the ref's content: {detail}"),
-                        )
-                        .to_tool_result();
+                        ));
                     }
                 }
             }
@@ -2571,13 +2851,12 @@ impl Tool for BrowserTypeTool {
                 )
                 .await
             {
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserInputTrustUnavailable,
                     format!(
                         "the inactive tab could not enter CDP focus emulation for trusted keystrokes: {error}"
                     ),
-                )
-                .to_tool_result();
+                ));
             }
             let mut focus_ready = false;
             let mut focus_error = None;
@@ -2621,7 +2900,7 @@ impl Tool for BrowserTypeTool {
                         json!({ "enabled": false }),
                     )
                     .await;
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserInputTrustUnavailable,
                     format!(
                         "the exact editable ref did not become focus-ready under CDP emulation{}",
@@ -2630,8 +2909,7 @@ impl Tool for BrowserTypeTool {
                             .map(|error| format!(": {error}"))
                             .unwrap_or_default()
                     ),
-                )
-                .to_tool_result();
+                ));
             }
             // Chromium acknowledges focus emulation before every renderer's
             // trusted-input path is ready. Edge on Linux can otherwise drop
@@ -2652,11 +2930,10 @@ impl Tool for BrowserTypeTool {
                         json!({ "enabled": false }),
                     )
                     .await;
-                return BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserRefStale,
                     format!("the exact editable ref became stale before trusted typing: {error}"),
-                )
-                .to_tool_result();
+                ));
             }
             // Select AFTER the last DOM.focus above: re-focusing a node drops
             // the selection again, so selecting any earlier would silently
@@ -2674,11 +2951,10 @@ impl Tool for BrowserTypeTool {
                                 json!({ "enabled": false }),
                             )
                             .await;
-                        return BrowserRefusal::new(
+                        return Err(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserActionUnavailable,
                             format!("replace=true could not select the ref's content: {detail}"),
-                        )
-                        .to_tool_result();
+                        ));
                     }
                 }
             }
@@ -2766,15 +3042,20 @@ impl Tool for BrowserTypeTool {
         };
 
         let enter_pressed = enter == EnterDelivery::Pressed;
+        let delivered_count = u32::try_from(delivered_chars).unwrap_or(u32::MAX);
         match typed {
-            Ok(()) => ToolResult::text(format!(
+            Ok(()) => Ok(ToolResult::text(format!(
                 "typed {requested_chars} char(s) into {tab_id}{}{}",
                 if replace {
                     format!(", replacing {replaced_chars} char(s)")
                 } else {
                     String::new()
                 },
-                if enter_pressed { " and pressed Enter" } else { "" }
+                if enter_pressed {
+                    " and pressed Enter"
+                } else {
+                    ""
+                }
             ))
             .with_structured(json!({
                 "status": "ok",
@@ -2794,8 +3075,16 @@ impl Tool for BrowserTypeTool {
                 // A trailing newline on a single-line field is pressed as a
                 // real Enter rather than typed; say so instead of counting it.
                 "enter_pressed": enter_pressed,
-            })),
-            Err(e) => BrowserRefusal::new(
+            }))
+            .with_action_record(
+                action
+                    .unverifiable(ActualDelivery::Background)
+                    .delivered_count(delivered_count)
+                    .build()
+                    .expect("a typing record satisfies the stable contract"),
+            )),
+            Err(e) => {
+                let refusal = BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputIncomplete,
                 if enter == EnterDelivery::Uncertain {
                     format!(
@@ -2821,8 +3110,15 @@ impl Tool for BrowserTypeTool {
                 "enter_pressed": enter_pressed,
                 "enter_uncertain": enter == EnterDelivery::Uncertain,
                 "retryable": false,
-            }))
-            .to_tool_result(),
+            }));
+                if delivered_count == 0 {
+                    return Err(refusal);
+                }
+                // A proven prefix landed: the call is partly done, not refused.
+                Ok(refusal
+                    .to_tool_result()
+                    .with_action_record(action.partial(delivered_count)))
+            }
         }
     }
 }
@@ -3738,6 +4034,39 @@ mod tests {
         BrowserEngine::new(Arc::new(MockPlatform::default()))
     }
 
+    /// Browser tools never take the desktop lane, so no call can hold it
+    /// while it waits for a browser mutation gate. The exemption is the
+    /// contract's, not an adapter attestation, so it holds for every
+    /// argument shape.
+    #[test]
+    fn no_registered_browser_tool_takes_the_desktop_lane() {
+        let mut registry = ToolRegistry::new();
+        register_browser_tools(&engine(), &mut registry);
+        let names: Vec<String> = registry.tool_names().map(str::to_owned).collect();
+        for action in cua_driver_contract::ACTION_RESULT_TOOLS
+            .iter()
+            .filter(|name| name.starts_with("browser_"))
+        {
+            assert!(names.iter().any(|name| name == action), "{action}");
+        }
+        for name in &names {
+            let tool = registry.registered_tool(name).unwrap();
+            for args in [
+                json!({}),
+                json!({"pid": 10, "window_id": 20}),
+                json!({"pid": 10, "window_id": 20, "scope": "desktop"}),
+                json!({"pid": 10, "delivery_mode": "foreground"}),
+            ] {
+                let independent = tool.has_independent_input_lane(&args);
+                assert!(!independent, "{name} {args}");
+                assert!(
+                    !crate::tool::requires_desktop_coordination(name, &args, independent),
+                    "{name} {args}"
+                );
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn launching_engine() -> Arc<BrowserEngine> {
         slow_launching_engine(std::time::Duration::ZERO)
@@ -3984,6 +4313,238 @@ mod tests {
         assert!(matches!(
             &result.content[0],
             Content::Text { text, .. } if text.contains("expected boolean")
+        ));
+    }
+
+    async fn invalid_arguments_detail(args: Value) -> String {
+        let result = GetBrowserStateTool::new(engine()).invoke(args).await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = structured(&result);
+        assert_eq!(structured["code"], "invalid_arguments", "{structured}");
+        assert_eq!(structured["tool"], "get_browser_state");
+        structured["detail"].as_str().expect("detail").to_owned()
+    }
+
+    #[tokio::test]
+    async fn screenshot_options_refuse_without_a_requested_screenshot() {
+        for options in [
+            json!({"screenshot_format": "jpeg"}),
+            json!({"screenshot_quality": 80}),
+            json!({"max_image_dimension": 1280}),
+            json!({"screenshot_clip": {"x": 0, "y": 0, "width": 10, "height": 10}}),
+            json!({"include_screenshot": false, "screenshot_format": "png"}),
+        ] {
+            let mut args = json!({
+                "target_id": "bt-fixture",
+                "tab_id": "tab-fixture",
+                "session": "browser-run"
+            });
+            for (key, value) in options.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            assert_eq!(
+                invalid_arguments_detail(args).await,
+                "screenshot_format, screenshot_quality, max_image_dimension, and screenshot_clip \
+                 apply only with include_screenshot: true"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_quality_refuses_without_jpeg() {
+        assert_eq!(
+            invalid_arguments_detail(json!({
+                "target_id": "bt-fixture",
+                "tab_id": "tab-fixture",
+                "session": "browser-run",
+                "include_screenshot": true,
+                "screenshot_quality": 80
+            }))
+            .await,
+            "screenshot_quality applies only with screenshot_format: \"jpeg\""
+        );
+    }
+
+    #[tokio::test]
+    async fn bind_mode_refuses_a_screenshot_request_it_cannot_capture() {
+        assert_eq!(
+            invalid_arguments_detail(json!({
+                "pid": 4242,
+                "window_id": 7,
+                "session": "browser-run",
+                "include_screenshot": true
+            }))
+            .await,
+            "include_screenshot requires snapshot mode: call get_browser_state again with the \
+             returned target_id and tab_id"
+        );
+        for field in [
+            "screenshot_format",
+            "screenshot_quality",
+            "max_image_dimension",
+            "screenshot_clip",
+        ] {
+            let value = match field {
+                "screenshot_format" => json!("jpeg"),
+                "screenshot_clip" => json!({"x": 0, "y": 0, "width": 10, "height": 10}),
+                _ => json!(80),
+            };
+            let mut args = json!({"pid": 4242, "window_id": 7, "session": "browser-run"});
+            args[field] = value;
+            assert_eq!(
+                invalid_arguments_detail(args).await,
+                "screenshot_format, screenshot_quality, max_image_dimension, and screenshot_clip \
+                 require snapshot mode with include_screenshot: true"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_clip_refuses_a_malformed_region_before_any_capture() {
+        let shape = |got: &str| {
+            format!(
+                "screenshot_clip must be an object with exactly x, y, width, and height as finite \
+                 numbers, got {got}"
+            )
+        };
+        let range = |got: &str| {
+            format!("screenshot_clip needs x >= 0, y >= 0, width > 0, and height > 0, got {got}")
+        };
+        for (clip, expected) in [
+            (json!([0, 0, 10, 10]), shape("[0,0,10,10]")),
+            (
+                json!({"x": 0, "y": 0, "width": 10}),
+                shape(r#"{"width":10,"x":0,"y":0}"#),
+            ),
+            (
+                json!({"x": 0, "y": 0, "width": 10, "height": 10, "scale": 2}),
+                shape(r#"{"height":10,"scale":2,"width":10,"x":0,"y":0}"#),
+            ),
+            (
+                json!({"x": 0, "y": 0, "w": 10, "height": 10}),
+                shape(r#"{"height":10,"w":10,"x":0,"y":0}"#),
+            ),
+            (
+                json!({"x": "0", "y": 0, "width": 10, "height": 10}),
+                shape(r#"{"height":10,"width":10,"x":"0","y":0}"#),
+            ),
+            (
+                json!({"x": f64::NAN, "y": 0, "width": 10, "height": 10}),
+                shape(r#"{"height":10,"width":10,"x":null,"y":0}"#),
+            ),
+            (
+                json!({"x": -1, "y": 0, "width": 10, "height": 10}),
+                range(r#"{"height":10,"width":10,"x":-1,"y":0}"#),
+            ),
+            (
+                json!({"x": 0, "y": 0, "width": 0, "height": 10}),
+                range(r#"{"height":10,"width":0,"x":0,"y":0}"#),
+            ),
+            (
+                json!({"x": 0, "y": 0, "width": 10, "height": -5}),
+                range(r#"{"height":-5,"width":10,"x":0,"y":0}"#),
+            ),
+        ] {
+            assert_eq!(
+                invalid_arguments_detail(json!({
+                    "target_id": "bt-fixture",
+                    "tab_id": "tab-fixture",
+                    "session": "browser-run",
+                    "include_screenshot": true,
+                    "screenshot_clip": clip
+                }))
+                .await,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_mode_still_rejects_a_non_boolean_include_screenshot() {
+        let result = GetBrowserStateTool::new(engine())
+            .invoke(json!({
+                "pid": 4242,
+                "window_id": 7,
+                "session": "browser-run",
+                "include_screenshot": "yes"
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(matches!(
+            &result.content[0],
+            Content::Text { text, .. } if text == "Field include_screenshot has wrong type: expected boolean"
+        ));
+    }
+
+    #[tokio::test]
+    async fn bind_mode_refuses_include_snapshot() {
+        for include_snapshot in [false, true] {
+            assert_eq!(
+                invalid_arguments_detail(json!({
+                    "pid": 4242,
+                    "window_id": 7,
+                    "session": "browser-run",
+                    "include_snapshot": include_snapshot
+                }))
+                .await,
+                "include_snapshot applies only in snapshot mode (target_id + tab_id)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn include_snapshot_false_requires_a_screenshot() {
+        assert_eq!(
+            invalid_arguments_detail(json!({
+                "target_id": "bt-fixture",
+                "tab_id": "tab-fixture",
+                "session": "browser-run",
+                "include_snapshot": false
+            }))
+            .await,
+            "include_snapshot: false requires include_screenshot: true"
+        );
+    }
+
+    #[tokio::test]
+    async fn include_snapshot_false_refuses_snapshot_shaping_fields() {
+        for (field, value) in [
+            ("snapshot_format", json!("semantic_v2")),
+            ("scope_ref", json!("p1:1")),
+            ("query", json!("Reply")),
+            ("continuation", json!("next")),
+        ] {
+            let mut args = json!({
+                "target_id": "bt-fixture",
+                "tab_id": "tab-fixture",
+                "session": "browser-run",
+                "include_snapshot": false,
+                "include_screenshot": true
+            });
+            args[field] = value;
+            assert_eq!(
+                invalid_arguments_detail(args).await,
+                "snapshot_format, scope_ref, query, and continuation cannot be combined with \
+                 include_snapshot: false",
+                "{field}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_boolean_include_snapshot_is_a_type_error() {
+        let result = GetBrowserStateTool::new(engine())
+            .invoke(json!({
+                "target_id": "bt-fixture",
+                "tab_id": "tab-fixture",
+                "session": "browser-run",
+                "include_snapshot": "no"
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(matches!(
+            &result.content[0],
+            Content::Text { text, .. } if text == "Field include_snapshot has wrong type: expected boolean"
         ));
     }
 

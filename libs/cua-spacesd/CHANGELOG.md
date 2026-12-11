@@ -1,5 +1,155 @@
 # Changelog
 
+## [0.19.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.0...cua-spacesd-v0.19.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-auth:** fall back to Windows DPAPI when Credential Manager refuses writes ([#9312](https://github.com/trycua/cua/issues/9312)) ([651eb0a](https://github.com/trycua/cua/commit/651eb0adfe3591d39092d8d32ace8aac2dfe90a3))
+
+## [0.19.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.18.2...cua-spacesd-v0.19.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** removed the `escalate_session` and `get_session_state` MCP tools and SDK methods, the `EscalateSessionInput`, `GetSessionStateInput` and `EscalationReason` types, the `escalation_reason` and `escalation_detail` fields of the `start_session` result, the `experimental_pip` and `experimental_pip_geometry` config keys, and the picture-in-picture preview window.
+
+### Features
+
+* **connections:** one Connections list driven by a provider registry ([#6134](https://github.com/trycua/cua/issues/6134)) ([74ff486](https://github.com/trycua/cua/commit/74ff486506e5e203b3a6fd371931ed717a405dba))
+* **cua-driver:** add a niri compositor adapter for Linux Wayland ([#6209](https://github.com/trycua/cua/issues/6209)) ([33a57bb](https://github.com/trycua/cua/commit/33a57bb0a82dd31dfab0cbbb43da06d60e242ee7))
+* **cua-driver:** hide a cursor's session label with set_agent_cursor_badge ([#8680](https://github.com/trycua/cua/issues/8680)) ([e71e5c3](https://github.com/trycua/cua/commit/e71e5c39847bc23a2c92fddb3f4bb8ae997007d0))
+* **cua-driver:** remove picture-in-picture preview and deprecated session tools ([#7481](https://github.com/trycua/cua/issues/7481)) ([d2fb9e2](https://github.com/trycua/cua/commit/d2fb9e24f0fdf2673aa89911b859bd2661311c14))
+* **cua-relay:** drain connections on SIGTERM before closing tunnels ([#8310](https://github.com/trycua/cua/issues/8310)) ([64886ef](https://github.com/trycua/cua/commit/64886ef8b44eece42e4a77f406d8c04186d31fb2))
+* **cua-relay:** expose boot id and start time on /healthz ([#8308](https://github.com/trycua/cua/issues/8308)) ([c9472c2](https://github.com/trycua/cua/commit/c9472c2d2294ade654380af45a7b013a01fd97be))
+* **relay,spacesd:** a removed computer deletes its Spaces when it next comes online (CUA-3479) ([#6532](https://github.com/trycua/cua/issues/6532)) ([e7e78c8](https://github.com/trycua/cua/commit/e7e78c8217b126e4bd02ff67ef7d733d11ec243f))
+* **relay:** default Space settings and detach-not-delete for removed computers (CUA-3413) ([#6504](https://github.com/trycua/cua/issues/6504)) ([7e86b3e](https://github.com/trycua/cua/commit/7e86b3ea54412dace87954a67312dc3f0dcd399b))
+* **relay:** keep path mode beside a host domain, send old share links to their origin ([#6061](https://github.com/trycua/cua/issues/6061)) ([8ed5bd3](https://github.com/trycua/cua/commit/8ed5bd3c5d041cb24428e57bceef7f5224b11374))
+* **relay:** strict device approval for phones only (CUA_RELAY_DEVICE_REQUIRE_APPROVAL=phones) ([#6452](https://github.com/trycua/cua/issues/6452)) ([3271e51](https://github.com/trycua/cua/commit/3271e514e91daa58847297d9d7f25e4138e5e4eb))
+* **spaces-macos:** Cua Driver built into Cua Spaces (CUA-2771, CUA-2775) ([#6505](https://github.com/trycua/cua/issues/6505)) ([b5125d2](https://github.com/trycua/cua/commit/b5125d2eaf2463b7bbac219b19fd281420213e1a))
+* **spaces-macos:** install-local.sh --development for fast dev-loop builds ([#7019](https://github.com/trycua/cua/issues/7019)) ([7f9f5c2](https://github.com/trycua/cua/commit/7f9f5c20440510a999851010c00034d2afd433d1))
+* **spaces:** ask first, CI runners, TCP shares, secure networks and the phone app, behind experiments ([#6355](https://github.com/trycua/cua/issues/6355)) ([8cfff8e](https://github.com/trycua/cua/commit/8cfff8ef0e4a904c1534eac44cea3d65e741e6fd))
+* **spaces:** Child Spaces and Warm start are always on, their Labs switches are gone (CUA-3751) ([#6873](https://github.com/trycua/cua/issues/6873)) ([57942a0](https://github.com/trycua/cua/commit/57942a0e67625dffe0f79f9ea146395ff1cdac53))
+* **spaces:** keep the Volume on all your machines, started by the daemon ([#6286](https://github.com/trycua/cua/issues/6286)) ([e6a88bf](https://github.com/trycua/cua/commit/e6a88bf12766b6ab85e4ab51aac6e5007588e747))
+* **spaces:** pick up where you left off in the first run (CUA-3319) ([#6463](https://github.com/trycua/cua/issues/6463)) ([a79ecf8](https://github.com/trycua/cua/commit/a79ecf8dddf225d11367360cc2dfcf6a9c135340))
+* **spaces:** Secure Spaces, child Spaces, conformance, space jobs and the macOS developer-tools image, behind experiments ([#6306](https://github.com/trycua/cua/issues/6306)) ([4715a72](https://github.com/trycua/cua/commit/4715a723a450610cdf77f688776c1fdd40660149))
+* **spaces:** show a child Space's window in the parent's Stream section and stream it directly from the child ([#6819](https://github.com/trycua/cua/issues/6819)) ([5f09d89](https://github.com/trycua/cua/commit/5f09d890ad10a68c02de0cfd4e3fe24096537059))
+* **spaces:** the new setup prepares the first Space while you set up, behind Labs (CUA-2851) ([#6360](https://github.com/trycua/cua/issues/6360)) ([2829e00](https://github.com/trycua/cua/commit/2829e00b180dfb08ca5ff4cbd7c95e0a14ad3409))
+* **spaces:** warm pools, a prepared Linux Space and agent harnesses ready in about one second (behind the warm-pools experiment) ([#6472](https://github.com/trycua/cua/issues/6472)) ([d592250](https://github.com/trycua/cua/commit/d592250ea79f607f948b13de8fa557f8299d673b))
+* **spaces:** Windows Spaces on nested AWS KVM hosts (windows-kvm experiment, off by default) ([#6358](https://github.com/trycua/cua/issues/6358)) ([6bdfdc5](https://github.com/trycua/cua/commit/6bdfdc53972063fa1def9cc8886d627404c53ffe))
+
+
+### Bug Fixes
+
+* **ci:** quarantine the linux-kvm concurrent flake, fix the TCC seed lock and the Windows portmap pick ([#6365](https://github.com/trycua/cua/issues/6365)) ([16d5681](https://github.com/trycua/cua/commit/16d568184853eea3ea717f67a035b43527c1315b))
+* **cluster:** GPU jobs are admitted by free video memory and run on Windows hosts ([#6943](https://github.com/trycua/cua/issues/6943)) ([c62abf3](https://github.com/trycua/cua/commit/c62abf39ba407f385701b0a82a5a4d8b8eacc426))
+* **cua-driver:** admit any native Wayland app to Hyprland background input ([#6706](https://github.com/trycua/cua/issues/6706)) ([895aec7](https://github.com/trycua/cua/commit/895aec7e51b0409b2b22c958920d52c22b0d2b03))
+* **cua-driver:** build every Windows crate against windows 0.61 ([#8444](https://github.com/trycua/cua/issues/8444)) ([d0e4f4d](https://github.com/trycua/cua/commit/d0e4f4dc4e734affa6a1aca1464deddf55a71763))
+* **cua-driver:** declare libxkbcommon ourselves so no linker adds a 1.0 requirement ([#9139](https://github.com/trycua/cua/issues/9139)) ([ec1f848](https://github.com/trycua/cua/commit/ec1f848c85207e44ccca271a2d4394b29e54a7be))
+* **cua-driver:** find a macOS app by any name it ships, without guessing ([#6657](https://github.com/trycua/cua/issues/6657)) ([22d8c1b](https://github.com/trycua/cua/commit/22d8c1b9867fa2cf1dff32e28d577f953144266f))
+* **cua-driver:** give KWin windows exact bounds, stacking, capture and bring_to_front ([#6820](https://github.com/trycua/cua/issues/6820)) ([5ee57ab](https://github.com/trycua/cua/commit/5ee57ab5bba333f33e48df787b77d997cc1e8019))
+* **cua-driver:** initialize recording hooks for embedded platform registries ([#5785](https://github.com/trycua/cua/issues/5785)) ([0a05cd4](https://github.com/trycua/cua/commit/0a05cd40069594f02738bc2f4ac6f6bc0dc6390d))
+* **cua-driver:** keep a session's last use on its lifecycle record ([#6773](https://github.com/trycua/cua/issues/6773)) ([94e3d18](https://github.com/trycua/cua/commit/94e3d186262431c30cdf0891231eeee55909398e))
+* **cua-driver:** list bound tabs in the order the browser reports them ([#5527](https://github.com/trycua/cua/issues/5527)) ([59eace1](https://github.com/trycua/cua/commit/59eace173488fca6e871b5226d3d6f17120d93a8))
+* **cua-driver:** load libxkbcommon's 1.0 text functions at run time so the driver starts on Ubuntu 20.04 ([#6498](https://github.com/trycua/cua/issues/6498)) ([b9e38d1](https://github.com/trycua/cua/commit/b9e38d1ac1eb9e5683e0b7394ecf50b360da2881))
+* **cua-driver:** rank macOS list_windows z_index by live stacking ([#8158](https://github.com/trycua/cua/issues/8158)) ([9d8bb07](https://github.com/trycua/cua/commit/9d8bb07cef136d8d0add2f6282b05d76a7fbd9b1))
+* **cua-driver:** report why a Windows key press stalled, and what the doctor's form read ([#8627](https://github.com/trycua/cua/issues/8627)) ([3151ed0](https://github.com/trycua/cua/commit/3151ed03b798aa88bf22cf5b8e578be6a6352f69))
+* **cua-driver:** share the keyring history key provider in cua-driver-core ([#5895](https://github.com/trycua/cua/issues/5895)) ([e9c8478](https://github.com/trycua/cua/commit/e9c847820bcafe7559742bd32f68162754efd506))
+* **cua-mesh:** a failed dial no longer answers for a peer that came online since ([#6479](https://github.com/trycua/cua/issues/6479)) ([ebf96e5](https://github.com/trycua/cua/commit/ebf96e5ff17a12d92f67f7d32a740662a1bc435c))
+* **cua-relay:** mint a new service token on a 401 and refresh at half-life (CUA-2959) ([#6348](https://github.com/trycua/cua/issues/6348)) ([eed1e78](https://github.com/trycua/cua/commit/eed1e7830867fbb3f11f209979897a0ac76fa9fb))
+* **cua-relay:** Spaces API errors never repeat the request URL (it can carry an account id) (CUA-2339) ([#5997](https://github.com/trycua/cua/issues/5997)) ([243fae0](https://github.com/trycua/cua/commit/243fae03ec542f25b5b2f7e9bbcc4ba0aec26937))
+* **cua-relay:** the per-token computer limit holds when joins race ([#6391](https://github.com/trycua/cua/issues/6391)) ([83b9449](https://github.com/trycua/cua/commit/83b94491d637cbb416844e18ee713f8e9959a3cd))
+* **cua-spacesd-doctor:** retry input.type once when nothing reached the entry ([#7290](https://github.com/trycua/cua/issues/7290)) ([6e7a5a4](https://github.com/trycua/cua/commit/6e7a5a4e0c3717eb2d12e2e81ae4dde9c6ba3126))
+* **cua-spacesd-doctor:** type into the form only after its entry holds keyboard focus ([#7322](https://github.com/trycua/cua/issues/7322)) ([0470fc6](https://github.com/trycua/cua/commit/0470fc64e2ad0486b655182a5cc6321711378223))
+* **cua-spacesd:** a file write on the Cua Volume mount no longer fails after the file is in place ([#6322](https://github.com/trycua/cua/issues/6322)) ([8c55aa4](https://github.com/trycua/cua/commit/8c55aa4ca8b998c0198625b4df517c5987ecfb0e))
+* **cua-spacesd:** drain refused /files upload bodies so the reply is not reset ([#6464](https://github.com/trycua/cua/issues/6464)) ([5e3c961](https://github.com/trycua/cua/commit/5e3c9612a1c462684cf79b88a428bb2bcddc3376))
+* **cua-spacesd:** enable the windows KeyboardAndMouse feature the desktop crate uses ([#8483](https://github.com/trycua/cua/issues/8483)) ([85064e1](https://github.com/trycua/cua/commit/85064e1f98d35bc5ec75d301d2b920ab36e21df7))
+* **cua-spacesd:** end driver sessions idle past their five-minute TTL ([#6284](https://github.com/trycua/cua/issues/6284)) ([f118bca](https://github.com/trycua/cua/commit/f118bca8aa80b9628344e56dbbec4dd4fd0358ab))
+* **cua-spacesd:** keep the doctor's token out of the probes it spawns ([#6488](https://github.com/trycua/cua/issues/6488)) ([effe7a5](https://github.com/trycua/cua/commit/effe7a5ab279cc6d02404cebd42806a7bc81c699))
+* **cua-spacesd:** note that the release build installs cross targets for the pinned toolchain ([#7578](https://github.com/trycua/cua/issues/7578)) ([fccd2eb](https://github.com/trycua/cua/commit/fccd2eb27faab70b3a6b7b3cc7a4d840b4f914fd))
+* **cua-spacesd:** probe hardware encoders off the GetCapabilities path ([#8161](https://github.com/trycua/cua/issues/8161)) ([9346cab](https://github.com/trycua/cua/commit/9346cabc2e0614a2ec9d9b629ab0db39b44db4bb))
+* **cua-spacesd:** refuse a rootless Xwayland desktop instead of streaming black ([#8137](https://github.com/trycua/cua/issues/8137)) ([7ef9b7a](https://github.com/trycua/cua/commit/7ef9b7ac17247c4f47c21bad47c9f1e448c8bc15)), closes [#5236](https://github.com/trycua/cua/issues/5236)
+* **cua-spacesd:** remove the agent sandbox even when its setup fails ([#7232](https://github.com/trycua/cua/issues/7232)) ([7b8de09](https://github.com/trycua/cua/commit/7b8de092587a04926919b52e2dcb472a4e9e947a))
+* **cua-spacesd:** request a keyframe while a viewer waits for one ([#7415](https://github.com/trycua/cua/issues/7415)) ([a8fa23c](https://github.com/trycua/cua/commit/a8fa23c124923a8889dd3cb3d35eb8aa0235ff0d))
+* **cua-spacesd:** send desktop Super chords through the desktop scope ([#8143](https://github.com/trycua/cua/issues/8143)) ([d9dcb1e](https://github.com/trycua/cua/commit/d9dcb1ee770fce99b531a85d4989d81ade098639)), closes [#5344](https://github.com/trycua/cua/issues/5344)
+* **cua-spacesd:** stop capture leases outside the locks their callbacks take ([#8086](https://github.com/trycua/cua/issues/8086)) ([eca3156](https://github.com/trycua/cua/commit/eca3156e213d2ba6ede7b21ff63974c6a6dd3412))
+* **cua-spacesd:** stream the picture when the desktop audio cannot start ([#6400](https://github.com/trycua/cua/issues/6400)) ([0571c14](https://github.com/trycua/cua/commit/0571c14d9cb4c84886b3994392683de579502340))
+* **cua-spacesd:** wait for each VideoToolbox frame on macOS so encoder surfaces do not pile up ([#6621](https://github.com/trycua/cua/issues/6621)) ([d81ab3e](https://github.com/trycua/cua/commit/d81ab3e3b291029100f83b9273f49ca03c6dad25))
+* **cua-vmm:** run the engine helper's chroot from PATH and build sandbox overlays on 24.04 ([#7409](https://github.com/trycua/cua/issues/7409)) ([10cd739](https://github.com/trycua/cua/commit/10cd739d46db34a0373245531c8219babf606c1f))
+* **mesh:** honour 429 Retry-After, send a client version, retire a taken-over identity; relay holds refused connects (CUA-2362) ([#6016](https://github.com/trycua/cua/issues/6016)) ([87650e1](https://github.com/trycua/cua/commit/87650e144354783f0d9cee17f48e4f91bd2fdd41))
+* **relay:** an expired sign-in proof names the clock ([#6248](https://github.com/trycua/cua/issues/6248)) ([189df9d](https://github.com/trycua/cua/commit/189df9d24f963d210812e473f1186d9bfd857329))
+* **relay:** cut per-connection memory and give freed memory back ([#8314](https://github.com/trycua/cua/issues/8314)) ([4fd73dd](https://github.com/trycua/cua/commit/4fd73ddca26415f67a5daed89e71530775c12633))
+* **relay:** map recomputation and device sessions no longer stall the async runtime (CUA-2323) ([#6004](https://github.com/trycua/cua/issues/6004)) ([95bff39](https://github.com/trycua/cua/commit/95bff3975a7d417b6e06b3d4c30f63c2280bb76d))
+* **relay:** move state persistence off the request path (CUA-4413) ([#8608](https://github.com/trycua/cua/issues/8608)) ([6f47336](https://github.com/trycua/cua/commit/6f4733653c70e54d1e31b7dc5217c7578dcd4dc8))
+* **relay:** refresh the service token in the background; no lock across network calls (CUA-4415) ([#8614](https://github.com/trycua/cua/issues/8614)) ([5f2a04f](https://github.com/trycua/cua/commit/5f2a04f66a60fe5c7021afc555d138619fabd584))
+* **relay:** retry Spaces API connect errors, keep warm connections (CUA-4952) ([#9050](https://github.com/trycua/cua/issues/9050)) ([0775213](https://github.com/trycua/cua/commit/0775213ef22aa0d6bed3d01e5bbaeaa814cf1239))
+* **relay:** signing keys refresh in the background, never on the request path (CUA-2323) ([#5993](https://github.com/trycua/cua/issues/5993)) ([83601bc](https://github.com/trycua/cua/commit/83601bca086cdf41aad251913b9135d3c65e9ed4))
+* **relay:** size the client stream budget to the memory limit, add memory and stream gauges (CUA-3138) ([#6379](https://github.com/trycua/cua/issues/6379)) ([4e5a10e](https://github.com/trycua/cua/commit/4e5a10e78e8fe4040dc9d4ef1d16a84544c27ae6))
+* **relay:** stop machines retrying a refused token every few seconds ([#8302](https://github.com/trycua/cua/issues/8302)) ([83d9eab](https://github.com/trycua/cua/commit/83d9eab3bb81ac26bc6c993e7911f70da43f932a))
+* **spaces:** Cua Driver runs after the new first run, whatever the Mac shares (CUA-3485) ([#6534](https://github.com/trycua/cua/issues/6534)) ([97eabde](https://github.com/trycua/cua/commit/97eabde88dd1fdf4548dbe2d12af8396211ff4ff))
+* **spacesd:** keep jemalloc out of the cua-spacesd build ([#8349](https://github.com/trycua/cua/issues/8349)) ([2b73a16](https://github.com/trycua/cua/commit/2b73a16dfe703e78ec823e71d9120f1785d4c835))
+* **spacesd:** let a shared Space's editors act as agents (CUA-1750) ([#5291](https://github.com/trycua/cua/issues/5291)) ([403d762](https://github.com/trycua/cua/commit/403d762ac4e712281c0a7101f20d1866a9df9ae9))
+* **spacesd:** teleport lands a Chrome session in one profile and launches the guest's Chromium (CUA-2853) ([#6180](https://github.com/trycua/cua/issues/6180)) ([dbf08f7](https://github.com/trycua/cua/commit/dbf08f753422fad92a6eef0093dfe5a5dd95f1f7))
+* **spacesd:** volume attach no longer deadlocks a 1 vCPU Space ([#6565](https://github.com/trycua/cua/issues/6565)) ([8a708ab](https://github.com/trycua/cua/commit/8a708abf6a60b76894df8d95ff94450436a3032f))
+* **spaces:** every agent message is appended to the thread, child Spaces work from inside a Space, and child agents show in the chat ([#6733](https://github.com/trycua/cua/issues/6733)) ([515371a](https://github.com/trycua/cua/commit/515371a48a616aea3bba5f0ea13e0863c8a26041))
+* **spaces:** explain a refused new computer and offer a code from another computer ([#6710](https://github.com/trycua/cua/issues/6710)) ([327f41c](https://github.com/trycua/cua/commit/327f41c89be3e8209a4bfc3b5785cb423f97de9c))
+* **spaces:** honest numbers in a Space's resources dialog ([#6058](https://github.com/trycua/cua/issues/6058)) ([9c7d8b5](https://github.com/trycua/cua/commit/9c7d8b5c4a4e945f0c2c740166a02787b13ba03f))
+* **spaces:** never show an empty Spaces page while computers are still answering ([#5905](https://github.com/trycua/cua/issues/5905)) ([a0f98b1](https://github.com/trycua/cua/commit/a0f98b1a35dcce9aac11653efab82a9972484aad))
+* **spaces:** reach macOS VMs over vsock, not Local Network or VPN routes (CUA-3139) ([#6380](https://github.com/trycua/cua/issues/6380)) ([37af9df](https://github.com/trycua/cua/commit/37af9dffdd0a79d9bcbcee0667832272b556435a))
+* **spaces:** retry 'too many requests' and say so in plain words (CUA-2275) ([#5929](https://github.com/trycua/cua/issues/5929)) ([c421b1c](https://github.com/trycua/cua/commit/c421b1caa948c3f54f72425d70c0891ac08074d0))
+* **spaces:** say computers in use at once for the plan limit (CUA-3690) ([#6790](https://github.com/trycua/cua/issues/6790)) ([891ccb7](https://github.com/trycua/cua/commit/891ccb7153dde86f6219da719c583d2de0b88b14))
+* **teams:** say a device waits for approval instead of "still starting" (CUA-2835) ([#6168](https://github.com/trycua/cua/issues/6168)) ([8e314e4](https://github.com/trycua/cua/commit/8e314e40971804663868359c89cda7f7cfc80b65))
+* **volume:** a stalled sync never hangs an agent start or the mount (CUA-4002) ([#7237](https://github.com/trycua/cua/issues/7237)) ([7f4a358](https://github.com/trycua/cua/commit/7f4a35873a00a101563394f54f8497d1288a3c8b))
+* **windows:** no firewall prompt for cua and cua-spacesd, and a real publisher name ([#6558](https://github.com/trycua/cua/issues/6558)) ([0d196ad](https://github.com/trycua/cua/commit/0d196ad7669848951b7f5fa336af01e3f571d1f8))
+
+
+### Performance Improvements
+
+* **cua-ci:** build cua-ci beside cua-sdk, not after it (CUA-3971) ([#7240](https://github.com/trycua/cua/issues/7240)) ([1d23545](https://github.com/trycua/cua/commit/1d23545a03689800046f5fd7ecf78c3d128dec61))
+* **cua:** split cua-daemon into cua-daemon-core and the server (CUA-3971) ([#7214](https://github.com/trycua/cua/issues/7214)) ([9058fbe](https://github.com/trycua/cua/commit/9058fbe9f873c5ccc038a8350472045869275895))
+
+## [0.18.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.18.1...cua-spacesd-v0.18.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **cua-driver:** declare libxkbcommon ourselves so no linker adds a 1.0 requirement ([#9139](https://github.com/trycua/cua/issues/9139)) ([ec1f848](https://github.com/trycua/cua/commit/ec1f848c85207e44ccca271a2d4394b29e54a7be))
+
+## [0.18.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.18.0...cua-spacesd-v0.18.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **relay:** retry Spaces API connect errors, keep warm connections (CUA-4952) ([#9050](https://github.com/trycua/cua/issues/9050)) ([0775213](https://github.com/trycua/cua/commit/0775213ef22aa0d6bed3d01e5bbaeaa814cf1239))
+
+## [0.18.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.17.7...cua-spacesd-v0.18.0) (2026-11-26)
+
+
+### Features
+
+* **cua-driver:** hide a cursor's session label with set_agent_cursor_badge ([#8680](https://github.com/trycua/cua/issues/8680)) ([e71e5c3](https://github.com/trycua/cua/commit/e71e5c39847bc23a2c92fddb3f4bb8ae997007d0))
+
+## [0.17.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.17.6...cua-spacesd-v0.17.7) (2026-11-24)
+
+
+### Bug Fixes
+
+* **cua-driver:** report why a Windows key press stalled, and what the doctor's form read ([#8627](https://github.com/trycua/cua/issues/8627)) ([3151ed0](https://github.com/trycua/cua/commit/3151ed03b798aa88bf22cf5b8e578be6a6352f69))
+
+## [0.17.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.17.5...cua-spacesd-v0.17.6) (2026-11-23)
+
+
+### Bug Fixes
+
+* **relay:** refresh the service token in the background; no lock across network calls (CUA-4415) ([#8614](https://github.com/trycua/cua/issues/8614)) ([5f2a04f](https://github.com/trycua/cua/commit/5f2a04f66a60fe5c7021afc555d138619fabd584))
+
+## [0.17.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.17.4...cua-spacesd-v0.17.5) (2026-11-23)
+
+
+### Bug Fixes
+
+* **relay:** move state persistence off the request path (CUA-4413) ([#8608](https://github.com/trycua/cua/issues/8608)) ([6f47336](https://github.com/trycua/cua/commit/6f4733653c70e54d1e31b7dc5217c7578dcd4dc8))
+
 ## [0.17.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.17.3...cua-spacesd-v0.17.4) (2026-11-21)
 
 

@@ -149,13 +149,10 @@ pub(crate) fn driver_daemon_direct_capture_evidence_store() -> Option<DirectCapt
 /// Listing content alone does not make macOS ask for its direct-capture
 /// consent (measured on macOS 26.5), so the probe also takes one tiny frame:
 /// the consent then appears during this explicit grant, not over the user's
-/// window during later background work (CUA-1792).
+/// window during later background work (CUA-1792). The probe wakes a display
+/// that is off before it lists content, since an off display is not listed.
 fn screen_recording_capturable() -> bool {
-    use screencapturekit::prelude::SCShareableContent;
-    let listed = SCShareableContent::get()
-        .map(|c| !c.displays().is_empty())
-        .unwrap_or(false);
-    listed && crate::capture::capture_probe_frame()
+    crate::capture::capture_probe_frame()
 }
 
 const DIRECT_CAPTURE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -281,16 +278,6 @@ fn responsible_pid() -> Option<libc::pid_t> {
     (pid > 0).then_some(pid)
 }
 
-fn executable_for_pid(pid: libc::pid_t) -> Option<String> {
-    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if len <= 0 {
-        return None;
-    }
-    buffer.truncate(len as usize);
-    String::from_utf8(buffer).ok()
-}
-
 /// Whose TCC grants this process uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TccIdentity {
@@ -360,7 +347,7 @@ fn permission_source(
     let exe = current_executable();
     let disclaimed = std::env::var_os(cua_driver_core::RESPONSIBILITY_DISCLAIMED_ENV).is_some();
     let responsible = responsible_pid();
-    let responsible_executable = responsible.and_then(executable_for_pid);
+    let responsible_executable = responsible.and_then(crate::windows::executable_for_pid);
     let responsible_bundle_id = responsible
         .and_then(|pid| super::health_report::application_bundle_identifier_for_pid(pid as u32));
     // Embedded mode: the driver is a child in a host app's responsibility
@@ -933,7 +920,7 @@ mod tests {
     fn the_kernel_reports_this_process_and_its_executable() {
         let pid = unsafe { libc::getpid() };
         assert!(responsible_pid().is_some());
-        let exe = executable_for_pid(pid).expect("own executable");
+        let exe = crate::windows::executable_for_pid(pid).expect("own executable");
         assert_eq!(
             std::fs::canonicalize(exe).unwrap(),
             std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap()

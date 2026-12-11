@@ -72,6 +72,18 @@ pub fn key_forwarder_for_pid(pid: i32) -> Option<KeyForwarder> {
 
 /// Press and release a single key, delivered to `pid` without stealing focus.
 pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
+    press_key_while(pid, key, modifiers, || true).map(|_| ())
+}
+
+/// [`press_key`], with `may_send` checked once the key code is resolved and
+/// key-down is built and prepared for posting, immediately before it goes out. `Ok(false)` when it refused and nothing was
+/// sent; once key-down is out, key-up always follows.
+pub fn press_key_while(
+    pid: i32,
+    key: &str,
+    modifiers: &[&str],
+    may_send: impl FnOnce() -> bool,
+) -> anyhow::Result<bool> {
     // Handle "+" / "plus" → Shift+= (US keyboard layout).
     let (key_code, flags) = if key == "+" || key.to_lowercase() == "plus" {
         (
@@ -86,10 +98,18 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> 
     };
 
     let [down, up] = pid_key_press(key_code, flags);
-    post_key(pid, down.0, down.1, down.2)?;
+    let (down, up) = (
+        key_event(down.0, down.1, down.2)?,
+        key_event(up.0, up.1, up.2)?,
+    );
+    let submit_down = prepare_keyboard_event(pid, &down);
+    if !may_send() {
+        return Ok(false);
+    }
+    submit_down();
     key_gap_sleep();
-    post_key(pid, up.0, up.1, up.2)?;
-    Ok(())
+    post_keyboard_event(pid, &up);
+    Ok(true)
 }
 
 /// The virtual key a control character in typed text stands for.
@@ -184,19 +204,7 @@ pub fn plan_chunks(text: &str) -> Vec<TypingChunk<'_>> {
 /// [`TypingChunk`] instead of per character, with no inter-character sleep.
 /// A 100-character string costs about 7 pairs rather than 100.
 pub fn type_text_batched(pid: i32, text: &str) -> anyhow::Result<()> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
-    for chunk in plan_chunks(text) {
-        let (down, up) = match chunk {
-            TypingChunk::Text(run) => key_events(&source, 0, Some(run))?,
-            TypingChunk::Control(ch) => char_key_events(&source, ch)?,
-        };
-        post_keyboard_event(pid, &down);
-        key_gap_sleep();
-        post_keyboard_event(pid, &up);
-        key_gap_sleep();
-    }
-    Ok(())
+    type_text_while(pid, text, 0, || true).map(drop)
 }
 
 /// The down and up events of a background PID-routed key press, with their
@@ -235,26 +243,61 @@ pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
 /// for no pacing gets the fast path; any positive delay keeps one event pair
 /// per character so debounce-sensitive fields see each key.
 pub fn type_text_with_delay(pid: i32, text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
-    if inter_char_delay_ms == 0 {
-        return type_text_batched(pid, text);
-    }
+    type_text_while(pid, text, inter_char_delay_ms, || true).map(drop)
+}
+
+/// [`type_text_with_delay`] that asks `may_send` before every key press (each
+/// batched chunk, or each paced character), once its key-down is built and
+/// prepared for posting, and stops at the first `false`.
+/// Returns how many characters were sent.
+pub fn type_text_while(
+    pid: i32,
+    text: &str,
+    inter_char_delay_ms: u64,
+    mut may_send: impl FnMut() -> bool,
+) -> anyhow::Result<usize> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let mut sent = 0;
+    if inter_char_delay_ms == 0 {
+        for chunk in plan_chunks(text) {
+            let (down, up, chars) = match chunk {
+                TypingChunk::Text(run) => {
+                    let (down, up) = key_events(&source, 0, Some(run))?;
+                    (down, up, run.chars().count())
+                }
+                TypingChunk::Control(ch) => {
+                    let (down, up) = char_key_events(&source, ch)?;
+                    (down, up, 1)
+                }
+            };
+            let submit_down = prepare_keyboard_event(pid, &down);
+            if !may_send() {
+                return Ok(sent);
+            }
+            submit_down();
+            key_gap_sleep();
+            post_keyboard_event(pid, &up);
+            key_gap_sleep();
+            sent += chars;
+        }
+        return Ok(sent);
+    }
 
     for ch in text.chars() {
         let (down, up) = char_key_events(&source, ch)?;
-        post_keyboard_event(pid, &down);
+        let submit_down = prepare_keyboard_event(pid, &down);
+        if !may_send() {
+            return Ok(sent);
+        }
+        submit_down();
         key_gap_sleep();
         post_keyboard_event(pid, &up);
-
         // Additional inter-character delay on top of the internal key gap.
-        if inter_char_delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms));
-        } else {
-            key_gap_sleep();
-        }
+        std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms));
+        sent += 1;
     }
-    Ok(())
+    Ok(sent)
 }
 
 /// Send a key combination (hotkey) to `pid`.
@@ -262,29 +305,20 @@ pub fn hotkey(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     press_key(pid, key, modifiers)
 }
 
-/// Send a key combination to `pid` WITHOUT the auth-message envelope.
+/// Press and release a key or chord to `pid` WITHOUT the auth-message envelope.
 ///
-/// Required for NSMenu key equivalents: with the envelope, SLEventPostToPid
-/// forks onto a direct-mach path that bypasses IOHIDPostEvent — NSMenu never
-/// sees those events. Without the envelope the path goes through IOHIDPostEvent
-/// so NSApplication.sendEvent: dispatches NSMenu key equivalents.
-pub fn hotkey_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
-    let key_code = target_key_code(pid, key, modifiers)?;
-    let flags = modifier_flags(modifiers);
-    post_key_no_auth(pid, key_code, true, flags)?;
-    key_gap_sleep();
-    post_key_no_auth(pid, key_code, false, flags)?;
-    Ok(())
-}
-
-/// Press and release a single key to `pid` WITHOUT the auth-message envelope.
-/// Works for single keys as well as combinations (same as hotkey_no_auth for single key).
+/// Without the envelope SLEventPostToPid goes through IOHIDPostEvent, so
+/// NSApplication.sendEvent: dispatches NSMenu key equivalents; with it the
+/// events take a direct-mach path that NSMenu never sees.
+///
+/// The events are PID-routed like the background path, so the key-up drops
+/// Command the same way: see [`pid_key_press`].
 pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     let key_code = target_key_code(pid, key, modifiers)?;
-    let flags = modifier_flags(modifiers);
-    post_key_no_auth(pid, key_code, true, flags)?;
+    let [down, up] = pid_key_press(key_code, modifier_flags(modifiers));
+    post_key_no_auth(pid, down.0, down.1, down.2)?;
     key_gap_sleep();
-    post_key_no_auth(pid, key_code, false, flags)?;
+    post_key_no_auth(pid, up.0, up.1, up.2)?;
     Ok(())
 }
 
@@ -782,14 +816,28 @@ fn physical_key_for_char(ch: char) -> Option<(u16, bool)> {
 /// Post a keyboard event to `pid` via SLEventPostToPid (with auth message for
 /// Chromium/Electron support) or fall back to CGEvent::post_to_pid.
 pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
+    prepare_keyboard_event(pid, event)();
+}
+
+/// [`post_keyboard_event`] split in two: the transport is prepared now, and
+/// the returned closure only submits, so a check made just before calling it
+/// is the last thing before the post.
+fn prepare_keyboard_event(pid: i32, event: &CGEvent) -> impl FnOnce() + '_ {
     let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
     // attachAuthMessage = true: required for Chromium keyboard on macOS 14+.
-    if !crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, true) {
-        event.post_to_pid(pid as libc::pid_t);
+    let post = crate::input::skylight::prepare_post_to_pid(pid as libc::pid_t, event_ptr, true);
+    move || match post {
+        Some(post) => unsafe { post(pid as libc::pid_t, event_ptr) },
+        None => event.post_to_pid(pid as libc::pid_t),
     }
 }
 
 fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
+    post_keyboard_event(pid, &key_event(key_code, key_down, flags)?);
+    Ok(())
+}
+
+fn key_event(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<CGEvent> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let event = CGEvent::new_keyboard_event(source, key_code, key_down)
@@ -798,8 +846,7 @@ fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> any
     // the event flags, including the empty case, so an unrelated Shift/Caps
     // state cannot leak into a targeted key press.
     event.set_flags(flags);
-    post_keyboard_event(pid, &event);
-    Ok(())
+    Ok(event)
 }
 
 fn post_key_no_auth(
@@ -836,6 +883,22 @@ fn modifier_flags(modifiers: &[&str]) -> CGEventFlags {
         }
     }
     flags
+}
+
+/// Whether pressing `key` with `modifiers` on a focused, closed AppKit popup
+/// button opens its menu: an arrow up or down, Space, Return or Enter with no
+/// modifier. Letters and digits type-select an item instead.
+pub fn opens_popup_menu(key: &str, modifiers: &[&str]) -> bool {
+    if !modifiers.is_empty() {
+        return false;
+    }
+    if key == " " {
+        return true;
+    }
+    matches!(
+        canonical_key_name(key).as_str(),
+        "up" | "down" | "space" | "return" | "enter"
+    )
 }
 
 /// A multi-character key name as `key_name_to_code` matches it: lower case
@@ -1208,6 +1271,26 @@ mod tests {
     use super::*;
     use core_graphics::event::CGEventType;
 
+    #[test]
+    fn arrows_space_and_return_open_a_popup_menu_letters_do_not() {
+        for key in [
+            "down",
+            "Up",
+            "space",
+            " ",
+            "return",
+            "enter",
+            "kp_enter",
+            "ArrowDown",
+        ] {
+            assert!(opens_popup_menu(key, &[]), "{key}");
+        }
+        for key in ["o", "O", "7", "tab", "escape", "left", "right"] {
+            assert!(!opens_popup_menu(key, &[]), "{key}");
+        }
+        assert!(!opens_popup_menu("down", &["shift"]));
+    }
+
     /// Every global-HID key primitive checks for a security prompt before
     /// its first event. Removing one of those checks fails here. Keys are
     /// named by keycode-free names ("return") so the layout is not consulted.
@@ -1425,6 +1508,10 @@ mod tests {
         );
     }
 
+    /// The foreground rung. A Mac Catalyst app repeats a key command while
+    /// UIKit believes its chord is held, so the base key goes up and then
+    /// every modifier in reverse order, and the last transition carries no
+    /// flags (#7758).
     #[test]
     fn bare_command_chord_orders_modifier_base_and_reverse_release() {
         let command = (55, CGEventFlags::CGEventFlagCommand);
@@ -1434,6 +1521,19 @@ mod tests {
                 (55, true, CGEventFlags::CGEventFlagCommand),
                 (9, true, CGEventFlags::CGEventFlagCommand),
                 (9, false, CGEventFlags::CGEventFlagCommand),
+                (55, false, CGEventFlags::CGEventFlagNull),
+            ]
+        );
+        let shift = (56, CGEventFlags::CGEventFlagShift);
+        let chord = modifier_flags(&["cmd", "shift"]);
+        assert_eq!(
+            bare_chord_transitions(33, &[command, shift]),
+            vec![
+                (55, true, CGEventFlags::CGEventFlagCommand),
+                (56, true, chord),
+                (33, true, chord),
+                (33, false, chord),
+                (56, false, CGEventFlags::CGEventFlagCommand),
                 (55, false, CGEventFlags::CGEventFlagNull),
             ]
         );

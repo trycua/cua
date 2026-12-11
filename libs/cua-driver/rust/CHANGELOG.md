@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.75.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.3...cua-driver-rs-v0.75.4) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cua-driver:** type_text types into a background Chrome as real key codes ([#9420](https://github.com/trycua/cua/issues/9420)) ([cbbea26](https://github.com/trycua/cua/commit/cbbea2640c39a22e45a6ecf6b732f9fb48b0b735))
+
 ## [0.75.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.2...cua-driver-rs-v0.75.3) (2026-12-11)
 
 

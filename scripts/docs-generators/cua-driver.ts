@@ -234,7 +234,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
       '',
       '`app.query(...)` returns an array of at most 50 matches across the app\'s queried windows, including',
       'addressable elements and matching display-only text rows. More matches throw a `CuaError` with',
-      '`code: "query_limit"` instead of returning a partial list. Narrow the selector with `role`, `name`',
+      '`code: "query_limit"` instead of returning a partial list. Narrow the selector with `role`, `name`,',
       'or `text`; scripts may catch the error and issue a narrower query.',
     ].join('\n'),
     tools: ['run_steps', 'run_script'],

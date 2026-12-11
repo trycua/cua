@@ -638,7 +638,7 @@ fn query_window(window_id: u64, buttons: usize, text_rows: usize) -> Value {
         })
         .collect();
     let markdown = (0..text_rows)
-        .map(|i| format!("- AXStaticText \"Match {i}\" = \"Value {i}\"\n"))
+        .map(|i| format!("- AXStaticText \"Match text {i}\" = \"Value {i}\"\n"))
         .collect::<String>();
     json!({
         "pid": 42, "window_id": window_id, "title": format!("Window {window_id}"),

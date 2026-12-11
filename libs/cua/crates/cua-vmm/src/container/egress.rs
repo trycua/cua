@@ -387,14 +387,6 @@ if [ "$pid" != 0 ]; then
   [ -n "$idx" ] && ip -o link | sed -n "s/^$idx: \([^:@]*\)[@:].*/veth=\1/p"
 fi
 command -v nft >/dev/null 2>&1 || echo nft=missing
-if nft add table bridge cua_probe_br 2>/dev/null; then nft delete table bridge cua_probe_br 2>/dev/null; echo bridgefam=ok; else echo bridgefam=missing; fi
-if nft -f - 2>/dev/null <<'EOT'
-add table inet cua_probe_fib
-add chain inet cua_probe_fib c
-add rule inet cua_probe_fib c fib daddr type local counter
-EOT
-then echo fib=ok; else echo fib=missing; fi
-nft delete table inet cua_probe_fib 2>/dev/null
 for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
   [ -r "$f" ] && sed -n 's/^nameserver[[:space:]]*\([0-9a-fA-F:.]*\).*/dns=\1/p' "$f"
 done
@@ -403,6 +395,51 @@ for h in host.docker.internal gateway.docker.internal host.lima.internal; do
   getent hosts "$h" 2>/dev/null | awk '{print "alias=" $1}'
 done
 "#;
+
+/// The engine-host script that reports what the host's nftables supports
+/// (`bridgefam=`, `fib=`), then `caps=done`. Each needs an nft round trip
+/// that adds and removes a table, about 80 ms together through the helper,
+/// and the answers cannot change while the engine runs, so [`EngineCaps`]
+/// keeps them instead of asking on every create, probe and delete.
+const CAPS_PROBE: &str = r#"if nft add table bridge cua_probe_br 2>/dev/null; then nft delete table bridge cua_probe_br 2>/dev/null; echo bridgefam=ok; else echo bridgefam=missing; fi
+if nft -f - 2>/dev/null <<'EOT'
+add table inet cua_probe_fib
+add chain inet cua_probe_fib c
+add rule inet cua_probe_fib c fib daddr type local counter
+EOT
+then echo fib=ok; else echo fib=missing; fi
+nft delete table inet cua_probe_fib 2>/dev/null
+echo caps=done
+"#;
+
+/// How long [`EngineCaps`] is trusted: a kernel's nftables families do not
+/// change under a running engine, but an engine can be replaced.
+const CAPS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What the engine host's nftables supports ([`CAPS_PROBE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EngineCaps {
+    /// The `bridge` family (rules on the bridge port).
+    pub bridge_family: bool,
+    /// `fib daddr type local` (rules for the host's own addresses).
+    pub fib: bool,
+}
+
+impl EngineCaps {
+    /// Parsed from [`CAPS_PROBE`]'s output; `None` unless it ran to the end.
+    pub(crate) fn parse(out: &str) -> Option<Self> {
+        out.lines().any(|l| l == "caps=done").then(|| Self {
+            bridge_family: !out.lines().any(|l| l == "bridgefam=missing"),
+            fib: !out.lines().any(|l| l == "fib=missing"),
+        })
+    }
+
+    /// When it cannot be told, the rules are written as before.
+    pub(crate) const UNKNOWN: Self = Self {
+        bridge_family: true,
+        fib: true,
+    };
+}
 
 /// Where on the engine host each container's `resolv.conf` is kept.
 const RESOLV_DIR: &str = "/var/lib/cua/resolv";
@@ -821,8 +858,7 @@ impl ContainerRuntime {
                  egress policies are enforced there",
             ));
         }
-        let bridge_family = field("bridgefam").as_deref() != Some("missing");
-        let fib = field("fib").as_deref() != Some("missing");
+        let EngineCaps { bridge_family, fib } = self.engine_caps().await;
         let host_addrs: Vec<std::net::IpAddr> = out
             .stdout
             .lines()
@@ -892,10 +928,28 @@ impl ContainerRuntime {
     /// Whether the engine host's kernel has the nftables `bridge` family
     /// (true when it cannot be told: the rules are then written as before).
     async fn engine_bridge_family(&self) -> bool {
-        let script = r#"if nft add table bridge cua_probe_br 2>/dev/null; then nft delete table bridge cua_probe_br 2>/dev/null; echo bridgefam=ok; else echo bridgefam=missing; fi"#;
-        match self.engine_sh(script, &[]).await {
-            Ok(o) => !o.stdout.contains("bridgefam=missing"),
-            Err(_) => true,
+        self.engine_caps().await.bridge_family
+    }
+
+    /// What the engine host's nftables supports: asked once per
+    /// [`CAPS_TTL`], not on every create (an answer that did not come back
+    /// whole is not kept).
+    pub(crate) async fn engine_caps(&self) -> EngineCaps {
+        let mut held = self.engine_caps.lock().await;
+        if let Some((at, caps)) = *held
+            && at.elapsed() < CAPS_TTL
+        {
+            return caps;
+        }
+        match self.engine_sh(CAPS_PROBE, &[]).await {
+            Ok(o) => match EngineCaps::parse(&o.stdout) {
+                Some(caps) => {
+                    *held = Some((std::time::Instant::now(), caps));
+                    caps
+                }
+                None => EngineCaps::UNKNOWN,
+            },
+            Err(_) => EngineCaps::UNKNOWN,
         }
     }
 
@@ -1394,6 +1448,48 @@ mod tests {
         assert!(r.allows_port(ip("10.0.0.2"), crate::egress::Proto::Udp, 53));
         assert!(!r.allows_port(ip("10.0.0.2"), crate::egress::Proto::Tcp, 22));
         assert!(r.rules.iter().any(|r| r.host_local && !r.accept));
+    }
+
+    /// The two nft capability checks cost about 80 ms through the helper and
+    /// were run on every create, probe and delete; they now live in their own
+    /// script, kept per engine, and the per-call probe no longer carries them.
+    #[test]
+    fn the_capability_checks_are_their_own_cached_script() {
+        for gone in ["bridgefam", "cua_probe_fib", "fib daddr"] {
+            assert!(
+                !PROBE.contains(gone),
+                "{gone} is still in the per-call probe"
+            );
+        }
+        assert!(
+            PROBE.contains("nft=missing"),
+            "nft being there is still told per call"
+        );
+        assert!(CAPS_PROBE.contains("bridgefam=ok") && CAPS_PROBE.contains("fib=ok"));
+        assert_eq!(
+            EngineCaps::parse("bridgefam=ok\nfib=ok\ncaps=done\n"),
+            Some(EngineCaps {
+                bridge_family: true,
+                fib: true
+            })
+        );
+        assert_eq!(
+            EngineCaps::parse("bridgefam=missing\nfib=ok\ncaps=done\n"),
+            Some(EngineCaps {
+                bridge_family: false,
+                fib: true
+            })
+        );
+        assert_eq!(
+            EngineCaps::parse("bridgefam=ok\nfib=missing\ncaps=done\n"),
+            Some(EngineCaps {
+                bridge_family: true,
+                fib: false
+            })
+        );
+        // An answer that did not run to the end is not kept (and not believed).
+        assert_eq!(EngineCaps::parse("bridgefam=missing\n"), None);
+        assert_eq!(EngineCaps::parse(""), None);
     }
 
     #[test]

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.0...cua-spacesd-v0.19.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-auth:** fall back to Windows DPAPI when Credential Manager refuses writes ([#9312](https://github.com/trycua/cua/issues/9312)) ([651eb0a](https://github.com/trycua/cua/commit/651eb0adfe3591d39092d8d32ace8aac2dfe90a3))
+
 ## [0.19.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.18.2...cua-spacesd-v0.19.0) (2026-12-02)
 
 

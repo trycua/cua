@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.36](https://github.com/trycua/cua/compare/bench-v0.4.35...bench-v0.4.36) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.75 ([#9402](https://github.com/trycua/cua/issues/9402)) ([8a75ec4](https://github.com/trycua/cua/commit/8a75ec446350adf620b0f8300476a89bf287d01c))
+* **gemini:** send x-goog-api-client header on direct Gemini requests ([#9310](https://github.com/trycua/cua/issues/9310)) ([a4053c2](https://github.com/trycua/cua/commit/a4053c2d723ea2a212c6c4dcefdbdc305f2bf315))
+
+## [0.4.35](https://github.com/trycua/cua/compare/bench-v0.4.34...bench-v0.4.35) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.74 ([#9295](https://github.com/trycua/cua/issues/9295)) ([3c3bae5](https://github.com/trycua/cua/commit/3c3bae5dfe3314f2dbf19ae8adfb63f538248718))
+
 ## [0.4.34](https://github.com/trycua/cua/compare/bench-v0.4.33...bench-v0.4.34) (2026-12-02)
 
 

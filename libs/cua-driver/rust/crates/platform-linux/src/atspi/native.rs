@@ -1401,9 +1401,37 @@ fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32, bool
     )
 }
 
-/// [`correlate_hyprland_frame`] for niri, which also keeps the single-root
-/// shortcut, but only while niri shows the process exactly one window: the
-/// requested one.
+/// A process's native windows as correlation clients (title, width, height,
+/// Chromium web app), and the position of the requested window among them.
+type OwnedClients = (Vec<(String, u32, u32, bool)>, usize);
+
+/// Sway's windows of `pid` as correlation clients, and where container `id`
+/// sits among them. `None` when Sway lists no such container for the process,
+/// as for an X11 window id.
+fn sway_clients(
+    windows: &[crate::wayland::sway_ipc::Window],
+    pid: u32,
+    id: u64,
+) -> Option<OwnedClients> {
+    let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
+    let target = owned.iter().position(|window| window.id == id)?;
+    let owned = owned
+        .iter()
+        .map(|window| {
+            (
+                window.title.clone(),
+                window.width,
+                window.height,
+                is_chromium_web_app_id(&window.app_id),
+            )
+        })
+        .collect();
+    Some((owned, target))
+}
+
+/// [`correlate_hyprland_frame`] for niri and Sway, which also keeps the
+/// single-root shortcut, but only while the compositor shows the process
+/// exactly one window: the requested one.
 fn correlate_niri_frame(
     frames: &[HyprlandFrame],
     clients: &[FrameClient<'_>],
@@ -1652,6 +1680,57 @@ mod hyprland_frame_tests {
     }
 
     #[test]
+    fn sway_binds_only_the_requested_containers_root() {
+        // Measured on headless Sway 1.12 with Chrome 157: beside the
+        // BrowserRootView titled as Sway names the container, Chrome exports
+        // an untitled RootView popup, and its root is larger than the
+        // container, so the title is what correlates.
+        let window = |id, pid, title: &str| crate::wayland::sway_ipc::Window {
+            id,
+            pid,
+            title: title.into(),
+            app_id: "google-chrome".into(),
+            x: 0,
+            y: 0,
+            width: 1600,
+            height: 1000,
+            content_x: 2,
+            content_y: 2,
+            focused: false,
+            visible: true,
+            fullscreen: false,
+        };
+        let windows = [
+            window(5, 42, "Page - Google Chrome"),
+            window(6, 43, "Page - Google Chrome"),
+            window(9, 42, "Other - Google Chrome"),
+        ];
+        // Another process's container, or an X11 window id, keeps its route.
+        assert_eq!(sway_clients(&windows, 42, 6), None);
+        assert_eq!(sway_clients(&windows, 42, 0x1a0_0003), None);
+        let mut root = frame("Page - Google Chrome");
+        root.size = Some((1616, 1016));
+        let popup = HyprlandFrame {
+            ordinal: 8,
+            title: String::new(),
+            browser_root: false,
+            size: None,
+        };
+        let frames = [root, popup];
+        let correlate = |id| {
+            let (owned, target) = sway_clients(&windows, 42, id)?;
+            let clients = owned
+                .iter()
+                .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
+                .collect::<Vec<_>>();
+            correlate_niri_frame(&frames, &clients, target, frames.len())
+        };
+        assert_eq!(correlate(5), Some(7));
+        // No exported root carries the other container's title.
+        assert_eq!(correlate(9), None);
+    }
+
+    #[test]
     fn preserves_exact_non_chromium_matching() {
         let mut candidate = frame("Editor");
         candidate.browser_root = false;
@@ -1681,8 +1760,19 @@ async fn resolve_window_frame(
     // Before the single-root shortcut: niri may list a window whose root is
     // not exported yet, and the one root then belongs to another window.
     let niri = !hyprland && crate::wayland::is_wayland() && crate::wayland::niri::is_session();
-    if hyprland || niri {
-        let (owned, target): (Vec<(String, u32, u32, bool)>, usize) = if hyprland {
+    // Sway names a native window by its container id. An id Sway does not
+    // list for this pid keeps the routes below.
+    let sway = if hyprland || niri || !crate::wayland::is_wayland() {
+        None
+    } else {
+        crate::wayland::sway_ipc::list_windows()
+            .and_then(|windows| sway_clients(&windows, pid, xid))
+    };
+    let on_sway = sway.is_some();
+    if hyprland || niri || on_sway {
+        let (owned, target): OwnedClients = if let Some(sway) = sway {
+            sway
+        } else if hyprland {
             let windows = crate::wayland::hyprland::list_windows().ok()?;
             let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
             let target = owned.iter().position(|window| window.address == xid)?;
@@ -1757,7 +1847,7 @@ async fn resolve_window_frame(
             .iter()
             .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
             .collect::<Vec<_>>();
-        return if niri {
+        return if niri || on_sway {
             correlate_niri_frame(&frames, &clients, target, seeds.len())
         } else {
             correlate_hyprland_frame(&frames, &clients, target)
@@ -3469,21 +3559,35 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let bounds_deadline = deadline
             .max(tokio::time::Instant::now() + (timeout / 2).min(Duration::from_millis(1500)));
         let bounds_backstop = bounds_deadline + Duration::from_millis(500);
-        let (bounds, bounds_complete, bounds_suppressed) = match before_snapshot_deadline(
-            bounds_backstop,
-            OP_DEADLINE.scope(
-                bounds_deadline,
-                element_bounds_for_visited(&visited, pid, xid, scoped_frame),
-            ),
-        )
-        .await
-        {
-            Ok((bounds, complete, suppressed)) => (bounds, complete, suppressed),
-            Err(_) => {
-                dlog!("element bounds timed out for pid {pid}");
-                (Vec::new(), false, None)
+        let (bounds, display_bounds, bounds_complete, bounds_suppressed) =
+            match before_snapshot_deadline(
+                bounds_backstop,
+                OP_DEADLINE.scope(
+                    bounds_deadline,
+                    element_and_display_bounds(&visited, pid, xid, scoped_frame, true),
+                ),
+            )
+            .await
+            {
+                Ok((bounds, display, complete, suppressed)) => {
+                    (bounds, display, complete, suppressed)
+                }
+                Err(_) => {
+                    dlog!("element bounds timed out for pid {pid}");
+                    (Vec::new(), Vec::new(), false, None)
+                }
+            };
+        let mut observations = observations;
+        for (ordinal, x, y, w, h) in display_bounds {
+            if let Some(row) = observations.get_mut(ordinal) {
+                row.frame = Some(cua_driver_contract::ElementFrame {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    w: f64::from(w),
+                    h: f64::from(h),
+                });
             }
-        };
+        }
         dlog!(
             "snapshot phases pid {pid}: walk_ms={} bounds_ms={} visited={} bounds={} complete={}",
             walk_elapsed.as_millis(),
@@ -4239,6 +4343,70 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
     )
     .ok()
     .flatten()
+}
+
+/// Text of the tooltips `pid` currently shows, read from its AT-SPI
+/// top-levels of role `tool tip` (GTK, Qt and LibreOffice publish the tooltip
+/// window there while it is mapped). Reads only the name of the tooltip and of
+/// its first labelled descendants. A GTK2/gail application is skipped: a
+/// gail tooltip-role object answers `name` with a `g_message` (the "GIMP
+/// Message" dialog, see the walk's tooltip rule), so its tooltips are read
+/// from pixels instead. Bounded by [`INPUT_QUERY_BUDGET`]; empty on any miss.
+pub fn tooltip_texts(pid: u32) -> Vec<String> {
+    bounded_for(
+        INPUT_QUERY_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let Some(app) = app_for_pid(conn, pid).await? else {
+                return Ok(Vec::new());
+            };
+            if toolkit_of(&app)
+                .await
+                .is_some_and(|toolkit| toolkit.eq_ignore_ascii_case("gail"))
+            {
+                return Ok(Vec::new());
+            }
+            let zconn = conn.connection();
+            let root = RawObjectRef {
+                name: app.inner().destination().to_string(),
+                path: app.inner().path().to_string(),
+            };
+            let mut texts = Vec::new();
+            for top in raw_children(zconn, &root).await.unwrap_or_default() {
+                let Some(Ok(acc)) = call(accessible_for(conn, &top)).await else {
+                    continue;
+                };
+                let Some(Ok(role)) = call(acc.get_role_name()).await else {
+                    continue;
+                };
+                if !is_tooltip_role(&role) {
+                    continue;
+                }
+                let mut text = call(acc.name())
+                    .await
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    for child in raw_children(zconn, &top).await.unwrap_or_default() {
+                        if let Some(Ok(label)) = call(accessible_for(conn, &child)).await {
+                            if let Some(Ok(name)) = call(label.name()).await {
+                                if !name.trim().is_empty() {
+                                    text = name;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !text.trim().is_empty() {
+                    texts.push(text.trim().to_owned());
+                }
+            }
+            Ok(texts)
+        },
+        || Ok(Vec::new()),
+    )
+    .unwrap_or_default()
 }
 
 /// Find the window XID for a PID by listing its X11 windows.
@@ -8642,6 +8810,29 @@ async fn element_bounds_for_visited(
     xid: u64,
     scoped_frame: Option<usize>,
 ) -> (Vec<(usize, i32, i32, u32, u32)>, bool, Option<String>) {
+    let (bounds, _display, complete, suppressed) =
+        element_and_display_bounds(visited, pid, xid, scoped_frame, false).await;
+    (bounds, complete, suppressed)
+}
+
+/// Screen extents of the display-only rows (`WindowObservation`s) are what a
+/// text-only model needs to aim a hover at a label or a hot zone that has no
+/// index. They are measured in the same pass and with the same projection as
+/// the indexed elements, keyed by the display row's ordinal.
+type DisplayBounds = Vec<(usize, i32, i32, u32, u32)>;
+
+async fn element_and_display_bounds(
+    visited: &[Visited<'_>],
+    pid: u32,
+    xid: u64,
+    scoped_frame: Option<usize>,
+    include_display: bool,
+) -> (
+    Vec<(usize, i32, i32, u32, u32)>,
+    DisplayBounds,
+    bool,
+    Option<String>,
+) {
     // Query WINDOW-relative extents and add a deterministic screen offset
     // (X11 window origin + GTK4 CSD inset). This fixes GTK4 — whose
     // CoordType::Screen reports every element at (0,0) — by using the
@@ -8671,6 +8862,7 @@ async fn element_bounds_for_visited(
     {
         return (
             Vec::new(),
+            Vec::new(),
             true,
             Some("the compositor window origin could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
         );
@@ -8682,12 +8874,14 @@ async fn element_bounds_for_visited(
     {
         return (
             Vec::new(),
+            Vec::new(),
             true,
             Some("the compositor window origin could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
         );
     }
     if !window_scope_proven_async(pid, xid, scoped_frame).await {
         return (
+            Vec::new(),
             Vec::new(),
             true,
             Some("the window scope could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
@@ -8804,6 +8998,7 @@ async fn element_bounds_for_visited(
             );
             return (
                 Vec::new(),
+                Vec::new(),
                 true,
                 Some(
                     "the toolkit frame includes client-side decoration margins and does not match niri's window size, so shifted element frames were not published. Use element_token clicks; to get frames, set niri's prefer-no-csd window rule for this app and re-read.".into(),
@@ -8829,7 +9024,17 @@ async fn element_bounds_for_visited(
         dlog!("element bounds: SCREEN coords + X11 frame rebase ({ox},{oy})");
     }
 
-    let action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
+    let mut action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
+    let action_count = action_nodes.len();
+    if include_display {
+        // The rows `render` shows without an index, in the same order.
+        action_nodes.extend(visited.iter().filter(|v| {
+            scoped_frame.is_none_or(|frame| frame == v.frame_ordinal)
+                && !is_indexable(v)
+                && !v.name.is_empty()
+                && v.showing
+        }));
+    }
     // Hard wall-clock budget for the whole collection: on pathological
     // trees individual D-Bus calls each burn up to CALL_TIMEOUT (geany's
     // unrealized nodes did exactly that). Return whatever was collected
@@ -8878,14 +9083,15 @@ async fn element_bounds_for_visited(
             collected.len()
         );
     }
-    (
-        collected
-            .into_iter()
-            .map(|(idx, (x, y, w, h))| (idx, x, y, w, h))
-            .collect(),
-        complete,
-        None,
-    )
+    let (mut actions, mut display) = (Vec::new(), Vec::new());
+    for (idx, (x, y, w, h)) in collected {
+        if idx < action_count {
+            actions.push((idx, x, y, w, h));
+        } else {
+            display.push((idx - action_count, x, y, w, h));
+        }
+    }
+    (actions, display, complete, None)
 }
 
 #[cfg(test)]

@@ -606,24 +606,56 @@ the z-stack, macOS's "switch to Space with windows for app" follow is
 suppressed, and the user's front window keeps key status, so their
 typing keeps landing there.
 
-### Menus opened in the background keep the user's keyboard
+### Menus are not opened in a covered background window
 
-A popup button, a `<select>`, or a context menu opened in a background
-app takes key focus from the user's front window for as long as the menu
-is open (AppKit's menu tracking steals it). While a background action
-runs, Cua Driver watches for that and hands key focus straight back, so
-the user's window never loses it. The menu stays open and its items are
-chosen with `click` on the `AXMenuItem` (or in one call with
-`set_value` on the popup). Keyboard navigation of such a menu with
-`press_key` is not the route; pick the item by element.
+Opening a menu in a background app (a popup button, a `<select>`, a
+context menu) brings the app's window above the user's window as the menu
+appears, and no client can stop that. Cua Driver can put the user's window
+back, but only a frame or two later, so the user still sees the window
+jump. In the background, Cua Driver therefore never opens a menu in a
+window that another app's window covers:
 
-Opening a menu also brings the app's window above the user's window for a
-moment, and no client can stop that. So in the background, a `click` on a
-web `<select>` in Chrome or an Electron app is refused before anything is
-sent (`select_menu_would_raise_window`): choose the option with
-`set_value` on the same element, which types the option's text into the
-closed control and never opens the menu. Native popups and context menus
-still open and flash the window briefly.
+- A web `<select>` in Chrome or an Electron app: `set_value` types the
+  option's text into the closed control and the menu never opens. A
+  `click` on it is refused (`select_menu_would_raise_window`).
+- A native popup button (`AXPopUpButton`): AppKit lists its items only
+  while the menu is open. `set_value` chooses the item by typing its title
+  into the closed popup (AppKit type-select) when the app takes it, and
+  reads the popup back (`popup_route: "type_select"`). AppKit applies
+  type-select only in an app it counts as active, which a background app
+  usually is not, so for the length of the typing the driver makes it
+  count itself active with AppKit's own activation event, sent to that app
+  alone: the user's app stays frontmost and keeps the keyboard, and no
+  window moves. When the app still does not take it (or showing it active
+  would put one of its panels on screen), `set_value` is refused with
+  `background_unavailable`, reason `popup_menu_would_raise_window`, and
+  nothing changes; `type_select` says why and the refusal gives the
+  current value. `click` and `right_click` on the popup, and `press_key`
+  of up, down, space or return on it, would open the menu and are refused
+  the same way.
+- A menu button (a SwiftUI `Menu`, `AXMenuButton`): it has no `set_value`
+  route, since its items exist only in the open menu, so `click` presses
+  it and the menu opens. The window rises over the user's for a frame
+  before Cua Driver puts it back, which must not interrupt the user. So
+  the press first waits until the user has not pressed a key or mouse
+  button for 3 s and has not moved the pointer for 0.5 s (a held button
+  counts as busy), reads that state once more 150 ms later, right before
+  pressing, and waits at most 8 s. If they are still busy then, nothing
+  is sent and the call returns
+  `user_busy`, which is temporary: retry the same action in a few
+  seconds. This is macOS only; Windows and Linux background actions do
+  not raise windows.
+- A context menu (an element that lists `show_menu`): `right_click`, or
+  `click` with `button:"right"`, is refused with `background_unavailable`,
+  reason `context_menu_would_raise_window`. Run the same command from the
+  menu bar with `invoke_menu`, or with its keyboard shortcut.
+
+If the user agrees to the window coming forward, call `bring_to_front`
+for it first; the menu then opens normally. A menu that is already open,
+or a window that already sits above every other app's window, is used as
+before. If an app still raises its window or activates itself during
+`set_value`, Cua Driver puts the user's window back and the result says so
+in `user_disturbance`.
 
 ### Apps that activate themselves
 
@@ -910,8 +942,11 @@ the refusal says the menu may still be open, press `escape` on the window
 before other input.
 
 A `get_window_state` read lists only the menu bar's titles and says
-`menus collapsed`; pass `query` to find an item in any menu, or run it with
-`invoke_menu`. A missed path segment lists the items at that level.
+`menus collapsed`, with or without `query` or `full_output`. It never reads the
+items of a closed menu: macOS builds them by running the app's own menu code,
+which can freeze the app (Chrome's Share submenu waits on a system service).
+The items of a menu that is already open are listed. Run an item with
+`invoke_menu`; a missed path segment lists the items at that level.
 
 ```bash
 cua-driver invoke_menu \

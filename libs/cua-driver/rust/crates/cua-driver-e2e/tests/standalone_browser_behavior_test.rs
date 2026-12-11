@@ -169,6 +169,48 @@ fn standalone_canvas_html() -> String {
     )
 }
 
+/// Three columns over the lower 60% of the viewport, every other control
+/// hidden: an open list box of search results, an open date-picker dialog
+/// whose day is a grid cell button, and a link in a plain list. Each one
+/// publishes what it did; choosing a result or a day closes its popup.
+#[cfg(target_os = "macos")]
+fn standalone_web_popup_html() -> String {
+    standalone_fixture_html().replace(
+        "</body>",
+        r#"<style>
+  body > *:not(script):not(style) { visibility: hidden !important; }
+  .popup-column { visibility: visible !important; position: fixed; top: 40%; bottom: 0;
+                  width: 33vw; margin: 0; padding: 0; list-style: none; }
+  .popup-fill { display: block; width: 100%; height: 100%; margin: 0; border: 0; }
+</style>
+<div id="popup-results" class="popup-column" style="left:0" role="listbox"
+     aria-label="Search results">
+  <div id="popup-result-two" class="popup-fill" role="option" aria-selected="false"
+       onclick="document.getElementById('popup-results').hidden = true;
+                document.getElementById('popup-listbox-state').textContent = 'listbox=result-two'">
+    Result two
+  </div>
+</div>
+<div id="popup-calendar" class="popup-column" style="left:33vw" role="dialog"
+     aria-label="Choose date">
+  <table role="grid" class="popup-fill"><tr role="row"><td role="gridcell">
+    <button class="popup-fill"
+            onclick="document.getElementById('popup-calendar').hidden = true;
+                     document.getElementById('popup-date-state').textContent = 'date=15'">15</button>
+  </td></tr></table>
+</div>
+<ul class="popup-column" style="left:66vw">
+  <li class="popup-fill"><a class="popup-fill" href="/fixture?plain=1"
+     onclick="event.preventDefault();
+              document.getElementById('popup-plain-state').textContent = 'plain=clicked'">Plain link</a></li>
+</ul>
+<span id="popup-listbox-state" data-cua-id="popup-listbox-state">listbox=open</span>
+<span id="popup-date-state" data-cua-id="popup-date-state">date=open</span>
+<span id="popup-plain-state" data-cua-id="popup-plain-state">plain=idle</span>
+</body>"#,
+    )
+}
+
 fn standalone_reduced_motion_html() -> String {
     standalone_fixture_html().replace(
         "</body>",
@@ -291,6 +333,41 @@ fn standalone_browser_permission_prompt_html() -> String {
     )
 }
 
+/// A single-line input inside a form. Only a real Enter submits it: the
+/// handler records the submitted value, and the keydown mirror records
+/// whether the Enter was trusted. A newline typed as text cannot do either.
+fn standalone_submit_form_html() -> String {
+    standalone_fixture_html().replace(
+        "</body>",
+        r#"<form id="standalone-submit-form" data-cua-id="standalone-submit-form">
+  <input type="text" id="standalone-submit-input" data-cua-id="standalone-submit-input"
+         aria-label="standalone-submit-input" autocomplete="off" />
+  <button type="submit">Submit standalone form</button>
+  <span id="standalone-submit-status" data-cua-id="standalone-submit-status">submits=0</span>
+  <span id="standalone-submit-enter" data-cua-id="standalone-submit-enter">enter=none</span>
+</form>
+<script>
+  (() => {
+    let submits = 0;
+    const input = document.getElementById('standalone-submit-input');
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        document.getElementById('standalone-submit-enter').textContent =
+          `enter=${e.isTrusted ? 'trusted' : 'untrusted'}`;
+      }
+    });
+    document.getElementById('standalone-submit-form').addEventListener('submit', e => {
+      e.preventDefault();
+      submits += 1;
+      document.getElementById('standalone-submit-status').textContent =
+        `submits=${submits}:${input.value}`;
+    });
+  })();
+</script>
+</body>"#,
+    )
+}
+
 fn standalone_semantic_fixture_html() -> String {
     let hidden = (0..320)
         .map(|index| {
@@ -365,7 +442,7 @@ struct BrowserSpec {
     executable: PathBuf,
 }
 
-const SUPPORTED_BROWSER_PRODUCTS: &[&str] = &["chrome", "chromium", "edge"];
+const SUPPORTED_BROWSER_PRODUCTS: &[&str] = &["chrome", "chromium", "edge", "brave"];
 
 fn parse_browser_products(raw: &str) -> Result<Vec<String>, String> {
     let mut products = Vec::new();
@@ -421,6 +498,7 @@ fn browser_product_selection_is_ordered_and_strict() {
     assert!(parse_browser_products("").is_err());
     assert!(parse_browser_products("chrome,chrome").is_err());
     assert!(parse_browser_products("firefox").is_err());
+    assert_eq!(parse_browser_products("brave").unwrap(), ["brave"]);
 
     let deduped = dedupe_browser_products(vec![
         BrowserSpec {
@@ -521,6 +599,14 @@ fn browser_specs() -> Vec<BrowserSpec> {
                     "edge",
                     home.join("Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
                 ),
+                (
+                    "brave",
+                    PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+                ),
+                (
+                    "brave",
+                    home.join("Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+                ),
             ]
             .into_iter()
             .filter(|(_, executable)| executable.is_file())
@@ -540,6 +626,8 @@ fn browser_specs() -> Vec<BrowserSpec> {
             ("chromium", PathBuf::from("/usr/bin/chromium-browser")),
             ("edge", PathBuf::from("/usr/bin/microsoft-edge")),
             ("edge", PathBuf::from("/usr/bin/microsoft-edge-stable")),
+            ("brave", PathBuf::from("/usr/bin/brave-browser")),
+            ("brave", PathBuf::from("/usr/bin/brave-browser-stable")),
         ];
         if let Some(path) = std::env::var_os("PATH") {
             for (name, executable_name) in [
@@ -548,6 +636,8 @@ fn browser_specs() -> Vec<BrowserSpec> {
                 ("chromium", "chromium-browser"),
                 ("edge", "microsoft-edge"),
                 ("edge", "microsoft-edge-stable"),
+                ("brave", "brave-browser"),
+                ("brave", "brave-browser-stable"),
             ] {
                 if let Some(executable) = std::env::split_paths(&path)
                     .map(|directory| directory.join(executable_name))
@@ -619,6 +709,18 @@ fn browser_specs() -> Vec<BrowserSpec> {
                 (
                     "edge",
                     program_files.join(r"Microsoft\Edge\Application\msedge.exe"),
+                ),
+                (
+                    "brave",
+                    program_files.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                ),
+                (
+                    "brave",
+                    program_files_x86.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                ),
+                (
+                    "brave",
+                    local_app_data.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
                 ),
             ]
             .into_iter()
@@ -1220,6 +1322,7 @@ fn browser_app_name_matches(spec: &BrowserSpec, app_name: &str) -> bool {
         "chrome" => app_name.contains("chrome"),
         "chromium" => app_name.contains("chromium"),
         "edge" => app_name.contains("edge"),
+        "brave" => app_name.contains("brave"),
         _ => false,
     }
 }
@@ -2885,6 +2988,106 @@ fn run_background_canvas_pixel_click(spec: &BrowserSpec) {
             // viewport), where an accessibility press would land.
             click_at(fixture, 1, 0.25, 0.6);
             click_at(fixture, 2, 0.75, 0.9);
+            Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+        })
+    });
+}
+
+/// #7696: a background pixel click on an item of an open web popup (a list
+/// box result, a date picker's day) presses that item through accessibility:
+/// a routed pointer click closes such popups without choosing. A link in a
+/// plain list is not a popup item and keeps the pixel click (#5484).
+#[cfg(target_os = "macos")]
+fn run_background_web_popup_pixel_click(spec: &BrowserSpec) {
+    let scenario = format!(
+        "macos-{}-standalone-background-web-popup-pixel-click",
+        spec.name
+    );
+    let case = CaseSpec::delivered(
+        scenario.clone(),
+        spec.name.clone(),
+        "standalone-chromium",
+        "background_web_popup_pixel_click",
+        Targeting::Px,
+        Delivery::Background,
+        Scope::Window,
+        DriverRoute::MacosAxAction,
+        vec![
+            OracleKind::FixtureState,
+            OracleKind::Focus,
+            OracleKind::ZOrder,
+            OracleKind::NoLeakedInput,
+        ],
+    );
+    execute_case(case, |evidence| {
+        let mut fixture = launch_browser_with_html(spec, &scenario, standalone_web_popup_html());
+        *evidence = recording_evidence(fixture.driver.recording_dir());
+        wait_for_text(&fixture.server, "popup-listbox-state", "listbox=open");
+        // Chrome builds the page's accessibility tree on the first reads.
+        web_element_token(&mut fixture, "Result two");
+        let session = format!("standalone-web-popup-click-{}", fixture.pid);
+        run_with_background_oracles(&mut fixture, |fixture| {
+            let click_at = |fixture: &mut BrowserFixture, fx: f64, fy: f64| {
+                let state = fixture.driver.call(
+                    "get_window_state",
+                    serde_json::json!({
+                        "pid": fixture.pid as i64,
+                        "window_id": fixture.window_id,
+                        "session": session,
+                    }),
+                );
+                assert!(!state.is_error(), "window capture: {}", state.raw);
+                let shot = state.structured();
+                let number = |key: &str| {
+                    shot[key]
+                        .as_f64()
+                        .unwrap_or_else(|| panic!("window capture has no {key}: {}", state.raw))
+                };
+                let click = fixture.driver.call(
+                    "click",
+                    serde_json::json!({
+                        "session": session,
+                        "pid": fixture.pid as i64,
+                        "window_id": fixture.window_id,
+                        "x": (number("screenshot_width") * fx).round(),
+                        "y": (number("screenshot_height") * fy).round(),
+                        "capture_id": shot["capture_id"].as_str().expect("capture_id"),
+                        "delivery_mode": "background",
+                    }),
+                );
+                assert!(!click.is_error(), "popup click: {}", click.raw);
+                click
+            };
+
+            let result = click_at(fixture, 1.0 / 6.0, 0.75);
+            assert_eq!(
+                result.action_route(),
+                Some("accessibility"),
+                "{}",
+                result.raw
+            );
+            assert_ne!(
+                result.action_effect(),
+                Some("suspected_noop"),
+                "{}",
+                result.raw
+            );
+            wait_for_text(&fixture.server, "popup-listbox-state", "listbox=result-two");
+
+            let day = click_at(fixture, 0.5, 0.75);
+            assert_eq!(day.action_route(), Some("accessibility"), "{}", day.raw);
+            assert_ne!(day.action_effect(), Some("suspected_noop"), "{}", day.raw);
+            wait_for_text(&fixture.server, "popup-date-state", "date=15");
+
+            let plain = click_at(fixture, 5.0 / 6.0, 0.75);
+            assert_ne!(
+                plain.action_route(),
+                Some("accessibility"),
+                "a link outside a popup keeps the pixel click: {}",
+                plain.raw
+            );
+            wait_for_text(&fixture.server, "popup-plain-state", "plain=clicked");
+
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         })
     });
@@ -6126,6 +6329,207 @@ fn run_type_replace(spec: &BrowserSpec) {
     });
 }
 
+/// #7736: `browser_type` with a trailing newline on a single-line input
+/// presses a real Enter (#7732), so the enclosing form submits. Covered on the
+/// selected tab of a background window and on an inactive tab, where the
+/// Enter only lands under focus emulation, in both typing modes.
+fn run_type_trailing_newline(spec: &BrowserSpec) {
+    let scenario = format!(
+        "{}-{}-standalone-type-trailing-newline",
+        std::env::consts::OS,
+        spec.name
+    );
+    execute_case(
+        case(&spec.name, "browser_type_trailing_newline"),
+        |evidence| {
+            let mut fixture =
+                launch_browser_with_html(spec, &scenario, standalone_submit_form_html());
+            *evidence = recording_evidence(fixture.driver.recording_dir());
+            let session = format!("standalone-type-trailing-newline-{}", fixture.pid);
+            let _ = bind(&mut fixture, &session);
+            let second_server =
+                BrowserFixtureServer::start(&standalone_submit_form_html().replace(
+                    "<title>cua-driver Web Harness</title>",
+                    "<title>cua-driver Background Harness</title>",
+                ));
+            let created = harness_cdp_call(
+                fixture.cdp_port,
+                "Target.createTarget",
+                serde_json::json!({
+                    "url": second_server.page_url(),
+                    "newWindow": false,
+                    "background": true,
+                }),
+            );
+            assert!(created["targetId"].is_string(), "{created}");
+            wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
+
+            // Chromium does not always honor createTarget(background=true);
+            // select the first tab explicitly so the second one is inactive.
+            bring_harness_page_to_front(fixture.cdp_port, fixture.server.page_url());
+            let setup_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let foreground_visibility =
+                    harness_page_visibility(fixture.cdp_port, fixture.server.page_url());
+                let background_visibility =
+                    harness_page_visibility(fixture.cdp_port, second_server.page_url());
+                if foreground_visibility == "visible" && background_visibility == "hidden" {
+                    break;
+                }
+                assert!(
+                    Instant::now() < setup_deadline,
+                    "fixture setup did not select the first tab: foreground={foreground_visibility}, background={background_visibility}"
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+
+            run_with_background_oracles(&mut fixture, |fixture| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let state = loop {
+                    let state = fixture.driver.call(
+                        "get_browser_state",
+                        serde_json::json!({
+                            "pid": fixture.pid as i64,
+                            "window_id": fixture.window_id,
+                            "session": session,
+                        }),
+                    );
+                    if state.structured()["status"] == "ok"
+                        && state.structured()["tabs"]
+                            .as_array()
+                            .is_some_and(|tabs| tabs.len() >= 2)
+                    {
+                        break state;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "trailing-newline bind did not enumerate both tabs: {}",
+                        state.raw
+                    );
+                    thread::sleep(Duration::from_millis(100));
+                };
+                assert_eq!(state.structured()["binding_quality"], "exact");
+                let target = state.structured()["target_id"]
+                    .as_str()
+                    .expect("trailing-newline target")
+                    .to_owned();
+                let tabs = state.structured()["tabs"]
+                    .as_array()
+                    .expect("trailing-newline tab list");
+                let tab_for = |url: &str| {
+                    tabs.iter()
+                        .find(|tab| tab["url"] == url)
+                        .and_then(|tab| tab["tab_id"].as_str())
+                        .unwrap_or_else(|| panic!("no tab for {url}: {}", state.raw))
+                        .to_owned()
+                };
+                let active_tab = tab_for(fixture.server.page_url());
+                let inactive_tab = tab_for(second_server.page_url());
+
+                let mut type_line = |tab: &str, text: &str, mode: &str| {
+                    let snapshot = fixture.driver.call(
+                        "get_browser_state",
+                        serde_json::json!({
+                            "target_id": target,
+                            "tab_id": tab,
+                            "session": session,
+                        }),
+                    );
+                    assert_eq!(snapshot.structured()["status"], "ok", "{}", snapshot.raw);
+                    let input_ref = ref_by_label(&snapshot, "id=standalone-submit-input");
+                    let typed = fixture.driver.call(
+                        "browser_type",
+                        serde_json::json!({
+                            "target_id": target,
+                            "tab_id": tab,
+                            "ref": input_ref,
+                            "text": text,
+                            "mode": mode,
+                            "session": session,
+                        }),
+                    );
+                    assert_eq!(typed.action_effect(), Some("unverifiable"), "{}", typed.raw);
+                    // The closed action contract drops tool-specific fields such as
+                    // `enter_pressed`; the summary keeps the producer's text.
+                    assert!(
+                        typed.structured()["summary"]
+                            .as_str()
+                            .is_some_and(|summary| summary.contains("pressed Enter")),
+                        "{}",
+                        typed.raw
+                    );
+                    assert!(typed.structured().get("enter_pressed").is_none());
+                };
+
+                // The selected tab of a background window, default mode.
+                type_line(&active_tab, "active-line\n", "insert_text");
+                wait_for_text(
+                    &fixture.server,
+                    "standalone-submit-status",
+                    "submits=1:active-line",
+                );
+                wait_for_text(&fixture.server, "standalone-submit-enter", "enter=trusted");
+                wait_for_value(&fixture.server, "standalone-submit-input", "active-line");
+
+                // An inactive tab: both modes, each submitting exactly once.
+                type_line(&inactive_tab, "inactive-line\n", "insert_text");
+                wait_for_text(
+                    &second_server,
+                    "standalone-submit-status",
+                    "submits=1:inactive-line",
+                );
+                wait_for_text(&second_server, "standalone-submit-enter", "enter=trusted");
+                type_line(&inactive_tab, "inactive-keys\n", "keystrokes");
+                wait_for_text(
+                    &second_server,
+                    "standalone-submit-status",
+                    "submits=2:inactive-lineinactive-keys",
+                );
+                // The newline was pressed, not typed into the value.
+                wait_for_value(
+                    &second_server,
+                    "standalone-submit-input",
+                    "inactive-lineinactive-keys",
+                );
+
+                // Typing into one tab must not submit the other.
+                wait_for_text(
+                    &fixture.server,
+                    "standalone-submit-status",
+                    "submits=1:active-line",
+                );
+
+                let verified = fixture.driver.call(
+                    "get_browser_state",
+                    serde_json::json!({
+                        "pid": fixture.pid as i64,
+                        "window_id": fixture.window_id,
+                        "session": session,
+                    }),
+                );
+                let tabs = verified.structured()["tabs"]
+                    .as_array()
+                    .expect("verified trailing-newline tab list");
+                assert!(
+                    tabs.iter().any(|tab| {
+                        tab["active"] == true && tab["url"] == fixture.server.page_url()
+                    }),
+                    "the first tab must remain selected: {}",
+                    verified.raw
+                );
+                assert!(
+                    tabs.iter().any(|tab| {
+                        tab["active"] == false && tab["url"] == second_server.page_url()
+                    }),
+                    "the second tab must remain unselected: {}",
+                    verified.raw
+                );
+                Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+            })
+        },
+    );
+}
+
 fn run_browser_scenario(run: fn(&BrowserSpec)) {
     let _guard = STANDALONE_BROWSER_TEST_LOCK
         .lock()
@@ -6177,6 +6581,10 @@ standalone_browser_test!(
 standalone_browser_test!(standalone_browser_semantic_state, run_semantic_state);
 standalone_browser_test!(standalone_browser_background_type, run_background_type);
 standalone_browser_test!(standalone_browser_type_replace, run_type_replace);
+standalone_browser_test!(
+    standalone_browser_type_trailing_newline,
+    run_type_trailing_newline
+);
 #[cfg(target_os = "macos")]
 standalone_browser_test!(
     standalone_browser_native_omnibox_select_all,
@@ -6201,6 +6609,11 @@ standalone_browser_test!(
 standalone_browser_test!(
     standalone_browser_background_canvas_pixel_click,
     run_background_canvas_pixel_click
+);
+#[cfg(target_os = "macos")]
+standalone_browser_test!(
+    standalone_browser_background_web_popup_pixel_click,
+    run_background_web_popup_pixel_click
 );
 standalone_browser_test!(standalone_browser_trusted_click, run_trusted_click);
 standalone_browser_test!(

@@ -1013,27 +1013,34 @@ async fn background_keyboard_policy(
     let lease = super::acquire_background_mutation(pid).await;
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
-    let facts = match tokio::task::spawn_blocking(move || {
+    let target = ExactWindowTarget { pid, window_id };
+    // The exact window is made key for the key post (see
+    // `super::post_keys_to_window`), so a sibling window is not ambiguous.
+    let action = super::window_keyboard_action(BackgroundAction::InsertText);
+    let (facts, decision) = match tokio::task::spawn_blocking(move || {
         let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
-        crate::ax::exact_target::gather_background_facts(pid, window_id, element_ptr)
+        let mut source = super::LiveFactSource::new(pid, window_id, element_ptr);
+        let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
+            &mut source,
+            cua_driver_core::background_retry::RetryPolicy::DEFAULT,
+            |facts| {
+                if locked_input {
+                    decide_background_input_under_lock(target, facts, action)
+                } else {
+                    decide_background_input(target, facts, action)
+                }
+            },
+        );
+        (facts, decision)
     })
     .await
     {
-        Ok(facts) => facts,
+        Ok(gathered) => gathered,
         Err(error) => {
             return Err(ToolResult::error(format!(
                 "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
             )));
         }
-    };
-    let target = ExactWindowTarget { pid, window_id };
-    // The exact window is made key for the key post (see
-    // `super::post_keys_to_window`), so a sibling window is not ambiguous.
-    let action = super::window_keyboard_action(BackgroundAction::InsertText);
-    let decision = if locked_input {
-        decide_background_input_under_lock(target, &facts, action)
-    } else {
-        decide_background_input(target, &facts, action)
     };
     match decision {
         BackgroundInputDecision::Execute { .. } => Ok((
@@ -1139,6 +1146,25 @@ fn typed_progress(
     } else {
         TypedProgress::Partial(delivered)
     }
+}
+
+/// Read-back verification for the `AXSelectedText` write. An insert at an
+/// empty selection that leaves the value exactly as it was inserted nothing,
+/// even when the value already contains the text: Chromium contenteditables
+/// accept the write without applying it, and a field that already held the
+/// piece elsewhere would otherwise read as complete and skip the key rung.
+/// A non-empty selection replaced by equal text is a legitimate no-op, so it
+/// keeps the substring verdict, as does an unreadable selection.
+fn ax_insert_progress(
+    before: Option<&str>,
+    after: Option<&str>,
+    text: &str,
+    selection_was_empty: bool,
+) -> TypedProgress {
+    if selection_was_empty && !text.is_empty() && before.is_some() && before == after {
+        return TypedProgress::Unchanged;
+    }
+    typed_progress(before, after, text, None)
 }
 
 /// Read the focused/target field's `AXValue`, for before/after read-back.
@@ -2067,6 +2093,8 @@ fn type_text_in_key_window(
                     let (location, length) = unsafe { selected_range(element)? };
                     replace_utf16_range(value, location, length, body)
                 });
+        let selection_was_empty =
+            unsafe { selected_range(element) }.is_some_and(|(_, length)| length == 0);
         let err = unsafe { set_string_attr(element, "AXSelectedText", ax_text) };
         // Classify the atomic write before considering synthesis. Complete AX
         // delivery returns immediately. Partial delivery is surfaced as such
@@ -2075,11 +2103,11 @@ fn type_text_in_key_window(
         // safely and unreadable AX state is reported as indeterminate.
         let after = unsafe { copy_string_attr(element, "AXValue") };
         let ax_progress = if err == kAXErrorSuccess {
-            Some(typed_progress(
+            Some(ax_insert_progress(
                 before.as_deref(),
                 after.as_deref(),
                 ax_text,
-                None,
+                selection_was_empty,
             ))
         } else {
             None
@@ -3163,6 +3191,31 @@ mod tests {
                 typed_progress(before, after, text, None),
                 expected,
                 "before={before:?} after={after:?} text={text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ax_insert_that_leaves_the_value_unchanged_did_not_land() {
+        use TypedProgress::*;
+        for (before, after, text, selection_was_empty, expected) in [
+            // The field already held the piece elsewhere and the write applied
+            // nothing (a Chromium contenteditable): not complete.
+            (Some("lorem en"), Some("lorem en"), "en", true, Unchanged),
+            // A selection replaced by equal text is a legitimate no-op.
+            (Some("hi"), Some("hi"), "hi", false, Complete),
+            // An insert that landed is still complete.
+            (Some("ab en"), Some("ab en en"), "en", true, Complete),
+            (Some(""), Some("hi"), "hi", true, Complete),
+            // Without a readable before value the substring verdict stands.
+            (None, Some("ab en"), "en", true, Complete),
+            (Some("ab"), None, "en", true, Unverifiable),
+        ] {
+            assert_eq!(
+                ax_insert_progress(before, after, text, selection_was_empty),
+                expected,
+                "before={before:?} after={after:?} text={text:?} \
+                 selection_was_empty={selection_was_empty}"
             );
         }
     }

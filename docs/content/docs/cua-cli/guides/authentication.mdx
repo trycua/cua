@@ -28,12 +28,13 @@ refresh automatically and are never printed.
 |----------|-------------------|
 | macOS, builds signed by Cua | Keychain, service `ai.cua.session`, account `cua-cli` |
 | macOS, builds from source | `~/.cua/credentials.json`, mode 600 |
-| Windows | Credential Manager, same service and account |
+| Windows | Credential Manager, same service and account (automatically falls back to current-user Windows DPAPI under `~/.cua/dpapi/` if Credential Manager refuses a write) |
 | Linux | `~/.cua/credentials.json`, mode 600 |
 
-`CUA_CREDENTIAL_STORE=file` or `keychain` picks the store. A build from source
-looks like a new app to the Keychain every time you rebuild it, so it uses the
-file and never asks for Keychain access.
+`CUA_CREDENTIAL_STORE=file`, `keychain`, or (on Windows) `dpapi` picks the store:
+
+- `file` stores plaintext JSON in `~/.cua/credentials.json` (mode 600 on Unix; no DPAPI encryption on Windows). A macOS build from source uses it automatically because unsigned builds look like a new app to the Keychain on every rebuild.
+- On Windows, the default store uses Credential Manager and automatically falls back to a current-user Windows DPAPI store (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`, under `~/.cua/dpapi/`) if Credential Manager refuses a write (such as Win32 error 8, `ERROR_NOT_ENOUGH_MEMORY`). Nothing is written in plaintext and no Windows session restart is required. Set `CUA_CREDENTIAL_STORE=dpapi` to use the Windows DPAPI store directly without touching Credential Manager; sessions saved there are also read automatically by default Windows launches of Cua Spaces and `cua`. Set `CUA_LOG=cua_auth::windows_store=debug` for non-sensitive diagnostic event names and Win32 error codes (never credential contents).
 
 Older versions kept the session, this machine's key and the other secrets under the
 service `run.cua.ai` (`staging.run.cua.ai` for staging). The first `cua` that

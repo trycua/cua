@@ -45,7 +45,7 @@ fn def() -> &'static ToolDef {
             \n\
             A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
             \n\
-            Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
+            Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
         input_schema: cua_driver_core::window_state_view::extend_input_schema(serde_json::json!({
             "type": "object",
             "required": ["pid", "window_id"],
@@ -179,6 +179,21 @@ fn off_space_staleness_note(
          accessibility tree is the better \
          signal but can lag too, so confirm an action's effect in a later read or after \
          the window is shown.",
+    )
+}
+
+/// A Chromium or Electron app that accepted the accessibility opt-in but has
+/// not built its page tree yet shows browser chrome only. A freshly launched
+/// Chrome can take over a minute (#7698); say so instead of returning a
+/// chrome-only tree with no explanation. Only a read that walked the tree
+/// gets the note.
+fn web_content_pending_note(tree_read: bool, pending: bool) -> Option<&'static str> {
+    (tree_read && pending).then_some(
+        "This app has not exposed its page content to accessibility yet, so the tree \
+         holds browser chrome only (toolbar, address bar, menus). The driver asked it \
+         to build the page tree and checks again on every read; a freshly launched \
+         browser can take over a minute. To get page content at once, relaunch the \
+         app with --force-renderer-accessibility.",
     )
 }
 
@@ -397,11 +412,6 @@ impl Tool for GetWindowStateTool {
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
         let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
 
-        // A model-facing read lists the menu bar's top-level titles only; a
-        // query or full_output walks every menu as before.
-        let collapse_menus = query.as_deref().is_none_or(|q| q.trim().is_empty())
-            && !view.full_output
-            && !observation_only;
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
@@ -415,15 +425,13 @@ impl Tool for GetWindowStateTool {
             // for an AX call that ignores the per-element messaging timeout
             // (dropping a spawn_blocking JoinHandle cannot cancel it).
             let walk_future = tokio::task::spawn_blocking(move || {
-                let tree = crate::ax::tree::with_menus_collapsed(collapse_menus, || {
-                    crate::ax::tree::walk_tree_budgeted(
-                        pid,
-                        Some(window_id),
-                        q.as_deref(),
-                        max_depth,
-                        cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
-                    )
-                });
+                let tree = crate::ax::tree::walk_tree_budgeted(
+                    pid,
+                    Some(window_id),
+                    q.as_deref(),
+                    max_depth,
+                    cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
+                );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)
             });
@@ -844,14 +852,11 @@ impl Tool for GetWindowStateTool {
         // the screenshot already in this response and click by pixel (x,y).
         // macOS can pixel-target in the background, so the recommendation is
         // `px`, not `foreground`.
-        let app_lookup_timed_out = tree_result
-            .as_ref()
-            .is_some_and(|r| r.walk.reason() == Some("app_lookup_timeout"));
         let degradation = degradation_for(
             tree_result.is_some(),
             element_count,
             window_scope.as_ref(),
-            app_lookup_timed_out,
+            tree_result.as_ref().and_then(|r| r.walk.stop),
         );
         let degradation = explain_locked_screen(
             degradation,
@@ -889,6 +894,18 @@ impl Tool for GetWindowStateTool {
                                in this response (an element px action)."
                 });
             }
+            Degradation::AppUnresponsive => {
+                structured["degraded"] = serde_json::json!(true);
+                structured["degraded_reason"] =
+                    serde_json::json!(crate::ax::responsiveness::unresponsive_reason(pid));
+                structured["escalation"] = serde_json::json!({
+                    "recommended": "wait",
+                    "reason": "the app's main thread is not answering, so no delivery mode \
+                               can reach it: background and foreground input both fail \
+                               until it recovers. Re-snapshot in a moment; the screenshot \
+                               in this response is still the requested window."
+                });
+            }
             Degradation::AxAppLaunching => {
                 structured["degraded"] = serde_json::json!(true);
                 structured["degraded_reason"] = serde_json::json!(format!(
@@ -911,21 +928,24 @@ impl Tool for GetWindowStateTool {
                 ax_window_count,
                 ax_windows_error,
             } => {
+                // An app's own popup (a menu in its own borderless window) is
+                // held in the tree of the window that opened it (#7672).
+                let host = crate::ax::popup_host::popup_host_window_bounded(pid, window_id).await;
                 structured["degraded"] = serde_json::json!(true);
                 structured["degraded_reason"] = serde_json::json!(ax_window_unresolved_reason(
                     window_id,
                     pid,
                     ax_window_count,
                     ax_windows_error,
+                    host,
                 ));
                 structured["escalation"] = serde_json::json!({
                     "recommended": "foreground",
-                    "reason": "observation-only: the screenshot in this response IS the \
-                               requested window, but background input (including px) is \
-                               refused while its AX surface is unresolved — events could \
-                               reach a same-process sibling window. Re-snapshot after the \
-                               app settles, or act with delivery_mode:\"foreground\"."
+                    "reason": ax_window_unresolved_escalation(host),
                 });
+                if let Some(host) = host {
+                    structured["ax_host_window_id"] = serde_json::json!(host);
+                }
             }
         }
         // Additive read-only `background_input` capability section (macOS
@@ -1014,6 +1034,13 @@ impl Tool for GetWindowStateTool {
             );
         if let Some(note) = off_space_staleness_note(on_current_space, chromium, own_renderer) {
             structured["off_space_staleness"] = serde_json::json!(note);
+            content.push(Content::text(note));
+        }
+        if let Some(note) = web_content_pending_note(
+            tree_result.is_some(),
+            crate::ax::enablement::web_content_pending(pid),
+        ) {
+            structured["web_content_pending"] = serde_json::json!(note);
             content.push(Content::text(note));
         }
         cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
@@ -1175,6 +1202,10 @@ enum Degradation {
     /// The window scope is unresolved because the app is still launching and
     /// did not answer accessibility within the caller's budget.
     AxAppLaunching,
+    /// The app stopped answering accessibility requests (its main thread is
+    /// blocked), before or during the walk. Outranks the window-scope rungs:
+    /// an unresolved window is then a symptom, not the cause (#9253).
+    AppUnresponsive,
     /// The session's screen is locked (screen saver, display sleep or a
     /// lock). macOS then reports no AXWindows for any app, so an empty or
     /// unresolved tree has this cause rather than the app's own state.
@@ -1199,11 +1230,16 @@ fn degradation_for(
     walk_attempted: bool,
     element_count: usize,
     scope: Option<&crate::ax::WindowScope>,
-    app_lookup_timed_out: bool,
+    walk_stop: Option<cua_driver_core::walk_budget::WalkStop>,
 ) -> Degradation {
+    use cua_driver_core::walk_budget::WalkStop;
     if !walk_attempted {
         return Degradation::None;
     }
+    if walk_stop == Some(WalkStop::AppUnresponsive) {
+        return Degradation::AppUnresponsive;
+    }
+    let app_lookup_timed_out = walk_stop == Some(WalkStop::AppLookupTimeout);
     if let Some(crate::ax::WindowScope::AxUnresolved {
         ax_window_count,
         ax_windows_error,
@@ -1228,6 +1264,7 @@ fn ax_window_unresolved_reason(
     pid: i32,
     ax_window_count: usize,
     ax_windows_error: Option<crate::ax::bindings::AXError>,
+    host_window_id: Option<u32>,
 ) -> String {
     let evidence = match ax_windows_error {
         Some(error) => format!(
@@ -1239,12 +1276,38 @@ fn ax_window_unresolved_reason(
              CGWindowID"
         ),
     };
-    format!(
+    let unresolved = format!(
         "ax_window_unresolved: window_id {window_id} exists and is owned by pid {pid}, but \
          {evidence}. The tree is returned EMPTY on purpose: the accessibility elements \
          reachable under this pid belong to other surfaces (the menu bar, other windows), \
          not to the requested window, so presenting them would misground the next action."
-    )
+    );
+    match host_window_id {
+        Some(host) => format!(
+            "{unresolved} This window is a popup of the app whose elements are in the tree \
+             of window_id {host} (ax_host_window_id): call get_window_state with window_id \
+             {host} and act on the popup's items by element_token."
+        ),
+        None => unresolved,
+    }
+}
+
+/// The `escalation.reason` of an unresolved window, naming the window whose
+/// tree holds it when the window is one of the app's own popups.
+fn ax_window_unresolved_escalation(host_window_id: Option<u32>) -> String {
+    let refused = "observation-only: the screenshot in this response IS the requested \
+                   window, but background input (including px) is refused while its AX \
+                   surface is unresolved — events could reach a same-process sibling window.";
+    match host_window_id {
+        Some(host) => format!(
+            "{refused} Its elements are in window_id {host}'s tree: snapshot that window and \
+             act by element_token, or act with delivery_mode:\"foreground\"."
+        ),
+        None => format!(
+            "{refused} Re-snapshot after the app settles, or act with \
+             delivery_mode:\"foreground\"."
+        ),
+    }
 }
 
 /// Render the actionable nodes from the AX walk into the
@@ -1449,6 +1512,7 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
 mod window_scope_contract_tests {
     use super::*;
     use crate::ax::WindowScope;
+    use cua_driver_core::walk_budget::WalkStop;
 
     fn panel_mismatch() -> WindowScope {
         WindowScope::OwnerPidMismatch {
@@ -1529,7 +1593,7 @@ mod window_scope_contract_tests {
                     ax_window_count: 3,
                     ax_windows_error: None
                 }),
-                false
+                None
             ),
             Degradation::AxWindowUnresolved {
                 ax_window_count: 3,
@@ -1548,7 +1612,7 @@ mod window_scope_contract_tests {
                 ax_window_count: 0,
                 ax_windows_error: error,
             }),
-            false,
+            None,
         );
         assert_eq!(
             degradation,
@@ -1557,10 +1621,27 @@ mod window_scope_contract_tests {
                 ax_windows_error: error
             }
         );
-        let reason = ax_window_unresolved_reason(800, 11, 0, error);
+        let reason = ax_window_unresolved_reason(800, 11, 0, error, None);
         assert!(reason.contains("AXError -25204 (kAXErrorCannotComplete)"));
         assert!(!reason.contains("none of the 0 AXWindow"));
-        assert!(ax_window_unresolved_reason(800, 11, 2, None).contains("none of the 2 AXWindow"));
+        assert!(
+            ax_window_unresolved_reason(800, 11, 2, None, None).contains("none of the 2 AXWindow")
+        );
+    }
+
+    /// #7672: an app's own popup window resolves to no AXWindow, but its
+    /// elements are in another window's tree. The reason and the escalation
+    /// name that window so the agent snapshots it instead of the empty popup.
+    #[test]
+    fn an_unresolved_popup_names_the_window_whose_tree_holds_it() {
+        let reason = ax_window_unresolved_reason(501, 11, 1, None, Some(77));
+        assert!(reason.starts_with("ax_window_unresolved: window_id 501"));
+        assert!(reason.contains("tree of window_id 77 (ax_host_window_id)"));
+        assert!(reason.contains("get_window_state with window_id 77"));
+        assert!(ax_window_unresolved_escalation(Some(77)).contains("window_id 77's tree"));
+        let plain = ax_window_unresolved_reason(501, 11, 1, None, None);
+        assert!(!plain.contains("ax_host_window_id"));
+        assert!(ax_window_unresolved_escalation(None).contains("Re-snapshot after the app settles"));
     }
 
     /// A window that exists before its app answers accessibility is not an
@@ -1575,13 +1656,18 @@ mod window_scope_contract_tests {
                     ax_window_count: 0,
                     ax_windows_error: None
                 }),
-                true
+                Some(WalkStop::AppLookupTimeout)
             ),
             Degradation::AxAppLaunching
         );
         // A walk cut short for another reason after resolving keeps its rung.
         assert_eq!(
-            degradation_for(true, 0, Some(&WindowScope::Matched), true),
+            degradation_for(
+                true,
+                0,
+                Some(&WindowScope::Matched),
+                Some(WalkStop::AppLookupTimeout)
+            ),
             Degradation::AxTreeEmpty
         );
     }
@@ -1598,7 +1684,7 @@ mod window_scope_contract_tests {
                 ax_window_count: 0,
                 ax_windows_error: None,
             }),
-            false,
+            None,
         );
         assert_eq!(
             explain_locked_screen(unresolved, true),
@@ -1615,7 +1701,7 @@ mod window_scope_contract_tests {
     fn empty_tree_still_degrades_as_ax_tree_empty() {
         // Back-compat with the pre-existing rung.
         assert_eq!(
-            degradation_for(true, 0, Some(&WindowScope::Matched), false),
+            degradation_for(true, 0, Some(&WindowScope::Matched), None),
             Degradation::AxTreeEmpty
         );
     }
@@ -1623,14 +1709,59 @@ mod window_scope_contract_tests {
     #[test]
     fn resolved_window_with_elements_is_not_degraded() {
         assert_eq!(
-            degradation_for(true, 42, Some(&WindowScope::Matched), false),
+            degradation_for(true, 42, Some(&WindowScope::Matched), None),
             Degradation::None
         );
     }
 
     #[test]
     fn screenshot_only_path_does_not_degrade() {
-        assert_eq!(degradation_for(false, 0, None, false), Degradation::None);
+        assert_eq!(degradation_for(false, 0, None, None), Degradation::None);
+    }
+
+    /// #9253: an app whose main thread is blocked read as an unresolved
+    /// window (and then as off-Space). The degradation names the real cause,
+    /// whether the walk found nothing or stopped part-way.
+    #[test]
+    fn an_unresponsive_app_degrades_as_app_unresponsive() {
+        let unresolved = WindowScope::AxUnresolved {
+            ax_window_count: 0,
+            ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+        };
+        assert_eq!(
+            degradation_for(true, 0, Some(&unresolved), Some(WalkStop::AppUnresponsive)),
+            Degradation::AppUnresponsive
+        );
+        assert_eq!(
+            degradation_for(
+                true,
+                244,
+                Some(&WindowScope::Matched),
+                Some(WalkStop::AppUnresponsive)
+            ),
+            Degradation::AppUnresponsive,
+            "a walk the app stopped answering part-way is degraded too"
+        );
+        // A plain timeout of a responsive app keeps its old rung.
+        assert_eq!(
+            degradation_for(
+                true,
+                244,
+                Some(&WindowScope::Matched),
+                Some(WalkStop::Timeout)
+            ),
+            Degradation::None
+        );
+        assert_eq!(
+            explain_locked_screen(Degradation::AppUnresponsive, false),
+            Degradation::AppUnresponsive
+        );
+        // A locked screen outranks app_unresponsive, matching
+        // `decide_background_input`'s precedence.
+        assert_eq!(
+            explain_locked_screen(Degradation::AppUnresponsive, true),
+            Degradation::ScreenLocked
+        );
     }
 
     #[test]
@@ -1642,6 +1773,7 @@ mod window_scope_contract_tests {
             "ax_window_unresolved",
             "ax_app_launching",
             "app_lookup_timeout",
+            "app_unresponsive",
         ] {
             assert!(
                 description.contains(code),
@@ -1863,6 +1995,15 @@ mod tests {
         assert!(off_space_staleness_note(Some(false), false, false).is_none());
         assert!(off_space_staleness_note(Some(true), true, false).is_none());
         assert!(off_space_staleness_note(None, true, false).is_none());
+    }
+
+    #[test]
+    fn only_a_tree_read_of_a_pending_web_app_gets_the_page_tree_note() {
+        let note = web_content_pending_note(true, true).unwrap();
+        assert!(note.contains("--force-renderer-accessibility"));
+        assert!(note.contains("checks again on every read"));
+        assert!(web_content_pending_note(false, true).is_none());
+        assert!(web_content_pending_note(true, false).is_none());
     }
 
     #[test]

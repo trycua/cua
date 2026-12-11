@@ -95,6 +95,7 @@ pub(super) struct FixtureState {
     /// contenteditable) instead of being a single-line input.
     multiline_field: bool,
     semantic_large_page: bool,
+    dom_attribute_bytes: usize,
     semantic_html_style: String,
     semantic_full_dom_fails: bool,
     semantic_full_dom_times_out: bool,
@@ -222,6 +223,7 @@ impl Default for FixtureState {
             page_sessions: Vec::new(),
             multiline_field: false,
             semantic_large_page: false,
+            dom_attribute_bytes: 0,
             semantic_html_style: String::new(),
             semantic_full_dom_fails: false,
             semantic_full_dom_times_out: false,
@@ -770,11 +772,16 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 } else if st.semantic_truncated_dom && depth == 8 {
                     MockReply::ok(truncated_semantic_document())
                 } else {
-                    MockReply::ok(if st.semantic_large_page {
+                    let mut document = if st.semantic_large_page {
                         large_semantic_document(&st.semantic_html_style)
                     } else {
                         main_document()
-                    })
+                    };
+                    if st.dom_attribute_bytes > 0 {
+                        document["root"]["children"][0]["attributes"] =
+                            json!(["data-padding", "x".repeat(st.dom_attribute_bytes)]);
+                    }
+                    MockReply::ok(document)
                 }
             }
             "DOM.describeNode" if is_tab && call.params["backendNodeId"] == 999 => {
@@ -1674,6 +1681,16 @@ async fn protected_existing_profile_fixture_with_consent(
 ) -> (Fixture, Arc<FixtureProtectedProvider>) {
     let state = Arc::new(StdMutex::new(FixtureState::default()));
     let server = MockCdpServer::start(fixture_handler(state.clone())).await;
+    protected_existing_profile_fixture_at(server.ws_url(), state, server, focus, stall_consent)
+}
+
+fn protected_existing_profile_fixture_at(
+    ws_url: String,
+    state: SharedState,
+    server: MockCdpServer,
+    focus: Arc<FixtureFocus>,
+    stall_consent: bool,
+) -> (Fixture, Arc<FixtureProtectedProvider>) {
     let setup_invoked = Arc::new(AtomicBool::new(false));
     let provider = Arc::new(FixtureProtectedProvider {
         consent_seen: AtomicBool::new(false),
@@ -1681,7 +1698,7 @@ async fn protected_existing_profile_fixture_with_consent(
     let engine = BrowserEngine::new_with_protected_consent_provider(
         Arc::new(FixturePlatform {
             endpoint_state: None,
-            ws_url: server.ws_url(),
+            ws_url,
             trusted_input_limited: false,
             managed_endpoint_visible: false,
             process_role: BrowserProcessRole::StandaloneConsumer,
@@ -2342,6 +2359,50 @@ async fn protected_provider_accepts_exact_attach_and_session_end_revokes_the_gra
 }
 
 #[tokio::test]
+async fn an_attach_the_browser_answers_with_403_is_consent_revoked_after_one_dial() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/devtools/browser/declined",
+        listener.local_addr().unwrap().port()
+    );
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = dials.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    let state = Arc::new(StdMutex::new(FixtureState::default()));
+    let server = MockCdpServer::start(fixture_handler(state.clone())).await;
+    let (f, _provider) =
+        protected_existing_profile_fixture_at(ws_url, state, server, Default::default(), false);
+
+    let prepare = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": "declined-prompt",
+            "_transport_session_id": "declined-prompt-transport",
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+
+    let prepared = structured(&prepare);
+    assert_eq!(
+        prepared["refusal"]["code"], "browser_consent_revoked",
+        "{prepared}"
+    );
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn approved_existing_profile_setup_reports_exact_side_effects() {
     let (f, setup_invoked) = existing_profile_setup_fixture().await;
     let prepare = BrowserPrepareTool::new(f.engine.clone())
@@ -2866,6 +2927,76 @@ async fn snapshot_composes_shadow_iframe_and_oopif_refs() {
         !labels.iter().any(|l| l.contains("role=button")),
         "user-agent shadow content leaked: {snap}"
     );
+}
+
+// Chromium sends DOM.getDocument as one frame, even when a small tree has
+// large attribute values. Repeated reads must not consume reconnect attempts.
+async fn large_dom_frames_keep_the_browser_binding(format: &str) {
+    let (f, provider) = protected_existing_profile_fixture().await;
+    {
+        let mut state = f.state.lock().unwrap();
+        state.dom_attribute_bytes = 20 * 1024 * 1024;
+        state.oopif_present = false;
+    }
+    let transport = format!("large-dom-{format}");
+    let prepared = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": SESSION,
+            "_transport_session_id": transport,
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+    assert_eq!(structured(&prepared)["status"], "ok", "{prepared:?}");
+    assert!(provider.consent_seen.load(Ordering::SeqCst));
+    let tool = GetBrowserStateTool::new(f.engine.clone());
+    let bound = tool
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": SESSION,
+            "_transport_session_id": transport
+        }))
+        .await;
+    let bound = structured(&bound);
+    assert_eq!(bound["status"], "ok", "{bound}");
+    let target = bound["target_id"].as_str().unwrap();
+    let tab = bound["tabs"][0]["tab_id"].as_str().unwrap();
+    let connections = f._server.accepted_connections();
+    assert_eq!(connections, 1);
+    let args = json!({
+        "target_id": target,
+        "tab_id": tab,
+        "session": SESSION,
+        "_transport_session_id": transport,
+        "snapshot_format": format
+    });
+    for _ in 0..4 {
+        let result = tool.invoke(args.clone()).await;
+        let snapshot = structured(&result);
+        assert_eq!(snapshot["status"], "ok", "{format}: {snapshot}");
+        assert!(snapshot["refs"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty()));
+        assert_eq!(f._server.accepted_connections(), connections);
+    }
+    // A normal read must still work with the original target and tab IDs.
+    f.state.lock().unwrap().dom_attribute_bytes = 0;
+    let after = tool.invoke(args).await;
+    assert_eq!(structured(&after)["status"], "ok", "{after:?}");
+    assert_eq!(f._server.accepted_connections(), connections);
+    crate::session::fire_session_end(&transport);
+}
+
+#[tokio::test]
+async fn semantic_snapshot_accepts_large_cdp_frames_without_rebinding() {
+    large_dom_frames_keep_the_browser_binding("semantic_v2").await;
+}
+
+#[tokio::test]
+async fn dom_ref_snapshot_accepts_large_cdp_frames_without_rebinding() {
+    large_dom_frames_keep_the_browser_binding("dom_refs_v1").await;
 }
 
 #[tokio::test]
@@ -6250,6 +6381,11 @@ async fn same_bounds_peer_duplicate_selected_title_still_refuses() {
     let f = fixture_with(|st| same_bounds_peer_fixture(st, "Fixture - Chrome")).await;
     let s = bind_result(&f).await;
     assert_eq!(s["refusal"]["code"], "browser_binding_ambiguous", "{s}");
+    // The refusal names the cause so the caller can fix it (trycua/cua#8714).
+    assert_eq!(
+        s["refusal"]["detail"]["cause"], "windows_share_frame",
+        "{s}"
+    );
     assert!(!f
         .state
         .lock()

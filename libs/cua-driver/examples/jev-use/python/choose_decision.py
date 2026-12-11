@@ -103,9 +103,7 @@ def local_s1_model(
     )
 
 
-def drex_model(
-    screenshot: Path | None = None, screenshot_capture_id: str | None = None
-) -> Any:
+def drex_model(screenshot: Path | None = None, screenshot_capture_id: str | None = None) -> Any:
     """Build the Drex model; a screenshot is sent only when both flags are given."""
     from drex_model import DrexDecisionModel, read_drex_config, validate_drex_config
 

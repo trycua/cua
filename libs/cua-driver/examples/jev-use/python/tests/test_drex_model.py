@@ -22,7 +22,13 @@ from drex_model import (  # noqa: E402
     read_drex_config,
     validate_drex_config,
 )
-from drex_request_golden import GOLDEN, compact, digest_images, encode, golden  # noqa: E402
+from drex_request_golden import (  # noqa: E402
+    GOLDEN,
+    compact,
+    digest_images,
+    encode,
+    golden,
+)
 from openjev_model import OpenJevError  # noqa: E402
 
 FIXTURES = BASE / "fixtures"

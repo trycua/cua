@@ -509,19 +509,13 @@ fn harness_appkit_cached_click_cannot_press_behind_sheet() {
             clicked.text()
         );
         fixture_state(directory.path(), |s| s["original_clicks"] == 1);
-        let menus = snapshot_elements(&mut driver, harness.pid, window);
-        let token = menus.structured()["elements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["role"] == "AXMenuItem" && e["label"] == "Increment original")
-            .expect("owned app menu item in scoped snapshot")["element_token"]
-            .clone();
+        // A closed menu's items are never read by a snapshot (reading them runs
+        // the app's menu delegate, #9253); invoke_menu opens the path itself.
         let menu_click = driver.call(
-            "click",
+            "invoke_menu",
             serde_json::json!({
-                "pid": harness.pid, "window_id": window, "element_token": token,
-                "delivery_mode": "foreground"
+                "pid": harness.pid, "window_id": window,
+                "path": ["CuaTestHarness.AppKit", "Increment original"]
             }),
         );
         assert!(

@@ -286,6 +286,24 @@ pub(crate) fn foreground_after_click_matches(target: ForegroundTarget, actual: u
     foreground_matches(target, actual, true)
 }
 
+/// The window that owns `hwnd` (`GW_OWNER`), which is a dialog's main window.
+/// `None` for an unowned top-level window or one that no longer exists.
+pub(crate) fn window_owner(hwnd: u64) -> Option<u64> {
+    let owner = unsafe { GetWindow(HWND(hwnd as *mut _), GW_OWNER) }.ok()?;
+    (!owner.0.is_null()).then_some(owner.0 as usize as u64)
+}
+
+/// Visible, titled windows `owner` directly owns (its dialogs), as
+/// `(window_id, title)`. These are separate `window_id`s in `list_windows`
+/// whose UIA elements appear in the owner's tree.
+pub(crate) fn owned_windows(owner: u64) -> Vec<(u64, String)> {
+    enumerate_via_enum_windows()
+        .into_iter()
+        .filter(|window| window_owner(window.hwnd) == Some(owner))
+        .map(|window| (window.hwnd, window.title))
+        .collect()
+}
+
 /// Whether `hwnd` is destroyed or hidden.
 pub(crate) fn window_closed_or_hidden(hwnd: u64) -> bool {
     let native = HWND(hwnd as *mut _);

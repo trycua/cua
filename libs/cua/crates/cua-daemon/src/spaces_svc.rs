@@ -237,6 +237,8 @@ pub(crate) mod imp {
             mounts: Vec::new(),
             headless: r.headless,
             forkable: r.forkable,
+            keep_files: cua_sandbox_core::parse_files(&r.files)
+                .map_err(tonic::Status::invalid_argument)?,
             volumes: r.volumes.into_iter().map(Into::into).collect(),
             network: cua_sandbox_core::NetworkMode::parse(&r.network)
                 .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?,

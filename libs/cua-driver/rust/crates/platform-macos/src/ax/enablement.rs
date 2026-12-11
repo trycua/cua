@@ -80,7 +80,16 @@ struct ProcessEnablement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Attempt {
     Skip,
-    Run { prior_timeouts: u32 },
+    Run {
+        prior_timeouts: u32,
+    },
+    /// A timed-out process that is not due a blocking wait: look for its web
+    /// content once without waiting, and ask for it again when `reassert`.
+    /// A fresh Chrome can take over a minute to build its page tree (#7698),
+    /// so running out of blocking waits must not stop the driver noticing it.
+    Check {
+        reassert: bool,
+    },
 }
 
 /// Chromium or Electron: a Chromium-family name or bundle id, or an app bundle
@@ -142,12 +151,32 @@ fn next_attempt(
     };
     let backoff_elapsed =
         now.saturating_duration_since(attempted_at) >= Duration::from_secs_f64(backoff_seconds);
-    if timeouts < MATERIALIZE_MAX_ATTEMPTS && backoff_elapsed {
-        Attempt::Run {
+    match cached.wait {
+        _ if timeouts < MATERIALIZE_MAX_ATTEMPTS && backoff_elapsed => Attempt::Run {
             prior_timeouts: timeouts,
-        }
-    } else {
-        Attempt::Skip
+        },
+        Wait::TimedOut { .. } => Attempt::Check {
+            reassert: backoff_elapsed,
+        },
+        _ => Attempt::Skip,
+    }
+}
+
+/// What a non-blocking [`Attempt::Check`] leaves cached: `Complete` once web
+/// content is present, otherwise the same timeout, restamped when the opt-in
+/// was asked for again so the next request waits a full backoff.
+fn check_outcome(
+    content: WebContent,
+    attempts: u32,
+    reasserted_at: Option<Instant>,
+    cached_at: Instant,
+) -> Wait {
+    match content {
+        WebContent::Present { .. } => Wait::Complete,
+        WebContent::Absent => Wait::TimedOut {
+            attempts,
+            attempted_at: reasserted_at.unwrap_or(cached_at),
+        },
     }
 }
 
@@ -310,11 +339,37 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
         .ok()
         .and_then(|state| state.get(&pid).copied());
     let attempted_at = Instant::now();
+    let chromium_family = || is_chromium_family(pid);
     let prior_timeouts = match next_attempt(cached.as_ref(), stamp, attempted_at) {
         Attempt::Skip => return,
         Attempt::Run { prior_timeouts } => prior_timeouts,
+        Attempt::Check { reassert } => {
+            let (
+                Some(stamp),
+                Some(ProcessEnablement {
+                    wait:
+                        Wait::TimedOut {
+                            attempts,
+                            attempted_at: cached_at,
+                        },
+                    ..
+                }),
+            ) = (stamp, cached)
+            else {
+                return;
+            };
+            let content = probe_web_content(app_element);
+            let reasserted_at = (reassert && content == WebContent::Absent).then(|| {
+                enable_chromium_accessibility(app_element, chromium_family);
+                attempted_at
+            });
+            let wait = check_outcome(content, attempts, reasserted_at, cached_at);
+            if let Ok(mut state) = ENABLEMENT_STATE.lock() {
+                state.insert(pid, ProcessEnablement { stamp, wait });
+            }
+            return;
+        }
     };
-    let chromium_family = || is_chromium_family(pid);
     let outcome = wait_outcome(
         enable_chromium_accessibility(app_element, chromium_family),
         prior_timeouts,
@@ -346,6 +401,28 @@ fn opted_in(cached: Option<&ProcessEnablement>, observed: Option<ProcessStartSta
             if cached.stamp == observed
                 && !matches!(cached.wait, Wait::NotNeeded | Wait::Refused { .. })
     )
+}
+
+/// Whether the cached entry says this process lifetime accepted the opt-in
+/// but its last look found no web content.
+fn pending(cached: Option<&ProcessEnablement>, observed: Option<ProcessStartStamp>) -> bool {
+    matches!(
+        (cached, observed),
+        (Some(cached), Some(observed))
+            if cached.stamp == observed && matches!(cached.wait, Wait::TimedOut { .. })
+    )
+}
+
+/// Whether `pid` is a Chromium or Electron process that accepted the
+/// accessibility opt-in yet, at the driver's last look, had built no web
+/// content tree: its windows show browser chrome only. The driver keeps
+/// checking on every read, so this clears once the page tree appears.
+pub fn web_content_pending(pid: i32) -> bool {
+    let cached = ENABLEMENT_STATE
+        .lock()
+        .ok()
+        .and_then(|state| state.get(&pid).copied());
+    pending(cached.as_ref(), process_start_stamp(pid))
 }
 
 /// Whether this process lifetime accepted the Chromium accessibility opt-in,
@@ -745,7 +822,7 @@ mod tests {
         };
         assert_eq!(
             next_attempt(Some(&timed_out), Some(stamp), now),
-            Attempt::Skip,
+            Attempt::Check { reassert: false },
             "a timed-out process must not re-pay the wait on the next walk"
         );
         assert_eq!(
@@ -753,19 +830,96 @@ mod tests {
             Attempt::Run { prior_timeouts: 1 },
             "a timed-out process must be retried once the backoff elapsed"
         );
+    }
 
-        let exhausted = ProcessEnablement {
+    #[test]
+    fn a_tree_that_appears_after_the_waits_ran_out_is_still_noticed() {
+        // #7698: a fresh Chrome built its page tree only after the driver had
+        // paid every blocking wait. Later reads must keep looking, without
+        // waiting, and keep asking at the backoff cadence.
+        let now = Instant::now();
+        let stamp = (100, 10);
+        let backoff = Duration::from_secs_f64(MATERIALIZE_RETRY_BACKOFF_SECONDS);
+        let mut cached = ProcessEnablement {
             stamp,
             wait: Wait::TimedOut {
                 attempts: MATERIALIZE_MAX_ATTEMPTS,
                 attempted_at: now,
             },
         };
+        assert!(pending(Some(&cached), Some(stamp)));
+
+        let early = now + backoff / 2;
         assert_eq!(
-            next_attempt(Some(&exhausted), Some(stamp), now + backoff * 1000),
-            Attempt::Skip,
-            "the wait must be paid a bounded number of times per process lifetime"
+            next_attempt(Some(&cached), Some(stamp), early),
+            Attempt::Check { reassert: false }
         );
+        cached.wait = check_outcome(WebContent::Absent, MATERIALIZE_MAX_ATTEMPTS, None, now);
+        assert_eq!(
+            cached.wait,
+            Wait::TimedOut {
+                attempts: MATERIALIZE_MAX_ATTEMPTS,
+                attempted_at: now
+            },
+            "a look that asks nothing keeps the backoff running"
+        );
+
+        let due = now + backoff;
+        assert_eq!(
+            next_attempt(Some(&cached), Some(stamp), due),
+            Attempt::Check { reassert: true },
+            "the blocking wait is paid a bounded number of times per process lifetime"
+        );
+        cached.wait = check_outcome(WebContent::Absent, MATERIALIZE_MAX_ATTEMPTS, Some(due), now);
+        assert_eq!(
+            next_attempt(Some(&cached), Some(stamp), due + backoff / 2),
+            Attempt::Check { reassert: false },
+            "asking again restarts the backoff instead of asking on every read"
+        );
+
+        cached.wait = check_outcome(
+            WebContent::Present { nodes: 12 },
+            MATERIALIZE_MAX_ATTEMPTS,
+            None,
+            now,
+        );
+        assert_eq!(cached.wait, Wait::Complete);
+        assert!(!pending(Some(&cached), Some(stamp)));
+        assert_eq!(
+            next_attempt(Some(&cached), Some(stamp), due + backoff * 10),
+            Attempt::Skip,
+            "once the page tree appears the process needs nothing more"
+        );
+    }
+
+    #[test]
+    fn only_a_timed_out_opt_in_of_this_lifetime_is_pending() {
+        let now = Instant::now();
+        let stamp = (100, 10);
+        let timed_out = ProcessEnablement {
+            stamp,
+            wait: Wait::TimedOut {
+                attempts: 1,
+                attempted_at: now,
+            },
+        };
+        assert!(pending(Some(&timed_out), Some(stamp)));
+        assert!(!pending(Some(&timed_out), Some((101, 20))));
+        assert!(!pending(Some(&timed_out), None));
+        assert!(!pending(None, Some(stamp)));
+        for wait in [
+            Wait::Complete,
+            Wait::NotNeeded,
+            Wait::Refused {
+                prior_timeouts: 1,
+                attempted_at: now,
+            },
+        ] {
+            assert!(
+                !pending(Some(&ProcessEnablement { stamp, wait }), Some(stamp)),
+                "{wait:?} is not a page tree the driver is still waiting for"
+            );
+        }
     }
 
     #[test]

@@ -191,6 +191,46 @@ right after each action keeps it short, and one that leaves sessions open keeps
 the pair up to the 30-minute idle timeout. That timeout also removes a pair
 whose click opened a popup that is still mapped, as before #7358.
 
+## Hover in the background (X11)
+
+`move_cursor` with `target:{kind:"window", pid, window_id}` and x,y in window
+screenshot pixels hovers the app through a **second XInput2 master pointer** of
+Cua's own (no uinput device is needed; verified on Xvfb + xfwm4).
+The user's core pointer, its position, the keyboard focus and the stacking
+order do not change; GTK shows its tooltip, hover-only controls appear.
+
+The call is **atomic**: it moves the hover pointer, waits `dwell_ms` (default
+900 ms; it returns early once a tooltip has appeared and painted) and returns
+what the hover caused, in the reply text (the action contract's `summary`):
+the tooltip text when AT-SPI exposes it (GTK3 does not publish its tooltip window, so read the attached pixels), the new popups (a PNG crop of each is
+attached), the share of pixels that changed around the point, and whether the
+user's pointer or focus moved. The user
+may move their own pointer at any time, so no later call may rely on where a
+pointer was left: a click after a hover carries its own target (an
+`element_token` or x/y). Hover-revealed controls stay revealed while the hover
+pointer rests on them, so read them with `get_window_state` right away.
+
+`get_window_state` rows end with `@(cx,cy) WxH` (centre and size in window
+screenshot pixels, the x,y that `click` and `move_cursor` take), so a
+text-only model can aim a hover from the text alone.
+
+The hover pointer rests where it was put until the next hover or the end of
+the session (`end_session`, or 30 minutes idle), because moving it away would
+hide the controls it revealed. A window opened later at the same place starts
+out hovered; hover somewhere inert, or end the session, to release it.
+
+Limits, stated rather than papered over:
+
+| Surface | Background hover |
+|---|---|
+| X11 / XWayland client, XFCE or any EWMH WM | yes (second master pointer); refuses `target_occluded` / `point_outside_window` before sending anything |
+| X11, `move_cursor {scope:"desktop", x, y, dwell_ms}` | warps the user's REAL pointer with XTEST (desktop screenshot pixels), waits and returns the same observation; the way to see a GTK3 tooltip |
+| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat as `move_cursor {scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
+| Hyprland with the Cua plugin | yes (agent seat), unchanged |
+| XWayland clients under a compositor | not verified: XWayland masters are driven by the compositor, so `XIWarpPointer` on an added master may not move; treat as `hover_unavailable` unless the reply says `hover_delivered` |
+| Other Wayland compositors (GNOME, KDE, niri, sway) | no per-window hover without moving the compositor's pointer: the reply has `hover_delivered:false`, `code:"hover_unavailable"`; only the drawn agent cursor moved |
+| Chromium/Electron, Qt, an app holding a pointer grab (open menu) | not verified yet; read the reply's `popups`/`region_changed_pct` and fall back to `browser_pointer` hover for web content |
+
 ## Native application menus
 
 Use `invoke_menu({pid, window_id, path:[...]})` for a known GTK/Qt application

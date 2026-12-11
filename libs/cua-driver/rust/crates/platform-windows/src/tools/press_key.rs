@@ -106,7 +106,9 @@ impl Tool for PressKeyTool {
                 Key vocabulary: return, tab, escape, up/down/left/right, space, delete, home, \
                 end, pageup, pagedown, f1-f12, plus any letter or digit. Optional `modifiers` \
                 array takes ctrl/shift/alt/win. For true combinations (ctrl+c), `hotkey` is a \
-                cleaner surface.\n\n\
+                cleaner surface. A posted modifier never reaches GetKeyState, so background \
+                delivery of a key with modifiers returns background_unavailable instead of \
+                typing the bare key; retry it with delivery_mode:\"foreground\".\n\n\
                 `element_token` addresses the cached UIA control. Foreground delivery focuses \
                 it before sending the key. Background native-control delivery posts to its \
                 exact HWND without focus preparation, or returns background_unavailable when \

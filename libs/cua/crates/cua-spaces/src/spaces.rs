@@ -97,6 +97,12 @@ pub struct SpaceCreate {
     /// shared file, so its checkpoints take milliseconds and forks of them
     /// share its pages. Other kinds (and cloud Spaces) ignore it.
     pub forkable: bool,
+    /// Whether a local gVisor container Space keeps its files across `stop`
+    /// and `start` (`Some(true)`, the default when `None`) or may lose them
+    /// (`Some(false)`: it starts warm and can take memory checkpoints, and
+    /// its root filesystem is gone after a stop). Other kinds, and Spaces on
+    /// a cloud or another computer, keep their disk and ignore it.
+    pub keep_files: Option<bool>,
     /// Named volumes of Cua Volume mounted in the Space
     /// ([`crate::named_volumes`]). Needs the Cua Volume extension.
     pub volumes: Vec<crate::named_volumes::VolumeMount>,
@@ -172,6 +178,7 @@ impl std::fmt::Debug for SpaceCreate {
             .field("mounts", &self.mounts)
             .field("headless", &self.headless)
             .field("forkable", &self.forkable)
+            .field("keep_files", &self.keep_files)
             .field("volumes", &self.volumes)
             .field("network", &self.network)
             .field("labels", &self.labels)
@@ -289,6 +296,8 @@ pub(crate) struct LocalProvision {
     pub headless: bool,
     /// A fork source ([`SpaceCreate::forkable`]).
     pub forkable: bool,
+    /// Whether the Space keeps its files across a stop ([`SpaceCreate::keep_files`]).
+    pub keep_files: Option<bool>,
     /// Guest network ([`SpaceCreate::network`]).
     pub network: cua_sandbox_core::NetworkMode,
     /// Egress policy ([`SpaceCreate::egress`]).
@@ -3282,6 +3291,7 @@ impl Spaces {
             mounts: opts.mounts,
             headless: opts.headless,
             forkable: opts.forkable,
+            keep_files: opts.keep_files,
             network: opts.network,
             egress: opts.egress,
             network_tree: self
@@ -3372,6 +3382,7 @@ impl Spaces {
         create.mounts = opts.mounts.clone();
         create.headless = opts.headless;
         create.forkable = opts.forkable;
+        create.keep_files = opts.keep_files;
         create.spacesd = opts.spacesd;
         create.network = opts.network;
         create.egress = opts.egress.clone();

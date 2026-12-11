@@ -91,8 +91,14 @@ test('candidates outside the allowed action kinds are refused', () => {
   (task as { allowedActionKinds: ReadonlySet<string> }).allowedActionKinds = new Set([
     'browser_type',
   ]);
-  assert.throws(() => task.candidates(fixtureSources(PAGE.snapshots.after_typing)), /browser_click/);
-  assert.equal(task.candidates(fixtureSources(PAGE.snapshots.before_typing))[0].tool, 'browser_type');
+  assert.throws(
+    () => task.candidates(fixtureSources(PAGE.snapshots.after_typing)),
+    /browser_click/
+  );
+  assert.equal(
+    task.candidates(fixtureSources(PAGE.snapshots.before_typing))[0].tool,
+    'browser_type'
+  );
 });
 
 test('state summary reads the step sources', () => {

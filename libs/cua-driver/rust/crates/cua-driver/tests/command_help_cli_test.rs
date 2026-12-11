@@ -80,3 +80,14 @@ fn command_help_prints_the_named_commands_reference() {
         "{serve}"
     );
 }
+
+/// The top-level help states the cache lifetime `CACHE_REFRESH_SECONDS`
+/// implements, as the `check-update` reference does (#7902).
+#[test]
+fn top_level_help_states_the_one_hour_update_cache() {
+    let home = tempfile::tempdir().expect("temp home");
+    let top = help(home.path(), &["--help"]);
+
+    assert!(top.contains("Skip the 1-hour on-disk cache"), "{top}");
+    assert!(!top.contains("20h"), "{top}");
+}

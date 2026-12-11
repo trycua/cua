@@ -1426,8 +1426,8 @@ async fn finish_stderr_task(task: Option<JoinHandle<()>>) {
     }
 }
 
-/// A host without a console would open a console window for the daemon; a
-/// host with one shares it.
+/// A host without a console would open a console window for the daemon or
+/// private worker; a host with one shares it.
 #[cfg(target_os = "windows")]
 pub(crate) fn prevent_console_window(command: &mut std::process::Command) {
     #[link(name = "kernel32")]

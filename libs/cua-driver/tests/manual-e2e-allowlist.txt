@@ -47,6 +47,7 @@ protocol_session_test::overlay_move_cursor_stays_alive | Draws the agent-cursor 
 protocol_schema_test::cursor_motion_knobs_are_applied | Ignored on macOS only, where the knobs need the overlay window on the real display; ci-rust-linux runs it unignored
 transport_config_persistence_test::cli_set_config_visible_across_daemon_backed_invocations | Mutates the real per-user driver config through a daemon-backed CLI; manual only
 private_worker_test::service_untrusted_child_probe | Subprocess probe that the routed private_worker_test parent spawns itself; never a standalone row
+private_worker_test::consoleless_host_private_worker_probe | Windows subprocess probe that private_worker_opens_no_console_window_for_a_host_without_one spawns without a console; never a standalone row
 authorized_live_jev_use_demo_test::authorized_live_jev_no_matching_action_control | Needs the reviewed live Jev chooser and a protected credential; Actions deliberately runs only the mock chooser
 authorized_live_jev_use_demo_test::authorized_visual_only_primary_desktop_demo | Needs the reviewed live Jev chooser and a protected credential; its dispatch workflow (authorized-live-jev-use-demo) was removed in CUA-3571, so manual only
 authorized_live_jev_use_demo_test::authorized_visual_only_window_demo | Needs the reviewed live Jev chooser and a protected credential; its dispatch workflow (authorized-live-jev-use-demo) was removed in CUA-3571, so manual only

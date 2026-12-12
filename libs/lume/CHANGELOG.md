@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/trycua/cua/compare/lume-v0.10.0...lume-v0.11.0) (2026-12-12)
+
+
+### Features
+
+* **lume:** forward guest vsock ports to host Unix sockets (--vsock-unix) ([#9501](https://github.com/trycua/cua/issues/9501)) ([da36fa6](https://github.com/trycua/cua/commit/da36fa6bf8adc8d20b4c3b11ff168fa1d47afd99))
+
 ## [0.10.0](https://github.com/trycua/cua/compare/lume-v0.9.0...lume-v0.10.0) (2026-12-08)
 
 

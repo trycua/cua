@@ -322,14 +322,43 @@ fn popup_owner_guard(popup: u64) -> Result<(std::sync::MutexGuard<'static, ()>, 
     Ok((guard, owner.ok_or(PopupOwnerGone)?))
 }
 
+/// In removal mode an extra master keyboard makes older Chromium clients
+/// ignore core keys (#7930). Release every participating pair before unlocking,
+/// including on early returns. A click-owned popup keeps its existing waiter.
+struct MpxOperation {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    cursors: Vec<String>,
+}
+
+impl MpxOperation {
+    fn track(&mut self, cursor_id: &str) {
+        mark_mpx_use(cursor_id);
+        if MasterMode::current().removes_on_release() {
+            self.cursors.push(cursor_id.to_owned());
+        }
+    }
+}
+
+impl Drop for MpxOperation {
+    fn drop(&mut self) {
+        for id in &self.cursors {
+            forget_master_pointer_locked(id);
+        }
+    }
+}
+
 /// Take the MPX operation lock for one call on `cursor_id`, stamp its last
 /// use, and make sure the idle reaper is running. Hold the guard for the
 /// whole operation.
-fn mpx_op_guard(cursor_id: &str) -> std::sync::MutexGuard<'static, ()> {
+fn mpx_op_guard(cursor_id: &str) -> MpxOperation {
     let guard = MPX_OP_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    mark_mpx_use(cursor_id);
+    let mut op = MpxOperation {
+        _lock: guard,
+        cursors: Vec::new(),
+    };
+    op.track(cursor_id);
     MPX_IDLE_REAPER.call_once(|| {
         std::thread::Builder::new()
             .name("cua-mpx-idle-reaper".into())
@@ -349,7 +378,7 @@ fn mpx_op_guard(cursor_id: &str) -> std::sync::MutexGuard<'static, ()> {
             })
             .ok();
     });
-    guard
+    op
 }
 
 /// Sessions whose last MPX use is older than `ttl`.
@@ -676,14 +705,38 @@ fn ensure_master_pointer_for_session(
         ));
     }
 
-    if let Some(ids) = mpx_pointers().lock().unwrap().get(cursor_id).copied() {
-        return Ok(ids);
-    }
-
     let display = open_display()?;
-    let result = take_master_pair(display, cursor_id);
+    let result = cached_master_pair(display, cursor_id).and_then(|pair| match pair {
+        Some(ids) => Ok(ids),
+        None => take_master_pair(display, cursor_id),
+    });
     unsafe { x11::xlib::XCloseDisplay(display) };
     result
+}
+
+/// A user may have removed the pair to restore Chromium input. Never use
+/// stale ids or retire a replacement device that inherited the same id.
+fn cached_master_pair(
+    display: *mut x11::xlib::Display,
+    cursor_id: &str,
+) -> Result<Option<MasterPointerIds>> {
+    let Some(ids) = mpx_pointers().lock().unwrap().get(cursor_id).copied() else {
+        return Ok(None);
+    };
+    let name = mpx_pointer_names().lock().unwrap().get(cursor_id).cloned();
+    if xi2_master_pointers(display)?
+        .iter()
+        .any(|(pointer, keyboard, current)| {
+            *pointer == ids.pointer_id
+                && *keyboard == ids.keyboard_id
+                && Some(current) == name.as_ref()
+        })
+    {
+        return Ok(Some(ids));
+    }
+    mpx_click_popups().lock().unwrap().remove(cursor_id);
+    detach_session_devices(cursor_id);
+    Ok(None)
 }
 
 /// Plug in the session's uinput pointer, take a master pair (from the pool unless
@@ -835,17 +888,9 @@ fn spawn_popup_waiter(cursor_id: String, remove_by: Instant) -> Result<()> {
 /// live until the X server exits, as many as sessions that ever held one at
 /// the same time, the pattern long-lived MPX tools use.
 fn release_master_pair(cursor_id: &str) {
-    uinput_pointers().lock().unwrap().remove(cursor_id);
-    mpx_keyboard::unplug_keyboard(cursor_id);
-    let pointer_name = mpx_pointer_names()
-        .lock()
-        .unwrap()
-        .remove(cursor_id)
-        .unwrap_or_default();
-    let Some(ids) = mpx_pointers().lock().unwrap().remove(cursor_id) else {
+    let Some((ids, pointer_name)) = detach_session_devices(cursor_id) else {
         return;
     };
-
     let Ok(display) = open_display() else {
         return;
     };
@@ -856,6 +901,18 @@ fn release_master_pair(cursor_id: &str) {
         "released MPX master pair"
     );
     unsafe { x11::xlib::XCloseDisplay(display) };
+}
+
+fn detach_session_devices(cursor_id: &str) -> Option<(MasterPointerIds, String)> {
+    uinput_pointers().lock().unwrap().remove(cursor_id);
+    mpx_keyboard::unplug_keyboard(cursor_id);
+    let pointer_name = mpx_pointer_names()
+        .lock()
+        .unwrap()
+        .remove(cursor_id)
+        .unwrap_or_default();
+    let ids = mpx_pointers().lock().unwrap().remove(cursor_id)?;
+    Some((ids, pointer_name))
 }
 
 /// Device property on a pooled master pointer naming the process that holds
@@ -1804,7 +1861,9 @@ pub fn x11_activate_window_persistent(xid: u64) -> Result<Option<u64>> {
     // unrelated async X11 error) — or vice versa. `MPX_OP_LOCK` is a leaf
     // lock here (this function calls nothing that itself takes it), so no
     // reentrancy risk.
-    let _op = mpx_op_guard("x11_activate_window_persistent");
+    let _op = MPX_OP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let display = unsafe { x11::xlib::XOpenDisplay(ptr::null()) };
     if display.is_null() {
         bail!(
@@ -1904,14 +1963,12 @@ fn emit_scroll(device: &mut VirtualDevice, horizontal: bool, value: i32) -> Resu
 }
 
 pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)]) -> Result<()> {
-    let _op = mpx_op_guard(
-        drags
-            .first()
-            .map(|(id, _)| id.as_str())
-            .unwrap_or("default"),
-    );
-    for (cursor_id, _) in drags {
-        mark_mpx_use(cursor_id);
+    let Some(((first, _), rest)) = drags.split_first() else {
+        return Ok(());
+    };
+    let mut op = mpx_op_guard(first);
+    for (cursor_id, _) in rest {
+        op.track(cursor_id);
     }
     let display = open_display()?;
     supports_parallel_pointer_injection(display)?;

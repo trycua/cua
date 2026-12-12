@@ -257,7 +257,11 @@ class NativeRuntime(Runtime):
 
             raise translate(error) from None
         if token:
-            _remember_token(name, token)
+            try:
+                _remember_token(name, token)
+            except BaseException:
+                await self._delete_quietly(name)
+                raise
         info = self._info(name, handle, image)
         try:
             if build is None:
@@ -370,4 +374,7 @@ def _remember_token(name: str, token: str) -> None:
     try:
         os.chmod(sandbox_state._state_path(name), 0o600)
     except OSError:
-        pass
+        # Fail closed: a token whose mode cannot be restricted must not stay
+        # on disk, whatever the record is worth without it.
+        sandbox_state._state_path(name).unlink(missing_ok=True)
+        raise

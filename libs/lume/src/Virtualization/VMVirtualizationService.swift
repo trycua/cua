@@ -133,18 +133,52 @@ class BaseVirtualizationService: VMVirtualizationService {
         }
     }
 
+    /// Whether `state` is a terminal Virtualization.framework state in which
+    /// the guest is already gone and no further stop action is needed.
+    nonisolated static func isTerminalState(_ state: VZVirtualMachine.State) -> Bool {
+        state == .stopped || state == .error
+    }
+
+    /// Reconciles `VZVirtualMachine.stop(completionHandler:)` completion against
+    /// `monitor` and the machine's current state.
+    ///
+    /// When the framework reports an error during a stop that raced with guest
+    /// power-off (for example "The virtual machine stopped unexpectedly") while
+    /// the machine is already in a terminal state, finish the lifecycle monitor
+    /// so `VM.run()` exits and releases its config-file lock and owner record.
+    nonisolated static func resolveStopCompletion(
+        error: Error?,
+        machineState: VZVirtualMachine.State,
+        monitor: VMVirtualMachineLifecycleMonitor
+    ) -> Result<Void, Error> {
+        if let error, !isTerminalState(machineState) {
+            return .failure(error)
+        }
+        monitor.stoppedByHost()
+        return .success(())
+    }
+
     func stop() async throws {
         let handle = virtualMachineHandle
         let monitor = lifecycleMonitor
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
             handle.queue.async {
+                if Self.isTerminalState(handle.machine.state) {
+                    monitor.stoppedByHost()
+                    continuation.resume()
+                    return
+                }
                 handle.machine.stop { error in
-                    if let error = error {
-                        continuation.resume(throwing: error)
-                    } else {
-                        monitor.stoppedByHost()
+                    switch Self.resolveStopCompletion(
+                        error: error,
+                        machineState: handle.machine.state,
+                        monitor: monitor
+                    ) {
+                    case .success:
                         continuation.resume()
+                    case .failure(let stopError):
+                        continuation.resume(throwing: stopError)
                     }
                 }
             }

@@ -125,3 +125,56 @@ func testLiveSharePlaceholderScope() throws {
     let regularDeviceShare = try #require(regularDevice.share as? VZMultipleDirectoryShare)
     #expect(regularDeviceShare.directories[".lume-live-share"] == nil)
 }
+
+@Test("Stop completion error in a terminal VM state finishes the lifecycle monitor (#6644)")
+func testResolveStopCompletionTerminalStates() async throws {
+    for terminalState in [VZVirtualMachine.State.stopped, .error] {
+        let monitor = VMVirtualMachineLifecycleMonitor()
+        let outcome = BaseVirtualizationService.resolveStopCompletion(
+            error: VMError.internalError(
+                "Internal Virtualization error. The virtual machine stopped unexpectedly."),
+            machineState: terminalState,
+            monitor: monitor
+        )
+        switch outcome {
+        case .success:
+            break
+        case .failure(let error):
+            Issue.record("Expected terminal state \(terminalState.rawValue) to succeed, got \(error)")
+        }
+        try await monitor.waitForStop()
+    }
+}
+
+@Test("Stop completion error in a non-terminal VM state propagates without ending lifecycle (#6644)")
+func testResolveStopCompletionNonTerminalStates() async throws {
+    actor WaitState {
+        var finished = false
+        func markFinished() { finished = true }
+    }
+
+    for activeState in [VZVirtualMachine.State.running, .stopping] {
+        let monitor = VMVirtualMachineLifecycleMonitor()
+        let waitState = WaitState()
+        let waitTask = Task {
+            try await monitor.waitForStop()
+            await waitState.markFinished()
+        }
+        let outcome = BaseVirtualizationService.resolveStopCompletion(
+            error: VMError.internalError("Stop refused"),
+            machineState: activeState,
+            monitor: monitor
+        )
+        switch outcome {
+        case .success:
+            Issue.record("Expected non-terminal state \(activeState.rawValue) to propagate failure")
+        case .failure:
+            break
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(await waitState.finished == false)
+        monitor.stoppedByHost()
+        try await waitTask.value
+        #expect(await waitState.finished == true)
+    }
+}

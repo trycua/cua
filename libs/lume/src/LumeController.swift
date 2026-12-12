@@ -1257,6 +1257,7 @@ final class LumeController {
         Logger.info(
             "Stopping VM", metadata: ["name": normalizedName, "force": "\(force)"])
 
+        var cachedVM: VM?
         do {
             // Find the actual location of the VM
             let actualLocation = try self.validateVMExists(
@@ -1268,19 +1269,27 @@ final class LumeController {
 
             // Try to get VM from cache first
             let vm: VM
-            if let cachedVM = SharedVM.shared.liveVM(name: normalizedName) {
-                vm = cachedVM
+            if let liveVM = SharedVM.shared.liveVM(name: normalizedName) {
+                cachedVM = liveVM
+                vm = liveVM
             } else {
                 vm = try get(name: normalizedName, storage: actualLocation)
             }
 
             try await vm.stop(force: force, timeout: timeout)
             // Remove VM from cache after stopping
-            SharedVM.shared.removeVM(name: normalizedName)
+            SharedVM.shared.removeVM(name: normalizedName, ifSame: vm)
             Logger.info("VM stopped successfully", metadata: ["name": normalizedName])
         } catch {
-            // Clean up cache even if stop fails
-            SharedVM.shared.removeVM(name: normalizedName)
+            // Only drop a cached entry once its in-process run has cleaned up;
+            // evicting a still-active VM would orphan its run lock from later stops.
+            if let cachedVM {
+                if !cachedVM.isRunActive {
+                    SharedVM.shared.removeVM(name: normalizedName, ifSame: cachedVM)
+                }
+            } else {
+                SharedVM.shared.removeStoppedVMs()
+            }
             Logger.error("Failed to stop VM", metadata: ["error": error.localizedDescription])
             throw error
         }

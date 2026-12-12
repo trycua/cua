@@ -17,6 +17,10 @@ final class DriverPageState {
     /// stale (a running process keeps the Screen Recording answer it had at
     /// launch), so a stuck driver is restarted at most once a minute.
     var lastRestart: Date?
+    /// The driver process last seen answering both permissions granted. The
+    /// pages poll every few seconds, so that process is not asked again
+    /// until a new one starts or a permission goes off.
+    var confirmedPid: Int32?
     /// When this app first looked: a driver that isn't up yet is "starting"
     /// for a little while after launch, not "stopped".
     let since = Date()
@@ -113,8 +117,10 @@ extension WebUIBridge {
     func appPermissions() async -> [String: Any] {
         let states = await PermissionGuide.readStates()
         let granted = PermissionGuide.granted(in: states)
-        if granted.contains(.screenRecording), granted.contains(.accessibility), let driver = EmbeddedDriver.current() {
-            await restartDriverIfStale(driver, force: false)
+        if granted.contains(.screenRecording), granted.contains(.accessibility) {
+            if let driver = EmbeddedDriver.current() { await restartDriverIfStale(driver, force: false) }
+        } else {
+            DriverPageState.shared.confirmedPid = nil
         }
         return ["appName": PermissionGuide.appName(), "permissions": PermissionGuide.rows(states: states)]
     }
@@ -140,6 +146,7 @@ extension WebUIBridge {
             }
         } else if !screen || !accessibility {
             state = "needs-permission"
+            DriverPageState.shared.confirmedPid = nil
         } else {
             state = "ready"
             await restartDriverIfStale(driver, force: false)
@@ -219,12 +226,19 @@ extension WebUIBridge {
     func restartDriverIfStale(_ driver: EmbeddedDriver, force: Bool) async {
         let state = DriverPageState.shared
         if !force, let last = state.lastRestart, Date().timeIntervalSince(last) < 60 { return }
-        let stale: Int32? = await Task.detached { () -> Int32? in
-            guard let meta = driver.metadata(), meta.pid > 0,
-                  let p = try? driver.call("check_permissions", ["prompt": false]) as? [String: Any] else { return nil }
-            return Self.granted(p, "accessibility") && Self.granted(p, "screen_recording") ? nil : meta.pid
+        let confirmed = force ? nil : state.confirmedPid
+        let answer: (pid: Int32, granted: Bool)? = await Task.detached { () -> (pid: Int32, granted: Bool)? in
+            guard let meta = driver.metadata(), meta.pid > 0 else { return nil }
+            if meta.pid == confirmed { return (meta.pid, true) }
+            guard let p = try? driver.call("check_permissions", ["prompt": false]) as? [String: Any] else { return nil }
+            return (meta.pid, Self.granted(p, "accessibility") && Self.granted(p, "screen_recording"))
         }.value
-        guard let pid = stale else { return }
+        guard let answer else { return }
+        if answer.granted {
+            state.confirmedPid = answer.pid
+            return
+        }
+        let pid = answer.pid
         let granted = await PermissionGuide.readGranted()
         guard granted.contains(.screenRecording), granted.contains(.accessibility) else { return }
         state.lastRestart = Date()

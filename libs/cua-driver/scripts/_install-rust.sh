@@ -344,6 +344,32 @@ MACOS_APP_SWAP_STARTED=0
 MACOS_APP_HAD_PREVIOUS=0
 MACOS_APP_INSTALL_COMMITTED=0
 MACOS_APP_BACKUP=""
+MACOS_AGENT_TO_RELOAD=""
+
+# KeepAlive can respawn the old executable between stop and ditto. Only
+# suspend the documented release job if it was loaded in this GUI session.
+pause_macos_launch_agent() {
+    local plist="$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist"
+    local service="gui/$UID/com.trycua.cua-driver"
+    [[ -f "$plist" ]] || return 0
+    launchctl print "$service" >/dev/null 2>&1 || return 0
+    if ! launchctl bootout "$service"; then
+        err "could not stop $service before replacing CuaDriver.app"
+        return 1
+    fi
+    MACOS_AGENT_TO_RELOAD="$plist"
+}
+
+resume_macos_launch_agent() {
+    local plist="$MACOS_AGENT_TO_RELOAD"
+    [[ -n "$plist" ]] || return 0
+    MACOS_AGENT_TO_RELOAD=""
+    if ! launchctl bootstrap "gui/$UID" "$plist"; then
+        err "could not restore the Cua Driver LaunchAgent. Retry with: launchctl bootstrap gui/$UID \"$plist\""
+        return 1
+    fi
+    log "reloaded the Cua Driver LaunchAgent with its existing settings"
+}
 
 restore_macos_app_backup_on_exit() {
     [[ "$MACOS_APP_SWAP_STARTED" == "1" ]] || return 0
@@ -395,6 +421,7 @@ forget_staged_macos_app() {
 
 cleanup_on_exit() {
     restore_macos_app_backup_on_exit
+    resume_macos_launch_agent || true
     forget_staged_macos_app
     rm -rf "$TMP_DIR" 2>/dev/null || true
     release_install_lock
@@ -1415,8 +1442,8 @@ if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
         fi
     fi
 
-    # Stop the old daemon while its verified bundle still exists. This avoids
-    # leaving a running process whose executable path disappears mid-upgrade.
+    # Stop the old daemon while its verified bundle still exists.
+    pause_macos_launch_agent
     stop_cua_driver_daemons
     show_cua_driver_daemon_survivors
     DAEMONS_STOPPED_BEFORE_SWAP=1
@@ -1515,6 +1542,7 @@ if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
     if ! macos_reset_tcc_after_requirement_change "$REQUIREMENT_COMPATIBILITY"; then
         exit 1
     fi
+    resume_macos_launch_agent
 else
     # Linux: versioned-dirs + atomic `current` symlink swap.
     #

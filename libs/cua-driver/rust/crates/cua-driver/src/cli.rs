@@ -4095,7 +4095,9 @@ fn run_permissions_status(json: bool) {
             }
             return;
         }
-        result.as_ref().and_then(daemon_permission_status)
+        result
+            .as_ref()
+            .and_then(|result| daemon_permission_status(result, json))
     } else {
         None
     };
@@ -4106,7 +4108,7 @@ fn run_permissions_status(json: bool) {
     let Some(mut structured) = daemon_status else {
         // No reliable answer. Emit NO accessibility/screen_recording booleans —
         // nothing downstream can misread a false "on".
-        let (reason, next_step) = permission_status_unavailable(cli_name);
+        let (reason, next_step) = permission_status_unavailable(cli_name, is_listening);
         if json {
             let payload = serde_json::json!({
                 "daemon_running": is_listening,
@@ -4140,11 +4142,13 @@ fn run_permissions_status(json: bool) {
     print!("{}", permission_status_text(&structured, cli_name));
 }
 
-fn daemon_permission_status(result: &serde_json::Value) -> Option<serde_json::Value> {
-    result
-        .get("structuredContent")
-        .filter(|status| status.get("accessibility").is_some())
-        .cloned()
+fn daemon_permission_status(result: &serde_json::Value, json: bool) -> Option<serde_json::Value> {
+    let status = result.get("structuredContent")?;
+    // Only macOS uses the grant formatter. Windows and Linux supply their
+    // own human-readable text and report capabilities in structuredContent.
+    let native = (status["uia"].is_boolean() && status["post_message"].is_boolean())
+        || (status["x11"].is_boolean() && status["wayland"].is_boolean());
+    (status.get("accessibility").is_some() || (json && native)).then(|| status.clone())
 }
 
 /// Trust the booleans only when they belong to the Cua Driver app itself
@@ -4172,9 +4176,10 @@ fn read_permissions_via_launchservices() -> Option<serde_json::Value> {
 }
 
 /// Why no reliable status is available, and the one thing to do next.
-fn permission_status_unavailable(cli_name: &str) -> (String, String) {
+fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String, String) {
     #[cfg(target_os = "macos")]
     {
+        let _ = is_listening;
         let app_path = crate::bundle::app_bundle_path();
         if !std::path::Path::new(&app_path).exists() {
             return (
@@ -4192,6 +4197,12 @@ fn permission_status_unavailable(cli_name: &str) -> (String, String) {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        if is_listening {
+            return (
+                "Cua Driver is running but didn't report its permissions.".to_owned(),
+                format!("run `{cli_name} doctor` to check the connection."),
+            );
+        }
         (
             "Couldn't read Cua Driver's permissions: Cua Driver isn't running.".to_owned(),
             format!("start it with `{cli_name} serve`, then run this again."),
@@ -7509,9 +7520,26 @@ mod tests {
             json!({"x11": false, "wayland": true, "atspi": false, "xsend_event": false}),
         ] {
             let result = json!({"structuredContent": status});
-            assert_eq!(daemon_permission_status(&result), Some(status));
+            assert_eq!(daemon_permission_status(&result, true), Some(status));
         }
-        assert_eq!(daemon_permission_status(&json!({"structuredContent": {}})), None);
+        assert_eq!(
+            daemon_permission_status(&json!({"structuredContent": {}}), true),
+            None
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn permission_status_distinguishes_a_missing_reply_from_a_stopped_driver() {
+        let (reason, next) = permission_status_unavailable("cua-driver", true);
+        assert_eq!(
+            reason,
+            "Cua Driver is running but didn't report its permissions."
+        );
+        assert!(next.contains("cua-driver doctor"));
+        let (reason, next) = permission_status_unavailable("cua-driver", false);
+        assert!(reason.contains("isn't running"));
+        assert!(next.contains("cua-driver serve"));
     }
 
     #[test]
@@ -7604,8 +7632,8 @@ mod tests {
         for text in [
             permission_status_text(&off, "cua-driver"),
             permission_status_text(&on, "cua-driver"),
-            permission_status_unavailable("cua-driver").0,
-            permission_status_unavailable("cua-driver").1,
+            permission_status_unavailable("cua-driver", false).0,
+            permission_status_unavailable("cua-driver", false).1,
         ] {
             for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");

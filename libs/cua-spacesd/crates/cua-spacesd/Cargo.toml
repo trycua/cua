@@ -75,6 +75,7 @@ platform-linux = { path = "../../../cua-driver/rust/crates/platform-linux" }
 # The guest mount of Cua Volume (`volume-mount`): FUSE over the file
 # operations protocol, served by the client.
 cua-volume = { path = "../../../cua/crates/cua-volume", features = ["fuse"] }
+socket2 = "0.6"
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]

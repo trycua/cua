@@ -62,6 +62,7 @@ pub(crate) trait LinuxCapture {
 pub(crate) trait LinuxKeyboard {
     /// `text`, already checked to be typable.
     fn type_text(&self, window: Option<u64>, text: &str) -> anyhow::Result<()>;
+    fn type_text_paced(&self, text: &str, gap: std::time::Duration) -> anyhow::Result<()>;
     fn press_key(&self, window: Option<u64>, key: &str) -> anyhow::Result<()>;
     /// A chord of modifiers and one final key.
     fn hotkey(&self, window: Option<u64>, keys: &[String]) -> anyhow::Result<()>;
@@ -156,7 +157,8 @@ pub(crate) enum KeyboardRoute {
     Niri,
     /// In-process zwp_virtual_keyboard_v1, chords only. A failure passes on.
     VirtualKeyboard,
-    /// `wtype`, then libei on a portal-input build. Terminal.
+    /// Terminal fallback: native virtual-keyboard text, `wtype` named keys
+    /// and chords, then libei on a portal-input build if unavailable.
     Wtype,
 }
 
@@ -378,6 +380,12 @@ impl LinuxKeyboard for LinuxRoutes {
     fn type_text(&self, window: Option<u64>, text: &str) -> anyhow::Result<()> {
         first_route("keyboard", &self.keyboard, |route| {
             route.type_text(window, text)
+        })
+    }
+
+    fn type_text_paced(&self, text: &str, gap: std::time::Duration) -> anyhow::Result<()> {
+        first_route("keyboard", &self.keyboard, |route| {
+            route.type_text_paced(text, gap)
         })
     }
 

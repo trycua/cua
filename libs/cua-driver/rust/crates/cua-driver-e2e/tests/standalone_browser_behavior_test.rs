@@ -182,6 +182,10 @@ fn standalone_web_popup_html() -> String {
   .popup-column { visibility: visible !important; position: fixed; top: 40%; bottom: 0;
                   width: 33vw; margin: 0; padding: 0; list-style: none; }
   .popup-fill { display: block; width: 100%; height: 100%; margin: 0; border: 0; }
+  /* Keep the single grid cell as large as the calendar column. A block
+     table leaves the row at its intrinsic size and the click hits AXTable. */
+  #popup-calendar table { display: table; table-layout: fixed; border-spacing: 0; }
+  #popup-calendar td { padding: 0; height: 100%; }
 </style>
 <div id="popup-results" class="popup-column" style="left:0" role="listbox"
      aria-label="Search results">
@@ -3247,6 +3251,16 @@ fn run_trusted_click_covered_ref(spec: &BrowserSpec) {
     );
 }
 
+fn start_prepare_recording(driver: &mut McpDriver, spec: &BrowserSpec) {
+    // These cases record a newly launched Helium window before the background
+    // sentinel takes focus. Allow its first macOS AX walk to finish so the
+    // recorder can also capture the after state on the same worker.
+    if cfg!(target_os = "macos") && spec.name == "helium" {
+        driver.set_behavior_recording_state_timeout_ms(5_000);
+    }
+    driver.start_behavior_recording();
+}
+
 fn run_prepare_isolated_launch(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-prepare-isolated",
@@ -3267,7 +3281,7 @@ fn run_prepare_isolated_launch(spec: &BrowserSpec) {
         let session = format!("standalone-prepare-{}", spec.name);
         let started = driver.call("start_session", serde_json::json!({ "session": session }));
         assert!(!started.is_error(), "start_session failed: {}", started.raw);
-        driver.start_behavior_recording();
+        start_prepare_recording(&mut driver, spec);
 
         let mut request = serde_json::json!({
             "session": session,
@@ -3861,7 +3875,7 @@ fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
             )
             .expect("hide fixture endpoint file");
             *evidence = recording_evidence(fixture.driver.recording_dir());
-            fixture.driver.start_behavior_recording();
+            start_prepare_recording(&mut fixture.driver, spec);
             let session = format!("helium-missing-active-port-{}", fixture.pid);
             let started = fixture
                 .driver
@@ -3897,7 +3911,7 @@ fn run_helium_setup_refusal(spec: &BrowserSpec) {
         |evidence| {
             let mut fixture = launch_unprepared_browser(spec, &scenario);
             *evidence = recording_evidence(fixture.driver.recording_dir());
-            fixture.driver.start_behavior_recording();
+            start_prepare_recording(&mut fixture.driver, spec);
             let session = format!("helium-setup-refusal-{}", fixture.pid);
             let started = fixture
                 .driver

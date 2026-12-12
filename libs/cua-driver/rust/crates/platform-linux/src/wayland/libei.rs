@@ -1389,7 +1389,7 @@ impl EisState {
         if keys_only || text.contains('\n') {
             // Return is a key too, so a line break needs a keyboard state keys can trust.
             let (map, keyboard) = match &self.keymap {
-                Some(map) => (map, keyboard_now(self.keyboard, desktop, map)?),
+                Some(map) => (map, keyboard_now(self.keyboard, desktop, map, xkb, &text)?),
                 None => return Err(refused("the compositor announced no keyboard layout")),
             };
             match plan_keys(xkb, &text, map, keyboard) {
@@ -1676,13 +1676,17 @@ struct KeyboardState {
 
 /// The keyboard's state right now: what EIS last said or, when it has said
 /// nothing, what the compositor said when asked. A keymap with several layouts and
-/// no word on which is active is refused, since any guess can type wrong letters.
-/// So is a held or latched modifier key, or no word on them, since a held Shift
-/// turns `a` into `A`, `1` into `!` and Return into Shift+Return.
+/// no word on which is active is refused, since a guess can type wrong letters —
+/// unless every layout types `text` with the same keys, since then the active one
+/// cannot change what the app receives. So is a held or latched modifier key, or
+/// no word on them, since a held Shift turns `a` into `A`, `1` into `!` and Return
+/// into Shift+Return.
 fn keyboard_now(
     reported: Option<KeyboardState>,
     desktop: DesktopFacts,
     map: &xkb::Keymap,
+    xkb: &Xkb1,
+    text: &str,
 ) -> anyhow::Result<KeyboardState> {
     if let Some(keyboard) = reported {
         if keyboard.depressed | keyboard.latched != 0 {
@@ -1690,35 +1694,64 @@ fn keyboard_now(
         }
         return Ok(keyboard);
     }
-    let group = match desktop.active_layout {
-        Some(group) => group,
-        None if map.num_layouts() <= 1 => 0,
-        None => {
-            return Err(refused(format!(
-                "the keymap has {} layouts and the compositor doesn't say which is active",
-                map.num_layouts()
-            )))
-        }
-    };
-    let locks = desktop.lock_keys.ok_or_else(|| {
-        refused(
-            "the compositor doesn't say which lock and modifier keys are on, so keys could \
-             type something else; on KDE Plasma 6.3 to 6.5, `cua-driver kwin-capture on` lets \
-             the driver read them",
-        )
-    })?;
+    let several_layouts = map.num_layouts() > 1;
+    let locks =
+        match desktop.lock_keys {
+            Some(locks) => locks,
+            None if several_layouts && desktop.active_layout.is_none() => {
+                return Err(layout_unknown(map.num_layouts()))
+            }
+            None => return Err(refused(
+                "the compositor doesn't say which lock and modifier keys are on, so keys could \
+                 type something else; on KDE Plasma 6.3 to 6.5, `cua-driver kwin-capture on` lets \
+                 the driver read them",
+            )),
+        };
     if locks.modifier_held {
         return Err(refused(MODIFIER_HELD));
     }
-    let lock_mask = |on: bool, name: &str| match on {
+    let state = |group: u32| KeyboardState {
+        group,
+        locked: lock_mask(map, locks),
+        ..KeyboardState::default()
+    };
+    let group = match desktop.active_layout {
+        Some(group) => group,
+        None if !several_layouts => 0,
+        None => {
+            let keys = plan_keys(xkb, text, map, state(0)).ok();
+            let same = keys.as_ref().is_some_and(|keys| {
+                (1..map.num_layouts()).all(|group| {
+                    plan_keys(xkb, text, map, state(group)).ok().as_ref() == Some(keys)
+                })
+            });
+            if !same {
+                return Err(layout_unknown(map.num_layouts()));
+            }
+            0
+        }
+    };
+    Ok(state(group))
+}
+
+/// The lock and modifier keys a plan holds, as xkb modifier bits.
+fn lock_mask(map: &xkb::Keymap, locks: LockKeys) -> u32 {
+    let mask = |on: bool, name: &str| match on {
         true => 1_u32.checked_shl(map.mod_get_index(name)).unwrap_or(0),
         false => 0,
     };
-    Ok(KeyboardState {
-        group,
-        locked: lock_mask(locks.caps, xkb::MOD_NAME_CAPS) | lock_mask(locks.num, xkb::MOD_NAME_NUM),
-        ..KeyboardState::default()
-    })
+    mask(locks.caps, xkb::MOD_NAME_CAPS) | mask(locks.num, xkb::MOD_NAME_NUM)
+}
+
+/// A refusal that names what the user can change when the compositor offers
+/// several layouts but not the one that is active.
+fn layout_unknown(count: u32) -> anyhow::Error {
+    refused(format!(
+        "the compositor's keymap has {count} layouts and it doesn't say which is active; check \
+         the session's input sources (GNOME: Settings > Keyboard > Input Sources; KDE: System \
+         Settings > Input Devices > Keyboard > Layouts), or use set_value on the element, or \
+         clipboard_write and then hotkey ctrl+v"
+    ))
 }
 
 const MODIFIER_HELD: &str =
@@ -2862,8 +2895,61 @@ mod typing_route_tests {
         let (result, events) = on_silent_compositor(&local, "y", facts(true));
         assert_eq!(
             result.unwrap_err().to_string(),
-            "foreground_unavailable: the keymap has 2 layouts and the compositor doesn't say \
-             which is active; nothing was typed"
+            "foreground_unavailable: the compositor's keymap has 2 layouts and it doesn't say \
+             which is active; check the session's input sources (GNOME: Settings > Keyboard > \
+             Input Sources; KDE: System Settings > Input Devices > Keyboard > Layouts), or use \
+             set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was \
+             typed"
+        );
+        assert_eq!(events, []);
+    }
+
+    /// Text every layout types with the same keys needs no word on the active
+    /// layout: the same keys reach the app whichever one is active.
+    #[test]
+    fn text_every_layout_types_the_same_needs_no_active_layout() {
+        let local = LocalEis::start(None);
+        let known = DesktopFacts {
+            x11_app_may_have_focus: true,
+            active_layout: Some(0),
+            lock_keys: Some(LockKeys::default()),
+            window_bound: false,
+        };
+        // The first text taps Shift once to see if the compositor reports.
+        let (result, events) = on_silent_compositor(&local, "a", known);
+        result.unwrap();
+        assert_eq!(events, [tap(LEFT_SHIFT), tap(A)].concat());
+
+        // `a` and `b` sit on the same keys in `us` and `de`.
+        let silent = DesktopFacts {
+            active_layout: None,
+            ..known
+        };
+        let (result, events) = on_silent_compositor(&local, "ab", silent);
+        result.unwrap();
+        assert_eq!(events, [tap(A), tap(48)].concat());
+
+        // Caps Lock changes the keys, and both layouts still agree on them.
+        let caps = DesktopFacts {
+            lock_keys: Some(LockKeys {
+                caps: true,
+                ..LockKeys::default()
+            }),
+            ..silent
+        };
+        let (result, events) = on_silent_compositor(&local, "a", caps);
+        result.unwrap();
+        assert_eq!(events, held(LEFT_SHIFT, A));
+
+        // `y` is another key in `de`, so a guess could type `z`: refuse.
+        let (result, events) = on_silent_compositor(&local, "y", silent);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "foreground_unavailable: the compositor's keymap has 2 layouts and it doesn't say \
+             which is active; check the session's input sources (GNOME: Settings > Keyboard > \
+             Input Sources; KDE: System Settings > Input Devices > Keyboard > Layouts), or use \
+             set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was \
+             typed"
         );
         assert_eq!(events, []);
     }
@@ -2899,6 +2985,56 @@ mod typing_route_tests {
             ..unknown
         };
         let (result, events) = on_silent_compositor(&local, "1", held);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("foreground_unavailable: {MODIFIER_HELD}; nothing was typed")
+        );
+        assert_eq!(events, []);
+    }
+
+    /// When nothing can be typed anyway, the refusal names the state that stops
+    /// it: an unknown layout keeps the layout message even without lock keys, and
+    /// a held modifier is named before the layouts.
+    #[test]
+    fn several_layouts_name_the_unknown_state_that_stops_typing() {
+        let local = LocalEis::start(None);
+        // The first text taps Shift once to see if the compositor reports.
+        let (result, events) = on_silent_compositor(
+            &local,
+            "a",
+            DesktopFacts {
+                x11_app_may_have_focus: true,
+                active_layout: Some(0),
+                lock_keys: Some(LockKeys::default()),
+                window_bound: false,
+            },
+        );
+        result.unwrap();
+        assert_eq!(events, [tap(LEFT_SHIFT), tap(A)].concat());
+
+        let ambiguous = DesktopFacts {
+            active_layout: None,
+            ..facts(true)
+        };
+        let (result, events) = on_silent_compositor(&local, "a", ambiguous);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "foreground_unavailable: the compositor's keymap has 2 layouts and it doesn't say \
+             which is active; check the session's input sources (GNOME: Settings > Keyboard > \
+             Input Sources; KDE: System Settings > Input Devices > Keyboard > Layouts), or use \
+             set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was \
+             typed"
+        );
+        assert_eq!(events, []);
+
+        let held = DesktopFacts {
+            lock_keys: Some(LockKeys {
+                modifier_held: true,
+                ..LockKeys::default()
+            }),
+            ..ambiguous
+        };
+        let (result, events) = on_silent_compositor(&local, "a", held);
         assert_eq!(
             result.unwrap_err().to_string(),
             format!("foreground_unavailable: {MODIFIER_HELD}; nothing was typed")

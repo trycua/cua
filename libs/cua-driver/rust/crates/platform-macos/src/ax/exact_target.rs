@@ -571,8 +571,11 @@ struct AxWindowRecord {
     minimized: Option<bool>,
 }
 
-/// Map the application's fresh `AXWindows` — plus the requested window when it
-/// is on another Space — through `_AXUIElementGetWindow`. Windows whose id the
+/// Map the application's fresh `AXWindows` — plus the requested window when
+/// `AXWindows` omits it but `AXChildren`, `AXFocusedWindow`, `AXMainWindow` or
+/// (off-Space) the remote-token probe proves it — through
+/// `_AXUIElementGetWindow`. This is the same resolution the snapshot uses, so a
+/// window `get_window_state` shows is the window input can address. Windows whose id the
 /// SPI cannot resolve are omitted: an unmappable window can never satisfy an
 /// exact-target requirement.
 unsafe fn ax_window_records(app: AXUIElementRef, pid: i32, window_id: u32) -> Vec<AxWindowRecord> {
@@ -817,9 +820,122 @@ pub(crate) fn locked_on_screen_siblings(
 #[cfg(test)]
 mod tests {
     use super::{
-        count_competing_keyboard_destinations, detached_menu, parentless_menu,
+        ax_target_window, count_competing_keyboard_destinations, detached_menu, parentless_menu,
         resolve_owning_window, subtree_contains, AxWindowId, AxWindowRecord, WindowServerRow,
     };
+    use crate::ax::bindings::{find_unlisted_window, first_matching_window_in};
+    use cua_driver_core::background_input::{
+        decide_background_input, refusal_codes, BackgroundAction, BackgroundInputDecision,
+        BackgroundTargetFacts, ElementAncestry, ExactWindowTarget, WindowServerOwnership,
+    };
+
+    /// A fake AX window element: (AXRole, `_AXUIElementGetWindow`).
+    type FakeWindow = (&'static str, Option<u32>);
+
+    /// The background-input decision for `requested` when `AXWindows` lists
+    /// `listed` and the app's `AXChildren` / `AXFocusedWindow` / `AXMainWindow`
+    /// expose `exposed`, on the current Space. Mirrors the record and facts
+    /// path of `gather_background_facts`.
+    fn decide_for(
+        requested: u32,
+        listed: &[u32],
+        exposed: Vec<FakeWindow>,
+        action: BackgroundAction,
+    ) -> BackgroundInputDecision {
+        let mut windows: Vec<FakeWindow> =
+            listed.iter().map(|&id| ("AXWindow", Some(id))).collect();
+        let is_listed = windows.iter().any(|w| w.1 == Some(requested));
+        windows.extend(find_unlisted_window(
+            is_listed,
+            || {
+                first_matching_window_in(
+                    exposed,
+                    |w: &FakeWindow| w.0 == "AXWindow" && w.1 == Some(requested),
+                    drop,
+                )
+            },
+            || false,
+            || panic!("an on-screen window must not use the remote-token probe"),
+        ));
+        let records: Vec<AxWindowRecord> = windows
+            .iter()
+            .filter_map(|w| w.1)
+            .map(|window_id| AxWindowRecord {
+                window_id,
+                minimized: Some(false),
+            })
+            .collect();
+        let ax_target = ax_target_window(requested, &records, Vec::new);
+        let target = records.iter().find(|r| r.window_id == ax_target);
+        let facts = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::SamePid,
+            ax_window_present: target.is_some(),
+            target_minimized: target.and_then(|r| r.minimized),
+            app_hidden: Some(false),
+            // The requested window is the app's focused window.
+            competing_keyboard_destinations: count_competing_keyboard_destinations(
+                42,
+                ax_target,
+                std::iter::empty(),
+                &records,
+                target.is_some(),
+            ),
+            element: ElementAncestry::NotAddressed,
+            screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
+        };
+        decide_background_input(
+            ExactWindowTarget {
+                pid: 42,
+                window_id: requested,
+            },
+            &facts,
+            action,
+        )
+    }
+
+    const KEYBOARD_ACTIONS: [BackgroundAction; 2] =
+        [BackgroundAction::InsertText, BackgroundAction::GenericKey];
+
+    /// Some apps (LibreOffice's reused document frame) expose an on-screen
+    /// window through `AXChildren` / `AXFocusedWindow` / `AXMainWindow` with an
+    /// exact CGWindowID match while leaving it out of `AXWindows`. The snapshot
+    /// sees that window, so keyboard input to it must not be refused as
+    /// `off_space_or_ax_unresolved`.
+    #[test]
+    fn a_window_exposed_outside_ax_windows_with_its_exact_id_is_allowed() {
+        for action in KEYBOARD_ACTIONS {
+            let decision = decide_for(7, &[], vec![("AXWindow", Some(7))], action);
+            assert!(decision.is_execute(), "{action:?}: {decision:?}");
+            let decision = decide_for(
+                7,
+                &[],
+                vec![("AXMenuBar", None), ("AXWindow", Some(7))],
+                action,
+            );
+            assert!(decision.is_execute(), "{action:?}: {decision:?}");
+        }
+    }
+
+    /// A different window of the same app never stands in for the requested
+    /// one, wherever AX exposes it.
+    #[test]
+    fn a_sibling_window_still_refuses_as_off_space_or_ax_unresolved() {
+        for action in KEYBOARD_ACTIONS {
+            for (listed, exposed) in [
+                (&[][..], vec![("AXWindow", Some(8))]),
+                (&[8][..], vec![("AXWindow", Some(8)), ("AXGroup", Some(7))]),
+                (&[8][..], vec![]),
+            ] {
+                let decision = decide_for(7, listed, exposed, action);
+                let BackgroundInputDecision::Refuse(refusal) = decision else {
+                    panic!("{action:?}: a sibling must not unlock input, got {decision:?}");
+                };
+                assert_eq!(refusal.code, refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED);
+            }
+        }
+    }
 
     /// A fake AX node: (role, AXParent index, CGWindowID).
     type FakeNode = (&'static str, Option<usize>, Option<u32>);

@@ -1318,8 +1318,12 @@ fn should_probe_off_space_window(
 }
 
 /// `AXWindows` of `pid`'s application element, plus the requested window when
-/// `AXWindows` does not list it because it is on another Space. Returns
-/// retained elements the caller must release.
+/// `AXWindows` does not list it. Some apps expose an on-screen window only
+/// through `AXChildren`, `AXFocusedWindow` or `AXMainWindow` (LibreOffice
+/// reuses one document frame that way), and macOS drops windows on other
+/// Spaces from the list. See [`find_unlisted_window`] for the lookup order;
+/// every source admits only an `AXWindow` whose `_AXUIElementGetWindow` is
+/// exactly `window_id`. Returns retained elements the caller must release.
 ///
 /// # Safety
 ///
@@ -1349,22 +1353,55 @@ pub unsafe fn copy_ax_windows_including_or_error(
     let listed = windows
         .iter()
         .any(|&window| ax_get_window_id(window) == Some(window_id));
-    if should_probe_off_space_window(listed, || {
-        crate::windows::window_space_view_by_id(window_id)
-    }) {
-        let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
-        windows.extend(
-            copy_app_window_by_attribute(pid, window_id, deadline)
-                .or_else(|| copy_ax_window_by_remote_token(pid, window_id, deadline)),
-        );
-    }
+    let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+    windows.extend(find_unlisted_window(
+        listed,
+        || copy_app_window_by_attribute(pid, window_id, deadline),
+        || {
+            should_probe_off_space_window(false, || {
+                crate::windows::window_space_view_by_id(window_id)
+            })
+        },
+        || copy_ax_window_by_remote_token(pid, window_id, deadline),
+    ));
     (windows, error)
 }
 
-/// The app's focused window, main window, or focused element's window when
-/// it is `window_id`. AX keeps these for a window on another Space, so they
-/// find the usual target (the window the user last worked in) without the
-/// remote-token probe, whose id range and deadline a large app can exceed.
+/// The requested window when `AXWindows` did not list it.
+///
+/// The cheap lookup (`AXFocusedWindow`, `AXMainWindow`, the focused element's
+/// window, then the application's `AXChildren`) runs for every unlisted
+/// window: an app may keep an on-screen window out of `AXWindows` while still
+/// exposing it there, and the snapshot already reads `AXChildren`, so input
+/// must resolve the same window the snapshot showed. The remote-token probe
+/// is costly and runs only when `should_probe` says the window is off-Space
+/// (see [`should_probe_off_space_window`]). Each source returns only an
+/// element that is exactly the requested window, so a sibling window is never
+/// returned in its place.
+pub(crate) fn find_unlisted_window<E>(
+    listed: bool,
+    by_reference: impl FnOnce() -> Option<E>,
+    should_probe: impl FnOnce() -> bool,
+    by_remote_token: impl FnOnce() -> Option<E>,
+) -> Option<E> {
+    if listed {
+        return None;
+    }
+    by_reference().or_else(|| {
+        if should_probe() {
+            by_remote_token()
+        } else {
+            None
+        }
+    })
+}
+
+/// The app's focused window, main window, focused element's window, or an
+/// `AXWindow` in the app's `AXChildren`, when it is `window_id`. AX keeps the
+/// first three for a window on another Space, so they find the usual target
+/// (the window the user last worked in) without the remote-token probe, whose
+/// id range and deadline a large app can exceed. `AXChildren` covers an
+/// on-screen window the app lists there but not in `AXWindows`.
 /// It shares the probe's `deadline`: each read waits at most the time left,
 /// so an app that stops answering cannot hold the lookup past it. Returns a
 /// retained element the caller must release.
@@ -1402,11 +1439,14 @@ unsafe fn copy_app_window_by_attribute(
     let candidates = std::iter::once_with(|| read_app("AXFocusedWindow"))
         .chain(std::iter::once_with(|| read_app("AXMainWindow")))
         .chain(std::iter::once_with(focused_element_window));
-    let found = first_matching_window(
-        candidates,
-        |&window| is_window_with_id(window, window_id, deadline, None),
-        |window| CFRelease(window as CFTypeRef),
-    );
+    let is_target = |&window: &AXUIElementRef| is_window_with_id(window, window_id, deadline, None);
+    let release = |window: AXUIElementRef| CFRelease(window as CFTypeRef);
+    let found = first_matching_window(candidates, is_target, release).or_else(|| {
+        if !within_deadline(app) {
+            return None;
+        }
+        first_matching_window_in(copy_children(app), is_target, release)
+    });
     CFRelease(app as CFTypeRef);
     // The snapshot walk reads the whole subtree through this element; give it
     // the system default timeout, as the remote-token probe does.
@@ -1430,6 +1470,24 @@ fn first_matching_window<E>(
         release(candidate);
     }
     None
+}
+
+/// The one candidate of an already-read list that `is_target` accepts,
+/// releasing every other one, including those after the match.
+pub(crate) fn first_matching_window_in<E>(
+    candidates: Vec<E>,
+    is_target: impl Fn(&E) -> bool,
+    release: impl Fn(E),
+) -> Option<E> {
+    let mut found = None;
+    for candidate in candidates {
+        if found.is_none() && is_target(&candidate) {
+            found = Some(candidate);
+        } else {
+            release(candidate);
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -1560,6 +1618,81 @@ mod tests {
         assert_eq!(&token[4..8], &[0, 0, 0, 0]);
         assert_eq!(&token[8..12], &0x636f_636fi32.to_ne_bytes());
         assert_eq!(&token[12..20], &42u64.to_ne_bytes());
+    }
+
+    /// A fake AX element: (AXRole, `_AXUIElementGetWindow`).
+    type FakeElement = (&'static str, Option<u32>);
+
+    fn is_window_7(element: &FakeElement) -> bool {
+        element.0 == "AXWindow" && element.1 == Some(7)
+    }
+
+    /// An on-screen window that `AXWindows` omits but `AXFocusedWindow`,
+    /// `AXMainWindow` or `AXChildren` exposes resolves without the off-Space
+    /// probe: the cheap lookup runs for every unlisted window.
+    #[test]
+    fn an_unlisted_on_screen_window_resolves_through_the_cheap_lookup() {
+        let found = find_unlisted_window(
+            false,
+            || Some(("AXWindow", Some(7))),
+            || false,
+            || panic!("an on-screen window must not pay for the remote-token probe"),
+        );
+        assert_eq!(found, Some(("AXWindow", Some(7))));
+    }
+
+    #[test]
+    fn the_remote_token_probe_runs_only_for_off_space_windows() {
+        let not_off_space: Option<FakeElement> =
+            find_unlisted_window(false, || None, || false, || panic!("probe must not run"));
+        assert_eq!(not_off_space, None);
+        let off_space =
+            find_unlisted_window(false, || None, || true, || Some(("AXWindow", Some(7))));
+        assert_eq!(off_space, Some(("AXWindow", Some(7))));
+        let listed: Option<FakeElement> = find_unlisted_window(
+            true,
+            || panic!("a listed window needs no lookup"),
+            || panic!("a listed window needs no Space view"),
+            || panic!("a listed window needs no probe"),
+        );
+        assert_eq!(listed, None);
+    }
+
+    /// `AXChildren` yields the exact `AXWindow` only; the menu bar, sibling
+    /// windows and a non-window with the same id are released, not returned.
+    #[test]
+    fn app_children_yield_only_the_exact_window() {
+        use std::cell::RefCell;
+        let released = RefCell::new(Vec::new());
+        let children = vec![
+            ("AXMenuBar", None),
+            ("AXWindow", Some(8)),
+            ("AXGroup", Some(7)),
+            ("AXWindow", Some(7)),
+            ("AXWindow", Some(9)),
+        ];
+        let found =
+            first_matching_window_in(children, is_window_7, |e| released.borrow_mut().push(e));
+        assert_eq!(found, Some(("AXWindow", Some(7))));
+        assert_eq!(
+            *released.borrow(),
+            [
+                ("AXMenuBar", None),
+                ("AXWindow", Some(8)),
+                ("AXGroup", Some(7)),
+                ("AXWindow", Some(9)),
+            ]
+        );
+
+        let released = RefCell::new(Vec::new());
+        let siblings = vec![("AXWindow", Some(8)), ("AXWindow", Some(9))];
+        let none =
+            first_matching_window_in(siblings, is_window_7, |e| released.borrow_mut().push(e));
+        assert_eq!(
+            none, None,
+            "a sibling window never stands in for the target"
+        );
+        assert_eq!(released.borrow().len(), 2);
     }
 
     fn space_view(on_current_space: Option<bool>, is_on_screen: bool) -> WindowSpaceView {

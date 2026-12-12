@@ -429,7 +429,7 @@ impl Tool for LaunchAppTool {
         // there. No-op for AUMID tokens / plain paths without args / UWP
         // `shell:appsFolder\..!..` tokens.
         let (target_file_opt, extra_joined) = {
-            let base_extra = extra_args.join(" ");
+            let base_extra = crate::cmdline_quote::join_windows_args(&extra_args);
             if launch_path_opt.is_some() {
                 if let Some(t) = resolved_target.as_deref() {
                     let (file, args_tail) = split_launchable_target(t);

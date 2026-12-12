@@ -4,7 +4,6 @@
 //! Only windows created during this launch are eligible, including when
 //! LaunchServices hands the request to an existing process.
 use crate::{
-    apps::nsworkspace::LaunchVisibility,
     virtual_display::{self, DisplayInfo},
     windows::{self, WindowInfo},
 };
@@ -23,20 +22,10 @@ pub(super) fn display(id: u32) -> Option<DisplayInfo> {
 pub(super) struct Placement {
     id: u32,
     before: HashSet<u32>,
-    pub(super) visibility: LaunchVisibility,
 }
 
 impl Placement {
-    pub(super) fn prepare(
-        id: u32,
-        bundle: Option<&str>,
-        new_instance: bool,
-    ) -> anyhow::Result<Self> {
-        // Never ask LaunchServices to hide a user's running application.
-        let hides = new_instance
-            || bundle.is_some_and(|bid| {
-                crate::apps::nsworkspace::running_pids_for_bundle(bid).is_empty()
-            });
+    pub(super) fn prepare(id: u32) -> anyhow::Result<Self> {
         let windows = windows::all_windows_any_layer();
         anyhow::ensure!(!windows.is_empty(), "Cannot identify pre-existing windows");
         anyhow::ensure!(
@@ -46,11 +35,6 @@ impl Placement {
         Ok(Self {
             id,
             before: windows.into_iter().map(|w| w.window_id).collect(),
-            visibility: if hides {
-                LaunchVisibility::HiddenUntilPlaced
-            } else {
-                LaunchVisibility::PreserveExisting
-            },
         })
     }
 
@@ -64,7 +48,12 @@ impl Placement {
         windows
     }
 
-    pub(super) fn finish(&self, pid: i32, budget: Duration) -> Result<Vec<WindowInfo>, String> {
+    pub(super) fn finish(
+        &self,
+        pid: i32,
+        hidden_launch: bool,
+        budget: Duration,
+    ) -> Result<Vec<WindowInfo>, String> {
         let deadline = Instant::now() + budget;
         // Keep observing through the launch guard, even after the first
         // document appears. AX can lag WindowServer during a cold start.
@@ -110,7 +99,7 @@ impl Placement {
             let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
                 .ok_or("Launched application exited")?;
             if app.isHidden() {
-                if self.visibility != LaunchVisibility::HiddenUntilPlaced {
+                if !hidden_launch {
                     return Err("The existing application is hidden. Use a new instance to avoid revealing its windows".into());
                 }
                 if !app.unhide() {
@@ -155,7 +144,6 @@ mod tests {
         let placement = Placement {
             id: 9,
             before: HashSet::from([1]),
-            visibility: LaunchVisibility::PreserveExisting,
         };
         let target = DisplayInfo {
             display_id: 9,

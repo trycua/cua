@@ -262,7 +262,6 @@ impl Tool for LaunchAppTool {
             || !env.is_empty()
             || creates_new_instance;
 
-        let placement_bundle = response_bundle_id.clone();
         let window_ms = if display_id.is_some() || slow_launch_path {
             2500
         } else {
@@ -275,28 +274,23 @@ impl Tool for LaunchAppTool {
         // upgrade happens AFTER the blocking call returns (back on the
         // async runtime), then we sleep holding the targeted lease.
         let launch_result = tokio::task::spawn_blocking(move || {
-            let placement = display_id
-                .map(|id| {
-                    placement::Placement::prepare(
-                        id,
-                        placement_bundle.as_deref(),
-                        creates_new_instance,
-                    )
-                })
-                .transpose()?;
-            let pid = if let Some(target) = &placement {
+            let placement = display_id.map(placement::Placement::prepare).transpose()?;
+            let mut hidden_launch = false;
+            let pid = if placement.is_some() {
                 let app = bundle_id
                     .map(crate::apps::AppLocator::BundleId)
                     .or(located)
                     .expect("validated launch target");
-                crate::apps::launch_with_urls_located(
+                let launched = crate::apps::launch_with_urls_located(
                     app,
                     &urls,
                     &additional_arguments,
                     &env,
                     creates_new_instance,
-                    target.visibility,
-                )?
+                    crate::apps::nsworkspace::LaunchVisibility::AgentDisplay,
+                )?;
+                hidden_launch = launched.hidden_launch;
+                launched.pid
             } else if let Some(ref bid) = bundle_id {
                 if urls.is_empty()
                     && additional_arguments.is_empty()
@@ -330,12 +324,15 @@ impl Tool for LaunchAppTool {
                         creates_new_instance,
                         crate::apps::nsworkspace::LaunchVisibility::Ordinary,
                     )?
+                    .pid
                 }
             };
 
             // Start watching immediately, before enumerating running apps.
             let placement_task = placement.map(|target| {
-                tokio::task::spawn_blocking(move || target.finish(pid, guard_duration))
+                tokio::task::spawn_blocking(move || {
+                    target.finish(pid, hidden_launch, guard_duration)
+                })
             });
             let windows = if placement_task.is_some() {
                 Vec::new()

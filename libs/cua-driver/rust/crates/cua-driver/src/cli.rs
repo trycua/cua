@@ -2082,13 +2082,23 @@ pub fn run_mcp_via_daemon_proxy<F>(
 where
     F: FnOnce(McpDaemonStartup, bool, &'static str),
 {
-    let mut on_startup = Some(on_startup);
     // The UIAccess helper is a daemon-internal privilege boundary. Public MCP
     // clients always enter through the canonical service authorization path;
     // they must never select the helper merely because its pipe exists.
     let socket_path = socket.unwrap_or_else(crate::serve::default_socket_path);
 
-    let already_running = crate::serve::is_daemon_listening(&socket_path);
+    ensure_mcp_daemon(&socket_path, grants, on_startup)?;
+    run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only, grants))
+}
+
+/// Use the same endpoint, grant and embedded-host rules on startup and recovery.
+pub(crate) fn ensure_mcp_daemon(
+    socket_path: &str,
+    grants: &[String],
+    on_startup: impl FnOnce(McpDaemonStartup, bool, &'static str),
+) -> anyhow::Result<()> {
+    let mut on_startup = Some(on_startup);
+    let already_running = crate::serve::is_daemon_listening(socket_path);
     if already_running && !grants.is_empty() {
         if let Some(on_startup) = on_startup.take() {
             on_startup(McpDaemonStartup::AlreadyRunning, false, "none");
@@ -2138,7 +2148,7 @@ where
             }
             true
         };
-        if let Err(error) = launch_daemon_and_wait(&socket_path, 10, grants, experimental_history) {
+        if let Err(error) = launch_daemon_and_wait(socket_path, 10, grants, experimental_history) {
             if let Some(on_startup) = on_startup.take() {
                 on_startup(
                     if error.kind == LaunchDaemonErrorKind::Timeout {
@@ -2159,7 +2169,7 @@ where
         on_startup(daemon, true, "none");
     }
 
-    run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only))
+    Ok(())
 }
 
 pub(crate) fn run_mcp_runtime<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -2168,10 +2178,7 @@ pub(crate) fn run_mcp_runtime<T>(future: impl std::future::Future<Output = T>) -
         .build()
         .expect("tokio runtime");
     let result = rt.block_on(future);
-    // Tokio stdin uses an uncancellable blocking read. After control loss the
-    // MCP client can still hold stdin open; waiting for that read during Drop
-    // would keep the failed proxy process alive and prevent client recovery.
-    // run_proxy has already dropped its scoped daemon control connection.
+    // Tokio stdin can leave an uncancellable blocking read on shutdown.
     rt.shutdown_background();
     result
 }

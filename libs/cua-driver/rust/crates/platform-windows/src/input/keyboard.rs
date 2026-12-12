@@ -782,14 +782,8 @@ pub fn send_text_synthesized_paced_after_focus(
 
     with_confirmed_foreground(target, "text delivery", focus, |att, ft, turn| unsafe {
         if let Some(att) = att {
-            let ranges = if type_pacing::is_batched(delay_ms) {
-                type_pacing::plan_chunks(&unit_kinds(&units), type_pacing::BATCH_UNITS)
-            } else {
-                (0..n).map(|i| i..i + 1).collect()
-            };
-            for range in ranges {
+            for (range, events) in foreground_events(&units, delay_ms) {
                 let k = range.start;
-                let batch = &units[range.clone()];
                 let actual = GetForegroundWindow();
                 if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64) {
                     *turn = TypingTurn::Lost;
@@ -802,7 +796,6 @@ pub fn send_text_synthesized_paced_after_focus(
                         ),
                     ));
                 }
-                let events = batch_events(batch);
                 let read = att.send_and_await_read(&events, Duration::from_secs(2));
                 *turn = match read {
                     UnitRead::Read => TypingTurn::Drained,
@@ -1515,6 +1508,21 @@ fn unit_down_up(unit: &TextUnit) -> (INPUT, INPUT) {
     }
 }
 
+fn foreground_events(
+    units: &[TextUnit],
+    delay_ms: u64,
+) -> impl Iterator<Item = (std::ops::Range<usize>, Vec<INPUT>)> + '_ {
+    let ranges = if type_pacing::is_batched(delay_ms) {
+        type_pacing::plan_chunks(&unit_kinds(units), type_pacing::BATCH_UNITS)
+    } else {
+        (0..units.len()).map(|i| i..i + 1).collect()
+    };
+    ranges.into_iter().map(|range| {
+        let events = batch_events(&units[range.clone()]);
+        (range, events)
+    })
+}
+
 /// One batch's key events followed by one drain sentinel, for a single SendInput.
 fn batch_events(units: &[TextUnit]) -> Vec<INPUT> {
     let mut events = Vec::with_capacity(units.len() * 2 + 2);
@@ -1950,6 +1958,30 @@ mod text_unit_tests {
             assert_eq!(batch_events(batch).len(), batch.len() * 2 + 2);
         }
         assert_eq!(next, units.len());
+    }
+
+    #[test]
+    fn foreground_read_ahead_cannot_repeat_the_last_packet() {
+        for text in [
+            "Send the report to the team today.",
+            " demo test 123, x-y.z_1 Hello World!",
+            "x-y.z_1🙂",
+        ] {
+            let units = text_units(text);
+            let mut received = Vec::new();
+            for (_, events) in foreground_events(&units, type_pacing::DEFAULT_DELAY_MS) {
+                // A reader can dequeue all packets before translating the first.
+                assert_eq!(events.len(), 4, "one down/up pair per drain sentinel");
+                let keys = events
+                    .iter()
+                    .map(|event| unsafe { event.Anonymous.ki })
+                    .collect::<Vec<_>>();
+                assert_eq!(keys[2].wVk, DRAIN_SENTINEL_VK);
+                assert_eq!(keys[3].wVk, DRAIN_SENTINEL_VK);
+                received.push(keys[0].wScan);
+            }
+            assert_eq!(received, text.encode_utf16().collect::<Vec<_>>());
+        }
     }
 
     #[test]

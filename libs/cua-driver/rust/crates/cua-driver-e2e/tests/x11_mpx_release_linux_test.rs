@@ -15,6 +15,10 @@ use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, EventMask, WindowClass};
 use x11rb::rust_connection::RustConnection;
 
+// The master list is display-wide. Keep the other fixture off the display
+// until the post-action snapshot has been checked.
+static DISPLAY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn fixture() -> (RustConnection, u64) {
     assert_eq!(
         std::env::var("CUA_DRIVER_RS_REMOVE_MPX_MASTERS").as_deref(),
@@ -59,6 +63,7 @@ fn masters(conn: &RustConnection) -> Vec<(u16, Vec<u8>)> {
 #[test]
 #[ignore = "requires a disposable X11 display with MPX removal enabled"]
 fn hover_releases_its_master_keyboard_before_returning() {
+    let _display = DISPLAY_LOCK.lock().unwrap();
     let (conn, target_window) = fixture();
     let before = masters(&conn);
     let hover = VirtualPointerHover {
@@ -75,6 +80,7 @@ fn hover_releases_its_master_keyboard_before_returning() {
 #[test]
 #[ignore = "requires disposable Xorg with MPX removal enabled and writable uinput"]
 fn keyboard_and_click_release_their_pair_between_actions() {
+    let _display = DISPLAY_LOCK.lock().unwrap();
     let (conn, target_window) = fixture();
     let before = masters(&conn);
     let session = "chrome";

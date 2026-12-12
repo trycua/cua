@@ -2156,6 +2156,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn streamed_left_click_primes_once_and_waits_for_the_viewers_release() {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        for (available, route) in [(true, PostRoute::SkyLight), (false, PostRoute::PublicPid)] {
+            let capture = Capture::start(available);
+            let post = |down, x| {
+                post_stream_left_button(
+                    &source,
+                    1,
+                    7,
+                    42,
+                    CGPoint::new(x, 120.0),
+                    (x - 90.0, 20.0),
+                    CGEventFlags::CGEventFlagShift,
+                    down,
+                )
+                .unwrap();
+            };
+            post(true, 100.0);
+            assert_eq!(
+                capture.posted(),
+                [
+                    Posted::new("MouseMoved", route, 0),
+                    Posted::new("LeftMouseDown", route, 0),
+                    Posted::new("LeftMouseUp", route, 0),
+                    Posted::new("LeftMouseDown", route, 0),
+                ]
+            );
+            post(false, 105.0);
+            assert_eq!(capture.posted()[4], Posted::new("LeftMouseUp", route, 0));
+            assert_eq!(
+                capture.locations(),
+                [
+                    (100.0, 120.0),
+                    (-1.0, -1.0),
+                    (-1.0, -1.0),
+                    (100.0, 120.0),
+                    (105.0, 120.0),
+                ]
+            );
+            assert_eq!(capture.window_routing(), [[7, 7, 7, 42]; 5]);
+            assert_eq!(capture.modifiers(), [CGEventFlags::CGEventFlagShift.bits(); 5]);
+            assert_eq!(capture.warps(), 0);
+        }
+    }
+
+    #[test]
     fn background_middle_click_preserves_exact_window_routing() {
         let capture = Capture::start(true);
         middle_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[]).unwrap();

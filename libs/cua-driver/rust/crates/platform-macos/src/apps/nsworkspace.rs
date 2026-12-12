@@ -215,7 +215,7 @@ pub(crate) fn open_in_this_process(
     };
     // Make one decision in the helper for both NSWorkspace and placement.
     // The application may have started since the daemon took its snapshot.
-    let reconciliation = Reconciliation::new(&cfg);
+    let mut reconciliation = Reconciliation::new(&cfg);
     let hidden_launch = reconciliation.hidden_launch(cfg.visibility);
     let running = if request.urls.is_empty() {
         open_application_in_this_process(
@@ -228,6 +228,7 @@ pub(crate) fn open_in_this_process(
     } else {
         // URL handoff supplies its own AppleEvent.
         cfg.apple_event_bundle_id = None;
+        reconciliation.require_url_callback();
         open_urls_with_application_in_this_process(
             &request.urls,
             &request.app,
@@ -498,6 +499,13 @@ impl Reconciliation {
         }
     }
 
+    /// A bundle match does not identify which instance received a document.
+    /// Retain the PID snapshot for visibility checks, but never use it to
+    /// supersede the URL callback, even if LaunchServices is slow.
+    fn require_url_callback(&mut self) {
+        self.bundle_id = None;
+    }
+
     fn running_application(&self) -> Option<Retained<NSRunningApplication>> {
         let bundle_id = self.bundle_id.as_deref()?;
         running_application_for_bundle(bundle_id, &self.pids_before_request, self.require_new_pid)
@@ -677,6 +685,30 @@ mod tests {
         assert!(state.hidden_launch(AgentDisplay));
         state.pids_before_request.insert(42);
         assert!(!state.hidden_launch(AgentDisplay));
+    }
+
+    #[test]
+    fn url_handoff_waits_for_the_receiving_instance() {
+        let mut state = super::Reconciliation {
+            bundle_id: Some("com.example.probe".into()),
+            pids_before_request: HashSet::from([101, 202]),
+            require_new_pid: false,
+        };
+        state.require_url_callback();
+        assert!(state.bundle_id.is_none());
+        let (tx, rx) = mpsc::sync_channel(1);
+        let received = wait_for_launch_signal(
+            rx,
+            Duration::from_millis(100),
+            Duration::from_millis(1),
+            || {
+                // The callback arrives after the first empty receive.
+                tx.send(Ok(101)).unwrap();
+                state.bundle_id.as_ref().map(|_| 202)
+            },
+        );
+        assert_eq!(received.unwrap(), 101);
+        assert!(state.pids_before_request.contains(&101));
     }
 
     #[test]

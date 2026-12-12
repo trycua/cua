@@ -1583,6 +1583,9 @@ async fn serve_claimed_socket(
         }
     }
 
+    #[cfg(target_os = "macos")]
+    platform_macos::input::request_shutdown();
+
     // Accepted connections may still own SDK/session state after the listener
     // stops. Abort and join them before tearing down the SDK runtime.
     connection_tasks.shutdown().await;

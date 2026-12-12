@@ -730,9 +730,6 @@ pub fn gather_background_facts(
                 None,
             )
         } else {
-            // Electron/Chromium apps may need per-process-lifetime enablement
-            // before their AX windows and subtrees are materialized.
-            super::enablement::ensure_chromium_ax_enabled(pid, app);
             let records = ax_window_records(app, pid, window_id);
             // A sheet's own id stands for the window it is attached to: AX
             // lists only that window, and the sheet's elements resolve to it.
@@ -1295,5 +1292,26 @@ mod tests {
             count_competing_keyboard_destinations(42, 10, rows, &records, true),
             0
         );
+    }
+
+    #[test]
+    fn gather_background_facts_skips_blocking_chromium_ax_enablement() {
+        let source = include_str!("exact_target.rs").replace("\r\n", "\n");
+        let start = source
+            .find("pub fn gather_background_facts(")
+            .expect("gather_background_facts must exist");
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(
+            !body.contains("ensure_chromium_ax_enabled"),
+            "background fact gathering must not invoke blocking Chromium AX materialization"
+        );
+        assert!(
+            !body.contains("enable_chromium_accessibility"),
+            "background fact gathering must not write Chromium AX opt-in attributes"
+        );
+
+        let own_pid = std::process::id() as i32;
+        let _facts = super::gather_background_facts(own_pid, 0, None);
+        assert!(!crate::ax::enablement::has_cached_enablement_state(own_pid));
     }
 }

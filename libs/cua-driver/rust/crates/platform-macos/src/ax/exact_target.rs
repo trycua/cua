@@ -16,9 +16,9 @@ use cua_driver_core::background_input::{
 };
 
 use super::bindings::{
-    attr_is_absent, ax_get_window_id, copy_ax_windows, copy_ax_windows_including, copy_bool_attr,
-    copy_children, copy_children_limited, copy_element_attr, copy_string_attr,
-    focused_element_of_pid, AXUIElementCreateApplication, AXUIElementRef,
+    attr_is_absent, ax_get_window_id, copy_ax_window_union, copy_bool_attr, copy_children,
+    copy_children_limited, copy_element_attr, copy_string_attr, focused_element_of_pid,
+    AXUIElementCreateApplication, AXUIElementRef,
 };
 use super::snapshot::RetainedElement;
 use crate::windows::{describe_window, resolve_window_owner, WindowOwner};
@@ -262,13 +262,17 @@ unsafe fn attached_sheet_ids(window: AXUIElementRef) -> Vec<u32> {
         .collect()
 }
 
-/// Each of the application's `AXWindows` with the sheets attached to it.
+/// Each of the application's windows with the sheets attached to it. The
+/// windows are `AXWindows` ∪ `AXChildren` ∪ the focused and main window (see
+/// [`copy_ax_window_union`]), so a sheet attached to a window the app leaves
+/// out of `AXWindows` still maps to that window.
 ///
 /// # Safety
 ///
-/// `app` must be a valid application `AXUIElementRef`.
-unsafe fn windows_with_sheets(app: AXUIElementRef) -> Vec<(u32, Vec<u32>)> {
-    copy_ax_windows(app)
+/// `app` must be the valid application `AXUIElementRef` of `pid`.
+unsafe fn windows_with_sheets(app: AXUIElementRef, pid: i32) -> Vec<(u32, Vec<u32>)> {
+    copy_ax_window_union(app, pid, None)
+        .0
         .into_iter()
         .filter_map(|window| {
             let row = ax_get_window_id(window).map(|id| (id, attached_sheet_ids(window)));
@@ -348,13 +352,16 @@ fn is_absent(element: &RetainedElement, attr: &str) -> bool {
 /// A Mac Catalyst pop-up's menu is reachable only downward: the window's root
 /// group lists it among its children (issue #4619). The search is breadth
 /// first and reads at most [`MAX_MENU_SEARCH_NODES`] elements; a menu not
-/// found within that budget stays unproven.
+/// found within that budget stays unproven. The window is looked up among
+/// the same windows as the target itself (see [`copy_ax_window_union`]).
 ///
 /// # Safety
 ///
-/// `app` and `element` must be valid `AXUIElementRef`s.
+/// `app` must be the valid application `AXUIElementRef` of `pid`, and
+/// `element` a valid `AXUIElementRef`.
 unsafe fn in_menu_listed_by_window(
     app: AXUIElementRef,
+    pid: i32,
     window_id: u32,
     element: AXUIElementRef,
 ) -> bool {
@@ -367,7 +374,7 @@ unsafe fn in_menu_listed_by_window(
         return false;
     };
     let mut listed = false;
-    for window in copy_ax_windows(app) {
+    for window in copy_ax_window_union(app, pid, Some(window_id)).0 {
         if !listed && ax_get_window_id(window) == Some(window_id) {
             listed = subtree_contains(
                 RetainedElement::retain(window as usize),
@@ -571,12 +578,23 @@ struct AxWindowRecord {
     minimized: Option<bool>,
 }
 
-/// Map the application's fresh `AXWindows` — plus the requested window when it
-/// is on another Space — through `_AXUIElementGetWindow`. Windows whose id the
-/// SPI cannot resolve are omitted: an unmappable window can never satisfy an
-/// exact-target requirement.
-unsafe fn ax_window_records(app: AXUIElementRef, pid: i32, window_id: u32) -> Vec<AxWindowRecord> {
-    copy_ax_windows_including(app, pid, window_id)
+/// Map every window of the application — `AXWindows` ∪ `AXChildren` ∪
+/// `AXFocusedWindow` ∪ `AXMainWindow` ∪ the focused element's window, plus
+/// the requested window when only the off-Space remote-token probe finds it —
+/// through `_AXUIElementGetWindow` (see [`copy_ax_window_union`]). The
+/// snapshot walks the same top-level set, so a window `get_window_state`
+/// shows is the window input can address, and every sibling the app exposes
+/// outside `AXWindows` still counts as a competing keyboard destination.
+/// Windows whose id the SPI cannot resolve are omitted: an unmappable window
+/// can never satisfy an exact-target requirement. The flag is false when the
+/// set may be missing a window (see [`copy_ax_window_union`]).
+unsafe fn ax_window_records(
+    app: AXUIElementRef,
+    pid: i32,
+    window_id: u32,
+) -> (Vec<AxWindowRecord>, bool) {
+    let (windows, complete) = copy_ax_window_union(app, pid, Some(window_id));
+    let records = windows
         .into_iter()
         .filter_map(|window| {
             let record = ax_get_window_id(window).map(|window_id| AxWindowRecord {
@@ -586,7 +604,8 @@ unsafe fn ax_window_records(app: AXUIElementRef, pid: i32, window_id: u32) -> Ve
             CFRelease(window as CFTypeRef);
             record
         })
-        .collect()
+        .collect();
+    (records, complete)
 }
 
 /// The AX window the requested CGWindowID is judged as: itself when AX lists
@@ -658,6 +677,23 @@ fn count_competing_keyboard_destinations(
         .count()
 }
 
+/// The competing keyboard destinations to report: the `counted` ones, or at
+/// least one when the window set may be missing a sibling
+/// (`all_windows_read` false) and the target is not proven key. A window AX
+/// could not list in time is unproven, and an unproven fact never unlocks
+/// keyboard input.
+fn competing_destinations_or_unproven(
+    counted: usize,
+    all_windows_read: bool,
+    target_is_key: bool,
+) -> usize {
+    if all_windows_read || target_is_key {
+        counted
+    } else {
+        counted.max(1)
+    }
+}
+
 /// The layer-0 WindowServer rows the keyboard-ambiguity count can match: only
 /// windows `AXWindows` maps can count, so describe those few by id rather than
 /// enumerating every window in the session. Lazy, so a key target, which
@@ -707,11 +743,12 @@ pub fn gather_background_facts(
     // elements are released inside ax_window_records; the caller guarantees
     // element_ptr stays retained.
     let mut app_unresponsive = false;
-    let (records, ax_target, app_hidden, element, focused_window_id) = unsafe {
+    let (records, all_windows_read, ax_target, app_hidden, element, focused_window_id) = unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
             (
                 Vec::new(),
+                false,
                 window_id,
                 None,
                 element_ptr.map(|_| ElementAncestry::Unproven),
@@ -724,6 +761,7 @@ pub fn gather_background_facts(
             app_unresponsive = true;
             (
                 Vec::new(),
+                false,
                 window_id,
                 None,
                 element_ptr.map(|_| ElementAncestry::Unproven),
@@ -733,10 +771,10 @@ pub fn gather_background_facts(
             // Electron/Chromium apps may need per-process-lifetime enablement
             // before their AX windows and subtrees are materialized.
             super::enablement::ensure_chromium_ax_enabled(pid, app);
-            let records = ax_window_records(app, pid, window_id);
+            let (records, all_windows_read) = ax_window_records(app, pid, window_id);
             // A sheet's own id stands for the window it is attached to: AX
             // lists only that window, and the sheet's elements resolve to it.
-            let ax_target = ax_target_window(window_id, &records, || windows_with_sheets(app));
+            let ax_target = ax_target_window(window_id, &records, || windows_with_sheets(app, pid));
             let app_hidden = copy_bool_attr(app, "AXHidden");
             let element = element_ptr.map(|ptr| {
                 let element = ptr as AXUIElementRef;
@@ -748,7 +786,7 @@ pub fn gather_background_facts(
                 // names none; the target window still lists it.
                 let in_listed_menu = window.is_none()
                     && !in_menu_bar
-                    && in_menu_listed_by_window(app, window_id, element);
+                    && in_menu_listed_by_window(app, pid, window_id, element);
                 element_ancestry(window, in_menu_bar, in_listed_menu, window_id)
             });
             let focused_window_id = copy_element_attr(app, "AXFocusedWindow").and_then(|window| {
@@ -757,17 +795,30 @@ pub fn gather_background_facts(
                 window_id
             });
             CFRelease(app as CFTypeRef);
-            (records, ax_target, app_hidden, element, focused_window_id)
+            (
+                records,
+                all_windows_read,
+                ax_target,
+                app_hidden,
+                element,
+                focused_window_id,
+            )
         }
     };
 
     let target = records.iter().find(|record| record.window_id == ax_target);
-    let competing_keyboard_destinations = count_competing_keyboard_destinations(
-        pid,
-        ax_target,
-        ax_mapped_window_rows(&records, ax_target),
-        &records,
-        target.is_some() && focused_window_id.is_some_and(|focused| focused.is(window_id)),
+    let target_is_key =
+        target.is_some() && focused_window_id.is_some_and(|focused| focused.is(window_id));
+    let competing_keyboard_destinations = competing_destinations_or_unproven(
+        count_competing_keyboard_destinations(
+            pid,
+            ax_target,
+            ax_mapped_window_rows(&records, ax_target),
+            &records,
+            target_is_key,
+        ),
+        all_windows_read,
+        target_is_key,
     );
 
     let screen_locked = crate::session::screen_locked();
@@ -817,9 +868,167 @@ pub(crate) fn locked_on_screen_siblings(
 #[cfg(test)]
 mod tests {
     use super::{
+        ax_target_window, competing_destinations_or_unproven,
         count_competing_keyboard_destinations, detached_menu, parentless_menu,
         resolve_owning_window, subtree_contains, AxWindowId, AxWindowRecord, WindowServerRow,
     };
+    use crate::ax::bindings::union_ax_windows;
+    use cua_driver_core::background_input::{
+        decide_background_input, refusal_codes, BackgroundAction, BackgroundInputDecision,
+        BackgroundTargetFacts, ElementAncestry, ExactWindowTarget, WindowServerOwnership,
+    };
+
+    /// A fake AX window element: (AXRole, `_AXUIElementGetWindow`).
+    type FakeWindow = (&'static str, Option<u32>);
+
+    /// The background-input decision for `requested` when `AXWindows` lists
+    /// `listed` and the app's `AXChildren` / `AXFocusedWindow` / `AXMainWindow`
+    /// expose `exposed`, on the current Space, with `focused` as the app's
+    /// focused window. Mirrors the record and facts path of
+    /// `gather_background_facts`.
+    fn decide_for(
+        requested: u32,
+        listed: &[u32],
+        exposed: Vec<FakeWindow>,
+        focused: u32,
+        action: BackgroundAction,
+    ) -> BackgroundInputDecision {
+        // On the current Space the off-Space probe declines.
+        let windows = union_ax_windows(
+            listed.iter().map(|&id| ("AXWindow", Some(id))).collect(),
+            exposed.into_iter(),
+            |w: &FakeWindow| w.1,
+            |w: &FakeWindow| (w.0 == "AXWindow").then_some(w.1).flatten(),
+            Some(requested),
+            |_| None,
+            drop,
+        );
+        let records: Vec<AxWindowRecord> = windows
+            .iter()
+            .filter_map(|w| w.1)
+            .map(|window_id| AxWindowRecord {
+                window_id,
+                minimized: Some(false),
+            })
+            .collect();
+        let ax_target = ax_target_window(requested, &records, Vec::new);
+        let target = records.iter().find(|r| r.window_id == ax_target);
+        let facts = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::SamePid,
+            ax_window_present: target.is_some(),
+            target_minimized: target.and_then(|r| r.minimized),
+            app_hidden: Some(false),
+            // Every AX-mapped window is a visible layer-0 WindowServer row of
+            // the same app; the requested window is key only when focused.
+            competing_keyboard_destinations: count_competing_keyboard_destinations(
+                42,
+                ax_target,
+                records.iter().map(|r| WindowServerRow {
+                    pid: 42,
+                    window_id: r.window_id,
+                    visible: true,
+                }),
+                &records,
+                target.is_some() && focused == requested,
+            ),
+            element: ElementAncestry::NotAddressed,
+            screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
+        };
+        decide_background_input(
+            ExactWindowTarget {
+                pid: 42,
+                window_id: requested,
+            },
+            &facts,
+            action,
+        )
+    }
+
+    const KEYBOARD_ACTIONS: [BackgroundAction; 2] =
+        [BackgroundAction::InsertText, BackgroundAction::GenericKey];
+
+    /// Some apps (LibreOffice's reused document frame) expose an on-screen
+    /// window through `AXChildren` / `AXFocusedWindow` / `AXMainWindow` with an
+    /// exact CGWindowID match while leaving it out of `AXWindows`. The snapshot
+    /// sees that window, so keyboard input to it must not be refused as
+    /// `off_space_or_ax_unresolved`.
+    #[test]
+    fn a_window_exposed_outside_ax_windows_with_its_exact_id_is_allowed() {
+        for action in KEYBOARD_ACTIONS {
+            let decision = decide_for(7, &[], vec![("AXWindow", Some(7))], 7, action);
+            assert!(decision.is_execute(), "{action:?}: {decision:?}");
+            let decision = decide_for(
+                7,
+                &[],
+                vec![("AXMenuBar", None), ("AXWindow", Some(7))],
+                7,
+                action,
+            );
+            assert!(decision.is_execute(), "{action:?}: {decision:?}");
+        }
+    }
+
+    /// A different window of the same app never stands in for the requested
+    /// one, wherever AX exposes it.
+    #[test]
+    fn a_sibling_window_still_refuses_as_off_space_or_ax_unresolved() {
+        for action in KEYBOARD_ACTIONS {
+            for (listed, exposed) in [
+                (&[][..], vec![("AXWindow", Some(8))]),
+                (&[8][..], vec![("AXWindow", Some(8)), ("AXGroup", Some(7))]),
+                (&[8][..], vec![]),
+            ] {
+                let decision = decide_for(7, listed, exposed, 8, action);
+                let BackgroundInputDecision::Refuse(refusal) = decision else {
+                    panic!("{action:?}: a sibling must not unlock input, got {decision:?}");
+                };
+                assert_eq!(refusal.code, refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED);
+            }
+        }
+    }
+
+    /// An app may leave several on-screen windows out of `AXWindows` and
+    /// expose them only through `AXChildren` / `AXFocusedWindow`. Keyboard
+    /// input to the unfocused one must still see the focused sibling as a
+    /// competing key destination instead of executing.
+    #[test]
+    fn an_unlisted_focused_sibling_makes_an_unlisted_target_ambiguous() {
+        for action in KEYBOARD_ACTIONS {
+            let decision = decide_for(
+                7,
+                &[],
+                vec![("AXWindow", Some(7)), ("AXWindow", Some(8))],
+                8,
+                action,
+            );
+            let BackgroundInputDecision::Refuse(refusal) = decision else {
+                panic!("{action:?}: an unlisted focused sibling must refuse, got {decision:?}");
+            };
+            assert_eq!(refusal.code, refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY);
+            // The same windows, focused on the target, are unambiguous.
+            let decision = decide_for(
+                7,
+                &[],
+                vec![("AXWindow", Some(8)), ("AXWindow", Some(7))],
+                7,
+                action,
+            );
+            assert!(decision.is_execute(), "{action:?}: {decision:?}");
+        }
+    }
+
+    /// A window set AX could not read in full may be missing a sibling, so
+    /// it counts as one competing destination unless the target is key.
+    #[test]
+    fn an_incomplete_window_set_is_ambiguous_unless_the_target_is_key() {
+        assert_eq!(competing_destinations_or_unproven(0, true, false), 0);
+        assert_eq!(competing_destinations_or_unproven(2, true, false), 2);
+        assert_eq!(competing_destinations_or_unproven(0, false, false), 1);
+        assert_eq!(competing_destinations_or_unproven(3, false, false), 3);
+        assert_eq!(competing_destinations_or_unproven(0, false, true), 0);
+    }
 
     /// A fake AX node: (role, AXParent index, CGWindowID).
     type FakeNode = (&'static str, Option<usize>, Option<u32>);

@@ -51,6 +51,8 @@ pub mod input;
 #[cfg(target_os = "macos")]
 pub mod key_focus_guard;
 #[cfg(target_os = "macos")]
+pub(crate) mod parked_windows;
+#[cfg(target_os = "macos")]
 mod permission_observation;
 #[cfg(target_os = "macos")]
 pub mod permissions;
@@ -98,6 +100,14 @@ pub fn install_pointer_shape_backend() -> bool {
     {
         false
     }
+}
+
+/// Recover placements left by a crashed driver when an action runtime starts.
+/// Keep this separate from registry construction: metadata-only callers must
+/// never move windows or acquire ownership of the recovery journal.
+pub fn recover_parked_windows_at_startup() {
+    #[cfg(target_os = "macos")]
+    parked_windows::recover_at_startup();
 }
 
 /// Register all macOS tools.  For programs that don't restructure `main`

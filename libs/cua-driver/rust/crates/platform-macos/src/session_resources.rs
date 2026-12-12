@@ -27,7 +27,12 @@ static INSTALL: Once = Once::new();
 
 fn install() {
     INSTALL.call_once(|| {
-        cua_driver_core::session::register_session_end_hook(release);
+        std::mem::forget(
+            cua_driver_core::session::register_scoped_fallible_session_end_hook(
+                "agent_displays",
+                release,
+            ),
+        );
     });
 }
 
@@ -99,19 +104,28 @@ pub fn forget_display(display_id: u32) {
     }
 }
 
-fn release(session: &str) {
+fn release(session: &str) -> Result<(), String> {
     let displays = {
         let mut guard = owned();
         let Some(state) = guard.as_mut() else {
-            return;
+            return Ok(());
         };
         if let Some(creating) = state.creating.get_mut(session) {
             creating.ends += 1;
         }
-        state.displays.remove(session)
+        state.displays.get(session).cloned()
     };
+    let mut failures = Vec::new();
     for id in displays.unwrap_or_default() {
-        let _ = virtual_display::remove(id);
+        match virtual_display::remove(id) {
+            Ok(()) => forget_display(id),
+            Err(error) => failures.push(error),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
     }
 }
 
@@ -203,6 +217,23 @@ mod tests {
 
     #[test]
     fn releasing_an_unknown_session_does_nothing() {
-        release("session-never-seen");
+        release("session-never-seen").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_removal_retains_session_ownership_for_retry() {
+        let session = "session-failed-removal";
+        let id = u32::MAX;
+        let (release_create, task) = blocked_create(session, id);
+        release_create.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        // No native display is created: removing this id deterministically fails.
+        assert_eq!(
+            release(session),
+            Err(format!("display {id} was not created by this driver"))
+        );
+        assert_eq!(owned_by(session), vec![id]);
+        forget_display(id);
+        assert_eq!(release(session), Ok(()));
     }
 }

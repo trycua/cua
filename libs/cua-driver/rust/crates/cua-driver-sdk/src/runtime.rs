@@ -244,6 +244,8 @@ impl DriverRuntime {
         });
         *runtime.lifecycle_maintenance.lock().unwrap() =
             Some(spawn_lifecycle_maintenance(&runtime));
+        #[cfg(target_os = "macos")]
+        platform_macos::recover_parked_windows_at_startup();
         Ok(runtime)
     }
 

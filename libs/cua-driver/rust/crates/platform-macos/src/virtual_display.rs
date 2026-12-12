@@ -88,6 +88,8 @@ pub fn list() -> Vec<DisplayInfo> {
 
 pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String> {
     validate_size(width, height)?;
+    // Reconcile crash leftovers before allocating ids for new agent displays.
+    crate::parked_windows::recover_pending()?;
     let mut guard = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= MAX_DISPLAYS {
@@ -104,6 +106,10 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
 }
 
 pub fn remove(display_id: u32) -> Result<(), String> {
+    crate::parked_windows::remove_display(display_id)
+}
+
+pub(crate) fn remove_untracked(display_id: u32) -> Result<(), String> {
     let mut guard = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
     match guard.as_mut().and_then(|map| map.remove(&display_id)) {
         Some(_) => Ok(()),

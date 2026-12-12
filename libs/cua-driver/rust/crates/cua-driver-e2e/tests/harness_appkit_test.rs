@@ -3621,6 +3621,89 @@ struct WarpPoint {
     y: f64,
 }
 
+/// Needs a disposable macOS desktop: creating a display changes monitor layout.
+/// The fixture, rather than a user's existing app, is the only window moved.
+#[test]
+#[ignore]
+fn harness_appkit_agent_display_removal_restores_window() {
+    let harness = Harness::launch();
+    let mut driver = McpDriver::spawn_macos_daemon_proxy_named("appkit-window-recovery")
+        .expect("start source-built macOS daemon proxy");
+    let (wid, _) = driver
+        .find_window(harness.pid as i64, "CuaTestHarness AppKit")
+        .expect("find harness window");
+    let bounds = |driver: &mut McpDriver| {
+        let response = driver.call("list_windows", serde_json::json!({"pid": harness.pid}));
+        assert!(!response.is_error(), "{}", response.text());
+        response.structured()["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["window_id"].as_u64() == Some(wid))
+            .unwrap()["bounds"]
+            .clone()
+    };
+    let created = driver.call(
+        "agent_display",
+        serde_json::json!({"action":"create", "width":1920, "height":1080}),
+    );
+    assert!(!created.is_error(), "{}", created.text());
+    let display = created.structured();
+    let id = display["display_id"].as_u64().unwrap();
+    struct Cleanup {
+        driver: McpDriver,
+        id: u64,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.driver.call(
+                "agent_display",
+                serde_json::json!({"action":"remove", "display_id":self.id}),
+            );
+        }
+    }
+    let mut cleanup = Cleanup { driver, id };
+    // Capture immediately before parking. Display creation can independently
+    // rearrange the desktop; this contract owns the subsequent window move.
+    let original = bounds(&mut cleanup.driver);
+    let moved = cleanup.driver.call(
+        "set_window_frame",
+        serde_json::json!({
+            "pid":harness.pid, "window_id":wid,
+            "x":display["x"].as_f64().unwrap() + 40.,
+            "y":display["y"].as_f64().unwrap() + 40.,
+            "width":original["width"], "height":original["height"]
+        }),
+    );
+    assert!(!moved.is_error(), "{}", moved.text());
+    let listed = cleanup
+        .driver
+        .call("agent_display", serde_json::json!({"action":"list"}));
+    let listed = listed.structured();
+    let parked = listed["displays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["display_id"].as_u64() == Some(id))
+        .unwrap();
+    assert_eq!(
+        parked["parked_windows"][0]["window"]["window_id"].as_u64(),
+        Some(wid)
+    );
+    let removed = cleanup.driver.call(
+        "agent_display",
+        serde_json::json!({"action":"remove", "display_id":id}),
+    );
+    assert!(!removed.is_error(), "{}", removed.text());
+    let restored = bounds(&mut cleanup.driver);
+    for key in ["x", "y", "width", "height"] {
+        assert!(
+            (restored[key].as_f64().unwrap() - original[key].as_f64().unwrap()).abs() <= 2.,
+            "{key}: original={original}, restored={restored}"
+        );
+    }
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGWarpMouseCursorPosition(point: WarpPoint) -> i32;

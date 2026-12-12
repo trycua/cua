@@ -24,7 +24,7 @@ mod press_key;
 mod right_click;
 mod scroll;
 mod set_value;
-mod set_window_frame;
+pub(crate) mod set_window_frame;
 mod type_text;
 // `screenshot` / `screenshot_compat` modules removed in PR #1692 —
 // `get_window_state` capture_mode:"vision" is the canonical screenshot

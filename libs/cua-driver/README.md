@@ -249,6 +249,13 @@ from `zoom` or `get_desktop_state`) with a text note. Text, `snapshot_id`, and
 accessibility tree. `--text-only` cannot be combined with
 `CUA_DRIVER_MCP_ENVELOPES=1`.
 
+If the daemon stops or restarts, the standard stdio proxy keeps the MCP
+connection open. The next tool list or tool call reconnects using the same
+startup rules, including automatic launch of the installed app on standalone
+macOS. If reconnection fails, the request returns an error and a later request
+can try again. The proxy never replays an interrupted call. Refresh window
+state before using snapshot IDs or element tokens after a restart.
+
 ## macOS process identity and permissions
 
 macOS attributes Accessibility and Screen Recording grants to a responsible app identity, not simply to an executable path. Use one of these supported launch modes:

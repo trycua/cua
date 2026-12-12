@@ -1440,8 +1440,10 @@ thread_local! {
     static HOLDS_FOREGROUND_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-struct ForegroundTurn {
+pub(crate) struct ForegroundTurn {
     _guard: Option<std::sync::MutexGuard<'static, ()>>,
+    /// Marks the thread as past the user-activity gate for the turn.
+    _gated: Option<crate::user_gate::GatedTurn>,
 }
 
 impl Drop for ForegroundTurn {
@@ -1458,20 +1460,46 @@ pub fn foreground_turn_active() -> bool {
     FOREGROUND_LOCK.try_lock().is_err()
 }
 
-fn foreground_turn() -> ForegroundTurn {
-    // Watchers armed before this, including the previous action's detached
-    // window watch, no longer undo an activation.
-    crate::focus_arbiter::note_intentional();
+/// Take the foreground turn, after the user has stopped using the mouse and
+/// keyboard: the driver fronts a window and moves keyboard focus here, which
+/// must not land on a user who is typing or dragging. `Err(UserBusy)` (the
+/// retryable `user_busy`) when they stay busy for the whole bounded wait;
+/// nothing has been fronted then. The one gate every foreground delivery
+/// passes through.
+fn foreground_turn() -> Result<ForegroundTurn, crate::user_gate::UserBusy> {
     if HOLDS_FOREGROUND_LOCK.with(std::cell::Cell::get) {
-        return ForegroundTurn { _guard: None };
+        // Nested: the outer turn already passed the gate.
+        crate::focus_arbiter::note_intentional();
+        return Ok(ForegroundTurn {
+            _guard: None,
+            _gated: None,
+        });
     }
+    // Waiting for the lock first means calls queue behind each other, not
+    // behind the user: the user is waited for once, by the call that holds it.
     let guard = FOREGROUND_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     HOLDS_FOREGROUND_LOCK.with(|held| held.set(true));
-    ForegroundTurn {
+    let mut turn = ForegroundTurn {
         _guard: Some(guard),
-    }
+        _gated: None,
+    };
+    // On `Err` the turn drops here and releases the lock.
+    crate::user_gate::await_idle("this foreground action", crate::user_gate::Takes::Window)?;
+    turn._gated = Some(crate::user_gate::enter_gated_turn());
+    // Watchers armed before this, including the previous action's detached
+    // window watch, no longer undo an activation.
+    crate::focus_arbiter::note_intentional();
+    Ok(turn)
+}
+
+/// Take the foreground turn (the user-activity gate, then the lock) for the caller's scope. For an activation that
+/// happens outside [`with_foreground_assist`] (the browser typing rung activates the window exactly as
+/// `bring_to_front` does, before it fronts), so that activation waits for the user as well. `with_foreground_assist`
+/// called inside the scope is nested and passes. `Err(UserBusy)` is the retryable `user_busy`; nothing has been fronted.
+pub(crate) fn hold_foreground_turn() -> Result<ForegroundTurn, crate::user_gate::UserBusy> {
+    foreground_turn()
 }
 
 /// Tool-agnostic foreground-assist: briefly front `window_id`, wait for the
@@ -1504,7 +1532,7 @@ pub fn with_foreground_assist(
     target_wid: u32,
     body: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let _turn = foreground_turn();
+    let _turn = foreground_turn()?;
     let set_front = match set_front_process_fn() {
         Some(f) => f,
         None => {
@@ -1703,7 +1731,7 @@ pub fn with_foreground_hid_activation(
     target_wid: u32,
     action: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let _turn = foreground_turn();
+    let _turn = foreground_turn()?;
     let set_front = set_front_process_fn()
         .ok_or_else(|| anyhow::anyhow!("foreground HID delivery is unavailable"))?;
 
@@ -1844,9 +1872,9 @@ mod tests {
                 let inside = inside.clone();
                 let max_inside = max_inside.clone();
                 std::thread::spawn(move || {
-                    let _turn = foreground_turn();
+                    let _turn = foreground_turn().expect("gate is open in tests");
                     // A nested helper on the holding thread must not deadlock.
-                    let _nested = foreground_turn();
+                    let _nested = foreground_turn().expect("nested");
                     let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
                     max_inside.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(5));

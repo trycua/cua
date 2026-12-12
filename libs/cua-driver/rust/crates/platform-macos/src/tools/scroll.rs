@@ -73,16 +73,11 @@ fn clamp_amount(requested: u64) -> usize {
 
 const ELECTRON_BACKGROUND_SCROLL_UNAVAILABLE: &str = "Background scroll is unavailable for \
      this Electron/Chromium window on macOS: it drops background wheel events and keystrokes, \
-     and background scroll movement could not be established through accessibility. \
-     Without fronting the window: find the item with a get_window_state query and act on it by \
-     element_token, or make the window taller with set_window_frame. If the user allows the \
-     window to come forward, retry with delivery_mode:\"foreground\" (same window_id, \
-     element_token or x,y); the driver briefly fronts it, scrolls, and restores the prior \
-     frontmost app.";
+     and background scroll movement could not be established through accessibility.";
 
 const ELECTRON_BACKGROUND_SCROLL_SUGGESTION: &str = "Act on the item by element_token (find it \
-     with a get_window_state query) instead of scrolling, or retry with \
-     delivery_mode:\"foreground\" only if the user allows the window to come forward.";
+     with a get_window_state query) instead of scrolling, or make the window taller with \
+     set_window_frame.";
 
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
@@ -308,7 +303,9 @@ impl Tool for ScrollTool {
                     }
                     Ok(Ok((false, _))) => {}
                     Ok(Err(error)) => {
-                        return ToolResult::error(format!("Native AX scroll failed: {error}"));
+                        return crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
+                            ToolResult::error(format!("Native AX scroll failed: {error}"))
+                        });
                     }
                     Err(error) => {
                         return ToolResult::error(format!("Native AX scroll task failed: {error}"));
@@ -615,7 +612,8 @@ impl Tool for ScrollTool {
                 .with_structured(serde_json::json!({
                     "path": if fg { "cgevent_fg" } else { "cgevent" }, "verified": false, "effect": "unverifiable"
                 })),
-                Ok(Err(e)) => ToolResult::error(format!("Wheel scroll failed: {e}")),
+                Ok(Err(e)) => crate::security_prompt::tool_result(&e)
+                    .unwrap_or_else(|| ToolResult::error(format!("Wheel scroll failed: {e}"))),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -707,7 +705,8 @@ impl Tool for ScrollTool {
                 changes.result_suffix()
             ))
             .with_structured(serde_json::json!({ "path": "key_events", "verified": false })),
-            Ok(Err(e)) => ToolResult::error(format!("Scroll failed: {e}")),
+            Ok(Err(e)) => crate::security_prompt::tool_result(&e)
+                .unwrap_or_else(|| ToolResult::error(format!("Scroll failed: {e}"))),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }

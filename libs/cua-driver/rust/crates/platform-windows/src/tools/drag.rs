@@ -402,8 +402,7 @@ impl Tool for DragTool {
                 format!(
                     "the drag starts on the window's {region} (WM_NCHITTEST), and moving \
                      or resizing a top-level window requires the OS interactive \
-                     move/resize loop, which posted mouse messages cannot drive. \
-                     Re-issue the same drag with delivery_mode:\"foreground\"."
+                     move/resize loop, which posted mouse messages cannot drive."
                 ),
             );
         }

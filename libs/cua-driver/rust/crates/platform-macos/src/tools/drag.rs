@@ -660,9 +660,10 @@ impl DragTool {
         // drop has finished, see `await_drag_session_end`); this step promised
         // to hand it back, so put it where the user left it.
         if let Some((x, y)) = pointer_before {
-            let _ =
-                tokio::task::spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y))
-                    .await;
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::input::mouse::restore_cursor_desktop(x, y)
+            })
+            .await;
         }
         let pointer_after = tokio::task::spawn_blocking(super::cursor_tools::pointer_location)
             .await
@@ -877,9 +878,7 @@ const DRAGGING_WINDOW_LEVEL: i32 = 500;
 
 const ELECTRON_BACKGROUND_DRAG_UNAVAILABLE: &str = "Background drag is unavailable for this \
      Electron window on macOS: a window-routed drag cannot hold the page's mouse button \
-     (Chromium reads it from the hardware), and the app's main process did not take the drag. \
-     Use the app's own controls (a button, menu item or keyboard route) or, if the user allows \
-     the window to come forward, retry with delivery_mode:\"foreground\".";
+     (Chromium reads it from the hardware), and the app's main process did not take the drag.";
 
 fn drag_image_windows(pid: i32) -> std::collections::HashSet<u32> {
     crate::windows::pid_on_screen_windows_any_layer(pid)
@@ -895,10 +894,7 @@ fn drag_and_drop_session_result(pid: i32, wid: u32, suffix: String) -> ToolResul
             "The background drag in pid {pid} window {wid} started a macOS drag-and-drop \
              session (for example reordering a list, moving a file or dragging page content), \
              and the session did not end at the drop point while the driver held it there, so \
-             the drop did not land at the requested point. Look for a route that is not a drag \
-             (a Move Up/Down button or menu item, a context-menu command, a keyboard shortcut, \
-             cut and paste). If the drag is the only route and the user allows the window to \
-             come forward, retry with delivery_mode:\"foreground\".{suffix}"
+             the drop did not land at the requested point.{suffix}"
         ),
         "background_unavailable",
         "drag-and-drop sessions follow the hardware pointer on macOS",
@@ -929,6 +925,41 @@ fn window_id_required(foreground: bool) -> ToolResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_drag_refusals_give_the_foreground_advice_once() {
+        let args = serde_json::json!({"pid": 5, "window_id": 6});
+        for result in [
+            drag_and_drop_session_result(5, 6, String::new()),
+            cua_driver_core::delivery::background_unavailable_result(
+                ELECTRON_BACKGROUND_DRAG_UNAVAILABLE,
+                "background_unavailable",
+                "the Electron app's main process could not take the drag",
+                serde_json::json!({
+                    "effect": "refused",
+                    "reason": "electron_main_process_unavailable",
+                }),
+            ),
+        ] {
+            let message = match &result.content[0] {
+                cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+                _ => panic!("text content"),
+            };
+            assert!(!message.contains("delivery_mode"), "{message}");
+            let annotated = cua_driver_core::recovery_hint::assert_single_foreground_advice(
+                "drag", &args, result,
+            );
+            let text = match &annotated.content[0] {
+                cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+                _ => panic!("text content"),
+            };
+            assert_eq!(
+                text.matches("delivery_mode:\"foreground\"").count(),
+                1,
+                "{text}"
+            );
+        }
+    }
+
     use super::*;
 
     #[tokio::test]

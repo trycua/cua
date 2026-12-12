@@ -657,6 +657,26 @@ before. If an app still raises its window or activates itself during
 `set_value`, Cua Driver puts the user's window back and the result says so
 in `user_disturbance`.
 
+### When the user is busy: foreground and pointer actions wait
+
+Anything that takes the screen from the user waits for them first: a
+`delivery_mode:"foreground"` action (it fronts the window and moves keyboard
+focus), `bring_to_front`, and any action that moves the real pointer
+(`scope:"desktop"` click, scroll, drag and `move_cursor`, a foreground pixel
+click). The call waits until the user is not holding a mouse button (a drag
+counts until the button is up, plus 0.5 s), has not moved the pointer for
+0.5 s and has not typed or scrolled for 3 s, and waits at most 8 s. If they
+are still busy, nothing is sent and the call returns the temporary
+`user_busy`: retry the same action in a few seconds, in the background first
+if it has a background route. The driver's own input does not count as the
+user's, so back-to-back foreground calls do not wait for each other, and an
+idle user is not delayed. A desktop-scope click puts the pointer back where
+the user had it. One race remains: input that starts after the last reading,
+within the tens of milliseconds the action itself takes, is not seen.
+A popup `set_value` is refused as `popup_menu_would_raise_window` only when
+another app's window is over the target window or on its display; a window on
+another display cannot be covered by the menu.
+
 ### Apps that activate themselves
 
 Some apps activate themselves in answer to input, even in the background:

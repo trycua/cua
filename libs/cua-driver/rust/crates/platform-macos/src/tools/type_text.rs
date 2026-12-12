@@ -1940,6 +1940,11 @@ fn type_text_in_key_window(
                 // then ask the previous app to take activation back. macOS may
                 // refuse that from a background process and leave the browser
                 // front, as it already did after a foreground omnibox Return.
+                // The activation below fronts the browser before `with_foreground_assist`
+                // takes its turn, so the user-activity gate is taken here, first: a user who
+                // is dragging or typing is waited for (or told `user_busy`) before anything
+                // is fronted. The nested `with_foreground_assist` passes.
+                let _turn = crate::input::skylight::hold_foreground_turn()?;
                 let previous_pid = apps::frontmost_pid().filter(|previous| *previous != pid);
                 let remembered = match element_ptr_and_idx {
                     Some(_) => None,

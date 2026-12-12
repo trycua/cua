@@ -97,7 +97,9 @@ impl Tool for MoveCursorTool {
                     &args,
                 )),
                 Ok(Err(error)) => {
-                    ToolResult::error(format!("desktop pointer move failed: {error}"))
+                    crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
+                        ToolResult::error(format!("desktop pointer move failed: {error}"))
+                    })
                 }
                 Err(error) => ToolResult::error(format!("desktop pointer task failed: {error}")),
             };

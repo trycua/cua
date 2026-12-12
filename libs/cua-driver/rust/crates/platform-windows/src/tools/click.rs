@@ -77,13 +77,10 @@ fn finish_pixel_uia_attempt(
     Some(cua_driver_core::delivery::background_unavailable_result(
         format!(
             "UIA pixel click {status} for pid {pid}. No fallback input was sent. \
-         The click effect is unknown; inspect the target state before another action. \
-         If the provider does not recover, retry this action with delivery_mode:\"foreground\"."
+         The click effect is unknown; inspect the target state before another action."
         ),
         "background_unavailable",
-        format!(
-            "the UIA provider is {status}; retry this action with delivery_mode:\"foreground\"."
-        ),
+        format!("the UIA provider is {status}"),
         json!({
             "uia_status": status,
             "path": "ax",
@@ -1332,7 +1329,7 @@ mod pixel_click_transport_tests {
             assert_eq!(data["effect"], "unverifiable");
             assert_eq!(
                 data["suggestion"].as_str(),
-                Some("Retry this action with delivery_mode:\"foreground\"."),
+                Some(cua_driver_core::delivery::FOREGROUND_RETRY_SUGGESTION),
                 "{outcome:?}"
             );
             assert_eq!(
@@ -1347,11 +1344,19 @@ mod pixel_click_transport_tests {
                 reason.contains(status),
                 "reason must name the UIA status: {reason}"
             );
+            // The foreground advice is written once, in the `Next:` line the
+            // dispatch seam adds, so the reason carries only the cause.
             assert!(
-                reason.contains("delivery_mode:\"foreground\""),
-                "reason must name the next rung: {reason}"
+                !reason.contains("delivery_mode"),
+                "reason must not repeat the foreground advice: {reason}"
             );
-            let text = match &result.content[0] {
+            let annotated = cua_driver_core::recovery_hint::assert_single_foreground_advice(
+                "click",
+                &serde_json::json!({"pid": 7, "window_id": 3}),
+                finish_pixel_uia_attempt(outcome, 7, 3, 4)
+                    .expect("unavailable UIA must stop the route without fallback"),
+            );
+            let text = match &annotated.content[0] {
                 Content::Text { text, .. } => text,
                 _ => panic!("expected text content for {outcome:?}"),
             };

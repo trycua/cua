@@ -397,10 +397,7 @@ fn atspi_input_that_may_have_landed_is_reported_without_a_retry_hint() {
         assert!(structured.get("escalation").is_none(), "{structured}");
         assert!(structured.get("suggestion").is_none(), "{structured}");
         let text = wire["content"][0]["text"].as_str().unwrap();
-        assert!(
-            !text.contains("Retry this action with delivery_mode"),
-            "{text}"
-        );
+        assert!(!text.contains("Retry with delivery_mode"), "{text}");
         if route.is_empty() {
             assert_eq!(structured["effect"], "unknown");
             continue;
@@ -2020,13 +2017,18 @@ impl Tool for ClickTool {
                 let mut refusal = crate::input::delivery::background_unavailable_error(
                     crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                 );
-                let hint = "No accessible control covers this point and the toolkit drops \
+                let hint = format!(
+                    "No accessible control covers this point and the toolkit drops \
                      synthetic pointer events, so a background pixel click here would \
                      change nothing. Use get_window_state and click by element_token \
-                     (AT-SPI action), or retry with delivery_mode='foreground'.";
+                     (AT-SPI action). {}",
+                    cua_driver_core::delivery::foreground_retry_advice(
+                        cua_driver_core::delivery::ForegroundCost::Window
+                    )
+                );
                 refusal
                     .content
-                    .push(cua_driver_core::protocol::Content::text(hint));
+                    .push(cua_driver_core::protocol::Content::text(hint.clone()));
                 if let Some(structured) = refusal.structured_content.as_mut() {
                     structured["hint"] = json!(hint);
                     structured["path"] = json!("background_unavailable_pointer");

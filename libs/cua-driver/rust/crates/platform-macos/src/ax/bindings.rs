@@ -480,6 +480,17 @@ pub unsafe fn element_screen_center(element: AXUIElementRef) -> Option<(f64, f64
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
+    element_screen_frame(element).filter(|[_, _, w, h]| *w >= 1.0 && *h >= 1.0)
+}
+
+/// Like [`element_screen_rect`] but keeps an empty frame. Chromium reports
+/// an element scrolled out of its container as a zero-height (or 1 pt)
+/// sliver clamped to the container's edge; reveal scrolling needs those.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub unsafe fn element_screen_frame(element: AXUIElementRef) -> Option<[f64; 4]> {
     // AXPosition → CGPoint
     let pos_attr = CFStr::new("AXPosition");
     let mut pos_ref: CFTypeRef = std::ptr::null();
@@ -522,7 +533,7 @@ pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
         &mut sz as *mut _ as *mut std::ffi::c_void,
     );
     CFRelease(sz_ref);
-    if !ok2 || sz.w < 1.0 || sz.h < 1.0 {
+    if !ok2 || !sz.w.is_finite() || !sz.h.is_finite() || sz.w < 0.0 || sz.h < 0.0 {
         return None;
     }
 

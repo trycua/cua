@@ -112,20 +112,35 @@ pub const TIMEOUT_MS_MAX: u64 = 120_000;
 /// behind an observation tool, with the same default, bounds, and partial-tree
 /// semantics on every platform (see [`crate::walk_budget`]).
 pub fn timeout_ms_schema() -> Value {
+    window_timeout_schema(TIMEOUT_MS_DEFAULT)
+}
+
+fn window_timeout_schema(default: u64) -> Value {
     json!({
         "type": "integer",
         "minimum": TIMEOUT_MS_MIN,
         "maximum": TIMEOUT_MS_MAX,
-        "default": TIMEOUT_MS_DEFAULT,
+        "default": default,
         "description": format!(
             "Wall-clock budget in milliseconds for the accessibility-tree walk \
-             (default {TIMEOUT_MS_DEFAULT}, min {TIMEOUT_MS_MIN}, max {TIMEOUT_MS_MAX}). \
+             (default {default}, min {TIMEOUT_MS_MIN}, max {TIMEOUT_MS_MAX}). \
+             Set get_window_state.timeout_ms to change the default for all reads. \
+             Only when unset does Linux give the first read 2000 ms. \
              Bounds the WHOLE walk. When the budget runs out the tool returns the PARTIAL tree \
              it has, flagged with `truncated: true`, `truncation_reason`, `nodes_visited`, \
              `nodes_pending` and `elements_complete: false`; retry with a larger value \
              (e.g. 5000) or narrow with `query` / `max_depth`."
         )
     })
+}
+
+/// Refresh the parameter description and default on a copy of a cached
+/// get_window_state schema. Tool definitions outlive live set_config writes.
+pub fn refresh_window_timeout(schema: &mut Value) {
+    if let Some(timeout) = schema.pointer_mut("/properties/timeout_ms") {
+        let default = crate::walk_defaults::active().resolve_timeout(None, None);
+        *timeout = window_timeout_schema(default);
+    }
 }
 
 /// Shared `get_desktop_state.max_image_dimension`: an opt-in long-edge cap
@@ -150,21 +165,6 @@ pub fn resolve_timeout_ms(value: Option<&Value>) -> u64 {
         .and_then(Value::as_u64)
         .map(|v| v.clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX))
         .unwrap_or(TIMEOUT_MS_DEFAULT)
-}
-
-/// Resolve a walk timeout while allowing a platform to grant an omitted
-/// timeout a larger budget until that window has produced its first snapshot.
-/// Explicit caller values always retain the shared clamp semantics.
-pub fn resolve_timeout_ms_with_first_snapshot_grace(
-    value: Option<&Value>,
-    has_prior_snapshot: bool,
-    first_snapshot_default: u64,
-) -> u64 {
-    if value.is_none() && !has_prior_snapshot {
-        first_snapshot_default.clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX)
-    } else {
-        resolve_timeout_ms(value)
-    }
 }
 
 // ── The gate ─────────────────────────────────────────────────────────────────
@@ -326,22 +326,6 @@ mod tests {
             &json!({"type":"object","properties":{"timeout_ms": schema}})
         )
         .is_empty());
-    }
-
-    #[test]
-    fn first_snapshot_grace_never_overrides_an_explicit_timeout() {
-        assert_eq!(
-            resolve_timeout_ms_with_first_snapshot_grace(None, false, 2_000),
-            2_000
-        );
-        assert_eq!(
-            resolve_timeout_ms_with_first_snapshot_grace(None, true, 2_000),
-            TIMEOUT_MS_DEFAULT
-        );
-        assert_eq!(
-            resolve_timeout_ms_with_first_snapshot_grace(Some(&json!(750)), false, 2_000),
-            750
-        );
     }
 
     #[test]

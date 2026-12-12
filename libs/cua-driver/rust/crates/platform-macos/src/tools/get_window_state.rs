@@ -410,7 +410,7 @@ impl Tool for GetWindowStateTool {
         let max_depth = view
             .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
-        let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
+        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
 
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system

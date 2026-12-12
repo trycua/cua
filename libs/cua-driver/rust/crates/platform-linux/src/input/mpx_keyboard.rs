@@ -18,8 +18,8 @@
 //! Lifecycle mirrors the MPX pointer click: the master pair is created (or
 //! reused) for the session, the keyboard slave is attached, the target window
 //! is focused for that master only, keys are emitted, delivery is confirmed
-//! through the server's raw key events, and the pair is torn down again so a
-//! non-MPX-aware WM never sees a lingering foreign master.
+//! through the server's raw key events. The operation guard releases the pair
+//! after delivery in removal mode. By default the session retains it.
 
 use super::*;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply};
@@ -633,13 +633,20 @@ impl Keymap {
 
 /// Take the MPX operation lock for a call on `session`, or, with no session,
 /// for the live session whose click opened the `target_window` popup.
-fn session_guard(
-    session: Option<&str>,
-    target_window: u64,
-) -> Result<(std::sync::MutexGuard<'static, ()>, String)> {
+fn session_guard(session: Option<&str>, target_window: u64) -> Result<(MpxOperation, String)> {
     match session {
         Some(cursor_id) => Ok((mpx_op_guard(cursor_id), cursor_id.to_owned())),
-        None => popup_owner_guard(target_window),
+        None => {
+            // Borrow the click's pair without changing its popup deadline.
+            let (lock, owner) = popup_owner_guard(target_window)?;
+            Ok((
+                MpxOperation {
+                    _lock: lock,
+                    cursors: Vec::new(),
+                },
+                owner,
+            ))
+        }
     }
 }
 
@@ -790,10 +797,6 @@ fn deliver(
     // The delivery has ended, and unplugged a keyboard with unread keys, so
     // the server reads none of them under the restored keymap.
     drop(borrowed);
-    // The master pair is retained for reuse. Per-call teardown would hot-plug
-    // a uinput keyboard and churn the XInput hierarchy on every keystroke
-    // batch — enough to crash LibreOffice VCL. The pair is released (pooled, or
-    // removed under the opt-in) on end_session / idle / startup recovery instead.
     unsafe { x11::xlib::XCloseDisplay(display) };
     result
 }

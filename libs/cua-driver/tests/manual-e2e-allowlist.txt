@@ -54,3 +54,7 @@ authorized_live_jev_use_demo_test::authorized_visual_only_window_demo | Needs th
 # Packaged Notepad reads VK_PACKET ahead of translation (#4830). Manual on the Windows Space image.
 installed_app_notepad_windows_test::foreground_type_text_round_trips_through_notepad_save | Windows Space gate: packaged Notepad VK_PACKET read-ahead (#4830); record build, Notepad version, layout and IME
 installed_app_notepad_windows_test::background_key_chord_is_refused_without_typing_the_bare_key | Windows Space gate: background Ctrl+Z on Notepad's native editor refuses instead of typing `z` (#7711); record build and Notepad version
+
+# Removing XInput masters can crash unrelated Qt clients on a shared display.
+x11_mpx_release_linux_test::hover_releases_its_master_keyboard_before_returning | Needs an isolated X11 display with MPX removal enabled
+x11_mpx_release_linux_test::keyboard_and_click_release_their_pair_between_actions | Needs disposable Xorg with MPX removal enabled and writable uinput

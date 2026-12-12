@@ -109,3 +109,45 @@ func staleCachedVMIsNotReportedRunning() async throws {
     #expect(SharedVM.shared.getVM(name: name) == nil)
   }
 }
+
+@MainActor
+@Test("A failed in-process stop preserves the cached VM instead of failing with unsafeOwner (#6644)")
+func failedInProcessStopDoesNotFallThroughToUnsafeOwner() async throws {
+  try await withGuestStopFixture { controller, factory, name, storage in
+    let run = Task { @MainActor in
+      try await controller.runVM(
+        name: name, noDisplay: true, storage: storage, vncPolicy: .disabled)
+    }
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(5))
+    while factory.services.first?.state != .running, clock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let service = try #require(factory.services.first)
+    let stopError = VMError.internalError("Virtualization stop failed transiently")
+    await service.configure(shouldFail: true, error: stopError)
+
+    var caughtError: Error?
+    do {
+      try await controller.stopVM(name: name, storage: storage, force: true)
+    } catch {
+      caughtError = error
+    }
+
+    let firstError = try #require(caughtError)
+    if case VMError.unsafeOwner = firstError {
+      Issue.record("In-process stop must not fall through to cross-process unsafeOwner")
+    }
+    #expect(SharedVM.shared.liveVM(name: name) != nil)
+
+    // Subsequent retry must still hit the in-process VM and release the run lock.
+    await service.configure(shouldFail: false)
+    try await controller.stopVM(name: name, storage: storage, force: true)
+    try await run.value
+
+    let vmDir = try Home(fileManager: .default).getVMDirectoryFromPath(name, storagePath: storage)
+    #expect(RunOwner.lockHeld(vmDir.configPath.url) == false)
+    #expect(RunOwner.load(vmDir.runOwnerURL) == nil)
+    #expect(SharedVM.shared.getVM(name: name) == nil)
+  }
+}

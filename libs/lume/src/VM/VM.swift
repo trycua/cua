@@ -996,7 +996,10 @@ class VM {
                         "name": vmDirContext.name,
                         "error": error.localizedDescription,
                     ])
-                // Fall through to process termination
+                // The run lock belongs to this process, so the cross-process path
+                // below could only fail with `unsafeOwner`. Keep the session intact
+                // so a later stop can retry.
+                throw error
             }
         }
 

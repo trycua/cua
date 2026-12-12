@@ -1681,26 +1681,22 @@ fn await_typed_delivery_on(
             still_since = now();
         }
         last_value = after;
-        let growing = match progress {
+        match progress {
             TypedProgress::Complete => return (true, Some(text.chars().count())),
             TypedProgress::Partial(delivered) => {
                 best_partial =
                     Some(best_partial.map_or(delivered, |best: usize| best.max(delivered)));
-                true
             }
             TypedProgress::Unverifiable => return (false, None),
-            TypedProgress::Changed => {
-                best_partial = None;
-                false
-            }
+            TypedProgress::Changed => best_partial = None,
             TypedProgress::Unchanged => {
-                // A readable unchanged value is an observed zero-character
-                // delivery, not an unverifiable success.
+                // A stale read can echo the original value after a prefix.
+                // Keep waiting for the rest of the text in that case.
                 best_partial.get_or_insert(0);
-                false
             }
-        };
-        if !growing && now().duration_since(still_since) >= UNCHANGED_GIVE_UP {
+        }
+        if best_partial.unwrap_or(0) == 0 && now().duration_since(still_since) >= UNCHANGED_GIVE_UP
+        {
             deadline = now();
         }
         if now() >= deadline {

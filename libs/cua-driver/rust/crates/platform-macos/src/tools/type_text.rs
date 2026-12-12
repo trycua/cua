@@ -3458,6 +3458,17 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_value_after_a_prefix_does_not_end_the_drain_early() {
+        let mut values = vec!["a"];
+        values.extend(std::iter::repeat_n("", GIVE_UP_READS as usize + 1));
+        values.push("abc");
+        assert_eq!(
+            reads_until_settled(Some(""), &values, "abc"),
+            ((true, Some(3)), values.len() as u32)
+        );
+    }
+
+    #[test]
     fn a_changed_read_back_that_did_not_grow_is_not_a_zero_delivery() {
         let text = "abcdefghijklmnopq";
         assert_eq!(

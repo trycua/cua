@@ -475,8 +475,8 @@ your prior tool calls earned.
      activation all work from a standard user token).
    - Registering the default per-user autostart task requires an
      elevated process because the task uses `RunLevel=Highest`.
-     If you start `install.ps1` in an unelevated shell, it requests
-     UAC elevation only for the registration step (`cua-driver autostart enable`).
+     When `install.ps1` reaches registration in an unelevated shell,
+     it requests UAC elevation to run `cua-driver autostart enable`.
    - SmartScreen: on a fresh install, Windows Defender SmartScreen
      may flag the unsigned binary on first run. Click "More info →
      Run anyway" once.

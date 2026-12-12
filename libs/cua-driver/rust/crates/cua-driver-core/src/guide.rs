@@ -505,7 +505,7 @@ mod tests {
         let text = permissions.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(text.contains("per-user autostart task requires an elevated process"));
         assert!(text.contains("`RunLevel=Highest`"));
-        assert!(text.contains("requests UAC elevation only for the registration step"));
+        assert!(text.contains("requests UAC elevation to run `cua-driver autostart enable`"));
     }
 
     #[test]

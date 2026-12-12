@@ -14,9 +14,9 @@ use cua_driver_testkit::e2e::{
     OracleKind, RefusalCode, Scope, Targeting,
 };
 use cua_driver_testkit::sentinel::ForegroundSentinel;
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver};
+use cua_driver_testkit::{harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_MINIMIZE};
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, ShowWindow, SW_MINIMIZE};
 
 #[path = "support/native_windows.rs"]
 mod native_windows;
@@ -47,18 +47,27 @@ fn minimized_window_is_listed_and_bring_to_front_restores_it() {
         let mut driver =
             McpDriver::spawn_named(cell_id).expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
+        let journal = FixtureJournal::start();
         let mut command = Command::new(&executable);
-        command.stdout(Stdio::null()).stderr(Stdio::null());
+        command
+            .env("CUA_E2E_FIXTURE_JOURNAL_URL", journal.url())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let app = spawn_in_job(&mut command).expect("Electron harness did not start");
         let pid = app.id();
         driver.reaper().push(app);
 
-        let (window_id, _) = wait_for_window(pid);
+        // Electron shows the window again after loading the page. Its initial
+        // title and visibility alone can race that show and undo our minimize.
+        wait_until(Duration::from_secs(10), "Electron fixture ready", || {
+            journal.contains("WEB_HARNESS_MARKER_v1")
+        });
+        let window_id = wait_for_electron_window(pid);
         let hwnd = HWND(window_id as *mut _);
         unsafe {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
-        wait_until(Duration::from_secs(2), || {
+        wait_until(Duration::from_secs(2), "Electron window minimized", || {
             unsafe { IsIconic(hwnd) }.as_bool()
         });
         driver.start_behavior_recording();
@@ -94,7 +103,7 @@ fn minimized_window_is_listed_and_bring_to_front_restores_it() {
         );
         assert!(!restored.is_error(), "restore failed: {}", restored.text());
         assert_eq!(restored.structured()["restored"].as_bool(), Some(true));
-        wait_until(Duration::from_secs(2), || {
+        wait_until(Duration::from_secs(2), "Electron window restored", || {
             !unsafe { IsIconic(hwnd) }.as_bool()
         });
 
@@ -188,29 +197,31 @@ fn launch_app_minimized_preserves_foreground() {
     });
 }
 
-fn wait_for_window(pid: u32) -> (u64, String) {
+fn wait_for_electron_window(pid: u32) -> u64 {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some((_, window_id, title)) = native_windows()
-            .into_iter()
-            .find(|(window_pid, _, _)| *window_pid == pid)
-        {
-            return (window_id, title);
+        // The same process can create a titled IME helper before its browser window.
+        if let Some((_, window_id, _)) = native_windows().into_iter().find(|(owner, id, title)| {
+            *owner == pid
+                && title.starts_with("CuaTestHarness Electron")
+                && unsafe { IsWindowVisible(HWND(*id as *mut _)) }.as_bool()
+        }) {
+            return window_id;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for pid {pid} to create a window"
+            "timed out waiting for the visible Electron harness window for pid {pid}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
-fn wait_until(timeout: Duration, predicate: impl Fn() -> bool) {
+fn wait_until(timeout: Duration, condition: &str, predicate: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + timeout;
     while !predicate() {
         assert!(
             std::time::Instant::now() < deadline,
-            "condition did not become true within {timeout:?}"
+            "timed out waiting for {condition} after {timeout:?}"
         );
         std::thread::sleep(Duration::from_millis(25));
     }

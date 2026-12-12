@@ -16,9 +16,9 @@
 //!    Only uncloaked, non-minimized ones are kept, since a closed flyout
 //!    stays visible and titled but cloaked.
 //!
-//! Both sources require a visible window with a non-empty title. Minimized
-//! `EnumWindows` windows remain addressable and are reported as off-screen
-//! so callers can restore them explicitly.
+//! Both sources require a visible window with a non-empty title. Windows returned
+//! by `EnumWindows` remain addressable when minimized, cloaked or zero-area,
+//! but are reported as off-screen.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -105,13 +105,15 @@ fn top_level_handles() -> Vec<u64> {
 /// visible, titled, not minimized and not cloaked.
 fn immersive_window_info(hwnd: u64) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
-    if unsafe { IsIconic(native) }.as_bool() || window_is_cloaked(native) {
+    if unsafe { IsIconic(native) }.as_bool() || window_is_cloaked(native) != Some(false) {
         return None;
     }
-    window_info_by_handle(hwnd)
+    window_info_with_state(hwnd, false, Some(false))
 }
 
-fn window_is_cloaked(hwnd: HWND) -> bool {
+/// Immersive flyouts need positive evidence that they are uncloaked.
+/// For ordinary windows a failed DWM query leaves visibility unchanged.
+fn window_is_cloaked(hwnd: HWND) -> Option<bool> {
     let mut cloaked = 0u32;
     unsafe {
         DwmGetWindowAttribute(
@@ -120,9 +122,18 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
             &mut cloaked as *mut u32 as *mut _,
             std::mem::size_of::<u32>() as u32,
         )
-        .is_err()
-            || cloaked != 0
+        .ok()?;
     }
+    Some(cloaked != 0)
+}
+
+/// Whether a visible top-level window is actually on screen.
+///
+/// Minimized windows, DWM-cloaked windows (closed UWP shell hosts, suspended
+/// frames, windows on another virtual desktop), and zero-area shell hosts
+/// remain visible to `IsWindowVisible` but are not painted on screen.
+fn window_is_on_screen(minimized: bool, cloaked: Option<bool>, width: i32, height: i32) -> bool {
+    !minimized && cloaked != Some(true) && width > 0 && height > 0
 }
 
 /// Resolve one exact Win32 window without enumerating the desktop.
@@ -344,6 +355,12 @@ fn foreground_matches(target: ForegroundTarget, actual: u64, after_click: bool) 
 
 fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
+    let minimized = unsafe { IsIconic(native) }.as_bool();
+    window_info_with_state(hwnd, minimized, window_is_cloaked(native))
+}
+
+fn window_info_with_state(hwnd: u64, minimized: bool, cloaked: Option<bool>) -> Option<WindowInfo> {
+    let native = HWND(hwnd as *mut _);
     let pid = window_owner_pid(hwnd)?;
     if !unsafe { IsWindowVisible(native) }.as_bool() {
         return None;
@@ -359,7 +376,6 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     if title.trim().is_empty() {
         return None;
     }
-    let minimized = unsafe { IsIconic(native) }.as_bool();
     let (x, y, width, height) = get_window_bounds(native);
     Some(WindowInfo {
         hwnd,
@@ -369,7 +385,7 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
         y,
         width,
         height,
-        is_on_screen: !minimized,
+        is_on_screen: window_is_on_screen(minimized, cloaked, width, height),
         minimized,
     })
 }
@@ -427,6 +443,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
     // Get bounds — prefer DWM extended frame bounds (includes shadow), fallback to GetWindowRect.
     let (x, y, w, h) = get_window_bounds(hwnd);
+    let cloaked = window_is_cloaked(hwnd);
 
     state.lock().unwrap().windows.push(WindowInfo {
         hwnd: hwnd.0 as u64,
@@ -436,7 +453,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         y,
         width: w,
         height: h,
-        is_on_screen: !minimized,
+        is_on_screen: window_is_on_screen(minimized, cloaked, w, h),
         minimized,
     });
 
@@ -696,7 +713,7 @@ mod exact_window_tests {
     use super::{
         exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
         owner_chain_reaches_target, post_action_foreground_allowed, target_dismissed,
-        PidWindowLookup, PostActionForegroundRelation, WindowInfo,
+        window_is_on_screen, PidWindowLookup, PostActionForegroundRelation, WindowInfo,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -875,6 +892,17 @@ mod exact_window_tests {
         stale.actual_visible = false;
         assert!(!post_action_foreground_allowed(stale));
         assert!(!owner_chain_reaches_target(10, 30, |_| Some(30)));
+    }
+
+    #[test]
+    fn cloaked_minimized_or_zero_area_windows_are_not_on_screen() {
+        assert!(window_is_on_screen(false, Some(false), 1280, 720));
+        assert!(window_is_on_screen(false, None, 1280, 720));
+        assert!(!window_is_on_screen(true, Some(false), 1280, 720));
+        assert!(!window_is_on_screen(false, Some(true), 1920, 1080));
+        assert!(!window_is_on_screen(false, Some(false), 396, 0));
+        assert!(!window_is_on_screen(false, Some(false), 0, 100));
+        assert!(!window_is_on_screen(false, Some(false), -1, 100));
     }
 }
 

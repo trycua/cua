@@ -427,6 +427,7 @@ pub fn save_document(
         REFUSE_UNGRANTED_AUTOMATION.load(Ordering::Acquire),
         bundle_id,
         app_name,
+        host_app_name,
     )?;
     let before = modified_time(path);
     let path_text = path.to_string_lossy();
@@ -607,6 +608,7 @@ mod tests {
             ] {
                 let result =
                     check_permission(permission, refuse, "com.apple.TextEdit", "TextEdit", || {
+                        assert_eq!(permission, AutomationPermission::Denied);
                         "Example Host".into()
                     });
                 assert_eq!(result.as_ref().err().map(|r| r.code), expected);
@@ -648,7 +650,7 @@ mod tests {
         );
         let other = script_error_refusal(
             "0:98: execution error: Finder got an error: The name \"b.txt\" is already taken. (-48)",
-            || "Example Host".into(),
+            || panic!("unrelated script errors should not look up the host"),
         );
         assert_eq!(other.code, "automation_failed");
         assert!(other.reason.starts_with("Finder got an error"));

@@ -89,6 +89,20 @@ mod get_window_state_actions_tests {
     }
 
     #[test]
+    fn empty_value_preserves_the_automation_id_label() {
+        let mut n = node(vec!["set_value".to_owned()]);
+        n.control_type = "Edit".to_owned();
+        n.name = None;
+        n.automation_id = Some("search".to_owned());
+        n.value = Some(String::new());
+        let entry = build_element_entry(&n, None, true).unwrap();
+        assert_eq!(entry["label"], json!("search"));
+        assert_eq!(entry["value"], json!(""));
+        n.element_index = None;
+        assert_eq!(build_observations(&[n])[0].label.as_deref(), Some("search"));
+    }
+
+    #[test]
     fn element_entry_includes_is_password_when_known() {
         let mut n = node(vec!["set_value".to_owned()]);
         n.is_password = Some(true);
@@ -155,6 +169,16 @@ mod get_window_state_actions_tests {
 
 // ── get_window_state ─────────────────────────────────────────────────────────
 
+// Empty document text is a value, but cannot identify a control.
+fn element_label(n: &crate::uia::UiaNode) -> Option<String> {
+    n.name
+        .as_ref()
+        .or_else(|| n.value.as_ref().filter(|v| !v.trim().is_empty()))
+        .or(n.automation_id.as_ref())
+        .or(n.help_text.as_ref())
+        .cloned()
+}
+
 /// Build a single structured element entry for `get_window_state`.
 /// Returns `None` when the node has no `element_index` (non-actionable rows).
 fn build_element_entry(
@@ -163,13 +187,7 @@ fn build_element_entry(
     observation_only: bool,
 ) -> Option<serde_json::Value> {
     let idx = n.element_index?;
-    // `label`: name → value → automation_id → help_text.
-    let label = n
-        .name
-        .clone()
-        .or_else(|| n.value.clone().filter(|v| !v.trim().is_empty()))
-        .or_else(|| n.automation_id.clone())
-        .or_else(|| n.help_text.clone());
+    let label = element_label(n);
     let mut entry = json!({
         "element_index": idx,
         "role": n.control_type,
@@ -233,12 +251,7 @@ fn build_observations(
         .filter(|n| n.element_index.is_none())
         .filter_map(|n| {
             let value = n.value.clone().filter(|v| !v.is_empty());
-            let label = n
-                .name
-                .clone()
-                .or_else(|| n.value.clone())
-                .or_else(|| n.automation_id.clone())
-                .or_else(|| n.help_text.clone());
+            let label = element_label(n);
             (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
                 role: n.control_type.clone(),
                 depth: n.depth as u32,

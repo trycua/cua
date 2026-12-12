@@ -225,8 +225,8 @@ pub fn with_target_foreground<T>(
 /// the target process's windows ended up. [`RestoreMode::RestorePrevious`]
 /// then gives the focus back to the window that held it before, even when
 /// activation or the body failed, since focus may have moved either way,
-/// unless the body opened a menu: the target then keeps the focus and the
-/// report names the menu ([`ForegroundReport::menu_open`]).
+/// unless the body closed that window, opened a dialog that should keep
+/// focus, or opened a menu ([`ForegroundReport::menu_open`]).
 /// [`RestoreMode::LeaveFocused`] leaves the target active.
 pub fn with_x11_foreground<T>(
     xid: u64,
@@ -260,11 +260,6 @@ pub fn with_x11_foreground<T>(
         Ok((value, activated.report()))
     });
     let delivered_at = delivered_at.unwrap_or_else(Instant::now);
-    // Judged on whether the focus came back, not on the background guard's
-    // outcome order: a focused new dialog of the target is not a restore.
-    // Only a prior window the body closed leaves nothing to restore, a
-    // dialog the body opened over the prior window blocks it, and a menu
-    // the body opened keeps the focus, since giving it back would close it.
     let restored = prior.map(|prior| prior.restore_after_foreground(target_pid, delivered_at));
     let menu_open = restored
         .as_ref()
@@ -294,13 +289,17 @@ pub fn with_x11_foreground<T>(
 /// The focus moved and was not given back, though the prior window still
 /// exists and the action did not open a dialog over it.
 fn kept_focus(r: &FocusGuardReport) -> bool {
-    r.changed && !r.restored && r.closed_window.is_none() && r.modal_for.is_none()
+    r.changed
+        && !r.restored
+        && r.closed_window.is_none()
+        && r.modal_for.is_none()
+        && !r.kept_same_app_dialog
 }
 
 /// Why an X11 foreground restore failed, or `None` when the focus is where
 /// the action should leave it: given back, on the window that replaced a
 /// closed prior, on a dialog the action opened over the prior window (a
-/// modal blocks its parent, so giving the focus back cannot hold), or on
+/// modal blocks its parent), on a new dialog within the focused app, or on
 /// the target while a menu it opened holds the grab.
 fn unrestored_reason(report: Option<&FocusGuardReport>) -> Option<String> {
     match report {

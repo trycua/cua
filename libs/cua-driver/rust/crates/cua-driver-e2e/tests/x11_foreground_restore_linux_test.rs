@@ -8,12 +8,13 @@
 //! (CUA-3434). Input that opens a menu leaves the target focused, so the menu
 //! stays open, and the result says why.
 //!
-//! The test process maps two titled toplevels: `prior`, which it activates
+//! Most cases map two titled toplevels: `prior`, which it activates
 //! first, and `target`, whose own connection counts key and button presses
 //! and, for the menu cases, maps an override-redirect popup a beat after the
 //! first press, as a toolkit menu is. The oracles are those events (fixture
 //! state) and the window manager's `_NET_ACTIVE_WINDOW` before and after the
-//! call (focus).
+//! call (focus). The Save As case starts with the target active and checks
+//! both the active window and the keyboard focus on the new dialog.
 //!
 //! #[ignore] (needs an X11 display with a window manager). Run:
 //!   cargo test -p cua-driver-e2e --test x11_foreground_restore_linux_test -- --ignored --nocapture --test-threads=1

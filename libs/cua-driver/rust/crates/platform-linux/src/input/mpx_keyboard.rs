@@ -303,16 +303,15 @@ fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
 }
 
 /// The session's plugged-in keyboard, plugging one in first when it has none;
-/// creates the pair (pointer + keyboard master, uinput pointer) through
-/// `ensure_master_pointer` when needed.
-fn plugged_keyboard(cursor_id: &str) -> Result<(MasterPointerIds, Arc<Keyboard>)> {
-    let ids = ensure_master_pointer(cursor_id)?;
+/// only an ordinary session can take a new pair. A borrowed popup has no
+/// idle stamp or operation cleanup of its own if the click's pair is gone.
+fn plugged_keyboard(cursor_id: &str, ids: MasterPointerIds) -> Result<Arc<Keyboard>> {
     if let Some(keyboard) = uinput_keyboards().lock().unwrap().get(cursor_id).cloned() {
-        return Ok((ids, keyboard));
+        return Ok(keyboard);
     }
 
     let display = open_display()?;
-    let result = (|| -> Result<(MasterPointerIds, Arc<Keyboard>)> {
+    let result = (|| -> Result<Arc<Keyboard>> {
         // The master keyboard's device name is "<base> keyboard"; recover the
         // base to derive the slave's name so the reaper can pair them by eye.
         let base = xi2_query_devices(display)?
@@ -348,7 +347,7 @@ fn plugged_keyboard(cursor_id: &str) -> Result<(MasterPointerIds, Arc<Keyboard>)
             .lock()
             .unwrap()
             .insert(cursor_id.to_owned(), keyboard.clone());
-        Ok((ids, keyboard))
+        Ok(keyboard)
     })();
     unsafe { x11::xlib::XCloseDisplay(display) };
     result
@@ -685,6 +684,7 @@ impl StepPacing {
 /// events.
 fn deliver(
     cursor_id: &str,
+    popup: bool,
     target_window: u64,
     steps: &[KeyStep],
     mut borrowed: BorrowedKeycodes<'_>,
@@ -703,7 +703,12 @@ fn deliver(
         if rc != 0 {
             bail!("XIQueryVersion failed with status {rc}");
         }
-        let (ids, keyboard) = plugged_keyboard(cursor_id)?;
+        let ids = if popup {
+            cached_master_pair(display, cursor_id)?.ok_or(PopupOwnerGone)?
+        } else {
+            ensure_master_pointer(cursor_id)?
+        };
+        let keyboard = plugged_keyboard(cursor_id, ids)?;
 
         let window = target_window as x11::xlib::Window;
         let core_before = core_focus(display);
@@ -905,6 +910,7 @@ fn keyboard_text(
         })?;
     deliver(
         &cursor_id,
+        session.is_none(),
         target_window,
         &steps,
         BorrowedKeycodes::new(guards),
@@ -962,6 +968,7 @@ fn keyboard_key(
     let steps = plan_chord(&modifier_keycodes, keycode, needs_shift, keymap.shift);
     deliver(
         &cursor_id,
+        session.is_none(),
         target_window,
         &steps,
         BorrowedKeycodes::new(guards),

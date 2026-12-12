@@ -362,19 +362,18 @@ fn text_editor_run(backend: &mut dyn Backend, scratch: &str) -> Step {
     };
 
     let result = type_and_read_back(backend, pid);
-    // Always tidy up, whatever happened above.
-    let closed = close_without_saving(backend, pid);
-    // Quit the TextEdit this test started (best effort; only works for our own launch).
-    let _ = backend.call(
-        "kill_app",
-        json!({ "pid": pid, "session": backend.session() }),
-    );
+    // This is our fresh instance with a throwaway document, so discard it directly.
+    // Save-sheet labels vary by language and by whether the document already exists.
+    let closed = close_test_instance(backend, pid);
     match (result, closed) {
         (Ok(()), Ok(())) => pass(id, "Cua Driver typed in TextEdit and read it back"),
-        (Ok(()), Err(_)) => fail(
+        (Ok(()), Err(error)) => fail(
             id,
-            "Cua Driver typed in TextEdit, but couldn't close the test document",
-            "Close the empty TextEdit window that is left over and choose Delete.",
+            &format!(
+                "Cua Driver typed in TextEdit, but couldn't verify cleanup ({})",
+                short(&error)
+            ),
+            doctor,
         ),
         (Err(error), _) => fail(
             id,
@@ -471,49 +470,19 @@ fn type_and_read_back(backend: &mut dyn Backend, pid: i64) -> Result<(), String>
     }
 }
 
-/// Press the window's close button, then choose Delete on the save sheet.
-fn close_without_saving(backend: &mut dyn Backend, pid: i64) -> Result<(), String> {
-    let window_id = match visible_window(backend, pid)? {
-        Some(id) => id,
-        None => return Ok(()), // nothing left to close
-    };
-    let elements = read_elements(backend, pid, window_id)?;
-    // The close button is the left-most unlabeled button on the window's title bar.
-    let close = elements
-        .iter()
-        .filter(|e| {
-            e.get("role").and_then(Value::as_str) == Some("AXButton")
-                && e.get("parent_index").and_then(Value::as_i64) == Some(0)
-        })
-        .min_by(|a, b| {
-            let x = |e: &Value| e["frame"]["x"].as_f64().unwrap_or(f64::MAX);
-            x(a).total_cmp(&x(b))
-        })
-        .and_then(token)
-        .ok_or("no close button")?;
+/// Terminate only the instance launched for this test, then observe its window gone.
+fn close_test_instance(backend: &mut dyn Backend, pid: i64) -> Result<(), String> {
     backend.call(
-        "click",
-        json!({ "pid": pid, "window_id": window_id, "element_token": close, "session": backend.session() }),
+        "kill_app",
+        json!({ "pid": pid, "session": backend.session() }),
     )?;
-    // A saved file closes at once. If a save sheet shows up, choose Delete.
     for _ in 0..10 {
-        backend.sleep_ms(300);
         if visible_window(backend, pid)?.is_none() {
             return Ok(());
         }
-        let elements = read_elements(backend, pid, window_id)?;
-        let sheet_delete = elements.iter().find(|e| {
-            e.get("role").and_then(Value::as_str) == Some("AXButton")
-                && e.get("label").and_then(Value::as_str) == Some("Delete")
-        });
-        if let Some(button) = sheet_delete.and_then(token) {
-            backend.call(
-                "click",
-                json!({ "pid": pid, "window_id": window_id, "element_token": button, "session": backend.session() }),
-            )?;
-        }
+        backend.sleep_ms(300);
     }
-    Err("the window did not close".to_owned())
+    Err("the test window did not close".to_owned())
 }
 
 /// The real thing: talks to the installed Cua Driver.
@@ -678,6 +647,9 @@ mod tests {
         typed: bool,
         screen_blank: bool,
         scratch_removed: bool,
+        discard_label: Option<&'static str>,
+        kill_fails: bool,
+        kill_leaves_window: bool,
     }
 
     impl Fake {
@@ -695,6 +667,9 @@ mod tests {
                 typed: false,
                 screen_blank: false,
                 scratch_removed: false,
+                discard_label: None,
+                kill_fails: false,
+                kill_leaves_window: false,
             }
         }
     }
@@ -741,7 +716,21 @@ mod tests {
                     Ok(json!({ "content": [{ "type": "image", "data": data }] }))
                 }
                 "move_cursor" => Ok(json!({ "structuredContent": {} })),
-                "launch_app" => Ok(json!({ "structuredContent": { "pid": 42 } })),
+                "launch_app" => {
+                    assert_eq!(args["creates_new_application_instance"], true);
+                    assert_eq!(args["urls"], json!(["/tmp/scratch.txt"]));
+                    Ok(json!({ "structuredContent": { "pid": 42 } }))
+                }
+                "kill_app" => {
+                    assert_eq!(args["pid"], 42, "only terminate the test's own instance");
+                    if self.kill_fails {
+                        return Err("cleanup refused".into());
+                    }
+                    if !self.kill_leaves_window {
+                        self.closed = true;
+                    }
+                    Ok(json!({}))
+                }
                 "list_windows" => {
                     let windows = if self.closed {
                         json!([])
@@ -759,6 +748,14 @@ mod tests {
                         };
                         return Ok(json!({ "structuredContent": { "tree_markdown": tree } }));
                     }
+                    if let Some(label) = self.discard_label {
+                        if self.calls.iter().any(|call| call == "click") {
+                            return Ok(json!({ "structuredContent": { "elements": [
+                                element(50, "AXSheet", Some("save changes"), 0, 100.0),
+                                element(51, "AXButton", Some(label), 50, 100.0),
+                            ] } }));
+                        }
+                    }
                     let elements = vec![
                         element(1, "AXTextArea", None, 0, 300.0),
                         element(34, "AXButton", None, 0, 221.0),
@@ -772,7 +769,8 @@ mod tests {
                 }
                 "click" => {
                     match args["element_token"].as_str() {
-                        Some("s1:34") => self.closed = true,
+                        Some("s1:34") => self.closed = self.discard_label.is_none(),
+                        Some("s1:51") => self.closed = true,
                         _ => panic!("clicked the wrong thing: {args}"),
                     }
                     Ok(json!({ "structuredContent": {} }))
@@ -807,6 +805,50 @@ mod tests {
         assert!(fake.calls.contains(&"kill_app".to_owned()));
         assert_eq!(report.to_json()["ok"], true);
         assert_eq!(report.to_json()["steps"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn text_editor_cleanup_does_not_depend_on_save_sheet_labels() {
+        for label in [
+            "Отменить изменения",
+            "Revert Changes",
+            "Delete",
+            "Nicht sichern",
+        ] {
+            let mut fake = Fake::good();
+            fake.discard_label = Some(label);
+            let report = run(&mut fake);
+            assert!(report.ok(), "{label}: {}", report.to_text());
+            assert!(fake.closed);
+            assert!(fake.scratch_removed);
+            assert_eq!(
+                fake.calls.iter().filter(|call| *call == "kill_app").count(),
+                1
+            );
+            assert!(!fake.calls.iter().any(|call| call == "click"));
+        }
+    }
+
+    #[test]
+    fn refused_text_editor_cleanup_still_fails_without_stale_delete_advice() {
+        let mut fake = Fake::good();
+        fake.kill_fails = true;
+        let report = run(&mut fake);
+        assert!(!report.ok());
+        assert!(report.to_text().contains("cleanup"));
+        assert!(!report.to_text().contains("choose Delete"));
+        assert!(!fake.closed);
+        assert!(fake.scratch_removed);
+    }
+
+    #[test]
+    fn text_editor_cleanup_requires_observed_window_disappearance() {
+        let mut fake = Fake::good();
+        fake.kill_leaves_window = true;
+        let report = run(&mut fake);
+        assert!(!report.ok());
+        assert!(!fake.closed);
+        assert!(fake.scratch_removed);
     }
 
     #[test]

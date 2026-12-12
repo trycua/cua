@@ -255,6 +255,42 @@ pub unsafe fn copy_number_attr(element: AXUIElementRef, attr_name: &str) -> Opti
     n.to_f64()
 }
 
+/// Copy a boolean attribute from an AX element, returning the `AXError` on
+/// lookup failure so callers can distinguish `kAXErrorAttributeUnsupported`
+/// from IPC or invalid-element failures.
+///
+/// # Safety
+///
+/// `element` must be a valid Accessibility object reference for the duration
+/// of this call.
+pub unsafe fn copy_bool_attr_or_error(
+    element: AXUIElementRef,
+    attr_name: &str,
+) -> Result<Option<bool>, AXError> {
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::number::CFNumber;
+    let attr = CFStr::new(attr_name);
+    let mut value: CFTypeRef = std::ptr::null();
+    let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
+    if err != kAXErrorSuccess {
+        return Err(err);
+    }
+    if value.is_null() {
+        return Ok(None);
+    }
+    let type_id = core_foundation::base::CFGetTypeID(value);
+    if type_id == CFBoolean::type_id() {
+        let flag = CFBoolean::wrap_under_create_rule(value as _);
+        return Ok(Some(flag.into()));
+    }
+    if type_id == CFNumber::type_id() {
+        let number = CFNumber::wrap_under_create_rule(value as _);
+        return Ok(number.to_f64().map(|raw| raw != 0.0));
+    }
+    CFRelease(value);
+    Ok(None)
+}
+
 /// Copy a boolean attribute from an AX element. Returns `None` on any error
 /// or if the attribute is neither a `CFBoolean` nor a `CFNumber` (some apps
 /// report AXEnabled/AXSelected as a 0/1 CFNumber instead of a CFBoolean).
@@ -264,25 +300,7 @@ pub unsafe fn copy_number_attr(element: AXUIElementRef, attr_name: &str) -> Opti
 /// `element` must be a valid Accessibility object reference for the duration
 /// of this call.
 pub unsafe fn copy_bool_attr(element: AXUIElementRef, attr_name: &str) -> Option<bool> {
-    use core_foundation::boolean::CFBoolean;
-    use core_foundation::number::CFNumber;
-    let attr = CFStr::new(attr_name);
-    let mut value: CFTypeRef = std::ptr::null();
-    let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
-    if err != kAXErrorSuccess || value.is_null() {
-        return None;
-    }
-    let type_id = core_foundation::base::CFGetTypeID(value);
-    if type_id == CFBoolean::type_id() {
-        let b = CFBoolean::wrap_under_create_rule(value as _);
-        return Some(b.into());
-    }
-    if type_id == CFNumber::type_id() {
-        let n = CFNumber::wrap_under_create_rule(value as _);
-        return n.to_f64().map(|f| f != 0.0);
-    }
-    CFRelease(value);
-    None
+    copy_bool_attr_or_error(element, attr_name).ok().flatten()
 }
 
 unsafe fn coerce_binary_value(value: CFTypeRef) -> Option<bool> {

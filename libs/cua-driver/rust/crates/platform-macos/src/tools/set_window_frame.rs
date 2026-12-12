@@ -121,25 +121,20 @@ fn corrective_mutations(requested: Frame, observed: Frame) -> &'static [FrameMut
     }
 }
 
-// A window whose size cannot be set, such as Calculator's, can still be moved. Writing the
-// size only when it changes keeps AXSize out of the request, so such a window only needs a
-// settable AXPosition.
-fn initial_mutations(requested: Frame, current: Frame) -> &'static [FrameMutation] {
+fn initial_mutations(
+    requested: Frame,
+    ax: Option<Frame>,
+    window_server: Option<Frame>,
+) -> &'static [FrameMutation] {
     const TOLERANCE: f64 = 2.0;
-    if requested.size_approximately_eq(current, TOLERANCE) {
+    // Stage Manager can report a thumbnail through WindowServer. AX keeps the
+    // logical size, so a move of a fixed-size window can skip the AXSize write.
+    let current = ax.filter(|frame| frame.is_valid()).or(window_server);
+    if current.is_some_and(|frame| requested.size_approximately_eq(frame, TOLERANCE)) {
         &POSITION_ONLY
     } else {
         &FRAME_MUTATION_ORDER
     }
-}
-
-// The frame that decides whether the size changes. With Stage Manager on, a
-// window in the recent-app strip keeps its logical size in AX while
-// WindowServer reports the strip thumbnail (about 44 x 104 for Calculator's
-// 230 x 408 window), so WindowServer would turn a pure move into a resize and
-// refuse a fixed-size window. AX describes the frame the AXSize write targets.
-fn size_reference(ax: Option<Frame>, window_server: Option<Frame>) -> Option<Frame> {
-    ax.filter(|frame| frame.is_valid()).or(window_server)
 }
 
 fn window_server_frame(window_id: u32) -> Option<Frame> {
@@ -227,10 +222,7 @@ fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String
             AXUIElementSetMessagingTimeout(target, 2.0);
             let before = window_server_frame(window_id);
             let logical = element_screen_rect(target).map(Frame::from_ax);
-            let mutations = size_reference(logical, before)
-                .map_or(&FRAME_MUTATION_ORDER[..], |current| {
-                    initial_mutations(requested, current)
-                });
+            let mutations = initial_mutations(requested, logical, before);
             if !is_attribute_settable(target, "AXPosition") {
                 Err(format!(
                     "window_id {window_id} does not expose a settable AXPosition"
@@ -466,7 +458,8 @@ mod tests {
                     y: 600.0,
                     ..current
                 },
-                current
+                Some(current),
+                Some(current),
             ),
             &POSITION_ONLY
         );
@@ -476,7 +469,8 @@ mod tests {
                     width: 500.0,
                     ..current
                 },
-                current
+                Some(current),
+                Some(current),
             ),
             &FRAME_MUTATION_ORDER
         );
@@ -503,15 +497,14 @@ mod tests {
             y: 150.0,
             ..logical
         };
-        let current = size_reference(Some(logical), Some(thumbnail)).expect("a reference frame");
         assert_eq!(
-            initial_mutations(move_to_agent_display, current),
+            initial_mutations(move_to_agent_display, Some(logical), Some(thumbnail)),
             &POSITION_ONLY
         );
     }
 
     #[test]
-    fn size_reference_falls_back_to_window_server_without_a_usable_ax_frame() {
+    fn initial_pass_falls_back_to_window_server_without_a_usable_ax_frame() {
         let window_server = Frame {
             x: 0.0,
             y: 0.0,
@@ -522,15 +515,16 @@ mod tests {
             width: 0.0,
             ..window_server
         };
+        for ax in [None, Some(empty_ax)] {
+            assert_eq!(
+                initial_mutations(window_server, ax, Some(window_server)),
+                &POSITION_ONLY
+            );
+        }
         assert_eq!(
-            size_reference(None, Some(window_server)).map(|f| f.width),
-            Some(800.0)
+            initial_mutations(window_server, None, None),
+            &FRAME_MUTATION_ORDER
         );
-        assert_eq!(
-            size_reference(Some(empty_ax), Some(window_server)).map(|f| f.width),
-            Some(800.0)
-        );
-        assert!(size_reference(None, None).is_none());
     }
 
     #[test]

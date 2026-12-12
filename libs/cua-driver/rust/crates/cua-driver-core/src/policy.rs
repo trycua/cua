@@ -779,7 +779,10 @@ impl YamlRule {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
-            tool: raw.tool,
+            tool: match kind {
+                RuleKind::Allow => raw.tool,
+                RuleKind::Deny => canonical_tool_name(&raw.tool).to_owned(),
+            },
             reason,
             constraints,
         })
@@ -1329,7 +1332,23 @@ allow if {
     #[cfg(feature = "yaml")]
     #[test]
     fn policy_uses_canonical_tool_names() {
-        let policy = yaml_policy("allow:\n  tools: [type_text]\n");
+        let policy = yaml_policy(
+            r#"
+allow: [type_text]
+deny:
+  rules:
+    - tool: type_text_chars
+      reason: restricted text
+      constraints:
+        text: { allowed: [restricted] }
+"#,
+        );
+        for name in ["type_text", "type_text_chars"] {
+            assert_eq!(
+                policy.evaluate(name, &serde_json::json!({"text": "restricted"})),
+                PolicyDecision::Deny("restricted text".to_owned())
+            );
+        }
         assert_eq!(
             policy.evaluate("type_text_chars", &serde_json::json!({"text": "hello"})),
             PolicyDecision::Allow

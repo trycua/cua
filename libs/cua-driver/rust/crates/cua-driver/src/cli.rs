@@ -5649,7 +5649,7 @@ fn cli_docs_literal() -> serde_json::Value {
                     {
                         "name": "check",
                         "abstract": "Validate a policy file or dry-run a tool call against one or two policy layers.",
-                        "discussion": "Without --tool, validates policy syntax and prints format, sha256, and rule counts. With --tool, evaluates the tool call against the policy layer(s) and exits 0 on ALLOW or 1 on DENY.",
+                        "discussion": "Without --tool, validates policy syntax and prints format, sha256, and rule counts. With --tool, evaluates the call against each policy layer. Exit codes are 0 for a valid policy or an allowed call, 1 for a denial or a policy load or evaluation error, and 64 for invalid usage.",
                         "arguments": [
                             {"name":"policy-file","help":"Path to a YAML policy file, Rego file, or Rego directory.","type":"Path","is_optional":false}
                         ],

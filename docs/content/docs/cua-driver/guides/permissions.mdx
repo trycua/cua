@@ -264,8 +264,37 @@ deny:
     - shell_execute
 ```
 
-Evaluation: `deny.tools` → `allow.tools` → any matching `allow.rules` entry →
-deny. Constraint checks are `min`, `max`, `max_length`, `pattern` (RE2 syntax),
+The driver checks `deny.tools` first, then `deny.rules` in file order. The first
+matching deny rule blocks the call even when `allow.tools` includes the tool.
+If no denial matches, the driver checks `allow.tools` and then `allow.rules`.
+It denies calls that match neither.
+
+For example, this policy allows typing except when the supplied text starts
+with the literal prefix `DRAFT-`.
+
+```yaml test="config" id="yaml-config-policy-deny-rules"
+allow:
+  tools: [type_text]
+deny:
+  rules:
+    - tool: type_text
+      reason: "Draft text cannot be entered"
+      constraints:
+        text: { pattern: "^DRAFT-" }
+```
+
+A deny rule needs at least one constraint. All its constraints must match
+for the rule to block a call. An absent optional argument counts as a match.
+Patterns are case-sensitive by default. `allowed` compares whole JSON values
+for equality. Rules inspect supplied arguments and do not verify the identity
+of the active window. Use canonical tool names in policies. Deny rules also
+normalize aliases such as `type_text_chars` to `type_text`.
+
+Save the example as `policy.yaml` and run
+`cua-driver policy check policy.yaml --tool type_text --args '{"text":"DRAFT-note"}' --json`
+to see the denial and its reason offline.
+
+Constraint checks are `min`, `max`, `max_length`, `pattern` (RE2 syntax),
 `allowed`, and `items`, which applies its own checks to every element of an
 array argument. A constrained argument must be present unless the constraint
 sets `optional: true`; an absent optional argument passes and the tool uses

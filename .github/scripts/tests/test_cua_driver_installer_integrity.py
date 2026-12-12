@@ -3,7 +3,9 @@
 The shell installer runs end to end on Linux against a fake GitHub release
 served by a `curl` shim, with a temporary HOME, install directory, and a stub
 for the daemon-cleanup helpers, so nothing outside the temporary tree is
-touched. The PowerShell installer is checked structurally here; its behaviour
+touched. The installer sees only the shims and a copy of the host's tool
+directories without the programs it probes for, so what the host happens to
+have installed cannot change the result. The PowerShell installer is checked structurally here; its behaviour
 is covered by the published-release installer runs in cd-rust-cua-driver.yml.
 """
 
@@ -83,6 +85,12 @@ UNAME_SHIM = """#!/usr/bin/env bash
 case "${1:-}" in -m) echo x86_64 ;; *) echo Linux ;; esac
 """
 
+# Programs the installer probes for. A test that wants one adds a shim; the
+# host's own copy is never visible.
+PROBED = frozenset({"cosign", "kwin_wayland"})
+
+HOST_TOOL_DIRS = (Path("/usr/bin"), Path("/bin"))
+
 COMMON_STUB = """stop_cua_driver_daemons() { :; }
 show_cua_driver_daemon_survivors() { :; }
 """
@@ -113,16 +121,31 @@ def write_sums(directory: Path, name: str, data: bytes, sums: str) -> None:
         (directory / "SHA256SUMS").write_text(f"{digest}  {name}\n")
 
 
+def link_host_tools(target: Path, sources: tuple[Path, ...]) -> None:
+    """Symlink every program in ``sources`` into ``target`` except PROBED.
+    Earlier sources win, like PATH order."""
+    for source in sources:
+        if not source.is_dir():
+            continue
+        for entry in source.iterdir():
+            link = target / entry.name
+            if entry.name in PROBED or link.exists() or link.is_symlink():
+                continue
+            link.symlink_to(entry)
+
+
 class Fixture:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, host_tool_dirs: tuple[Path, ...] = HOST_TOOL_DIRS) -> None:
         self.root = root
         self.releases = root / "releases"
         self.shims = root / "shims"
+        self.host = root / "host"
         self.home = root / "home"
         self.bin = root / "bin"
         self.scripts = root / "scripts"
-        for directory in (self.releases, self.shims, self.home, self.bin, self.scripts):
+        for directory in (self.releases, self.shims, self.host, self.home, self.bin, self.scripts):
             directory.mkdir(parents=True)
+        link_host_tools(self.host, host_tool_dirs)
         shutil.copy(SCRIPTS / "_install-rust.sh", self.scripts / "_install-rust.sh")
         (self.scripts / "_install-common.sh").write_text(COMMON_STUB)
         for name, body in (("curl", CURL_SHIM), ("uname", UNAME_SHIM)):
@@ -157,7 +180,7 @@ class Fixture:
 
     def install(self, version: str, *args: str) -> subprocess.CompletedProcess[str]:
         env = {
-            "PATH": f"{self.shims}:/usr/bin:/bin",
+            "PATH": f"{self.shims}:{self.host}",
             "HOME": str(self.home),
             "FAKE_RELEASES": str(self.releases),
             "CUA_DRIVER_RS_VERSION": version,
@@ -211,6 +234,21 @@ def test_a_release_install_grants_nothing_on_kwin_and_says_how_to(fixture: Fixtu
     assert result.returncode == 0, result.stderr + result.stdout
     assert result.stdout.splitlines().count(KWIN_HINT) == int(kwin)
     assert not (fixture.home / ".local/share/applications").exists()
+
+
+@linux_only
+def test_a_host_kwin_wayland_does_not_reach_the_install(tmp_path: Path) -> None:
+    host_bin = tmp_path / "host-bin"
+    host_bin.mkdir()
+    kwin = host_bin / "kwin_wayland"
+    kwin.write_text("#!/bin/sh\nexit 0\n")
+    kwin.chmod(0o755)
+    fixture = Fixture(tmp_path / "fixture", (host_bin, *HOST_TOOL_DIRS))
+    fixture.with_cosign()
+    fixture.publish("0.31.0")
+    result = fixture.install("0.31.0")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert KWIN_HINT not in result.stdout.splitlines()
 
 
 KWIN_ON_STATUS = (

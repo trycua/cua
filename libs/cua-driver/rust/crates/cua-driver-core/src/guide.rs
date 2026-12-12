@@ -500,6 +500,15 @@ mod tests {
     }
 
     #[test]
+    fn windows_permissions_explain_autostart_elevation() {
+        let permissions = guide_for("permissions", Platform::Windows).unwrap().text;
+        let text = permissions.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains("per-user autostart task requires an elevated process"));
+        assert!(text.contains("`RunLevel=Highest`"));
+        assert!(text.contains("requests UAC elevation only for the registration step"));
+    }
+
+    #[test]
     fn windows_permissions_say_how_to_start_a_program_that_needs_admin_rights() {
         // #6386: `launch_app` never elevates, so the guide must give the route.
         let permissions = guide_for("permissions", Platform::Windows).unwrap().text;

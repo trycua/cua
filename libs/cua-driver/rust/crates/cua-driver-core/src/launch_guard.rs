@@ -7,6 +7,9 @@
 /// DevTools. `browser_prepare` owns that transition.
 pub const REMOTE_DEBUGGING_LAUNCH_REFUSAL: &str = "Chromium remote-debugging flags moved to browser_prepare so DevTools is never enabled on an unproven user profile";
 
+/// Refusal text for the retired `cdp_debugging_port` launch parameter.
+pub const CDP_DEBUGGING_PORT_LAUNCH_REFUSAL: &str = "cdp_debugging_port moved to browser_prepare so DevTools is never enabled on an unproven user profile";
+
 /// Whether a launch argument, executable path, or command line carries a
 /// Chromium remote-debugging switch in any spelling or case.
 pub fn contains_remote_debugging_flag(value: &str) -> bool {

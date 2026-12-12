@@ -230,6 +230,9 @@ func (r *resolver) localName(name string) (netip.Addr, bool) {
 		if r.g.cfg.HostIP == "" {
 			return netip.Addr{}, true
 		}
+		if r.g.cfg.Listen.Vfkit != "" && r.g.gwIP.IsValid() {
+			return r.g.gwIP, true
+		}
 		ip, err := netip.ParseAddr(r.g.cfg.HostIP)
 		if err != nil {
 			return netip.Addr{}, true

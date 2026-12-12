@@ -145,6 +145,25 @@ struct Run: AsyncParsableCommand {
     )
     var timeVsock: UInt32?
 
+    @Option(
+        name: .customLong("vsock-unix"),
+        help:
+            "Carry guest vsock connections on PORT to the host Unix stream socket at PATH, as PORT=PATH (adds a virtio socket device). Repeatable. The guest connects to the host (CID 2) on PORT; each connection opens a new connection to PATH, so a host service that restarts is reached without restarting the VM. PATH must be an absolute path to a socket (symbolic links are refused). At most 8 connections per port at a time."
+    )
+    var vsockUnix: [String] = []
+
+    var parsedVsockUnixForwards: [VsockUnixForward] {
+        get throws {
+            try vsockUnix.map { argument in
+                do {
+                    return try VsockUnixForward(argument: argument)
+                } catch let error as VsockUnixForwardError {
+                    throw ValidationError(error.description)
+                }
+            }
+        }
+    }
+
     private var parsedNetworkMode: NetworkMode? {
         get throws {
             guard let network else {
@@ -219,6 +238,11 @@ struct Run: AsyncParsableCommand {
             throw ValidationError(
                 "Invalid --time-vsock port \(timeVsock). Expected 1 to \(GuestTimeService.validPorts.upperBound).")
         }
+        do {
+            try VsockUnixForward.validate(parsedVsockUnixForwards, guestTimePort: timeVsock)
+        } catch let error as VsockUnixForwardError {
+            throw ValidationError(error.description)
+        }
         if let option = VNCPolicy.conflictingOption(
             policy: vnc,
             displayMode: DisplayMode.resolve(requested: display, noDisplay: noDisplay),
@@ -270,7 +294,8 @@ struct Run: AsyncParsableCommand {
             clipboard: clipboard,
             vncPolicy: vnc,
             hostDevices: hostDevices,
-            guestTimePort: timeVsock
+            guestTimePort: timeVsock,
+            vsockUnixForwards: parsedVsockUnixForwards
         )
     }
 }

@@ -359,8 +359,14 @@ pub enum EpisodeStatus {
     Ended(EpisodeId),
 }
 
-pub(crate) fn session_clipboard(id: &str) -> Option<Arc<crate::session_clipboard::SessionClipboard>> {
-    lifecycle().episodes.get(id)?.live().map(|live| live.clipboard.clone())
+pub(crate) fn session_clipboard(
+    id: &str,
+) -> Option<Arc<crate::session_clipboard::SessionClipboard>> {
+    lifecycle()
+        .episodes
+        .get(id)?
+        .live()
+        .map(|live| live.clipboard.clone())
 }
 
 /// One session id's current episode.

@@ -49,6 +49,15 @@ impl Rect {
         })
     }
 
+    fn scaled(self, factor: f64) -> Self {
+        Self {
+            x: self.x * factor,
+            y: self.y * factor,
+            width: self.width * factor,
+            height: self.height * factor,
+        }
+    }
+
     fn has_area(self) -> bool {
         self.width > 0.0 && self.height > 0.0
     }
@@ -400,7 +409,39 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
     index
 }
 
+#[cfg(test)]
 pub(crate) fn build_layout_index(snapshot: &Value) -> LayoutIndex {
+    build_layout_index_scaled(snapshot, 1.0)
+}
+
+/// CSS pixels per DOMSnapshot layout unit. Chromium reports DOMSnapshot
+/// bounds in device pixels when it zooms for the device scale factor (macOS
+/// Retina: 2x), while the viewport comes from `cssVisualViewport` in CSS
+/// pixels. Compared unscaled, everything below the top half of a Retina
+/// viewport was classified `near_viewport`. Calibrated from the same page's
+/// content width in both spaces instead of assuming a device scale factor.
+pub(crate) fn layout_to_css_scale(snapshot: &Value, metrics: &Value) -> f64 {
+    let layout_width = snapshot
+        .pointer("/documents/0/contentWidth")
+        .and_then(Value::as_f64);
+    let css_width = metrics
+        .pointer("/cssContentSize/width")
+        .and_then(Value::as_f64);
+    match (layout_width, css_width) {
+        (Some(layout), Some(css)) if layout > 0.0 && css > 0.0 => {
+            let factor = css / layout;
+            if (0.1..=10.0).contains(&factor) {
+                factor
+            } else {
+                1.0
+            }
+        }
+        _ => 1.0,
+    }
+}
+
+pub(crate) fn build_layout_index_scaled(snapshot: &Value, css_per_unit: f64) -> LayoutIndex {
+    let to_css = |rect: Rect| rect.scaled(css_per_unit);
     let Some(strings) = snapshot.get("strings").and_then(Value::as_array) else {
         return LayoutIndex::default();
     };
@@ -476,9 +517,18 @@ pub(crate) fn build_layout_index(snapshot: &Value) -> LayoutIndex {
             out.nodes.insert(
                 backend,
                 LayoutMeta {
-                    bounds: bounds.get(layout_idx).and_then(Rect::from_value),
-                    client_rect: client_rects.get(layout_idx).and_then(Rect::from_value),
-                    scroll_rect: scroll_rects.get(layout_idx).and_then(Rect::from_value),
+                    bounds: bounds
+                        .get(layout_idx)
+                        .and_then(Rect::from_value)
+                        .map(to_css),
+                    client_rect: client_rects
+                        .get(layout_idx)
+                        .and_then(Rect::from_value)
+                        .map(to_css),
+                    scroll_rect: scroll_rects
+                        .get(layout_idx)
+                        .and_then(Rect::from_value)
+                        .map(to_css),
                     styles: computed,
                     paint_order: paint_orders.get(layout_idx).and_then(Value::as_i64),
                 },
@@ -1204,6 +1254,33 @@ fn render_outline(nodes: &[SemanticNode], selected: &HashSet<usize>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retina_layout_bounds_are_compared_in_css_pixels() {
+        // Device-pixel DOMSnapshot (2x) against a 1000x634 CSS viewport: a
+        // checkbox at device y=800 is at CSS y=400, inside the viewport.
+        let snapshot = json!({
+            "strings": [],
+            "documents": [{
+                "contentWidth": 2000.0,
+                "nodes": {"backendNodeId": [7]},
+                "layout": {"nodeIndex": [0], "bounds": [[20, 800, 30, 30]]}
+            }]
+        });
+        let metrics = json!({
+            "cssContentSize": {"x": 0.0, "y": 0.0, "width": 1000.0, "height": 634.0},
+            "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0, "clientWidth": 1000.0, "clientHeight": 634.0}
+        });
+        let factor = layout_to_css_scale(&snapshot, &metrics);
+        assert_eq!(factor, 0.5);
+        let layout = build_layout_index_scaled(&snapshot, factor);
+        let viewport = parse_viewport(&metrics);
+        assert_eq!(
+            classify_visibility(None, layout.nodes.get(&7), &viewport),
+            BrowserVisibility::InViewport
+        );
+        assert_eq!(layout_to_css_scale(&snapshot, &json!({})), 1.0);
+    }
+
     use serde_json::json;
 
     use super::*;

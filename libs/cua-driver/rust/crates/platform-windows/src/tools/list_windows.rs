@@ -65,15 +65,32 @@ impl Tool for ListWindowsTool {
         })
         .await
         .unwrap_or_default();
-        if on_screen_only {
-            windows.retain(|w| w.is_on_screen);
-        }
         drop_own_windows(&mut windows, std::process::id());
         if let Some(filter) = args.opt_str("app") {
-            windows.retain(|w| {
-                let app_name = pid_to_name.get(&w.pid).map(String::as_str).unwrap_or("");
-                cua_driver_core::tool_args::app_filter_matches(&filter, &[app_name], None)
-            });
+            let filter_lower = filter;
+            windows = tokio::task::spawn_blocking({
+                let pid_to_name = pid_to_name.clone();
+                move || {
+                    let pid_matches = |pid: u32| {
+                        let app_name = pid_to_name.get(&pid).map(String::as_str).unwrap_or("");
+                        cua_driver_core::tool_args::app_filter_matches(
+                            &filter_lower,
+                            &[app_name],
+                            None,
+                        )
+                    };
+                    crate::win32::retain_matching_or_owned_windows(
+                        windows,
+                        |w| pid_matches(w.pid),
+                        |owner| crate::win32::window_owner_pid(owner).is_some_and(&pid_matches),
+                    )
+                }
+            })
+            .await
+            .unwrap_or_default();
+        }
+        if on_screen_only {
+            windows.retain(|w| w.is_on_screen);
         }
 
         // Swift surfaces a warning when a pid filter matches nothing.

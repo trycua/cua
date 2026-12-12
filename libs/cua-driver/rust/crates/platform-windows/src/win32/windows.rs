@@ -54,17 +54,57 @@ struct EnumState {
 }
 
 /// List top-level visible windows in z-order, front first. If `filter_pid`
-/// is Some, only that process's windows.
+/// is Some, include that process's windows plus any cross-process windows
+/// (such as out-of-process `#32770` file/folder dialogs) whose `GW_OWNER` chain
+/// reaches one of them.
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
-    let mut windows = merge_top_level_windows(
+    let windows = merge_top_level_windows(
         enumerate_via_enum_windows(),
         top_level_handles(),
         immersive_window_info,
     );
-    if let Some(pid) = filter_pid {
-        windows.retain(|w| w.pid == pid);
+    match filter_pid {
+        Some(pid) => retain_matching_or_owned_windows(
+            windows,
+            |window| window.pid == pid,
+            |owner| window_owner_pid(owner) == Some(pid),
+        ),
+        None => windows,
     }
+}
+
+/// Retain windows satisfying `matches_direct` along with any windows whose
+/// `GW_OWNER` chain reaches either a direct match or an owner HWND accepted by
+/// `matches_owner_hwnd` (e.g. an unlisted/hidden helper window of the target
+/// process), preserving stacking order.
+pub(crate) fn retain_matching_or_owned_windows(
+    windows: Vec<WindowInfo>,
+    matches_direct: impl Fn(&WindowInfo) -> bool,
+    matches_owner_hwnd: impl Fn(u64) -> bool,
+) -> Vec<WindowInfo> {
+    retain_matching_or_owned_windows_with(windows, matches_direct, matches_owner_hwnd, window_owner)
+}
+
+fn retain_matching_or_owned_windows_with(
+    windows: Vec<WindowInfo>,
+    matches_direct: impl Fn(&WindowInfo) -> bool,
+    matches_owner_hwnd: impl Fn(u64) -> bool,
+    owner_of: impl Fn(u64) -> Option<u64>,
+) -> Vec<WindowInfo> {
+    let direct_hwnds: HashSet<u64> = windows
+        .iter()
+        .filter(|window| matches_direct(window))
+        .map(|window| window.hwnd)
+        .collect();
     windows
+        .into_iter()
+        .filter(|window| {
+            direct_hwnds.contains(&window.hwnd)
+                || owner_chain_matches(window.hwnd, &owner_of, |owner| {
+                    direct_hwnds.contains(&owner) || matches_owner_hwnd(owner)
+                })
+        })
+        .collect()
 }
 
 /// Append the `handles` that `enum_windows` skipped and `probe` accepts,
@@ -141,15 +181,21 @@ pub(crate) enum PidWindowLookup {
     Missing,
 }
 
-/// Validate that `hwnd` is a listed top-level window of `pid`.
+/// Validate that `hwnd` is a listed top-level window of `pid`, or a window
+/// whose `GW_OWNER` chain reaches a window owned by `pid` (e.g. Chromium's
+/// out-of-process `#32770` file/folder dialog).
 ///
 /// Probes the exact HWND first. Only a miss falls back to the full listing,
 /// which resolves immersive windows and names the owning pid of a
 /// mismatched HWND.
 pub(crate) fn lookup_window_for_pid(pid: u32, hwnd: u64) -> PidWindowLookup {
-    lookup_window_for_pid_with(pid, hwnd, find_window_by_pid_and_handle, || {
-        list_windows(None)
-    })
+    lookup_window_for_pid_with(
+        pid,
+        hwnd,
+        find_window_by_pid_and_handle,
+        || list_windows(None),
+        window_owned_by_pid,
+    )
 }
 
 fn lookup_window_for_pid_with(
@@ -157,12 +203,15 @@ fn lookup_window_for_pid_with(
     hwnd: u64,
     exact: impl FnOnce(u32, u64) -> Option<WindowInfo>,
     full: impl FnOnce() -> Vec<WindowInfo>,
+    owned_by_pid: impl FnOnce(u64, u32) -> bool,
 ) -> PidWindowLookup {
     if let Some(window) = exact(pid, hwnd) {
         return PidWindowLookup::Found(window);
     }
     match full().into_iter().find(|window| window.hwnd == hwnd) {
-        Some(window) if window.pid == pid => PidWindowLookup::Found(window),
+        Some(window) if window.pid == pid || owned_by_pid(window.hwnd, pid) => {
+            PidWindowLookup::Found(window)
+        }
         Some(window) => PidWindowLookup::OtherPid(window.pid),
         None => PidWindowLookup::Missing,
     }
@@ -204,10 +253,12 @@ fn post_action_foreground_allowed(relation: PostActionForegroundRelation) -> boo
     relation.click_dismissed_unowned_target
         || (relation.actual_live
             && relation.actual_visible
-            && relation.same_pid
             && ((relation.target_identity_live
-                && (relation.exact_match || relation.ownership_reaches_target))
-                || (relation.target_dismissed && relation.actual_is_prior_owner)))
+                && ((relation.exact_match && relation.same_pid)
+                    || relation.ownership_reaches_target))
+                || (relation.same_pid
+                    && relation.target_dismissed
+                    && relation.actual_is_prior_owner)))
 }
 
 /// A dismissed target is destroyed, or, after a click, is the same window and
@@ -220,25 +271,42 @@ fn target_dismissed(current_pid: Option<u32>, snapshot_pid: u32, hidden: bool) -
     }
 }
 
-fn owner_chain_reaches_target(
-    target: u64,
-    actual: u64,
+/// Walk `GW_OWNER` links from `start` (bounded to guard against cycles) until
+/// `predicate` matches an ancestor owner.
+fn owner_chain_matches(
+    start: u64,
     mut owner_of: impl FnMut(u64) -> Option<u64>,
+    mut predicate: impl FnMut(u64) -> bool,
 ) -> bool {
-    let mut current = actual;
+    let mut current = start;
     for _ in 0..64 {
         let Some(owner) = owner_of(current) else {
             return false;
         };
-        if owner == target {
+        if predicate(owner) {
             return true;
         }
-        if owner == current || owner == actual {
+        if owner == current || owner == start {
             return false;
         }
         current = owner;
     }
     false
+}
+
+fn owner_chain_reaches_target(
+    target: u64,
+    actual: u64,
+    owner_of: impl FnMut(u64) -> Option<u64>,
+) -> bool {
+    owner_chain_matches(actual, owner_of, |owner| owner == target)
+}
+
+/// Whether `hwnd`'s `GW_OWNER` chain reaches any live window owned by `pid`.
+pub(crate) fn window_owned_by_pid(hwnd: u64, pid: u32) -> bool {
+    owner_chain_matches(hwnd, window_owner, |owner| {
+        window_owner_pid(owner) == Some(pid)
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -293,13 +361,21 @@ pub(crate) fn window_owner(hwnd: u64) -> Option<u64> {
     (!owner.0.is_null()).then_some(owner.0 as usize as u64)
 }
 
-/// Visible, titled windows `owner` directly owns (its dialogs), as
+/// Visible, titled windows `owner` owns (directly or transitively via
+/// `GW_OWNER`, including cross-process dialogs), as `WindowInfo` records.
+pub(crate) fn owned_window_infos(owner: u64) -> Vec<WindowInfo> {
+    enumerate_via_enum_windows()
+        .into_iter()
+        .filter(|window| owner_chain_reaches_target(owner, window.hwnd, window_owner))
+        .collect()
+}
+
+/// Visible, titled windows `owner` owns (its dialogs), as
 /// `(window_id, title)`. These are separate `window_id`s in `list_windows`
 /// whose UIA elements appear in the owner's tree.
 pub(crate) fn owned_windows(owner: u64) -> Vec<(u64, String)> {
-    enumerate_via_enum_windows()
+    owned_window_infos(owner)
         .into_iter()
-        .filter(|window| window_owner(window.hwnd) == Some(owner))
         .map(|window| (window.hwnd, window.title))
         .collect()
 }
@@ -695,8 +771,9 @@ pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
 mod exact_window_tests {
     use super::{
         exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
-        owner_chain_reaches_target, post_action_foreground_allowed, target_dismissed,
-        PidWindowLookup, PostActionForegroundRelation, WindowInfo,
+        owner_chain_reaches_target, post_action_foreground_allowed,
+        retain_matching_or_owned_windows_with, target_dismissed, PidWindowLookup,
+        PostActionForegroundRelation, WindowInfo,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -721,6 +798,7 @@ mod exact_window_tests {
             0x1234,
             |pid, hwnd| Some(window(pid, hwnd)),
             || panic!("exact hit must not enumerate the desktop"),
+            |_, _| false,
         );
         assert!(matches!(found, PidWindowLookup::Found(w) if w.hwnd == 0x1234 && w.pid == 42));
     }
@@ -736,6 +814,7 @@ mod exact_window_tests {
                 calls.fetch_add(1, Ordering::SeqCst);
                 vec![window(7, 0x9999), window(42, 0x1234)]
             },
+            |_, _| false,
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(matches!(found, PidWindowLookup::Found(w) if w.hwnd == 0x1234));
@@ -743,11 +822,52 @@ mod exact_window_tests {
 
     #[test]
     fn pid_window_lookup_reports_other_pid_and_missing() {
-        let other = lookup_window_for_pid_with(42, 0x1234, |_, _| None, || vec![window(7, 0x1234)]);
+        let other = lookup_window_for_pid_with(
+            42,
+            0x1234,
+            |_, _| None,
+            || vec![window(7, 0x1234)],
+            |_, _| false,
+        );
         assert!(matches!(other, PidWindowLookup::OtherPid(7)));
 
-        let missing = lookup_window_for_pid_with(42, 0x1234, |_, _| None, Vec::new);
+        let owned = lookup_window_for_pid_with(
+            42,
+            0x1234,
+            |_, _| None,
+            || vec![window(7, 0x1234)],
+            |hwnd, pid| hwnd == 0x1234 && pid == 42,
+        );
+        assert!(matches!(owned, PidWindowLookup::Found(w) if w.hwnd == 0x1234 && w.pid == 7));
+
+        let missing = lookup_window_for_pid_with(42, 0x1234, |_, _| None, Vec::new, |_, _| false);
         assert!(matches!(missing, PidWindowLookup::Missing));
+    }
+
+    #[test]
+    fn retain_matching_or_owned_windows_keeps_cross_pid_owned_dialogs_only() {
+        let windows = vec![
+            window(10, 100), // browser main
+            window(20, 200), // out-of-proc #32770 owned by 100
+            window(30, 300), // nested child owned by 200
+            window(40, 400), // unrelated window
+            window(50, 500), // cyclic unrelated window
+            window(60, 600), // dialog owned by unlisted helper 150 of pid 10
+        ];
+        let filtered = retain_matching_or_owned_windows_with(
+            windows,
+            |w| w.pid == 10,
+            |owner| owner == 150,
+            |hwnd| match hwnd {
+                200 => Some(100),
+                300 => Some(200),
+                500 => Some(500),
+                600 => Some(150),
+                _ => None,
+            },
+        );
+        let kept: Vec<_> = filtered.into_iter().map(|w| w.hwnd).collect();
+        assert_eq!(kept, [100, 200, 300, 600]);
     }
 
     #[test]
@@ -802,6 +922,7 @@ mod exact_window_tests {
     fn exact_or_owned_modal_foreground_is_allowed() {
         assert!(post_action_foreground_allowed(relation(true, true, false)));
         assert!(post_action_foreground_allowed(relation(false, true, true)));
+        assert!(post_action_foreground_allowed(relation(false, false, true)));
     }
 
     #[test]
@@ -820,7 +941,7 @@ mod exact_window_tests {
             false, true, false
         )));
         assert!(!post_action_foreground_allowed(relation(
-            false, false, true
+            false, false, false
         )));
         assert!(!owner_chain_reaches_target(10, 30, |hwnd| {
             (hwnd == 30).then_some(40)

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.1...cua-spacesd-v0.19.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** resolve the focused macOS window for GetTree and Find ([#9455](https://github.com/trycua/cua/issues/9455)) ([762689d](https://github.com/trycua/cua/commit/762689d73b27db15b52cac27539360b03b45a687))
+
 ## [0.19.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.0...cua-spacesd-v0.19.1) (2026-12-09)
 
 

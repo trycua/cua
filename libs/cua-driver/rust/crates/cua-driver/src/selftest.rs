@@ -476,11 +476,13 @@ fn close_test_instance(backend: &mut dyn Backend, pid: i64) -> Result<(), String
         "kill_app",
         json!({ "pid": pid, "session": backend.session() }),
     )?;
-    for _ in 0..10 {
+    for attempt in 0..=10 {
+        if attempt > 0 {
+            backend.sleep_ms(300);
+        }
         if visible_window(backend, pid)?.is_none() {
             return Ok(());
         }
-        backend.sleep_ms(300);
     }
     Err("the test window did not close".to_owned())
 }
@@ -649,7 +651,7 @@ mod tests {
         scratch_removed: bool,
         discard_label: Option<&'static str>,
         kill_fails: bool,
-        kill_leaves_window: bool,
+        close_after_ms: Option<u64>,
     }
 
     impl Fake {
@@ -669,7 +671,7 @@ mod tests {
                 scratch_removed: false,
                 discard_label: None,
                 kill_fails: false,
-                kill_leaves_window: false,
+                close_after_ms: Some(0),
             }
         }
     }
@@ -726,9 +728,7 @@ mod tests {
                     if self.kill_fails {
                         return Err("cleanup refused".into());
                     }
-                    if !self.kill_leaves_window {
-                        self.closed = true;
-                    }
+                    self.closed = self.close_after_ms == Some(0);
                     Ok(json!({}))
                 }
                 "list_windows" => {
@@ -778,7 +778,14 @@ mod tests {
                 _ => Ok(json!({})),
             }
         }
-        fn sleep_ms(&mut self, _ms: u64) {}
+        fn sleep_ms(&mut self, ms: u64) {
+            if self.calls.iter().any(|call| call == "kill_app") {
+                if let Some(remaining) = &mut self.close_after_ms {
+                    *remaining = remaining.saturating_sub(ms);
+                    self.closed = *remaining == 0;
+                }
+            }
+        }
         fn session(&self) -> String {
             "t".into()
         }
@@ -835,18 +842,27 @@ mod tests {
         fake.kill_fails = true;
         let report = run(&mut fake);
         assert!(!report.ok());
-        assert!(report.to_text().contains("cleanup"));
+        assert!(report.to_text().contains("cleanup refused"));
         assert!(!report.to_text().contains("choose Delete"));
         assert!(!fake.closed);
         assert!(fake.scratch_removed);
     }
 
     #[test]
+    fn text_editor_cleanup_checks_once_more_after_the_last_wait() {
+        let mut fake = Fake::good();
+        fake.close_after_ms = Some(3000);
+        assert!(run(&mut fake).ok());
+        assert!(fake.closed);
+    }
+
+    #[test]
     fn text_editor_cleanup_requires_observed_window_disappearance() {
         let mut fake = Fake::good();
-        fake.kill_leaves_window = true;
+        fake.close_after_ms = None;
         let report = run(&mut fake);
         assert!(!report.ok());
+        assert!(report.to_text().contains("the test window did not close"));
         assert!(!fake.closed);
         assert!(fake.scratch_removed);
     }

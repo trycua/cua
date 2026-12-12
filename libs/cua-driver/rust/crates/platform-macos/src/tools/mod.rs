@@ -56,6 +56,13 @@ use std::sync::Arc;
 
 use crate::{ax::snapshot::Snapshots, cursor::state::CursorRegistry};
 
+/// Whether the kernel has `pid`. `EPERM` still proves the process exists.
+fn process_exists(pid: i32) -> bool {
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
 fn native_window_id(
     window_id: Option<u64>,
 ) -> Result<Option<u32>, cua_driver_core::protocol::ToolResult> {

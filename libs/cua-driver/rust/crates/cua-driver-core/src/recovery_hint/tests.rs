@@ -377,6 +377,22 @@ fn without_a_known_window_the_hint_stands_alone() {
 }
 
 #[test]
+fn stale_window_recovery_drops_only_an_exited_pid() {
+    for (alive, arguments) in [(true, json!({"pid": 4242})), (false, json!({}))] {
+        let hint = hint_for(
+            "get_window_state",
+            &window_seed(),
+            true,
+            json!({"code": "window_id_not_found", "stale_pid_alive": alive}),
+        );
+        assert_eq!(
+            call_value(&hint),
+            json!({"tool": "list_windows", "arguments": arguments})
+        );
+    }
+}
+
+#[test]
 fn window_lookup_refusals_list_the_app_windows() {
     for code in [
         "window_target_not_found",

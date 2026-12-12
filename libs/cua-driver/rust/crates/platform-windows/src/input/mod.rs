@@ -29,6 +29,7 @@ pub use keyboard::{
     send_text_synthesized_after_focus, send_text_synthesized_paced_after_focus,
     wait_for_focused_descendant,
 };
+pub(crate) use mouse::send_wheel_foreground_turn;
 pub use mouse::{
     has_chromium_descendant, is_chromium_target_window, post_click, post_click_screen,
     send_click_synthesized, send_click_synthesized_active_mods,

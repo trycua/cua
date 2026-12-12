@@ -354,19 +354,27 @@ impl Tool for ScrollTool {
             };
             let dir_disp = direction.clone();
             let tick_disp = ticks.abs();
+            // Brief swap, as the delivery_mode contract says: front the
+            // target, wheel, give the previous window back (#6337).
             let result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
-                    crate::input::send_wheel_synthesized(cx, cy, ticks, horizontal)
+                    crate::input::send_wheel_foreground_turn(hwnd, cx, cy, ticks, horizontal)
                 }
             })
             .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
+                Ok(Ok(outcome)) => ToolResult::text(format!(
                     "✅ Scrolled {dir_disp} via SendInput wheel ({tick_disp} tick(s)) at \
-                     screen ({cx},{cy}) (delivery_mode:foreground)."
-                )),
+                     screen ({cx},{cy}) (delivery_mode:foreground). {}",
+                    outcome.sentence()
+                ))
+                .with_structured(json!({
+                    "path": "SendInput",
+                    "delivery_mode": "foreground",
+                    "foreground_restored": outcome.foreground_restored(),
+                })),
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };

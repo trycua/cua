@@ -88,7 +88,9 @@ try {
 } finally {
   await driver.endSession(EndSessionInput.new({}));
   await driver.shutdown();
-  driver.uniffiDestroy();
+  if (CuaDriver.instanceOf(driver)) {
+    driver.uniffiDestroy();
+  }
 }
 ```
 
@@ -97,6 +99,8 @@ try {
 
 In TypeScript, `shutdown()` stops admitting work and awaits admitted calls;
 `uniffiDestroy()` then frees the native handle. Call both, in that order.
+`create()` and `connect()` return `CuaDriverLike`, which does not declare
+`uniffiDestroy()`, so narrow with `CuaDriver.instanceOf()` first.
 
 ## Act on a window and verify it
 
@@ -209,7 +213,9 @@ try {
   console.log('Verified:', count.value, '->', updated.value);
 } finally {
   await driver.shutdown();
-  driver.uniffiDestroy();
+  if (CuaDriver.instanceOf(driver)) {
+    driver.uniffiDestroy();
+  }
 }
 ```
 
@@ -278,7 +284,9 @@ const driver = CuaDriver.connect(connection.socketPath);
 
 // Shutdown, in order:
 await driver.shutdown();
-driver.uniffiDestroy();
+if (CuaDriver.instanceOf(driver)) {
+  driver.uniffiDestroy();
+}
 await host.stop();
 host.uniffiDestroy();
 ```

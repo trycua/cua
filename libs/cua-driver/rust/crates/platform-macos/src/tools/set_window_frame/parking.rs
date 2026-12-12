@@ -112,6 +112,51 @@ fn visible_main(mut main: DisplayInfo) -> DisplayInfo {
     main
 }
 
+// Resolve saved display identities against a single live layout for both
+// list and teardown. Query AppKit only when a return screen has gone away.
+struct ReturnScreens {
+    user: Vec<(DisplayInfo, Option<String>)>,
+    fallback: std::cell::OnceCell<DisplayInfo>,
+}
+
+impl ReturnScreens {
+    fn current(agents: &[DisplayInfo]) -> Self {
+        let user = displays()
+            .into_iter()
+            .filter(|d| !agents.iter().any(|a| a.display_id == d.display_id))
+            .map(|d| {
+                let id = uuid(d.display_id);
+                (d, id)
+            })
+            .collect();
+        Self {
+            user,
+            fallback: Default::default(),
+        }
+    }
+
+    fn resolve(&self, e: &Parked) -> Option<(u32, Frame)> {
+        let original = self.user.iter().find(|(d, id)| match &e.uuid {
+            Some(saved) => id.as_ref() == Some(saved),
+            None => d.display_id == e.original.display_id,
+        });
+        if let Some((d, _)) = original {
+            return Some((d.display_id, destination(e, d, true)));
+        }
+        let first = self.user.first()?;
+        let visible = self.fallback.get_or_init(|| {
+            let main = CGDisplay::main().id;
+            let (screen, _) = self
+                .user
+                .iter()
+                .find(|(d, _)| d.display_id == main)
+                .unwrap_or(first);
+            visible_main(screen.clone())
+        });
+        Some((visible.display_id, destination(e, visible, false)))
+    }
+}
+
 impl Journal {
     fn save(&self) -> std::io::Result<()> {
         use std::fs;
@@ -140,10 +185,28 @@ impl Journal {
     }
 
     pub(crate) fn describe(&self, text: &mut String) {
+        if !self.entries.is_empty() {
+            self.describe_on(text, &ReturnScreens::current(&virtual_display::list()));
+        }
+    }
+
+    fn describe_on(&self, text: &mut String, screens: &ReturnScreens) {
         for e in &self.entries {
-            let f = e.frame;
-            let _ = write!(text, "\nDisplay {}: pid {}, window_id {} returns to display {} at x={}, y={}, width={}, height={}.",
-                e.agent,e.pid,e.window_id,e.original.display_id,f.x,f.y,f.width,f.height);
+            let _ = write!(
+                text,
+                "\nDisplay {}: pid {}, window_id {}",
+                e.agent, e.pid, e.window_id
+            );
+            match screens.resolve(e) {
+                Some((id, f)) => {
+                    let _ = write!(
+                        text,
+                        " returns to display {id} at x={}, y={}, width={}, height={}.",
+                        f.x, f.y, f.width, f.height
+                    );
+                }
+                None => text.push_str(" has no available return display."),
+            }
         }
     }
 
@@ -243,32 +306,13 @@ impl Journal {
             return;
         }
         let agents = virtual_display::list();
-        let user: Vec<_> = displays()
-            .into_iter()
-            .filter(|d| !agents.iter().any(|a| a.display_id == d.display_id))
-            .collect();
-        let fallback = std::sync::OnceLock::new();
+        let screens = ReturnScreens::current(&agents);
         self.replay(removing, |e| {
             if !e.frame.is_valid() || process_start_stamp(e.pid as i32) != Some(e.started) {
                 return true;
             }
-            let original = user.iter().find(|d| match &e.uuid {
-                Some(id) => uuid(d.display_id).as_ref() == Some(id),
-                None => d.display_id == e.original.display_id,
-            });
-            let frame = match original {
-                Some(d) => destination(e, d, true),
-                None => {
-                    let Some(main) = user
-                        .iter()
-                        .find(|d| d.display_id == CGDisplay::main().id)
-                        .or(user.first())
-                    else {
-                        return false;
-                    };
-                    let visible = fallback.get_or_init(|| visible_main(main.clone()));
-                    destination(e, visible, false)
-                }
+            let Some((_, frame)) = screens.resolve(e) else {
+                return false;
             };
             let input = SetWindowFrameInput {
                 pid: e.pid,
@@ -408,8 +452,23 @@ mod tests {
             entries: serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap(),
         };
         let mut list = String::new();
-        recovered.describe(&mut list);
-        assert!(list.contains("Display 3: pid 42, window_id 11 returns to display 1 at x=-900"));
+        let mut screens = ReturnScreens {
+            user: vec![(screen(4), Some("home".into())), (screen(5), None)],
+            fallback: DisplayInfo {
+                x: 50.,
+                y: 60.,
+                width: 600.,
+                height: 480.,
+                ..screen(5)
+            }
+            .into(),
+        };
+        recovered.describe_on(&mut list, &screens);
+        assert!(list.contains("Display 3: pid 42, window_id 11 returns to display 4 at x=2100"));
+        screens.user.remove(0);
+        list.clear();
+        recovered.describe_on(&mut list, &screens);
+        assert!(list.contains("returns to display 5 at x=50, y=60, width=600, height=480."));
         recovered.replay(Some(2), |_| panic!("wrong display"));
         let mut restored = vec![];
         recovered.replay(None, |entry| {

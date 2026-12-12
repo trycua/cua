@@ -31,6 +31,11 @@ struct Logger {
         }
     }
 
+    /// Destination console for the current task (defaults to `Console.shared`).
+    @TaskLocal static var console: Console = Console.shared
+    /// Optional task-local minimum level override (defaults to `Logger.minLevel`).
+    @TaskLocal static var levelOverride: Level?
+
     /// Set via LUME_LOG_LEVEL env var, or call setVerbose().
     nonisolated(unsafe) static var minLevel: Level = {
         if let env = ProcessInfo.processInfo.environment["LUME_LOG_LEVEL"],
@@ -63,7 +68,7 @@ struct Logger {
     }
 
     private static func log(_ level: Level, _ message: String, _ metadata: Metadata) {
-        guard level >= minLevel else { return }
-        Console.shared.log(level, message, metadata: metadata)
+        guard level >= (levelOverride ?? minLevel) else { return }
+        console.log(level, message, metadata: metadata)
     }
 }

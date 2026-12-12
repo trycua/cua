@@ -8,10 +8,14 @@ struct HealthCheckRunner {
     ///   - check: The health check configuration
     ///   - vmIP: The IP address of the VM
     /// - Returns: True if the health check passed
-    func run(check: HealthCheck, vmIP: String) async throws -> Bool {
+    func run(
+        check: HealthCheck,
+        vmIP: String,
+        beforeAttempt: (@MainActor () throws -> Void)? = nil
+    ) async throws -> Bool {
         switch check.type.lowercased() {
         case "ssh":
-            return try await runSSHCheck(check: check, vmIP: vmIP)
+            return try await runSSHCheck(check: check, vmIP: vmIP, beforeAttempt: beforeAttempt)
         default:
             Logger.error("Unknown health check type", metadata: ["type": check.type])
             return false
@@ -19,7 +23,11 @@ struct HealthCheckRunner {
     }
 
     /// Run an SSH health check
-    private func runSSHCheck(check: HealthCheck, vmIP: String) async throws -> Bool {
+    private func runSSHCheck(
+        check: HealthCheck,
+        vmIP: String,
+        beforeAttempt: (@MainActor () throws -> Void)?
+    ) async throws -> Bool {
         let user = check.user ?? "lume"
         let password = check.password ?? "lume"
         let timeout = check.timeout ?? 30
@@ -34,6 +42,7 @@ struct HealthCheckRunner {
         ])
 
         for attempt in 1...retries {
+            try await beforeAttempt?()
             Logger.info("SSH health check attempt", metadata: ["attempt": "\(attempt)/\(retries)"])
 
             do {
@@ -62,12 +71,16 @@ struct HealthCheckRunner {
                         "output": result.output.prefix(200).description
                     ])
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 Logger.debug("SSH health check error", metadata: [
                     "attempt": "\(attempt)",
                     "error": error.localizedDescription
                 ])
             }
+
+            try await beforeAttempt?()
 
             // Wait before retry (unless this is the last attempt)
             if attempt < retries {

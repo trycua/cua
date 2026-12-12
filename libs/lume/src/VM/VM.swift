@@ -121,6 +121,10 @@ class VM {
     /// starts until the guest stops or the run fails.
     var isRunActive: Bool { !sessionCleanedUp }
 
+    /// True while this process's virtualization service is in the `.running` state.
+    @MainActor
+    var hasRunningService: Bool { virtualizationService?.state == .running }
+
     /// The network mode of the run in progress (the run's override, or the
     /// VM's configured mode), while it runs.
     private(set) var activeNetworkMode: NetworkMode?
@@ -278,6 +282,8 @@ class VM {
             throw DiskResizeError.resizeInProgress(vmDirContext.name)
         }
 
+        try Task.checkCancellation()
+
         // Try to acquire lock on config file
         Logger.info(
             "Attempting to acquire lock on config file",
@@ -400,6 +406,7 @@ class VM {
             // VM) resumes from it; that happens before the VNC server
             // attaches, since a state that cannot be restored leaves the
             // framework VM unusable and the VM boots on a fresh one.
+            try Task.checkCancellation()
             let resumedFromState = !recoveryMode && vmDirContext.dir.hasSavedState()
             if resumedFromState {
                 starting = true
@@ -460,6 +467,7 @@ class VM {
             }
 
             // Start the VM (unless it resumed from its saved state above).
+            try Task.checkCancellation()
             if !resumedFromState {
                 // A state left from before a cold boot no longer matches the disk.
                 vmDirContext.dir.discardSavedState()
@@ -565,6 +573,26 @@ class VM {
             try await service.waitForStop()
             Logger.info("VM lifecycle ended", metadata: ["name": vmDirContext.name])
             await cleanupSession()
+        } catch is CancellationError {
+            Logger.info("VM lifecycle cancelled", metadata: ["name": vmDirContext.name])
+
+            // Task cancellation must not leave a running guest.
+            if let service = virtualizationService,
+                service.state == .running || service.state == .paused
+            {
+                do {
+                    try await service.stop()
+                } catch {
+                    Logger.error(
+                        "Failed to stop VM during cancellation cleanup",
+                        metadata: [
+                            "name": vmDirContext.name,
+                            "error": error.localizedDescription,
+                        ])
+                }
+            }
+            await cleanupSession()
+            throw CancellationError()
         } catch {
             Logger.error(
                 "Failed in VM.run",
@@ -574,7 +602,7 @@ class VM {
                     "errorType": "\(type(of: error))",
                 ])
 
-            // Presentation/startup failure and task cancellation must not leave a running guest.
+            // Presentation/startup failure must not leave a running guest.
             if let service = virtualizationService,
                 service.state == .running || service.state == .paused
             {
@@ -948,6 +976,32 @@ class VM {
             activeNoVNCSession = nil
         }
         virtualizationService = nil
+    }
+
+    /// Stops an active VM session owned by this `VM` instance without ever
+    /// falling back to cross-process lock lookup or signalling another process.
+    ///
+    /// Returns `true` when an active in-process service was stopped, or `false`
+    /// when this instance has no running or paused service (for example, startup
+    /// failed to acquire the lock, VNC setup is still in progress, or the guest
+    /// already stopped). `VM.run` performs session teardown and releases the
+    /// config lock as its lifecycle wait returns.
+    @MainActor
+    func stopInProcess() async throws -> Bool {
+        await waitForStart()
+        guard let service = virtualizationService,
+            service.state == .running || service.state == .paused
+        else {
+            return false
+        }
+
+        Logger.info(
+            "Stopping VM via virtualization service", metadata: ["name": vmDirContext.name])
+        try await service.stop()
+        Logger.info(
+            "VM stopped successfully via virtualization service",
+            metadata: ["name": vmDirContext.name])
+        return true
     }
 
     @MainActor

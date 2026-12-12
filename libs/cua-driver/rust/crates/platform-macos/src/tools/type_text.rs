@@ -457,20 +457,7 @@ impl Tool for TypeTextTool {
 
         match result {
             Ok(Ok(outcome)) if outcome.delivered_chars.is_some_and(|n| n < char_count) => {
-                let delivered_chars = outcome.delivered_chars.unwrap_or_default();
-                ToolResult::error(format!(
-                    "type_text incomplete: delivered {delivered_chars} of {char_count} character(s){}; retry only the remaining suffix",
-                    outcome.detail
-                ))
-                .with_structured(serde_json::json!({
-                    "code": "type_text_incomplete",
-                    "path": outcome.path,
-                    "effect": "partial",
-                    "requested_chars": char_count,
-                    "delivered_chars": delivered_chars,
-                    "retryable": true,
-                    "retry_from_character": delivered_chars,
-                }))
+                incomplete_result(&outcome, char_count)
             }
             Ok(Ok(outcome)) => {
                 let TypeTextOutcome {
@@ -760,6 +747,41 @@ fn synthesis_preflight(
         per_character_ms,
         max_chunk_chars,
     })
+}
+
+/// The reply for a send whose read-back shows fewer characters than were sent.
+fn incomplete_result(outcome: &TypeTextOutcome, char_count: usize) -> ToolResult {
+    let delivered_chars = outcome.delivered_chars.unwrap_or_default();
+    if delivered_chars == 0 {
+        return ToolResult::error(format!(
+            "type_text unconfirmed: sent {char_count} character(s){} but could not confirm delivery; read the field before typing again",
+            outcome.detail
+        ))
+        .with_structured(serde_json::json!({
+            "code": "type_text_incomplete",
+            "path": outcome.path,
+            "effect": "indeterminate",
+            "requested_chars": char_count,
+            "retryable": false,
+            "escalation": {
+                "recommended": "verify_state",
+                "reason": "The field may lag or hide input. Read it before deciding whether to type again."
+            },
+        }));
+    }
+    ToolResult::error(format!(
+        "type_text incomplete: delivered {delivered_chars} of {char_count} character(s){}; retry only the remaining suffix",
+        outcome.detail
+    ))
+    .with_structured(serde_json::json!({
+        "code": "type_text_incomplete",
+        "path": outcome.path,
+        "effect": "partial",
+        "requested_chars": char_count,
+        "delivered_chars": delivered_chars,
+        "retryable": true,
+        "retry_from_character": delivered_chars,
+    }))
 }
 
 fn synthesis_refusal_result(
@@ -1068,8 +1090,8 @@ struct TypeTextOutcome {
     detail: String,
     path: &'static str,
     verified: bool,
-    /// Exact when AX exposed the target value. `None` means delivery could not
-    /// be observed, so the existing unverifiable contract remains in force.
+    /// Observed progress. Zero means no visible growth, while `None` means
+    /// no count is available.
     delivered_chars: Option<usize>,
 }
 
@@ -1650,8 +1672,7 @@ fn await_typed_delivery(
             }
             TypedProgress::Unverifiable => return (false, None),
             TypedProgress::Unchanged => {
-                // A readable unchanged value is an observed zero-character
-                // delivery, not an unverifiable success.
+                // No visible growth does not prove that no keys landed.
                 best_partial.get_or_insert(0);
                 if best_partial == Some(0) && started.elapsed() >= UNCHANGED_GIVE_UP {
                     deadline = std::time::Instant::now();
@@ -3145,6 +3166,45 @@ mod tests {
             TypedProgress::Complete,
             "a successful one-call AX insertion remains eligible regardless of size"
         );
+    }
+
+    #[test]
+    fn unconfirmed_delivery_does_not_offer_a_retry_from_zero() {
+        let outcome = |delivered_chars| TypeTextOutcome {
+            detail: String::new(),
+            path: PATH_KEY_EVENTS,
+            verified: false,
+            delivered_chars: Some(delivered_chars),
+        };
+        let unchanged = incomplete_result(&outcome(0), 5);
+        let structured = unchanged
+            .structured_content
+            .as_ref()
+            .expect("structured result");
+        assert_eq!(structured["code"], "type_text_incomplete");
+        assert_eq!(structured["requested_chars"], 5);
+        assert!(structured.get("delivered_chars").is_none());
+        assert_eq!(structured["retryable"], false);
+        assert!(structured.get("retry_from_character").is_none());
+        assert_eq!(structured["effect"], "indeterminate");
+        assert_eq!(structured["escalation"]["recommended"], "verify_state");
+        let cua_driver_core::protocol::Content::Text { text, .. } = &unchanged.content[0] else {
+            panic!("a text reply");
+        };
+        assert!(text.contains("could not confirm delivery"), "{text}");
+        assert!(!text.contains("retry only the remaining suffix"), "{text}");
+        assert!(
+            text.contains("read the field before typing again"),
+            "{text}"
+        );
+
+        let partial = incomplete_result(&outcome(2), 5)
+            .structured_content
+            .expect("structured result");
+        assert_eq!(partial["delivered_chars"], 2);
+        assert_eq!(partial["retryable"], true);
+        assert_eq!(partial["retry_from_character"], 2);
+        assert_eq!(partial["effect"], "partial");
     }
 
     #[test]

@@ -9,11 +9,11 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use super::gesture_focus::GestureFocus;
 use super::impl_::{
     bitmap_to_screen, chromium_click_short_circuit, element_target_rect, overlay_glide_to,
     overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort, screenshot_scale,
-    winui3_background_gesture, ToolState,
+    resolve_onscreen_point_with_scroll, screenshot_scale, winui3_background_gesture, ToolState,
 };
 
 // ── double_click ──────────────────────────────────────────────────────────────
@@ -208,9 +208,7 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — route through SendInput at the cached coords.
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
+                let focus = GestureFocus::capture(hwnd, pid);
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
@@ -226,7 +224,7 @@ impl Tool for DoubleClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
@@ -329,9 +327,7 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — SendInput at screen coords with FG swap.
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
+                let focus = GestureFocus::capture(hwnd, pid);
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
@@ -347,7 +343,7 @@ impl Tool for DoubleClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."

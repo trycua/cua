@@ -498,16 +498,15 @@ mod desktop_unavailable_tests {
     }
 
     #[test]
-    fn a_locked_session_is_the_winlogon_desktop_or_none() {
-        assert_eq!(
-            classify_desktop_unavailable(false, Some("Winlogon")),
-            Some(DesktopUnavailable::Locked)
-        );
-        assert_eq!(
-            classify_desktop_unavailable(false, None),
-            Some(DesktopUnavailable::Locked)
-        );
-        assert!(DesktopUnavailable::Locked.message().contains("locked"));
+    fn an_inaccessible_or_non_default_desktop_does_not_prove_a_lock() {
+        for name in [None, Some("Winlogon"), Some("Custom")] {
+            let reason = classify_desktop_unavailable(false, name).unwrap();
+            assert_eq!(
+                reason.message(),
+                "The Windows desktop is unavailable. The PC may be locked or showing a secure \
+                 prompt such as User Account Control (UAC). Check the screen at the PC, then retry."
+            );
+        }
     }
 
     #[test]

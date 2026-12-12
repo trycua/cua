@@ -3093,6 +3093,9 @@ impl Runtime for QemuRuntime {
         {
             crate::egress::check(BackendKind::Qemu, &spec.egress)?;
         }
+        if secure_netns() {
+            crate::network::vm_localhost_ports(spec.network.as_ref()).map_err(VmmError::from)?;
+        }
         crate::cloudinit::check_guest_support(spec)?;
         windows_arm_host(
             spec.os,
@@ -3875,6 +3878,9 @@ impl Runtime for QemuRuntime {
         settings: &crate::network::NetworkSettings,
     ) -> Result<crate::network::Applied> {
         settings.validate()?;
+        if secure_netns() {
+            crate::network::vm_localhost_ports(Some(settings)).map_err(VmmError::from)?;
+        }
         let _g = self.lock.lock().await;
         let mut st = self.load(name)?;
         if st.kind != EntryKind::Instance {
@@ -4213,6 +4219,59 @@ mod tests {
             root: dir.to_path_buf(),
             ..Default::default()
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_qemu_refuses_all_localhost_ports_on_start_and_set_network() {
+        if img::qemu_img().is_err() {
+            eprintln!("qemu-img missing; skipping");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let r = rt(&tmp.path().join("qemu"));
+        let image = tmp.path().join("image.qcow2");
+        img::create_blank(&image, 1).await.unwrap();
+
+        let mut all_lh =
+            crate::network::NetworkSettings::preset(crate::network::NetworkPreset::Localhost);
+        all_lh.all_localhost_ports = true;
+
+        // `start` rejects `localhost:all` before creating any VM directory or state.
+        let mut spec = StartSpec::new("vm-bad", ImageSource::disk(&image));
+        spec.network = Some(all_lh.clone());
+        let err = r.start(&spec).await.unwrap_err().to_string();
+        assert!(err.contains("not all of them"), "{err}");
+        assert!(matches!(r.load("vm-bad"), Err(VmmError::NotFound(_))));
+
+        // `set_network` rejects `localhost:all` without corrupting saved state.
+        r.ensure_base(&ImageSource::disk(&image), "base")
+            .await
+            .unwrap();
+        let mut base = r.load("base").unwrap();
+        base.arch = StartSpec::new("x", ImageSource::Existing)
+            .arch(Arch::X86_64)
+            .effective_arch();
+        r.save(&base).unwrap();
+        r.fork("base", "vm1").await.unwrap();
+
+        let err = r.set_network("vm1", &all_lh).await.unwrap_err().to_string();
+        assert!(err.contains("not all of them"), "{err}");
+        assert!(
+            r.load("vm1")
+                .unwrap()
+                .network
+                .as_ref()
+                .is_none_or(|n| !n.all_localhost_ports),
+            "set_network must not persist all_localhost_ports on a Linux VM"
+        );
+
+        // Explicit localhost ports remain allowed.
+        let mut explicit =
+            crate::network::NetworkSettings::preset(crate::network::NetworkPreset::Localhost);
+        explicit.localhost_ports = vec![5432];
+        assert!(r.set_network("vm1", &explicit).await.is_ok());
+        assert_eq!(r.load("vm1").unwrap().network, Some(explicit));
     }
 
     #[tokio::test]

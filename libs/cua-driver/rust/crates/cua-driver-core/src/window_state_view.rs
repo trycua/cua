@@ -105,7 +105,7 @@ pub fn schema_properties() -> Value {
         "root_element_token": crate::tool_schema::root_element_token_schema(),
         "include_menubar": {
             "type": "boolean",
-            "description": "Default true on macOS (closed menu-bar items stay collapsed unless query or full_output is set). Set false to skip walking AXMenuBar completely: saves IPC round-trips and keeps query/full_output strictly inside the window."
+            "description": "Defaults to true on macOS. Set false to skip AXMenuBar. Closed menu items are never read, even with query or full_output. Linux and Windows ignore this option."
         }
     })
 }

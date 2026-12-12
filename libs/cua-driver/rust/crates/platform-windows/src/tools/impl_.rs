@@ -213,17 +213,15 @@ pub(crate) fn app_unresponsive_refusal(message: String) -> ToolResult {
 }
 
 pub(crate) async fn refuse_if_window_unanswered(hwnd: u64, tool: &str) -> Option<ToolResult> {
-    let answered =
-        tokio::task::spawn_blocking(move || crate::input::keyboard::post_target_answers(hwnd))
-            .await
-            .unwrap_or(true);
-    (!answered).then(|| {
-        app_unresponsive_refusal(format!(
-            "Window {hwnd} did not answer within {} s (its app is not responding), so the {tool} \
-             was refused and no input was sent. Retry once the app responds.",
+    match tokio::task::spawn_blocking(move || crate::input::keyboard::post_target_answers(hwnd)).await {
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some(app_unresponsive_refusal(format!(
+            "Window {hwnd} did not answer within {} s, so {tool} sent no input. Retry once the app responds.",
             crate::input::keyboard::POST_TARGET_ANSWER_MS / 1000
-        ))
-    })
+        ))),
+        Ok(Err(error)) => Some(ToolResult::error(error.to_string())),
+        Err(error) => Some(ToolResult::error(format!("Window probe failed: {error}"))),
+    }
 }
 
 /// Re-read `IsEnabled` on an admitted token target and refuse a disabled one
@@ -1872,10 +1870,13 @@ mod unanswered_window_tests {
                 windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
             ));
             assert_eq!(result.is_error, Some(true), "{result:?}");
-            assert!(matches!(
-                result.content.as_slice(),
-                [cua_driver_core::protocol::Content::Text { text, .. }] if text == &expected.to_string()
-            ), "{result:?}");
+            assert!(
+                matches!(
+                    result.content.as_slice(),
+                    [cua_driver_core::protocol::Content::Text { text, .. }] if text == &expected.to_string()
+                ),
+                "{result:?}"
+            );
         }
     }
 }

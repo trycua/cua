@@ -530,33 +530,29 @@ const POST_CHUNK_UNITS: usize = 32;
 /// returns once the target has gone around its loop after everything posted
 /// so far. Bounded and best effort: a hung target just times out.
 fn wait_for_target_pump(h: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
-    };
     for _ in 0..2 {
-        let mut out = 0usize;
-        let _ = unsafe {
-            SendMessageTimeoutW(
-                h,
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                250,
-                Some(&mut out),
-            )
-        };
+        crate::input::inject::answers_within(h, 250);
     }
 }
 
-pub(crate) fn post_target_answers(hwnd: u64) -> bool {
+pub(crate) fn post_target_answers(hwnd: u64) -> Result<bool> {
     let h = HWND(hwnd as *mut _);
-    if !unsafe { IsWindow(Some(h)) }.as_bool()
-        || crate::input::post_message_blocked_by_uipi(hwnd).is_some()
-    {
-        return true;
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        // Match PostMessageW without letting type_text read desktop focus for a dead target.
+        return Err(
+            windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
+            ))
+            .into(),
+        );
     }
-    crate::input::inject::answers_within(focused_descendant(h).unwrap_or(h), POST_TARGET_ANSWER_MS)
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        bail!(msg);
+    }
+    Ok(crate::input::inject::answers_within(
+        focused_descendant(h).unwrap_or(h),
+        POST_TARGET_ANSWER_MS,
+    ))
 }
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.

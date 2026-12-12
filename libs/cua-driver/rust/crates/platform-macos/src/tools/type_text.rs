@@ -1486,9 +1486,22 @@ fn cgevent_type_verified(
         text.chars().count(),
     );
     let send = |text: &str, delay_ms: u64| match exact_keys_window {
-        Some(wid) => crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
-            !crate::input::skylight::sibling_window_focused(pid, wid)
-        }),
+        Some(wid) => {
+            // AX focus and read-back stay with the host even when AppKit
+            // receives the keys. Stop if the particular sheet goes away.
+            let panel = crate::ax::bindings::focused_window_id_of_pid(pid)
+                .filter(|focused| focused.is(wid))
+                .and_then(|focused| {
+                    crate::windows::panel_key_recipient(pid, focused.own)
+                        .map(|recipient| (recipient, focused.own))
+                });
+            let recipient = panel.map_or(pid, |(recipient, _)| recipient);
+            crate::input::keyboard::type_text_while(recipient, text, delay_ms, || match panel {
+                Some((_, sheet)) => crate::ax::bindings::focused_window_id_of_pid(pid)
+                    .is_some_and(|focused| focused.own == sheet && focused.is(wid)),
+                None => !crate::input::skylight::sibling_window_focused(pid, wid),
+            })
+        }
         None if real_keys => {
             crate::input::keyboard::type_text_while_keys(pid, text, delay_ms, || true)
         }
@@ -1962,7 +1975,7 @@ fn type_text_in_key_window(
                         }
                         // The remembered field is focused again; the read-back
                         // follows the focused element.
-                        typed_delivery = do_type(element_ptr_and_idx, None)?;
+                        typed_delivery = do_type(element_ptr_and_idx, Some(wid))?;
                         Ok(())
                     });
                 unsafe {

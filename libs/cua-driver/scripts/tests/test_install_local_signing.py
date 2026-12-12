@@ -140,6 +140,35 @@ def test_generated_signing_key_authorization(tmp_path: Path, password: str | Non
         assert "errSecInternalComponent" in result.stderr
 
 
+@pytest.mark.parametrize("password", ["", "wrong-password"])
+def test_manual_authorization_command_targets_the_new_key(tmp_path: Path, password: str) -> None:
+    keychain = tmp_path / "local $signing.keychain-db"
+    result = run_signing_policy(
+        rf"""
+        CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN_PASSWORD='{password}'
+        security() {{ return 1; }}
+        open_codesign_partition_list '{keychain}'
+        """
+    )
+    assert result.returncode == 0, result.stderr
+    if password:
+        assert "could not authorize" in result.stderr
+        assert password not in result.stderr
+    command = next(line for line in result.stderr.splitlines() if "set-key-partition-list" in line)
+    retry = subprocess.run(
+        ["/bin/bash", "-eu", "-c", 'security() { printf "%s\\n" "$@"; }\n' + command],
+        input="test password\n",
+        capture_output=True,
+        text=True,
+    )
+    assert retry.returncode == 0, retry.stderr
+    assert retry.stdout.splitlines() == [
+        "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
+        "-t", "private", "-s", "-l", "CuaDriver Local Signing (cua-driver-rs)",
+        "-k", "test password", str(keychain),
+    ]
+
+
 def test_changed_ad_hoc_requirement_resets_only_local_driver_services() -> None:
     result = run_signing_policy(
         r"""

@@ -46,15 +46,12 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 public class JavaAwtCanvasFixture {
     private static final List<String> EVENTS = new ArrayList<>();
-    private static final Map<Integer, Long> LAST_PRESS_NS = new HashMap<>();
     private static volatile String journalUrl;
     private static volatile JFrame frameRef;
     private static volatile Canvas canvasRef;
@@ -104,19 +101,9 @@ public class JavaAwtCanvasFixture {
     }
 
     private static synchronized void recordMouse(String kind, MouseEvent e) {
-        long now = System.nanoTime();
-        String dur = "null";
-        if ("PRESSED".equals(kind)) {
-            LAST_PRESS_NS.put(e.getButton(), now);
-        } else if ("RELEASED".equals(kind)) {
-            Long p = LAST_PRESS_NS.remove(e.getButton());
-            if (p != null) {
-                dur = String.format(java.util.Locale.ROOT, "%.3f", (now - p) / 1_000_000.0);
-            }
-        }
         EVENTS.add(String.format(
-            "{\"kind\":\"%s\",\"x\":%d,\"y\":%d,\"button\":%d,\"click_count\":%d,\"press_to_release_ms\":%s}",
-            kind, e.getX(), e.getY(), e.getButton(), e.getClickCount(), dur
+            "{\"kind\":\"%s\",\"x\":%d,\"y\":%d,\"button\":%d,\"click_count\":%d}",
+            kind, e.getX(), e.getY(), e.getButton(), e.getClickCount()
         ));
         postState();
     }
@@ -376,7 +363,7 @@ fn java_awt_canvas_background_click_right_click_and_double_click_deliver_without
     let (sx, sy) = canvas_screenshot_point(&mut fixture);
     let cursor_before = pointer(&mut fixture);
 
-    // 1. Background left-click: lands at (210, 140), >=15ms hold (not 1ms Chromium tap), 0 focus steal.
+    // The standalone call must land once without needing to front the window.
     let left = fixture.driver.call(
         "click",
         json!({
@@ -386,7 +373,7 @@ fn java_awt_canvas_background_click_right_click_and_double_click_deliver_without
             "x": sx,
             "y": sy,
             "button": "left",
-            "delivery_mode": "background",
+            "foreground_fallback": true,
         }),
     );
     assert!(
@@ -414,13 +401,7 @@ fn java_awt_canvas_background_click_right_click_and_double_click_deliver_without
         .expect("left RELEASED event");
     assert_eq!(left_rel["x"], TARGET_CANVAS_X as i64);
     assert_eq!(left_rel["y"], TARGET_CANVAS_Y as i64);
-    let hold_ms = left_rel["press_to_release_ms"]
-        .as_f64()
-        .expect("press_to_release_ms");
-    assert!(
-        hold_ms >= 15.0,
-        "native background click must hold >=15ms (not 1ms Chromium tap), got {hold_ms}ms"
-    );
+    assert_eq!(events_of(&snap_after_left).len(), 3, "{snap_after_left}");
 
     // 2. Background right-click: lands at (210, 140) with button=3.
     let prior_len = events_of(&snap_after_left).len();

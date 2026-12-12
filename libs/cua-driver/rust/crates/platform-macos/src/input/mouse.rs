@@ -1807,18 +1807,6 @@ fn right_click_at_xy_inner(
 
     let java_awt = wid.is_some() && crate::input::pointer_toolkit::is_java_awt(pid);
     let subtype = if java_awt { 0 } else { 3 };
-    let window_local = if java_awt {
-        window_local.map(|(wx, wy)| {
-            if window_location_is_window_local() {
-                (wx, wy)
-            } else {
-                (x, y)
-            }
-        })
-    } else {
-        window_local
-    };
-
     post_mouse_moved_primer(
         pid,
         &source,

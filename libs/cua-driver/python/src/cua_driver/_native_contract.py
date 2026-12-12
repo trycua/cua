@@ -4040,13 +4040,10 @@ class _UniffiFfiConverterTypeElementSelector(_UniffiConverterRustBuffer):
 
 @dataclass
 class ElementPredicate:
-    def __init__(self, *, selector:ElementSelector, exists:typing.Optional[bool], value_equals:typing.Optional[str], value_contains:typing.Optional[str], name_contains:typing.Optional[str], case_insensitive:typing.Optional[bool], enabled:typing.Optional[bool], selected:typing.Optional[bool]):
+    def __init__(self, *, selector:ElementSelector, exists:typing.Optional[bool], value_equals:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool]):
         self.selector = selector
         self.exists = exists
         self.value_equals = value_equals
-        self.value_contains = value_contains
-        self.name_contains = name_contains
-        self.case_insensitive = case_insensitive
         self.enabled = enabled
         self.selected = selected
 
@@ -4054,19 +4051,13 @@ class ElementPredicate:
 
 
     def __str__(self):
-        return "ElementPredicate(selector={}, exists={}, value_equals={}, value_contains={}, name_contains={}, case_insensitive={}, enabled={}, selected={})".format(self.selector, self.exists, self.value_equals, self.value_contains, self.name_contains, self.case_insensitive, self.enabled, self.selected)
+        return "ElementPredicate(selector={}, exists={}, value_equals={}, enabled={}, selected={})".format(self.selector, self.exists, self.value_equals, self.enabled, self.selected)
     def __eq__(self, other):
         if self.selector != other.selector:
             return False
         if self.exists != other.exists:
             return False
         if self.value_equals != other.value_equals:
-            return False
-        if self.value_contains != other.value_contains:
-            return False
-        if self.name_contains != other.name_contains:
-            return False
-        if self.case_insensitive != other.case_insensitive:
             return False
         if self.enabled != other.enabled:
             return False
@@ -4081,9 +4072,6 @@ class _UniffiFfiConverterTypeElementPredicate(_UniffiConverterRustBuffer):
             selector=_UniffiFfiConverterTypeElementSelector.read(buf),
             exists=_UniffiFfiConverterOptionalBoolean.read(buf),
             value_equals=_UniffiFfiConverterOptionalString.read(buf),
-            value_contains=_UniffiFfiConverterOptionalString.read(buf),
-            name_contains=_UniffiFfiConverterOptionalString.read(buf),
-            case_insensitive=_UniffiFfiConverterOptionalBoolean.read(buf),
             enabled=_UniffiFfiConverterOptionalBoolean.read(buf),
             selected=_UniffiFfiConverterOptionalBoolean.read(buf),
         )
@@ -4093,9 +4081,6 @@ class _UniffiFfiConverterTypeElementPredicate(_UniffiConverterRustBuffer):
         _UniffiFfiConverterTypeElementSelector.check_lower(value.selector)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.exists)
         _UniffiFfiConverterOptionalString.check_lower(value.value_equals)
-        _UniffiFfiConverterOptionalString.check_lower(value.value_contains)
-        _UniffiFfiConverterOptionalString.check_lower(value.name_contains)
-        _UniffiFfiConverterOptionalBoolean.check_lower(value.case_insensitive)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.enabled)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.selected)
 
@@ -4104,9 +4089,6 @@ class _UniffiFfiConverterTypeElementPredicate(_UniffiConverterRustBuffer):
         _UniffiFfiConverterTypeElementSelector.write(value.selector, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.exists, buf)
         _UniffiFfiConverterOptionalString.write(value.value_equals, buf)
-        _UniffiFfiConverterOptionalString.write(value.value_contains, buf)
-        _UniffiFfiConverterOptionalString.write(value.name_contains, buf)
-        _UniffiFfiConverterOptionalBoolean.write(value.case_insensitive, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.enabled, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.selected, buf)
 
@@ -8495,20 +8477,18 @@ class _UniffiFfiConverterOptionalTypeElementFrame(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowElement:
-    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], label:typing.Optional[str], name:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], is_password:typing.Optional[bool], in_web_content:typing.Optional[bool], native_document:typing.Optional[bool], actions:typing.Optional[typing.List[str]], custom_actions:typing.Optional[typing.List[ElementCustomAction]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float], url:typing.Optional[str]):
+    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], is_password:typing.Optional[bool], in_web_content:typing.Optional[bool], actions:typing.Optional[typing.List[str]], custom_actions:typing.Optional[typing.List[ElementCustomAction]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float], url:typing.Optional[str]):
         self.element_index = element_index
         self.role = role
         self.depth = depth
         self.element_token = element_token
         self.label = label
-        self.name = name
         self.value = value
         self.value_description = value_description
         self.enabled = enabled
         self.selected = selected
         self.is_password = is_password
         self.in_web_content = in_web_content
-        self.native_document = native_document
         self.actions = actions
         self.custom_actions = custom_actions
         self.parent_index = parent_index
@@ -8521,7 +8501,7 @@ class WindowElement:
 
 
     def __str__(self):
-        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, label={}, name={}, value={}, value_description={}, enabled={}, selected={}, is_password={}, in_web_content={}, native_document={}, actions={}, custom_actions={}, parent_index={}, frame={}, min={}, max={}, url={})".format(self.element_index, self.role, self.depth, self.element_token, self.label, self.name, self.value, self.value_description, self.enabled, self.selected, self.is_password, self.in_web_content, self.native_document, self.actions, self.custom_actions, self.parent_index, self.frame, self.min, self.max, self.url)
+        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, label={}, value={}, value_description={}, enabled={}, selected={}, is_password={}, in_web_content={}, actions={}, custom_actions={}, parent_index={}, frame={}, min={}, max={}, url={})".format(self.element_index, self.role, self.depth, self.element_token, self.label, self.value, self.value_description, self.enabled, self.selected, self.is_password, self.in_web_content, self.actions, self.custom_actions, self.parent_index, self.frame, self.min, self.max, self.url)
     def __eq__(self, other):
         if self.element_index != other.element_index:
             return False
@@ -8532,8 +8512,6 @@ class WindowElement:
         if self.element_token != other.element_token:
             return False
         if self.label != other.label:
-            return False
-        if self.name != other.name:
             return False
         if self.value != other.value:
             return False
@@ -8546,8 +8524,6 @@ class WindowElement:
         if self.is_password != other.is_password:
             return False
         if self.in_web_content != other.in_web_content:
-            return False
-        if self.native_document != other.native_document:
             return False
         if self.actions != other.actions:
             return False
@@ -8574,14 +8550,12 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
             depth=_UniffiFfiConverterUInt32.read(buf),
             element_token=_UniffiFfiConverterOptionalString.read(buf),
             label=_UniffiFfiConverterOptionalString.read(buf),
-            name=_UniffiFfiConverterOptionalString.read(buf),
             value=_UniffiFfiConverterOptionalString.read(buf),
             value_description=_UniffiFfiConverterOptionalString.read(buf),
             enabled=_UniffiFfiConverterOptionalBoolean.read(buf),
             selected=_UniffiFfiConverterOptionalBoolean.read(buf),
             is_password=_UniffiFfiConverterOptionalBoolean.read(buf),
             in_web_content=_UniffiFfiConverterOptionalBoolean.read(buf),
-            native_document=_UniffiFfiConverterOptionalBoolean.read(buf),
             actions=_UniffiFfiConverterOptionalSequenceString.read(buf),
             custom_actions=_UniffiFfiConverterOptionalSequenceTypeElementCustomAction.read(buf),
             parent_index=_UniffiFfiConverterOptionalUInt64.read(buf),
@@ -8598,14 +8572,12 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterUInt32.check_lower(value.depth)
         _UniffiFfiConverterOptionalString.check_lower(value.element_token)
         _UniffiFfiConverterOptionalString.check_lower(value.label)
-        _UniffiFfiConverterOptionalString.check_lower(value.name)
         _UniffiFfiConverterOptionalString.check_lower(value.value)
         _UniffiFfiConverterOptionalString.check_lower(value.value_description)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.enabled)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.selected)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.is_password)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.in_web_content)
-        _UniffiFfiConverterOptionalBoolean.check_lower(value.native_document)
         _UniffiFfiConverterOptionalSequenceString.check_lower(value.actions)
         _UniffiFfiConverterOptionalSequenceTypeElementCustomAction.check_lower(value.custom_actions)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.parent_index)
@@ -8621,14 +8593,12 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterUInt32.write(value.depth, buf)
         _UniffiFfiConverterOptionalString.write(value.element_token, buf)
         _UniffiFfiConverterOptionalString.write(value.label, buf)
-        _UniffiFfiConverterOptionalString.write(value.name, buf)
         _UniffiFfiConverterOptionalString.write(value.value, buf)
         _UniffiFfiConverterOptionalString.write(value.value_description, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.enabled, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.selected, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.is_password, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.in_web_content, buf)
-        _UniffiFfiConverterOptionalBoolean.write(value.native_document, buf)
         _UniffiFfiConverterOptionalSequenceString.write(value.actions, buf)
         _UniffiFfiConverterOptionalSequenceTypeElementCustomAction.write(value.custom_actions, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.parent_index, buf)

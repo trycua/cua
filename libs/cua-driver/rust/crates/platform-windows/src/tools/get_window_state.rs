@@ -43,7 +43,7 @@ mod get_window_state_actions_tests {
     #[test]
     fn element_entry_includes_actions_when_present() {
         let n = node(vec!["invoke".to_owned(), "toggle".to_owned()]);
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert_eq!(entry["actions"], json!(["invoke", "toggle"]));
     }
 
@@ -58,7 +58,7 @@ mod get_window_state_actions_tests {
         blank.element_index = None;
         blank.name = None;
         let nodes = vec![node(vec!["invoke".to_owned()]), text, blank];
-        assert!(build_element_entry(&nodes[1], None).is_none());
+        assert!(build_element_entry(&nodes[1], None, false).is_none());
         let observations = build_observations(&nodes);
         assert_eq!(observations.len(), 1);
         assert_eq!(
@@ -70,19 +70,20 @@ mod get_window_state_actions_tests {
     #[test]
     fn element_entry_omits_actions_when_empty() {
         let n = node(Vec::new());
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert!(entry.get("actions").is_none());
     }
 
     #[test]
-    fn native_document_entry_keeps_raw_name_and_empty_value() {
+    fn native_document_proof_is_only_for_verification() {
         let mut n = node(vec!["set_value".to_owned(), "text".to_owned()]);
         n.control_type = "Document".to_owned();
         n.name = Some("Text editor".to_owned());
         n.value = Some(String::new());
         n.native_document = true;
-        let entry = build_element_entry(&n, None).unwrap();
-        assert_eq!(entry["name"], json!("Text editor"));
+        let entry = build_element_entry(&n, None, false).unwrap();
+        assert!(entry.get("native_document").is_none());
+        let entry = build_element_entry(&n, None, true).unwrap();
         assert_eq!(entry["value"], json!(""));
         assert_eq!(entry["native_document"], json!(true));
     }
@@ -91,18 +92,18 @@ mod get_window_state_actions_tests {
     fn element_entry_includes_is_password_when_known() {
         let mut n = node(vec!["set_value".to_owned()]);
         n.is_password = Some(true);
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert_eq!(entry["is_password"], json!(true));
 
         n.is_password = Some(false);
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert_eq!(entry["is_password"], json!(false));
     }
 
     #[test]
     fn element_entry_omits_is_password_when_unknown() {
         let n = node(vec!["invoke".to_owned()]);
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert!(entry.get("is_password").is_none());
     }
 
@@ -159,6 +160,7 @@ mod get_window_state_actions_tests {
 fn build_element_entry(
     n: &crate::uia::UiaNode,
     snapshot_id: Option<u32>,
+    observation_only: bool,
 ) -> Option<serde_json::Value> {
     let idx = n.element_index?;
     // `label`: name → value → automation_id → help_text.
@@ -182,10 +184,8 @@ fn build_element_entry(
     if let Some(label) = label {
         entry["label"] = json!(label);
     }
-    if let Some(name) = &n.name {
-        entry["name"] = json!(name);
-    }
-    if n.native_document {
+    // Only the internal verify_state read needs provenance.
+    if observation_only && n.native_document {
         entry["native_document"] = json!(true);
     }
     // Surface the element's value separately from `label` (which collapses
@@ -699,7 +699,7 @@ impl Tool for GetWindowStateTool {
                     let elements: Vec<serde_json::Value> = tr
                         .nodes
                         .iter()
-                        .filter_map(|n| build_element_entry(n, snapshot_id))
+                        .filter_map(|n| build_element_entry(n, snapshot_id, observation_only))
                         .collect();
                     let elements = cua_driver_core::element_query::project_elements_for_query(
                         elements,

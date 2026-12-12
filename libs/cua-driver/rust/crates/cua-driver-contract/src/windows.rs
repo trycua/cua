@@ -281,11 +281,6 @@ pub struct WindowElement {
     pub element_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Platform-reported accessible name when the backend exposes it
-    /// separately from `label` (Windows UIA `Name`). `label` remains the
-    /// display fallback chain and may come from a value or identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,10 +295,6 @@ pub struct WindowElement {
     pub is_password: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_web_content: Option<bool>,
-    /// Positive provider proof that a `Document` row is a native document
-    /// control, not a web document. Absent never proves the inverse.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_document: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actions: Option<Vec<String>>,
     /// macOS only: application-defined actions, with a readable name and the

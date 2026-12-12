@@ -129,23 +129,6 @@ pub struct ElementPredicate {
     pub exists: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_equals: Option<String>,
-    /// Assert that the element's published `value` contains this non-empty
-    /// substring. Unlike `value_equals`, this is a substring check.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "nonempty_string_schema")]
-    pub value_contains: Option<String>,
-    /// Assert that the element's platform-reported accessible `name` contains
-    /// this non-empty substring. The raw name is distinct from `label`, which
-    /// may fall back to a value or automation identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "nonempty_string_schema")]
-    pub name_contains: Option<String>,
-    /// Apply case-insensitive matching to `value_contains` and
-    /// `name_contains`. It has no effect on exact comparisons and is invalid
-    /// without at least one contains predicate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "boolean_schema")]
-    pub case_insensitive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,10 +274,6 @@ mod tests {
             ["properties"]["selector"];
         assert_eq!(selector["properties"]["role"]["minLength"], 1);
         assert_eq!(selector["properties"]["label_contains"]["minLength"], 1);
-        let element = &schema["properties"]["expect"]["items"]["properties"]["element"];
-        assert_eq!(element["properties"]["value_contains"]["minLength"], 1);
-        assert_eq!(element["properties"]["name_contains"]["minLength"], 1);
-        assert_eq!(element["properties"]["case_insensitive"]["type"], "boolean");
         assert_eq!(schema["additionalProperties"], false);
     }
 

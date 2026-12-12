@@ -901,7 +901,7 @@ fn detail_facts(
         .as_ref()
         .filter(|p| p.off && p.turning_on.is_none() && space.status == SpaceStatus::Suspended)
         .filter(|_| !space.progress.as_ref().is_some_and(|p| p.error.is_some()))
-        .map(|p| super::off_hint(p.control).to_string());
+        .map(|p| super::off_hint(p.control, space.kind).to_string());
     // Unreachable: why, in the shell's words, as the Status row's help.
     let why = space
         .sdk
@@ -1985,6 +1985,18 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_container_warns_that_files_may_be_lost() {
+        let mut space = powered("local:a", "stop", Some("stopped"), false);
+        space.kind = Some(crate::model::SpaceKind::Container);
+        assert_eq!(
+            detail(&space).facts[0].help.as_deref(),
+            Some(
+                "Stopped: files in the container may not survive a restart. Keep important files on a mounted Cua Volume."
+            )
+        );
+    }
+
+    #[test]
     fn the_power_button_says_what_a_press_does() {
         let on = |h: &str, turn_on| Some((h.to_string(), turn_on, true));
         assert_eq!(
@@ -2029,7 +2041,7 @@ mod tests {
         // One word for off; how it is off is the Status fact's tooltip.
         assert_eq!(
             d.facts[0].help.as_deref(),
-            Some(super::super::off_hint(PowerControl::Stop))
+            Some(super::super::off_hint(PowerControl::Stop, off.kind))
         );
         let suspended = detail(&powered("local:b", "suspend", Some("suspended"), true));
         assert_eq!(suspended.facts[0].value, "Stopped");

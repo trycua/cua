@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cua_vmm::container::ledger::PullLedger;
 use cua_vmm::disk::{self, CacheConfig, Space};
 use serde::Serialize;
 
@@ -107,6 +108,8 @@ pub enum Target {
     Path(PathBuf),
     /// An engine image by reference or id (never forced).
     DockerImage(String),
+    /// A cached image left in Docker Desktop after switching to the VM.
+    DesktopImage(String),
     /// An engine volume.
     DockerVolume(String),
     /// A Lume VM the SDK created.
@@ -223,6 +226,8 @@ pub struct Scanner {
     layout: Layout,
     config: CacheConfig,
     docker: Option<Arc<dyn DockerApi>>,
+    ledger: PullLedger,
+    desktop: Option<Arc<dyn DockerApi>>,
     lume: Option<Arc<dyn LumeApi>>,
     docker_note: Option<String>,
     lume_note: Option<String>,
@@ -240,12 +245,33 @@ impl Scanner {
         lume: Option<Arc<dyn LumeApi>>,
     ) -> Self {
         Self {
+            ledger: PullLedger::new(layout.docker_pulls()),
             layout,
             config,
             docker,
+            desktop: None,
             lume,
             docker_note: None,
             lume_note: None,
+        }
+    }
+
+    /// The primary engine is the built-in VM. Desktop may be offline,
+    /// in which case its pull records must survive until it returns.
+    pub fn with_builtin_runtime(mut self, desktop: Option<Arc<dyn DockerApi>>) -> Self {
+        self.ledger = PullLedger::new(self.layout.docker_pulls()).builtin();
+        self.desktop = desktop;
+        self
+    }
+
+    pub(crate) fn image_source(&self, desktop: bool) -> (Option<&dyn DockerApi>, PullLedger) {
+        if desktop {
+            (
+                self.desktop.as_deref(),
+                PullLedger::new(self.layout.docker_pulls()).desktop(),
+            )
+        } else {
+            (self.docker.as_deref(), self.ledger.clone())
         }
     }
 
@@ -253,12 +279,26 @@ impl Scanner {
     /// already answer (neither is started).
     pub async fn system(layout: Layout) -> Self {
         let config = CacheConfig::load();
-        let docker = docker::connect().await;
+        let runtime = docker::connect_runtime().await;
+        let builtin = cfg!(target_os = "macos")
+            && runtime
+                .as_ref()
+                .map_or_else(cua_vmm::managed::in_use, |rt| {
+                    cua_vmm::managed::is_endpoint(&rt.endpoint().uri)
+                });
+        let docker = runtime
+            .as_ref()
+            .map(|rt| Arc::new(docker::Engine(rt.docker().clone())) as Arc<dyn DockerApi>);
         let lume = crate::lume::connect().await;
         let mut s = Self::new(layout, config, docker, lume);
+        if builtin {
+            s = s.with_builtin_runtime(docker::desktop().await);
+        } else if let Some(rt) = runtime {
+            s.ledger = s.ledger.for_endpoint(&rt.endpoint().uri);
+        }
         if s.docker.is_none() {
             s.docker_note = Some(
-                "container engine not reachable: SDK container images and containers are not counted"
+                "active container engine not reachable: its images and containers are not counted"
                     .into(),
             );
         }
@@ -303,10 +343,12 @@ impl Scanner {
         self.scan_builds(&mut items);
         self.scan_installables(now, &mut items);
         self.scan_icons(&mut items);
-        if let Some(d) = &self.docker
-            && let Err(e) = self.scan_docker(d.as_ref(), &mut items).await
-        {
-            notes.push(format!("container engine: {e}"));
+        for (desktop, label) in [(false, "container engine"), (true, "Docker Desktop")] {
+            if let Some(d) = self.image_source(desktop).0
+                && let Err(e) = self.scan_docker(d, desktop, &mut items).await
+            {
+                notes.push(format!("{label}: {e}"));
+            }
         }
         self.scan_lume(&mut items, &mut notes).await;
         self.scan_logs(&mut items);
@@ -340,7 +382,7 @@ impl Scanner {
         let mut notes = Vec::new();
         self.scan_qemu(&mut items);
         if let Some(d) = &self.docker {
-            let _ = self.scan_docker(d.as_ref(), &mut items).await;
+            let _ = self.scan_docker(d.as_ref(), false, &mut items).await;
         }
         self.scan_lume(&mut items, &mut notes).await;
         let mut out: HashMap<String, u64> = HashMap::new();
@@ -647,10 +689,15 @@ impl Scanner {
         }
     }
 
-    async fn scan_docker(&self, d: &dyn DockerApi, items: &mut Vec<Item>) -> Result<(), String> {
+    async fn scan_docker(
+        &self,
+        d: &dyn DockerApi,
+        desktop: bool,
+        items: &mut Vec<Item>,
+    ) -> Result<(), String> {
         let containers = d.containers().await?;
         let images = d.images().await?;
-        let ledger = cua_vmm::container::ledger::PullLedger::new(self.layout.docker_pulls());
+        let (_, ledger) = self.image_source(desktop);
         let records = ledger.records();
         // Several cua homes can share one engine: objects labelled with
         // another home belong to that home's accounting and GC. Objects
@@ -668,8 +715,9 @@ impl Scanner {
                 .or_default()
                 .push(c.name.clone());
         }
-        // Containers the SDK created.
-        for c in &containers {
+        // Only inventory cache images on the previous engine. Its
+        // containers still protect images, including stopped containers.
+        for c in containers.iter().filter(|_| !desktop) {
             let ours = docker::is_managed(&c.labels)
                 || c.labels
                     .get(docker::LABEL_SANDBOX)
@@ -737,11 +785,19 @@ impl Scanner {
                 continue;
             };
             let checkpoint = kind == "checkpoint";
+            if desktop && checkpoint {
+                continue;
+            }
+            let image_target = if desktop {
+                Target::DesktopImage
+            } else {
+                Target::DockerImage
+            };
             // Remove by the SDK's own reference: an image the user also
             // tagged keeps its other names.
             let target = match (&kind[..], record) {
-                ("pulled-image", Some(r)) => Target::DockerImage(r.reference.clone()),
-                _ => Target::DockerImage(
+                ("pulled-image", Some(r)) => image_target(r.reference.clone()),
+                _ => image_target(
                     i.tags
                         .iter()
                         .find(|t| t.starts_with(docker::MANAGED_REPO_PREFIX))
@@ -766,7 +822,11 @@ impl Scanner {
                     .cloned()
                     .or_else(|| record.map(|r| r.reference.clone()))
                     .unwrap_or_else(|| i.id.chars().take(19).collect()),
-                location: i.id.clone(),
+                location: if desktop {
+                    format!("Docker Desktop {}", i.id)
+                } else {
+                    i.id.clone()
+                },
                 bytes: i.size,
                 last_used,
                 created: Some(i.created),
@@ -789,6 +849,9 @@ impl Scanner {
                     ..Default::default()
                 });
             }
+        }
+        if desktop {
+            return Ok(());
         }
         let volumes = d.managed_volumes().await?;
         for v in volumes.into_iter().filter(|v| this_home(&v.labels)) {

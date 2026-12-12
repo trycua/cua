@@ -702,7 +702,8 @@ fn def() -> &'static ToolDef {
                     "type": "string",
                     "enum": ["window", "desktop"],
                     "description": "Default \"window\". \"desktop\": x,y with no pid/window_id are true screen pixels from get_desktop_state."
-                }
+                },
+                "verify_hit": cua_driver_core::hit_check::verify_hit_schema()
             },
             "additionalProperties": false
         }),
@@ -732,6 +733,12 @@ impl Tool for ClickTool {
 impl ClickTool {
     async fn invoke_guarded(&self, args: Value, fast_path: &mut Option<Value>) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+
+        // verify_hit (#6031): refuse a bad combination before any input.
+        let verify_hit = match cua_driver_core::hit_check::requested(&args) {
+            Ok(on) => on,
+            Err(refusal) => return refusal,
+        };
 
         // ── Window-less screen-absolute branch (scope="desktop") ──────
         // x,y given with NO pid and NO window_id → the coordinates are TRUE
@@ -955,6 +962,29 @@ impl ClickTool {
                     "reason": "macOS modifier clicks require exact-window HID delivery so the target observes live modifier state"
                 }
             }));
+        }
+
+        if verify_hit {
+            // Front, hit-test the centre and post, with nothing awaited
+            // between the steps; no accessibility action is tried.
+            let (Some(idx), Some(wid), Some(element)) = (element_index, window_id, element_guard)
+            else {
+                return cua_driver_core::hit_check::refusal(
+                    cua_driver_core::hit_check::HitRefusal::HitCheckUnavailable,
+                    "the element_token did not resolve to an element of a window",
+                );
+            };
+            return super::verify_hit::click(
+                &self.state,
+                cursor_key,
+                pid,
+                idx,
+                wid,
+                element,
+                count.max(1),
+                PromptInput::from_args(&args),
+            )
+            .await;
         }
 
         if let (Some(idx), Some(wid), Some(element_guard)) =
@@ -3652,6 +3682,34 @@ mod tests {
         assert!(enum_vals.contains(&"right"));
         assert!(enum_vals.contains(&"middle"));
         assert_eq!(props["capture_id"]["type"], "string");
+    }
+
+    /// verify_hit (#6031) is advertised, and every combination it does not
+    /// accept is refused with invalid_arguments before any input: these
+    /// calls name pids and tokens no snapshot knows, so any later step would
+    /// answer with a different error.
+    #[tokio::test]
+    async fn verify_hit_refuses_bad_combinations_before_any_input() {
+        assert_eq!(
+            def().input_schema["properties"]["verify_hit"]["type"],
+            "boolean"
+        );
+        let tool = ClickTool::new(Arc::new(ToolState::new(false, false, None)));
+        let token = "s00000001:3";
+        for args in [
+            serde_json::json!({ "pid": 1, "window_id": 2, "x": 1, "y": 2, "verify_hit": true }),
+            serde_json::json!({ "element_token": token, "button": "right", "verify_hit": true }),
+            serde_json::json!({ "element_token": token, "action": "show_menu", "verify_hit": true }),
+            serde_json::json!({ "element_token": token, "modifier": ["cmd"], "verify_hit": true }),
+        ] {
+            let refused = tool.invoke(args.clone()).await;
+            assert_eq!(refused.is_error, Some(true), "{args}");
+            assert_eq!(
+                refused.structured_content.as_ref().expect("structured")["code"],
+                "invalid_arguments",
+                "{args}"
+            );
+        }
     }
 
     /// Surface 5 hard constraint: the tool description must mention the

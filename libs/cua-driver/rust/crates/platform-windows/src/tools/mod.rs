@@ -71,6 +71,8 @@ mod set_window_frame;
 #[cfg(target_os = "windows")]
 mod type_text;
 #[cfg(target_os = "windows")]
+mod verify_hit;
+#[cfg(target_os = "windows")]
 mod zoom;
 
 pub fn build_registry(compat: bool) -> ToolRegistry {

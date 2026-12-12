@@ -222,6 +222,7 @@ impl Tool for ClickTool {
                     "modifier": cua_driver_core::tool_schema::modifier_schema(),
                     "from_zoom":{"type":"boolean","description":"When true, x and y are pixel coordinates in the last `zoom` image for this pid. The driver maps them back to window coords."},
                     "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Coordinate frame (default \"window\"). Pass \"desktop\" with x,y and no pid/window_id for a screen-absolute click in get_desktop_state coordinates."},
+                    "verify_hit": cua_driver_core::hit_check::verify_hit_schema(),
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
             }),
@@ -234,6 +235,11 @@ impl Tool for ClickTool {
         use crate::uia::snapshot::SnapshotKind;
         use cua_driver_core::tool_args::ArgsExt;
         let cursor_key = resolve_cursor_key(&args);
+        // verify_hit (#6031): refuse a bad combination before any input.
+        let verify_hit = match cua_driver_core::hit_check::requested(&args) {
+            Ok(on) => on,
+            Err(refusal) => return refusal,
+        };
 
         // ── Window-less screen-absolute branch (desktop target) ───────────────
         // When the caller gives x,y with NO pid/window_id, treat x,y as TRUE
@@ -477,6 +483,18 @@ impl Tool for ClickTool {
         } else {
             None
         };
+
+        if verify_hit {
+            // Front, hit-test the centre and send, with nothing awaited
+            // between the steps; no UIA pattern is invoked.
+            let (Some(idx), Some(element)) = (elem_idx, admitted) else {
+                return cua_driver_core::hit_check::refusal(
+                    cua_driver_core::hit_check::HitRefusal::HitCheckUnavailable,
+                    "the element_token did not resolve to an element of a window",
+                );
+            };
+            return super::verify_hit::click(pid, idx, hwnd, element, count.max(1)).await;
+        }
 
         // Arm this only after capture admission so stale or mismatched IDs have
         // no native side effect before the click is refused.
@@ -1523,5 +1541,42 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
+    }
+}
+
+#[cfg(test)]
+mod verify_hit_tests {
+    use super::ClickTool;
+    use cua_driver_core::tool::Tool;
+    use serde_json::json;
+
+    /// verify_hit (#6031) is advertised, and a combination it does not accept
+    /// is refused with invalid_arguments before any input: these calls name
+    /// a pid and a token no snapshot knows, so any later step would answer
+    /// with a different error.
+    #[tokio::test]
+    async fn verify_hit_refuses_bad_combinations_before_any_input() {
+        let tool = ClickTool {
+            state: super::ToolState::new(None),
+        };
+        assert_eq!(
+            tool.def().input_schema["properties"]["verify_hit"]["type"],
+            "boolean"
+        );
+        let token = "s00000001:3";
+        for args in [
+            json!({ "pid": 1, "window_id": 2, "x": 1, "y": 2, "verify_hit": true }),
+            json!({ "pid": 1, "element_token": token, "button": "right", "verify_hit": true }),
+            json!({ "pid": 1, "element_token": token, "action": "expand", "verify_hit": true }),
+            json!({ "pid": 1, "element_token": token, "modifier": ["ctrl"], "verify_hit": true }),
+        ] {
+            let refused = tool.invoke(args.clone()).await;
+            assert_eq!(refused.is_error, Some(true), "{args}");
+            assert_eq!(
+                refused.structured_content.as_ref().expect("structured")["code"],
+                "invalid_arguments",
+                "{args}"
+            );
+        }
     }
 }

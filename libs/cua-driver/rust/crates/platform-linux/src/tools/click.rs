@@ -507,6 +507,34 @@ fn click_trains_stop_at_the_advertised_triple_click() {
     assert_eq!(click_train(2), 2);
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn verify_hit_is_refused_before_any_input() {
+    let tool = ClickTool {
+        state: ToolState::new(),
+    };
+    let schema = &tool.def().input_schema["properties"]["verify_hit"];
+    assert_eq!(schema["type"], "boolean");
+    // No snapshot exists for the token, so anything past the verify_hit gate
+    // would answer with a different error.
+    let refused = tool
+        .invoke(json!({ "element_token": "s00000001:3", "verify_hit": true }))
+        .await;
+    let structured = refused.structured_content.expect("structured refusal");
+    assert_eq!(structured["status"], "refused");
+    assert_eq!(structured["code"], "hit_check_unavailable");
+    let message = structured["refusal"]["message"].as_str().unwrap();
+    assert!(message.contains("backend has no hit test"), "{message}");
+    assert!(message.contains("Nothing was sent"), "{message}");
+    let invalid = tool
+        .invoke(json!({ "element_token": "s00000001:3", "button": "right", "verify_hit": true }))
+        .await;
+    assert_eq!(
+        invalid.structured_content.expect("structured")["code"],
+        "invalid_arguments"
+    );
+}
+
 /// Where a foreground element click may put the real pointer.
 enum ForegroundElementPlacement {
     /// The element centre lies inside the target window (or a popup of the
@@ -996,6 +1024,7 @@ impl Tool for ClickTool {
                     "from_zoom":{"type":"boolean","description":"Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space."},
                     "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Coordinate frame (default \"window\"). Pass \"desktop\" with x,y and no pid/window_id for a screen-absolute click in get_desktop_state coordinates."},
                     "coordinate_frame": coordinate_frame_schema(),
+                    "verify_hit": cua_driver_core::hit_check::verify_hit_schema(),
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
             }),
@@ -1004,6 +1033,20 @@ impl Tool for ClickTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        // verify_hit (#6031) needs a hit test this backend does not have:
+        // refuse before any input, on X11 and Wayland alike.
+        match cua_driver_core::hit_check::requested(&args) {
+            Ok(false) => {}
+            Ok(true) => {
+                let backend = if crate::wayland::is_wayland() {
+                    "Wayland"
+                } else {
+                    "X11"
+                };
+                return cua_driver_core::hit_check::unsupported(backend);
+            }
+            Err(refusal) => return refusal,
+        }
         let cursor_id = resolve_cursor_key(&args);
         let modifiers: Vec<String> = args.str_array("modifier");
 

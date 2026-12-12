@@ -6460,6 +6460,7 @@ dependencies = [
  "security-framework 3.7.0",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "time",
  "tiny-skia",

@@ -16,7 +16,7 @@ use cua_driver_testkit::e2e::{
 use cua_driver_testkit::sentinel::ForegroundSentinel;
 use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_MINIMIZE};
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, ShowWindow, SW_MINIMIZE};
 
 #[path = "support/native_windows.rs"]
 mod native_windows;
@@ -53,7 +53,7 @@ fn minimized_window_is_listed_and_bring_to_front_restores_it() {
         let pid = app.id();
         driver.reaper().push(app);
 
-        let (window_id, _) = wait_for_window(pid);
+        let window_id = wait_for_electron_window(pid);
         let hwnd = HWND(window_id as *mut _);
         unsafe {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -188,18 +188,20 @@ fn launch_app_minimized_preserves_foreground() {
     });
 }
 
-fn wait_for_window(pid: u32) -> (u64, String) {
+fn wait_for_electron_window(pid: u32) -> u64 {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some((_, window_id, title)) = native_windows()
-            .into_iter()
-            .find(|(window_pid, _, _)| *window_pid == pid)
-        {
-            return (window_id, title);
+        // The same process can create a titled IME helper before its browser window.
+        if let Some((_, window_id, _)) = native_windows().into_iter().find(|(owner, id, title)| {
+            *owner == pid
+                && title.starts_with("CuaTestHarness Electron")
+                && unsafe { IsWindowVisible(HWND(*id as *mut _)) }.as_bool()
+        }) {
+            return window_id;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for pid {pid} to create a window"
+            "timed out waiting for the visible Electron harness window for pid {pid}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }

@@ -151,6 +151,10 @@ pub struct CreateRequest {
     /// shared file, so its checkpoints take milliseconds and forks of them
     /// share its pages. Other kinds ignore it.
     pub forkable: bool,
+    /// A local gVisor container keeps its files across a stop and a start
+    /// (`Some(true)`, the default) or may lose them (`Some(false)`: it starts
+    /// warm and can take memory checkpoints). Other kinds ignore it.
+    pub keep_files: Option<bool>,
 }
 
 impl std::fmt::Debug for CreateRequest {
@@ -190,6 +194,7 @@ impl std::fmt::Debug for CreateRequest {
             .field("spacesd", &self.spacesd)
             .field("profile", &self.profile)
             .field("forkable", &self.forkable)
+            .field("keep_files", &self.keep_files)
             .finish()
     }
 }
@@ -2021,6 +2026,7 @@ pub(crate) fn options_from(
     o.headless = req.headless;
     o.spacesd = req.spacesd;
     o.forkable = req.forkable;
+    o.keep_files = req.keep_files;
     o.kind = kind;
     o.runtime = runtime;
     o.apply_profile(profile, cpus_given, memory_given);

@@ -148,7 +148,16 @@ impl SdkAdapter {
     }
 
     pub fn tools_list(&self) -> Value {
-        self.tools_list.clone()
+        let mut list = self.tools_list.clone();
+        if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
+            if let Some(tool) = tools
+                .iter_mut()
+                .find(|tool| tool["name"] == "get_window_state")
+            {
+                cua_driver_core::tool_schema::refresh_window_timeout(&mut tool["inputSchema"]);
+            }
+        }
+        list
     }
 
     pub fn history(&self) -> Option<Arc<cua_driver_core::history::HistoryManager>> {
@@ -165,7 +174,7 @@ impl SdkAdapter {
     }
 
     pub fn describe(&self, name: &str) -> Option<Value> {
-        self.tools_list
+        self.tools_list()
             .get("tools")?
             .as_array()?
             .iter()
@@ -181,7 +190,7 @@ impl SdkAdapter {
 
     /// Legacy daemon inventory shape consumed by released socket clients.
     pub fn daemon_tools_list(&self) -> Value {
-        daemon_tools_list_from(&self.tools_list)
+        daemon_tools_list_from(&self.tools_list())
     }
 
     pub async fn invoke_raw(&self, name: &str, arguments: Value) -> Result<Value, String> {

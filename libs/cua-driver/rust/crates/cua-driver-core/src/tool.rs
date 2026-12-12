@@ -516,7 +516,28 @@ pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> R
     normalize_key_args(tool_name, args);
     normalize_menu_args(tool_name, args);
     normalize_scroll_args(tool_name, args)?;
+    validate_window_state_args(tool_name, args)?;
     normalize_set_config_args(tool_name, args)
+}
+
+/// Backends clamp the legacy `max_dimension` cap to 1, so a 0 the schema
+/// forbids would return a 1x1 capture (#8010). Zero is native resolution only
+/// for `max_image_dimension`.
+fn validate_window_state_args(tool_name: &str, args: &Value) -> Result<(), String> {
+    if tool_name != "get_window_state" {
+        return Ok(());
+    }
+    match args.get("max_dimension") {
+        None | Some(Value::Null) => Ok(()),
+        Some(value)
+            if value
+                .as_u64()
+                .is_some_and(|cap| (1..=u64::from(u32::MAX)).contains(&cap)) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err("max_dimension must be an integer between 1 and 4294967295".into()),
+    }
 }
 
 /// `{key, value}` is unadvertised; rewrite it before the closed schema rejects `key`.
@@ -857,6 +878,9 @@ fn normalize_zoom_args(tool_name: &str, args: &mut Value) {
 
 pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
     let mut schema = schema.clone();
+    if tool_name == "get_window_state" {
+        crate::tool_schema::refresh_window_timeout(&mut schema);
+    }
     let closed = schema["additionalProperties"] == false;
     let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
         return schema;
@@ -2697,35 +2721,40 @@ impl ToolRegistry {
         });
         let pending_turn = should_record
             .then(|| {
-                // Use the same trusted identities the recording owner was minted from.
-                let caller = crate::recording::RecordingCaller {
-                    session: identity.lifecycle(),
-                    transport: identity.transport(),
-                };
-                if private_consent_turn {
-                    self.recording.begin_private_turn(
-                        resolved_name,
-                        &recording_args,
-                        start_ms,
-                        caller,
-                    )
-                } else {
-                    // A capture-bound click whose capture is already unknown,
-                    // expired, or superseded is refused by every platform
-                    // adapter before dispatch. Do not walk the application for
-                    // evidence of an action that cannot happen.
-                    let predicted_refusal =
-                        matches!(resolved_name, "click" | "double_click" | "right_click")
-                            .then(|| self.capture_service.predict_action_refusal(&args))
-                            .flatten();
-                    self.recording.begin_turn_with_refusal_hint(
-                        resolved_name,
-                        &recording_args,
-                        start_ms,
-                        caller,
-                        predicted_refusal,
-                    )
-                }
+                // Beginning a turn captures the target's accessibility state:
+                // a bounded walk that waits on a worker thread and may retry
+                // after a sleep, so it must not hold an async worker.
+                crate::blocking::run_blocking_section(|| {
+                    // Use the same trusted identities the recording owner was minted from.
+                    let caller = crate::recording::RecordingCaller {
+                        session: identity.lifecycle(),
+                        transport: identity.transport(),
+                    };
+                    if private_consent_turn {
+                        self.recording.begin_private_turn(
+                            resolved_name,
+                            &recording_args,
+                            start_ms,
+                            caller,
+                        )
+                    } else {
+                        // A capture-bound click whose capture is already unknown,
+                        // expired, or superseded is refused by every platform
+                        // adapter before dispatch. Do not walk the application for
+                        // evidence of an action that cannot happen.
+                        let predicted_refusal =
+                            matches!(resolved_name, "click" | "double_click" | "right_click")
+                                .then(|| self.capture_service.predict_action_refusal(&args))
+                                .flatten();
+                        self.recording.begin_turn_with_refusal_hint(
+                            resolved_name,
+                            &recording_args,
+                            start_ms,
+                            caller,
+                            predicted_refusal,
+                        )
+                    }
+                })
             })
             .flatten();
 
@@ -2880,12 +2909,16 @@ impl ToolRegistry {
         // stream stays the actual user-action sequence (not the meta
         // start/stop frames).
         if let Some(pending_turn) = pending_turn {
-            self.recording.finish_turn_with_outcome(
-                pending_turn,
-                recording_result_text.as_deref().unwrap_or(""),
-                result.action_record.as_ref(),
-                result.is_error == Some(true),
-            );
+            // The after-state capture walks the target's accessibility tree
+            // with the same waits as the before-state capture.
+            crate::blocking::run_blocking_section(|| {
+                self.recording.finish_turn_with_outcome(
+                    pending_turn,
+                    recording_result_text.as_deref().unwrap_or(""),
+                    result.action_record.as_ref(),
+                    result.is_error == Some(true),
+                );
+            });
         }
 
         if renamed_tool(original_name).is_some() {
@@ -8548,7 +8581,7 @@ fn transport_closed_refusal() -> ToolResult {
 /// `cua-driver call` then names. The session has not ended, so the
 /// `session_ended` recovery (`start_session` with the same label) would be
 /// refused too.
-fn session_owned_by_other_transport_refusal(
+pub(crate) fn session_owned_by_other_transport_refusal(
     public_label: Option<&str>,
     holder: crate::session::SessionTransport,
 ) -> ToolResult {

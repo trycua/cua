@@ -410,13 +410,61 @@ pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
     .windows
 }
 
+/// `kCGModalPanelWindowLevel`: the layer of an app's alerts, open and save
+/// panels and other app-modal dialogs.
+const MODAL_PANEL_LAYER: i32 = 8;
+
+/// Smallest edge, in points, of a layer-8 window that counts as a modal panel.
+/// The system keeps invisible helpers on that layer too (UserNotificationCenter
+/// holds an untitled 4×4 pt window at alpha 0 that WindowServer reports on
+/// screen and frontmost); a real alert or open/save panel is far larger.
+const MIN_MODAL_PANEL_EDGE_PT: f64 = 40.0;
+
 /// Which CGWindow layers an enumeration admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayerFilter {
-    /// Normal application windows only — what `list_windows` reports.
+    /// Normal application windows only.
     ZeroOnly,
+    /// Normal windows and modal panels — what `list_windows` reports without
+    /// a pid. A modal panel holds its app's key focus, so a caller that
+    /// cannot see it cannot answer it. A layer-8 window counts only when it
+    /// is visible (alpha above 0) and panel-sized; titles are not required,
+    /// since alerts are often untitled.
+    ZeroAndModalPanels,
     /// Every layer, accessory windows included.
     AnyLayer,
+}
+
+impl LayerFilter {
+    fn admits(self, window: &WindowDescription) -> bool {
+        match self {
+            LayerFilter::ZeroOnly => window.layer == 0,
+            LayerFilter::ZeroAndModalPanels => {
+                window.layer == 0
+                    || (window.layer == MODAL_PANEL_LAYER
+                        && window.alpha > 0.0
+                        && window.bounds.width >= MIN_MODAL_PANEL_EDGE_PT
+                        && window.bounds.height >= MIN_MODAL_PANEL_EDGE_PT)
+            }
+            LayerFilter::AnyLayer => true,
+        }
+    }
+}
+
+/// The windows `list_windows` reports without a pid: normal windows and
+/// modal panels, with the Space snapshot.
+pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> WindowEnumeration {
+    let on_screen = if on_screen_only {
+        kCGWindowListOptionOnScreenOnly
+    } else {
+        0
+    };
+    enumerate_windows(
+        on_screen | kCGWindowListExcludeDesktopElements,
+        LayerFilter::ZeroAndModalPanels,
+        None,
+        true,
+    )
 }
 
 /// One window as WindowServer describes it, before Space membership and
@@ -581,6 +629,9 @@ fn enumerate_windows(
         let Some(description) = parse_description(*item) else {
             continue;
         };
+        if !layers.admits(&description) {
+            continue;
+        }
         let WindowDescription {
             window_id,
             pid,
@@ -592,10 +643,6 @@ fn enumerate_windows(
             ..
         } = description;
 
-        // Only include layer-0 windows, unless the caller asked for every layer.
-        if layer != 0 && layers == LayerFilter::ZeroOnly {
-            continue;
-        }
         if pid_filter.is_some_and(|wanted| wanted != pid) {
             continue;
         }
@@ -877,6 +924,40 @@ pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
     }
 }
 
+unsafe extern "C" {
+    fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
+}
+
+/// Chrome can own the frame while AppKit's Open and Save Panel Service
+/// draws the field and receives its keys. Match the focused frame only.
+pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
+    panel_key_recipient_in(&on_screen_windows_any_layer(), pid, window, |candidate| {
+        if unsafe { responsibility_get_pid_responsible_for_pid(candidate) } != pid {
+            return false;
+        }
+        executable_for_pid(candidate).is_some_and(|path| {
+            path.starts_with("/System/Library/")
+                && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
+        })
+    })
+}
+
+fn panel_key_recipient_in(
+    windows: &[WindowInfo],
+    pid: i32,
+    window: u32,
+    is_panel_for_app: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    let host = windows
+        .iter()
+        .find(|w| w.window_id == window && w.pid == pid)?;
+    let mut matches = windows.iter().filter(|w| {
+        w.pid != pid && w.layer == host.layer && w.bounds == host.bounds && is_panel_for_app(w.pid)
+    });
+    let recipient = matches.next()?.pid;
+    matches.all(|w| w.pid == recipient).then_some(recipient)
+}
+
 /// Select the best window_id for a pid.
 pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
     let mut pid_windows = enumerate_windows(
@@ -956,6 +1037,63 @@ fn poll_until_no_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_list_admits_modal_panels_and_no_other_accessory_layer() {
+        let window =
+            |layer: i32, alpha: f64, width: f64, height: f64, title: &str| WindowDescription {
+                window_id: 1,
+                pid: 1,
+                app_name: "App".into(),
+                title: title.into(),
+                bounds: WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height,
+                },
+                layer,
+                is_on_screen: true,
+                alpha,
+            };
+        let panel = |layer| window(layer, 1.0, 420.0, 180.0, "");
+        // Floating panels, the Dock, the menu bar, status items, pop-up menus.
+        for accessory in [-1, 3, 20, 24, 25, 101] {
+            assert!(!LayerFilter::ZeroAndModalPanels.admits(&panel(accessory)));
+        }
+        assert!(LayerFilter::ZeroAndModalPanels.admits(&panel(0)));
+        // An untitled alert is still a modal panel.
+        assert!(LayerFilter::ZeroAndModalPanels.admits(&panel(MODAL_PANEL_LAYER)));
+        // UserNotificationCenter's invisible helper: layer 8, alpha 0, 4×4, untitled.
+        let helper = window(MODAL_PANEL_LAYER, 0.0, 4.0, 4.0, "");
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&helper));
+        // Each condition alone excludes a layer-8 window.
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
+            MODAL_PANEL_LAYER,
+            0.0,
+            420.0,
+            180.0,
+            ""
+        )));
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
+            MODAL_PANEL_LAYER,
+            1.0,
+            4.0,
+            180.0,
+            ""
+        )));
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
+            MODAL_PANEL_LAYER,
+            1.0,
+            420.0,
+            4.0,
+            ""
+        )));
+        // Normal windows are not size- or alpha-filtered here.
+        assert!(LayerFilter::ZeroAndModalPanels.admits(&window(0, 0.0, 4.0, 4.0, "")));
+        assert!(!LayerFilter::ZeroOnly.admits(&panel(MODAL_PANEL_LAYER)));
+        assert!(LayerFilter::AnyLayer.admits(&panel(101)));
+    }
 
     /// Every per-window lookup must agree with the enumeration it replaced,
     /// for every window in the live session (desktop elements included).
@@ -1533,5 +1671,36 @@ mod tests {
             WindowOwner::SamePid
         );
         assert_eq!(resolve_window_owner_in(&[], 900, 42), WindowOwner::Unknown);
+    }
+
+    #[test]
+    fn panel_keys_require_a_unique_service_over_the_addressed_frame() {
+        let mut frame = window(20684, 800, "Google Chrome");
+        frame.bounds.x = -1200.;
+        frame.layer = MODAL_PANEL_LAYER;
+        let mut service = frame.clone();
+        service.window_id = 20685;
+        service.pid = 900;
+        let mut windows = vec![window(11, 800, "Google Chrome"), frame, service];
+        let recipient =
+            |rows: &[WindowInfo], id| panel_key_recipient_in(rows, 800, id, |pid| pid == 900);
+        assert_eq!(recipient(&windows, 20684), Some(900));
+        assert_eq!(recipient(&windows, 11), None);
+        assert_eq!(recipient(&windows, 20685), None);
+        assert_eq!(
+            panel_key_recipient_in(&windows, 800, 20684, |_| false),
+            None
+        );
+        windows[2].bounds.x += 1.;
+        assert_eq!(recipient(&windows, 20684), None);
+        windows[2].bounds.x -= 1.;
+        windows[2].layer = 0;
+        assert_eq!(recipient(&windows, 20684), None);
+        windows[2].layer = MODAL_PANEL_LAYER;
+        let mut other = windows[2].clone();
+        other.pid = 901;
+        other.window_id = 20686;
+        windows.push(other);
+        assert_eq!(panel_key_recipient_in(&windows, 800, 20684, |_| true), None);
     }
 }

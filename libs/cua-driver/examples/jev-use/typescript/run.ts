@@ -145,9 +145,10 @@ export class Driver {
       const escalation = data?.escalation as Record<string, unknown> | undefined;
       // A present canonical target wins; never turn an invalid/session target
       // into a legacy foreground hint.
-      const target = escalation && Object.prototype.hasOwnProperty.call(escalation, 'target')
-        ? escalation.target
-        : escalation?.recommended;
+      const target =
+        escalation && Object.prototype.hasOwnProperty.call(escalation, 'target')
+          ? escalation.target
+          : escalation?.recommended;
       const recommended = typeof target === 'string' && target ? target : undefined;
       const message = failed
         ? `${name} failed: ${JSON.stringify(result.content)}`

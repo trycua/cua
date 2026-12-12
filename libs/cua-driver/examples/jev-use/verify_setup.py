@@ -9,19 +9,17 @@ import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.request import urlopen
 from unittest.mock import patch
+from urllib.request import urlopen
 
 import fixture_server
-
 from fixture_server import FixtureServer
-
 
 BASE = Path(__file__).resolve().parent
 
 
-VISUAL_STATUSES = ('ok', 'not_installed', 'error', 'unavailable')
-SUBMIT_IDS = ('submit-form', 'submit-form-foreground')
+VISUAL_STATUSES = ("ok", "not_installed", "error", "unavailable")
+SUBMIT_IDS = ("submit-form", "submit-form-foreground")
 
 
 # Fixture-only fault injection: the initial Submit is unique, but the first
@@ -61,25 +59,28 @@ def acted_path(events: list[dict]) -> dict:
     ``submit_tool`` is ``browser_click`` for the DOM page-structure path, ``click``
     for the capture-bound visual path, or ``None`` when nothing submitted.
     """
-    steps = [event for event in events if event.get('event') == 'step']
+    steps = [event for event in events if event.get("event") == "step"]
     submits = [
-        event for event in steps
-        if event.get('candidate') in SUBMIT_IDS and not event.get('action_error')
+        event
+        for event in steps
+        if event.get("candidate") in SUBMIT_IDS and not event.get("action_error")
     ]
     statuses = [
-        event['visual']['status'] if isinstance(event.get('visual'), dict) else None
+        event["visual"]["status"] if isinstance(event.get("visual"), dict) else None
         for event in events
-        if event.get('event') == 'step' or 'visual' in event
+        if event.get("event") == "step" or "visual" in event
     ]
-    tool = submits[-1].get('tool') if submits else None
-    path = {'browser_click': 'page_structure', 'click': 'visual'}.get(tool) if tool else None
+    tool = submits[-1].get("tool") if submits else None
+    path = {"browser_click": "page_structure", "click": "visual"}.get(tool) if tool else None
     return {
-        'submit_tool': tool,
-        'acted_path': path,
-        'submit_delivery_mode': submits[-1].get('delivery_mode') if submits else None,
-        'visual_statuses': statuses,
-        'decision_routes': [event.get('decision_route') for event in steps],
-        'escalations': [event['escalation'] for event in steps if isinstance(event.get('escalation'), dict)],
+        "submit_tool": tool,
+        "acted_path": path,
+        "submit_delivery_mode": submits[-1].get("delivery_mode") if submits else None,
+        "visual_statuses": statuses,
+        "decision_routes": [event.get("decision_route") for event in steps],
+        "escalations": [
+            event["escalation"] for event in steps if isinstance(event.get("escalation"), dict)
+        ],
     }
 
 
@@ -101,43 +102,41 @@ def verify(
     page-structure Submit exists, so the correct result is a logged fallback
     that never submits and never claims success.
     """
-    expect_fallback = visual_fixture and expect_visual_status not in (None, 'ok')
+    expect_fallback = visual_fixture and expect_visual_status not in (None, "ok")
     completed = subprocess.run(command, cwd=BASE, check=False, timeout=180)
     events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
     path = acted_path(events)
     if expect_visual_status is not None:
         # Steps that skipped the parse because the page structure already offered
         # an action are not visual attempts; at least one attempt must exist.
-        attempted = [status for status in path['visual_statuses'] if status != 'skipped']
+        attempted = [status for status in path["visual_statuses"] if status != "skipped"]
         if not attempted or any(status != expect_visual_status for status in attempted):
             raise RuntimeError(
-                f'Runner did not log visual status {expect_visual_status!r} on every step: '
-                f'{path["visual_statuses"]}'
+                f"Runner did not log visual status {expect_visual_status!r} on every step: "
+                f"{path['visual_statuses']}"
             )
-    with urlopen(url + 'state', timeout=2) as response:
+    with urlopen(url + "state", timeout=2) as response:
         observed = json.load(response)
     if expect_fallback:
-        if path['submit_tool'] is not None:
-            raise RuntimeError('Runner submitted without a usable visual observation')
-        if observed != {'submitted': None}:
-            raise RuntimeError('Independent fixture state shows an unexpected submission')
+        if path["submit_tool"] is not None:
+            raise RuntimeError("Runner submitted without a usable visual observation")
+        if observed != {"submitted": None}:
+            raise RuntimeError("Independent fixture state shows an unexpected submission")
         final = events[-1] if events else {}
-        if final.get('event') != 'outcome' or final.get('outcome') == 'verified':
-            raise RuntimeError('Runner did not report a non-verified fallback outcome')
-        return {'outcome': final['outcome'], 'token': token, 'observed': observed, **path}
+        if final.get("event") != "outcome" or final.get("outcome") == "verified":
+            raise RuntimeError("Runner did not report a non-verified fallback outcome")
+        return {"outcome": final["outcome"], "token": token, "observed": observed, **path}
     if completed.returncode != 0:
         raise subprocess.CalledProcessError(completed.returncode, command)
     expected = {"event": "outcome", "outcome": "verified"}
     if not events or events[-1] != expected:
         raise RuntimeError("Runner did not report the expected verified outcome")
     if observed != {"submitted": token}:
-        raise RuntimeError(
-            "Independent fixture state does not match the expected token"
-        )
+        raise RuntimeError("Independent fixture state does not match the expected token")
     if require_visual and path["acted_path"] != "visual":
         raise RuntimeError(
             "Visual path was required but the runner submitted with "
-            f'{path["submit_tool"] or "no action"}; visual statuses: {path["visual_statuses"]}'
+            f"{path['submit_tool'] or 'no action'}; visual statuses: {path['visual_statuses']}"
         )
     if require_guarded_completion and path["decision_routes"] != [
         "provider",
@@ -145,7 +144,7 @@ def verify(
     ]:
         raise RuntimeError(
             "Guarded completion was required but the exact provider→guarded route did not run: "
-            f'{path["decision_routes"]}'
+            f"{path['decision_routes']}"
         )
     steps = [event for event in events if event.get("event") == "step"]
     if require_guarded_completion:
@@ -188,59 +187,79 @@ def verify(
             raise RuntimeError(
                 "Runner did not log the required guard decline and provider fallback"
             )
-    if (
-        require_guarded_completion or require_guarded_decline
-    ) and token in log.read_text():
+    if (require_guarded_completion or require_guarded_decline) and token in log.read_text():
         raise RuntimeError("Runner logged the required field value")
     return {"outcome": "verified", "token": token, "observed": observed, **path}
 
 
 def require_key() -> None:
-    if os.environ.get('TYPESAFE_API_KEY', '').strip():
+    if os.environ.get("TYPESAFE_API_KEY", "").strip():
         return
     if not sys.stdin.isatty():
-        raise SystemExit('Human prerequisite: provision TYPESAFE_API_KEY before an unattended live run')
-    key = getpass.getpass('TypeSafe API key: ').strip()
+        raise SystemExit(
+            "Human prerequisite: provision TYPESAFE_API_KEY before an unattended live run"
+        )
+    key = getpass.getpass("TypeSafe API key: ").strip()
     if not key:
-        raise SystemExit('No key supplied')
-    os.environ['TYPESAFE_API_KEY'] = key
+        raise SystemExit("No key supplied")
+    os.environ["TYPESAFE_API_KEY"] = key
 
 
 def runner_command(language: str, provider: str) -> list[str]:
-    if language == 'python':
-        return [sys.executable, 'python/run.py', '--provider', provider]
-    return ['node', '--import', 'tsx', 'typescript/run.ts', '--provider', provider]
+    if language == "python":
+        return [sys.executable, "python/run.py", "--provider", provider]
+    return ["node", "--import", "tsx", "typescript/run.ts", "--provider", provider]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description='Verify Jev setup with an owned, automatically cleaned-up fixture.')
-    parser.add_argument('--live', action='store_true', help='also verify live Jev; requires a TypeSafe key')
-    parser.add_argument('--typescript', action='store_true', help='also verify the installed TypeScript agent')
-    parser.add_argument(
-        '--guarded-completion',
-        action='store_true',
-        help='require the opt-in provider→guarded-completion route on the default fixture',
+    parser = argparse.ArgumentParser(
+        description="Verify Jev setup with an owned, automatically cleaned-up fixture."
     )
     parser.add_argument(
-        '--guarded-completion-decline',
-        action='store_true',
-        help='invalidate Submit uniqueness after typing; require logged provider fallback and fixture success',
+        "--live", action="store_true", help="also verify live Jev; requires a TypeSafe key"
     )
-    parser.add_argument('--port', type=int, default=0, help='fixture port; defaults to an unused loopback port')
-    parser.add_argument('--max-steps', type=int, default=4, help='maximum decisions per runner')
-    parser.add_argument('--output-dir', type=Path, required=True, help='new directory for evidence; existing paths are refused')
-    parser.add_argument('--visual-fixture', action='store_true',
-                        help='serve a Submit control with no DOM button ref so only the capture-bound visual click can submit')
-    parser.add_argument('--require-visual-path', action='store_true',
-                        help='fail unless every runner submitted through the capture-bound visual click')
-    parser.add_argument('--expect-visual-status', choices=VISUAL_STATUSES,
-                        help='fail unless every step that attempted a visual observation logs this status; '
-                             'with --visual-fixture and a non-ok status, '
-                             'require a logged fallback that never submits')
+    parser.add_argument(
+        "--typescript", action="store_true", help="also verify the installed TypeScript agent"
+    )
+    parser.add_argument(
+        "--guarded-completion",
+        action="store_true",
+        help="require the opt-in provider→guarded-completion route on the default fixture",
+    )
+    parser.add_argument(
+        "--guarded-completion-decline",
+        action="store_true",
+        help="invalidate Submit uniqueness after typing; require logged provider fallback and fixture success",
+    )
+    parser.add_argument(
+        "--port", type=int, default=0, help="fixture port; defaults to an unused loopback port"
+    )
+    parser.add_argument("--max-steps", type=int, default=4, help="maximum decisions per runner")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="new directory for evidence; existing paths are refused",
+    )
+    parser.add_argument(
+        "--visual-fixture",
+        action="store_true",
+        help="serve a Submit control with no DOM button ref so only the capture-bound visual click can submit",
+    )
+    parser.add_argument(
+        "--require-visual-path",
+        action="store_true",
+        help="fail unless every runner submitted through the capture-bound visual click",
+    )
+    parser.add_argument(
+        "--expect-visual-status",
+        choices=VISUAL_STATUSES,
+        help="fail unless every step that attempted a visual observation logs this status; "
+        "with --visual-fixture and a non-ok status, "
+        "require a logged fallback that never submits",
+    )
     args = parser.parse_args()
-    if args.guarded_completion_decline and (
-        not args.guarded_completion or args.visual_fixture
-    ):
+    if args.guarded_completion_decline and (not args.guarded_completion or args.visual_fixture):
         parser.error(
             "--guarded-completion-decline requires --guarded-completion on the default fixture"
         )
@@ -269,19 +288,26 @@ def main() -> None:
         ) as url:
             print(json.dumps({"event": "fixture_ready", "url": url}), flush=True)
             summary["fixture_url"] = url
-            for language in (
-                ["python", "typescript"] if args.typescript else ["python"]
-            ):
-                for provider in (["mock", "live"] if args.live else ["mock"]):
+            for language in ["python", "typescript"] if args.typescript else ["python"]:
+                for provider in ["mock", "live"] if args.live else ["mock"]:
                     token = f"jev-guide-{provider}"
                     log = output / f"{language}-{provider}.jsonl"
                     command = runner_command(language, provider)
-                    command += ['--fixture-url', url, '--token', token, '--max-steps', str(args.max_steps), '--log', str(log)]
+                    command += [
+                        "--fixture-url",
+                        url,
+                        "--token",
+                        token,
+                        "--max-steps",
+                        str(args.max_steps),
+                        "--log",
+                        str(log),
+                    ]
                     if args.guarded_completion:
-                        command.append('--guarded-completion')
+                        command.append("--guarded-completion")
                     result = {
-                        'language': language,
-                        'provider': provider,
+                        "language": language,
+                        "provider": provider,
                         **verify(
                             command,
                             url,
@@ -315,5 +341,5 @@ def main() -> None:
     )
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

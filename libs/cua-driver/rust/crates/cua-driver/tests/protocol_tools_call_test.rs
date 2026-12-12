@@ -281,7 +281,8 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
         serde_json::json!({
             "max_elements": 250,
             "max_depth": 25,
-            "saved": {"max_elements": null, "max_depth": null},
+            "timeout_ms": 1000,
+            "saved": {"max_elements": null, "max_depth": null, "timeout_ms": null},
         })
     );
 
@@ -316,9 +317,24 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
         serde_json::json!({
             "get_window_state.max_elements": 1500,
             "get_window_state.max_depth": 12,
+            "get_window_state.timeout_ms": 8500,
         }),
     );
     assert_ne!(set["isError"], true, "{set}");
+    let listed_timeout = |d: &mut RawDriver| {
+        d.send(&serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}));
+        let list = d.recv();
+        let tool = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "get_window_state")
+            .unwrap();
+        tool["inputSchema"]["properties"]["timeout_ms"].clone()
+    };
+    let timeout = listed_timeout(&mut d);
+    assert_eq!(timeout["default"], 8500);
+    assert!(timeout["description"].as_str().unwrap().contains("8500"));
     drop(d);
 
     let Some(mut d) = spawn() else {
@@ -332,7 +348,8 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
         serde_json::json!({
             "max_elements": 1500,
             "max_depth": 12,
-            "saved": {"max_elements": 1500, "max_depth": 12},
+            "timeout_ms": 8500,
+            "saved": {"max_elements": 1500, "max_depth": 12, "timeout_ms": 8500},
         })
     );
 
@@ -343,8 +360,10 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
         serde_json::json!({
             "get_window_state.max_elements": 0,
             "get_window_state.max_depth": "default",
+            "get_window_state.timeout_ms": 0,
         }),
     );
+    assert_eq!(listed_timeout(&mut d)["default"], 1000);
     let cleared = call(&mut d, 4, "get_config", serde_json::json!({}));
     assert_eq!(
         cleared["structuredContent"]["get_window_state"],

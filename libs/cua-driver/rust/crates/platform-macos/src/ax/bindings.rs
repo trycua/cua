@@ -164,6 +164,12 @@ struct CGSizeValue {
     height: f64,
 }
 
+#[repr(C)]
+struct CFRangeValue {
+    location: isize,
+    length: isize,
+}
+
 // ── Helper functions ──────────────────────────────────────────────────────────
 
 use core_foundation::{array::CFArray, base::TCFType, string::CFString as CFStr};
@@ -474,6 +480,17 @@ pub unsafe fn element_screen_center(element: AXUIElementRef) -> Option<(f64, f64
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
+    element_screen_frame(element).filter(|[_, _, w, h]| *w >= 1.0 && *h >= 1.0)
+}
+
+/// Like [`element_screen_rect`] but keeps an empty frame. Chromium reports
+/// an element scrolled out of its container as a zero-height (or 1 pt)
+/// sliver clamped to the container's edge; reveal scrolling needs those.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub unsafe fn element_screen_frame(element: AXUIElementRef) -> Option<[f64; 4]> {
     // AXPosition → CGPoint
     let pos_attr = CFStr::new("AXPosition");
     let mut pos_ref: CFTypeRef = std::ptr::null();
@@ -516,7 +533,7 @@ pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
         &mut sz as *mut _ as *mut std::ffi::c_void,
     );
     CFRelease(sz_ref);
-    if !ok2 || sz.w < 1.0 || sz.h < 1.0 {
+    if !ok2 || !sz.w.is_finite() || !sz.h.is_finite() || sz.w < 0.0 || sz.h < 0.0 {
         return None;
     }
 
@@ -584,8 +601,17 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindo
 ///
 /// When `pid` is this process, the raise runs on the AppKit main queue.
 pub fn raise_focused_window_of_pid(pid: i32) -> bool {
+    raise_focused_window_of_pid_if(pid, || true)
+}
+
+/// [`raise_focused_window_of_pid`], raising only if `proceed` still holds
+/// once the window is found, right before `AXRaise`.
+pub fn raise_focused_window_of_pid_if(
+    pid: i32,
+    proceed: impl Fn() -> bool + Send + 'static,
+) -> bool {
     super::main_thread::run_ax_mutation(pid, OWN_WINDOW_RAISE_TIMEOUT, move || {
-        raise_focused_window_of_pid_here(pid)
+        raise_focused_window_of_pid_here(pid, &proceed)
     })
     .unwrap_or(false)
 }
@@ -594,7 +620,7 @@ pub fn raise_focused_window_of_pid(pid: i32) -> bool {
 /// windows; a stalled main thread must not hang the calling worker.
 const OWN_WINDOW_RAISE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn raise_focused_window_of_pid_here(pid: i32) -> bool {
+fn raise_focused_window_of_pid_here(pid: i32, proceed: &dyn Fn() -> bool) -> bool {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -609,7 +635,7 @@ fn raise_focused_window_of_pid_here(pid: i32) -> bool {
             return false;
         };
         AXUIElementSetMessagingTimeout(window, 0.25);
-        let raised = perform_action(window, "AXRaise") == kAXErrorSuccess;
+        let raised = proceed() && perform_action(window, "AXRaise") == kAXErrorSuccess;
         CFRelease(window as CFTypeRef);
         raised
     }
@@ -929,6 +955,32 @@ pub unsafe fn set_size_attr(
     let value = AXValueCreate(
         kAXValueCGSizeType,
         &size as *const CGSizeValue as *const c_void,
+    );
+    if value.is_null() {
+        return kAXErrorFailure;
+    }
+    let result =
+        AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value as CFTypeRef);
+    CFRelease(value as CFTypeRef);
+    result
+}
+
+/// Set an AX CFRange attribute such as `AXSelectedTextRange`.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub unsafe fn set_range_attr(
+    element: AXUIElementRef,
+    attr_name: &str,
+    location: isize,
+    length: isize,
+) -> AXError {
+    let attr = CFStr::new(attr_name);
+    let range = CFRangeValue { location, length };
+    let value = AXValueCreate(
+        kAXValueCFRangeType,
+        &range as *const CFRangeValue as *const c_void,
     );
     if value.is_null() {
         return kAXErrorFailure;

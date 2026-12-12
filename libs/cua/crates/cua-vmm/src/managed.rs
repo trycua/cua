@@ -579,7 +579,7 @@ fn profile_base(arch: &str, cpus: u32, memory_gib: u32) -> String {
          kubernetes:\n  enabled: false\n\
          forceDiskImage: true\n\
          docker:\n  default-runtime: runsc\n  runtimes:\n    runsc:\n      path: /usr/local/bin/runsc\n      \
-         runtimeArgs:\n        - --allow-suid\n    \
+         runtimeArgs:\n        - --allow-suid\n        - --overlay2=none\n        - --host-uds=create\n    \
          cua-runsc:\n      path: /usr/local/lib/cua/cua-runsc\n      runtimeArgs:\n        - --allow-suid\n"
     )
 }
@@ -2430,6 +2430,13 @@ mod tests {
             y.contains("      runtimeArgs:\n        - --allow-suid\n"),
             "{y}"
         );
+        // A container Space's files survive stop and start: its root is on the
+        // engine's disk (the wrapper above keeps gVisor's overlay, which its
+        // memory checkpoints store).
+        assert!(y.contains(
+            "    runsc:\n      path: /usr/local/bin/runsc\n      runtimeArgs:\n        - --allow-suid\n        \
+             - --overlay2=none\n        - --host-uds=create\n    cua-runsc:"
+        ), "{y}");
         assert!(y.contains("vmType: vz"));
         assert!(y.contains("autoActivate: false"));
         assert!(y.contains("forceDiskImage: true"));

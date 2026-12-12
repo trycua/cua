@@ -426,6 +426,17 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     post_text_messages(h, text, inter_char_ms)
 }
 
+/// Post `text` to an already admitted native control, without retargeting to
+/// a focused descendant. When no window in the session is active the target
+/// thread has no focused HWND, so the frame route drops element-addressed
+/// text; the control's own HWND still receives it (#6104).
+pub fn post_type_text_to_hwnd_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> Result<()> {
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        anyhow::bail!(msg);
+    }
+    post_text_messages(HWND(hwnd as *mut _), text, inter_char_ms)
+}
+
 fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
     let units = text_units(text);
     let batched = type_pacing::is_batched(inter_char_ms);

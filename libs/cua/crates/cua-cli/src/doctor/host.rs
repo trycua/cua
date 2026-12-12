@@ -245,6 +245,17 @@ pub async fn host_checks(cua: &Arc<Cua>, runtime_type: Option<&str>, arch: &str)
             wants_gvisor,
         ));
     }
+    if gvisor && vmm["container"]["gvisor_keeps_files"].as_bool() == Some(false) {
+        checks.push(with_severity(
+            Check::new(
+                "host.gvisor_files",
+                Status::Warn,
+                "runsc is registered without --overlay2=none: a stopped container Space starts with an empty root filesystem (its files, /tmp and ~ are gone)",
+            )
+            .fix("`sudo runsc install -- --allow-suid --overlay2=none --host-uds=create && sudo systemctl restart docker` (Colima: add those `runtimeArgs` under docker.runtimes.runsc and `colima restart`); keep files you need on a Cua Volume meanwhile"),
+            wants_gvisor,
+        ));
+    }
     let qemu_arch = if arch == "arm64" { "aarch64" } else { "x86_64" };
     let accel = vmm["host"]["accel"][qemu_arch]
         .as_str()

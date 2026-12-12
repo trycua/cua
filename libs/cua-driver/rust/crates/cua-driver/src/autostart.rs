@@ -316,7 +316,7 @@ mod platform {
     /// $domain selector below picks USERDOMAIN when it's a real
     /// (non-WORKGROUP, non-COMPUTERNAME) domain and falls back to
     /// COMPUTERNAME otherwise, covering both shapes.
-    const REGISTER_PS: &str = r#"
+    pub(super) const REGISTER_PS: &str = r#"
 $ErrorActionPreference = 'Stop'
 if ($env:USERDOMAIN -and $env:USERDOMAIN -ne 'WORKGROUP' -and $env:USERDOMAIN -ne $env:COMPUTERNAME) {
     $domain = $env:USERDOMAIN
@@ -668,6 +668,18 @@ pub fn run_autostart_cmd(subcommand: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn autostart_action_uses_headless_conhost() {
+        // A powershell.exe -WindowStyle Hidden wrapper flashes a console
+        // window at logon (#3983); the daemon must run under a
+        // headless conhost instead.
+        let ps = platform::REGISTER_PS;
+        assert!(ps.contains(r#"-Execute "$env:SystemRoot\System32\conhost.exe""#));
+        assert!(ps.contains(r#"-Argument "--headless `"$env:CUA_DRIVER_AS_EXE`" serve""#));
+        assert!(!ps.contains("-Execute 'powershell.exe'"));
+    }
 
     #[test]
     fn windows_task_path_strips_short_extended_drive_prefix() {

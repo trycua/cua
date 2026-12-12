@@ -1151,6 +1151,42 @@ pub fn recovery_for(
         let rule = RULES.iter().find(|rule| rule.codes.contains(&code))?;
         return Some((rule.build)(&ctx));
     }
+    // A launch can succeed before its first window appears. Read the returned
+    // process rather than retrying launch_app and creating another instance.
+    if tool == "launch_app" {
+        let launch = structured.get("launch_state");
+        let running = launch
+            .and_then(|state| state.get("process_running"))
+            .or_else(|| structured.get("running"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let pending = launch
+            .and_then(|state| state.get("window_ready"))
+            .and_then(Value::as_bool)
+            != Some(true);
+        if running
+            && pending
+            && structured
+                .get("windows")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            if let Some(pid) = structured
+                .get("pid")
+                .and_then(Value::as_i64)
+                .filter(|pid| *pid > 0)
+            {
+                let mut arguments = Map::new();
+                arguments.insert("pid".into(), json!(pid));
+                if let Some(session) = &seed.session {
+                    arguments.insert("session".into(), json!(session));
+                }
+                return Some(RecoveryHint::new(
+                    "The process is running but no window was ready yet. Call list_windows for its pid; if still empty, wait briefly and read again instead of launching another instance.",
+                ).call(Some(NextCall { tool: "list_windows", arguments })));
+            }
+        }
+    }
     match effect {
         Some(effect @ ("unverifiable" | "suspected_noop")) => effect_hint(&ctx, effect),
         _ => None,
@@ -1159,7 +1195,16 @@ pub fn recovery_for(
 
 /// The hint for an error with no structured payload, recognised from its
 /// message. Only unmistakable cases: everything else stays as it is.
-fn hint_for_plain_error(message: &str) -> Option<RecoveryHint> {
+fn hint_for_plain_error(tool: &str, message: &str) -> Option<RecoveryHint> {
+    if tool == "launch_app"
+        && matches!(message,
+            crate::launch_guard::REMOTE_DEBUGGING_LAUNCH_REFUSAL
+            | "cdp_debugging_port moved to browser_prepare so DevTools is never enabled on an unproven user profile")
+    {
+        return Some(RecoveryHint::new(
+            "Use browser_prepare: strategy.kind=existing_profile needs the approved browser pid and window_id; a new browser needs profile.mode=isolated_new and allow_launch=true. Obtain the required user approval before either route.",
+        ));
+    }
     let lowered = message.to_ascii_lowercase();
     if lowered.starts_with("missing required parameter") || lowered.contains(": missing required") {
         return Some(RecoveryHint::new(
@@ -1186,7 +1231,7 @@ pub fn annotate(tool: &str, seed: &Seed, result: &mut ToolResult) {
         Some(Value::Object(structured)) => recovery_for(tool, seed, is_error, structured),
         Some(_) => None,
         None if is_error => {
-            let hint = first_text(result).and_then(hint_for_plain_error);
+            let hint = first_text(result).and_then(|message| hint_for_plain_error(tool, message));
             if hint.is_some() {
                 // A plain error gains a code so the hint has a payload to ride on.
                 result.structured_content = Some(json!({ "code": "invalid_arguments" }));
@@ -1216,7 +1261,7 @@ pub fn annotate(tool: &str, seed: &Seed, result: &mut ToolResult) {
         .get("hint")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if let (true, Some(hint)) = (refused, hint) {
+    if let (true, Some(hint)) = (refused || tool == "launch_app", hint) {
         append_next_line(result, &hint);
     }
 }

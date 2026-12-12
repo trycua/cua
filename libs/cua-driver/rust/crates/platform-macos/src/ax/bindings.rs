@@ -1348,6 +1348,9 @@ pub unsafe fn copy_ax_windows_including_or_error(
 ) -> (Vec<AXUIElementRef>, Option<AXError>) {
     let (mut windows, error) = match copy_ax_windows_or_error(app) {
         Ok(windows) => (windows, None),
+        // Accessibility is off for this process: every other AX read fails
+        // the same way, so don't spend the deadline proving it again.
+        Err(error) if error == kAXErrorAPIDisabled => return (Vec::new(), Some(error)),
         Err(error) => (Vec::new(), Some(error)),
     };
     let listed = windows
@@ -1365,6 +1368,166 @@ pub unsafe fn copy_ax_windows_including_or_error(
         || copy_ax_window_by_remote_token(pid, window_id, deadline),
     ));
     (windows, error)
+}
+
+/// Every `AXWindow` of `pid`'s application: `AXWindows` ∪ `AXChildren` ∪
+/// `AXFocusedWindow` ∪ `AXMainWindow` ∪ the focused element's `AXWindow`,
+/// deduplicated by CGWindowID. When `requested` is given and none of those
+/// sources holds it, the remote-token probe looks for it if it is off-Space
+/// (see [`should_probe_off_space_window`]).
+///
+/// Unlike [`copy_ax_windows_including`], which adds only the requested
+/// window, this keeps every unlisted sibling too, so a caller that counts or
+/// searches windows sees the same top-level set the snapshot walks: an app
+/// may leave several on-screen windows out of `AXWindows` (LibreOffice
+/// reuses one document frame that way). A source other than `AXWindows`
+/// contributes only an element whose role is `AXWindow` and whose
+/// `_AXUIElementGetWindow` resolves. Those reads share one deadline, so an
+/// app that stops answering cannot hold the lookup past it. Returns retained
+/// elements the caller must release; every rejected or duplicate element is
+/// released here. The flag is false when the set may be missing a window:
+/// `AXWindows` or `AXChildren` failed or timed out, or the deadline cut a
+/// read short. A caller counting siblings must treat that as unproven.
+///
+/// # Safety
+///
+/// `app` must be the valid application element of `pid`, and the caller must
+/// release every returned element.
+pub unsafe fn copy_ax_window_union(
+    app: AXUIElementRef,
+    pid: i32,
+    requested: Option<u32>,
+) -> (Vec<AXUIElementRef>, bool) {
+    let complete = std::cell::Cell::new(true);
+    let listed = match copy_ax_windows_or_error(app) {
+        Ok(windows) => windows,
+        // Accessibility is off for this process: every other read fails too.
+        Err(error) if error == kAXErrorAPIDisabled => return (Vec::new(), false),
+        Err(_) => {
+            complete.set(false);
+            Vec::new()
+        }
+    };
+    let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+    // A fresh application element, so capping its messaging timeout to the
+    // deadline leaves the caller's element alone.
+    let reader = AXUIElementCreateApplication(pid);
+    let within_deadline = |element: AXUIElementRef| {
+        let within = cap_messaging_timeout(element, deadline, None);
+        if !within {
+            complete.set(false);
+        }
+        within
+    };
+    if reader.is_null() {
+        complete.set(false);
+    }
+    let read_app = |attribute: &str| {
+        if !reader.is_null() && within_deadline(reader) {
+            copy_element_attr(reader, attribute)
+        } else {
+            None
+        }
+    };
+    let children = || {
+        if reader.is_null() || !within_deadline(reader) {
+            return Vec::new();
+        }
+        match copy_children_checked(reader) {
+            Ok(children) => children,
+            // No children is an answer; a timeout is not.
+            Err(error) => {
+                if error == kAXErrorCannotComplete {
+                    complete.set(false);
+                }
+                Vec::new()
+            }
+        }
+    };
+    let focused_element_window = || {
+        let element = read_app("AXFocusedUIElement")?;
+        let window = if within_deadline(element) {
+            copy_element_attr(element, "AXWindow")
+        } else {
+            None
+        };
+        CFRelease(element as CFTypeRef);
+        window
+    };
+    let exposed = std::iter::once_with(children)
+        .flatten()
+        .chain(std::iter::once_with(|| read_app("AXFocusedWindow")).flatten())
+        .chain(std::iter::once_with(|| read_app("AXMainWindow")).flatten())
+        .chain(std::iter::once_with(focused_element_window).flatten());
+    let exposed_window_id = |&element: &AXUIElementRef| {
+        let id = (within_deadline(element)
+            && copy_string_attr(element, "AXRole").as_deref() == Some("AXWindow")
+            && within_deadline(element))
+        .then(|| ax_get_window_id(element))
+        .flatten();
+        if id.is_some() {
+            // Callers read attributes and subtrees through the element; give
+            // it the system default timeout, as the remote-token probe does.
+            AXUIElementSetMessagingTimeout(element, 0.0);
+        }
+        id
+    };
+    let windows = union_ax_windows(
+        listed,
+        exposed,
+        |&window: &AXUIElementRef| ax_get_window_id(window),
+        exposed_window_id,
+        requested,
+        |window_id| {
+            if should_probe_off_space_window(false, || {
+                crate::windows::window_space_view_by_id(window_id)
+            }) {
+                copy_ax_window_by_remote_token(pid, window_id, deadline)
+            } else {
+                None
+            }
+        },
+        |window: AXUIElementRef| CFRelease(window as CFTypeRef),
+    );
+    if !reader.is_null() {
+        CFRelease(reader as CFTypeRef);
+    }
+    (windows, complete.get())
+}
+
+/// The window set of [`copy_ax_window_union`]: every `listed` element (an
+/// `AXWindows` entry) and every `exposed` element `exposed_window_id` maps,
+/// keeping the first element of each CGWindowID. An `exposed` element it does
+/// not map, and any later element of an id already kept, goes to `release`.
+/// `probe_off_space` runs only when `requested` is given and still missing;
+/// it decides itself whether the window qualifies for the costly probe.
+pub(crate) fn union_ax_windows<E>(
+    listed: Vec<E>,
+    exposed: impl Iterator<Item = E>,
+    listed_window_id: impl Fn(&E) -> Option<u32>,
+    exposed_window_id: impl Fn(&E) -> Option<u32>,
+    requested: Option<u32>,
+    probe_off_space: impl FnOnce(u32) -> Option<E>,
+    release: impl Fn(E),
+) -> Vec<E> {
+    let mut seen = std::collections::HashSet::new();
+    let mut windows = Vec::new();
+    for window in listed {
+        match listed_window_id(&window) {
+            Some(id) if !seen.insert(id) => release(window),
+            _ => windows.push(window),
+        }
+    }
+    for window in exposed {
+        match exposed_window_id(&window) {
+            Some(id) if seen.insert(id) => windows.push(window),
+            _ => release(window),
+        }
+    }
+    if let Some(requested) = requested.filter(|id| !seen.contains(id)) {
+        windows.extend(probe_off_space(requested));
+    }
+    windows
 }
 
 /// The requested window when `AXWindows` did not list it.
@@ -1496,6 +1659,107 @@ mod tests {
 
     use crate::windows::WindowSpaceView;
     use core_foundation::{boolean::CFBoolean, number::CFNumber};
+
+    /// A fake AX element: (AXRole, `_AXUIElementGetWindow`).
+    type Fake = (&'static str, Option<u32>);
+
+    fn union_of(
+        listed: Vec<Fake>,
+        exposed: Vec<Fake>,
+        requested: Option<u32>,
+        probe: Option<Fake>,
+    ) -> (Vec<Fake>, Vec<Fake>, bool) {
+        use std::cell::{Cell, RefCell};
+        let released = RefCell::new(Vec::new());
+        let probed = Cell::new(false);
+        let windows = union_ax_windows(
+            listed,
+            exposed.into_iter(),
+            |w: &Fake| w.1,
+            |w: &Fake| (w.0 == "AXWindow").then_some(w.1).flatten(),
+            requested,
+            |_| {
+                probed.set(true);
+                probe
+            },
+            |w| released.borrow_mut().push(w),
+        );
+        (windows, released.into_inner(), probed.get())
+    }
+
+    /// Every unlisted `AXWindow` the app exposes joins the set, not only the
+    /// requested one, and each CGWindowID appears once. Every element not
+    /// kept is released exactly once.
+    #[test]
+    fn the_union_keeps_every_unlisted_window_once_and_releases_the_rest() {
+        let (windows, released, probed) = union_of(
+            vec![
+                ("AXWindow", Some(3)),
+                ("AXWindow", None),
+                ("AXWindow", Some(3)),
+            ],
+            vec![
+                ("AXMenuBar", None),
+                ("AXWindow", Some(7)),
+                ("AXWindow", Some(3)),
+                ("AXGroup", Some(9)),
+                ("AXWindow", Some(8)),
+                ("AXWindow", None),
+                ("AXWindow", Some(8)),
+            ],
+            Some(7),
+            None,
+        );
+        assert_eq!(
+            windows,
+            [
+                ("AXWindow", Some(3)),
+                ("AXWindow", None),
+                ("AXWindow", Some(7)),
+                ("AXWindow", Some(8)),
+            ]
+        );
+        assert_eq!(
+            released,
+            [
+                ("AXWindow", Some(3)),
+                ("AXMenuBar", None),
+                ("AXWindow", Some(3)),
+                ("AXGroup", Some(9)),
+                ("AXWindow", None),
+                ("AXWindow", Some(8)),
+            ]
+        );
+        assert!(!probed, "a requested window already found is not probed");
+    }
+
+    /// The off-Space probe runs only for a requested window no source holds.
+    #[test]
+    fn the_union_probes_only_for_a_missing_requested_window() {
+        let (windows, _, probed) = union_of(
+            vec![("AXWindow", Some(3))],
+            vec![("AXWindow", Some(8))],
+            Some(7),
+            Some(("AXWindow", Some(7))),
+        );
+        assert!(probed);
+        assert_eq!(
+            windows,
+            [
+                ("AXWindow", Some(3)),
+                ("AXWindow", Some(8)),
+                ("AXWindow", Some(7))
+            ]
+        );
+        let (windows, _, probed) = union_of(
+            vec![("AXWindow", Some(3))],
+            vec![("AXWindow", Some(8))],
+            None,
+            None,
+        );
+        assert!(!probed, "no requested window, no probe");
+        assert_eq!(windows, [("AXWindow", Some(3)), ("AXWindow", Some(8))]);
+    }
 
     /// The lookup takes the first candidate that is the target, releases
     /// every other one it read, and reads no further.

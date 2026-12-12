@@ -400,26 +400,56 @@ impl NativeInputState {
         let effective_button = button
             .or(self.pressed_button)
             .unwrap_or(PointerButton::Left);
-        let (event_type, cg_button) =
-            if phase == PointerPhase::Move && button.is_none() && self.pressed_button.is_none() {
-                (CGEventType::MouseMoved, CGMouseButton::Left)
-            } else {
-                pointer_event_type(phase, effective_button)
-            };
-        let event = CGEvent::new_mouse_event(self.source.clone(), event_type, point, cg_button)
-            .map_err(|_| native("pointer event creation failed"))?;
-        event.set_flags(modifier_flags(modifiers));
+        let group = if phase == PointerPhase::Down {
+            self.click_group_id.wrapping_add(1).max(1)
+        } else {
+            self.click_group_id
+        };
+        if !self.is_foreground()
+            && effective_button == PointerButton::Left
+            && phase != PointerPhase::Move
+        {
+            if phase == PointerPhase::Down {
+                super::mouse::prepare_background_pixel_click(
+                    self.config.pid,
+                    self.config.window_id,
+                );
+            }
+            super::mouse::post_stream_left_button(
+                &self.source,
+                self.config.pid,
+                self.config.window_id,
+                group,
+                point,
+                window_local,
+                modifier_flags(modifiers),
+                phase == PointerPhase::Down,
+            )
+            .map_err(|error| native(&error.to_string()))?;
+        } else {
+            let (event_type, cg_button) =
+                if phase == PointerPhase::Move && button.is_none() && self.pressed_button.is_none()
+                {
+                    (CGEventType::MouseMoved, CGMouseButton::Left)
+                } else {
+                    pointer_event_type(phase, effective_button)
+                };
+            let event = CGEvent::new_mouse_event(self.source.clone(), event_type, point, cg_button)
+                .map_err(|_| native("pointer event creation failed"))?;
+            event.set_flags(modifier_flags(modifiers));
 
+            self.post_pointer(
+                &event,
+                window_local,
+                effective_button,
+                matches!(phase, PointerPhase::Down | PointerPhase::Up),
+                group,
+            );
+        }
         if phase == PointerPhase::Down {
             self.pressed_button = Some(effective_button);
-            self.click_group_id = self.click_group_id.wrapping_add(1).max(1);
+            self.click_group_id = group;
         }
-        self.post_pointer(
-            &event,
-            window_local,
-            effective_button,
-            matches!(phase, PointerPhase::Down | PointerPhase::Up),
-        );
         if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
             self.pressed_button = None;
         }
@@ -524,6 +554,7 @@ impl NativeInputState {
         window_local: (f64, f64),
         button: PointerButton,
         click: bool,
+        group: i64,
     ) {
         if self.is_foreground() {
             event.post(CGEventTapLocation::HID);
@@ -533,7 +564,7 @@ impl NativeInputState {
                 event,
                 Some(window_local),
                 Some(self.config.window_id),
-                Some(self.click_group_id),
+                Some(group),
                 i64::from(click),
                 pointer_button_number(button),
                 if click { 3 } else { 0 },

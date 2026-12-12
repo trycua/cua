@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.76.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.4...cua-driver-rs-v0.76.0) (2026-12-12)
+
+
+### Features
+
+* **cua-driver:** persist the default get_window_state walk timeout ([#9450](https://github.com/trycua/cua/issues/9450)) ([52d0fe5](https://github.com/trycua/cua/commit/52d0fe52d496a80fa77b2936ec0e89ff8672a1cc))
+
+
+### Bug Fixes
+
+* **cua-driver:** a background Save whose scripted save reached the app but did not confirm is indeterminate, not refused ([#8666](https://github.com/trycua/cua/issues/8666)) ([7517a6a](https://github.com/trycua/cua/commit/7517a6a16d992c6e9708e6a0cc0edcebed88e54d))
+* **cua-driver:** accept trusted local certificates and authorize new signing keys ([#9465](https://github.com/trycua/cua/issues/9465)) ([d44f355](https://github.com/trycua/cua/commit/d44f3550701f4dc04322dcee43ba3e53089396fc))
+* **cua-driver:** avoid reporting a locked PC during Windows UAC prompts ([#9459](https://github.com/trycua/cua/issues/9459)) ([111e0a4](https://github.com/trycua/cua/commit/111e0a4b70b2d4e511254357ae4083b8a768dc95))
+* **cua-driver:** clarify that call never starts a missing daemon ([#9460](https://github.com/trycua/cua/issues/9460)) ([e3ef1fb](https://github.com/trycua/cua/commit/e3ef1fb338992698b2275ad57a5e7f1b9f13129d))
+* **cua-driver:** clarify Windows per-user autostart elevation ([#9457](https://github.com/trycua/cua/issues/9457)) ([8631cb9](https://github.com/trycua/cua/commit/8631cb90b5bfe114b8d170f7f85dd74596723e4f))
+* **cua-driver:** confirm the Windows debugging prompt closes after Allow ([#9468](https://github.com/trycua/cua/issues/9468)) ([8b5ed63](https://github.com/trycua/cua/commit/8b5ed6392ee5dcd4f34d3584286eb4719ff154d4))
+* **cua-driver:** deliver macOS background clicks to Java AWT without the Chromium primer ([#9480](https://github.com/trycua/cua/issues/9480)) ([16a22f8](https://github.com/trycua/cua/commit/16a22f85dc48cd92d81c7c3b0c157bba938e422d))
+* **cua-driver:** keep refreshed display-awake assertions held ([#8586](https://github.com/trycua/cua/issues/8586)) ([0e7f2f3](https://github.com/trycua/cua/commit/0e7f2f38edd69671455d572a57f0ae181b8bc171))
+* **cua-driver:** keep the caret when typing into a macOS canvas with only window controls ([#9471](https://github.com/trycua/cua/issues/9471)) ([6cbc6fc](https://github.com/trycua/cua/commit/6cbc6fc3f235d57a46d7e1ab55bb7f4cfdc777ff))
+* **cua-driver:** mark cloaked and zero-area windows off-screen on Windows ([#9444](https://github.com/trycua/cua/issues/9444)) ([bf0862c](https://github.com/trycua/cua/commit/bf0862cbeba01ed2927540ce8151a67de8117288))
+* **cua-driver:** move Stage Manager strip windows with set_window_frame ([#9445](https://github.com/trycua/cua/issues/9445)) ([809780c](https://github.com/trycua/cua/commit/809780c2b584dc4cbb4fff284110de2b490f86f3))
+* **cua-driver:** preserve macOS LaunchAgent settings across updates ([#9470](https://github.com/trycua/cua/issues/9470)) ([9772ca5](https://github.com/trycua/cua/commit/9772ca59e30673813386aeea6f8ed5568f02d90e))
+* **cua-driver:** reconnect the stdio MCP proxy after daemon restarts ([#9472](https://github.com/trycua/cua/issues/9472)) ([2b59304](https://github.com/trycua/cua/commit/2b59304afb5c2b744b8c55ed31c1c154699b1f28))
+* **cua-driver:** refuse disabled macOS menu shortcuts in background apps ([#9449](https://github.com/trycua/cua/issues/9449)) ([13d7cd2](https://github.com/trycua/cua/commit/13d7cd259e6ef3bfb04ad83bb4ba2629f4859466))
+* **cua-driver:** report stale macOS window PIDs and refresh exited targets ([#9484](https://github.com/trycua/cua/issues/9484)) ([60db2ea](https://github.com/trycua/cua/commit/60db2ea4b4a4db4611f10bb6427e987233a26bb7))
+* **cua-driver:** report unanswered Linux menu actions as timeouts ([#9464](https://github.com/trycua/cua/issues/9464)) ([ad2a9b7](https://github.com/trycua/cua/commit/ad2a9b73bb07b506a689bb765dbad50e97b76ab1))
+* **cua-driver:** resolve /usr/sbin/lsof directly on macOS ([#8676](https://github.com/trycua/cua/issues/8676)) ([cd18f6a](https://github.com/trycua/cua/commit/cd18f6afdc76f931b2a3caf264ffd176186adf71))
+* **cua-driver:** scope Windows pointer focus restoration to the target window ([#9479](https://github.com/trycua/cua/issues/9479)) ([ad6e75f](https://github.com/trycua/cua/commit/ad6e75fc9fb2f69517f89455d23a7db15af8eea9))
+* **cua-driver:** stop browser click readback when the page changes ([#9467](https://github.com/trycua/cua/issues/9467)) ([9076b1a](https://github.com/trycua/cua/commit/9076b1a911c3178d0c290615971a7761134829f1))
+
 ## [0.75.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.3...cua-driver-rs-v0.75.4) (2026-12-11)
 
 

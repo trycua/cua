@@ -27,6 +27,41 @@ export const KEYCHAIN_NONINTERACTIVE_ENV = "CUA_KEYCHAIN_NONINTERACTIVE";
 /** `CUA_DAEMON_KEEP` (cua-daemon's `identity::KEEP_ENV`): other apps' daemon executables this app replaced once. */
 export const DAEMON_KEEP_ENV = "CUA_DAEMON_KEEP";
 
+const APPIMAGE_STRIP_VARS = ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] as const;
+const APPIMAGE_PATH_VARS = ["LD_LIBRARY_PATH", "PATH", "XDG_DATA_DIRS", "GSETTINGS_SCHEMA_DIR"] as const;
+
+/**
+ * Environment for a `cua` child that may spawn the long-lived daemon.
+ * On a Linux AppImage, strips the ephemeral FUSE mount (`APPDIR`, `APPIMAGE`,
+ * `ARGV0`, `OWD` and mount-scoped segments in loader/path vars) so the detached
+ * daemon neither retains mount paths nor crashes if the mount changes.
+ */
+export function daemonEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {
+    ...env,
+    CUA_DAEMON_STARTED_BY: "app",
+    // The daemon never waits on a keychain prompt nobody may see; the app asks itself.
+    [KEYCHAIN_NONINTERACTIVE_ENV]: "1",
+  };
+  if (platform !== "linux" || !env.APPDIR) return out;
+  const appDir = env.APPDIR.replace(/\/+$/, "");
+  if (appDir) {
+    const insideMount = (entry: string) => {
+      const normalized = entry.replace(/\/+$/, "");
+      return normalized === appDir || normalized.startsWith(`${appDir}/`);
+    };
+    for (const key of APPIMAGE_PATH_VARS) {
+      const value = out[key];
+      if (value === undefined) continue;
+      const kept = value.split(":").filter((entry) => entry !== "" && !insideMount(entry));
+      if (kept.length === 0) delete out[key];
+      else out[key] = kept.join(":");
+    }
+  }
+  for (const key of APPIMAGE_STRIP_VARS) delete out[key];
+  return out;
+}
+
 /** The cua home the daemon uses (`CUA_HOME`, else `~/.cua`, or `~/.cua/envs/staging` for `CUA_ENV=staging`, as cua-home resolves it). */
 export function cuaHome(env: NodeJS.ProcessEnv = process.env): string {
   if (env.CUA_HOME) return env.CUA_HOME;
@@ -265,12 +300,7 @@ export class DaemonSupervisor {
   private run(args: string[], timeoutMs: number): Promise<string | null> {
     return new Promise((resolve) => {
       const child = spawn(this.cua, args, {
-        env: {
-          ...this.env,
-          CUA_DAEMON_STARTED_BY: "app",
-          // The daemon never waits on a keychain prompt nobody may see; the app asks itself.
-          [KEYCHAIN_NONINTERACTIVE_ENV]: "1",
-        },
+        env: daemonEnv(this.env, this.platform),
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         // The daemon outlives this command, and this app.

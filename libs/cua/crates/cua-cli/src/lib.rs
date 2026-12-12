@@ -2578,6 +2578,55 @@ async fn env_targets(
     Ok(())
 }
 
+/// Marks every open descriptor >= 3 with `FD_CLOEXEC` in the child before
+/// `exec`, so a detached daemon never inherits caller FDs (e.g. Electron's
+/// open AppImage mount files). Uses `FD_CLOEXEC` instead of `close` so
+/// Rust's internal CLOEXEC exec-error pipe stays open until `exec`.
+#[cfg(unix)]
+fn mark_inherited_fds_cloexec() {
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // SAFETY: raw syscall with async-signal-safe semantics; returns 0 on
+        // success and falls back below on older kernels (Linux < 5.11).
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` and `fcntl` are async-signal-safe POSIX calls.
+    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0
+        && lim.rlim_cur != libc::RLIM_INFINITY
+        && lim.rlim_cur > 0
+    {
+        lim.rlim_cur.min(65_536) as libc::c_int
+    } else {
+        4096
+    };
+    for fd in 3..max_fd {
+        // SAFETY: probing and updating descriptor flags on valid range `3..max_fd`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+            // SAFETY: preserving existing descriptor flags while adding `FD_CLOEXEC`.
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 async fn daemon_start(
     cli: &Cli,
     foreground: bool,
@@ -2694,8 +2743,8 @@ async fn daemon_start(
         if let Some(d) = cua_daemon::Discovery::read(&discovery) {
             cua_daemon::remove_stale(&discovery, &d);
         }
-        let child = std::process::Command::new(exe)
-            .args(&args)
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(&args)
             // Who started it (`cua_daemon_started.mode`): the Spaces app
             // sets `app`; an autostart from the CLI is `background`.
             .env(
@@ -2704,9 +2753,23 @@ async fn daemon_start(
             )
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(util::internal)?;
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: `mark_inherited_fds_cloexec` uses only async-signal-safe
+            // syscalls (`close_range` / `getrlimit` / `fcntl`) without allocating
+            // and sets `FD_CLOEXEC` rather than closing FDs eagerly, preserving
+            // Rust's internal exec-error pipe while preventing the detached
+            // daemon from inheriting caller FDs (such as AppImage mount FDs).
+            unsafe {
+                cmd.pre_exec(|| {
+                    mark_inherited_fds_cloexec();
+                    Ok(())
+                });
+            }
+        }
+        let child = cmd.spawn().map_err(util::internal)?;
         // Clients wait for it rather than run a runtime of their own while
         // it starts (it writes the same marker itself).
         let _starting = cua_daemon::StartingMarker::write(child.id());

@@ -298,8 +298,19 @@ impl Error {
     }
 
     /// Encodes as a `tonic::Status` with a packed `DaemonErrorInfo`.
+    ///
+    /// The message travels three times (the status message and two copies in
+    /// its details), in headers a peer may refuse above 16 KiB: an engine's
+    /// several-KiB error (a failed container start names every mount) broke
+    /// the connection, which a client reported as "the daemon stopped". It is
+    /// cut at [`MAX_STATUS_MESSAGE`] characters here, and logged whole.
     pub fn to_status(&self) -> tonic::Status {
         use tonic::Code;
+        let full = self.message();
+        let message = cap_message(full);
+        if message.len() != full.len() {
+            tracing::warn!(chars = full.chars().count(), error = %full, "an error too long for a status was cut");
+        }
         let code = match self {
             Error::InvalidArgument(_) | Error::InvalidPlacement { .. } => Code::InvalidArgument,
             Error::NotFound(_) => Code::NotFound,
@@ -328,18 +339,18 @@ impl Error {
         }
         let info = DaemonErrorInfo {
             reason: self.reason() as i32,
-            message: self.message().to_string(),
+            message: message.clone(),
             metadata,
         };
         let rpc = cua_spacesd_client::error::RpcStatus {
             code: code as i32,
-            message: self.message().to_string(),
+            message: message.clone(),
             details: vec![pbjson_types::Any {
                 type_url: ERROR_INFO_TYPE_URL.into(),
                 value: info.encode_to_vec().into(),
             }],
         };
-        tonic::Status::with_details(code, self.message().to_string(), rpc.encode_to_vec().into())
+        tonic::Status::with_details(code, message, rpc.encode_to_vec().into())
     }
 
     /// Decodes a status produced by [`Error::to_status`]; statuses without
@@ -630,6 +641,23 @@ impl InstanceLock {
         let _ = std::fs::write(&pid_path, std::process::id().to_string());
         Ok(Self { _file: Some(file) })
     }
+}
+
+/// The longest error message a status carries, in characters.
+pub const MAX_STATUS_MESSAGE: usize = 2000;
+
+/// `message`, cut to [`MAX_STATUS_MESSAGE`] characters with what was dropped
+/// said, or as it is when short enough.
+fn cap_message(message: &str) -> String {
+    let n = message.chars().count();
+    if n <= MAX_STATUS_MESSAGE {
+        return message.to_string();
+    }
+    let head: String = message.chars().take(MAX_STATUS_MESSAGE).collect();
+    format!(
+        "{head}... ({} more characters; the daemon's log has the whole message)",
+        n - MAX_STATUS_MESSAGE
+    )
 }
 
 /// What every caller shows when no daemon listens: [`Error::DaemonNotRunning`].
@@ -955,6 +983,38 @@ pub fn random_token() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// An engine's failed-start error is several KiB (it names every mount),
+    /// and travels three times in a status: past what a peer takes in headers
+    /// the connection broke and the client said the daemon had stopped.
+    #[test]
+    fn a_long_error_is_cut_so_it_fits_in_a_status_and_a_short_one_is_not() {
+        let long = format!("OCI runtime start failed: {}", "mount ".repeat(4000));
+        let st = Error::Runtime(long.clone()).to_status();
+        let total = st.message().len() + st.details().len();
+        assert!(total < 8 * 1024, "{total} bytes");
+        assert!(
+            st.message().starts_with("OCI runtime start failed: mount"),
+            "{}",
+            st.message()
+        );
+        assert!(st.message().contains("more characters"), "{}", st.message());
+        // The decoded error still says what failed.
+        let back = Error::from_status(&st);
+        assert!(
+            back.message().starts_with("OCI runtime start failed"),
+            "{}",
+            back.message()
+        );
+        let short = Error::Runtime("disk full".into()).to_status();
+        assert_eq!(short.message(), "disk full");
+        assert_eq!(
+            cap_message("é".repeat(MAX_STATUS_MESSAGE).as_str())
+                .chars()
+                .count(),
+            MAX_STATUS_MESSAGE
+        );
+    }
+
     use super::*;
 
     #[cfg(unix)]

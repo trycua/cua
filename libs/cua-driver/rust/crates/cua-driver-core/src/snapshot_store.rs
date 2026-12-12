@@ -379,6 +379,28 @@ fn invalid_token_refusal<S>(token: &str, lane: &[&Snapshot<S>]) -> ToolResult {
     )
 }
 
+fn non_string_token_refusal<S>(value: &serde_json::Value, lane: &[&Snapshot<S>]) -> ToolResult {
+    let kind = match value {
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::Array(_) => "an array",
+        _ => "an object",
+    };
+    let example = lane.last().map_or_else(
+        || "s0000002a:11".to_owned(),
+        |snapshot| token_for(snapshot.id, 11),
+    );
+    refusal(
+        "invalid_element_token",
+        format!(
+            "element_token must be a string, not {kind} ({value}): pass it exactly as \
+             get_window_state returned it, e.g. \"{example}\" for row [11] of the read whose \
+             snapshot_id is {}.",
+            example.split(':').next().unwrap_or_default()
+        ),
+    )
+}
+
 fn out_of_range_refusal<S: SnapshotPayload>(snapshot: &Snapshot<S>, row: usize) -> ToolResult {
     let snapshot_id = format_snapshot_id(snapshot.id);
     let rows = match snapshot.payload.len() {
@@ -1009,11 +1031,9 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         pid: i32,
         args: &serde_json::Value,
     ) -> Result<ResolvedElement<S::Element>, ToolResult> {
-        let Some(token) = args
-            .get("element_token")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Ok(ResolvedElement::None);
+        let token_value = match args.get("element_token") {
+            None | Some(serde_json::Value::Null) => return Ok(ResolvedElement::None),
+            Some(value) => value,
         };
         let window_arg = args["window_id"].as_u64();
         let session = args.get("_session_id").and_then(serde_json::Value::as_str);
@@ -1022,6 +1042,12 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         let lane = match inner.session_lane(pid, session) {
             own if own.is_empty() => inner.lane(pid).iter().collect(),
             own => own,
+        };
+        // A token that is not a string (the row sent as the number `39`, an
+        // object) is refused, not read as "no token": an untargeted fallback
+        // would then act on whatever holds focus and report success.
+        let Some(token) = token_value.as_str() else {
+            return Err(non_string_token_refusal(token_value, &lane));
         };
         let (snapshot, element_index) = match parse_token(token) {
             // A full token names its snapshot by id, whichever session read it.
@@ -1411,6 +1437,43 @@ mod tests {
             token_refusal(&cache, 10, "garbage")["refusal"]["code"],
             "invalid_element_token"
         );
+    }
+
+    /// #9346: a row sent as the JSON number `39` (or any non-string) was read
+    /// as "no token", so `type_text` typed wherever focus was and reported
+    /// success. It is refused; only an absent or null token means "none".
+    #[test]
+    fn non_string_token_is_invalid_not_ignored() {
+        let cache = SnapshotStore::new();
+        let id = cache.publish(10, 1, Payload(vec![0, 1]));
+        for value in [
+            serde_json::json!(1),
+            serde_json::json!({ "element_token": token_for(id, 1) }),
+            serde_json::json!([token_for(id, 1)]),
+            serde_json::json!(true),
+        ] {
+            let refusal = cache
+                .resolve(10, &serde_json::json!({ "element_token": value }))
+                .unwrap_err()
+                .structured_content
+                .unwrap();
+            assert_eq!(
+                refusal["refusal"]["code"], "invalid_element_token",
+                "{value}"
+            );
+            let message = refusal["refusal"]["message"].as_str().unwrap();
+            assert!(message.contains("must be a string"), "{message}");
+            assert!(message.contains(&token_for(id, 11)), "{message}");
+        }
+        for absent in [
+            serde_json::json!({}),
+            serde_json::json!({ "element_token": null }),
+        ] {
+            assert!(matches!(
+                cache.resolve(10, &absent),
+                Ok(ResolvedElement::None)
+            ));
+        }
     }
 
     #[test]

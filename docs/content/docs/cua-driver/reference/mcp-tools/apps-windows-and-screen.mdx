@@ -184,6 +184,8 @@ Optional `creates_new_application_instance`: when true, forces a new app instanc
 
 Optional `additional_arguments`: extra argv strings appended after --args.
 
+Optional `chromium_background_flags` (default false): for a Chromium-based browser or Electron app, adds `--force-renderer-accessibility` and `--disable-backgrounding-occluded-windows` to the launch arguments so a window that opens off the current Space or occluded keeps painting and exposes its full web accessibility tree. Launch flags reach only a fresh process: when the app is already running, macOS hands the request to the running process and the flags are not applied. The response then reports `chromium_background_flags.applied: false` with `reason: "already_running"`; quit the app and launch it again, or use `browser_prepare` for a separate isolated profile.
+
 Returns the launched app's pid, bundle_id, name, and a `windows` array (same shape as `list_windows`) so callers can skip an extra round-trip before `get_window_state(pid, window_id)`. `launch_state` distinguishes whether the request was sent, the process is running, and a window is ready. When the focus-steal belt-and-braces demotion check ran (target pid ≠ prior frontmost), the response also includes `self_activation_suppressed: bool`; true if focus stayed with the prior frontmost, false if the launched app held focus despite the re-demote attempt.
 
 **macOS parameters**
@@ -192,6 +194,7 @@ Returns the launched app's pid, bundle_id, name, and a `windows` array (same sha
 | --- | --- | --- | --- |
 | <span id="launch_app--macos--additional_arguments"></span>`additional_arguments` | `string[]` |  | Extra arguments appended after --args when launching. |
 | <span id="launch_app--macos--bundle_id"></span>`bundle_id` | `string` |  | App bundle identifier, e.g. com.apple.calculator. Preferred over name. |
+| <span id="launch_app--macos--chromium_background_flags"></span>`chromium_background_flags` | `boolean` |  | When true, add --force-renderer-accessibility and --disable-backgrounding-occluded-windows for a Chromium-based browser or Electron app, so a background or off-Space window keeps painting and exposing its web accessibility tree. Applies only when the launch starts a fresh process; an already-running app keeps the flags it started with. Default false. |
 | <span id="launch_app--macos--creates_new_application_instance"></span>`creates_new_application_instance` | `boolean` |  | When true, force a new app instance even if already running (open -n). Use for concurrent multi-agent/multi-session work so each session gets an isolated instance + window instead of sharing one: on single-instance apps (e.g. Calculator) every caller otherwise gets the same window and the sessions clobber each other. |
 | <span id="launch_app--macos--name"></span>`name` | `string` |  | App display name, or absolute path to a .app bundle (e.g. launch_path from list_apps). Used only when bundle_id is absent. |
 | <span id="launch_app--macos--urls"></span>`urls` | `string[]` |  | Optional file paths or URLs to open with the app (e.g. a folder path for Finder). |

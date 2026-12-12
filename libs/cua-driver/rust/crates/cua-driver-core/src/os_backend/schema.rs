@@ -640,7 +640,10 @@ impl Operation {
                     Macos => "Target process ID. Required unless scope is \"desktop\" or element_token is supplied.",
                 })},
                 "direction": {"type": "string", "enum": ["up","down","left","right"], "description": "Scroll direction."},
-                "by": {"type": "string", "enum": ["line","page"], "description": "Scroll granularity. Default: line."},
+                "by": {"type": "string", "enum": ["line","page"], "description": (match platform {
+                    Linux => "Scroll granularity. Desktop coordinates on X11 support line only. Default: line.",
+                    Windows | Macos => "Scroll granularity. Default: line.",
+                })},
                 "amount": (match platform {
                     Linux => json!({"type": "integer", "minimum": 1, "maximum": 50, "description": "Number of scroll steps. Default: 3."}),
                     Windows => json!({"type": "integer", "minimum": 1, "maximum": 50, "description": "Number of scroll ticks. Default 3."}),

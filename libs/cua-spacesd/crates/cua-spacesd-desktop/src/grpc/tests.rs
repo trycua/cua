@@ -1836,3 +1836,134 @@ fn an_authenticated_caller_cannot_borrow_another_participant() {
         "alice"
     );
 }
+
+#[tokio::test]
+async fn clipboard_generation_tracks_a_guest_copy_before_the_first_read() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    for flavor in ["text", "image", "files"] {
+        let data = |value: &str| match flavor {
+            "text" => ClipboardData {
+                text: Some(value.into()),
+                ..Default::default()
+            },
+            "image" => ClipboardData {
+                image_png: Some(value.as_bytes().into()),
+                ..Default::default()
+            },
+            _ => ClipboardData {
+                files: vec![format!("/tmp/{value}")],
+                ..Default::default()
+            },
+        };
+        let a = data("A");
+        let set = computer
+            .set_clipboard(SetClipboardRequest {
+                content: Some(ClipboardContent {
+                    text: a.text,
+                    file_paths: a.files,
+                    image_png: a.image_png,
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        // Change the backend directly, before any GetClipboard has sampled A.
+        let b = data("B");
+        server.calls.lock().unwrap().clipboard = b.clone();
+        let first = computer
+            .get_clipboard(GetClipboardRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let second = computer
+            .get_clipboard(GetClipboardRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(first.generation > set.generation, "{flavor}");
+        assert_eq!(second.generation, first.generation, "{flavor}");
+        let content = first.content.unwrap();
+        assert_eq!(content.text, b.text);
+        assert_eq!(content.file_paths, b.files);
+        assert_eq!(content.image_png, b.image_png);
+    }
+}
+
+#[tokio::test]
+async fn clipboard_generation_is_stable_after_a_write_and_isolated_per_backend() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+
+    let first = server().await;
+    let second = server().await;
+    let mut one = ComputerServiceClient::new(first.channel.clone());
+    let mut two = ComputerServiceClient::new(second.channel.clone());
+    let set = one
+        .set_clipboard(SetClipboardRequest {
+            content: Some(ClipboardContent {
+                text: Some("A".into()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let read = one
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read.generation, set.generation);
+    second.calls.lock().unwrap().clipboard.text = Some("unrelated".into());
+    two.get_clipboard(GetClipboardRequest {}).await.unwrap();
+    let again = one
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(again.generation, set.generation);
+    assert_eq!(again.content.unwrap().text.as_deref(), Some("A"));
+}
+
+#[tokio::test]
+async fn clipboard_parallel_writes_keep_content_and_generation_together() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+
+    let server = server().await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let mut computer = ComputerServiceClient::new(server.channel.clone());
+        tasks.spawn(async move {
+            let text = format!("write-{i}");
+            let response = computer
+                .set_clipboard(SetClipboardRequest {
+                    content: Some(ClipboardContent {
+                        text: Some(text.clone()),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            (response.generation, text)
+        });
+    }
+    let mut writes = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        writes.push(result.unwrap());
+    }
+    writes.sort();
+    for pair in writes.windows(2) {
+        assert_eq!(pair[0].0 + 1, pair[1].0);
+    }
+    let last = writes.last().unwrap();
+    let response = ComputerServiceClient::new(server.channel.clone())
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.generation, last.0);
+    assert_eq!(response.content.unwrap().text.as_ref(), Some(&last.1));
+}

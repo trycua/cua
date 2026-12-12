@@ -28,7 +28,7 @@ use super::impl_::{
     resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
     screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
     synthetic_pointer_is_dropped, unavailable_chromium_background,
-    unavailable_wayland_focused_input_background, wayland_target_frame, window_local_to_screen,
+    unavailable_wayland_focused_input_background, window_local_to_screen,
     window_scope_unproven_refusal, with_pixel_points, x11_pixel_click_no_focus_steal, AimedPoint,
     CoordinateContext, PointerRoute, ToolState,
 };
@@ -1563,21 +1563,24 @@ impl Tool for ClickTool {
                             xid2,
                             crate::interaction::session_policy().click,
                             || {
-                                // The point was checked against `frame`: a
-                                // window moved or resized since may put
-                                // another surface under it. Rechecked right
-                                // before every dispatch.
-                                let aim = || -> anyhow::Result<AimedPoint> {
-                                    let (_, now) = wayland_target_frame(pid, xid2)?;
-                                    if now != frame {
-                                        anyhow::bail!(
-                                            "window {xid2} moved or resized before the \
-                                             element click; no pointer input was sent"
+                                let point = (
+                                    i32::try_from(i64::from(frame.0) + lx as i64)?,
+                                    i32::try_from(i64::from(frame.1) + ly as i64)?,
+                                );
+                                crate::wayland::click_focused_element(
+                                    point.into(),
+                                    count as u32,
+                                    button,
+                                    || {
+                                        let now =
+                                            live_wayland_element_local_coords(pid, &token, xid2)?;
+                                        anyhow::ensure!(
+                                            now == ((lx, ly), frame),
+                                            "window {xid2} or its element moved before the press"
                                         );
-                                    }
-                                    Ok((frame.0 + lx as i32, frame.1 + ly as i32).into())
-                                };
-                                crate::wayland::click_focused_aimed(aim, count as u32, button)
+                                        Ok(())
+                                    },
+                                )
                             },
                         )?;
                         return Ok(PointerRoute::Wayland);

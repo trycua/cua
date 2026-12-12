@@ -937,15 +937,14 @@ pub(crate) fn checked_element_local_coords(
     Ok((xid, lx, ly))
 }
 
+type WaylandFrame = (i32, i32, u32, u32);
+
 /// A native Wayland target's frame `(x, y, width, height)` and, on Sway, the
 /// origin element extents must be projected through. Sway would otherwise
 /// project through the pid's preferred window, which may be a sibling of the
 /// target, so it is read from one IPC snapshot of the target itself; without
 /// one, refuse rather than fall back. Blocking.
-pub(crate) fn wayland_target_frame(
-    pid: u32,
-    xid: u64,
-) -> anyhow::Result<(Option<(i32, i32)>, (i32, i32, u32, u32))> {
+fn wayland_target_frame(pid: u32, xid: u64) -> anyhow::Result<(Option<(i32, i32)>, WaylandFrame)> {
     if crate::wayland::inject_accessibility_offset(pid).is_none()
         && std::env::var_os("SWAYSOCK").is_some()
     {
@@ -975,7 +974,7 @@ pub(crate) fn live_wayland_element_local_coords(
     pid: u32,
     token: &crate::atspi::TokenElement,
     xid: u64,
-) -> anyhow::Result<((f64, f64), (i32, i32, u32, u32))> {
+) -> anyhow::Result<((f64, f64), WaylandFrame)> {
     let (origin, frame) = wayland_target_frame(pid, xid)?;
     let (wx, wy, ww, wh) = frame;
     let (bx, by, bw, bh) = crate::atspi::observed_token_bounds(pid, xid, token, origin)?;

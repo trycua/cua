@@ -2382,49 +2382,58 @@ pub fn click(window_id: u64, at: AimedPoint, count: u32, button: u8) -> anyhow::
 /// readiness wait, re-enter the exact foreground guard *after* readiness so
 /// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
 /// the actual libei dispatch.
-pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
-    click_focused_aimed(|| Ok(at), count, button)
-}
-
-/// [`click_focused`] with the point resolved by `aim` immediately before each
-/// dispatch, including after the libei portal readiness wait inside the
-/// renewed foreground guard, so a check `aim` makes on the target's geometry
-/// covers the point actually sent.
 #[cfg(feature = "portal-input")]
-pub fn click_focused_aimed(
-    aim: impl Fn() -> anyhow::Result<AimedPoint>,
-    count: u32,
-    button: u8,
-) -> anyhow::Result<()> {
-    let at = aim()?;
+pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
+    let (x, y) = at.point;
     with_libei_fallback(
         || click_vptr(None, at, count, button, None),
         || {
             libei_wait_pointer_ready()?;
-            let click = || {
-                let (x, y) = aim()?.point;
-                libei_click(x, y, count, button)
-            };
             if let Some((pid, window_id)) = current_foreground_target() {
                 return crate::interaction::with_target_foreground(
                     pid,
                     window_id,
                     crate::interaction::RestoreMode::RestorePrevious,
-                    click,
+                    || libei_click(x, y, count, button),
                 );
             }
-            click()
+            libei_click(x, y, count, button)
         },
     )
 }
 
 #[cfg(not(feature = "portal-input"))]
-pub fn click_focused_aimed(
-    aim: impl Fn() -> anyhow::Result<AimedPoint>,
+pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
+    click_vptr(None, at, count, button, None)
+}
+
+/// Element centres are literal layout pixels. Check the observed element
+/// again after session setup and immediately before every press.
+pub(crate) fn click_focused_element(
+    at: AimedPoint,
     count: u32,
     button: u8,
+    check: impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    click_vptr(None, aim()?, count, button, None)
+    let pointer = || click_vptr_checked(None, at, count, button, None, Some(&check));
+    #[cfg(not(feature = "portal-input"))]
+    return pointer();
+    #[cfg(feature = "portal-input")]
+    with_libei_fallback(pointer, || {
+        libei_wait_pointer_ready()?;
+        let (pid, window_id) = current_foreground_target()
+            .ok_or_else(|| anyhow::anyhow!("foreground_unavailable: missing element target"))?;
+        crate::interaction::with_target_foreground(
+            pid,
+            window_id,
+            crate::interaction::RestoreMode::RestorePrevious,
+            || {
+                check()?;
+                let (x, y) = at.point;
+                libei_click_point_checked(x, y, count, button, &check)
+            },
+        )
+    })
 }
 
 /// The niri pointer space now, read on an attested connection, or `None`
@@ -2563,11 +2572,33 @@ fn click_vptr(
     button: u8,
     desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
+    click_vptr_checked(window_id, at, count, button, desktop, None)
+}
+
+fn click_vptr_checked(
+    window_id: Option<u64>,
+    at: AimedPoint,
+    count: u32,
+    button: u8,
+    desktop: Option<&DesktopInputSpace>,
+    element_check: Option<&dyn Fn() -> anyhow::Result<()>>,
+) -> anyhow::Result<()> {
     let mut sess = open_vptr_session_in(window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
     crate::interaction::pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let (x, y) = at.point;
-    let centre = centres_origin_click(x, y, hyprland::is_session() || niri::is_session());
+    if let Some(check) = element_check {
+        anyhow::ensure!(
+            pointer_reaches(sess.origin_x, sess.origin_y, w, h, x, y),
+            "element centre ({x}, {y}) is outside the virtual pointer space"
+        );
+        check()?;
+    }
+    let centre = centres_origin_click(
+        x,
+        y,
+        element_check.is_some() || hyprland::is_session() || niri::is_session(),
+    );
     let (px, py) = if centre {
         (w / 2, h / 2)
     } else {
@@ -2592,7 +2623,12 @@ fn click_vptr(
             crate::interaction::pause(std::time::Duration::from_millis(15));
             Ok(())
         },
-        |_| niri_gate_holds(&mut gate),
+        |_| {
+            if let Some(check) = element_check {
+                check()?;
+            }
+            niri_gate_holds(&mut gate)
+        },
         |sess, _| {
             sess.press(btn)?;
             crate::interaction::pause(std::time::Duration::from_millis(20));
@@ -3770,14 +3806,30 @@ fn libei_click_with(
 /// `(0, 0)` is a real pixel of the screenshot, not "the output centre".
 #[cfg(feature = "portal-input")]
 fn libei_click_point(x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<()> {
+    libei_click_point_checked(x, y, count, button, &|| Ok(()))
+}
+
+#[cfg(feature = "portal-input")]
+fn libei_click_point_checked(
+    x: i32,
+    y: i32,
+    count: u32,
+    button: u8,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let btn = cua_button_to_libei(button);
     libei::move_absolute(x as f64, y as f64)?;
-    for i in 0..count.max(1) {
-        if i > 0 {
+    gated_events(
+        &mut (),
+        count,
+        ("click", "presses"),
+        |_| {
             crate::interaction::pause(std::time::Duration::from_millis(80));
-        }
-        libei::click(x as f64, y as f64, btn)?;
-    }
+            Ok(())
+        },
+        |_| check(),
+        |_, _| libei::click(x as f64, y as f64, btn),
+    )?;
     record_synth_cursor(x, y);
     Ok(())
 }
@@ -5551,6 +5603,30 @@ mod tests {
                 })
                 .collect();
             assert_eq!(buttons, vec![true, false]);
+        }
+
+        #[test]
+        fn element_click_stops_when_the_target_moves_between_presses() {
+            let checked = std::cell::Cell::new(false);
+            let (result, events) = record(|| {
+                libei_click_point_checked(0, 0, 2, 1, &|| {
+                    anyhow::ensure!(!checked.replace(true), "element moved");
+                    Ok(())
+                })
+            });
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "click stopped after 1 of 2 presses: element moved"
+            );
+            assert_eq!(events[0], motion(0.0, 0.0));
+            assert_eq!(events[1], motion(0.0, 0.0));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, Emitted::Button(_, true)))
+                    .count(),
+                1
+            );
         }
 
         #[test]

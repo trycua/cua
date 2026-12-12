@@ -160,6 +160,106 @@ where
     run_uia_single_flight(uia_single_flight(), stage, timeout, fallback, f)
 }
 
+/// How a deadline-bounded pattern action on a cached element ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PatternActionWait<T> {
+    /// The worker returned before the deadline.
+    Finished(T),
+    /// The provider call started and has not returned. A synchronous pattern
+    /// such as `Invoke` runs the app's handler before it returns, so a handler
+    /// that opens a modal dialog keeps the call open until the dialog closes.
+    Started,
+    /// The provider did not reach the call before the deadline, and the call
+    /// was cancelled, so nothing was sent.
+    NotStarted,
+}
+
+const PATTERN_ACTION_PENDING: u8 = 0;
+const PATTERN_ACTION_STARTED: u8 = 1;
+const PATTERN_ACTION_CANCELLED: u8 = 2;
+
+/// Passed to the worker of [`run_pattern_action_with_deadline`]. The worker
+/// calls [`PatternActionStart::begin`] right before the provider call and
+/// skips the call when it returns `false`.
+pub(crate) struct PatternActionStart(Arc<std::sync::atomic::AtomicU8>);
+
+impl PatternActionStart {
+    /// Claim the provider call. `false` once the caller's deadline has passed.
+    pub(crate) fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(
+                PATTERN_ACTION_PENDING,
+                PATTERN_ACTION_STARTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+/// Run a pattern action on its own COM (MTA) thread and wait at most `timeout`
+/// for it.
+///
+/// This stays outside the process-wide UIA gate: a handler blocked on a modal
+/// dialog can hold its thread for as long as the dialog stays open, and the
+/// gate would refuse every other UIA call for that whole time. The stranded
+/// thread ends when the provider call returns.
+pub(crate) fn run_pattern_action_with_deadline<T, F>(
+    stage: &'static str,
+    timeout: Duration,
+    f: F,
+) -> PatternActionWait<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&PatternActionStart) -> T + Send + 'static,
+{
+    let state = Arc::new(std::sync::atomic::AtomicU8::new(PATTERN_ACTION_PENDING));
+    let start = PatternActionStart(state.clone());
+    let (tx, rx) = mpsc::channel();
+    let spawn = thread::Builder::new()
+        .name(format!("cua-uia-{stage}"))
+        .spawn(crate::dpi::owned_thread(move || {
+            // `f` releases every interface it holds before it returns, so
+            // they all drop before CoUninitialize.
+            let _com = ComInit::new();
+            let _ = tx.send(f(&start));
+        }));
+    if let Err(e) = spawn {
+        tracing::warn!(target: "uia_windows_enum", "failed to spawn UIA {stage} thread: {e}");
+        return PatternActionWait::NotStarted;
+    }
+    if let Ok(result) = rx.recv_timeout(timeout) {
+        return PatternActionWait::Finished(result);
+    }
+    let cancelled = state
+        .compare_exchange(
+            PATTERN_ACTION_PENDING,
+            PATTERN_ACTION_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok();
+    if cancelled {
+        tracing::warn!(
+            target: "uia_windows_enum",
+            "UIA {stage} provider did not answer within {}ms; nothing was sent",
+            timeout.as_millis()
+        );
+        PatternActionWait::NotStarted
+    } else {
+        tracing::info!(
+            target: "uia_windows_enum",
+            "UIA {stage} has not returned after {}ms; its handler is still running",
+            timeout.as_millis()
+        );
+        PatternActionWait::Started
+    }
+}
+
+/// Deadline for one pattern action on a cached element. Matches the budget of
+/// the coordinate Invoke route.
+pub(crate) const PATTERN_ACTION_TIMEOUT: Duration = SUBTREE_OP_TIMEOUT;
+
 /// Run a focused-document probe for `target`. The error carries whether the
 /// probe it concerns is for `target`: always for a timeout, and for `Busy`
 /// only when the probe still holding the gate was admitted for that window.
@@ -963,6 +1063,53 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
+
+    #[test]
+    fn pattern_action_returns_while_its_handler_still_runs() {
+        let (release, wait) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let outcome = run_pattern_action_with_deadline(
+            "test modal handler",
+            Duration::from_secs(1),
+            move |start| {
+                assert!(start.begin());
+                let _ = wait.recv();
+            },
+        );
+        assert_eq!(outcome, PatternActionWait::Started);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn pattern_action_skips_a_call_its_provider_reached_too_late() {
+        let (release, wait) = mpsc::channel::<()>();
+        let (report, reported) = mpsc::channel::<bool>();
+        let outcome = run_pattern_action_with_deadline(
+            "test silent provider",
+            Duration::from_millis(50),
+            move |start| {
+                let _ = wait.recv();
+                let _ = report.send(start.begin());
+            },
+        );
+        assert_eq!(outcome, PatternActionWait::NotStarted);
+        release.send(()).unwrap();
+        assert_eq!(
+            reported.recv_timeout(Duration::from_secs(5)),
+            Ok(false),
+            "a cancelled action must not reach its provider call"
+        );
+    }
+
+    #[test]
+    fn pattern_action_reports_a_prompt_result() {
+        let outcome =
+            run_pattern_action_with_deadline("test prompt", Duration::from_secs(5), |start| {
+                start.begin()
+            });
+        assert_eq!(outcome, PatternActionWait::Finished(true));
+    }
 
     #[test]
     fn point_invoke_preserves_worker_outcomes() {

@@ -697,7 +697,13 @@ fn chromium_click_route_plan(
 ) -> Vec<ChromiumClickRouteStep> {
     let screen_target = (screen_x, screen_y);
     let local_target = (win_local_x, win_local_y);
-    let off_screen = (-1.0, -1.0);
+    let win_origin_x = screen_x - win_local_x;
+    let win_origin_y = screen_y - win_local_y;
+    let primer_screen = (
+        (win_origin_x - 1.0).min(-1.0),
+        (win_origin_y - 1.0).min(-1.0),
+    );
+    let primer_local = (-1.0, -1.0);
     let mut steps = vec![
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Move,
@@ -712,9 +718,9 @@ fn chromium_click_route_plan(
         },
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Down,
-            event_location: off_screen,
-            skylight_window_location: off_screen,
-            public_window_location: off_screen,
+            event_location: primer_screen,
+            skylight_window_location: primer_local,
+            public_window_location: primer_local,
             click_state: 1,
             phase: 1,
             button_number: 0,
@@ -723,9 +729,9 @@ fn chromium_click_route_plan(
         },
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Up,
-            event_location: off_screen,
-            skylight_window_location: off_screen,
-            public_window_location: off_screen,
+            event_location: primer_screen,
+            skylight_window_location: primer_local,
+            public_window_location: primer_local,
             click_state: 1,
             phase: 2,
             button_number: 0,
@@ -2312,6 +2318,27 @@ mod tests {
         assert_eq!(delivered.event_location, (564.0, 504.0));
         assert_eq!(delivered.skylight_window_location, capture_local);
         assert_eq!(delivered.public_window_location, capture_local);
+    }
+
+    #[test]
+    fn chromium_primer_stays_outside_negative_origin_multi_display_windows() {
+        // Left secondary display window at (-1492, 176), target local (527, 64) -> screen (-965, 240).
+        let left_plan = chromium_click_route_plan(-965.0, 240.0, 527.0, 64.0, 1);
+        assert_eq!(left_plan[1].event_location, (-1493.0, -1.0));
+        assert_eq!(left_plan[1].skylight_window_location, (-1.0, -1.0));
+        assert_eq!(left_plan[1].public_window_location, (-1.0, -1.0));
+        assert_eq!(left_plan[2].event_location, (-1493.0, -1.0));
+        assert_eq!(left_plan[2].skylight_window_location, (-1.0, -1.0));
+        assert_eq!(left_plan[2].public_window_location, (-1.0, -1.0));
+
+        // Left+top window at (-500, -100) spanning (-1, -1), target local (520, 120) -> screen (20, 20).
+        let span_plan = chromium_click_route_plan(20.0, 20.0, 520.0, 120.0, 1);
+        assert_eq!(span_plan[1].event_location, (-501.0, -101.0));
+        assert_eq!(span_plan[1].skylight_window_location, (-1.0, -1.0));
+        assert_eq!(span_plan[1].public_window_location, (-1.0, -1.0));
+        assert_eq!(span_plan[2].event_location, (-501.0, -101.0));
+        assert_eq!(span_plan[2].skylight_window_location, (-1.0, -1.0));
+        assert_eq!(span_plan[2].public_window_location, (-1.0, -1.0));
     }
 
     #[test]

@@ -134,6 +134,9 @@ impl Tool for PressKeyTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        if cua_driver_core::session_clipboard::Edit::from_args(&args).is_some() {
+            return cua_driver_core::session_clipboard::refusal("session_clipboard_unsupported");
+        }
         use crate::input::delivery::{DeliveryMode, EventKind};
         use cua_driver_core::tool_args::ArgsExt;
         if args.get("scope").and_then(Value::as_str) == Some("desktop")

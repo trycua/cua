@@ -359,6 +359,10 @@ pub enum EpisodeStatus {
     Ended(EpisodeId),
 }
 
+pub(crate) fn session_clipboard(id: &str) -> Option<Arc<crate::session_clipboard::SessionClipboard>> {
+    lifecycle().episodes.get(id)?.live().map(|live| live.clipboard.clone())
+}
+
 /// One session id's current episode.
 struct Episode {
     id: EpisodeId,
@@ -399,6 +403,7 @@ enum EpisodePhase {
 
 #[derive(Debug, Clone)]
 struct LiveEpisode {
+    clipboard: Arc<crate::session_clipboard::SessionClipboard>,
     public_label: Option<String>,
     implicit: bool,
     owner_transport: String,
@@ -678,6 +683,7 @@ impl Lifecycle {
                 Episode {
                     id,
                     phase: EpisodePhase::Live(LiveEpisode {
+                        clipboard: Arc::default(),
                         public_label: public_label.map(str::to_owned),
                         implicit,
                         owner_transport: owner_transport.to_owned(),

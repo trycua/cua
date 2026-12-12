@@ -21,6 +21,7 @@ mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
 mod press_key;
+mod session_clipboard;
 mod right_click;
 mod scroll;
 mod set_value;

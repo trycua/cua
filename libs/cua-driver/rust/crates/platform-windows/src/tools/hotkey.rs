@@ -65,6 +65,22 @@ pub struct HotkeyTool {
 }
 static HOTKEY_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+
+#[cfg(test)]
+#[tokio::test]
+async fn session_clipboard_refuses_before_native_key_delivery() {
+    let state = ToolState::new(None);
+    let hotkey = HotkeyTool { state: state.clone() };
+    let press = super::press_key::PressKeyTool { state };
+    for result in [
+        hotkey.invoke(json!({"keys":["session","c"]})).await,
+        press.invoke(json!({"key":"v","modifiers":["session"]})).await,
+    ] {
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.structured_content.unwrap()["code"], "session_clipboard_unsupported");
+    }
+}
+
 #[async_trait]
 impl Tool for HotkeyTool {
     fn def(&self) -> &ToolDef {
@@ -124,6 +140,9 @@ impl Tool for HotkeyTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        if cua_driver_core::session_clipboard::Edit::from_args(&args).is_some() {
+            return cua_driver_core::session_clipboard::refusal("session_clipboard_unsupported");
+        }
         use crate::input::delivery::{DeliveryMode, EventKind};
         use cua_driver_core::tool_args::ArgsExt;
         if args.get("scope").and_then(Value::as_str) == Some("desktop")

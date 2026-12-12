@@ -319,7 +319,7 @@ fn def() -> &'static ToolDef {
                 "modifiers": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "cmd, shift, option/alt, ctrl, fn."
+                    "description": "cmd, shift, option/alt, ctrl, fn. Use session alone with c/x/v for private background copy/cut/paste of plain text within one session. No system clipboard fallback."
                 },
                 "window_id": { "type": "integer", "description": "Target window; required for foreground. Does not raise by itself." },
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
@@ -345,6 +345,9 @@ impl Tool for PressKeyTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        if let Some(edit) = cua_driver_core::session_clipboard::Edit::from_args(&args) {
+            return super::session_clipboard::invoke(&self.state, &args, edit).await;
+        }
         use cua_driver_core::tool_args::ArgsExt;
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()

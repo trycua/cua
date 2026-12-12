@@ -75,6 +75,7 @@ pub mod capture_runtime;
 pub mod capture_scope;
 pub mod cdp;
 pub mod clipboard;
+pub mod session_clipboard;
 pub mod config_file;
 pub mod consent;
 pub mod cursor_events;

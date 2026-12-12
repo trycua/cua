@@ -690,22 +690,26 @@ fn finder_rename_result(
             } else {
                 FILE_NAME_NEEDS_RENAME
             };
-            let (outcome, effect) =
-                if matches!(refusal.code, "automation_timeout" | "rename_unconfirmed") {
-                    (
-                        "The rename may have reached Finder: read the item's name in a fresh \
-                     get_window_state before renaming again.",
-                        "indeterminate",
-                    )
-                } else {
-                    ("The file keeps its name; nothing else was sent.", "refused")
-                };
-            ToolResult::error(format!(
-                "set_value refused ({code}): renaming \"{old_name}\" through \
-             Finder did not complete ({}: {}). {outcome}",
-                refusal.code, refusal.reason
-            ))
-            .with_structured(serde_json::json!({
+            let (effect, message) = match refusal.code {
+                "automation_timeout" | "rename_unconfirmed" => (
+                    "indeterminate",
+                    format!(
+                        "set_value could not confirm the rename of \"{old_name}\" ({code}, {}: {}). \
+                         The rename may have reached Finder. Read the item's name in a fresh \
+                         get_window_state before renaming again.",
+                        refusal.code, refusal.reason
+                    ),
+                ),
+                _ => (
+                    "refused",
+                    format!(
+                        "set_value refused ({code}): renaming \"{old_name}\" through \
+                         Finder did not complete ({}: {}). The file keeps its name; nothing else was sent.",
+                        refusal.code, refusal.reason
+                    ),
+                ),
+            };
+            ToolResult::error(message).with_structured(serde_json::json!({
                 "code": code,
                 "effect": effect,
                 "path": "apple_events",

@@ -754,7 +754,7 @@ fn incomplete_result(outcome: &TypeTextOutcome, char_count: usize) -> ToolResult
     let delivered_chars = outcome.delivered_chars.unwrap_or_default();
     if delivered_chars == 0 {
         return ToolResult::error(format!(
-            "type_text unconfirmed: sent {char_count} character(s){} but the field showed no change, so the effect is unknown; read the field before typing again",
+            "type_text unconfirmed: sent {char_count} character(s){} but could not confirm delivery; read the field before typing again",
             outcome.detail
         ))
         .with_structured(serde_json::json!({
@@ -765,7 +765,7 @@ fn incomplete_result(outcome: &TypeTextOutcome, char_count: usize) -> ToolResult
             "retryable": false,
             "escalation": {
                 "recommended": "verify_state",
-                "reason": "The keys were sent but the field showed no change, so it may lag or not echo them. Read the field before deciding whether to type again; do not retry blindly."
+                "reason": "The field may lag or hide input. Read it before deciding whether to type again."
             },
         }));
     }
@@ -1090,8 +1090,8 @@ struct TypeTextOutcome {
     detail: String,
     path: &'static str,
     verified: bool,
-    /// Exact when AX exposed the target value. `None` means delivery could not
-    /// be observed, so the existing unverifiable contract remains in force.
+    /// Observed progress. Zero means no visible growth, while `None` means
+    /// no count is available.
     delivered_chars: Option<usize>,
 }
 
@@ -1672,8 +1672,7 @@ fn await_typed_delivery(
             }
             TypedProgress::Unverifiable => return (false, None),
             TypedProgress::Unchanged => {
-                // A readable unchanged value is an observed zero-character
-                // delivery, not an unverifiable success.
+                // No visible growth does not prove that no keys landed.
                 best_partial.get_or_insert(0);
                 if best_partial == Some(0) && started.elapsed() >= UNCHANGED_GIVE_UP {
                     deadline = std::time::Instant::now();
@@ -3107,7 +3106,7 @@ mod tests {
     }
 
     #[test]
-    fn a_send_the_field_showed_no_change_for_is_not_retried_from_zero() {
+    fn unconfirmed_delivery_does_not_offer_a_retry_from_zero() {
         let outcome = |delivered_chars| TypeTextOutcome {
             detail: String::new(),
             path: PATH_KEY_EVENTS,
@@ -3117,8 +3116,11 @@ mod tests {
         let unchanged = incomplete_result(&outcome(0), 5);
         let structured = unchanged
             .structured_content
-            .clone()
+            .as_ref()
             .expect("structured result");
+        assert_eq!(structured["code"], "type_text_incomplete");
+        assert_eq!(structured["requested_chars"], 5);
+        assert!(structured.get("delivered_chars").is_none());
         assert_eq!(structured["retryable"], false);
         assert!(structured.get("retry_from_character").is_none());
         assert_eq!(structured["effect"], "indeterminate");
@@ -3126,6 +3128,7 @@ mod tests {
         let cua_driver_core::protocol::Content::Text { text, .. } = &unchanged.content[0] else {
             panic!("a text reply");
         };
+        assert!(text.contains("could not confirm delivery"), "{text}");
         assert!(!text.contains("retry only the remaining suffix"), "{text}");
         assert!(
             text.contains("read the field before typing again"),
@@ -3135,6 +3138,7 @@ mod tests {
         let partial = incomplete_result(&outcome(2), 5)
             .structured_content
             .expect("structured result");
+        assert_eq!(partial["delivered_chars"], 2);
         assert_eq!(partial["retryable"], true);
         assert_eq!(partial["retry_from_character"], 2);
         assert_eq!(partial["effect"], "partial");

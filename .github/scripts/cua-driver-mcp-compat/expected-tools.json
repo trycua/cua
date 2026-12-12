@@ -70,7 +70,8 @@
   ],
   "platformTools": {
     "darwin": [
-      "agent_display"
+      "agent_display",
+      "get_user_input_events"
     ],
     "linux": [
       "mouse_button_down",

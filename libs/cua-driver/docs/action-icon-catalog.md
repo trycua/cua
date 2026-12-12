@@ -197,8 +197,8 @@ distinct resolved action IDs.
 
 ## Complete public tool-name union
 
-The source-built macOS registry contains 49 tools. Windows adds
-`debug_window_info` and `get_user_input_events`. Linux adds four low-level
+The source-built macOS registry contains 50 tools. Windows adds
+`debug_window_info` and shares `get_user_input_events` with macOS. Linux adds four low-level
 pointer tools. The union is 55 public tool names.
 
 |   # | Tool                       | Category                    | Platform                              | Primary icon intent                                                   |
@@ -257,7 +257,7 @@ pointer tools. The union is 55 public tool names.
 |  54 | `mouse_drag`               | Low-level pointer           | Linux only                            | Move held pointer                                                     |
 |  55 | `mouse_button_up`          | Low-level pointer           | Linux only                            | Release button                                                        |
 |  56 | `parallel_mouse_drag`      | Multi-pointer               | Linux only                            | Concurrent drags                                                      |
-|  57 | `get_user_input_events`    | Inspection                  | Windows only                          | User input watch                                                      |
+|  57 | `get_user_input_events`    | Inspection                  | macOS and Windows                     | User input watch                                                      |
 
 ## Linux low-level pointer action keys
 

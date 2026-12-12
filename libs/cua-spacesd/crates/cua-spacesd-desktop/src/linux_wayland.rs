@@ -72,13 +72,41 @@ const MAX_GRIM_CAPTURE_FPS: u16 = 10;
 // Backend selection
 // ----------------------------------------------------------------------------
 
-/// Whether this process is inside a Hyprland Wayland session, in which case the
-/// provider must use this backend instead of the X11 one. Keyed on
-/// `HYPRLAND_INSTANCE_SIGNATURE`, which Hyprland exports into the graphical
-/// session (and thus into the computer-server / cua-spacesd user services running in
-/// it) and which no X11 session sets.
+/// The Wayland compositor this backend drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Compositor {
+    /// Hyprland: outputs, windows, focus and geometry through its IPC.
+    Hyprland,
+    /// niri: outputs through its IPC, so whole-display streams work. Window
+    /// enumeration is not wired up yet (niri reports no position for tiled
+    /// windows), so niri sessions catalogue no windows.
+    Niri,
+}
+
+/// The Wayland compositor this process runs under, if this backend supports
+/// it, in which case the provider must use this backend instead of the X11
+/// one (which would only see the rootless XWayland display and stream black).
+/// Keyed on the variable each compositor exports into the graphical session
+/// (and thus into the cua-spacesd user service running in it), which no X11
+/// session sets: `HYPRLAND_INSTANCE_SIGNATURE` for Hyprland, `NIRI_SOCKET`
+/// for niri.
+pub(super) fn compositor() -> Option<Compositor> {
+    compositor_from(|name| std::env::var_os(name))
+}
+
+fn compositor_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Compositor> {
+    if var("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        Some(Compositor::Hyprland)
+    } else if var("NIRI_SOCKET").is_some_and(|socket| !socket.is_empty()) {
+        Some(Compositor::Niri)
+    } else {
+        None
+    }
+}
+
+/// Whether this process is inside a Wayland session this backend supports.
 pub(super) fn active() -> bool {
-    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+    compositor().is_some()
 }
 
 // ----------------------------------------------------------------------------
@@ -104,6 +132,9 @@ fn id_to_addr(window_id: u64) -> String {
 /// query is a single word (no process spawn), else (and when the socket does
 /// not answer) `hyprctl -j <args…>`.
 fn hyprctl_json(args: &[&str]) -> Option<Value> {
+    if compositor() != Some(Compositor::Hyprland) {
+        return None;
+    }
     if let [command] = args {
         if let Some(value) = ipc_json(command) {
             return Some(value);
@@ -227,6 +258,11 @@ fn client_rect(client: &Value) -> Option<WinRect> {
 /// handle a caller holds goes stale ("window is gone") and focus or input
 /// meant for one window silently lands on another.
 pub(super) fn enumerate_windows(on_screen_only: bool) -> Result<Vec<NativeWindow>, String> {
+    if compositor() == Some(Compositor::Niri) {
+        // Per-window streams on niri are a follow-up: its IPC gives tiled
+        // windows no position to capture. Displays still stream.
+        return Ok(Vec::new());
+    }
     enumerate_windows_with(|| hyprctl_json(&["clients"]), on_screen_only)
 }
 
@@ -764,11 +800,11 @@ struct MonitorRect {
     height: u32,
 }
 
-fn monitor_rects(monitors: &Value) -> Vec<MonitorRect> {
-    displays_from_monitors(monitors)
-        .into_iter()
+fn monitor_rects(displays: &[cua_spacesd_provider_api::ProviderDisplay]) -> Vec<MonitorRect> {
+    displays
+        .iter()
         .map(|d| MonitorRect {
-            name: d.id,
+            name: d.id.clone(),
             x: d.bounds.0 as i32,
             y: d.bounds.1 as i32,
             width: d.bounds.2.round() as u32,
@@ -802,13 +838,11 @@ impl FrameSource for ScreencopySource {
             .is_none()
         }) {
             // First frame, or the rectangle left the known monitors.
-            let monitors =
-                hyprctl_json(&["monitors"]).ok_or("Hyprland did not answer `monitors`")?;
-            self.monitors = monitor_rects(&monitors);
+            self.monitors = monitor_rects(&current_displays()?);
         }
         let monitor = monitor_for(&self.monitors, rect)
             .cloned()
-            .ok_or("Hyprland reports no monitor")?;
+            .ok_or("the compositor reports no output")?;
         let region = super::linux_screencopy::output_region(
             (rect.x, rect.y, rect.width, rect.height),
             (monitor.x, monitor.y),
@@ -902,13 +936,136 @@ fn grab_region(rect: &WinRect) -> Result<(Vec<u8>, u32, u32), String> {
 // Displays and one-shot capture
 // ----------------------------------------------------------------------------
 
-/// The session's monitors (`hyprctl monitors`) as displays: id and name are
-/// the output name, bounds are logical (pixels / scale), the focused monitor
-/// (else the first) is primary.
+/// The session's outputs as displays: id and name are the output name,
+/// bounds are logical (pixels / scale). Empty when the compositor does not
+/// answer.
 pub(super) fn displays() -> Vec<cua_spacesd_provider_api::ProviderDisplay> {
-    hyprctl_json(&["monitors"])
-        .map(|monitors| displays_from_monitors(&monitors))
-        .unwrap_or_default()
+    current_displays().unwrap_or_default()
+}
+
+/// The session's outputs from the running compositor's IPC, or why it did not
+/// answer.
+fn current_displays() -> Result<Vec<cua_spacesd_provider_api::ProviderDisplay>, String> {
+    match compositor() {
+        Some(Compositor::Hyprland) => hyprctl_json(&["monitors"])
+            .map(|monitors| displays_from_monitors(&monitors))
+            .ok_or_else(|| "Hyprland did not answer `monitors`".to_string()),
+        Some(Compositor::Niri) => niri_json("Outputs")
+            .map(|outputs| displays_from_niri_outputs(&outputs))
+            .ok_or_else(|| "niri did not answer `Outputs`".to_string()),
+        None => Err("no supported Wayland compositor".to_string()),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// niri IPC
+// ----------------------------------------------------------------------------
+
+/// A niri IPC request (`"Outputs"`, …) as the JSON payload of its reply: one
+/// JSON line on `$NIRI_SOCKET` (no process spawn), else (and when the socket
+/// does not answer) `niri msg -j <request>`, which prints the payload alone.
+fn niri_json(request: &str) -> Option<Value> {
+    if let Some(value) = niri_ipc_json(request) {
+        return Some(value);
+    }
+    let output = Command::new("niri")
+        .args(["msg", "-j", &request.to_ascii_lowercase()])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+/// One request on niri's IPC socket: the request is a JSON string followed by
+/// a newline; the reply is one line, `{"Ok": {"<Request>": payload}}` or
+/// `{"Err": "…"}`.
+fn niri_ipc_json(request: &str) -> Option<Value> {
+    use std::io::BufRead;
+    let path = std::env::var_os("NIRI_SOCKET").filter(|p| !p.is_empty())?;
+    let mut stream = UnixStream::connect(path).ok()?;
+    let timeout = Some(Duration::from_secs(1));
+    stream.set_read_timeout(timeout).ok()?;
+    stream.set_write_timeout(timeout).ok()?;
+    let mut line = serde_json::to_string(request).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    let mut reply = Vec::new();
+    std::io::BufReader::new(stream.take(MAX_IPC_REPLY as u64 + 1))
+        .read_until(b'\n', &mut reply)
+        .ok()?;
+    if reply.len() > MAX_IPC_REPLY {
+        return None;
+    }
+    niri_reply_payload(serde_json::from_slice(&reply).ok()?, request)
+}
+
+/// The payload of a niri IPC reply to `request`, `None` for an `Err` reply.
+fn niri_reply_payload(reply: Value, request: &str) -> Option<Value> {
+    match reply {
+        Value::Object(mut map) => match map.remove("Ok")? {
+            Value::Object(mut ok) => ok.remove(request),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Pure mapping of niri's `Outputs` payload (an object keyed by output name)
+/// onto displays. Disabled outputs (no `logical` placement) are skipped. niri
+/// reports logical bounds directly, so the native size is logical × scale.
+/// niri has no focused output in this payload; the first output by name is
+/// primary.
+fn displays_from_niri_outputs(outputs: &Value) -> Vec<cua_spacesd_provider_api::ProviderDisplay> {
+    let Some(map) = outputs.as_object() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out: Vec<cua_spacesd_provider_api::ProviderDisplay> = Vec::new();
+    for (key, output) in entries {
+        let name = output
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(key.as_str());
+        let Some(logical) = output.get("logical").filter(|l| l.is_object()) else {
+            continue;
+        };
+        let width = logical.get("width").and_then(Value::as_u64).unwrap_or(0);
+        let height = logical.get("height").and_then(Value::as_u64).unwrap_or(0);
+        if name.is_empty() || width == 0 || height == 0 {
+            continue;
+        }
+        let scale = logical
+            .get("scale")
+            .and_then(Value::as_f64)
+            .filter(|s| *s > 0.0)
+            .unwrap_or(1.0);
+        let x = logical.get("x").and_then(Value::as_i64).unwrap_or(0) as f64;
+        let y = logical.get("y").and_then(Value::as_i64).unwrap_or(0) as f64;
+        // `refresh_rate` is in millihertz.
+        let refresh_rate_hz = output
+            .get("current_mode")
+            .and_then(Value::as_u64)
+            .and_then(|index| output.get("modes")?.as_array()?.get(index as usize))
+            .and_then(|mode| mode.get("refresh_rate")?.as_u64())
+            .map(|mhz| ((mhz + 500) / 1000) as u32)
+            .filter(|hz| *hz > 0)
+            .unwrap_or(60);
+        let primary = out.is_empty();
+        out.push(cua_spacesd_provider_api::ProviderDisplay {
+            id: name.to_string(),
+            name: name.to_string(),
+            primary,
+            bounds: (x, y, width as f64, height as f64),
+            native_width_px: (width as f64 * scale).round() as u32,
+            native_height_px: (height as f64 * scale).round() as u32,
+            scale_factor: scale,
+            refresh_rate_hz,
+        });
+    }
+    out
 }
 
 fn displays_from_monitors(monitors: &Value) -> Vec<cua_spacesd_provider_api::ProviderDisplay> {
@@ -1778,10 +1935,10 @@ mod tests {
 
     #[test]
     fn monitor_is_picked_by_the_rectangle_centre() {
-        let monitors = monitor_rects(&serde_json::json!([
+        let monitors = monitor_rects(&displays_from_monitors(&serde_json::json!([
             {"name": "DP-1", "width": 1280, "height": 800, "scale": 1.0, "x": 0, "y": 0},
             {"name": "DP-2", "width": 3840, "height": 2160, "scale": 2.0, "x": 1280, "y": 0}
-        ]));
+        ])));
         assert_eq!(monitors[1].width, 1920);
         let on_second = WinRect {
             x: 1200,
@@ -1797,5 +1954,93 @@ mod tests {
             height: 10,
         };
         assert_eq!(monitor_for(&monitors, off).unwrap().name, "DP-1");
+    }
+
+    #[test]
+    fn niri_and_hyprland_sessions_select_this_backend() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        // The niri session from #6111: no Hyprland variable, NIRI_SOCKET set.
+        assert_eq!(
+            compositor_from(env(&[
+                ("XDG_CURRENT_DESKTOP", "niri"),
+                ("WAYLAND_DISPLAY", "wayland-1"),
+                ("NIRI_SOCKET", "/run/user/1000/niri.wayland-1.42.sock"),
+                ("DISPLAY", ":0"),
+            ])),
+            Some(Compositor::Niri)
+        );
+        assert_eq!(
+            compositor_from(env(&[("HYPRLAND_INSTANCE_SIGNATURE", "abc")])),
+            Some(Compositor::Hyprland)
+        );
+        // A plain X11 session, and an empty niri socket, stay on X11.
+        assert_eq!(compositor_from(env(&[("DISPLAY", ":0")])), None);
+        assert_eq!(compositor_from(env(&[("NIRI_SOCKET", "")])), None);
+    }
+
+    #[test]
+    fn niri_ipc_reply_unwraps_to_the_request_payload() {
+        let reply = serde_json::json!({"Ok": {"Outputs": {"Virtual-1": {}}}});
+        assert_eq!(
+            niri_reply_payload(reply, "Outputs"),
+            Some(serde_json::json!({"Virtual-1": {}}))
+        );
+        assert_eq!(
+            niri_reply_payload(serde_json::json!({"Err": "unknown request"}), "Outputs"),
+            None
+        );
+        assert_eq!(
+            niri_reply_payload(serde_json::json!({"Ok": {"Windows": []}}), "Outputs"),
+            None
+        );
+    }
+
+    #[test]
+    fn niri_outputs_map_to_displays() {
+        // `niri msg -j outputs` shape (niri 26.04), plus a scaled second
+        // output and a disabled one.
+        let outputs = serde_json::json!({
+            "Virtual-1": {
+                "name": "Virtual-1", "make": "Unknown", "model": "Unknown",
+                "modes": [{"width": 1242, "height": 1317, "refresh_rate": 59_951, "is_preferred": true}],
+                "current_mode": 0,
+                "logical": {"x": 0, "y": 0, "width": 1242, "height": 1317, "scale": 1.0, "transform": "Normal"}
+            },
+            "eDP-1": {
+                "name": "eDP-1",
+                "modes": [{"width": 2880, "height": 1800, "refresh_rate": 120_000, "is_preferred": true}],
+                "current_mode": 0,
+                "logical": {"x": 1242, "y": 0, "width": 1440, "height": 900, "scale": 2.0, "transform": "Normal"}
+            },
+            "HDMI-A-1": {"name": "HDMI-A-1", "modes": [], "current_mode": null, "logical": null}
+        });
+        let displays = displays_from_niri_outputs(&outputs);
+        assert_eq!(displays.len(), 2, "{displays:?}");
+        let virt = displays.iter().find(|d| d.id == "Virtual-1").unwrap();
+        assert_eq!(virt.bounds, (0.0, 0.0, 1242.0, 1317.0));
+        assert_eq!((virt.native_width_px, virt.native_height_px), (1242, 1317));
+        assert_eq!(virt.refresh_rate_hz, 60);
+        let edp = displays.iter().find(|d| d.id == "eDP-1").unwrap();
+        assert_eq!(edp.bounds, (1242.0, 0.0, 1440.0, 900.0));
+        assert_eq!((edp.native_width_px, edp.native_height_px), (2880, 1800));
+        assert_eq!(edp.scale_factor, 2.0);
+        assert_eq!(edp.refresh_rate_hz, 120);
+        assert_eq!(displays.iter().filter(|d| d.primary).count(), 1);
+        // Their logical rectangles drive screencopy's output choice.
+        let monitors = monitor_rects(&displays);
+        let on_edp = WinRect {
+            x: 1300,
+            y: 10,
+            width: 200,
+            height: 100,
+        };
+        assert_eq!(monitor_for(&monitors, on_edp).unwrap().name, "eDP-1");
+        assert!(displays_from_niri_outputs(&serde_json::json!([])).is_empty());
     }
 }

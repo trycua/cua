@@ -295,7 +295,7 @@ impl Tool for LaunchAppTool {
                     &additional_arguments,
                     &env,
                     creates_new_instance,
-                    target.hides,
+                    target.visibility,
                 )?
             } else if let Some(ref bid) = bundle_id {
                 if urls.is_empty()
@@ -328,7 +328,7 @@ impl Tool for LaunchAppTool {
                         &additional_arguments,
                         &env,
                         creates_new_instance,
-                        false,
+                        crate::apps::nsworkspace::LaunchVisibility::Ordinary,
                     )?
                 }
             };

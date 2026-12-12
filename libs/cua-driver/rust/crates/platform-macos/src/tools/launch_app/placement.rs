@@ -4,6 +4,7 @@
 //! Only windows created during this launch are eligible, including when
 //! LaunchServices hands the request to an existing process.
 use crate::{
+    apps::nsworkspace::LaunchVisibility,
     virtual_display::{self, DisplayInfo},
     windows::{self, WindowInfo},
 };
@@ -22,7 +23,7 @@ pub(super) fn display(id: u32) -> Option<DisplayInfo> {
 pub(super) struct Placement {
     id: u32,
     before: HashSet<u32>,
-    pub(super) hides: bool,
+    pub(super) visibility: LaunchVisibility,
 }
 
 impl Placement {
@@ -45,7 +46,11 @@ impl Placement {
         Ok(Self {
             id,
             before: windows.into_iter().map(|w| w.window_id).collect(),
-            hides,
+            visibility: if hides {
+                LaunchVisibility::HiddenUntilPlaced
+            } else {
+                LaunchVisibility::PreserveExisting
+            },
         })
     }
 
@@ -100,17 +105,18 @@ impl Placement {
             Ok(new)
         };
         let placed = read_back()?;
-        if self.hides {
-            use objc2_app_kit::NSRunningApplication;
-            unsafe {
-                let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-                    .ok_or("Launched application exited")?;
-                if app.isHidden() {
-                    if !app.unhide() {
-                        return Err("macOS refused to unhide the placed application".into());
-                    }
-                    return read_back();
+        use objc2_app_kit::NSRunningApplication;
+        unsafe {
+            let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                .ok_or("Launched application exited")?;
+            if app.isHidden() {
+                if self.visibility != LaunchVisibility::HiddenUntilPlaced {
+                    return Err("The existing application is hidden. Use a new instance to avoid revealing its windows".into());
                 }
+                if !app.unhide() {
+                    return Err("macOS refused to unhide the placed application".into());
+                }
+                return read_back();
             }
         }
         Ok(placed)
@@ -149,7 +155,7 @@ mod tests {
         let placement = Placement {
             id: 9,
             before: HashSet::from([1]),
-            hides: false,
+            visibility: LaunchVisibility::PreserveExisting,
         };
         let target = DisplayInfo {
             display_id: 9,

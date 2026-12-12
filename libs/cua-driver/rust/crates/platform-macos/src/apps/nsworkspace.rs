@@ -63,6 +63,20 @@ const K_AE_REOPEN_APPLICATION: u32 = fourcc(b"rapp"); // kAEReopenApplication
 const K_AUTO_GENERATE_RETURN_ID: i16 = -1; // kAutoGenerateReturnID
 const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LaunchVisibility {
+    #[default]
+    Ordinary,
+    HiddenUntilPlaced,
+    PreserveExisting,
+}
+
+impl LaunchVisibility {
+    fn should_unhide(self, event: ApplicationEvent) -> bool {
+        self == Self::Ordinary && event == ApplicationEvent::Reopen
+    }
+}
+
 /// Caller-friendly launch options. Mirrors the subset of
 /// `NSWorkspaceOpenConfiguration` properties Swift `AppLauncher` sets.
 ///
@@ -82,8 +96,7 @@ pub struct OpenConfig {
     pub environment: std::collections::HashMap<String, String>,
     /// Force a fresh application instance even if one is already running.
     pub creates_new_instance: bool,
-    /// Request a hidden launch while the driver places the new windows.
-    pub hides: bool,
+    pub visibility: LaunchVisibility,
     /// Attach a synthetic `aevt/oapp` or `aevt/rapp` AppleEvent addressed to
     /// this bundle id. The event is selected from the target's running state
     /// by `open_application`.
@@ -153,7 +166,7 @@ impl LaunchRequest {
             arguments: cfg.arguments.clone(),
             environment,
             creates_new_instance: cfg.creates_new_instance,
-            hides: cfg.hides,
+            visibility: cfg.visibility,
             apple_event_bundle_id: cfg.apple_event_bundle_id.clone(),
         }
     }
@@ -196,7 +209,7 @@ pub(crate) fn open_in_this_process(request: &LaunchRequest) -> Result<i32, Launc
         arguments: request.arguments.clone(),
         environment: Default::default(),
         creates_new_instance: request.creates_new_instance,
-        hides: request.hides,
+        visibility: request.visibility,
         apple_event_bundle_id: request.apple_event_bundle_id.clone(),
     };
     let running = if request.urls.is_empty() {
@@ -224,7 +237,6 @@ fn open_application_in_this_process(
         reconciliation.target_already_running(),
         cfg.creates_new_instance,
     );
-    let reopening = event == ApplicationEvent::Reopen;
     let config = build_configuration(cfg, event, environment);
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
@@ -243,7 +255,7 @@ fn open_application_in_this_process(
     }
 
     let running = wait_for_completion(rx, reconciliation)?;
-    if reopening {
+    if cfg.visibility.should_unhide(event) {
         unhide_without_activating(&running);
     }
     Ok(running)
@@ -336,7 +348,9 @@ fn build_configuration(
     let config = unsafe { NSWorkspaceOpenConfiguration::configuration() };
     unsafe {
         config.setActivates(false);
-        config.setHides(cfg.hides);
+        if cfg.visibility == LaunchVisibility::HiddenUntilPlaced {
+            config.setHides(true);
+        }
         config.setAddsToRecentItems(false);
         config.setCreatesNewApplicationInstance(cfg.creates_new_instance);
 
@@ -606,6 +620,15 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn only_an_ordinary_reopen_explicitly_unhides_existing_windows() {
+        use super::LaunchVisibility::*;
+        assert!(Ordinary.should_unhide(ApplicationEvent::Reopen));
+        assert!(!PreserveExisting.should_unhide(ApplicationEvent::Reopen));
+        assert!(!HiddenUntilPlaced.should_unhide(ApplicationEvent::Reopen));
+        assert!(!Ordinary.should_unhide(ApplicationEvent::Open));
+    }
 
     #[test]
     fn missing_callback_reconciles_registered_process() {

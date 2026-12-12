@@ -109,6 +109,14 @@ if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
   export CUA_E2E_COMPOSITOR="${CUA_E2E_COMPOSITOR:-wayland-unknown}"
   export CUA_E2E_INPUT_BACKENDS="${CUA_E2E_INPUT_BACKENDS:-atspi}"
 else
+  if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+    # GTK prefers Wayland over X11 whenever it finds a Wayland display, and a
+    # logged-in host session leaves $XDG_RUNTIME_DIR/wayland-0 behind. Pin the
+    # X11 lane's GTK backend so the WebKitGTK Tauri fixture maps on $DISPLAY
+    # instead of the host session. Lanes that keep both displays (GNOME/KDE
+    # XWayland) run the native route and keep their own backend.
+    export GDK_BACKEND="${GDK_BACKEND:-x11}"
+  fi
   export CUA_E2E_COMPOSITOR="${CUA_E2E_COMPOSITOR:-openbox-x11}"
   export CUA_E2E_INPUT_BACKENDS="${CUA_E2E_INPUT_BACKENDS:-atspi,xsend-event,xtest}"
 fi

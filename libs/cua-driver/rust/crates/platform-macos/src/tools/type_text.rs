@@ -1627,6 +1627,20 @@ fn appends_prefix(before: Option<&str>, after: Option<&str>, text: &str, done: u
         .is_some_and(|added| added.chars().eq(text.chars().take(done)))
 }
 
+/// Chromium stores a trailing space in a contenteditable as U+00A0 and leaves
+/// trailing whitespace out of `AXValue`, so the read-back of a piece that ends
+/// in whitespace stops short by exactly that whitespace even when it landed.
+fn hides_only_trailing_whitespace(before: Option<&str>, after: Option<&str>, text: &str) -> bool {
+    let (Some(before), Some(after)) = (before, after) else {
+        return false;
+    };
+    let shown = text.trim_end();
+    shown.len() < text.len()
+        && !shown.is_empty()
+        && after.chars().count().saturating_sub(before.chars().count()) == shown.chars().count()
+        && after.matches(shown).count() > before.matches(shown).count()
+}
+
 fn await_typed_delivery(
     before: Option<&str>,
     text: &str,
@@ -1638,10 +1652,12 @@ fn await_typed_delivery(
     let terminal_copies =
         terminal.then(|| before.map_or(usize::MAX, |before| before.matches(text).count()));
     let mut best_partial = None;
+    let mut trailing_whitespace_hidden;
     let started = std::time::Instant::now();
     let mut deadline = deadline;
     loop {
         let after = read_value();
+        trailing_whitespace_hidden = hides_only_trailing_whitespace(before, after.as_deref(), text);
         match typed_progress(before, after.as_deref(), text, terminal_copies) {
             TypedProgress::Complete => return (true, Some(text.chars().count())),
             TypedProgress::Partial(delivered) => {
@@ -1659,8 +1675,10 @@ fn await_typed_delivery(
             }
         }
         if std::time::Instant::now() >= deadline {
-            if best_partial == Some(0) && is_web() {
-                best_partial = None;
+            // In web content neither an unchanged value nor one short by
+            // only the text's trailing whitespace proves what landed.
+            if (best_partial == Some(0) || trailing_whitespace_hidden) && is_web() {
+                return (false, None);
             }
             return (false, best_partial);
         }
@@ -3373,6 +3391,50 @@ mod tests {
         );
         assert_eq!(delivery, (true, Some(text.chars().count())));
         assert_eq!(reads, 2, "completion must wait past the prefix readback");
+    }
+
+    #[test]
+    fn a_web_readback_short_by_only_trailing_whitespace_is_unverifiable() {
+        let text = "Hello, friends! ";
+        let drain = |before: &str, after: &str, web: bool| {
+            let after = after.to_owned();
+            await_typed_delivery(
+                Some(before),
+                text,
+                false,
+                std::time::Instant::now(),
+                || Some(after.clone()),
+                || web,
+            )
+        };
+        assert_eq!(drain("", "Hello, friends!", true), (false, None));
+        // A native field keeps its trailing whitespace, so the space is missing.
+        assert_eq!(drain("", "Hello, friends!", false), (false, Some(15)));
+        assert_eq!(drain("", "Hello, fri", true), (false, Some(10)));
+        // Growth that is not the text is not hidden whitespace.
+        assert_eq!(
+            drain("Hello, friends!", "Hello, friends!xxxxxxxxxxxxxxx", true),
+            (false, Some(15))
+        );
+        assert_eq!(drain("x", "xHello, friends!", true), (false, None));
+    }
+
+    #[test]
+    fn a_full_readback_after_a_trailing_whitespace_shortfall_is_complete() {
+        let text = "Hello, friends! ";
+        let mut values = std::collections::VecDeque::from([
+            Some("Hello, friends!".to_owned()),
+            Some(text.to_owned()),
+        ]);
+        let delivery = await_typed_delivery(
+            Some(""),
+            text,
+            false,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            || values.pop_front().flatten(),
+            || true,
+        );
+        assert_eq!(delivery, (true, Some(text.chars().count())));
     }
 
     #[test]

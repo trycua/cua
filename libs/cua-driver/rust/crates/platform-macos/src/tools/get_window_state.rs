@@ -2627,4 +2627,25 @@ mod tests {
             entries[0]
         );
     }
+
+    #[test]
+    fn screenshot_only_path_skips_blocking_chromium_ax_enablement() {
+        let source = include_str!("get_window_state.rs").replace("\r\n", "\n");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        assert!(
+            !production.contains("ensure_chromium_ax_enabled"),
+            "get_window_state must not invoke Chromium AX enablement outside the AX tree walk"
+        );
+        let walk_pos = production
+            .find("crate::ax::tree::walk_tree_budgeted(")
+            .expect("walk_tree_budgeted call");
+        let before_walk = &production[..walk_pos];
+        assert!(
+            before_walk.contains("if want_tree {"),
+            "AX tree walk (and Chromium AX opt-in) must stay gated behind want_tree"
+        );
+    }
 }

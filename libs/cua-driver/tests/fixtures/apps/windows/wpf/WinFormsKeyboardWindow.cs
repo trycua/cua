@@ -19,6 +19,9 @@ public sealed class WinFormsKeyboardWindow : Form
     private readonly TextBox _decoy = new() { Name = "key-decoy", AccessibleName = "Key decoy", Top = 60, Left = 20, Width = 260 };
     // A LinkLabel link is a real windowless UIA child, not a fabricated provider.
     private readonly LinkLabel _link = new() { Name = "key-link-container", AccessibleName = "Link container", Text = "Key link", Top = 100, Left = 20, Width = 260 };
+    // WinForms gives every ListItem an InvokePattern whose Invoke only focuses
+    // the item, so a click that tries Invoke first never selects it (#8513).
+    private readonly ListBox _list = new() { Name = "list-items", AccessibleName = "List items", Top = 140, Left = 20, Width = 260, Height = 80 };
     private int _linkClicks;
     private int _activations;
     private int _focusChanges;
@@ -36,9 +39,11 @@ public sealed class WinFormsKeyboardWindow : Form
     {
         Text = "CuaTestHarness WinForms Keyboard";
         Width = 340;
-        Height = 180;
+        Height = 280;
         StartPosition = FormStartPosition.CenterScreen;
-        Controls.AddRange(new Control[] { _target, _decoy, _link });
+        _list.Items.AddRange(new object[] { "List alpha", "List bravo", "List charlie" });
+        Controls.AddRange(new Control[] { _target, _decoy, _link, _list });
+        _list.SelectedIndexChanged += (_, _) => Publish();
         _link.LinkClicked += (_, _) => { _linkClicks++; Publish(); };
         Activated += (_, _) => { _activations++; Publish(); };
         Shown += (_, _) => { _decoy.Focus(); Publish(); };
@@ -87,6 +92,8 @@ public sealed class WinFormsKeyboardWindow : Form
             decoy_focused = _decoy.Focused,
             target_text = _target.Text,
             decoy_text = _decoy.Text,
+            list_selected = _list.SelectedItem as string ?? "",
+            list_focused = _list.Focused,
         };
         var temporaryPath = $"{_statePath}.{Environment.ProcessId}.tmp";
         File.WriteAllText(temporaryPath, JsonSerializer.Serialize(state));

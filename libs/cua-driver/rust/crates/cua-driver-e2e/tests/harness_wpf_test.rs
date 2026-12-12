@@ -1525,6 +1525,60 @@ fn harness_winforms_background_windowless_key_refuses_without_focus() {
 
 #[test]
 #[ignore]
+fn harness_winforms_background_list_item_click_selects() {
+    let mut case = native_background_case(
+        "winforms",
+        "left_click",
+        Targeting::Ax,
+        DriverRoute::UiaSelection,
+    );
+    case.cell_id = "windows-winforms-list-item-left-click-ax-background".into();
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let index = ax::element_index_containing(snap.text(), "\"List bravo\"")
+            .unwrap_or_else(|| panic!("list item not in snapshot: {}", snap.text()));
+        let (response, passed) = observe_background(driver, pid, wid, |driver| {
+            let before = keyboard_fixture_state(state_path);
+            assert_eq!(before["list_selected"], "", "list starts with a selection");
+            let response = driver.call(
+                "click",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": snap.element_token(index),
+                    "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "background list item click: {}",
+                response.text()
+            );
+            assert!(
+                response.text().contains("SelectionItem.Select"),
+                "list item click took another route: {}",
+                response.text()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = keyboard_fixture_state(state_path);
+                if state["list_selected"] == "List bravo" {
+                    assert_eq!(state["activations"], before["activations"]);
+                    assert_eq!(state["decoy_focused"], before["decoy_focused"]);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "list item click did not select the item: {state}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            response
+        });
+        delivered_with_fixture_state(passed)
+    });
+}
+
+#[test]
+#[ignore]
 fn harness_winforms_foreground_element_key_reaches_exact_control() {
     let case = native_foreground_case(
         "winforms",

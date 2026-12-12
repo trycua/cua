@@ -111,6 +111,128 @@ enum BackgroundElementClick {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElementClickPattern {
+    Invoke,
+    Toggle,
+    SelectionItem,
+    ExpandCollapse,
+}
+
+/// The order in which a single element click tries UIA patterns. A click on a
+/// list, tree or tab item selects it, so those try SelectionItem first. Their
+/// Invoke runs the item's default action, not a click: WinForms and the MSAA
+/// proxy give every list item an Invoke, and a WinForms ListBox item's Invoke
+/// only focuses it, so Invoke-first reported success with nothing selected. Everything
+/// else keeps Invoke first: buttons and links, then Toggle for checkboxes, then
+/// SelectionItem for radio buttons, then ExpandCollapse for combo boxes.
+fn element_click_pattern_order(
+    control_type: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+) -> [ElementClickPattern; 4] {
+    use windows::Win32::UI::Accessibility::{
+        UIA_ListItemControlTypeId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    };
+    use ElementClickPattern::*;
+    if matches!(
+        control_type,
+        UIA_ListItemControlTypeId | UIA_TreeItemControlTypeId | UIA_TabItemControlTypeId
+    ) {
+        [SelectionItem, Invoke, Toggle, ExpandCollapse]
+    } else {
+        [Invoke, Toggle, SelectionItem, ExpandCollapse]
+    }
+}
+
+/// Performs a single element click through the first UIA pattern that
+/// succeeds, in `element_click_pattern_order`, each call inside the UWP
+/// foreground-steal bypass. PostMessage can't reach WinUI3 CheckBox,
+/// RadioButton or ComboBox handlers (#1699), hence the fallthrough. Returns the
+/// pattern's label and transport; every failed call is pushed to `failed_calls`.
+fn click_element_by_patterns(
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    hwnd: u64,
+    idx: usize,
+    failed_calls: &mut Vec<ActionTransport>,
+) -> Option<(&'static str, ActionTransport)> {
+    use crate::uia::fg_bypass::run_with_uwp_bypass;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, UIA_ExpandCollapsePatternId,
+        UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    };
+
+    let control_type = unsafe { elem.CurrentControlType() }.unwrap_or_default();
+    for step in element_click_pattern_order(control_type) {
+        let host = hwnd as isize;
+        let (outcome, transport, label) = match step {
+            ElementClickPattern::Invoke => {
+                let Some(p) = unsafe {
+                    elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                }
+                .ok() else {
+                    continue;
+                };
+                (
+                    run_with_uwp_bypass(host, || unsafe { p.Invoke() }),
+                    ActionTransport::WindowsUiaInvoke,
+                    "Invoke",
+                )
+            }
+            ElementClickPattern::Toggle => {
+                let Some(p) = unsafe {
+                    elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                }
+                .ok() else {
+                    continue;
+                };
+                (
+                    run_with_uwp_bypass(host, || unsafe { p.Toggle() }),
+                    ActionTransport::WindowsUiaToggle,
+                    "Toggle",
+                )
+            }
+            ElementClickPattern::SelectionItem => {
+                let Some(p) = unsafe {
+                    elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                }
+                .ok() else {
+                    continue;
+                };
+                (
+                    run_with_uwp_bypass(host, || unsafe { p.Select() }),
+                    ActionTransport::WindowsUiaSelection,
+                    "SelectionItem.Select",
+                )
+            }
+            ElementClickPattern::ExpandCollapse => {
+                let Some(p) = unsafe {
+                    elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                        UIA_ExpandCollapsePatternId,
+                    )
+                }
+                .ok() else {
+                    continue;
+                };
+                (
+                    run_with_uwp_bypass(host, || unsafe { p.Expand() }),
+                    ActionTransport::WindowsUiaExpandCollapse,
+                    "ExpandCollapse.Expand",
+                )
+            }
+        };
+        match outcome {
+            Ok(()) => return Some((label, transport)),
+            Err(error) => {
+                tracing::debug!(target: "click", "UIA {label} on [{idx}]: {error}, trying the next pattern")
+            }
+        }
+        failed_calls.push(transport);
+    }
+    None
+}
+
 fn background_element_click_result(
     message: String,
     transport: ActionTransport,
@@ -848,142 +970,87 @@ impl Tool for ClickTool {
             //   - count > 1 (double-click semantics aren't an Invoke
             //     concept — PostMessage produces the actual WM_LBUTTONDBLCLK)
             let use_uia_invoke = (btn == "left" || btn == "middle") && count == 1;
-            let result = tokio::task::spawn_blocking({ let admitted = admitted.clone(); move || -> anyhow::Result<BackgroundElementClick> {
-                let _admission = &admitted;
-                let mut failed_calls = Vec::new();
-                // Direct Chromium UIA Invoke can return S_OK without firing a
-                // DOM event while occluded. Try the honest coordinate actuator
-                // first: it lands while visible and reports occlusion without
-                // raising the window when hidden.
-                if delivery.is_background()
-                    && crate::input::is_chromium_target_window(hwnd)
-                {
-                    let (cx, cy) = resolve_onscreen_point_with_scroll(
-                        &admitted, hwnd, idx, cx, cy, "clicking",
-                    )
-                    .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
-                    return Ok(BackgroundElementClick::Inject { x: cx, y: cy, failed_calls });
-                }
-                if use_uia_invoke {
-                    // Retain the element out of the cache (AddRef under the
-                    // cache lock) so it can't be freed by a concurrent
-                    // get_window_state on the same (pid, hwnd) while this click
-                    // is mid-flight (use-after-free → daemon crash). The guard
-                    // lives to the end of this `if let` block, past every UIA
-                    // pattern dispatch below; its Release fires when it drops.
-                    if let Some(element_guard) = admitted.as_ref() {
-                        let ptr = element_guard.as_ptr();
-                        use windows::Win32::UI::Accessibility::{
-                            IUIAutomationElement, IUIAutomationInvokePattern,
-                            IUIAutomationTogglePattern, IUIAutomationSelectionItemPattern,
-                            IUIAutomationExpandCollapsePattern,
-                            UIA_InvokePatternId, UIA_TogglePatternId,
-                            UIA_SelectionItemPatternId, UIA_ExpandCollapsePatternId,
-                        };
-                        use windows::core::Interface;
-                        let elem: IUIAutomationElement =
-                            unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
-
-                        // Try patterns in order of click-semantics specificity:
-                        //   1. Invoke      - buttons / hyperlinks (canonical)
-                        //   2. Toggle      - checkboxes (no Invoke)
-                        //   3. SelectionItem - radio buttons, listbox items
-                        //   4. ExpandCollapse - combo boxes, tree nodes
-                        // Each call is wrapped in the UWP foreground-steal bypass.
-                        //
-                        // Why this order: PR #1699's WinUI3 control parity tests
-                        // surfaced these pattern-dispatch gaps. Without these
-                        // fallthroughs, cua-driver couldn't drive WinUI3
-                        // CheckBox / RadioButton / ComboBox because PostMessage
-                        // doesn't reach their handlers (CoreInput dispatcher).
-                        let invoke_result = unsafe { elem.GetCurrentPattern(UIA_InvokePatternId) };
-                        if let Ok(pattern) = invoke_result {
-                            if let Ok(inv) = pattern.cast::<IUIAutomationInvokePattern>() {
-                                let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(
-                                    hwnd as isize, || unsafe { inv.Invoke() });
-                                match outcome {
-                                    Ok(()) => {
-                                        std::mem::forget(elem);
-                                        return Ok(BackgroundElementClick::Semantic { message: format!(
-                                            "✅ Performed UIA Invoke on [{idx}] (screen ({cx},{cy}))."
-                                        ), transport: ActionTransport::WindowsUiaInvoke, failed_calls });
-                                    }
-                                    Err(e) => tracing::debug!(target: "click",
-                                        "UIA Invoke on [{idx}]: {e}, trying Toggle"),
-                                }
-                                failed_calls.push(ActionTransport::WindowsUiaInvoke);
-                            }
-                        }
-                        let toggle_result = unsafe { elem.GetCurrentPattern(UIA_TogglePatternId) };
-                        if let Ok(pattern) = toggle_result {
-                            if let Ok(tg) = pattern.cast::<IUIAutomationTogglePattern>() {
-                                let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(
-                                    hwnd as isize, || unsafe { tg.Toggle() });
-                                if outcome.is_ok() {
-                                    std::mem::forget(elem);
-                                    return Ok(BackgroundElementClick::Semantic { message: format!(
-                                        "✅ Performed UIA Toggle on [{idx}] (screen ({cx},{cy}))."
-                                    ), transport: ActionTransport::WindowsUiaToggle, failed_calls });
-                                }
-                                failed_calls.push(ActionTransport::WindowsUiaToggle);
-                            }
-                        }
-                        let sel_result = unsafe { elem.GetCurrentPattern(UIA_SelectionItemPatternId) };
-                        if let Ok(pattern) = sel_result {
-                            if let Ok(si) = pattern.cast::<IUIAutomationSelectionItemPattern>() {
-                                let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(
-                                    hwnd as isize, || unsafe { si.Select() });
-                                if outcome.is_ok() {
-                                    std::mem::forget(elem);
-                                    return Ok(BackgroundElementClick::Semantic { message: format!(
-                                        "✅ Performed UIA SelectionItem.Select on [{idx}] (screen ({cx},{cy}))."
-                                    ), transport: ActionTransport::WindowsUiaSelection, failed_calls });
-                                }
-                                failed_calls.push(ActionTransport::WindowsUiaSelection);
-                            }
-                        }
-                        let exp_result = unsafe { elem.GetCurrentPattern(UIA_ExpandCollapsePatternId) };
-                        if let Ok(pattern) = exp_result {
-                            if let Ok(ec) = pattern.cast::<IUIAutomationExpandCollapsePattern>() {
-                                let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(
-                                    hwnd as isize, || unsafe { ec.Expand() });
-                                if outcome.is_ok() {
-                                    std::mem::forget(elem);
-                                    return Ok(BackgroundElementClick::Semantic { message: format!(
-                                        "✅ Performed UIA ExpandCollapse.Expand on [{idx}] (screen ({cx},{cy}))."
-                                    ), transport: ActionTransport::WindowsUiaExpandCollapse, failed_calls });
-                                }
-                                failed_calls.push(ActionTransport::WindowsUiaExpandCollapse);
-                            }
-                        }
-                        std::mem::forget(elem);
+            let result = tokio::task::spawn_blocking({
+                let admitted = admitted.clone();
+                move || -> anyhow::Result<BackgroundElementClick> {
+                    let _admission = &admitted;
+                    let mut failed_calls = Vec::new();
+                    // Direct Chromium UIA Invoke can return S_OK without firing a
+                    // DOM event while occluded. Try the honest coordinate actuator
+                    // first: it lands while visible and reports occlusion without
+                    // raising the window when hidden.
+                    if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
+                        let (cx, cy) = resolve_onscreen_point_with_scroll(
+                            &admitted, hwnd, idx, cx, cy, "clicking",
+                        )
+                        .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
+                        return Ok(BackgroundElementClick::Inject {
+                            x: cx,
+                            y: cy,
+                            failed_calls,
+                        });
                     }
+                    if use_uia_invoke {
+                        // Retain the element out of the cache (AddRef under the
+                        // cache lock) so it can't be freed by a concurrent
+                        // get_window_state on the same (pid, hwnd) while this click
+                        // is mid-flight (use-after-free → daemon crash). The guard
+                        // lives to the end of this `if let` block, past every UIA
+                        // pattern dispatch below; its Release fires when it drops.
+                        if let Some(element_guard) = admitted.as_ref() {
+                            let ptr = element_guard.as_ptr();
+                            use windows::core::Interface;
+                            use windows::Win32::UI::Accessibility::IUIAutomationElement;
+                            let elem: IUIAutomationElement =
+                                unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
+                            let clicked =
+                                click_element_by_patterns(&elem, hwnd, idx, &mut failed_calls);
+                            std::mem::forget(elem);
+                            if let Some((label, transport)) = clicked {
+                                return Ok(BackgroundElementClick::Semantic {
+                                    message: format!(
+                                        "✅ Performed UIA {label} on [{idx}] (screen ({cx},{cy}))."
+                                    ),
+                                    transport,
+                                    failed_calls,
+                                });
+                            }
+                        }
+                    }
+                    if delivery.is_background()
+                        && crate::input::delivery::would_be_silently_dropped(
+                            hwnd,
+                            EventKind::MouseClick,
+                        )
+                    {
+                        let (cx, cy) = resolve_onscreen_point_with_scroll(
+                            &admitted, hwnd, idx, cx, cy, "clicking",
+                        )
+                        .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
+                        return Ok(BackgroundElementClick::Inject {
+                            x: cx,
+                            y: cy,
+                            failed_calls,
+                        });
+                    }
+                    if admitted
+                        .as_ref()
+                        .is_some_and(|element| element.read_while_minimized)
+                    {
+                        let (x, y) = resolve_onscreen_point_with_scroll(
+                            &admitted, hwnd, idx, cx, cy, "clicking",
+                        )
+                        .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
+                        return Ok(BackgroundElementClick::Post { x, y, failed_calls });
+                    }
+                    Ok(BackgroundElementClick::Post {
+                        x: cx,
+                        y: cy,
+                        failed_calls,
+                    })
                 }
-                if delivery.is_background()
-                    && crate::input::delivery::would_be_silently_dropped(
-                        hwnd,
-                        EventKind::MouseClick,
-                    )
-                {
-                    let (cx, cy) = resolve_onscreen_point_with_scroll(
-                        &admitted,
-                        hwnd,
-                        idx,
-                        cx,
-                        cy,
-                        "clicking",
-                    )
-                    .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
-                    return Ok(BackgroundElementClick::Inject { x: cx, y: cy, failed_calls });
-                }
-                if admitted.as_ref().is_some_and(|element| element.read_while_minimized) {
-                    let (x, y) =
-                        resolve_onscreen_point_with_scroll(&admitted, hwnd, idx, cx, cy, "clicking")
-                            .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
-                    return Ok(BackgroundElementClick::Post { x, y, failed_calls });
-                }
-                Ok(BackgroundElementClick::Post { x: cx, y: cy, failed_calls })
-            } }).await;
+            })
+            .await;
             let plan = match result {
                 Ok(Ok(plan)) => plan,
                 Ok(Err(e)) => return ToolResult::error(e.to_string()),
@@ -1523,5 +1590,38 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
+    }
+}
+
+#[cfg(test)]
+mod element_click_pattern_order_tests {
+    use super::{element_click_pattern_order, ElementClickPattern::*};
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ListItemControlTypeId,
+        UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    };
+
+    #[test]
+    fn item_clicks_select_before_invoking() {
+        for item in [
+            UIA_ListItemControlTypeId,
+            UIA_TreeItemControlTypeId,
+            UIA_TabItemControlTypeId,
+        ] {
+            assert_eq!(
+                element_click_pattern_order(item),
+                [SelectionItem, Invoke, Toggle, ExpandCollapse]
+            );
+        }
+        for control in [
+            UIA_ButtonControlTypeId,
+            UIA_CheckBoxControlTypeId,
+            UIA_RadioButtonControlTypeId,
+        ] {
+            assert_eq!(
+                element_click_pattern_order(control),
+                [Invoke, Toggle, SelectionItem, ExpandCollapse]
+            );
+        }
     }
 }

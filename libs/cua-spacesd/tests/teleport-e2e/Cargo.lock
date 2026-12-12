@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-shell-launch"
-version = "0.69.2"
+version = "0.75.4"
 dependencies = [
  "windows 0.61.3",
 ]

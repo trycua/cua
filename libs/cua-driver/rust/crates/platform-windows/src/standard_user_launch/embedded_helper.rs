@@ -123,7 +123,7 @@ pub(super) fn prepare() -> io::Result<PreparedImage> {
     if IMAGE.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "this build has no embedded shell helper",
+            "this build has no embedded shell helper. Run this host without elevation or use an executable path with start_minimized",
         ));
     }
     // The kernel's SystemRoot, not a drive-letter alias or the caller's TEMP.

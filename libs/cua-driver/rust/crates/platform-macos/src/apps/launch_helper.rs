@@ -62,14 +62,24 @@ pub(crate) struct LaunchRequest {
     /// helper's own process environment.
     pub environment: BTreeMap<String, String>,
     pub creates_new_instance: bool,
+    #[serde(default)]
+    pub visibility: super::nsworkspace::LaunchVisibility,
     pub apple_event_bundle_id: Option<String>,
+}
+
+/// Only the helper knows if it actually requested a hidden launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LaunchedApp {
+    pub pid: i32,
+    #[serde(default)]
+    pub hidden_launch: bool,
 }
 
 /// The helper's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub(crate) enum LaunchReply {
-    Launched { pid: i32 },
+    Launched(LaunchedApp),
     Failed { kind: FailureKind, message: String },
 }
 
@@ -97,11 +107,11 @@ impl From<&LaunchError> for LaunchReply {
 }
 
 impl LaunchReply {
-    fn into_result(self) -> Result<i32, LaunchError> {
+    fn into_result(self) -> Result<LaunchedApp, LaunchError> {
         match self {
             // Passed through as LaunchServices reported it, as before the
             // helper existed: an app that has already exited reports -1.
-            LaunchReply::Launched { pid } => Ok(pid),
+            LaunchReply::Launched(app) => Ok(app),
             LaunchReply::Failed { kind, message } => Err(match kind {
                 FailureKind::Cocoa => LaunchError::Cocoa(message),
                 FailureKind::NoApp => LaunchError::NoApp,
@@ -115,7 +125,7 @@ impl LaunchReply {
 
 /// Run the launch from a clean copy of the driver executable and return the
 /// launched app's pid.
-pub(crate) fn launch(request: &LaunchRequest) -> Result<i32, LaunchError> {
+pub(crate) fn launch(request: &LaunchRequest) -> Result<LaunchedApp, LaunchError> {
     let helper = std::env::current_exe().map_err(|error| {
         LaunchError::Helper(format!("cannot locate the driver executable: {error}"))
     })?;
@@ -145,7 +155,7 @@ pub(crate) fn launch_with_helper(
     helper: &Path,
     args: &[&str],
     request: &LaunchRequest,
-) -> Result<i32, LaunchError> {
+) -> Result<LaunchedApp, LaunchError> {
     let payload = serde_json::to_vec(request)
         .map_err(|error| LaunchError::Helper(format!("cannot encode launch request: {error}")))?;
     let mut child = helper_command(helper, args, request)
@@ -242,7 +252,7 @@ pub fn run_launch_helper_if_requested() -> Option<i32> {
 pub(crate) fn run_launch_helper(input: &mut impl std::io::Read) -> i32 {
     let reply = match read_request(input) {
         Ok(request) => match super::nsworkspace::open_in_this_process(&request) {
-            Ok(pid) => LaunchReply::Launched { pid },
+            Ok(app) => LaunchReply::Launched(app),
             Err(error) => LaunchReply::from(&error),
         },
         Err(message) => LaunchReply::Failed {
@@ -259,7 +269,7 @@ pub(crate) fn print_reply(reply: &LaunchReply) -> i32 {
             let mut out = std::io::stdout().lock();
             let written = writeln!(out, "{REPLY_MARKER}{json}").and_then(|()| out.flush());
             match (written, reply) {
-                (Ok(()), LaunchReply::Launched { .. }) => 0,
+                (Ok(()), LaunchReply::Launched(_)) => 0,
                 (Ok(()), LaunchReply::Failed { .. }) => 1,
                 (Err(_), _) => 2,
             }
@@ -316,6 +326,7 @@ mod tests {
             arguments: vec![],
             environment,
             creates_new_instance: false,
+            visibility: Default::default(),
             apple_event_bundle_id: None,
         }
     }
@@ -482,8 +493,15 @@ mod tests {
             let back = LaunchReply::from(&error).into_result().unwrap_err();
             assert_eq!(back.to_string(), expected);
         }
-        assert_eq!(LaunchReply::Launched { pid: 42 }.into_result().unwrap(), 42);
-        assert_eq!(LaunchReply::Launched { pid: -1 }.into_result().unwrap(), -1);
+        for pid in [42, -1] {
+            let app = LaunchedApp {
+                pid,
+                hidden_launch: true,
+            };
+            let wire = serde_json::to_string(&LaunchReply::Launched(app)).unwrap();
+            let reply: LaunchReply = serde_json::from_str(&wire).unwrap();
+            assert_eq!(reply.into_result().unwrap(), app);
+        }
     }
 
     #[test]
@@ -493,7 +511,13 @@ mod tests {
             r#"{"result":"launched","pid":7}"#,
             r#"{"result":"launched","pid":8}"#,
         );
-        assert_eq!(parse_reply(&stdout), Some(LaunchReply::Launched { pid: 8 }));
+        assert_eq!(
+            parse_reply(&stdout),
+            Some(LaunchReply::Launched(LaunchedApp {
+                pid: 8,
+                hidden_launch: false
+            }))
+        );
         assert_eq!(parse_reply("{\"result\":\"launched\",\"pid\":1}"), None);
         assert_eq!(parse_reply(&format!("{REPLY_MARKER}not json")), None);
     }
@@ -590,22 +614,23 @@ mod tests {
                 ("CALLER_REQUESTED", "kept"),
             ]),
             creates_new_instance: true,
+            visibility: Default::default(),
             apple_event_bundle_id: None,
         };
 
         let exe = test_exe();
-        let pid = launch_with_helper(
+        let app = launch_with_helper(
             &exe,
             &child_test_args("apps::launch_helper::tests::real_helper_child"),
             &request(&fixed_out, "real-helper"),
         )
         .expect("launch through the helper");
         // The probe exits at once, so LaunchServices may already report -1.
-        assert!(pid != 0);
+        assert!(app.pid != 0);
 
-        let pid = super::super::nsworkspace::open_in_this_process(&request(&old_out, "probe"))
+        let app = super::super::nsworkspace::open_in_this_process(&request(&old_out, "probe"))
             .expect("in-process launch");
-        assert!(pid != 0);
+        assert!(app.pid != 0);
     }
 
     fn read_probe(path: &Path) -> BTreeMap<String, String> {

@@ -180,6 +180,17 @@ fn visible_layer0(spaces: bool) -> WindowEnumeration {
     )
 }
 
+/// Normal windows and modal panels, including hidden launch windows.
+pub(crate) fn launch_windows(pid: i32, spaces: bool) -> Vec<WindowInfo> {
+    enumerate_windows(
+        kCGWindowListExcludeDesktopElements,
+        LayerFilter::ZeroAndModalPanels,
+        Some(pid),
+        spaces,
+    )
+    .windows
+}
+
 pub(crate) fn pid_windows_with_space_snapshot(pid: i32, on_screen_only: bool) -> WindowEnumeration {
     let on_screen = if on_screen_only {
         kCGWindowListOptionOnScreenOnly

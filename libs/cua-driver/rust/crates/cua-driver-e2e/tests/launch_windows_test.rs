@@ -14,7 +14,7 @@ use cua_driver_testkit::e2e::{
     OracleKind, RefusalCode, Scope, Targeting,
 };
 use cua_driver_testkit::sentinel::ForegroundSentinel;
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver};
+use cua_driver_testkit::{harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, ShowWindow, SW_MINIMIZE};
 
@@ -47,18 +47,27 @@ fn minimized_window_is_listed_and_bring_to_front_restores_it() {
         let mut driver =
             McpDriver::spawn_named(cell_id).expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
+        let journal = FixtureJournal::start();
         let mut command = Command::new(&executable);
-        command.stdout(Stdio::null()).stderr(Stdio::null());
+        command
+            .env("CUA_E2E_FIXTURE_JOURNAL_URL", journal.url())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let app = spawn_in_job(&mut command).expect("Electron harness did not start");
         let pid = app.id();
         driver.reaper().push(app);
 
+        // Electron shows the window again after loading the page. Its initial
+        // title and visibility alone can race that show and undo our minimize.
+        wait_until(Duration::from_secs(10), "Electron fixture ready", || {
+            journal.contains("WEB_HARNESS_MARKER_v1")
+        });
         let window_id = wait_for_electron_window(pid);
         let hwnd = HWND(window_id as *mut _);
         unsafe {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
-        wait_until(Duration::from_secs(2), || {
+        wait_until(Duration::from_secs(2), "Electron window minimized", || {
             unsafe { IsIconic(hwnd) }.as_bool()
         });
         driver.start_behavior_recording();
@@ -94,7 +103,7 @@ fn minimized_window_is_listed_and_bring_to_front_restores_it() {
         );
         assert!(!restored.is_error(), "restore failed: {}", restored.text());
         assert_eq!(restored.structured()["restored"].as_bool(), Some(true));
-        wait_until(Duration::from_secs(2), || {
+        wait_until(Duration::from_secs(2), "Electron window restored", || {
             !unsafe { IsIconic(hwnd) }.as_bool()
         });
 
@@ -207,12 +216,12 @@ fn wait_for_electron_window(pid: u32) -> u64 {
     }
 }
 
-fn wait_until(timeout: Duration, predicate: impl Fn() -> bool) {
+fn wait_until(timeout: Duration, condition: &str, predicate: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + timeout;
     while !predicate() {
         assert!(
             std::time::Instant::now() < deadline,
-            "condition did not become true within {timeout:?}"
+            "timed out waiting for {condition} after {timeout:?}"
         );
         std::thread::sleep(Duration::from_millis(25));
     }

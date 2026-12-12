@@ -121,12 +121,16 @@ fn corrective_mutations(requested: Frame, observed: Frame) -> &'static [FrameMut
     }
 }
 
-// A window whose size cannot be set, such as Calculator's, can still be moved. Writing the
-// size only when it changes keeps AXSize out of the request, so such a window only needs a
-// settable AXPosition.
-fn initial_mutations(requested: Frame, current: Frame) -> &'static [FrameMutation] {
+fn initial_mutations(
+    requested: Frame,
+    ax: Option<Frame>,
+    window_server: Option<Frame>,
+) -> &'static [FrameMutation] {
     const TOLERANCE: f64 = 2.0;
-    if requested.size_approximately_eq(current, TOLERANCE) {
+    // Stage Manager can report a thumbnail through WindowServer. AX keeps the
+    // logical size, so a move of a fixed-size window can skip the AXSize write.
+    let current = ax.filter(|frame| frame.is_valid()).or(window_server);
+    if current.is_some_and(|frame| requested.size_approximately_eq(frame, TOLERANCE)) {
         &POSITION_ONLY
     } else {
         &FRAME_MUTATION_ORDER
@@ -217,9 +221,8 @@ fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String
         let result = if let Some(target) = target {
             AXUIElementSetMessagingTimeout(target, 2.0);
             let before = window_server_frame(window_id);
-            let mutations = before.map_or(&FRAME_MUTATION_ORDER[..], |before| {
-                initial_mutations(requested, before)
-            });
+            let logical = element_screen_rect(target).map(Frame::from_ax);
+            let mutations = initial_mutations(requested, logical, before);
             if !is_attribute_settable(target, "AXPosition") {
                 Err(format!(
                     "window_id {window_id} does not expose a settable AXPosition"
@@ -455,7 +458,8 @@ mod tests {
                     y: 600.0,
                     ..current
                 },
-                current
+                Some(current),
+                Some(current),
             ),
             &POSITION_ONLY
         );
@@ -465,8 +469,60 @@ mod tests {
                     width: 500.0,
                     ..current
                 },
-                current
+                Some(current),
+                Some(current),
             ),
+            &FRAME_MUTATION_ORDER
+        );
+    }
+
+    #[test]
+    fn a_stage_manager_strip_thumbnail_does_not_turn_a_move_into_a_resize() {
+        // Calculator in the Stage Manager strip: AX keeps the logical
+        // 230 x 408 window, WindowServer reports the 44 x 104 thumbnail.
+        let logical = Frame {
+            x: 414.0,
+            y: 560.0,
+            width: 230.0,
+            height: 408.0,
+        };
+        let thumbnail = Frame {
+            x: 3381.0,
+            y: 1123.0,
+            width: 44.0,
+            height: 104.0,
+        };
+        let move_to_agent_display = Frame {
+            x: -1100.0,
+            y: 150.0,
+            ..logical
+        };
+        assert_eq!(
+            initial_mutations(move_to_agent_display, Some(logical), Some(thumbnail)),
+            &POSITION_ONLY
+        );
+    }
+
+    #[test]
+    fn initial_pass_falls_back_to_window_server_without_a_usable_ax_frame() {
+        let window_server = Frame {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let empty_ax = Frame {
+            width: 0.0,
+            ..window_server
+        };
+        for ax in [None, Some(empty_ax)] {
+            assert_eq!(
+                initial_mutations(window_server, ax, Some(window_server)),
+                &POSITION_ONLY
+            );
+        }
+        assert_eq!(
+            initial_mutations(window_server, None, None),
             &FRAME_MUTATION_ORDER
         );
     }

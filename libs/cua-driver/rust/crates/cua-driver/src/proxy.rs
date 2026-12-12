@@ -265,10 +265,8 @@ pub async fn run_proxy(socket_path: String, text_only: bool) -> anyhow::Result<(
     })
     .await?;
 
-    // Cache the tool list once at startup. The daemon's registry is
-    // static for the lifetime of the daemon, so polling on every
-    // `tools/list` would waste a round-trip per call. Swift does the
-    // same caching in `fetchProxyToolList`.
+    // Keep the stable tool names and shapes for call validation. A fresh
+    // tools/list request also needs live defaults from the daemon.
     let (cached_tools_list, daemon_observes_tool_calls) =
         fetch_tools_list_from_daemon(&socket_path, &session_id)?;
     let cached_tools_list = Arc::new(cached_tools_list);
@@ -776,7 +774,7 @@ fn daemon_owns_tool_observation(result: &serde_json::Value) -> bool {
 /// `cua_driver_core::server::handle_request`:
 /// - `initialize` → static `initialize_result()` (same envelope as the core
 ///   protocol server; the daemon's identity is hidden from the MCP client).
-/// - `tools/list` → return the cached daemon tool list.
+/// - `tools/list` → fetch the current daemon tool list.
 /// - `tools/call` → forward to the daemon and reshape the response into MCP's
 ///   `CallTool.Result`.
 /// - other → method-not-found.
@@ -827,7 +825,19 @@ async fn handle_proxy_tool_request(
             Response::ok(id, initialize_result())
         }
 
-        "tools/list" => Response::ok(id, (**cached_tools_list).clone()),
+        "tools/list" => {
+            let socket = socket_path.to_owned();
+            let session = session_id.to_owned();
+            match tokio::task::spawn_blocking(move || {
+                fetch_tools_list_from_daemon(&socket, &session)
+            })
+            .await
+            {
+                Ok(Ok((list, _))) => Response::ok(id, list),
+                Ok(Err(error)) => Response::error(id, -32603, error.to_string()),
+                Err(error) => Response::error(id, -32603, format!("listing daemon tools: {error}")),
+            }
+        }
 
         "tools/call" => match req.tool_call() {
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),

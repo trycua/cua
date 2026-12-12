@@ -586,20 +586,41 @@ fn restore_focus(pid: i32) {
 
 // ── Activation records ──────────────────────────────────────────────────────
 
-/// Live [`ActivationRecord`]s: the pid each watches and its seen flag.
-static ACTIVATION_RECORDS: Mutex<Vec<(Uuid, i32, Arc<std::sync::atomic::AtomicBool>)>> =
-    Mutex::new(Vec::new());
+/// Which activations an [`ActivationRecord`] counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Watched {
+    /// This pid's activation.
+    Pid(i32),
+    /// Any activation of a pid other than this one: the app that was active
+    /// lost active status.
+    OtherThan(i32),
+}
 
-fn activation_records(
-) -> std::sync::MutexGuard<'static, Vec<(Uuid, i32, Arc<std::sync::atomic::AtomicBool>)>> {
+impl Watched {
+    fn counts(self, activated_pid: i32) -> bool {
+        match self {
+            Self::Pid(pid) => pid == activated_pid,
+            Self::OtherThan(pid) => pid != activated_pid,
+        }
+    }
+}
+
+type RecordEntry = (Uuid, Watched, Arc<std::sync::atomic::AtomicBool>);
+
+/// Live [`ActivationRecord`]s: what each watches and its seen flag.
+static ACTIVATION_RECORDS: Mutex<Vec<RecordEntry>> = Mutex::new(Vec::new());
+
+fn activation_records() -> std::sync::MutexGuard<'static, Vec<RecordEntry>> {
     ACTIVATION_RECORDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// While alive, records whether `pid` was activated, from the activation
-/// notification itself, so an activation that is undone or switched away from
-/// within milliseconds is still seen. `Drop` stops recording.
+/// While alive, records whether `pid` was activated (or, with
+/// [`ActivationRecord::start_other_than`], whether any other app was), from
+/// the activation notification itself, so an activation that is undone or
+/// switched away from within milliseconds is still seen. `Drop` stops
+/// recording.
 pub struct ActivationRecord {
     id: Uuid,
     seen: Arc<std::sync::atomic::AtomicBool>,
@@ -607,10 +628,20 @@ pub struct ActivationRecord {
 
 impl ActivationRecord {
     pub fn start(pid: i32) -> Self {
+        Self::watch(Watched::Pid(pid))
+    }
+
+    /// Record whether any app other than `pid` is activated: `pid`, the
+    /// user's active app, lost active status.
+    pub fn start_other_than(pid: i32) -> Self {
+        Self::watch(Watched::OtherThan(pid))
+    }
+
+    fn watch(watched: Watched) -> Self {
         FocusStealPreventer::shared();
         let id = Uuid::new_v4();
         let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        activation_records().push((id, pid, seen.clone()));
+        activation_records().push((id, watched, seen.clone()));
         Self { id, seen }
     }
 
@@ -626,8 +657,8 @@ impl Drop for ActivationRecord {
 }
 
 fn note_activation(activated_pid: i32) {
-    for (_, pid, seen) in activation_records().iter() {
-        if *pid == activated_pid {
+    for (_, watched, seen) in activation_records().iter() {
+        if watched.counts(activated_pid) {
             seen.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -673,9 +704,22 @@ mod tests {
         drop(record);
         let later = ActivationRecord::start(-4810);
         assert!(!later.seen());
-        assert!(!activation_records()
-            .iter()
-            .any(|(_, pid, seen)| *pid == -4810 && seen.load(std::sync::atomic::Ordering::SeqCst)));
+        let stale = activation_records().iter().any(|(_, watched, seen)| {
+            *watched == Watched::Pid(-4810) && seen.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        assert!(!stale);
+    }
+
+    /// A record of the user's app losing active status counts an activation
+    /// of any other app, the target or a third app, and not its own
+    /// re-activation (trycua/cua#4277).
+    #[test]
+    fn activation_record_other_than_counts_every_other_app() {
+        assert!(!Watched::OtherThan(-4820).counts(-4820));
+        assert!(Watched::OtherThan(-4820).counts(-4821));
+        let record = ActivationRecord::start_other_than(-4820);
+        note_activation(-4822);
+        assert!(record.seen());
     }
 
     /// Dispatcher::add returns a handle, the entry is reachable by

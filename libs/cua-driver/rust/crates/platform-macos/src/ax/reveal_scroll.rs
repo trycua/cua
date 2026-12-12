@@ -35,8 +35,7 @@ pub struct RevealOutcome {
     /// How far the content moved, in points, in the requested direction; `None` when the move was
     /// observed (or the revealed row left the tree) but its distance was not measured.
     pub moved: Option<f64>,
-    /// False when nothing showed that the content moved: the revealed row left the tree and no
-    /// visible reference row was there to tell. The reveal is not repeated, but not claimed either.
+    /// False when the tree changed without confirming movement in the requested direction.
     pub confirmed: bool,
 }
 
@@ -358,89 +357,31 @@ unsafe fn reveal_in(
     }
 
     let rects: Vec<Rect> = nodes.iter().map(|(rect, _)| *rect).collect();
-    // A fully visible leaf: whether it moved (or left) tells whether a reveal
-    // scrolled the content.
     let reference = (0..nodes.len())
         .find(|&i| nodes[i].1 && real_size(nodes[i].0) && contains(viewport, nodes[i].0));
-    let reference_before = reference.map(|i| nodes[i].0);
-    let reference_moved = || {
-        content_moved(
-            reference_before,
-            reference.and_then(|i| element_screen_rect(elements[i])),
-        )
-    };
-
-    // Real frames past the edge first; Chromium's clamped slivers otherwise,
-    // and also when revealing the real frame moved nothing (a row cut off by a
-    // few points can already count as visible to Chromium).
-    let mut outcome = None;
-    if let Some(index) = pick_reveal_target(viewport, direction, distance, &rects) {
-        let before = nodes[index].0;
+    let reveal = |index: usize| {
         perform_action(elements[index], "AXScrollToVisible");
         std::thread::sleep(std::time::Duration::from_millis(150));
-        // A row that became a sliver (clamped to the edge) is not a measurement.
-        outcome = match element_screen_rect(elements[index]).filter(|rect| real_size(*rect)) {
-            // Measured on the element itself.
-            Some(after) => {
-                let moved = match direction {
-                    "down" => before[1] - after[1],
-                    "up" => after[1] - before[1],
-                    "right" => before[0] - after[0],
-                    _ => after[0] - before[0],
-                };
-                (moved > 0.5).then(|| RevealOutcome {
-                    container_role: role.to_owned(),
-                    moved: Some(moved),
-                    confirmed: true,
-                })
-            }
-            // The row left the tree or became a sliver (a virtualized list
-            // recycled it). The reference says whether the content moved; with
-            // no reference the move cannot be ruled out, so this container is
-            // not followed by another (that could scroll twice) and no
-            // distance is claimed.
-            None => match reference_moved() {
-                Some(false) => None,
-                seen => Some(RevealOutcome {
-                    container_role: role.to_owned(),
-                    moved: None,
-                    confirmed: seen == Some(true),
-                }),
-            },
-        };
-    }
-    if outcome.is_none() {
-        if let Some(pick) = pick_clamped(viewport, direction, distance, &nodes) {
-            // A clamped sliver: it scrolled when it now shows at a real size
-            // inside the viewport or the reference moved (or left). Its old
-            // position is estimated from the row count, so the distance is
-            // approximate, and unknown when the row is not shown.
-            let index = pick.index;
-            perform_action(elements[index], "AXScrollToVisible");
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            let after = element_screen_rect(elements[index]);
-            let shown =
-                after.is_some_and(|rect| real_size(rect) && intersect(rect, viewport).is_some());
-            if shown || reference_moved() == Some(true) {
-                let moved = after.filter(|rect| real_size(*rect)).map(|after| {
-                    let past = (pick.rows as f64 - 1.0) * pick.pitch;
-                    let [vx, vy, vw, vh] = viewport;
-                    let moved = match direction {
-                        "down" => vy + vh + past - after[1],
-                        "up" => after[1] + after[3] - (vy - past),
-                        "right" => vx + vw + past - after[0],
-                        _ => after[0] + after[2] - (vx - past),
-                    };
-                    moved.max(1.0)
-                });
-                outcome = Some(RevealOutcome {
-                    container_role: role.to_owned(),
-                    moved,
-                    confirmed: true,
-                });
-            }
-        }
-    }
+        assess_reveal(
+            direction,
+            viewport,
+            nodes[index].0,
+            sliver_frame(elements[index]),
+            reference.map(|i| (nodes[i].0, sliver_frame(elements[i]))),
+        )
+    };
+    // A partially visible row can already count as visible to Chromium.
+    // Only try a clamped row when the first reveal had no observed effect.
+    let outcome = pick_reveal_target(viewport, direction, distance, &rects)
+        .and_then(reveal)
+        .or_else(|| {
+            pick_clamped(viewport, direction, distance, &nodes).and_then(|p| reveal(p.index))
+        })
+        .map(|effect| RevealOutcome {
+            container_role: role.to_owned(),
+            moved: effect.distance,
+            confirmed: effect.confirmed,
+        });
     finish(elements, outcome)
 }
 
@@ -478,16 +419,61 @@ fn contains(outer: Rect, inner: Rect) -> bool {
         && inner[1] + inner[3] <= outer[1] + outer[3]
 }
 
-/// Whether a reveal moved the content, judged on an element that was fully
-/// visible before: it moved, or it left (now a clamped sliver or gone).
-/// `None` without such an element.
-pub fn content_moved(before: Option<Rect>, after: Option<Rect>) -> Option<bool> {
-    let before = before?;
-    Some(match after {
-        None => true,
-        Some(after) if !real_size(after) => true,
-        Some(after) => (after[0] - before[0]).abs() > 0.5 || (after[1] - before[1]).abs() > 0.5,
-    })
+#[derive(Debug, PartialEq)]
+struct RevealEffect {
+    distance: Option<f64>,
+    confirmed: bool,
+}
+
+fn displacement(direction: &str, before: Rect, after: Rect) -> f64 {
+    match direction {
+        "down" => before[1] - after[1],
+        "up" => after[1] - before[1],
+        "right" => before[0] - after[0],
+        _ => after[0] - before[0],
+    }
+}
+
+/// None permits another reveal. A recycled target can disappear while a sticky
+/// reference stays fixed, so treat lost or contradictory evidence as terminal.
+fn assess_reveal(
+    direction: &str,
+    viewport: Rect,
+    before: Rect,
+    after: Option<Rect>,
+    reference: Option<(Rect, Option<Rect>)>,
+) -> Option<RevealEffect> {
+    let unknown = Some(RevealEffect {
+        distance: None,
+        confirmed: false,
+    });
+    let mut changed = false;
+    let mut distance = None;
+    for (start, end) in std::iter::once((before, after)).chain(reference) {
+        if let Some(end) = end.filter(|r| real_size(start) && real_size(*r)) {
+            let delta = displacement(direction, start, end);
+            if delta < -0.5 {
+                return unknown;
+            }
+            if delta > 0.5 {
+                distance.get_or_insert(delta);
+            }
+        }
+        changed |= end != Some(start);
+    }
+    // A sliver has no measurable starting position.
+    let shown = !real_size(before)
+        && after.is_some_and(|r| real_size(r) && intersect(r, viewport).is_some());
+    if shown || distance.is_some() {
+        Some(RevealEffect {
+            distance,
+            confirmed: true,
+        })
+    } else if changed {
+        unknown
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -630,21 +616,51 @@ mod tests {
     }
 
     #[test]
-    fn a_reveal_that_moves_nothing_visible_is_not_confirmed_movement() {
-        let row = [518.0, 301.0, 600.0, 41.0];
-        // Seen live at the top of the page: the reveal changed nothing.
-        assert_eq!(content_moved(Some(row), Some(row)), Some(false));
+    fn recycled_target_does_not_retry_or_assume_direction() {
+        let sticky = row(100.0);
+        let target = row(650.0);
+        let check =
+            |after| assess_reveal("down", VIEWPORT, target, None, Some((sticky, after))).unwrap();
+        for after in [
+            Some(sticky),
+            None,
+            Some(row(150.0)),
+            Some([20.0, 100.0, 600.0, 40.0]),
+        ] {
+            assert!(!check(after).confirmed);
+        }
+        assert_eq!(check(Some(row(80.0))).distance, Some(20.0));
+    }
+
+    #[test]
+    fn conflicting_target_and_reference_motion_stops_without_confirming() {
+        let effect = assess_reveal(
+            "down",
+            VIEWPORT,
+            row(650.0),
+            Some(row(550.0)),
+            Some((row(300.0), Some(row(350.0)))),
+        )
+        .unwrap();
+        assert!(!effect.confirmed);
+        assert_eq!(effect.distance, None);
+    }
+
+    #[test]
+    fn clamped_target_only_reports_a_measured_distance() {
+        let edge = [10.0, 600.0, 600.0, 0.0];
         assert_eq!(
-            content_moved(Some(row), Some([518.0, 260.0, 600.0, 41.0])),
-            Some(true)
+            assess_reveal("down", VIEWPORT, edge, Some(edge), None),
+            None
         );
-        // Scrolled out of view: clamped to a sliver, or gone.
-        assert_eq!(
-            content_moved(Some(row), Some([518.0, 222.0, 600.0, 1.0])),
-            Some(true)
+        let shown = assess_reveal("down", VIEWPORT, edge, Some(row(350.0)), None).unwrap();
+        assert!(shown.confirmed);
+        assert_eq!(shown.distance, None);
+        assert!(
+            !assess_reveal("down", VIEWPORT, edge, None, None)
+                .unwrap()
+                .confirmed
         );
-        assert_eq!(content_moved(Some(row), None), Some(true));
-        assert_eq!(content_moved(None, Some(row)), None);
     }
 
     #[test]

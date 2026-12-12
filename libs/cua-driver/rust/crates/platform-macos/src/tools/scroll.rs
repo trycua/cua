@@ -202,7 +202,7 @@ impl Tool for ScrollTool {
         // keystroke path is background-by-design and untouched.
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
         // Chrome-family browsers (Chrome, Brave, Edge, Vivaldi, Opera): see
-        // `electron_background` below, once the window is known.
+        // `use_ax_scroll` below, once the window is known.
         let chromium_browser = !delivery_mode.is_foreground()
             && super::type_text::is_chromium_identity(
                 &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
@@ -230,7 +230,7 @@ impl Tool for ScrollTool {
         // is dropped and used to report "Sent" while the page never moved, but
         // in front the wheel still works and also reaches content the
         // accessibility route cannot reveal (canvas and virtualized pages).
-        let electron_background = !delivery_mode.is_foreground()
+        let use_ax_scroll = !delivery_mode.is_foreground()
             && (crate::browser::ElectronJs::is_electron(pid)
                 || (chromium_browser && !wheel_reaches_window(pid, window_id)));
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
@@ -482,44 +482,20 @@ impl Tool for ScrollTool {
             None
         };
 
-        if electron_background {
+        if use_ax_scroll && wheel_target.is_none() {
             // A named element that cannot be placed on screen must not fall back
             // to the window's center: that can scroll a different pane.
-            if pre_focus_ptr.is_some() && wheel_target.is_none() {
+            if pre_focus_ptr.is_some() {
                 return ToolResult::error(
                     "scroll: the element has no on-screen frame to scroll at; read the window \
                      again with get_window_state and retry with a current element_token or x,y"
                         .to_string(),
                 );
             }
-            // The cursor shows where the scroll happens, as on the wheel route below.
-            if let Some(target) = wheel_target.as_ref() {
-                let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-                if let Some(wid) = target.wid {
-                    crate::cursor::overlay::send_command(
-                        cursor_key.clone(),
-                        cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-                    );
-                }
-                crate::cursor::overlay::animate_cursor_to_target(
-                    cursor_key.clone(),
-                    target.screen_x,
-                    target.screen_y,
-                    target.rect,
-                )
-                .await;
-                self.state.cursor_registry.update_position(
-                    &cursor_key,
-                    target.screen_x,
-                    target.screen_y,
-                );
-            }
-            return electron_reveal_scroll(
+            return background_reveal_scroll(
                 pid,
                 window_id,
-                wheel_target
-                    .as_ref()
-                    .map(|target| (target.screen_x, target.screen_y)),
+                None,
                 &direction,
                 (step.unsigned_abs() as usize * amount) as f64,
                 pre_focus_ptr,
@@ -543,31 +519,30 @@ impl Tool for ScrollTool {
                             ));
                         }
                     }
-                    // The semantic reveal gate does not authorize pointer
-                    // delivery. Revalidate the stricter route immediately
-                    // before proceeding to wheel dispatch.
-                    if let Some(lease) = _mutation_lease.as_ref() {
-                        if let Err(refusal_result) = lease
-                            .gate_again(
+                    if !use_ax_scroll {
+                        let action =
+                            cua_driver_core::background_input::BackgroundAction::WindowPointer;
+                        // The semantic reveal gate does not authorize pointer
+                        // delivery. Revalidate the stricter route immediately
+                        // before proceeding to wheel dispatch.
+                        if let Some(lease) = _mutation_lease.as_ref() {
+                            if let Err(refusal_result) =
+                                lease.gate_again(wid, pre_focus_ptr, action).await
+                            {
+                                return refusal_result;
+                            }
+                        } else {
+                            match super::gate_background_window_action(
+                                pid,
                                 wid,
                                 pre_focus_ptr,
-                                cua_driver_core::background_input::BackgroundAction::WindowPointer,
+                                action,
                             )
                             .await
-                        {
-                            return refusal_result;
-                        }
-                    } else {
-                        match super::gate_background_window_action(
-                            pid,
-                            wid,
-                            pre_focus_ptr,
-                            cua_driver_core::background_input::BackgroundAction::WindowPointer,
-                        )
-                        .await
-                        {
-                            Ok(lease) => _mutation_lease = Some(lease),
-                            Err(refusal_result) => return refusal_result,
+                            {
+                                Ok(lease) => _mutation_lease = Some(lease),
+                                Err(refusal_result) => return refusal_result,
+                            }
                         }
                     }
                 }
@@ -596,8 +571,8 @@ impl Tool for ScrollTool {
 
             // The cursor glide takes time; if the owner moved the browser out of
             // the front meanwhile, the wheel would now be dropped.
-            if chromium_browser && !wheel_reaches_window(pid, target.wid) {
-                return electron_reveal_scroll(
+            if use_ax_scroll || (chromium_browser && !wheel_reaches_window(pid, target.wid)) {
+                return background_reveal_scroll(
                     pid,
                     window_id,
                     Some((target.screen_x, target.screen_y)),
@@ -729,7 +704,7 @@ impl Tool for ScrollTool {
                         .to_string(),
                 );
             }
-            return electron_reveal_scroll(
+            return background_reveal_scroll(
                 pid,
                 window_id,
                 None,
@@ -815,7 +790,7 @@ fn wheel_reaches_window(pid: i32, window_id: Option<u32>) -> bool {
 /// wheel events: reveal the content just past the edge of the scroll
 /// container under `point` (the window's center when there is no target)
 /// through accessibility. Refuses as before when no container moves.
-async fn electron_reveal_scroll(
+async fn background_reveal_scroll(
     pid: i32,
     window_id: Option<u32>,
     point: Option<(f64, f64)>,
@@ -881,7 +856,7 @@ async fn electron_reveal_scroll(
     match outcome {
         Ok(Some(outcome)) if !outcome.confirmed => ToolResult::text(format!(
             "Sent a {direction} scroll in the background through accessibility (the {}'s content \
-             changed under it), but could not confirm the content moved; read the window again.",
+             changed), but could not confirm movement in that direction; read the window again.",
             outcome.container_role
         ))
         .with_structured(serde_json::json!({

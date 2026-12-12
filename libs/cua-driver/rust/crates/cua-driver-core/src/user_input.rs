@@ -129,6 +129,7 @@ pub struct Read {
     pub events: Vec<UserInputEvent>,
     /// Events after the reader's cursor were dropped to stay within capacity.
     pub history_lost: bool,
+    pub keyboard_unavailable: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,6 +159,8 @@ struct LogState {
     inputs: mpsc::Receiver<(ObservedInput, u64)>,
     events: VecDeque<UserInputEvent>,
     last_seq: u64,
+    keyboard_unavailable: bool,
+    last_keyboard_gap: u64,
     evicted_through: u64,
     /// The newest sequence number a read has returned a cursor for.
     read_through: u64,
@@ -220,6 +223,8 @@ impl UserInputLog {
                 inputs: received,
                 events: VecDeque::new(),
                 last_seq: 0,
+                keyboard_unavailable: false,
+                last_keyboard_gap: 0,
                 evicted_through: 0,
                 read_through: 0,
             }),
@@ -275,6 +280,33 @@ impl UserInputLog {
         self.take_inputs(&mut state, RECORD_DRAIN_LIMIT);
     }
 
+    /// A monitoring interruption has no input event of its own. Advance the
+    /// cursor so even a quiet interval leaves evidence for every reader.
+    pub fn mark_gap(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.take_inputs(&mut state, self.capacity + 1);
+        state.last_seq += 1;
+        state.evicted_through = state.last_seq;
+    }
+
+    /// Mark both edges so a baseline taken during a gap also sees its end.
+    pub fn set_keyboard_unavailable(&self, unavailable: bool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.keyboard_unavailable != unavailable {
+            self.take_inputs(&mut state, self.capacity + 1);
+            state.keyboard_unavailable = unavailable;
+            state.last_seq += 1;
+            state.last_keyboard_gap = state.last_seq;
+            state.evicted_through = state.last_seq;
+        }
+    }
+
     /// The events after `since`, or none and the newest position when
     /// `since` is absent.
     pub fn read(&self, since: Option<Cursor>) -> Result<Read, ReadError> {
@@ -293,6 +325,7 @@ impl UserInputLog {
                 cursor,
                 events: Vec::new(),
                 history_lost: false,
+                keyboard_unavailable: state.keyboard_unavailable,
             });
         };
         if since.epoch != self.epoch || since.seq > state.last_seq {
@@ -307,7 +340,8 @@ impl UserInputLog {
                 .filter(|event| event.seq > since.seq)
                 .cloned()
                 .collect(),
-            history_lost: since.seq < state.evicted_through,
+            history_lost: state.keyboard_unavailable || since.seq < state.evicted_through,
+            keyboard_unavailable: state.keyboard_unavailable || since.seq < state.last_keyboard_gap,
         })
     }
 }
@@ -367,6 +401,21 @@ impl Tool for UserInputEventsTool {
     fn def(&self) -> &ToolDef {
         DEF.get_or_init(|| ToolDef {
             name: TOOL_NAME.into(),
+            #[cfg(target_os = "macos")]
+            description: "Report the mouse and keyboard input the system saw, so you can tell when someone else acted \
+                while you did. Call without `since` to start watching and get a `cursor` with no events. \
+                Pass it back as `since` to read events and a new cursor. Each event has `seq`, \
+                `first_time_ms`, `time_ms`, `count`, `kind` (mouse_move, mouse_down, mouse_up, wheel, \
+                key_down, key_up), `source` (hardware, driver, injected) and best-effort target `pid` and \
+                `window_id`. Mouse events have screen `x`/`y` and clicks include `button`. Consecutive moves \
+                from one source to one window fold until read. Keys carry no identity. macOS estimates \
+                source from sender PID and HID state, uses the window under the pointer or the focused \
+                window for keys, and omits modifier-only changes. Check `input_monitoring` in \
+                check_permissions on `monitor_unavailable`. Secure Event Input sets `keyboard_unavailable: \
+                true` for affected reads. It is sampled and short gaps can be missed. `history_lost: true` \
+                indicates incomplete history. An empty list cannot prove inactivity. Direct delivery to a \
+                process may bypass the session tap.".into(),
+            #[cfg(not(target_os = "macos"))]
             description: "Report the mouse and keyboard input the system saw, so you can tell \
                 when someone else acted while you did. Call it without `since` to start \
                 watching: it returns a `cursor` and no events. Pass that cursor as `since` on \
@@ -447,11 +496,16 @@ impl Tool for UserInputEventsTool {
         if read.history_lost {
             text.push_str("\nSome events after `since` were dropped (history_lost).");
         }
-        ToolResult::text(text).with_structured(json!({
+        let mut data = json!({
             "cursor": read.cursor.to_string(),
             "events": read.events,
             "history_lost": read.history_lost,
-        }))
+        });
+        if read.keyboard_unavailable {
+            text.push_str("\nKeyboard observation unavailable for part or all of this interval.");
+            data["keyboard_unavailable"] = json!(true);
+        }
+        ToolResult::text(text).with_structured(data)
     }
 }
 
@@ -751,6 +805,30 @@ mod tests {
         );
         assert_eq!(next["history_lost"], false);
         assert_eq!(next["cursor"], "1-2");
+    }
+
+    #[tokio::test]
+    async fn a_quiet_keyboard_gap_is_visible_to_each_affected_cursor() {
+        let (tool, log) = tool(Ok(()));
+        let before = start(&log);
+        log.set_keyboard_unavailable(true);
+        let during = tool.invoke(json!({})).await.structured_content.unwrap();
+        assert_eq!(during["keyboard_unavailable"], true);
+        log.set_keyboard_unavailable(false);
+        for since in [during["cursor"].clone(), json!(before.to_string())] {
+            let reply = tool
+                .invoke(json!({"since": since}))
+                .await
+                .structured_content
+                .unwrap();
+            assert_eq!(reply["keyboard_unavailable"], true);
+            assert_eq!(reply["history_lost"], true);
+            assert_eq!(reply["events"], json!([]));
+            let next = log
+                .read(Cursor::parse(reply["cursor"].as_str().unwrap()))
+                .unwrap();
+            assert!(!next.keyboard_unavailable && !next.history_lost);
+        }
     }
 
     #[tokio::test]

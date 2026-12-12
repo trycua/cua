@@ -195,11 +195,10 @@ distinct resolved action IDs.
 | `check_for_update`         | `update.inspect`                                      |
 | `install_ffmpeg`           | `dependency.ffmpeg.plan`, `dependency.ffmpeg.install` |
 
-## Complete public tool-name union
+## Public tool icons
 
-The source-built macOS registry contains 49 tools. Windows adds
-`debug_window_info` and `get_user_input_events`. Linux adds four low-level
-pointer tools. The union is 55 public tool names.
+Windows and macOS share `get_user_input_events`. For the full list of tools
+available on each platform, see the [generated MCP reference](../../../docs/content/docs/cua-driver/reference/mcp-tools/index.mdx).
 
 |   # | Tool                       | Category                    | Platform                              | Primary icon intent                                                   |
 | --: | -------------------------- | --------------------------- | ------------------------------------- | --------------------------------------------------------------------- |
@@ -257,7 +256,7 @@ pointer tools. The union is 55 public tool names.
 |  54 | `mouse_drag`               | Low-level pointer           | Linux only                            | Move held pointer                                                     |
 |  55 | `mouse_button_up`          | Low-level pointer           | Linux only                            | Release button                                                        |
 |  56 | `parallel_mouse_drag`      | Multi-pointer               | Linux only                            | Concurrent drags                                                      |
-|  57 | `get_user_input_events`    | Inspection                  | Windows only                          | User input watch                                                      |
+|  57 | `get_user_input_events`    | Inspection                  | macOS and Windows                     | User input watch                                                      |
 
 ## Linux low-level pointer action keys
 

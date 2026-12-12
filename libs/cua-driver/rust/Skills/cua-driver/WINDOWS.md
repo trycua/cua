@@ -302,7 +302,7 @@ Windows-relevant notes:
   rect / z-order diagnostics for triaging the click chain). It is
   deliberately not part of the cross-platform surface: there is no macOS
   or Linux counterpart.
-- **`get_user_input_events` is a Windows-only tool.** It reports the mouse
+- **`get_user_input_events` runs on Windows and macOS.** It reports the mouse
   and keyboard input the system saw, each event with its `source`
   (`hardware`, `driver` or `injected`) and the window it went to. Only the
   driver's mouse input reports as `driver`; its keys report as `injected`. Call it

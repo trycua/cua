@@ -1160,7 +1160,7 @@ fi
         self.assertEqual(
             expected["platformTools"],
             {
-                "darwin": ["agent_display"],
+                "darwin": ["agent_display", "get_user_input_events"],
                 "linux": [
                     "mouse_button_down",
                     "mouse_button_up",

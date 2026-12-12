@@ -1504,6 +1504,12 @@ pub fn register_all(
         state.clone(),
     )));
     registry.register(Box::new(get_cursor_position::GetCursorPositionTool));
+    registry.register(Box::new(
+        cua_driver_core::user_input::UserInputEventsTool::new(
+            std::sync::Arc::new(crate::user_input_monitor::MacMonitor),
+            cua_driver_core::user_input::process_log(),
+        ),
+    ));
     registry.register(Box::new(move_cursor::MoveCursorTool::new(state.clone())));
     registry.register(Box::new(cursor_tools::SetAgentCursorEnabledTool::new(
         state.clone(),

@@ -76,6 +76,8 @@ pub mod terminal;
 #[cfg(target_os = "macos")]
 pub mod tools;
 #[cfg(target_os = "macos")]
+mod user_input_monitor;
+#[cfg(target_os = "macos")]
 pub mod video_sckit;
 #[cfg(target_os = "macos")]
 pub mod virtual_display;

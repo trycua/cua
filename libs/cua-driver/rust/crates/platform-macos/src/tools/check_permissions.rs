@@ -441,7 +441,7 @@ fn def() -> &'static ToolDef {
             Apple's request APIs are no-ops when the grant is already active, so this is \
             safe to call repeatedly. Pass {\"prompt\": false} for a purely read-only \
             status check.\n\n\
-            Returns: `accessibility` + `screen_recording` (booleans from the TCC \
+            Returns: `accessibility`, `input_monitoring` (optional, for get_user_input_events) and `screen_recording` (booleans from the TCC \
             preflight APIs), `screen_recording_capturable` (a live ScreenCaptureKit \
             probe when `prompt` is true; null on read-only calls), \
             `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, \
@@ -620,7 +620,14 @@ impl Tool for CheckPermissionsTool {
             );
         }
 
+        let listening = crate::user_input_monitor::can_listen();
+        summary.push_str(if listening {
+            "\nInput Monitoring (get_user_input_events): granted"
+        } else {
+            "\nInput Monitoring (get_user_input_events): not granted"
+        });
         let mut structured = serde_json::json!({
+            "input_monitoring": listening,
             "accessibility":               accessibility,
             "screen_recording":            screen_recording,
             "screen_recording_capturable": screen_recording_capturable,

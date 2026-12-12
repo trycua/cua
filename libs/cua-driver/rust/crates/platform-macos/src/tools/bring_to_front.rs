@@ -22,6 +22,7 @@ use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use serde_json::{json, Value};
 
 use crate::ax::bindings::raise_exact_window_of_pid;
+use crate::ax::exact_target::AxWindowId;
 use crate::windows::{overlap_area, WindowBounds, WindowInfo};
 
 pub struct BringToFrontTool;
@@ -157,7 +158,7 @@ struct Occluder {
 struct ExactWindowObservation {
     workspace_frontmost_pid: Option<i32>,
     front_process_matches_target: Option<bool>,
-    focused_window_id: Option<u32>,
+    focused_window: Option<AxWindowId>,
     frontmost_ordinary_window_id: Option<u32>,
     process_front_window_on_display: Option<u32>,
     target_visible_ordinary: bool,
@@ -165,6 +166,27 @@ struct ExactWindowObservation {
 }
 
 impl ExactWindowObservation {
+    fn focused_window_id(self) -> Option<u32> {
+        self.focused_window.map(|window| window.own)
+    }
+
+    fn key_target_for(self, window_id: u32) -> u32 {
+        match self.focused_window {
+            Some(focused) if focused.is(window_id) => focused.own,
+            _ => window_id,
+        }
+    }
+
+    fn matches_target_or_attached_sheet(self, candidate: Option<u32>, window_id: u32) -> bool {
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        candidate == window_id
+            || self
+                .focused_window
+                .is_some_and(|focused| focused.covers_window(candidate, window_id))
+    }
+
     fn frontmost_pid(self, pid: i32) -> Option<i32> {
         match self.front_process_matches_target {
             Some(true) => Some(pid),
@@ -178,15 +200,18 @@ impl ExactWindowObservation {
     }
 
     fn exact_window_focused(self, window_id: u32) -> bool {
-        self.focused_window_id == Some(window_id)
+        self.focused_window
+            .is_some_and(|window| window.is(window_id))
     }
 
     fn exact_window_front_in_process_on_display(self, window_id: u32) -> bool {
-        self.target_visible_ordinary && self.process_front_window_on_display == Some(window_id)
+        self.target_visible_ordinary
+            && self.matches_target_or_attached_sheet(self.process_front_window_on_display, window_id)
     }
 
     fn exact_window_frontmost_ordinary(self, window_id: u32) -> bool {
-        self.target_visible_ordinary && self.frontmost_ordinary_window_id == Some(window_id)
+        self.target_visible_ordinary
+            && self.matches_target_or_attached_sheet(self.frontmost_ordinary_window_id, window_id)
     }
 
     fn exact_window_unobstructed(self) -> bool {
@@ -274,14 +299,21 @@ fn front_window_of_process_on_target_display(
 /// The frontmost layer-0 window above `window_id` that overlaps it, from the
 /// same window list the desktop pointer guard reads. Bounds alone cannot tell
 /// whether it takes pointer events, so it is reported as a possible
-/// obstruction.
-fn occluding_window(windows: &[WindowInfo], window_id: u32) -> Option<Occluder> {
+/// obstruction. An active modal sheet attached above `window_id` is part of the
+/// target window's own modal surface rather than an external occluder.
+fn occluding_window(
+    windows: &[WindowInfo],
+    window_id: u32,
+    focused_window: Option<AxWindowId>,
+) -> Option<Occluder> {
     let target = windows.iter().find(|w| w.window_id == window_id)?;
     windows
         .iter()
         .filter(|w| {
             w.window_id != window_id
                 && w.z_index > target.z_index
+                && !focused_window
+                    .is_some_and(|focused| focused.covers_window(w.window_id, window_id))
                 && overlap_area(&w.bounds, &target.bounds) > 0.0
         })
         .max_by_key(|w| w.z_index)
@@ -307,15 +339,15 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
         pid,
         window_id,
     );
+    let focused_window = crate::ax::bindings::focused_window_id_of_pid(pid);
     ExactWindowObservation {
         workspace_frontmost_pid: crate::apps::frontmost_pid(),
         front_process_matches_target: crate::input::skylight::front_process_matches(pid, window_id),
-        focused_window_id: crate::ax::bindings::focused_window_id_of_pid(pid)
-            .map(|window| window.own),
+        focused_window,
         frontmost_ordinary_window_id,
         process_front_window_on_display,
         target_visible_ordinary,
-        occluder: occluding_window(&windows, window_id),
+        occluder: occluding_window(&windows, window_id, focused_window),
     }
 }
 
@@ -337,12 +369,13 @@ fn confirm_already_front(
     pid: i32,
     window_id: u32,
     mut observe: impl FnMut() -> ExactWindowObservation,
-    request: impl FnOnce() -> bool,
+    request: impl FnOnce(u32) -> bool,
 ) -> Option<(bool, ExactWindowObservation)> {
-    if !already_front(observe(), pid, window_id) {
+    let initial = observe();
+    if !already_front(initial, pid, window_id) {
         return None;
     }
-    let request_accepted = request();
+    let request_accepted = request(initial.key_target_for(window_id));
     let confirmed = observe();
     already_front(confirmed, pid, window_id).then_some((request_accepted, confirmed))
 }
@@ -369,6 +402,12 @@ fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     }
 }
 
+fn resolve_key_target(pid: i32, window_id: u32) -> u32 {
+    crate::ax::bindings::focused_window_id_of_pid(pid)
+        .filter(|focused| focused.is(window_id))
+        .map_or(window_id, |focused| focused.own)
+}
+
 /// Activate `pid` and make `window_id` its key window exactly as
 /// `bring_to_front` does (SkyLight process front, exact make-key, Cocoa
 /// activation, AX raise), then wait for the exact postcondition. Blocking.
@@ -380,12 +419,15 @@ pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
     let Ok(app) = running_application(pid) else {
         return false;
     };
-    crate::input::skylight::set_front_process_persistently(pid, window_id);
-    crate::input::skylight::make_exact_window_key(pid, window_id);
+    let key_target = resolve_key_target(pid, window_id);
+    crate::input::skylight::set_front_process_persistently(pid, key_target);
+    crate::input::skylight::make_exact_window_key(pid, key_target);
     unsafe {
         app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
     };
-    raise_exact_window_of_pid(pid, window_id);
+    if key_target == window_id {
+        raise_exact_window_of_pid(pid, window_id);
+    }
     wait_for_exact_window(pid, window_id).exact_postcondition(pid, window_id)
 }
 
@@ -442,7 +484,7 @@ fn exact_result(
             "frontmost_pid": frontmost_pid,
             "workspace_frontmost_pid": observation.workspace_frontmost_pid,
             "front_process_matches_target": observation.front_process_matches_target,
-            "focused_window_id": observation.focused_window_id,
+            "focused_window_id": observation.focused_window_id(),
             "frontmost_ordinary_window_id": observation.frontmost_ordinary_window_id,
             "process_front_window_on_display": observation.process_front_window_on_display,
             "occluding_window": observation.occluder.map(|occluder| json!({
@@ -581,9 +623,9 @@ impl BringToFrontTool {
                 pid,
                 window_id,
                 || observe_exact_window(pid, window_id),
-                || {
+                |key_target| {
                     let native_key_requested =
-                        crate::input::skylight::make_exact_window_key(pid, window_id);
+                        crate::input::skylight::make_exact_window_key(pid, key_target);
                     let cocoa_accepted =
                         unsafe { app.activateWithOptions(NSApplicationActivationOptions::empty()) };
                     native_key_requested || cocoa_accepted
@@ -598,16 +640,21 @@ impl BringToFrontTool {
             // native-key. Pair both with public Cocoa activation and re-assert
             // only the exact AX window below; the three independent
             // postconditions remain authoritative over every request receipt.
+            let key_target = resolve_key_target(pid, window_id);
             let skylight_process_accepted =
-                crate::input::skylight::set_front_process_persistently(pid, window_id);
+                crate::input::skylight::set_front_process_persistently(pid, key_target);
             let skylight_exact_accepted =
-                crate::input::skylight::make_exact_window_key(pid, window_id);
+                crate::input::skylight::make_exact_window_key(pid, key_target);
             let cocoa_accepted = unsafe {
                 app.activateWithOptions(
                     NSApplicationActivationOptions::NSApplicationActivateAllWindows,
                 )
             };
-            let ax_window_requested = raise_exact_window_of_pid(pid, window_id);
+            let ax_window_requested = if key_target == window_id {
+                raise_exact_window_of_pid(pid, window_id)
+            } else {
+                false
+            };
             let path = match (
                 skylight_process_accepted,
                 skylight_exact_accepted,
@@ -752,7 +799,7 @@ mod tests {
         ExactWindowObservation {
             workspace_frontmost_pid,
             front_process_matches_target,
-            focused_window_id,
+            focused_window: focused_window_id.map(AxWindowId::window),
             frontmost_ordinary_window_id,
             process_front_window_on_display: frontmost_ordinary_window_id,
             target_visible_ordinary,
@@ -768,7 +815,7 @@ mod tests {
         ExactWindowObservation {
             workspace_frontmost_pid: Some(42),
             front_process_matches_target: Some(true),
-            focused_window_id,
+            focused_window: focused_window_id.map(AxWindowId::window),
             frontmost_ordinary_window_id: global_front_window_id,
             process_front_window_on_display,
             target_visible_ordinary: true,
@@ -958,7 +1005,8 @@ mod tests {
             42,
             7,
             || reads.next().unwrap(),
-            || {
+            |key_target| {
+                assert_eq!(key_target, 7);
                 requested = true;
                 true
             },
@@ -968,7 +1016,7 @@ mod tests {
 
         let mut reads = [front, front].into_iter();
         assert_eq!(
-            confirm_already_front(42, 7, || reads.next().unwrap(), || true),
+            confirm_already_front(42, 7, || reads.next().unwrap(), |_| true),
             Some((true, front))
         );
 
@@ -978,7 +1026,7 @@ mod tests {
                 42,
                 7,
                 || sibling_on_top,
-                || {
+                |_| {
                     requested = true;
                     true
                 }
@@ -1056,24 +1104,25 @@ mod tests {
         let target = window(7, 42, 10, 100.0);
         let covering = |z_index| window(400, 200, z_index, 300.0);
         assert_eq!(
-            occluding_window(&[target.clone(), covering(20)], 7),
+            occluding_window(&[target.clone(), covering(20)], 7, None),
             Some(Occluder {
                 pid: 200,
                 window_id: 400
             })
         );
         // Below the target.
-        assert_eq!(occluding_window(&[target.clone(), covering(5)], 7), None);
+        assert_eq!(occluding_window(&[target.clone(), covering(5)], 7, None), None);
         // Front, but on the other display.
         assert_eq!(
-            occluding_window(&[target.clone(), window(400, 200, 20, 2000.0)], 7),
+            occluding_window(&[target.clone(), window(400, 200, 20, 2000.0)], 7, None),
             None
         );
         // The frontmost of several wins.
         assert_eq!(
             occluding_window(
                 &[target.clone(), covering(20), window(500, 300, 30, 500.0)],
-                7
+                7,
+                None,
             ),
             Some(Occluder {
                 pid: 300,
@@ -1081,7 +1130,29 @@ mod tests {
             })
         );
         // A target that is not on screen has no occluder to report.
-        assert_eq!(occluding_window(&[covering(20)], 7), None);
+        assert_eq!(occluding_window(&[covering(20)], 7, None), None);
+        // An active modal sheet attached above the target is not an occluder,
+        // while an unrelated window overlapping above it still is.
+        let sheet = window(70, 42, 20, 150.0);
+        assert_eq!(
+            occluding_window(
+                &[target.clone(), sheet.clone()],
+                7,
+                Some(AxWindowId::sheet(70, 7)),
+            ),
+            None
+        );
+        assert_eq!(
+            occluding_window(
+                &[target, sheet, covering(30)],
+                7,
+                Some(AxWindowId::sheet(70, 7)),
+            ),
+            Some(Occluder {
+                pid: 200,
+                window_id: 400
+            })
+        );
     }
 
     #[test]
@@ -1283,5 +1354,107 @@ mod tests {
         assert_eq!(structured["status"], "activated");
         assert_eq!(structured["activated"], true);
         assert_eq!(structured["exact_window_effect"]["verified"], true);
+    }
+    #[test]
+    fn attached_modal_sheet_satisfies_parent_window_postcondition_and_already_front() {
+        // Sheet 70 attached to parent window 43 (e.g. NSOpenPanel over VS Code).
+        let with_sheet = ExactWindowObservation {
+            workspace_frontmost_pid: Some(42),
+            front_process_matches_target: Some(true),
+            focused_window: Some(AxWindowId::sheet(70, 43)),
+            frontmost_ordinary_window_id: Some(70),
+            process_front_window_on_display: Some(70),
+            target_visible_ordinary: true,
+            occluder: None,
+        };
+        assert!(already_front(with_sheet, 42, 43));
+        assert_eq!(
+            classify_exact_outcome(true, 42, 43, with_sheet),
+            ExactOutcome::Activated
+        );
+        let structured = exact_result(42, 43, "already_front", true, with_sheet)
+            .structured_content
+            .expect("structured result");
+        assert_eq!(structured["activated"], true);
+        assert_eq!(structured["exact_window_effect"]["focused"], true);
+        assert_eq!(
+            structured["exact_window_effect"]["front_in_process_on_display"],
+            true
+        );
+        assert_eq!(
+            structured["exact_window_effect"]["frontmost_ordinary"],
+            true
+        );
+        // Wire schema preserves focused_window_id as the sheet's own CGWindowID.
+        assert_eq!(structured["observed"]["focused_window_id"], 70);
+
+        // confirm_already_front must keep native key focus on the sheet (70),
+        // not fight it by targeting the parent window (43).
+        let mut key_targets = Vec::new();
+        let confirmed = confirm_already_front(
+            42,
+            43,
+            || with_sheet,
+            |target| {
+                key_targets.push(target);
+                true
+            },
+        );
+        assert_eq!(confirmed, Some((true, with_sheet)));
+        assert_eq!(key_targets, vec![70]);
+
+        // Focused parent window (43) does NOT satisfy a request targeting sheet 70.
+        let parent_focused = ExactWindowObservation {
+            focused_window: Some(AxWindowId::window(43)),
+            frontmost_ordinary_window_id: Some(43),
+            process_front_window_on_display: Some(43),
+            ..with_sheet
+        };
+        assert!(!already_front(parent_focused, 42, 70));
+        assert_eq!(
+            classify_exact_outcome(true, 42, 70, parent_focused),
+            ExactOutcome::Partial
+        );
+    }
+
+    #[test]
+    fn nested_modal_sheet_satisfies_root_and_intermediate_sheet_but_rejects_sibling_or_parent_above() {
+        // GoToWindow 82 -> NSOpenPanel 70 -> MainWindow 43.
+        let nested = ExactWindowObservation {
+            workspace_frontmost_pid: Some(42),
+            front_process_matches_target: Some(true),
+            focused_window: Some(AxWindowId::nested_sheet(82, &[70], 43)),
+            frontmost_ordinary_window_id: Some(82),
+            process_front_window_on_display: Some(82),
+            target_visible_ordinary: true,
+            occluder: None,
+        };
+        for target in [43, 70, 82] {
+            assert!(already_front(nested, 42, target), "target {target}");
+            assert_eq!(
+                classify_exact_outcome(true, 42, target, nested),
+                ExactOutcome::Activated,
+                "target {target}"
+            );
+        }
+        // Sibling window 99 is still rejected.
+        assert!(!already_front(nested, 42, 99));
+        assert_eq!(
+            classify_exact_outcome(true, 42, 99, nested),
+            ExactOutcome::Partial
+        );
+
+        // Parent window 43 sitting in front of sheet 70 does NOT satisfy sheet 70.
+        let parent_in_front = ExactWindowObservation {
+            frontmost_ordinary_window_id: Some(43),
+            process_front_window_on_display: Some(43),
+            ..nested
+        };
+        assert!(!parent_in_front.exact_window_front_in_process_on_display(70));
+        assert!(!parent_in_front.exact_window_frontmost_ordinary(70));
+        assert_eq!(
+            classify_exact_outcome(true, 42, 70, parent_in_front),
+            ExactOutcome::Partial
+        );
     }
 }

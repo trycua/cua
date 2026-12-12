@@ -45,7 +45,7 @@ fn def() -> &'static ToolDef {
             \n\
             A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
             \n\
-            Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
+            Refusals: `window_id_not_found` reports whether the requested pid still exists (`stale_pid_alive`); if false, call `list_windows` without that pid to refresh both IDs. `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
         input_schema: cua_driver_core::window_state_view::extend_input_schema(serde_json::json!({
             "type": "object",
             "required": ["pid", "window_id"],
@@ -1144,20 +1144,31 @@ fn window_scope_refusal(
     match scope {
         // Resolved, or resolvable-as-degraded — the caller gets a response.
         WindowScope::Matched | WindowScope::AxUnresolved { .. } => None,
-        WindowScope::NotFound => Some(
-            ToolResult::error(format!(
-                "window_id {window_id} is not a live window (closed, or the id is stale). \
-                 Refusing to return an accessibility tree, because the elements reachable \
-                 under pid {pid} belong to other surfaces — not to the window you asked \
-                 for. Call list_windows for current window_ids."
-            ))
-            .with_structured(serde_json::json!({
-                "code": "window_id_not_found",
-                "pid": pid,
-                "window_id": window_id,
-                "suggestion": "call list_windows for current window_ids; the window may have closed"
-            })),
-        ),
+        WindowScope::NotFound => {
+            // PID existence is a point-in-time observation, not proof of app identity.
+            let alive = super::process_exists(pid);
+            let suggestion = if alive {
+                format!("Call list_windows with pid={pid} for current window_ids.")
+            } else {
+                format!(
+                    "No process was found for pid {pid}. Call list_windows without the old pid \
+                     and select the app's current pid and window_id."
+                )
+            };
+            Some(
+                ToolResult::error(format!(
+                    "window_id {window_id} is not a live window (closed, or the id is stale). \
+                     Refusing to return another window's accessibility tree. {suggestion}"
+                ))
+                .with_structured(serde_json::json!({
+                    "code": "window_id_not_found",
+                    "pid": pid,
+                    "window_id": window_id,
+                    "stale_pid_alive": alive,
+                    "suggestion": suggestion,
+                })),
+            )
+        }
         WindowScope::OwnerPidMismatch {
             owner_pid,
             owner_app_name,
@@ -1529,14 +1540,21 @@ mod window_scope_contract_tests {
     }
 
     #[test]
-    fn stale_window_id_is_a_structured_not_found() {
-        let s = structured(
-            window_scope_refusal(800, 67340, &WindowScope::NotFound).expect("must refuse"),
-        );
-        assert_eq!(s["code"], "window_id_not_found");
-        assert_eq!(s["pid"], 800);
-        assert_eq!(s["window_id"], 67340);
-        assert!(s["suggestion"].as_str().unwrap().contains("list_windows"));
+    fn stale_window_id_reports_whether_the_requested_pid_still_exists() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let exited = child.id() as i32;
+        child.wait().unwrap();
+
+        for (pid, alive) in [(std::process::id() as i32, true), (exited, false)] {
+            let s = structured(
+                window_scope_refusal(pid, 67340, &WindowScope::NotFound).expect("must refuse"),
+            );
+            assert_eq!(s["code"], "window_id_not_found");
+            assert_eq!(s["pid"], pid);
+            assert_eq!(s["window_id"], 67340);
+            assert_eq!(s["stale_pid_alive"], alive);
+            assert!(s["suggestion"].as_str().unwrap().contains("list_windows"));
+        }
     }
 
     /// Issue #2237's reported case: TextEdit's Open panel window belongs to the

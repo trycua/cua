@@ -385,6 +385,8 @@ macos-swiftui-left-click-ax-background|harness_swiftui_counter_background
 macos-swiftui-set-value-ax-background|harness_swiftui_set_value_background
 macos-swiftui-popover-open-ax-foreground|harness_swiftui_popover_foreground
 macos-swiftui-menu-open-ax-background|harness_swiftui_menu_button_background
+macos-swiftui-menu-open-after-user-input-ax-background|harness_swiftui_menu_button_waits_for_the_user_to_go_idle
+macos-swiftui-menu-open-while-typing-ax-background|harness_swiftui_menu_button_never_rises_while_the_user_types
 macos-swiftui-form-toggle-label-ax-not-applicable|harness_swiftui_form_toggle_label
 macos-swiftui-verify-state-ax-not-applicable|harness_swiftui_verify_state
 EOF
@@ -428,6 +430,9 @@ EOF
     # it); set CUA_TEST_REQUIRE_TK=1 where Tk is provisioned.
     run_test tk-pointer-click env -u CUA_E2E_RECORDINGS_ROOT \
       cargo test -p cua-driver-e2e --test tk_pointer_click_macos_test -- \
+      --ignored --nocapture --test-threads=1
+    run_test java-awt-click env -u CUA_E2E_RECORDINGS_ROOT \
+      cargo test -p cua-driver-e2e --test java_awt_click_macos_test -- \
       --ignored --nocapture --test-threads=1
     run_test tk-pointer-toolkit-detect cargo test -p platform-macos --lib \
       input::pointer_toolkit::tests:: -- --ignored --nocapture --test-threads=1

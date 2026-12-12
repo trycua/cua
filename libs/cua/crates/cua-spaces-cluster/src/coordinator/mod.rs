@@ -717,7 +717,20 @@ impl Coordinator {
                     },
                 );
             }
-            let names: Vec<String> = g.nodes.keys().cloned().collect();
+            // A direct host that was draining with nothing running on it is
+            // one the first discovery either lists again (adding it afresh,
+            // which starts its poller) or removes: dialing it first is how a
+            // store full of #6204's duplicates opened a connection per row.
+            let busy: std::collections::HashSet<String> =
+                g.inflight.values().map(|f| f.node.clone()).collect();
+            let names: Vec<String> = g
+                .nodes
+                .iter()
+                .filter(|(name, n)| {
+                    !(n.row.via == "direct" && n.row.state == "draining" && !busy.contains(*name))
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
             for name in names {
                 me.spawn_poller(&mut g, &name);
             }

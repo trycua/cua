@@ -522,4 +522,30 @@ mod tests {
         assert_eq!(l.progress, ListProgress::default());
         assert!(!home.path().join(RELAY_DIRECTORY_FILE).exists());
     }
+
+    /// A computer added by hand (`cua spaces add relay:<id>`) is in the
+    /// registry and on the relay: listing it keeps the stored record and
+    /// still carries what the directory says about its sharing (#8689).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_relay_space_still_lists_its_sharing() {
+        let home = tempfile::tempdir().unwrap();
+        let (url, open, _) = slow_relay(two_computers()).await;
+        open.send(true).unwrap();
+        let spaces = spaces_in(home.path());
+        spaces
+            .registry()
+            .upsert(local_space("relay:aaaaaaaaaaaaaaaa"), Default::default())
+            .unwrap();
+        spaces.set_relay(Some(RelayAccount::new(
+            &url,
+            Arc::new(StaticToken("t".into())),
+        )));
+        let all = spaces.list_all().await.unwrap();
+        let stored = all
+            .iter()
+            .find(|s| s.id == "relay:aaaaaaaaaaaaaaaa")
+            .expect("listed");
+        assert_eq!(all.iter().filter(|s| s.id == stored.id).count(), 1);
+        assert!(stored.sharing.is_some(), "{stored:?}");
+    }
 }

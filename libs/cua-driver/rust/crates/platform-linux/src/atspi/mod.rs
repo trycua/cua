@@ -139,6 +139,10 @@ pub struct AtspiTreeResult {
     /// False when the bounds phase ran out of time; some indexed elements then
     /// carry no frame even though they exist.
     pub bounds_complete: bool,
+    /// Set when the walk finished but deliberately published no frames
+    /// (compositor identity unproven, or niri client-side decoration margins).
+    /// `bounds_complete` can still be true; element_token actions still work.
+    pub frame_suppressed: Option<String>,
     /// Wall time the native snapshot took (walk + bounds), in milliseconds.
     pub elapsed_ms: u128,
 }
@@ -149,14 +153,26 @@ pub struct AtspiTreeResult {
 pub const DEFAULT_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl AtspiTreeResult {
-    fn from_walked(walked: native::WalkedTree, query: Option<&str>) -> Self {
-        let md = match query {
-            Some(q) => cua_driver_core::element_query::filter_tree(&walked.markdown, q),
-            None => walked.markdown,
+    /// `max_elements` caps a `query` read's matching rows, as the walk
+    /// counted them; the filter cuts any the walk could not count in time
+    /// (an unlabelled control's "of M" total) and says the tree was cut.
+    fn from_walked(
+        walked: native::WalkedTree,
+        query: Option<&str>,
+        max_elements: Option<usize>,
+    ) -> Self {
+        let (md, cut) = match query {
+            Some(q) => cua_driver_core::element_query::filter_rows(
+                &walked.rows,
+                &cua_driver_core::element_query::Query::parse(q),
+                max_elements.unwrap_or(usize::MAX),
+            ),
+            None => (walked.markdown, false),
         };
         let (truncated, truncation_reason, nodes_visited, nodes_pending) = match &walked.truncation
         {
             Some(t) => (true, Some(t.reason.to_owned()), t.visited, t.pending),
+            None if cut => (true, Some("node_budget".to_owned()), walked.nodes.len(), 0),
             None => (false, None, walked.nodes.len(), 0),
         };
         AtspiTreeResult {
@@ -172,6 +188,7 @@ impl AtspiTreeResult {
             nodes_visited,
             nodes_pending,
             bounds_complete: walked.bounds_complete,
+            frame_suppressed: walked.bounds_suppressed,
             elapsed_ms: walked.elapsed.as_millis(),
         }
     }
@@ -194,10 +211,11 @@ pub(crate) fn walk_tree_for_recording(
     xid: u64,
     timeout: std::time::Duration,
 ) -> AtspiTreeResult {
-    if let Ok(Some(walked)) = native::walk_tree_bounded_with_timeout(pid, xid, None, None, timeout)
+    if let Ok(Some(walked)) =
+        native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout)
     {
         if !walked.markdown.is_empty() {
-            return AtspiTreeResult::from_walked(walked, None);
+            return AtspiTreeResult::from_walked(walked, None, None);
         }
     }
     walk_via_x11_properties(xid, None)
@@ -254,7 +272,14 @@ pub fn walk_tree_bounded_within(
         if remaining.is_zero() {
             break;
         }
-        match native::walk_tree_bounded_with_timeout(pid, xid, max_elements, max_depth, remaining) {
+        match native::walk_tree_bounded_with_timeout(
+            pid,
+            xid,
+            query,
+            max_elements,
+            max_depth,
+            remaining,
+        ) {
             Ok(Some(walked)) => {
                 // `nodes.len() <= 1` == only the root window resolved: the
                 // cold-registry symptom. Accept any real tree immediately; only
@@ -267,7 +292,7 @@ pub fn walk_tree_bounded_within(
                 if !walked.markdown.is_empty()
                     && (walked.nodes.len() > 1 || walked.truncation.is_some() || is_last)
                 {
-                    return AtspiTreeResult::from_walked(walked, query);
+                    return AtspiTreeResult::from_walked(walked, query, max_elements);
                 }
                 if walked.truncation.is_some() {
                     // Out of time before the application even answered.
@@ -287,7 +312,7 @@ pub fn walk_tree_bounded_within(
     }
     if let Some(walked) = last_partial {
         if !walked.markdown.is_empty() || walked.truncation.is_some() {
-            let mut result = AtspiTreeResult::from_walked(walked, query);
+            let mut result = AtspiTreeResult::from_walked(walked, query, max_elements);
             if result.nodes.is_empty() {
                 // Nothing came back in time: the X11 property tree is the
                 // best discovery aid, but say WHY it is all we have.
@@ -652,6 +677,11 @@ pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
     native::focused_is_editable(pid)
 }
 
+/// Text of the tooltips `pid` shows right now (AT-SPI `tool tip` top-levels).
+pub fn tooltip_texts(pid: u32) -> Vec<String> {
+    native::tooltip_texts(pid)
+}
+
 /// `(role, name)` of the accessible holding the widget focus, from the
 /// focus-event log only (no tree walk). See `native::focused_control`.
 pub fn focused_control(pid: u32) -> Option<(String, String)> {
@@ -881,6 +911,7 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
                 nodes_visited: 0,
                 nodes_pending: 0,
                 bounds_complete: true,
+                frame_suppressed: None,
                 elapsed_ms: 0,
             }
         }
@@ -953,6 +984,7 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
         nodes_visited: 0,
         nodes_pending: 0,
         bounds_complete: true,
+        frame_suppressed: None,
         elapsed_ms: 0,
     }
 }
@@ -1028,6 +1060,10 @@ mod budget_tests {
             };
         native::WalkedTree {
             markdown: "- [0] frame \"Untitled\"\n  - [1] push button \"OK\"\n".into(),
+            rows: vec![
+                (0, "- [0] frame \"Untitled\"".into()),
+                (1, "- [1] push button \"OK\"".into()),
+            ],
             nodes: vec![
                 node(0, "frame", "Untitled", 0, vec![]),
                 node(1, "push button", "OK", 1, vec!["click".into()]),
@@ -1037,13 +1073,27 @@ mod budget_tests {
             window_scoped: true,
             truncation,
             bounds_complete: false,
+            bounds_suppressed: None,
             elapsed: std::time::Duration::from_millis(1234),
         }
     }
 
     #[test]
+    fn suppressed_frames_are_reported_separately_from_incomplete_bounds() {
+        let mut tree = walked(None);
+        tree.bounds_complete = true;
+        tree.bounds_suppressed = Some("client-side decoration margins".into());
+        let result = AtspiTreeResult::from_walked(tree, None, None);
+        assert!(result.bounds_complete);
+        assert_eq!(
+            result.frame_suppressed.as_deref(),
+            Some("client-side decoration margins")
+        );
+    }
+
+    #[test]
     fn complete_walk_reports_no_truncation_and_counts_nodes() {
-        let result = AtspiTreeResult::from_walked(walked(None), None);
+        let result = AtspiTreeResult::from_walked(walked(None), None, None);
         assert!(result.trusted);
         assert!(!result.truncated);
         assert_eq!(result.truncation_reason, None);
@@ -1052,6 +1102,22 @@ mod budget_tests {
         assert!(!result.bounds_complete);
         assert_eq!(result.elapsed_ms, 1234);
         assert_eq!(result.bounds, vec![(1, 10, 10, 50, 20)]);
+    }
+
+    /// A query read keeps at most `max_elements` matching rows, even ones
+    /// the walk could not count, and says the tree was cut (#6270).
+    #[test]
+    fn a_query_read_keeps_at_most_max_elements_matches() {
+        let result = AtspiTreeResult::from_walked(walked(None), Some("untitled|ok"), Some(1));
+        assert_eq!(result.tree_markdown, "- [0] frame \"Untitled\"\n");
+        assert!(result.truncated);
+        assert_eq!(result.truncation_reason.as_deref(), Some("node_budget"));
+        // Nodes stay the unfiltered walk, so indices stay valid.
+        assert_eq!(result.nodes.len(), 2);
+
+        let all = AtspiTreeResult::from_walked(walked(None), Some("untitled|ok"), Some(2));
+        assert!(!all.truncated);
+        assert_eq!(all.tree_markdown.lines().count(), 2);
     }
 
     #[test]
@@ -1063,6 +1129,7 @@ mod budget_tests {
                 pending: 17,
             })),
             Some("ok"),
+            None,
         );
         assert!(result.truncated);
         assert_eq!(result.truncation_reason.as_deref(), Some("timeout"));

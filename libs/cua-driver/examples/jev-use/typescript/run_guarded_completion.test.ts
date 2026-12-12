@@ -342,7 +342,10 @@ if (process.argv[2] === '--fixture-run') {
     const { events, receipt, status, jsonl, stderr } = runScenario({ mode: 'duplicate-submit' });
     assert.equal(status, 0, stderr);
     const steps = events.filter((event) => event.event === 'step');
-    assert.deepEqual(steps.map((step) => step.decision_route), ['provider', 'provider']);
+    assert.deepEqual(
+      steps.map((step) => step.decision_route),
+      ['provider', 'provider']
+    );
     assert.equal(Object.hasOwn(steps[0], 'guarded_completion'), false);
     assert.deepEqual(steps[1].guarded_completion, {
       status: 'declined',
@@ -352,7 +355,10 @@ if (process.argv[2] === '--fixture-run') {
     assert.deepEqual(steps[1].probabilities, { 'submit-form': 1, reobserve: 0, abstain: 0 });
     assert.deepEqual(
       receipt.actions.map((action: Record<string, unknown>) => [action.tool, action.ref]),
-      [['browser_type', 'p1:0'], ['browser_click', 'p2:1']]
+      [
+        ['browser_type', 'p1:0'],
+        ['browser_click', 'p2:1'],
+      ]
     );
     assert.equal(events.at(-1)?.outcome, 'verified');
     assert.equal(jsonl.includes(TOKEN), false);

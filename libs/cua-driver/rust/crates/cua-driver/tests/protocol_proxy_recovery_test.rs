@@ -343,7 +343,7 @@ async fn session_active(endpoint: &str, label: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn real_proxies_recover_from_control_loss_without_waiting_for_stdin() {
+async fn real_proxy_reconnects_after_control_loss_on_the_same_stdio_session() {
     #[cfg(unix)]
     let directory = tempfile::Builder::new()
         .prefix("cua-recovery-")
@@ -419,11 +419,6 @@ async fn real_proxies_recover_from_control_loss_without_waiting_for_stdin() {
         .send(())
         .expect("idle control must still be connected");
     assert!(idle.stdin.is_some(), "retain stdin during control loss");
-    assert!(
-        !idle.process.exit().success(),
-        "lost control must fail the proxy"
-    );
-    idle.eof();
     session_absent(&daemon_endpoint, "idle-client").await;
     session_active(&daemon_endpoint, "survivor").await;
     survivor.call("get_config", json!({"session":"survivor"}));
@@ -432,14 +427,21 @@ async fn real_proxies_recover_from_control_loss_without_waiting_for_stdin() {
         "daemon must survive selective loss"
     );
 
-    let mut fresh = Client::spawn(&proxy_endpoint);
+    // Use the original stdin without a second initialize. Keep the new
+    // control open until client EOF so it owns the replacement session.
+    idle.call("get_config", json!({}));
     let _fresh_control = tokio::time::timeout(BOUND, controls.recv())
         .await
-        .unwrap()
+        .expect("proxy must establish a new control connection")
         .unwrap();
-    fresh.call("get_config", json!({}));
-    fresh.call("start_session", json!({"session":"fresh-client"}));
-    fresh.call("get_session", json!({"session":"fresh-client"}));
+    idle.call("start_session", json!({"session":"fresh-client"}));
+    idle.call("get_session", json!({"session":"fresh-client"}));
+    session_active(&daemon_endpoint, "fresh-client").await;
+    drop(idle.stdin.take());
+    assert!(idle.process.exit().success());
+    idle.eof();
+    session_absent(&daemon_endpoint, "fresh-client").await;
+    session_active(&daemon_endpoint, "survivor").await;
     survivor.call("get_config", json!({"session":"survivor"}));
     relay_task.abort();
 }

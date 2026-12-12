@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 // ── Function-pointer typedefs ──────────────────────────────────────────────
 
 /// `void SLEventPostToPid(pid_t, CGEventRef)`
-type PostToPidFn = unsafe extern "C" fn(pid_t, *mut c_void);
+pub(super) type PostToPidFn = unsafe extern "C" fn(pid_t, *mut c_void);
 
 /// `void SLEventSetAuthenticationMessage(CGEventRef, id)`
 type SetAuthMsgFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
@@ -268,7 +268,8 @@ const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(
 /// `pid` only; the user's front app receives nothing and keeps key focus.
 ///
 /// Sequence, measured on LibreOffice (VCL) where each step alone is ignored:
-/// 1. defocus record (0x0d, 0x8a=2) for the app's current key window;
+/// 1. defocus record (0x0d, 0x8a=2) for the app's current key window, unless
+///    that is already `target`;
 /// 2. focus record (0x0d, 0x8a=1) for `target`;
 /// 3. the make-key record pair (0x01/0x02) for `target`, as
 ///    [`make_exact_window_key`] sends after fronting, here without fronting.
@@ -288,7 +289,7 @@ pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) ->
         note_post_status(unsafe { post(psn.as_ptr() as *const c_void, record.as_ptr()) })
     };
     let mut ok = true;
-    if let Some(current) = current {
+    if let Some(current) = defocused(current, target) {
         let mut defocus = focus_record(current);
         defocus[0x8A] = 0x02;
         ok &= send(&defocus);
@@ -302,6 +303,12 @@ pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) ->
         ok &= send(&make_key_window_record(target, event_kind));
     }
     ok
+}
+
+/// The window the key records defocus first: none when it is `target`, since a
+/// Qt app that loses and regains key resets the focus to its default field.
+fn defocused(current: Option<u32>, target: u32) -> Option<u32> {
+    current.filter(|&c| c != target)
 }
 
 /// Wait until the app's focus has settled on `target`, for at most `budget`.
@@ -676,10 +683,24 @@ unsafe fn extract_event_record(event_ptr: *mut c_void) -> *mut c_void {
 /// Returns `true` when `SLEventPostToPid` resolved and the post was attempted.
 /// Returns `false` when the SPI is absent — caller falls back to `CGEvent::post_to_pid`.
 pub(super) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_message: bool) -> bool {
-    let post_fn = match post_to_pid_fn() {
-        Some(f) => f,
-        None => return false,
-    };
+    match prepare_post_to_pid(pid, event_ptr, attach_auth_message) {
+        Some(post_fn) => {
+            unsafe { post_fn(pid, event_ptr) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Everything [`post_to_pid`] does before it submits: resolves
+/// `SLEventPostToPid` and attaches the authentication message. Returns the
+/// function to submit `event_ptr` with, or `None` when the SPI is absent.
+pub(super) fn prepare_post_to_pid(
+    pid: pid_t,
+    event_ptr: *mut c_void,
+    attach_auth_message: bool,
+) -> Option<PostToPidFn> {
+    let post_fn = post_to_pid_fn()?;
 
     if attach_auth_message {
         // Build and attach SLSEventAuthenticationMessage.
@@ -710,13 +731,12 @@ pub(super) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_messag
         }
     }
 
-    unsafe { post_fn(pid, event_ptr) };
-    true
+    Some(post_fn)
 }
 
-/// Stamp `(x, y)` via `CGEventSetWindowLocation`. Background clicks use the
-/// window-local point on macOS 27+, or the screen point on earlier releases,
-/// for both SkyLight and public PID routes. Returns `true` when the SPI resolved.
+/// Stamp `(x, y)` as the event's window location via
+/// `CGEventSetWindowLocation`; a real click carries its window-local point
+/// there. Returns `true` when the SPI resolved.
 pub(super) fn set_window_location(event_ptr: *mut c_void, x: f64, y: f64) -> bool {
     match set_window_loc_fn() {
         Some(f) => {
@@ -1199,6 +1219,60 @@ fn focus_record(wid: u32) -> [u8; 0xF8] {
     buf
 }
 
+/// The focus and defocus records are AppKit's own application events: type
+/// 0x0d is `NSEventTypeAppKitDefined` and byte 0x8a its subtype, 1
+/// `NSEventSubtypeApplicationActivated` and 2 `...ApplicationDeactivated`.
+/// Posted to one process only, they change what that app's AppKit believes
+/// (`NSApp.isActive`); WindowServer's front process stays as it is.
+const APPKIT_APPLICATION_ACTIVATED: u8 = 0x01;
+const APPKIT_APPLICATION_DEACTIVATED: u8 = 0x02;
+
+/// The application-activated (`activated`) or -deactivated record for `wid`.
+fn app_activation_record(wid: u32, activated: bool) -> [u8; 0xF8] {
+    let mut record = focus_record(wid);
+    record[0x8A] = if activated {
+        APPKIT_APPLICATION_ACTIVATED
+    } else {
+        APPKIT_APPLICATION_DEACTIVATED
+    };
+    record
+}
+
+/// An app that counts itself active while it stays behind the user's app.
+///
+/// AppKit applies some keyboard behaviour only in an active app (a closed
+/// popup's type-select is one). [`InAppActivation::enter`] posts the
+/// application-activated record and the make-key records for `wid` to `pid`
+/// only: the app's AppKit then counts itself active with `wid` key, while
+/// WindowServer's front process, the window order and the user's key focus do
+/// not change. Dropping it posts the application-deactivated record to `pid`,
+/// so the app counts itself inactive again.
+pub struct InAppActivation {
+    pid: pid_t,
+    wid: u32,
+}
+
+impl InAppActivation {
+    /// Post the records; `None` when they could not be posted. Whether the
+    /// app now counts itself active is for the caller to read back.
+    pub fn enter(pid: pid_t, wid: u32) -> Option<Self> {
+        post_window_key_records(pid, None, wid).then_some(Self { pid, wid })
+    }
+}
+
+impl Drop for InAppActivation {
+    fn drop(&mut self) {
+        let Some(post) = post_event_record_to_fn() else {
+            return;
+        };
+        let mut psn = [0u8; 8];
+        if get_process_psn_for_window(self.wid, self.pid, &mut psn) {
+            let record = app_activation_record(self.wid, false);
+            note_post_status(unsafe { post(psn.as_ptr() as *const c_void, record.as_ptr()) });
+        }
+    }
+}
+
 /// The CGWindowID of `pid`'s key window: its `AXFocusedWindow`, else its
 /// frontmost on-screen layer-0 window.
 pub fn key_window_of_pid(pid: pid_t) -> Option<u32> {
@@ -1514,6 +1588,11 @@ fn await_window_focused(pid: libc::pid_t, window_id: u32) -> bool {
 /// (a closed Chrome omnibox popup) and can never be key. Empty when neither
 /// is proven.
 fn focus_failure_hint(pid: libc::pid_t, target_wid: u32) -> String {
+    // A blocked app cannot take focus, and asking it for its focused window
+    // would only wait out the timeout again (#9253).
+    if crate::ax::responsiveness::pid_unresponsive(pid) {
+        return format!(": {}", crate::ax::responsiveness::unresponsive_reason(pid));
+    }
     let target = crate::windows::describe_window(target_wid);
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid)
         .filter(|focused| !focused.is(target_wid))
@@ -1707,9 +1786,10 @@ fn preserves_exact_existing_focus(
 #[cfg(test)]
 mod tests {
     use super::{
-        focus_failure_hint_from, foreground_turn, make_key_window_record, note_post_status,
-        preserves_exact_existing_focus, reset_windowserver_connection_invalid_for_test,
-        sibling_holds_focus, windowserver_connection_invalid, WINDOWSERVER_INVALID_CONNECTION,
+        app_activation_record, focus_failure_hint_from, focus_record, foreground_turn,
+        make_key_window_record, note_post_status, preserves_exact_existing_focus,
+        reset_windowserver_connection_invalid_for_test, sibling_holds_focus,
+        windowserver_connection_invalid, WINDOWSERVER_INVALID_CONNECTION,
     };
     use crate::ax::exact_target::AxWindowId;
 
@@ -1745,10 +1825,7 @@ mod tests {
         assert!(sibling_holds_focus(Some(AxWindowId::window(237)), 235));
         assert!(!sibling_holds_focus(Some(AxWindowId::window(235)), 235));
         // A sheet attached to the target answers to the target's id.
-        let sheet = AxWindowId {
-            own: 240,
-            root: 235,
-        };
+        let sheet = AxWindowId::sheet(240, 235);
         assert!(!sibling_holds_focus(Some(sheet), 235));
         assert!(!sibling_holds_focus(None, 235));
     }
@@ -1794,6 +1871,26 @@ mod tests {
     }
 
     #[test]
+    fn app_activation_records_are_appkit_application_events_for_the_window() {
+        let activated = app_activation_record(0x7856_3412, true);
+        let deactivated = app_activation_record(0x7856_3412, false);
+        for record in [&activated, &deactivated] {
+            assert_eq!(record.len(), 0xF8);
+            assert_eq!(record[0x04], 0xF8);
+            // NSEventTypeAppKitDefined.
+            assert_eq!(record[0x08], 0x0D);
+            assert_eq!(&record[0x3C..0x40], &[0x12, 0x34, 0x56, 0x78]);
+        }
+        // NSEventSubtypeApplicationActivated / ...Deactivated.
+        assert_eq!(activated[0x8A], 0x01);
+        assert_eq!(deactivated[0x8A], 0x02);
+        // Nothing else is set: the same records as the focus/defocus pair.
+        let mut focus = focus_record(0x7856_3412);
+        focus[0x8A] = 0x01;
+        assert_eq!(activated, focus);
+    }
+
+    #[test]
     fn exact_existing_focus_avoids_reactivation() {
         let psn = [1, 2, 3, 4, 5, 6, 7, 8];
         assert!(preserves_exact_existing_focus(
@@ -1808,7 +1905,7 @@ mod tests {
     #[test]
     fn a_focused_sheet_avoids_reactivation_for_the_sheet_and_its_window() {
         let psn = [1, 2, 3, 4, 5, 6, 7, 8];
-        let sheet = Some(AxWindowId { own: 43, root: 42 });
+        let sheet = Some(AxWindowId::sheet(43, 42));
         assert!(preserves_exact_existing_focus(true, psn, psn, sheet, 42));
         assert!(preserves_exact_existing_focus(true, psn, psn, sheet, 43));
         assert!(!preserves_exact_existing_focus(true, psn, psn, sheet, 41));
@@ -1847,7 +1944,7 @@ mod tests {
 
 #[cfg(test)]
 mod key_prime_tests {
-    use super::{prime_exact_window_key, restore_target, KeyFocus, KeyPrime};
+    use super::{defocused, prime_exact_window_key, restore_target, KeyFocus, KeyPrime};
     use crate::ax::exact_target::AxWindowId;
     use std::cell::Cell;
 
@@ -1861,10 +1958,7 @@ mod key_prime_tests {
     /// Sheet 15304 attached to window 167 is the app's focused window.
     fn sheet_focused() -> KeyFocus {
         KeyFocus {
-            window: Some(AxWindowId {
-                own: 15304,
-                root: 167,
-            }),
+            window: Some(AxWindowId::sheet(15304, 167)),
             element_window: Some(15304),
         }
     }
@@ -2016,6 +2110,13 @@ mod key_prime_tests {
     #[test]
     fn a_hidden_previous_dialog_hands_key_to_the_frontmost_remaining_window() {
         assert_eq!(restore_target(7, Some(9), &[9, 5, 7], &[7, 5]), Some(5));
+    }
+
+    #[test]
+    fn the_key_records_never_defocus_the_window_they_make_key() {
+        assert_eq!(defocused(Some(7), 7), None);
+        assert_eq!(defocused(Some(9), 7), Some(9));
+        assert_eq!(defocused(None, 7), None);
     }
 
     #[test]

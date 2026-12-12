@@ -374,6 +374,74 @@ fn image(
 }
 
 #[tokio::test]
+async fn switching_to_builtin_preserves_and_prunes_desktop_images_on_their_own_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path());
+    let home = cua_vmm::container::home_tag_for(dir.path());
+    let legacy = cua_vmm::container::ledger::PullLedger::new(layout.docker_pulls());
+    let system = legacy.clone().desktop();
+    let vm = legacy.clone().builtin();
+    legacy.record("mine:latest", "private");
+    let base = "linux:slim";
+    system.record(base, "old");
+    mark_used_at(&system.file(base), days_ago(40));
+    vm.record(base, "new");
+    let builtin = Arc::new(FakeDocker {
+        images: Mutex::new(vec![image("new", &[base], labels(&[]), MIB, 1)]),
+        containers: vec![DockerContainer {
+            name: "running".into(),
+            image_id: "new".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let scanner = Scanner::new(layout, config(Budget::Off), Some(builtin.clone()), None)
+        .with_builtin_runtime(None);
+    collect(&scanner, opts(None, true, false)).await;
+    assert_eq!(system.records()[0].image_id, "old");
+
+    let prepared = "cua-vmm/prepared:warm-old";
+    let desktop = Arc::new(FakeDocker {
+        images: Mutex::new(vec![
+            image("old", &[base], labels(&[]), MIB, 1),
+            image(
+                "saved",
+                &[prepared],
+                labels(&[("ai.cua.home", &home)]),
+                MIB,
+                2,
+            ),
+            image(
+                "busy",
+                &["cua-vmm/prepared:warm-busy"],
+                labels(&[("ai.cua.home", &home)]),
+                MIB,
+                3,
+            ),
+            image("private", &["mine:latest"], labels(&[]), MIB, 4),
+        ]),
+        containers: vec![DockerContainer {
+            name: "stopped".into(),
+            image_id: "busy".into(),
+            state: "exited".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let scanner = scanner.with_builtin_runtime(Some(desktop.clone()));
+    let report = scanner.scan_at(now()).await;
+    assert_eq!(report.cache_bytes, 4 * MIB);
+    collect(&scanner, opts(None, true, false)).await;
+    let mut removed = desktop.removed.lock().unwrap().clone();
+    removed.sort();
+    assert_eq!(removed, [prepared, base]);
+    assert!(builtin.removed.lock().unwrap().is_empty());
+    assert!(system.records().is_empty());
+    assert_eq!(vm.records()[0].image_id, "new");
+    assert_eq!(legacy.records()[0].image_id, "private");
+}
+
+#[tokio::test]
 async fn docker_gc_never_touches_unlabelled_or_referenced_objects() {
     let d = tempfile::tempdir().unwrap();
     let l = Layout::new(d.path());

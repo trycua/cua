@@ -121,13 +121,13 @@ fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut _)
 }
 
-fn class_name(raw: isize) -> String {
+pub(crate) fn class_name(raw: isize) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd(raw), &mut buf) };
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
-fn send(raw: isize, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
+pub(crate) fn send(raw: isize, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
     let mut result = 0usize;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -143,11 +143,11 @@ fn send(raw: isize, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
     (ok.0 != 0).then_some(result as isize)
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn window_text(raw: isize) -> Option<String> {
+pub(crate) fn window_text(raw: isize) -> Option<String> {
     let len = send(raw, WM_GETTEXTLENGTH, 0, 0)?.max(0) as usize;
     let mut buf = vec![0u16; len + 1];
     let copied = send(raw, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize)?.max(0) as usize;

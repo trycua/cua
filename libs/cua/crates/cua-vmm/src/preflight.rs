@@ -249,7 +249,7 @@ async fn windows_hypervisor_platform() -> Option<VirtGap> {
         return None;
     }
     let mut command = tokio::process::Command::new("powershell.exe");
-    command.args([
+    crate::host::no_window_async(&mut command).args([
         "-NoProfile",
         "-NonInteractive",
         "-Command",

@@ -201,6 +201,7 @@ pub fn install(env: &HostEnv) -> Result<(), String> {
     let mut script = None;
     let mut cmd = if env.os == Os::Windows {
         let mut c = Command::new("powershell");
+        no_window(&mut c);
         c.args([
             "-NoProfile",
             "-NonInteractive",

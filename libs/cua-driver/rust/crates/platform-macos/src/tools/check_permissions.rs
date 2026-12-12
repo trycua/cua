@@ -149,13 +149,10 @@ pub(crate) fn driver_daemon_direct_capture_evidence_store() -> Option<DirectCapt
 /// Listing content alone does not make macOS ask for its direct-capture
 /// consent (measured on macOS 26.5), so the probe also takes one tiny frame:
 /// the consent then appears during this explicit grant, not over the user's
-/// window during later background work (CUA-1792).
+/// window during later background work (CUA-1792). The probe wakes a display
+/// that is off before it lists content, since an off display is not listed.
 fn screen_recording_capturable() -> bool {
-    use screencapturekit::prelude::SCShareableContent;
-    let listed = SCShareableContent::get()
-        .map(|c| !c.displays().is_empty())
-        .unwrap_or(false);
-    listed && crate::capture::capture_probe_frame()
+    crate::capture::capture_probe_frame()
 }
 
 const DIRECT_CAPTURE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);

@@ -2279,7 +2279,7 @@ pub(crate) enum KeyRoute {
     /// Activated the window and injected via XTest.
     Foreground(crate::input::ForegroundReport),
     /// Real key events through the session's XI2 virtual master keyboard.
-    Mpx(crate::input::KeyboardDeliveryReport),
+    Mpx(Box<crate::input::KeyboardDeliveryReport>),
     /// Legacy synthetic XSendEvent (core-only toolkits, Tk, xterm).
     Synthetic,
     /// Written to the terminal's pty master.
@@ -2363,7 +2363,7 @@ pub(crate) fn background_key_route(
         match delivered {
             Ok((mut report, guard)) => {
                 report.focus_guard = guard;
-                return Ok(KeyRoute::Mpx(report));
+                return Ok(KeyRoute::Mpx(Box::new(report)));
             }
             Err(error) if crate::input::is_uinput_unavailable(&error) => return Err(error),
             Err(error) if is_popup_keyboard_grab(&error) => return Err(error),

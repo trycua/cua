@@ -71,7 +71,7 @@ Check the installed version and advertised schema before using unfamiliar parame
 
 ## Rules
 
-1. Select the exact target on each action. A session is lifecycle metadata, not capture scope or permission authority.
+1. Select the exact target on each action. A session grants no permission and does not select a target, but it does scope state: captures, screenshot frames and element tokens resolve only in the session that read them. Over the CLI, an unnamed call's session ends with that call, so pass one explicit `session` label on every call of a multi-call run ([Runtime](RUNTIME.md#session-lifecycle)).
 2. Observe before input and verify the outcome at checkpoints, not after every action. `effect:"unverifiable"` and a successful exit are not task success; never replay a partial, canceled, or unknown action blindly.
 3. Use returned tokens, never invented indices. A fresh snapshot replaces your session's prior element handles for that window and lists them in `invalidated_snapshot_ids`; another session's read leaves them valid; act with `element_token`. Reads are bounded and return one tree form by default; follow up with `since:"latest"` instead of re-reading a large window.
 4. Keep background window actions non-interfering. Foreground delivery and desktop input require authorization for visible control; an unavailable route is not permission to escalate.

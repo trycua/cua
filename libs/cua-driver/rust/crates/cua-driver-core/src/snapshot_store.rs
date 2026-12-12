@@ -155,7 +155,7 @@ fn screenshot_context_refusal(
         MissingFrame::WindowNeverRead => format!(
             "No screenshot of {window} in this session: it has not been read yet. Call {read} \
              and take x,y from that window's own screenshot; pixels read off another window's \
-             screenshot do not apply to it."
+             screenshot do not apply to it. {SESSION_SCOPED_SNAPSHOTS}"
         ),
         MissingFrame::NoScreenshot => format!(
             "No screenshot frame for {window}: its latest read had no screenshot and the window \
@@ -164,19 +164,26 @@ fn screenshot_context_refusal(
         ),
         MissingFrame::OtherSession => format!(
             "The current screenshot of {window} belongs to another session. Call {read} on \
-             this connection before using pixels."
+             this connection before using pixels. {SESSION_SCOPED_SNAPSHOTS}"
         ),
         MissingFrame::Ambiguous => format!(
             "Pass window_id: this process has several windows without one shared screenshot \
              frame. Then call {read} if that window has no screenshot yet."
         ),
     };
-    ToolResult::error(message).with_structured(serde_json::json!({
+    let mut structured = serde_json::json!({
         "code": "screenshot_context_missing",
         "reason": why.as_str(),
         "pid": pid,
         "window_id": window_id,
-    }))
+    });
+    if matches!(
+        why,
+        MissingFrame::WindowNeverRead | MissingFrame::OtherSession
+    ) {
+        structured["hint"] = serde_json::json!(SESSION_SCOPED_SNAPSHOTS);
+    }
+    ToolResult::error(message).with_structured(structured)
 }
 
 fn stale_token_refusal(pid: i32, current: &[CurrentSnapshot]) -> ToolResult {
@@ -1810,10 +1817,16 @@ mod tests {
                 .unwrap_err();
             let structured = refused.structured_content.clone().unwrap();
             assert_eq!(structured["code"], "screenshot_context_missing");
-            (
-                structured["reason"].as_str().unwrap().to_owned(),
-                crate::snapshot_test_support::text(&refused),
-            )
+            let reason = structured["reason"].as_str().unwrap().to_owned();
+            // Only the misses a session label can explain point at it.
+            let session_explained =
+                matches!(reason.as_str(), "window_never_read" | "other_session");
+            assert_eq!(
+                structured.get("hint").and_then(|hint| hint.as_str()),
+                session_explained.then_some(SESSION_SCOPED_SNAPSHOTS),
+                "{reason}"
+            );
+            (reason, crate::snapshot_test_support::text(&refused))
         };
         let (why, text) = reason(&cache, 20);
         assert_eq!(why, "window_never_read");

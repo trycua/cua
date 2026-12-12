@@ -3207,6 +3207,7 @@ mod tests {
         assert!(text(&refused).contains("keeps its name"));
         let data = refused.structured_content.unwrap();
         assert_eq!(data["code"], "file_name_needs_rename");
+        assert_eq!(data["effect"], "refused");
         assert_eq!(data["cause"], "automation_denied");
         let refused = super::finder_rename_result(
             7,
@@ -3251,10 +3252,16 @@ mod tests {
                 "{unsure_text}"
             );
             assert!(!unsure_text.contains("keeps its name"), "{unsure_text}");
-            assert_eq!(
-                unsure.structured_content.unwrap()["effect"],
-                "indeterminate"
-            );
+            assert!(!unsure_text.contains("refused"), "{unsure_text}");
+            assert!(!unsure_text.contains("did not complete"), "{unsure_text}");
+            assert!(unsure_text.contains("get_window_state"), "{unsure_text}");
+            assert_eq!(unsure.is_error, Some(true));
+            let data = unsure.structured_content.unwrap();
+            assert_eq!(data["effect"], "indeterminate");
+            assert_eq!(data["code"], "file_name_needs_rename");
+            assert_eq!(data["cause"], code);
+            assert_eq!(data["reason"], reason);
+            assert_eq!(data["path"], "apple_events");
         }
     }
 

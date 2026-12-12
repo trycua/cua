@@ -409,9 +409,12 @@ fn prompt_still_open(nodes: &[UiaNode], title: &str) -> bool {
     })
 }
 
-async fn confirm_closed(
-    mut observe: impl std::ops::AsyncFnMut() -> Result<bool, BrowserRefusal>,
-) -> Result<BrowserConsentOutcome, BrowserRefusal> {
+async fn confirm_closed<F>(
+    mut observe: impl FnMut() -> F + Send,
+) -> Result<BrowserConsentOutcome, BrowserRefusal>
+where
+    F: std::future::Future<Output = Result<bool, BrowserRefusal>> + Send,
+{
     let mut observed_open = false;
     let confirmation = async {
         while observe().await? {
@@ -528,7 +531,7 @@ pub async fn handle(
                 });
                 drop(tree);
                 invoked?;
-                return confirm_closed(async || {
+                return confirm_closed(|| async {
                     prove_window_owner(hwnd, pid)?;
                     let nodes = tokio::task::spawn_blocking(move || {
                         crate::uia::walk_native_tree(hwnd).map(ConsentNodes)
@@ -660,9 +663,9 @@ mod tests {
         // A button disappearing during a redraw does not prove closure.
         nodes.pop();
         let mut reads = 0;
-        let error = confirm_closed(async || {
+        let error = confirm_closed(|| {
             reads += 1;
-            Ok(prompt_still_open(&nodes, &title))
+            std::future::ready(Ok(prompt_still_open(&nodes, &title)))
         })
         .await
         .unwrap_err();
@@ -678,10 +681,11 @@ mod tests {
             translate_bubble(),
         ]
         .into_iter();
-        let result =
-            confirm_closed(async || Ok(prompt_still_open(&snapshots.next().unwrap(), "Consent")))
-                .await
-                .unwrap();
+        let result = confirm_closed(|| {
+            std::future::ready(Ok(prompt_still_open(&snapshots.next().unwrap(), "Consent")))
+        })
+        .await
+        .unwrap();
         assert_eq!(result, BrowserConsentOutcome::Accepted);
         assert_eq!(snapshots.len(), 0);
     }

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.3...cua-spacesd-v0.19.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** detect abstract-only X11 displays on Linux ([#9478](https://github.com/trycua/cua/issues/9478)) ([cabaaf9](https://github.com/trycua/cua/commit/cabaaf9ad8ee8592a8694e90db23cdb38c16bccd))
+
 ## [0.19.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.2...cua-spacesd-v0.19.3) (2026-12-12)
 
 

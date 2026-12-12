@@ -270,7 +270,12 @@ struct VsockUnixForwarderTests {
     func hangUpWithQueuedBytes() throws {
         let (guest, guestSide) = socketPair()
         let (host, hostSide) = socketPair()
-        defer { close(guest); close(host) }
+        var hostClosed = false
+        let floodDone = DispatchSemaphore(value: 0)
+        defer {
+            if !hostClosed { close(host) }
+            close(guest)
+        }
         // Fill the guest-to-host path so bytes stay queued (never read by
         // the host), then have the host go away: Darwin reports POLLHUP
         // without POLLOUT on the write side.
@@ -281,15 +286,20 @@ struct VsockUnixForwarderTests {
         }
         pumpThread.start()
         let flood = Thread {
+            defer { floodDone.signal() }
             let chunk = Data(repeating: 7, count: 65536)
-            for _ in 0..<64 where VsockForwarder.writeAll(guest, chunk) {}
+            for _ in 0..<64 {
+                if !VsockForwarder.writeAll(guest, chunk) { break }
+            }
         }
         flood.start()
         usleep(300_000)
         close(host)
+        hostClosed = true
         #expect(done.wait(timeout: .now() + 10) == .success)
         close(guestSide)
         close(hostSide)
+        #expect(floodDone.wait(timeout: .now() + 10) == .success)
     }
 
     @Test("Descriptors that are not open are refused")

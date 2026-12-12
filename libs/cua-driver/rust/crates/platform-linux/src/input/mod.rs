@@ -1064,6 +1064,7 @@ fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Cla
             };
             if pair_claimable(&holder, gone) {
                 write_holder_mark(display, pointer_id, atom, &mark);
+                show_parked_cursor(display, pointer_id);
                 return Ok(ClaimedPair {
                     pointer_id,
                     keyboard_id,
@@ -1111,8 +1112,8 @@ fn add_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Claim
     })
 }
 
-/// Park a pair's cursor in the bottom-right corner of the screen and mark the
-/// pair free. Its slaves are already unplugged (or never attached).
+/// Park a pair's cursor in the bottom-right corner of the screen, hide it and
+/// mark the pair free. Its slaves are already unplugged (or never attached).
 fn free_master_pair(display: *mut x11::xlib::Display, pointer_id: i32) {
     let screen = unsafe { x11::xlib::XDefaultScreen(display) };
     let width = unsafe { x11::xlib::XDisplayWidth(display, screen) };
@@ -1135,9 +1136,184 @@ fn free_master_pair(display: *mut x11::xlib::Display, pointer_id: i32) {
         x11::xlib::XSync(display, 0);
         x11::xlib::XSetErrorHandler(previous_handler);
     }
+    hide_parked_cursor(display, pointer_id, root);
     let atom = holder_atom(display);
     if atom != 0 {
         write_holder_mark(display, pointer_id, atom, b"");
+    }
+}
+
+/// Device property on a pooled master pointer listing the windows its parked
+/// cursor was hidden on, so whichever process takes the pair next can show
+/// it again.
+const MPX_HIDDEN_ON_PROPERTY: &std::ffi::CStr = c"_CUA_MPX_HIDDEN_ON";
+/// Most windows a parked cursor is hidden on (the window stack under it).
+const MAX_PARKED_CURSOR_WINDOWS: usize = 32;
+
+/// The windows under a pointer, from the root's child down to the deepest
+/// one. `child_of` names the child of a window the pointer is in, if any.
+fn windows_under_pointer(
+    root: x11::xlib::Window,
+    mut child_of: impl FnMut(x11::xlib::Window) -> Option<x11::xlib::Window>,
+) -> Vec<x11::xlib::Window> {
+    let mut windows = Vec::new();
+    let mut window = root;
+    while windows.len() < MAX_PARKED_CURSOR_WINDOWS {
+        match child_of(window) {
+            Some(child) if child != 0 && child != root && !windows.contains(&child) => {
+                windows.push(child);
+                window = child;
+            }
+            _ => break,
+        }
+    }
+    windows
+}
+
+/// The child of `window` that master pointer `pointer_id` is in.
+fn pointer_child(
+    display: *mut x11::xlib::Display,
+    pointer_id: i32,
+    window: x11::xlib::Window,
+) -> Option<x11::xlib::Window> {
+    let mut root_ret = 0;
+    let mut child = 0;
+    let (mut root_x, mut root_y, mut win_x, mut win_y) = (0.0, 0.0, 0.0, 0.0);
+    let mut buttons = x11::xinput2::XIButtonState::default();
+    let mut modifiers = x11::xinput2::XIModifierState::default();
+    let mut group = x11::xinput2::XIModifierState::default();
+    let same_screen = unsafe {
+        x11::xinput2::XIQueryPointer(
+            display,
+            pointer_id,
+            window,
+            &mut root_ret,
+            &mut child,
+            &mut root_x,
+            &mut root_y,
+            &mut win_x,
+            &mut win_y,
+            &mut buttons,
+            &mut modifiers,
+            &mut group,
+        )
+    };
+    if !buttons.mask.is_null() {
+        unsafe { x11::xlib::XFree(buttons.mask as *mut _) };
+    }
+    (same_screen != 0 && child != 0).then_some(child)
+}
+
+/// Give a parked master pointer a fully transparent cursor, so an idle pooled
+/// pair is not drawn as a second cursor in the corner of the screen.
+///
+/// X shows a pointer the cursor of the deepest window under it that has one,
+/// so a cursor on the root alone loses to the desktop, a panel or a fullscreen
+/// app under the corner. The blank cursor goes on every window under the
+/// parked pointer instead, for this master device only: the user's pointer
+/// keeps its cursors, and the hierarchy is untouched, so no client sees an
+/// event. The root itself is skipped: clearing a device cursor on the root
+/// sets the server's default root cursor rather than restoring the old one.
+/// A window mapped under the corner later shows the cursor again until the
+/// pair is next released.
+fn hide_parked_cursor(display: *mut x11::xlib::Display, pointer_id: i32, root: x11::xlib::Window) {
+    // A pair hidden before (a holder that died without taking it back) may
+    // still have a blank cursor on windows no longer under it.
+    show_parked_cursor(display, pointer_id);
+    let atom = unsafe {
+        x11::xlib::XInternAtom(display, MPX_HIDDEN_ON_PROPERTY.as_ptr(), x11::xlib::False)
+    };
+    if atom == 0 {
+        return;
+    }
+    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    let windows = windows_under_pointer(root, |window| pointer_child(display, pointer_id, window));
+    if !windows.is_empty() {
+        unsafe {
+            let mut bits = [0 as std::os::raw::c_char];
+            let mask = x11::xlib::XCreateBitmapFromData(display, root, bits.as_mut_ptr(), 1, 1);
+            let mut black = std::mem::zeroed::<x11::xlib::XColor>();
+            let blank =
+                x11::xlib::XCreatePixmapCursor(display, mask, mask, &mut black, &mut black, 0, 0);
+            x11::xlib::XFreePixmap(display, mask);
+            for &window in &windows {
+                x11::xinput2::XIDefineCursor(display, pointer_id, window, blank);
+            }
+            // The windows hold their own reference to the cursor.
+            x11::xlib::XFreeCursor(display, blank);
+            // Unlike core Xlib, libXi sends format-32 device property data as
+            // 32-bit items, not longs. X resource ids fit in 32 bits.
+            let mut items: Vec<u32> = windows.iter().map(|&window| window as u32).collect();
+            x11::xinput2::XIChangeProperty(
+                display,
+                pointer_id,
+                atom,
+                x11::xlib::XA_WINDOW,
+                32,
+                x11::xlib::PropModeReplace,
+                items.as_mut_ptr() as *mut std::os::raw::c_uchar,
+                items.len() as std::os::raw::c_int,
+            );
+        }
+    }
+    unsafe {
+        x11::xlib::XSync(display, 0);
+        x11::xlib::XSetErrorHandler(previous_handler);
+    }
+}
+
+/// Undo [`hide_parked_cursor`]: clear the blank cursor from the windows it was
+/// set on (ones destroyed since are skipped) and drop the record of them.
+fn show_parked_cursor(display: *mut x11::xlib::Display, pointer_id: i32) {
+    let atom = unsafe {
+        x11::xlib::XInternAtom(display, MPX_HIDDEN_ON_PROPERTY.as_ptr(), x11::xlib::True)
+    };
+    if atom == 0 {
+        return;
+    }
+    let mut type_ret: x11::xlib::Atom = 0;
+    let mut format_ret: std::os::raw::c_int = 0;
+    let mut num_items: std::os::raw::c_ulong = 0;
+    let mut bytes_after: std::os::raw::c_ulong = 0;
+    let mut data: *mut std::os::raw::c_uchar = ptr::null_mut();
+    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    let rc = unsafe {
+        x11::xinput2::XIGetProperty(
+            display,
+            pointer_id,
+            atom,
+            0,
+            MAX_PARKED_CURSOR_WINDOWS as std::os::raw::c_long,
+            x11::xlib::True,
+            x11::xlib::XA_WINDOW,
+            &mut type_ret,
+            &mut format_ret,
+            &mut num_items,
+            &mut bytes_after,
+            &mut data,
+        )
+    };
+    if rc == x11::xlib::Success as i32
+        && type_ret == x11::xlib::XA_WINDOW
+        && format_ret == 32
+        && !data.is_null()
+    {
+        // 32-bit items: libXi returns format-32 device property data as is.
+        let windows = unsafe { std::slice::from_raw_parts(data as *const u32, num_items as usize) };
+        // Never send None: Xorg 21.1 dereferences a NULL window for
+        // XIUndefineCursor(device, None) and crashes.
+        for &window in windows.iter().filter(|&&window| window != 0) {
+            unsafe {
+                x11::xinput2::XIUndefineCursor(display, pointer_id, x11::xlib::Window::from(window))
+            };
+        }
+    }
+    unsafe {
+        if !data.is_null() {
+            x11::xlib::XFree(data as *mut _);
+        }
+        x11::xlib::XSync(display, 0);
+        x11::xlib::XSetErrorHandler(previous_handler);
     }
 }
 
@@ -1283,6 +1459,9 @@ fn remove_master_pointer(
         else {
             bail!("cannot remove MPX master without its virtual core return devices");
         };
+        // A pair pooled (and hidden) by a driver without removal on: the
+        // server keeps a window's device cursors past the device's removal.
+        show_parked_cursor(display, pointer_id);
 
         let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
         let rc = unsafe {
@@ -6689,7 +6868,10 @@ mod type_pacing_tests {
 
 #[cfg(test)]
 mod mpx_pool_tests {
-    use super::{mpx_owner::Owner, pair_claimable, pair_holder, MasterMode, PairHolder};
+    use super::{
+        mpx_owner::Owner, pair_claimable, pair_holder, windows_under_pointer, MasterMode,
+        PairHolder, MAX_PARKED_CURSOR_WINDOWS,
+    };
 
     fn this_process() -> Owner {
         Owner::current().expect("procfs identity")
@@ -6778,6 +6960,38 @@ mod mpx_pool_tests {
         assert!(!MasterMode::Pool.reaps(&PairHolder::Free, |_| true, unread));
         assert!(MasterMode::Remove.reaps(&PairHolder::Free, |_| true, || true));
         assert!(!MasterMode::Remove.reaps(&PairHolder::Free, |_| true, || false));
+    }
+
+    /// A parked cursor is hidden on every window under it, deepest last, and
+    /// never on the root: X takes the deepest window's cursor, and clearing a
+    /// device cursor on the root would pin the server's default root cursor.
+    #[test]
+    fn a_parked_cursor_is_hidden_on_every_window_under_it_but_the_root() {
+        let root = 1;
+        let stack = [(1, 10), (10, 11), (11, 12)];
+        let child_of = |window| {
+            stack
+                .iter()
+                .find(|(parent, _)| *parent == window)
+                .map(|(_, child)| *child)
+        };
+        assert_eq!(windows_under_pointer(root, child_of), vec![10, 11, 12]);
+        // Over the bare root there is nothing to hide it on.
+        assert!(windows_under_pointer(root, |_| None).is_empty());
+        assert!(windows_under_pointer(root, |_| Some(0)).is_empty());
+        assert!(windows_under_pointer(root, |_| Some(root)).is_empty());
+    }
+
+    #[test]
+    fn the_window_walk_under_a_parked_cursor_ends_on_a_loop_or_a_deep_stack() {
+        // A stack restructured between queries must not spin the walk.
+        assert_eq!(
+            windows_under_pointer(1, |window| Some(if window == 3 { 2 } else { window + 1 })),
+            vec![2, 3]
+        );
+        let deep = windows_under_pointer(1, |window| Some(window + 1));
+        assert_eq!(deep.len(), MAX_PARKED_CURSOR_WINDOWS);
+        assert_eq!(deep[0], 2);
     }
 
     /// trycua/cua#7325: removing any XI2 master device segfaults every running

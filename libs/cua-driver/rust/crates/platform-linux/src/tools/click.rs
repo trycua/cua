@@ -22,14 +22,15 @@ use super::impl_::{
     foreground_hyprland_action, foreground_hyprland_refusal, foreground_structured,
     hyprland_foreground, input_error_result, isolated_hyprland_action,
     isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, named_session_cursor_key, non_ax_escalation, parse_mouse_button,
-    prepare_desktop_click_cursor, prove_token_element, push_evidence, refuse_if_disabled,
-    require_point_args, resolve_cursor_key, resolve_element_local_coords,
-    reveal_pointer_action_for, reveal_pointer_action_target_for, screenshot_scale,
-    spawn_blocking_bounded, spawn_isolated_hyprland, synthetic_pointer_is_dropped,
-    unavailable_chromium_background, unavailable_wayland_focused_input_background,
-    window_local_to_screen, window_scope_unproven_refusal, with_pixel_points,
-    x11_pixel_click_no_focus_steal, AimedPoint, CoordinateContext, PointerRoute, ToolState,
+    isolated_hyprland_task_error, live_wayland_element_local_coords, named_session_cursor_key,
+    non_ax_escalation, parse_mouse_button, prepare_desktop_click_cursor, prove_token_element,
+    push_evidence, refuse_if_disabled, require_point_args, resolve_cursor_key,
+    resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
+    screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
+    synthetic_pointer_is_dropped, unavailable_chromium_background,
+    unavailable_wayland_focused_input_background, wayland_target_frame, window_local_to_screen,
+    window_scope_unproven_refusal, with_pixel_points, x11_pixel_click_no_focus_steal, AimedPoint,
+    CoordinateContext, PointerRoute, ToolState,
 };
 
 #[cfg(test)]
@@ -1509,6 +1510,28 @@ impl Tool for ClickTool {
                 }
             }
 
+            // A native Wayland toplevel has no X11 window for the routes
+            // below, and its pointer route needs the window in front. An
+            // XWayland window listed with an X11 id keeps the X11 routes.
+            let native_wayland_target = crate::wayland::is_wayland() && {
+                let target = xid_hint
+                    .or(placement.map(|(xid, ..)| xid))
+                    .filter(|xid| *xid != 0);
+                let x11_target = tokio::task::spawn_blocking(move || {
+                    crate::x11::list_windows(Some(pid))
+                        .iter()
+                        .any(|window| target.is_none_or(|xid| window.xid == xid))
+                })
+                .await
+                .unwrap_or(false);
+                !x11_target
+            };
+            if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, true)
+                .filter(|_| native_wayland_target)
+            {
+                return refusal;
+            }
+
             // The AX route was unavailable. Fall back to a real MPX pointer
             // click at the element (no focus steal), then to a target-addressed
             // X11 event for toolkits that accept it.
@@ -1528,6 +1551,37 @@ impl Tool for ClickTool {
                         );
                     }
                     let (xid2, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
+                    if native_wayland_target {
+                        let ((lx, ly), frame) =
+                            live_wayland_element_local_coords(pid, &token, xid2)?;
+                        if crate::wayland::is_inject_mode() {
+                            crate::wayland::inject_click(pid, xid2, lx, ly, count as u32, button)?;
+                            return Ok(PointerRoute::Wayland);
+                        }
+                        crate::interaction::with_target_foreground(
+                            pid,
+                            xid2,
+                            crate::interaction::session_policy().click,
+                            || {
+                                // The point was checked against `frame`: a
+                                // window moved or resized since may put
+                                // another surface under it. Rechecked right
+                                // before every dispatch.
+                                let aim = || -> anyhow::Result<AimedPoint> {
+                                    let (_, now) = wayland_target_frame(pid, xid2)?;
+                                    if now != frame {
+                                        anyhow::bail!(
+                                            "window {xid2} moved or resized before the \
+                                             element click; no pointer input was sent"
+                                        );
+                                    }
+                                    Ok((frame.0 + lx as i32, frame.1 + ly as i32).into())
+                                };
+                                crate::wayland::click_focused_aimed(aim, count as u32, button)
+                            },
+                        )?;
+                        return Ok(PointerRoute::Wayland);
+                    }
                     // An explicit X11 foreground request needs the real XTest path
                     // even for a plain click. Some native widgets (notably GTK
                     // selectable rows) expose bounds but no AT-SPI Action and

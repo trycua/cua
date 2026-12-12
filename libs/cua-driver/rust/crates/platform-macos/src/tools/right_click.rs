@@ -335,6 +335,7 @@ impl Tool for RightClickTool {
                         win_local_y,
                         wid,
                         &m,
+                        route == super::pixel_route::PixelClickRoute::BackgroundJavaAwt,
                     )
                 } else {
                     crate::input::mouse::right_click_at_xy(pid, screen_x, screen_y, &m)
@@ -421,7 +422,7 @@ fn ax_show_menu(element_ptr: usize, idx: usize, pid: i32, wid: u32) -> anyhow::R
     let (wx, wy) = crate::windows::window_bounds_by_id(wid)
         .map(|b| (cx - b.x, cy - b.y))
         .unwrap_or((cx, cy));
-    crate::input::mouse::right_click_at_xy_with_window_local(pid, cx, cy, wx, wy, wid, &[])?;
+    crate::input::mouse::right_click_at_xy_with_window_local(pid, cx, cy, wx, wy, wid, &[], false)?;
     Ok(format!(
         "Right-clicked [{idx}] {role} \"{title}\" at element center ({cx:.0}, {cy:.0}) \
          (pixel right-click; element advertises no AXShowMenu)."

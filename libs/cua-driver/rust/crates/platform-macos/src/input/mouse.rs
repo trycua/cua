@@ -415,11 +415,7 @@ pub fn click_at_xy_with_window_local(
 ) -> anyhow::Result<()> {
     match delivery {
         WindowClickDelivery::Background => {
-            if crate::input::pointer_toolkit::is_java_awt(pid) {
-                click_at_xy_native_mouse(pid, x, y, wx, wy, wid, count, modifiers)
-            } else {
-                click_at_xy_chromium(pid, x, y, wx, wy, wid, count, modifiers)
-            }
+            click_at_xy_chromium(pid, x, y, wx, wy, wid, count, modifiers)
         }
         WindowClickDelivery::Foreground => click_at_xy_inner(
             pid,
@@ -451,11 +447,7 @@ pub fn click_at_xy_with_window_local_if(
 ) -> anyhow::Result<bool> {
     match delivery {
         WindowClickDelivery::Background => {
-            if crate::input::pointer_toolkit::is_java_awt(pid) {
-                click_at_xy_native_mouse_if(pid, x, y, wx, wy, wid, 1, &[], still_target)
-            } else {
-                click_at_xy_chromium_if(pid, x, y, wx, wy, wid, 1, &[], still_target)
-            }
+            click_at_xy_chromium_if(pid, x, y, wx, wy, wid, 1, &[], still_target)
         }
         WindowClickDelivery::Foreground => click_at_xy_inner_if(
             pid,
@@ -840,32 +832,6 @@ pub fn click_at_xy_native_mouse(
     count: usize,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
-    click_at_xy_native_mouse_if(
-        pid,
-        screen_x,
-        screen_y,
-        win_local_x,
-        win_local_y,
-        wid,
-        count,
-        modifiers,
-        &|| true,
-    )
-    .map(drop)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn click_at_xy_native_mouse_if(
-    pid: i32,
-    screen_x: f64,
-    screen_y: f64,
-    win_local_x: f64,
-    win_local_y: f64,
-    wid: u32,
-    count: usize,
-    modifiers: &[&str],
-    still_target: &dyn Fn() -> bool,
-) -> anyhow::Result<bool> {
     let primer_ms = cua_driver_core::input_pacing::mouse_primer_settle().as_millis() as u64;
     let hold_ms = cua_driver_core::input_pacing::click_gap().as_millis() as u64;
     let multi_ms = cua_driver_core::input_pacing::multi_click_gap().as_millis() as u64;
@@ -875,7 +841,7 @@ fn click_at_xy_native_mouse_if(
         count,
         (primer_ms, hold_ms, multi_ms),
     );
-    post_background_click_route_plan_if(pid, wid, route_plan, modifiers, still_target)
+    post_background_click_route_plan_if(pid, wid, route_plan, modifiers, &|| true).map(drop)
 }
 
 /// Post the route plan for the Chromium-compatible background left-click
@@ -1715,7 +1681,7 @@ pub enum DragButton {
 /// only when the SPI is absent. Window-local stamping mirrors
 /// `right_click_at_xy_with_window_local`.
 pub fn middle_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow::Result<()> {
-    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Center)
+    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Center, 3)
 }
 
 pub fn middle_click_at_xy_with_window_local(
@@ -1735,12 +1701,13 @@ pub fn middle_click_at_xy_with_window_local(
         Some(wid),
         modifiers,
         CGMouseButton::Center,
+        3,
     )
 }
 
 /// Right-click at `(x, y)` with optional modifier keys (no window routing).
 pub fn right_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow::Result<()> {
-    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Right)
+    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Right, 3)
 }
 
 /// Like `right_click_at_xy` but stamps `CGEventSetWindowLocation` with the
@@ -1757,6 +1724,7 @@ pub fn right_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow
 /// once, through SkyLight (the public API only when the SPI is absent). Posting
 /// the same event through both transports delivered it to an AppKit view twice,
 /// so one right click arrived as down, down, up, up (#4679).
+#[allow(clippy::too_many_arguments)]
 pub fn right_click_at_xy_with_window_local(
     pid: i32,
     x: f64,
@@ -1765,6 +1733,7 @@ pub fn right_click_at_xy_with_window_local(
     wy: f64,
     wid: u32,
     modifiers: &[&str],
+    java_awt: bool,
 ) -> anyhow::Result<()> {
     right_click_at_xy_inner(
         pid,
@@ -1774,9 +1743,11 @@ pub fn right_click_at_xy_with_window_local(
         Some(wid),
         modifiers,
         CGMouseButton::Right,
+        if java_awt { 0 } else { 3 },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn right_click_at_xy_inner(
     pid: i32,
     x: f64,
@@ -1785,6 +1756,7 @@ fn right_click_at_xy_inner(
     wid: Option<u32>,
     modifiers: &[&str],
     button: CGMouseButton,
+    subtype: i64,
 ) -> anyhow::Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1804,20 +1776,6 @@ fn right_click_at_xy_inner(
             .unwrap_or_default()
             .subsec_nanos() as i64
     });
-
-    let java_awt = wid.is_some() && crate::input::pointer_toolkit::is_java_awt(pid);
-    let subtype = if java_awt { 0 } else { 3 };
-    let window_local = if java_awt {
-        window_local.map(|(wx, wy)| {
-            if window_location_is_window_local() {
-                (wx, wy)
-            } else {
-                (x, y)
-            }
-        })
-    } else {
-        window_local
-    };
 
     post_mouse_moved_primer(
         pid,
@@ -2664,7 +2622,7 @@ mod tests {
     #[test]
     fn background_right_click_posts_one_move_and_one_down_up_pair_through_skylight() {
         let capture = Capture::start(true);
-        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[]).unwrap();
+        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[], false).unwrap();
         assert_eq!(
             capture.posted(),
             [
@@ -2678,7 +2636,7 @@ mod tests {
     #[test]
     fn background_right_click_falls_back_to_the_public_api_once_without_the_spi() {
         let capture = Capture::start(false);
-        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[]).unwrap();
+        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[], false).unwrap();
         assert_eq!(
             capture.posted(),
             [
@@ -2722,8 +2680,17 @@ mod tests {
     #[test]
     fn right_click_modifiers_ride_on_the_single_down_and_up() {
         let capture = Capture::start(true);
-        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &["cmd", "shift"])
-            .unwrap();
+        right_click_at_xy_with_window_local(
+            1,
+            100.0,
+            100.0,
+            10.0,
+            10.0,
+            7,
+            &["cmd", "shift"],
+            false,
+        )
+        .unwrap();
         let posted = capture.posted();
         let modifiers = capture.modifiers();
         let names: Vec<_> = posted.iter().map(|p| p.event.as_str()).collect();

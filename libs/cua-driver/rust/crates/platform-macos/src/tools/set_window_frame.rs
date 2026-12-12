@@ -14,6 +14,8 @@ use cua_driver_core::{
 };
 use serde_json::Value;
 
+pub(crate) mod parking;
+
 pub struct SetWindowFrameTool;
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -34,7 +36,7 @@ fn def() -> &'static ToolDef {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Frame {
     x: f64,
     y: f64,
@@ -159,6 +161,26 @@ fn is_self_process_target(pid: u32) -> bool {
 }
 
 fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String> {
+    if !crate::virtual_display::has_displays() {
+        return apply_frame(input, Operation::Direct);
+    }
+    apply_frame(input, Operation::Move(&mut parking::lock()))
+}
+
+enum Operation<'a> {
+    Direct,
+    Move(&'a mut parking::Journal),
+    Restore(
+        &'a parking::Parked,
+        Option<&'a crate::virtual_display::DisplayInfo>,
+    ),
+}
+
+fn apply_frame(
+    input: &SetWindowFrameInput,
+    mut operation: Operation<'_>,
+) -> Result<FrameOutcome, String> {
+    use crate::ax::bindings::{copy_bool_attr, perform_action, set_bool_attr};
     use crate::{
         ax::bindings::{
             ax_get_window_id, copy_ax_windows_including, element_screen_rect,
@@ -239,7 +261,33 @@ fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String
                         "could not read the current WindowServer frame of window_id {window_id}"
                     )
                 });
-                before.map(|before| {
+                before.and_then(|before| {
+                    let current = logical.filter(|f| f.is_valid()).unwrap_or(before);
+                    let minimized = if matches!(operation, Operation::Direct) {
+                        None
+                    } else {
+                        copy_bool_attr(target, "AXMinimized")
+                    };
+                    let pending = match &mut operation {
+                        Operation::Direct => None,
+                        Operation::Move(journal) => journal.prepare(
+                            input,
+                            current,
+                            minimized,
+                            before.width < current.width && before.height < current.height,
+                        )?,
+                        Operation::Restore(_, Some(display))
+                            if !parking::overlaps(display, current) =>
+                        {
+                            return Err("window already moved off the agent display".into());
+                        }
+                        Operation::Restore(..) => {
+                            if minimized == Some(true) {
+                                set_bool_attr(target, "AXMinimized", false);
+                            }
+                            None
+                        }
+                    };
                     let mut mutation_errors = Vec::new();
                     let apply_mutations = |mutations: &[FrameMutation]| {
                         let mut errors = Vec::new();
@@ -296,13 +344,41 @@ fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String
                         observed.is_some_and(|frame| frame.approximately_eq(requested, 2.0));
                     let changed =
                         observed.is_some_and(|frame| !frame.approximately_eq(before, 2.0));
-                    FrameOutcome {
+                    let settled = || {
+                        element_screen_rect(target)
+                            .map(Frame::from_ax)
+                            .filter(|f| f.is_valid())
+                    };
+                    match operation {
+                        Operation::Direct => {}
+                        Operation::Move(journal) => {
+                            if let Some(pending) = pending {
+                                if let Some(frame) = settled().or(observed) {
+                                    journal.finish(pending, frame);
+                                }
+                            }
+                        }
+                        Operation::Restore(entry, _) => {
+                            if entry.minimized.or(minimized) == Some(true) {
+                                set_bool_attr(target, "AXMinimized", true);
+                            } else if !entry.thumbnail
+                                && observed.is_some_and(|f| {
+                                    f.width < requested.width && f.height < requested.height
+                                })
+                                && settled().is_some_and(|f| f.approximately_eq(requested, 2.0))
+                            {
+                                // Stage Manager is showing a scaled down copy of a formerly full window.
+                                perform_action(target, "AXRaise");
+                            }
+                        }
+                    }
+                    Ok(FrameOutcome {
                         requested,
                         observed,
                         confirmed,
                         changed,
                         mutation_errors,
-                    }
+                    })
                 })
             }
         } else {

@@ -304,6 +304,7 @@ impl Tool for TypeTextTool {
                 args.opt_str("session"),
                 args.opt_str("_session_id"),
                 from_zoom,
+                false,
                 _mutation_lease.as_ref(),
             )
             .await

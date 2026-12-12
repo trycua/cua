@@ -518,14 +518,15 @@ fn settled_value(
     }
 }
 
-fn pixel_activation_policy(
+fn pixel_activation_policy_for_target(
     button: &str,
     effective_foreground: bool,
     has_window: bool,
+    is_java_awt: bool,
 ) -> PixelActivationPolicy {
     if effective_foreground {
         PixelActivationPolicy::ForegroundAssist
-    } else if button == "left" && has_window {
+    } else if button == "left" && has_window && !is_java_awt {
         PixelActivationPolicy::AllowTargetWithoutRaise
     } else {
         PixelActivationPolicy::SuppressTarget
@@ -1914,10 +1915,18 @@ impl ClickTool {
             // The AppKit-activated route replaces the SkyLight focus prologue:
             // the app is made active in its own eyes, and the suppression
             // lease still undoes any activation the click provokes.
+            let java_awt = if !fg && window_id.is_some() && button_str == "left" {
+                tokio::task::spawn_blocking(move || crate::input::pointer_toolkit::is_java_awt(pid))
+                    .await
+                    .ok()
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             let activation_policy = if route == PixelClickRoute::BackgroundAppKitActivated {
                 PixelActivationPolicy::SuppressTarget
             } else {
-                pixel_activation_policy(&button_str, fg, window_id.is_some())
+                pixel_activation_policy_for_target(&button_str, fg, window_id.is_some(), java_awt)
             };
 
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
@@ -2089,12 +2098,14 @@ impl ClickTool {
                                     // background delivery can retain the translated screen point
                                     // while adding Chromium routing fields (f40, f51, f58, f91, f92).
                                     if let Some(wid) = window_id {
-                                        return crate::input::mouse::click_at_xy_with_window_local(
-                                            pid, screen_x, screen_y,
-                                            win_local_x, win_local_y,
-                                            wid, count, &m,
-                                            crate::input::mouse::WindowClickDelivery::from_foreground(fg),
-                                        );
+                                        // Foreground HID returned above. Use the same toolkit
+                                        // decision as the activation policy for this post.
+                                        let post = if java_awt {
+                                            crate::input::mouse::click_at_xy_native_mouse
+                                        } else {
+                                            crate::input::mouse::click_at_xy_chromium
+                                        };
+                                        return post(pid, screen_x, screen_y, win_local_x, win_local_y, wid, count, &m);
                                     }
                                     crate::input::mouse::click_at_xy(pid, screen_x, screen_y, count, &m)
                                 }
@@ -3682,24 +3693,29 @@ mod tests {
     #[test]
     fn raw_background_left_click_restores_focus_without_raise_policy() {
         assert_eq!(
-            pixel_activation_policy("left", false, true),
+            pixel_activation_policy_for_target("left", false, true, false),
             PixelActivationPolicy::AllowTargetWithoutRaise
         );
         assert_eq!(
-            pixel_activation_policy("left", false, false),
+            pixel_activation_policy_for_target("left", false, false, false),
             PixelActivationPolicy::SuppressTarget
         );
         assert_eq!(
-            pixel_activation_policy("right", false, true),
+            pixel_activation_policy_for_target("right", false, true, false),
             PixelActivationPolicy::SuppressTarget
         );
         assert_eq!(
-            pixel_activation_policy("middle", false, true),
+            pixel_activation_policy_for_target("middle", false, true, false),
             PixelActivationPolicy::SuppressTarget
         );
         assert_eq!(
-            pixel_activation_policy("left", true, true),
+            pixel_activation_policy_for_target("left", true, true, false),
             PixelActivationPolicy::ForegroundAssist
+        );
+        assert_eq!(
+            pixel_activation_policy_for_target("left", false, true, true),
+            PixelActivationPolicy::SuppressTarget,
+            "Java AWT receives background clicks without activate-without-raise"
         );
     }
 

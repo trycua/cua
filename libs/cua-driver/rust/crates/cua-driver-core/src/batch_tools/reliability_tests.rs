@@ -151,6 +151,57 @@ async fn a_step_refused_for_background_delivery_says_how_or_falls_back() {
 }
 
 #[tokio::test]
+async fn standalone_fallback_retries_only_a_refused_background_attempt() {
+    let harness = Harness::new();
+    for tool in ["click", "press_key"] {
+        let mut args = json!({
+            "pid": 42, "window_id": 9, "foreground_fallback": true,
+            "fail_message": "background unavailable", "fail_background_only": true,
+            "fail_structured": {"effect": "refused", "escalation": {"recommended": "foreground"}}
+        });
+        if tool == "click" {
+            args["x"] = json!(10);
+            args["y"] = json!(20);
+        } else {
+            args["key"] = json!("Return");
+        }
+        let result = harness.registry.invoke(tool, args.clone()).await;
+        assert_eq!(harness.hits(tool), 2, "{}", text(&result));
+        assert_eq!(harness.last(tool)["delivery_mode"], "foreground");
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let action: cua_driver_contract::ActionResult =
+            serde_json::from_value(result.structured_content.unwrap()).unwrap();
+        action.validate_invariants().unwrap();
+
+        for extra in [
+            json!({"delivery_mode": "background"}),
+            json!({"dispatch": "background"}),
+            json!({"foreground_fallback": false}),
+            json!({"fail_structured": {"effect": "unverifiable", "escalation": {"recommended": "foreground"}}}),
+        ] {
+            let mut single = args.clone();
+            single
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let before = harness.hits(tool);
+            let result = harness.registry.invoke(tool, single).await;
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(harness.hits(tool), before + 1);
+            assert_ne!(harness.last(tool)["delivery_mode"], "foreground");
+        }
+        args["foreground_fallback"] = json!("true");
+        let before = harness.hits(tool);
+        let result = harness.registry.invoke(tool, args).await;
+        assert_eq!(
+            result.structured_content.unwrap()["code"],
+            "invalid_arguments"
+        );
+        assert_eq!(harness.hits(tool), before);
+    }
+}
+
+#[tokio::test]
 async fn an_explicit_background_step_is_never_sent_in_the_foreground() {
     let harness = Harness::new();
     let refused = "Background pixel click is not available for pid 2261. Retry this action with delivery_mode:\"foreground\".";

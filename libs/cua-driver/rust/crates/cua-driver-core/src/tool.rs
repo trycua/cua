@@ -891,6 +891,16 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
             .entry("session")
             .or_insert_with(crate::tool_schema::session_schema);
     }
+    if matches!(tool_name, "click" | "press_key") && properties.contains_key("delivery_mode") {
+        properties.insert(
+            "foreground_fallback".into(),
+            serde_json::json!({
+                "type": "boolean",
+                "default": false,
+                "description": "With delivery_mode omitted, retry once in the foreground if background input was refused before delivery. This may activate the window and move the pointer."
+            }),
+        );
+    }
     // Dispatch reads `post_action_wait` for every action that waits for the
     // post-action window-change report (see `crate::post_action_wait`).
     if crate::post_action_wait::accepts(tool_name) {
@@ -2109,6 +2119,31 @@ impl ToolRegistry {
             "type_text_chars" => "type_text",
             other => renamed_tool(other).unwrap_or(other),
         };
+        // A batch owns its own retry (including any target it re-found). Keep
+        // the standalone option out of adapter arguments and recorded actions.
+        let fallback = if matches!(tool, "click" | "press_key")
+            && self
+                .get_def(tool)
+                .is_some_and(|t| schema_accepts_delivery_mode(&t.input_schema))
+        {
+            match args
+                .as_object_mut()
+                .and_then(|a| a.remove("foreground_fallback"))
+            {
+                None | Some(Value::Bool(false)) => false,
+                Some(Value::Bool(true)) if !in_batch => {
+                    args.get("delivery_mode").is_none() && args.get("dispatch").is_none()
+                }
+                _ => {
+                    return ToolResult::error(
+                        "foreground_fallback must be a boolean on a standalone action or run_steps",
+                    )
+                    .with_structured(serde_json::json!({"code": "invalid_arguments"}));
+                }
+            }
+        } else {
+            false
+        };
         let wait = if crate::post_action_wait::accepts(tool) {
             crate::post_action_wait::from_args(tool, &args)
         } else {
@@ -2119,10 +2154,23 @@ impl ToolRegistry {
             .flatten();
         let mut result = match wait {
             Ok(wait) => {
-                crate::post_action_wait::scope(
-                    wait,
-                    self.invoke_authorized_unannotated(name, args, context, evidence),
-                )
+                crate::post_action_wait::scope(wait, async {
+                    let retry = fallback.then(|| args.clone());
+                    let result = self
+                        .invoke_authorized_unannotated(name, args, context, evidence)
+                        .await;
+                    let Some(mut retry) = retry.filter(|_| {
+                        result.is_error == Some(true)
+                            && crate::batch_tools::wants_foreground(&result)
+                    }) else {
+                        return result;
+                    };
+                    // Re-enter policy, target validation and consent with
+                    // the actual foreground request before any input.
+                    retry["delivery_mode"] = Value::from("foreground");
+                    self.invoke_authorized_unannotated(name, retry, context, evidence)
+                        .await
+                })
                 .await
             }
             Err((message, structured)) => ToolResult::error(message).with_structured(structured),

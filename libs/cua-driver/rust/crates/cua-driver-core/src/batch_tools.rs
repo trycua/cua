@@ -1475,7 +1475,7 @@ impl StepAttempt {
 /// Only a result that shows nothing was delivered is one, whatever it
 /// recommends: sending input that may have landed again could type or click
 /// twice.
-fn wants_foreground(result: &ToolResult) -> bool {
+pub(crate) fn wants_foreground(result: &ToolResult) -> bool {
     let structured = result.structured_content.as_ref();
     if structured.is_some_and(|structured| !nothing_was_delivered(structured)) {
         return false;

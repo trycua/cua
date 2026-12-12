@@ -42,7 +42,7 @@ description: "Serve MCP and call tools from the shell; run the daemon; grant per
 | [`cua-driver kwin-capture on`](#cua-driver-kwin-capture-on) | Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks. |
 | [`cua-driver kwin-capture off`](#cua-driver-kwin-capture-off) | Turn it off, remove the desktop entry and unload the Cua KWin helper. |
 | [`cua-driver doctor`](#cua-driver-doctor) | Run platform-aware diagnostic probes. |
-| [`cua-driver diagnose`](#cua-driver-diagnose) | Print a pasteable install-layout and permission-attribution report. |
+| [`cua-driver diagnose`](#cua-driver-diagnose) | Print a diagnostic report to paste into an issue. |
 | [`cua-driver test`](#cua-driver-test) | Check that Cua Driver works on this computer. |
 | [`cua-driver config`](#cua-driver-config) | Read or mutate persistent driver configuration. |
 | [`cua-driver config show`](#cua-driver-config-show) | Print the full config. |
@@ -762,7 +762,9 @@ cua-driver doctor --fix
 
 ## `cua-driver diagnose`
 
-Print a pasteable install-layout and permission-attribution report.
+Print a diagnostic report to paste into an issue.
+
+On macOS it reports the running build and its code signature, Accessibility and Screen Recording status, the install layout, TCC database rows, and config and state paths. On Windows it reports the running build, whether the daemon's named pipe answers, and the doctor probes.
 
 ```text output
 cua-driver diagnose
@@ -771,7 +773,7 @@ cua-driver diagnose
 **Examples**
 
 ```bash test="cli-shape" id="ref-cua-driver-diagnose"
-# Print an install and permission report to paste into an issue
+# Print a diagnostic report to paste into an issue
 cua-driver diagnose
 ```
 

@@ -696,6 +696,41 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     }
                 }
             })),
+            "DOM.getDocument" if is_tab && call.params["depth"] == 0 => MockReply::ok(json!({
+                "root": {
+                    "nodeId": 1,
+                    "nodeType": 9,
+                    "nodeName": "#document",
+                    "documentURL": st.main_url.clone(),
+                    "frameId": "F_MAIN",
+                }
+            })),
+            "DOM.querySelectorAll" if is_tab => match call.params["selector"].as_str() {
+                Some("button") => MockReply::ok(json!({ "nodeIds": [101] })),
+                Some("link[rel=stylesheet]") => MockReply::ok(json!({ "nodeIds": [102, 103] })),
+                Some("[") => MockReply::err(-32000, "DOM Error while querying"),
+                _ => MockReply::ok(json!({ "nodeIds": [] })),
+            },
+            "DOM.describeNode" if is_tab && call.params["nodeId"].is_i64() => {
+                let node = match call.params["nodeId"].as_i64() {
+                    Some(101) => json!({
+                        "nodeName": "BUTTON",
+                        "backendNodeId": 10,
+                        "attributes": ["id", "main-btn", "data-state", "open"],
+                    }),
+                    Some(102) => json!({
+                        "nodeName": "LINK",
+                        "backendNodeId": 40,
+                        "attributes": ["rel", "stylesheet", "href", "/plugins/a.css"],
+                    }),
+                    _ => json!({
+                        "nodeName": "LINK",
+                        "backendNodeId": 41,
+                        "attributes": ["rel", "stylesheet", "href", "/plugins/b.css"],
+                    }),
+                };
+                MockReply::ok(json!({ "node": node }))
+            }
             "DOM.getDocument" if is_tab => {
                 let depth = call.params["depth"].as_i64().unwrap_or(-1);
                 if st.semantic_full_dom_times_out && (depth == -1 || depth > 8) {
@@ -2781,6 +2816,132 @@ fn recorded_calls(f: &Fixture, method: &str) -> Vec<(Option<String>, Value)> {
         .filter(|(_, m, _)| m == method)
         .map(|(s, _, p)| (s.clone(), p.clone()))
         .collect()
+}
+
+// ── DOM query ────────────────────────────────────────────────────────────────
+
+async fn dom_query(f: &Fixture, target_id: &str, tab_id: &str, extra: Value) -> Value {
+    let mut args = json!({ "target_id": target_id, "tab_id": tab_id, "session": SESSION });
+    args.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let result = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(args)
+        .await;
+    structured(&result).clone()
+}
+
+#[tokio::test]
+async fn dom_query_reads_attributes_with_snapshot_refs_and_runs_no_script() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let button = ref_of(&snap, "main", "main-btn");
+    let snapshot_id = snap["snapshot_id"].as_str().unwrap().to_owned();
+
+    let out = dom_query(
+        &f,
+        &target,
+        &tab,
+        json!({ "dom_query": {
+            "selector": "button",
+            "attributes": ["id", "DATA-STATE", "href"]
+        }}),
+    )
+    .await;
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["mode"], "dom_query");
+    assert_eq!(out["page"]["url"], "https://fixture.test/");
+    assert_eq!(out["dom_query"]["scope"], "main_document");
+    assert_eq!(out["dom_query"]["total_matches"], 1);
+    assert_eq!(out["dom_query"]["truncated"], false);
+    assert_eq!(out["dom_query"]["ref_snapshot"], snapshot_id);
+    assert_eq!(
+        out["matches"],
+        json!([{
+            "node": "BUTTON",
+            "ref": button,
+            "attributes": { "id": "main-btn", "DATA-STATE": "open", "href": null },
+            "truncated_attributes": [],
+        }])
+    );
+
+    // Matches the snapshot never listed carry no ref; the count is bounded.
+    let links = dom_query(
+        &f,
+        &target,
+        &tab,
+        json!({ "dom_query": {
+            "selector": "link[rel=stylesheet]",
+            "attributes": ["href"],
+            "max_results": 1
+        }}),
+    )
+    .await;
+    assert_eq!(links["dom_query"]["total_matches"], 2, "{links}");
+    assert_eq!(links["dom_query"]["returned"], 1);
+    assert_eq!(links["dom_query"]["truncated"], true);
+    assert_eq!(links["matches"][0]["ref"], Value::Null);
+    assert_eq!(links["matches"][0]["attributes"]["href"], "/plugins/a.css");
+
+    // Read-only: no page script, and the earlier snapshot's refs still resolve.
+    let calls = f.state.lock().unwrap().calls.clone();
+    assert!(
+        calls
+            .iter()
+            .all(|(_, method, _)| !method.starts_with("Runtime.")),
+        "dom_query must not run page script: {calls:?}"
+    );
+    f.engine
+        .store
+        .resolve_ref(SESSION, &target, &tab, &button)
+        .expect("dom_query leaves existing refs valid");
+}
+
+#[tokio::test]
+async fn dom_query_refs_need_the_snapshot_document_to_be_live() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    snapshot(&f, &target, &tab).await;
+    f.state.lock().unwrap().main_loader = "L_MAIN_RELOADED".into();
+
+    let out = dom_query(
+        &f,
+        &target,
+        &tab,
+        json!({ "dom_query": { "selector": "button", "attributes": ["id"] }}),
+    )
+    .await;
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["matches"][0]["ref"], Value::Null);
+    assert_eq!(out["dom_query"]["ref_snapshot"], Value::Null);
+}
+
+#[tokio::test]
+async fn dom_query_refuses_bad_requests_with_invalid_arguments() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    for extra in [
+        json!({ "dom_query": { "selector": "[", "attributes": ["id"] }}),
+        json!({ "dom_query": { "selector": "button" }}),
+        json!({ "dom_query": { "selector": "button", "attributes": ["id"] },
+                "snapshot_format": "semantic_v2" }),
+        json!({ "dom_query": { "selector": "button", "attributes": ["id"] },
+                "include_screenshot": true }),
+    ] {
+        let out = dom_query(&f, &target, &tab, extra.clone()).await;
+        assert_eq!(out["code"], "invalid_arguments", "{extra}: {out}");
+        assert_eq!(out["tool"], "get_browser_state");
+    }
+    let bind_mode = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": SESSION,
+            "dom_query": { "selector": "button", "attributes": ["id"] }
+        }))
+        .await;
+    assert_eq!(structured(&bind_mode)["code"], "invalid_arguments");
 }
 
 // ── Snapshot composition ─────────────────────────────────────────────────────

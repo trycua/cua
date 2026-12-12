@@ -41,7 +41,8 @@ open_codesign_partition_list() {
     fi
     echo "note: a local signing certificate was created in $kc." >&2
     echo "If codesign prompts for a keychain password or fails with errSecInternalComponent, run:" >&2
-    echo "  security set-key-partition-list -S apple-tool:,apple:,codesign: -t private -s -l \"$CUA_LOCAL_SIGN_CN\" -k <keychain-password> \"$kc\"" >&2
+    printf '  (printf "Keychain password: " >&2 && IFS= read -rs password && security set-key-partition-list -S apple-tool:,apple:,codesign: -t private -s -l %q -k "$password" %q)\n' \
+        "$CUA_LOCAL_SIGN_CN" "$kc" >&2
     echo "For automatic authorization on first creation, export CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN_PASSWORD before installing." >&2
 }
 

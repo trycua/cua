@@ -53,8 +53,8 @@ use super::prepare::{IsolatedLaunchBreaker, ManagedBrowsers};
 use super::reconnect::{ReconnectGates, ReconnectKey};
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::semantic::{
-    build_dom_index, build_layout_index, compose_accessibility_tree, parse_viewport,
-    OmissionCounts, SemanticDocument, SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET,
+    build_dom_index, build_layout_index_scaled, compose_accessibility_tree, layout_to_css_scale,
+    parse_viewport, OmissionCounts, SemanticDocument, SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET,
     SEMANTIC_COMPUTED_STYLES,
 };
 use super::store::{
@@ -2803,7 +2803,7 @@ impl BrowserEngine {
         )
         .map_err(|error| route_err("semantic layout collection failed", error))?;
         let dom = build_dom_index(&root);
-        let layout = build_layout_index(&layout);
+        let layout = build_layout_index_scaled(&layout, layout_to_css_scale(&layout, &metrics));
         let viewport = parse_viewport(&metrics);
 
         let identities = tree.map(LocalFrameTree::identities).unwrap_or_default();

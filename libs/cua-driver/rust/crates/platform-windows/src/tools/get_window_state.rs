@@ -485,7 +485,7 @@ impl Tool for GetWindowStateTool {
         let max_depth = view
             .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
             .unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
-        let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
+        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
 
         // Always walk the UIA tree. The screenshot is returned by DEFAULT — the
         // grounding frame the agent cross-checks the (sometimes-lying) tree

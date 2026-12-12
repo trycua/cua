@@ -878,6 +878,9 @@ fn normalize_zoom_args(tool_name: &str, args: &mut Value) {
 
 pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
     let mut schema = schema.clone();
+    if tool_name == "get_window_state" {
+        crate::tool_schema::refresh_window_timeout(&mut schema);
+    }
     let closed = schema["additionalProperties"] == false;
     let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
         return schema;

@@ -133,7 +133,7 @@
      },
      "timeout_ms": {
       "default": 1000,
-      "description": "Wall-clock budget in milliseconds for the accessibility-tree walk (default 1000, min 100, max 120000). Bounds the WHOLE walk. When the budget runs out the tool returns the PARTIAL tree it has, flagged with `truncated: true`, `truncation_reason`, `nodes_visited`, `nodes_pending` and `elements_complete: false`; retry with a larger value (e.g. 5000) or narrow with `query` / `max_depth`.",
+      "description": "Wall-clock budget in milliseconds for the accessibility-tree walk (default 1000, min 100, max 120000). Set get_window_state.timeout_ms to change the default for all reads. Only when unset does Linux give the first read 2000 ms. Bounds the WHOLE walk. When the budget runs out the tool returns the PARTIAL tree it has, flagged with `truncated: true`, `truncation_reason`, `nodes_visited`, `nodes_pending` and `elements_complete: false`; retry with a larger value (e.g. 5000) or narrow with `query` / `max_depth`.",
       "maximum": 120000,
       "minimum": 100,
       "type": "integer"
@@ -2116,6 +2116,12 @@
      "get_window_state.max_elements": {
       "description": "Saved get_window_state node budget for reads that omit max_elements and pass no query or full_output: 1 to 2000 (the full_output budget), or 0 to clear it and use 250. A max_elements passed on the call always wins. Saved to ~/.cua-driver/config.json and applied at once.",
       "maximum": 2000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "get_window_state.timeout_ms": {
+      "description": "Save the tree walk budget in milliseconds (100 to 120000, or 0 to clear). Applies immediately to every get_window_state read that omits timeout_ms, including the first read, run_steps observe and run_script getState. An explicit timeout_ms wins.",
+      "maximum": 120000,
       "minimum": 0,
       "type": "integer"
      },

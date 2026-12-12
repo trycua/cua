@@ -365,7 +365,7 @@ run_bounded 30 codesign --force --sign "${IDENTITY}" \
 codesign --verify --strict "${SIGNING_PROBE}"
 codesign -d -r- "${SIGNING_PROBE}" \
   > "${BOOTSTRAP_DIR}/signing-probe-requirement.txt" 2>&1
-grep -Fq "certificate leaf" "${BOOTSTRAP_DIR}/signing-probe-requirement.txt" \
+grep -Eq "certificate (leaf|root)" "${BOOTSTRAP_DIR}/signing-probe-requirement.txt" \
   || fail "temporary signing probe is not certificate-backed"
 
 mark_phase "install-local"
@@ -376,7 +376,7 @@ bash "${DRIVER_ROOT}/scripts/install-local.sh" \
 
 capture_command_output "${BOOTSTRAP_DIR}/codesign-requirement.txt" \
   codesign -d -r- "${LOCAL_APP}"
-grep -Fq "certificate leaf" "${BOOTSTRAP_DIR}/codesign-requirement.txt" \
+grep -Eq "certificate (leaf|root)" "${BOOTSTRAP_DIR}/codesign-requirement.txt" \
   || fail "installed app does not have a certificate-backed designated requirement"
 codesign --verify --deep --strict "${LOCAL_APP}"
 

@@ -3990,12 +3990,14 @@ pub fn run_update_cmd(apply: bool, json: bool) {
                         println!("Installed cua-driver {v}.");
                     }
                     if daemon_was_running {
-                        // The atomic swap (symlink retarget / junction flip)
-                        // means the running daemon kept executing the old
-                        // binary — restart picks up the new one.
-                        println!();
-                        println!("A daemon was running before the install. Restart it to pick up the new binary:");
-                        println!("  cua-driver stop && cua-driver serve");
+                        #[cfg(target_os = "macos")]
+                        println!("The installer reloads an active Cua Driver LaunchAgent. If you started serve manually, restart it with your original flags and environment.");
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            println!();
+                            println!("A daemon was running before the install. Restart it to pick up the new binary:");
+                            println!("  cua-driver stop && cua-driver serve");
+                        }
                     }
                 }
                 Ok(s) => {

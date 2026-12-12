@@ -88,8 +88,16 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
-/// The size of everything under `path` (symlinks are not followed).
+/// The size of everything under `path` (symlinks are not followed). A file
+/// with several names is counted once: git finishes a pack by linking its
+/// temporary file to the final name and then unlinking the temporary, so a
+/// clone measured between the two would otherwise count the pack twice.
 pub fn dir_size(path: &Path) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    dir_size_once(path, &mut seen)
+}
+
+fn dir_size_once(path: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
     let Ok(rd) = std::fs::read_dir(path) else {
         return 0;
     };
@@ -97,8 +105,15 @@ pub fn dir_size(path: &Path) -> u64 {
     for e in rd.flatten() {
         let Ok(t) = e.file_type() else { continue };
         if t.is_dir() {
-            total += dir_size(&e.path());
+            total += dir_size_once(&e.path(), seen);
         } else if let Ok(m) = e.metadata() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) {
+                    continue;
+                }
+            }
             total += m.len();
         }
     }

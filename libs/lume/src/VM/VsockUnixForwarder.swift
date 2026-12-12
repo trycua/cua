@@ -132,7 +132,8 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
         guard pipe(&fds) == 0 else { throw VsockForwarderError.socket(errno) }
         for fd in fds {
             _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            let flags = fcntl(fd, F_GETFL)
+            if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         }
         self.stopPipe = (fds[0], fds[1])
         self.forward = forward
@@ -179,6 +180,12 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
     /// blocks: the host connect and the copying run on a thread of their
     /// own.
     func accept(guestFD: Int32, close: @escaping @Sendable () -> Void) -> Bool {
+        guard guestFD >= 0 else {
+            Logger.info(
+                "Refusing a vsock-unix connection: the guest descriptor is invalid",
+                metadata: ["port": "\(forward.port)"])
+            return false
+        }
         lock.lock()
         guard !stopped, active < maxConnections else {
             let wasStopped = stopped
@@ -200,6 +207,11 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
                 active -= 1
                 lock.unlock()
             }
+            // `stop` may have run since `accept`; skip the host connect then.
+            lock.lock()
+            let alreadyStopped = stopped
+            lock.unlock()
+            if alreadyStopped { return }
             let host: Int32
             switch Self.connectUnix(path: forward.path) {
             case .success(let fd):
@@ -237,9 +249,12 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
         }
     }
 
-    /// A non-blocking connected Unix stream socket to `path`. The path
-    /// itself must be a socket: a symbolic link, even to a socket, is
-    /// refused.
+    /// A connected Unix stream socket to `path` (close-on-exec, no SIGPIPE;
+    /// `pump` makes it non-blocking). The path itself must be a socket: a
+    /// symbolic link, even to a socket, is refused.
+    ///
+    /// `path` should live in a directory only the host user can write to:
+    /// whoever can replace the socket there decides what the guest reaches.
     static func connectUnix(path: String) -> Result<Int32, ConnectError> {
         var st = stat()
         guard lstat(path, &st) == 0 else { return .failure(.missing(errno)) }
@@ -266,11 +281,14 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
         address.sun_len = UInt8(length)
         // A blocking connect on a Unix socket returns at once: connected,
         // or refused when nothing listens or the backlog is full.
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, length)
+        var result: Int32
+        repeat {
+            result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, length)
+                }
             }
-        }
+        } while result != 0 && errno == EINTR
         guard result == 0 else {
             let e = errno
             Darwin.close(fd)
@@ -296,7 +314,8 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
         bufferSize: Int = 64 * 1024
     ) {
         for fd in [a, b] {
-            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            let flags = fcntl(fd, F_GETFL)
+            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return }
             var one: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         }
@@ -316,7 +335,8 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
             Direction(from: a, to: b, buffer: [UInt8](repeating: 0, count: bufferSize)),
             Direction(from: b, to: a, buffer: [UInt8](repeating: 0, count: bufferSize)),
         ]
-        var lastActivity = Date()
+        // Monotonic: a wall-clock change must not end or extend a connection.
+        var lastActivity = ProcessInfo.processInfo.systemUptime
 
         while !(directions[0].done && directions[1].done) {
             // Interest per descriptor.
@@ -336,7 +356,7 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
 
             var timeout: Int32 = -1
             if let idleTimeout {
-                let left = idleTimeout - Date().timeIntervalSince(lastActivity)
+                let left = idleTimeout - (ProcessInfo.processInfo.systemUptime - lastActivity)
                 if left <= 0 { return }
                 timeout = Int32(min(left * 1000, Double(Int32.max)).rounded(.up))
             }
@@ -357,7 +377,7 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
                 let outEvents = revents(d.to)
                 let inEvents = revents(d.from)
                 if d.pending {
-                    guard outEvents != 0 else { continue }
+                    guard outEvents & Int16(POLLOUT | POLLHUP | POLLERR) != 0 else { continue }
                     // POLLHUP or POLLERR without POLLOUT: the write side is
                     // gone; the send below reports it.
                     let n = d.buffer.withUnsafeBytes {
@@ -369,10 +389,10 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
                     }
                     if n == 0 { return }
                     d.start += n
-                    lastActivity = Date()
+                    lastActivity = ProcessInfo.processInfo.systemUptime
                     if !d.pending { d.start = 0; d.end = 0 }
                 } else if !d.eof {
-                    guard inEvents != 0 else { continue }
+                    guard inEvents & Int16(POLLIN | POLLHUP | POLLERR) != 0 else { continue }
                     let n = d.buffer.withUnsafeMutableBytes {
                         recv(d.from, $0.baseAddress!, $0.count, 0)
                     }
@@ -385,7 +405,7 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
                     } else {
                         d.start = 0
                         d.end = n
-                        lastActivity = Date()
+                        lastActivity = ProcessInfo.processInfo.systemUptime
                     }
                 }
                 if d.eof && !d.pending && !d.done {

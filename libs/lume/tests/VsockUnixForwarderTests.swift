@@ -266,6 +266,43 @@ struct VsockUnixForwarderTests {
         #expect(waitUntil { forwarder.activeConnections == 0 })
     }
 
+    @Test("A host that hangs up while bytes are queued for it ends the copy")
+    func hangUpWithQueuedBytes() throws {
+        let (guest, guestSide) = socketPair()
+        let (host, hostSide) = socketPair()
+        defer { close(guest); close(host) }
+        // Fill the guest-to-host path so bytes stay queued (never read by
+        // the host), then have the host go away: Darwin reports POLLHUP
+        // without POLLOUT on the write side.
+        let done = DispatchSemaphore(value: 0)
+        let pumpThread = Thread {
+            VsockUnixForwarder.pump(guestSide, hostSide, idleTimeout: 30, bufferSize: 4096)
+            done.signal()
+        }
+        pumpThread.start()
+        let flood = Thread {
+            let chunk = Data(repeating: 7, count: 65536)
+            for _ in 0..<64 where VsockForwarder.writeAll(guest, chunk) {}
+        }
+        flood.start()
+        usleep(300_000)
+        close(host)
+        #expect(done.wait(timeout: .now() + 10) == .success)
+        close(guestSide)
+        close(hostSide)
+    }
+
+    @Test("Descriptors that are not open are refused")
+    func invalidDescriptorRefused() throws {
+        let dir = SocketDir()
+        let forwarder = try VsockUnixForwarder(
+            forward: VsockUnixForward(port: 6000, path: dir.path + "/s"))
+        defer { forwarder.stop() }
+        let takenInvalid = forwarder.accept(guestFD: -1, close: { @Sendable in })
+        #expect(!takenInvalid)
+        #expect(forwarder.activeConnections == 0)
+    }
+
     @Test("Each connection reaches whatever listens at the path now")
     func reconnectAfterRebind() throws {
         let dir = SocketDir()

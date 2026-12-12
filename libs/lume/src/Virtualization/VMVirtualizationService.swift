@@ -251,8 +251,10 @@ class BaseVirtualizationService: VMVirtualizationService {
 
     /// Carries guest connections on each mapping's vsock port to its host
     /// Unix socket ([`VsockUnixForwarder`]). Called before the VM starts.
-    func startVsockUnixForwards(_ forwards: [VsockUnixForward]) throws {
-        try VsockUnixForward.validate(forwards)
+    func startVsockUnixForwards(
+        _ forwards: [VsockUnixForward], guestTimePort: UInt32? = nil
+    ) throws {
+        try VsockUnixForward.validate(forwards, guestTimePort: guestTimePort)
         var started: [(forwarder: VsockUnixForwarder, listener: VZVirtioSocketListener)] = []
         for forward in forwards {
             let forwarder = try VsockUnixForwarder(forward: forward)
@@ -680,7 +682,8 @@ final class DarwinVirtualizationService: BaseVirtualizationService {
             try startGuestTimeService(port: port)
         }
         if !configuration.vsockUnixForwards.isEmpty {
-            try startVsockUnixForwards(configuration.vsockUnixForwards)
+            try startVsockUnixForwards(
+                configuration.vsockUnixForwards, guestTimePort: configuration.guestTimePort)
         }
     }
 
@@ -858,7 +861,8 @@ final class LinuxVirtualizationService: BaseVirtualizationService {
             try startGuestTimeService(port: port)
         }
         if !configuration.vsockUnixForwards.isEmpty {
-            try startVsockUnixForwards(configuration.vsockUnixForwards)
+            try startVsockUnixForwards(
+                configuration.vsockUnixForwards, guestTimePort: configuration.guestTimePort)
         }
     }
 }

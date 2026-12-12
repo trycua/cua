@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.2...cua-spacesd-v0.19.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** use the published x64 executable on Windows ARM64 ([#9477](https://github.com/trycua/cua/issues/9477)) ([6889bcf](https://github.com/trycua/cua/commit/6889bcf91d38a4307ae05a933d000069175e7347))
+
 ## [0.19.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.1...cua-spacesd-v0.19.2) (2026-12-12)
 
 

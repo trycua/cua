@@ -100,14 +100,15 @@ pub struct ZoomContext {
     pub screenshot: ScreenshotContext,
     pub origin_x: f64,
     pub origin_y: f64,
-    pub scale_inv: f64,
+    pub scale_inv_x: f64,
+    pub scale_inv_y: f64,
 }
 
 impl ZoomContext {
     pub fn zoom_to_window(&self, x: f64, y: f64) -> (f64, f64) {
         (
-            self.origin_x + x * self.scale_inv,
-            self.origin_y + y * self.scale_inv,
+            self.origin_x + x * self.scale_inv_x,
+            self.origin_y + y * self.scale_inv_y,
         )
     }
 }
@@ -1638,7 +1639,8 @@ mod tests {
             screenshot,
             origin_x: 100.0,
             origin_y: 50.0,
-            scale_inv: 2.0,
+            scale_inv_x: 2.0,
+            scale_inv_y: 2.5,
         }
     }
 
@@ -2285,7 +2287,7 @@ mod tests {
 
         assert_eq!(cache.zoom(10, Some(20), Some("client-a")).unwrap(), context);
         assert_eq!(cache.zoom(10, None, Some("client-a")).unwrap(), context);
-        assert_eq!(context.zoom_to_window(3.0, 4.0), (106.0, 58.0));
+        assert_eq!(context.zoom_to_window(3.0, 4.0), (106.0, 60.0));
         for (window_id, session) in [(20, "client-b"), (21, "client-a")] {
             assert_eq!(
                 refusal_code(cache.zoom(10, Some(window_id), Some(session)).unwrap_err()),

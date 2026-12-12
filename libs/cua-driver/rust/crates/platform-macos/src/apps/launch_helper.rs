@@ -62,6 +62,8 @@ pub(crate) struct LaunchRequest {
     /// helper's own process environment.
     pub environment: BTreeMap<String, String>,
     pub creates_new_instance: bool,
+    #[serde(default)]
+    pub hides: bool,
     pub apple_event_bundle_id: Option<String>,
 }
 
@@ -316,6 +318,7 @@ mod tests {
             arguments: vec![],
             environment,
             creates_new_instance: false,
+            hides: false,
             apple_event_bundle_id: None,
         }
     }
@@ -590,6 +593,7 @@ mod tests {
                 ("CALLER_REQUESTED", "kept"),
             ]),
             creates_new_instance: true,
+            hides: false,
             apple_event_bundle_id: None,
         };
 

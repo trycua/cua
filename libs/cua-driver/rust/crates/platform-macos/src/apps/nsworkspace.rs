@@ -82,6 +82,8 @@ pub struct OpenConfig {
     pub environment: std::collections::HashMap<String, String>,
     /// Force a fresh application instance even if one is already running.
     pub creates_new_instance: bool,
+    /// Request a hidden launch while the driver places the new windows.
+    pub hides: bool,
     /// Attach a synthetic `aevt/oapp` or `aevt/rapp` AppleEvent addressed to
     /// this bundle id. The event is selected from the target's running state
     /// by `open_application`.
@@ -151,6 +153,7 @@ impl LaunchRequest {
             arguments: cfg.arguments.clone(),
             environment,
             creates_new_instance: cfg.creates_new_instance,
+            hides: cfg.hides,
             apple_event_bundle_id: cfg.apple_event_bundle_id.clone(),
         }
     }
@@ -193,6 +196,7 @@ pub(crate) fn open_in_this_process(request: &LaunchRequest) -> Result<i32, Launc
         arguments: request.arguments.clone(),
         environment: Default::default(),
         creates_new_instance: request.creates_new_instance,
+        hides: request.hides,
         apple_event_bundle_id: request.apple_event_bundle_id.clone(),
     };
     let running = if request.urls.is_empty() {
@@ -332,6 +336,7 @@ fn build_configuration(
     let config = unsafe { NSWorkspaceOpenConfiguration::configuration() };
     unsafe {
         config.setActivates(false);
+        config.setHides(cfg.hides);
         config.setAddsToRecentItems(false);
         config.setCreatesNewApplicationInstance(cfg.creates_new_instance);
 
@@ -458,7 +463,7 @@ impl Reconciliation {
     }
 }
 
-fn running_pids_for_bundle(bundle_id: &str) -> HashSet<i32> {
+pub(crate) fn running_pids_for_bundle(bundle_id: &str) -> HashSet<i32> {
     let bundle_id = NSString::from_str(bundle_id);
     let running =
         unsafe { NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id) };

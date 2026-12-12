@@ -456,6 +456,7 @@ pub fn launch_with_urls_by_bundle(
         arguments: additional_args.to_vec(),
         environment: env.clone(),
         creates_new_instance,
+        hides: false,
         apple_event_bundle_id: if urls.is_empty() {
             Some(bundle_id.to_owned())
         } else {
@@ -478,6 +479,7 @@ pub(crate) fn launch_with_urls_located(
     additional_args: &[String],
     env: &std::collections::HashMap<String, String>,
     creates_new_instance: bool,
+    hides: bool,
 ) -> anyhow::Result<i32> {
     let (app_ref, bid) = located.app_ref_and_bundle_id();
     if additional_args.is_empty()
@@ -495,6 +497,7 @@ pub(crate) fn launch_with_urls_located(
         arguments: additional_args.to_vec(),
         environment: env.clone(),
         creates_new_instance,
+        hides,
         apple_event_bundle_id: if urls.is_empty() { bid } else { None },
     };
     let launched = if urls.is_empty() {

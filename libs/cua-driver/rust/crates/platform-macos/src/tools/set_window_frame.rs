@@ -319,6 +319,16 @@ fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String
     }
 }
 
+/// Launch placement verifies containment from a fresh WindowServer snapshot.
+/// AppKit can adjust the requested origin to clear the menu bar.
+pub(super) fn place_launch_window(input: &SetWindowFrameInput) -> Result<(), String> {
+    let outcome = mutate_and_verify(input)?;
+    if !outcome.confirmed && !outcome.mutation_errors.is_empty() {
+        return Err(outcome.mutation_errors.join(", "));
+    }
+    Ok(())
+}
+
 fn action_record(outcome: &FrameOutcome) -> ActionExecutionRecord {
     let effect = effect_from_value_readback(
         outcome.confirmed,

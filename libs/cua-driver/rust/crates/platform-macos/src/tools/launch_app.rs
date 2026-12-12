@@ -9,6 +9,8 @@ use cua_driver_core::{
 use serde_json::Value;
 use std::path::PathBuf;
 
+mod placement;
+
 pub struct LaunchAppTool;
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -60,6 +62,12 @@ fn def() -> &'static ToolDef {
                     "items": { "type": "string" },
                     "description": "Optional file paths or URLs to open with the app (e.g. a folder path for Finder)."
                 },
+                "display_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4294967295u64,
+                    "description": "macOS agent_display ID from this daemon. Requires Accessibility. Places only new windows observed during launch and returns their verified frames. Requests a hidden cold launch, but apps can appear briefly, especially on reopen. Later windows are not managed."
+                },
                 "webkit_inspector_port": {
                     "type": "integer",
                     "description": "Open a WebKit inspector server on this port (sets WEBKIT_INSPECTOR_SERVER env var)."
@@ -91,6 +99,31 @@ impl Tool for LaunchAppTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        let display_id = match args.get("display_id") {
+            None => None,
+            Some(value) => {
+                let Some(id) = value
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&id| id != 0 && placement::display(id).is_some())
+                else {
+                    return structured_launch_error(
+                        "INVALID_AGENT_DISPLAY",
+                        "display_id must identify an online agent display created by this daemon"
+                            .into(),
+                        serde_json::json!({ "display_id": value }),
+                    );
+                };
+                if !crate::permissions::status::accessibility_granted() {
+                    return structured_launch_error(
+                        "ACCESSIBILITY_REQUIRED",
+                        "Launching on an agent display requires Accessibility permission".into(),
+                        serde_json::json!({ "display_id": id }),
+                    );
+                }
+                Some(id)
+            }
+        };
         crate::focus_arbiter::note_intentional();
         // Every lease and demotion below belongs to this launch: a driver
         // activation after this point is not undone.
@@ -229,12 +262,42 @@ impl Tool for LaunchAppTool {
             || !env.is_empty()
             || creates_new_instance;
 
+        let placement_bundle = response_bundle_id.clone();
+        let window_ms = if display_id.is_some() || slow_launch_path {
+            2500
+        } else {
+            500
+        };
+        let guard_duration = std::time::Duration::from_millis(window_ms);
+
         // Move the launch closure inputs into spawn_blocking. The
-        // blocking task returns (pid, app_info, windows). Suppression
+        // blocking task starts placement alongside focus suppression. Suppression
         // upgrade happens AFTER the blocking call returns (back on the
         // async runtime), then we sleep holding the targeted lease.
         let launch_result = tokio::task::spawn_blocking(move || {
-            let pid = if let Some(ref bid) = bundle_id {
+            let placement = display_id
+                .map(|id| {
+                    placement::Placement::prepare(
+                        id,
+                        placement_bundle.as_deref(),
+                        creates_new_instance,
+                    )
+                })
+                .transpose()?;
+            let pid = if let Some(target) = &placement {
+                let app = bundle_id
+                    .map(crate::apps::AppLocator::BundleId)
+                    .or(located)
+                    .expect("validated launch target");
+                crate::apps::launch_with_urls_located(
+                    app,
+                    &urls,
+                    &additional_arguments,
+                    &env,
+                    creates_new_instance,
+                    target.hides,
+                )?
+            } else if let Some(ref bid) = bundle_id {
                 if urls.is_empty()
                     && additional_arguments.is_empty()
                     && env.is_empty()
@@ -265,20 +328,27 @@ impl Tool for LaunchAppTool {
                         &additional_arguments,
                         &env,
                         creates_new_instance,
+                        false,
                     )?
                 }
             };
 
-            // Retry loop: LaunchServices returns before WindowServer has
-            // registered the new windows. Poll up to 5x100ms.
-            let windows = resolve_windows_for_pid(pid);
+            // Start watching immediately, before enumerating running apps.
+            let placement_task = placement.map(|target| {
+                tokio::task::spawn_blocking(move || target.finish(pid, guard_duration))
+            });
+            let windows = if placement_task.is_some() {
+                Vec::new()
+            } else {
+                resolve_windows_for_pid(pid)
+            };
 
             let app_info: Option<crate::apps::AppInfo> = {
                 let apps = crate::apps::list_running_apps();
                 apps.into_iter().find(|a| a.pid == pid)
             };
 
-            Ok::<_, anyhow::Error>((pid, app_info, windows))
+            Ok::<_, anyhow::Error>((pid, app_info, windows, placement_task))
         })
         .await;
 
@@ -295,7 +365,7 @@ impl Tool for LaunchAppTool {
         // Surfaced in the structured response so callers can observe
         // whether focus-steal prevention actually held.
         let mut self_activation_suppressed: Option<bool> = None;
-        if let Ok(Ok((pid, _, _))) = &launch_result {
+        if let Ok(Ok((pid, _, _, _))) = &launch_result {
             if let Some(prior) = prior_frontmost {
                 if *pid != prior {
                     let targeted_lease =
@@ -315,6 +385,7 @@ impl Tool for LaunchAppTool {
                     //   any reflex `NSApp.activate(...)`. Matches Swift
                     //   LaunchAppTool.swift exactly.
                     //
+                    // - Display placement also uses the longer guard while windows settle.
                     // - Slow path (urls / additional_arguments / env /
                     //   creates_new_instance): 2500ms. The slow-path
                     //   `openURLs:withApplicationAtURL:` chain triggers a
@@ -329,8 +400,7 @@ impl Tool for LaunchAppTool {
                     //   WHILE held, so widening the window converts the
                     //   late activation from a contract violation into
                     //   another auto-demote.
-                    let window_ms: u64 = if slow_launch_path { 2500 } else { 500 };
-                    tokio::time::sleep(std::time::Duration::from_millis(window_ms)).await;
+                    tokio::time::sleep(guard_duration).await;
                     drop(targeted_lease);
 
                     // Belt-and-braces LOOP: if the target ever pops back
@@ -466,7 +536,19 @@ impl Tool for LaunchAppTool {
         }
 
         match launch_result {
-            Ok(Ok((pid, app_info, windows))) => {
+            Ok(Ok((pid, app_info, windows, placement_task))) => {
+                let windows = if let Some(task) = placement_task {
+                    match task.await.unwrap_or_else(|e| Err(e.to_string())) {
+                        Ok(placed) => placed,
+                        Err(reason) => return structured_launch_error(
+                            "WINDOW_PLACEMENT_FAILED",
+                            format!("Launched pid {pid}, but placement failed: {reason}. The app may still be hidden."),
+                            serde_json::json!({ "pid": pid, "display_id": display_id, "reason": reason }),
+                        ),
+                    }
+                } else {
+                    windows
+                };
                 let (app_name, bid) = response_identity(
                     app_info.as_ref(),
                     response_bundle_id.as_deref(),
@@ -503,6 +585,9 @@ impl Tool for LaunchAppTool {
                     "windows": windows_json,
                     "launch_state": launch_state(true, true, !windows.is_empty()),
                 });
+                if let Some(id) = display_id {
+                    structured["display_id"] = id.into();
+                }
                 // Only emit `self_activation_suppressed` when the
                 // belt-and-braces demotion check actually ran. `None`
                 // means the launch didn't enter the focus-steal path
@@ -790,7 +875,29 @@ mod tests {
         assert_eq!(structured["suggestions"], json!(["Keynote"]));
     }
 
-    fn window(window_id: u32, title: &str, width: f64, height: f64) -> crate::windows::WindowInfo {
+    #[tokio::test]
+    async fn invalid_display_is_refused_before_launch() {
+        for id in [
+            json!(-1),
+            json!(0),
+            json!(4294967296u64),
+            json!("1"),
+            json!(null),
+        ] {
+            let result = LaunchAppTool.invoke(json!({"display_id": id})).await;
+            assert_eq!(
+                result.structured_content.unwrap()["error"],
+                "INVALID_AGENT_DISPLAY"
+            );
+        }
+    }
+
+    pub(super) fn window(
+        window_id: u32,
+        title: &str,
+        width: f64,
+        height: f64,
+    ) -> crate::windows::WindowInfo {
         crate::windows::WindowInfo {
             window_id,
             pid: 42,

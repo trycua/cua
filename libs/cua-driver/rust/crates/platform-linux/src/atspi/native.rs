@@ -24,6 +24,7 @@ use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::proxy_ext::ProxyExt;
 use atspi::{CoordType, Interface, State, StateSet};
 use atspi_connection::AccessibilityConnection;
+use cua_driver_core::tree_text;
 
 use super::{AtspiIdentity, AtspiNode};
 
@@ -2975,20 +2976,23 @@ fn indexed_row_body(
 ) -> String {
     let attrs = indexed_row_attrs(enabled, actions);
     let val_part = match value {
-        Some(val) if !val.is_empty() => format!(" value=\"{val}\""),
+        Some(val) if !val.is_empty() => format!(" value=\"{}\"", tree_text::escape(val)),
         _ => String::new(),
     };
     let desc = if !description.is_empty() && description != name {
-        format!(" (description \"{description}\")")
+        format!(" (description \"{}\")", tree_text::escape(description))
     } else {
         String::new()
     };
-    format!("{role} \"{name}\"{desc}{val_part} [{attrs}]")
+    format!(
+        "{role} \"{}\"{desc}{val_part} [{attrs}]",
+        tree_text::escape(name)
+    )
 }
 
 /// A display-only row as [`render`] prints it, without its indent.
 fn display_row(role: &str, name: &str) -> String {
-    format!("- {role} = \"{name}\"")
+    format!("- {role} = \"{}\"", tree_text::escape(name))
 }
 
 /// An indexed row as [`render`] prints it, without its indent.

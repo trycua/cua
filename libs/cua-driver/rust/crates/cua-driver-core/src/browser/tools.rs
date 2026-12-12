@@ -231,10 +231,13 @@ fn require_explicit_session(args: &Value) -> Result<String, ToolResult> {
 /// `delivery_mode` of a trusted page mutation: `background` (default)
 /// refuses trusted input that would activate the browser window on platforms
 /// where the trusted route cannot stay in the background; `foreground`
-/// accepts that activation. Returns true for `foreground`.
+/// accepts that activation. Returns true for `foreground`. When the call
+/// omits it, the default is `background` unless the operator declared the
+/// display unattended (`CUA_DRIVER_DISPLAY_UNATTENDED`, a disposable Space
+/// nobody else is using); an explicit `background` is always honoured.
 pub(crate) fn parse_delivery_mode(args: &Value) -> Result<bool, String> {
     match args.get("delivery_mode").and_then(Value::as_str) {
-        None => Ok(false),
+        None => Ok(crate::delivery::display_unattended()),
         Some(mode) if mode.eq_ignore_ascii_case("background") => Ok(false),
         Some(mode) if mode.eq_ignore_ascii_case("foreground") => Ok(true),
         Some(other) => Err(format!(
@@ -248,7 +251,7 @@ fn schema_delivery_mode() -> Value {
         "type": "string",
         "enum": ["background", "foreground"],
         "default": "background",
-        "description": "background (default) refuses trusted input where it would activate the browser window, including Linux Chromium and macOS Chromium configurations whose trusted route cannot stay in the background. foreground accepts that activation, for a browser whose window nobody else is using (for example inside a sandbox)."
+        "description": "background (default) refuses trusted input where it would activate the browser window, including Linux Chromium and macOS Chromium configurations whose trusted route cannot stay in the background. foreground accepts that activation, for a browser whose window nobody else is using (for example inside a sandbox). When omitted the default is background, unless the operator started the daemon with CUA_DRIVER_DISPLAY_UNATTENDED=1 to declare that nobody else is using the display."
     })
 }
 

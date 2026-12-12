@@ -95,6 +95,21 @@ pub fn brief_foreground_flag(value: Option<&str>) -> bool {
     )
 }
 
+/// Environment variable an operator sets when starting the daemon to declare
+/// that the display is unattended: nobody is working at this screen, so a
+/// browser window coming to the front disturbs no one (a disposable Space/VM
+/// whose only user is the agent). Off by default.
+pub const DISPLAY_UNATTENDED_ENV: &str = "CUA_DRIVER_DISPLAY_UNATTENDED";
+
+/// Whether the operator declared the display unattended. Read from the
+/// daemon's environment, which the agent cannot change. It only changes the
+/// default for a browser call that omitted `delivery_mode`; an explicit
+/// `delivery_mode:"background"` is always honoured, so the background-safety
+/// contract holds for any caller that asks for it.
+pub fn display_unattended() -> bool {
+    brief_foreground_flag(std::env::var(DISPLAY_UNATTENDED_ENV).ok().as_deref())
+}
+
 /// The `suggestion` every background refusal carries.
 pub const FOREGROUND_RETRY_SUGGESTION: &str =
     "Retry this action with delivery_mode:\"foreground\".";

@@ -458,6 +458,19 @@ mod tests {
             height: 480.,
             ..screen(2)
         };
+        let fixed = destination(&entry, &visible, false).with_current_size(frame(2));
+        assert_eq!(
+            fixed,
+            Frame {
+                x: 50.,
+                y: 60.,
+                ..frame(2)
+            }
+        );
+        assert_eq!(
+            super::super::initial_mutations(fixed, Some(frame(2)), None),
+            &super::super::POSITION_ONLY
+        );
         assert_eq!(
             destination(&entry, &visible, false),
             Frame {

@@ -72,6 +72,18 @@ impl Frame {
             && self.height > 0.0
     }
 
+    fn is_thumbnail_of(self, logical: Self) -> bool {
+        self.width + 2.0 < logical.width && self.height + 2.0 < logical.height
+    }
+
+    fn with_current_size(self, current: Self) -> Self {
+        Self {
+            width: current.width,
+            height: current.height,
+            ..self
+        }
+    }
+
     fn approximately_eq(self, other: Self, tolerance: f64) -> bool {
         self.position_approximately_eq(other, tolerance)
             && self.size_approximately_eq(other, tolerance)
@@ -244,6 +256,19 @@ fn apply_frame(
             AXUIElementSetMessagingTimeout(target, 2.0);
             let before = window_server_frame(window_id);
             let logical = element_screen_rect(target).map(Frame::from_ax);
+            // On a smaller fallback display even a fixed-size window can
+            // return its title bar to the visible area. Keep explicit resize
+            // requests strict and adjust only automatic restoration.
+            let requested = if matches!(operation, Operation::Restore(..))
+                && !is_attribute_settable(target, "AXSize")
+            {
+                logical
+                    .filter(|f| f.is_valid())
+                    .or(before)
+                    .map_or(requested, |current| requested.with_current_size(current))
+            } else {
+                requested
+            };
             let mutations = initial_mutations(requested, logical, before);
             if !is_attribute_settable(target, "AXPosition") {
                 Err(format!(
@@ -274,7 +299,7 @@ fn apply_frame(
                             input,
                             current,
                             minimized,
-                            before.width < current.width && before.height < current.height,
+                            before.is_thumbnail_of(current),
                         )?,
                         Operation::Restore(_, Some(display))
                             if !parking::overlaps(display, current) =>
@@ -362,9 +387,7 @@ fn apply_frame(
                             if entry.minimized.or(minimized) == Some(true) {
                                 set_bool_attr(target, "AXMinimized", true);
                             } else if !entry.thumbnail
-                                && observed.is_some_and(|f| {
-                                    f.width < requested.width && f.height < requested.height
-                                })
+                                && observed.is_some_and(|f| f.is_thumbnail_of(requested))
                                 && settled().is_some_and(|f| f.approximately_eq(requested, 2.0))
                             {
                                 // Stage Manager is showing a scaled down copy of a formerly full window.
@@ -568,6 +591,13 @@ mod tests {
             width: 44.0,
             height: 104.0,
         };
+        assert!(thumbnail.is_thumbnail_of(logical));
+        assert!(!Frame {
+            width: 229.,
+            height: 407.,
+            ..logical
+        }
+        .is_thumbnail_of(logical));
         let move_to_agent_display = Frame {
             x: -1100.0,
             y: 150.0,

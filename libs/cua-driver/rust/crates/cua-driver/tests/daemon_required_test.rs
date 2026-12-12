@@ -6,7 +6,7 @@
 use std::io::Write as _;
 use std::process::Command;
 
-use cua_driver_testkit::{CliDriver, Driver};
+use cua_driver_testkit::{CliDriver, Driver, IsolatedStateRoot};
 
 fn missing_socket() -> (String, Option<tempfile::TempDir>) {
     #[cfg(unix)]
@@ -34,15 +34,27 @@ fn missing_socket() -> (String, Option<tempfile::TempDir>) {
 #[test]
 fn cli_call_does_not_execute_without_daemon() {
     let (socket, _directory) = missing_socket();
+    let home = IsolatedStateRoot::new().expect("isolated driver home");
     let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+        .envs(home.env())
+        .env_remove(cua_driver_core::EMBEDDED_ENV)
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
         .args(["call", "list_apps", "--socket", &socket])
         .output()
         .expect("run cua-driver call");
 
-    assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "unexpected tool output");
+    #[cfg(target_os = "macos")]
+    let start = "open -n -g /Applications/CuaDriver.app --args serve";
+    #[cfg(not(target_os = "macos"))]
+    let start = "cua-driver serve";
     assert!(
-        stderr.contains("daemon is not running"),
+        stderr.contains(&format!(
+            "Cua Driver daemon is not running on {socket}. \
+             `call` does not start it automatically.\nStart it with: {start} --socket {socket}"
+        )),
         "unexpected stderr: {stderr}"
     );
 }

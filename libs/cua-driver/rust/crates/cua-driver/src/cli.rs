@@ -2919,7 +2919,8 @@ pub fn run_call(
     let socket_path = socket_override.unwrap_or_else(crate::serve::default_socket_path);
     if !crate::serve::is_daemon_listening(&socket_path) {
         eprintln!(
-            "Cua Driver daemon is not running on {socket_path}.\n{}",
+            "Cua Driver daemon is not running on {socket_path}. \
+             `call` does not start it automatically.\n{}",
             daemon_start_hint(&socket_path)
         );
         process::exit(1);

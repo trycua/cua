@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 use crate::uia::UiaNode;
 
+const PROMPT_CLOSE_BOUND: Duration = Duration::from_secs(2);
 const CHROMIUM_DIALOG_BUTTON_CLASS: &str = "MdTextButton";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,11 +330,18 @@ where
     Ok(candidates)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ConsentActions<'a> {
+    allow: usize,
+    cancel: usize,
+    title: &'a str,
+}
+
 /// `None` unless a native surface carries three Chromium buttons; translate or password bubbles are not consent prompts.
 fn exact_consent_actions_with<F>(
     nodes: &[UiaNode],
     mut properties: F,
-) -> Result<Option<(usize, usize)>, BrowserRefusal>
+) -> Result<Option<ConsentActions<'_>>, BrowserRefusal>
 where
     F: FnMut(usize) -> Result<(String, bool), BrowserRefusal>,
 {
@@ -350,7 +358,10 @@ where
                 .find(|candidate| candidate.element_ptr == ptr)
                 .map(|candidate| candidate.rect)
         };
-        let geometry = (node_name(&nodes[start]), rect_of(allow), rect_of(cancel));
+        let Some(title) = node_name(&nodes[start]) else {
+            continue;
+        };
+        let geometry = (title, rect_of(allow), rect_of(cancel));
         // The same prompt can bind twice in one walk (a nested surface, or
         // UIA repeating its rows with fresh element pointers). Its title and
         // exact button geometry identify it; any other prompt still refuses.
@@ -363,7 +374,11 @@ where
     }
     match matches.as_slice() {
         [] => Ok(None),
-        [(element, _)] => Ok(Some(*element)),
+        [((allow, cancel), (title, _, _))] => Ok(Some(ConsentActions {
+            allow: *allow,
+            cancel: *cancel,
+            title,
+        })),
         _ => Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             "multiple bound native Chromium consent prompts exposed structural allow actions",
@@ -371,6 +386,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn exact_allow_button_with<F>(
     nodes: &[UiaNode],
     properties: F,
@@ -378,15 +394,47 @@ fn exact_allow_button_with<F>(
 where
     F: FnMut(usize) -> Result<(String, bool), BrowserRefusal>,
 {
-    Ok(exact_consent_actions_with(nodes, properties)?.map(|actions| actions.0))
+    Ok(exact_consent_actions_with(nodes, properties)?.map(|actions| actions.allow))
 }
 
-fn exact_allow_button(nodes: &[UiaNode]) -> Result<Option<usize>, BrowserRefusal> {
-    exact_allow_button_with(nodes, native_button_properties)
+// Chromium can ignore Invoke even when UIA reports success. Observe the
+// original native surface by title, even while its buttons are changing.
+// Never issue another Allow while a person may be answering the prompt.
+fn prompt_still_open(nodes: &[UiaNode], title: &str) -> bool {
+    nodes.iter().any(|node| {
+        matches!(node.control_type.as_str(), "Window" | "Pane")
+            && node.depth > 0
+            && is_trusted_prompt_node(nodes, node)
+            && node_name(node) == Some(title)
+    })
+}
+
+async fn confirm_closed(
+    mut observe: impl std::ops::AsyncFnMut() -> Result<bool, BrowserRefusal>,
+) -> Result<BrowserConsentOutcome, BrowserRefusal> {
+    let mut observed_open = false;
+    let confirmation = async {
+        while observe().await? {
+            observed_open = true;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(BrowserConsentOutcome::Accepted)
+    };
+    match tokio::time::timeout(PROMPT_CLOSE_BOUND, confirmation).await {
+        Ok(result) => result,
+        Err(_) if observed_open => Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserConsentRequired,
+            "the remote-debugging consent prompt remained open after Allow",
+        )),
+        Err(_) => Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserRouteUnavailable,
+            "could not confirm that the remote-debugging consent prompt closed after Allow",
+        )),
+    }
 }
 
 fn exact_cancel_button(nodes: &[UiaNode]) -> Result<Option<usize>, BrowserRefusal> {
-    Ok(exact_consent_actions_with(nodes, native_button_properties)?.map(|actions| actions.1))
+    Ok(exact_consent_actions_with(nodes, native_button_properties)?.map(|actions| actions.cancel))
 }
 
 unsafe fn invoke(element_ptr: usize) -> Result<(), BrowserRefusal> {
@@ -418,7 +466,7 @@ fn prove_window_owner(hwnd: u64, pid: u32) -> Result<(), BrowserRefusal> {
 
 pub fn dismiss(pid: u32, hwnd: u64) -> Result<bool, BrowserRefusal> {
     prove_window_owner(hwnd, pid)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PROMPT_CLOSE_BOUND;
     let mut dismissed = false;
     loop {
         prove_window_owner(hwnd, pid)?;
@@ -468,18 +516,36 @@ pub async fn handle(
                 format!("could not inspect the browser consent UI: {error}"),
             )
         })?;
-        match exact_allow_button(&tree.0) {
-            Ok(Some(element)) => {
+        match exact_consent_actions_with(&tree.0, native_button_properties) {
+            Ok(Some(actions)) => {
+                let title = actions.title.to_owned();
                 // UIA Invoke is a synchronous cross-process call that can
                 // block for seconds on a busy browser; keep the runtime
                 // running meanwhile, with no await between the declared
                 // consent boundary and the invoke.
                 let invoked = cua_driver_core::blocking::run_blocking_section(|| {
-                    request.action.perform(|| unsafe { invoke(element) })
+                    request.action.perform(|| unsafe { invoke(actions.allow) })
                 });
                 drop(tree);
                 invoked?;
-                return Ok(BrowserConsentOutcome::Accepted);
+                return confirm_closed(async || {
+                    prove_window_owner(hwnd, pid)?;
+                    let nodes = tokio::task::spawn_blocking(move || {
+                        crate::uia::walk_native_tree(hwnd).map(ConsentNodes)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result)
+                    .map_err(|error| {
+                        BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserRouteUnavailable,
+                            format!("could not recheck the browser consent UI: {error}"),
+                        )
+                    })?;
+                    prove_window_owner(hwnd, pid)?;
+                    Ok(prompt_still_open(&nodes.0, &title))
+                })
+                .await;
             }
             Ok(None) => drop(tree),
             Err(error) => {
@@ -583,6 +649,43 @@ mod tests {
         Ok((CHROMIUM_DIALOG_BUTTON_CLASS.to_owned(), element_ptr == 13))
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ignored_allow_refuses_when_the_native_prompt_stays_open() {
+        let mut nodes = chromium_153_prompt("Zulassen?", ["Aus", "Ja", "Nein"]);
+        let title = exact_consent_actions_with(&nodes, properties)
+            .unwrap()
+            .unwrap()
+            .title
+            .to_owned();
+        // A button disappearing during a redraw does not prove closure.
+        nodes.pop();
+        let mut reads = 0;
+        let error = confirm_closed(async || {
+            reads += 1;
+            Ok(prompt_still_open(&nodes, &title))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, BrowserRefusalCode::BrowserConsentRequired);
+        assert!(error.message.contains("remained open"));
+        assert!(reads > 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allow_waits_for_the_bound_prompt_to_disappear() {
+        let mut snapshots = [
+            prompt("Consent", ["Settings", "Allow", "Cancel"]),
+            translate_bubble(),
+        ]
+        .into_iter();
+        let result =
+            confirm_closed(async || Ok(prompt_still_open(&snapshots.next().unwrap(), "Consent")))
+                .await
+                .unwrap();
+        assert_eq!(result, BrowserConsentOutcome::Accepted);
+        assert_eq!(snapshots.len(), 0);
+    }
+
     #[tokio::test]
     async fn cancelled_scan_releases_late_blocking_result() {
         use std::ffi::c_void;
@@ -673,7 +776,11 @@ mod tests {
         );
         assert_eq!(
             exact_consent_actions_with(&nodes, properties).unwrap(),
-            Some((12, 13))
+            Some(ConsentActions {
+                allow: 12,
+                cancel: 13,
+                title: "Allow remote debugging?"
+            })
         );
     }
 
@@ -700,7 +807,11 @@ mod tests {
         );
         assert_eq!(
             exact_consent_actions_with(&nodes, properties).unwrap(),
-            Some((12, 13))
+            Some(ConsentActions {
+                allow: 12,
+                cancel: 13,
+                title: "Allow remote debugging?"
+            })
         );
         assert_eq!(
             exact_allow_button_with(
@@ -929,7 +1040,11 @@ mod tests {
         ));
         assert_eq!(
             exact_consent_actions_with(&nodes, properties).unwrap(),
-            Some((12, 13))
+            Some(ConsentActions {
+                allow: 12,
+                cancel: 13,
+                title: "Allow remote debugging?"
+            })
         );
         assert_eq!(
             exact_allow_button_with(&translate_bubble(), properties).unwrap(),

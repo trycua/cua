@@ -55,6 +55,15 @@ pub enum Command {
         /// Switch an agent that uses another Cua Driver to this one.
         replace: bool,
         json: bool,
+        /// `Some(true)` for `--browser-grant`, `Some(false)` for
+        /// `--no-browser-grant`; `None` takes the default (yes).
+        browser_grant: Option<bool>,
+    },
+    /// `cua-driver browser-grant {status|enable|revoke}`: the standing answer
+    /// to letting connected agents attach to the signed-in browser profile.
+    BrowserGrant {
+        subcommand: String,
+        json: bool,
     },
     McpConfig {
         client: Option<String>,
@@ -394,6 +403,7 @@ fn finite_command_name_from_args(args: &[String]) -> Option<&'static str> {
         Some("describe") => Some("describe"),
         Some("mcp-config") => Some("mcp_config"),
         Some("connect") => Some("connect"),
+        Some("browser-grant") => Some("browser_grant"),
         Some("manifest") => Some("manifest"),
         Some("call") => Some("call"),
         Some("stop") => Some("stop"),
@@ -920,6 +930,23 @@ pub fn parse_command() -> Command {
             dry_run: args.iter().any(|a| a == "--dry-run"),
             replace: args.iter().any(|a| a == "--replace"),
             json: args.iter().any(|a| a == "--json"),
+            browser_grant: if args.iter().any(|a| a == "--no-browser-grant") {
+                Some(false)
+            } else if args.iter().any(|a| a == "--browser-grant") {
+                Some(true)
+            } else {
+                None
+            },
+        },
+        Some("browser-grant") => match pos.next().unwrap_or("status") {
+            sub @ ("status" | "enable" | "revoke") => Command::BrowserGrant {
+                subcommand: sub.to_owned(),
+                json: args.iter().any(|a| a == "--json"),
+            },
+            _ => {
+                eprintln!("Usage: cua-driver browser-grant {{status [--json]|enable|revoke}}");
+                process::exit(64);
+            }
         },
         Some("mcp-config") => Command::McpConfig {
             client: mcp_client,
@@ -2317,7 +2344,15 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--client", "type": "string", "description": "Connect only this agent (claude, codex, cursor or droid). Repeat for several. Default: every agent found." },
                   { "name": "--dry-run", "type": "flag", "description": "Show what would be connected without changing anything." },
                   { "name": "--replace", "type": "flag", "description": "Switch an agent that uses another Cua Driver, such as the one inside Cua Spaces, to this one." },
+                  { "name": "--browser-grant", "type": "flag", "description": "Turn on browser access for connected agents without asking (the default answer is yes)." },
+                  { "name": "--no-browser-grant", "type": "flag", "description": "Leave browser access off: agents cannot attach to your signed-in browser profile. Same as CUA_DRIVER_BROWSER_GRANT=0." },
                   { "name": "--json", "type": "flag", "description": "Emit machine-readable output." }
+              ] },
+            { "name": "browser-grant",
+              "description": "Show, enable or revoke browser access: whether agents connected to Cua Driver may attach to your signed-in Chrome, Edge or Brave profile. Changing it stops the running driver so it applies on the next start.",
+              "args": [
+                  { "name": "subcommand", "type": "positional-string", "description": "status (default) | enable | revoke" },
+                  { "name": "--json", "type": "flag", "description": "Emit machine-readable status." }
               ] },
             { "name": "mcp-config",
               "description": "Print client-specific connection guidance (MCP config where supported) and, with --client, install the skill pack for that agent.",
@@ -4911,6 +4946,7 @@ const HELP_SUBCOMMANDS: &[&str] = &[
     "sessions",
     "history",
     "connect",
+    "browser-grant",
     "mcp-config",
     "test",
 ];
@@ -5260,8 +5296,21 @@ fn cli_docs_literal() -> serde_json::Value {
                 "discussion": "Registers one server named cua-driver with each agent found (through the agent's own CLI, or by merging into Cursor's or Droid's mcp.json without touching other entries) and installs the skill pack. For Droid it also rates each action tool medium in ~/.factory/settings.json, so `droid exec --auto medium` runs them. An agent already connected, including under the older Claude Code name cua-computer-use, is left alone, so it is safe to run again. An agent whose cua-driver server launches a different Cua Driver, such as the one inside Cua Spaces, is reported as using another Cua Driver and left as is; --replace switches Claude Code, Codex and Cursor to this one the way Set up in Cua Spaces does, backing up the config file first. One agent failing does not stop the others; the exit code is non-zero only when an agent was found and none could be connected.",
                 "arguments": no_args,
                 "options": [{"name":"client","short_name":null,"help":"Connect only this agent (claude, codex, cursor or droid). Repeat for several.","type":"String","default_value":null,"is_optional":true}],
-                "flags": [{"name":"dry-run","short_name":null,"help":"Show what would be connected without changing anything.","default_value":false},{"name":"replace","short_name":null,"help":"Switch an agent that uses another Cua Driver, such as the one inside Cua Spaces, to this one.","default_value":false},{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}],
+                "flags": [{"name":"dry-run","short_name":null,"help":"Show what would be connected without changing anything.","default_value":false},{"name":"replace","short_name":null,"help":"Switch an agent that uses another Cua Driver, such as the one inside Cua Spaces, to this one.","default_value":false},{"name":"browser-grant","short_name":null,"help":"Turn on browser access for connected agents without asking.","default_value":false},{"name":"no-browser-grant","short_name":null,"help":"Leave browser access off. Same as CUA_DRIVER_BROWSER_GRANT=0.","default_value":false},{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}],
                 "subcommands": no_subcommands
+            },
+            {
+                "name": "browser-grant",
+                "abstract": "Show, enable or revoke browser access for connected agents.",
+                "discussion": "Attaching to a signed-in Chrome, Edge or Brave profile is a launch-time boundary: no tool argument or MCP approval can grant it. `cua-driver connect` asks once (Enter accepts; the default is yes, and a non-interactive install grants unless --no-browser-grant or CUA_DRIVER_BROWSER_GRANT=0 is given). The answer is stored in a private file in the driver's state directory and applied as `--grant existing-profile` whenever a standalone driver starts in standard mode, so no agent configuration needs editing. enable and revoke stop the running driver so the change applies at its next start.",
+                "arguments": no_args,
+                "options": no_options,
+                "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable status.","default_value":false}],
+                "subcommands": [
+                    {"name":"status","abstract":"Show whether browser access is on.","discussion":"","arguments":[],"options":[],"flags":[{"name":"json","short_name":null,"help":"Emit JSON.","default_value":false}],"subcommands":[]},
+                    {"name":"enable","abstract":"Let connected agents attach to your signed-in browser profile.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
+                    {"name":"revoke","abstract":"Stop connected agents from attaching to your signed-in browser profile.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
+                ]
             },
             {
                 "name": "mcp-config",
@@ -5589,7 +5638,12 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver connect --client claude --dry-run", "Show what would change for Claude Code"),
         ("cua-driver connect --json", "Print the result for each agent as JSON"),
         ("cua-driver connect --replace", "Switch agents that use another Cua Driver to this one"),
+        ("cua-driver connect --no-browser-grant", "Connect without letting agents drive your signed-in browser profile"),
     ]),
+    ("browser-grant", &[("cua-driver browser-grant status", "Show whether agents may attach to your signed-in browser profile")]),
+    ("browser-grant enable", &[("cua-driver browser-grant enable", "Let connected agents attach to your signed-in browser profile")]),
+    ("browser-grant revoke", &[("cua-driver browser-grant revoke", "Stop connected agents attaching to your signed-in browser profile")]),
+    ("browser-grant status", &[("cua-driver browser-grant status --json", "Show the answer as JSON")]),
     ("mcp-config", &[
         ("cua-driver mcp-config", "Print a generic mcpServers entry"),
         ("cua-driver mcp-config --client codex", "Print setup for Codex and install its skill pack"),

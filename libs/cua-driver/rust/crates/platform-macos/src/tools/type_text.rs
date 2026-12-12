@@ -1697,6 +1697,7 @@ fn type_text_under_lock(
     window_id: u32,
     text: &str,
     delay_ms: u64,
+    is_terminal_target: bool,
 ) -> anyhow::Result<TypeTextDelivery> {
     let total = text.chars().count();
     if let Some(refusal) = synthesis_preflight(TextDeliveryRoute::UnicodeSynthesis, total, delay_ms)
@@ -1716,12 +1717,24 @@ fn type_text_under_lock(
             super::LOCKED_KEYS_STOPPED
         );
     }
-    Ok(TypeTextDelivery::Typed(TypeTextOutcome {
-        detail: " via CGEvent".to_owned(),
+    Ok(TypeTextDelivery::Typed(locked_outcome(
+        is_terminal_target,
+        delay_ms,
+    )))
+}
+
+fn locked_outcome(is_terminal_target: bool, delay_ms: u64) -> TypeTextOutcome {
+    let detail = if is_terminal_target {
+        format!(" via CGEvent (terminal emulator, {delay_ms}ms delay)")
+    } else {
+        format!(" via CGEvent ({delay_ms}ms delay)")
+    };
+    TypeTextOutcome {
+        detail,
         path: PATH_KEY_EVENTS,
         verified: false,
         delivered_chars: None,
-    }))
+    }
 }
 
 /// Best-effort-background ladder for `type_text`.
@@ -1743,7 +1756,7 @@ fn type_text_blocking(
     route: KeyboardRoute,
 ) -> anyhow::Result<TypeTextDelivery> {
     if let Some(wid) = route.window_id.filter(|_| route.under_lock) {
-        return type_text_under_lock(pid, wid, text, delay_ms);
+        return type_text_under_lock(pid, wid, text, delay_ms, is_terminal_target);
     }
     // kitty takes background plain text as an AXValue write, which needs no
     // key window, so it goes before the key-window scope below. Only a write
@@ -3361,6 +3374,22 @@ mod tests {
         assert_eq!(reported((true, Some(5)), true), (true, Some(5)));
         assert_eq!(reported((false, Some(3)), false), (false, Some(3)));
         assert_eq!(reported((false, None), false), (false, None));
+    }
+
+    #[test]
+    fn a_locked_send_to_a_terminal_names_the_terminal_emulator() {
+        let terminal = locked_outcome(true, 0);
+        assert_eq!(
+            terminal.detail,
+            " via CGEvent (terminal emulator, 0ms delay)"
+        );
+        assert_eq!(terminal.path, PATH_KEY_EVENTS);
+        assert!(!terminal.verified);
+        assert_eq!(terminal.delivered_chars, None);
+        assert_eq!(
+            locked_outcome(false, 30).detail,
+            " via CGEvent (30ms delay)"
+        );
     }
 
     #[test]

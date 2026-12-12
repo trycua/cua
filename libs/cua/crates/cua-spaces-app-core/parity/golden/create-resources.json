@@ -50,7 +50,7 @@
           "Disk: 3.5–7.8 GB initially; grows with use (download 1.2 GB); includes 456 MB one-time Linux runtime download, shared by Linux Spaces",
           "Available: 3.0 GB on Colima"
         ],
-        "resourcesError": "Not enough space on Colima: needs 9.7 GB, 3.0 GB available.",
+        "resourcesError": "Not enough space on Colima: needs 9.8 GB, 3.0 GB available.",
         "runtime": "auto",
         "runtimes": [
           "auto",
@@ -106,7 +106,7 @@
           "Disk: 3.5–7.8 GB initially; grows with use (download 1.2 GB); includes 456 MB one-time Linux runtime download, shared by Linux Spaces",
           "Available: 3.0 GB on Colima"
         ],
-        "resourcesError": "Not enough space on Colima: needs 9.7 GB, 3.0 GB available.",
+        "resourcesError": "Not enough space on Colima: needs 9.8 GB, 3.0 GB available.",
         "runtime": "auto",
         "runtimes": [
           "auto",
@@ -166,7 +166,7 @@
           "Disk: 3.5–7.8 GB initially; grows with use (download 1.2 GB); includes 456 MB one-time Linux runtime download, shared by Linux Spaces",
           "Available: 3.0 GB on Colima"
         ],
-        "resourcesError": "Not enough space on Colima: needs 9.7 GB, 3.0 GB available.",
+        "resourcesError": "Not enough space on Colima: needs 9.8 GB, 3.0 GB available.",
         "runtime": "auto",
         "runtimes": [
           "auto",
@@ -223,7 +223,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 1.8–3.7 GB initially; grows with use; includes 456 MB one-time Linux runtime download, shared by Linux Spaces",
+          "Disk: 1.8–3.8 GB initially; grows with use; includes 456 MB one-time Linux runtime download, shared by Linux Spaces",
           "Available: 3.0 GB on Colima"
         ],
         "resourcesError": "Not enough space on Colima: needs 5.4 GB, 3.0 GB available.",
@@ -279,7 +279,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 1.8–3.7 GB initially; grows with use; includes 456 MB one-time Linux runtime download, shared by Linux Spaces",
+          "Disk: 1.8–3.8 GB initially; grows with use; includes 456 MB one-time Linux runtime download, shared by Linux Spaces",
           "Available: 3.0 GB on Colima"
         ],
         "resourcesError": "Not enough space on Colima: needs 5.4 GB, 3.0 GB available.",
@@ -339,7 +339,7 @@
         "resourceFacts": [
           "Kind: Container",
           "Architecture: ARM",
-          "Disk: 1.8–3.7 GB initially; grows with use; includes 456 MB one-time Linux runtime download, shared by Linux Spaces",
+          "Disk: 1.8–3.8 GB initially; grows with use; includes 456 MB one-time Linux runtime download, shared by Linux Spaces",
           "Available: 3.0 GB on Colima"
         ],
         "resourcesError": "Not enough space on Colima: needs 5.4 GB, 3.0 GB available.",

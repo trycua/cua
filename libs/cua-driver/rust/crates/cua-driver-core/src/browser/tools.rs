@@ -5391,42 +5391,24 @@ mod tests {
         use std::collections::HashMap;
 
         let mut tabs = IndexMap::new();
-        tabs.insert(
-            "tab-1".into(),
-            crate::browser::store::TabRecord {
-                tab_id: "tab-1".into(),
-                cdp_target_id: "CDP1".into(),
-                title: "Home Page".into(),
-                url: "https://example.test/".into(),
-                active: Some(true),
-                generation: 0,
-                snapshots: HashMap::new(),
-            },
-        );
-        tabs.insert(
-            "tab-2".into(),
-            crate::browser::store::TabRecord {
-                tab_id: "tab-2".into(),
-                cdp_target_id: "CDP2".into(),
-                title: "Line\nBreak".into(),
-                url: "https://example.test/settings".into(),
-                active: Some(false),
-                generation: 0,
-                snapshots: HashMap::new(),
-            },
-        );
-        tabs.insert(
-            "tab-3".into(),
-            crate::browser::store::TabRecord {
-                tab_id: "tab-3".into(),
-                cdp_target_id: "CDP3".into(),
-                title: "Unknown Active".into(),
-                url: "https://example.test/other".into(),
-                active: None,
-                generation: 0,
-                snapshots: HashMap::new(),
-            },
-        );
+        for (id, title, active) in [
+            ("tab-1", "Home Page", Some(true)),
+            ("tab-2", "Line\nBreak", Some(false)),
+            ("tab-3", "Unknown Active", None),
+        ] {
+            tabs.insert(
+                id.into(),
+                crate::browser::store::TabRecord {
+                    tab_id: id.into(),
+                    cdp_target_id: format!("cdp-{id}"),
+                    title: title.into(),
+                    url: format!("https://example.test/{id}"),
+                    active,
+                    generation: 0,
+                    snapshots: HashMap::new(),
+                },
+            );
+        }
 
         let record = crate::browser::store::TargetRecord {
             target_id: "bt-123".into(),
@@ -5445,7 +5427,7 @@ mod tests {
             },
             native_title: "Home Page - Edge".into(),
             native_bounds: Rect::new(0.0, 0.0, 1280.0, 800.0),
-            cdp_target_id: "CDP1".into(),
+            cdp_target_id: "cdp-tab-1".into(),
             cdp_window_id: Some(5),
             quality: BindingQuality::Exact,
             tabs,

@@ -38,7 +38,9 @@ impl Tool for Probe {
             .lock()
             .unwrap()
             .push((self.def.name.clone(), crate::step_pacing::current()));
-        if let Some(message) = args["fail_message"].as_str() {
+        if let Some(message) = args["fail_message"].as_str().filter(|_| {
+            args["fail_background_only"] != true || args["delivery_mode"] != "foreground"
+        }) {
             let result = ToolResult::error(message.to_owned());
             return match args.get("fail_structured") {
                 Some(structured) => result.with_structured(structured.clone()),
@@ -91,6 +93,7 @@ impl Harness {
                             "text": {"type": "string"},
                             "fail": {"type": "boolean"},
                             "fail_message": {"type": "string"},
+                            "fail_background_only": {"type": "boolean"},
                             "fail_structured": {"type": "object"},
                             "element_token": {"type": "string"},
                             "value": {"type": "string"},

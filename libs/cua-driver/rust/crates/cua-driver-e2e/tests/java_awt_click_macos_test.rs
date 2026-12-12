@@ -438,6 +438,11 @@ fn java_awt_canvas_background_click_right_click_and_double_click_deliver_without
         snap_after_right["focus_stolen"], false,
         "{snap_after_right}"
     );
+    assert_eq!(
+        events_of(&snap_after_right).len(),
+        prior_len + 3,
+        "{snap_after_right}"
+    );
     let right_rel = events_of(&snap_after_right)[prior_len..]
         .iter()
         .find(|e| e["kind"] == "RELEASED" && e["button"] == 3)
@@ -477,6 +482,11 @@ fn java_awt_canvas_background_click_right_click_and_double_click_deliver_without
     );
     let snap_after_dbl = fixture.journal.snapshot();
     assert_eq!(snap_after_dbl["focus_stolen"], false, "{snap_after_dbl}");
+    assert_eq!(
+        events_of(&snap_after_dbl).len(),
+        prior_len + 6,
+        "{snap_after_dbl}"
+    );
     let dbl_rel = events_of(&snap_after_dbl)[prior_len..]
         .iter()
         .find(|e| e["kind"] == "RELEASED" && e["button"] == 1 && e["click_count"] == 2)

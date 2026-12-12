@@ -156,7 +156,7 @@ async fn standalone_fallback_retries_only_a_refused_background_attempt() {
     for tool in ["click", "press_key"] {
         let mut args = json!({
             "pid": 42, "window_id": 9, "foreground_fallback": true,
-            "fail_message": "background unavailable",
+            "fail_message": "background unavailable", "fail_background_only": true,
             "fail_structured": {"effect": "refused", "escalation": {"recommended": "foreground"}}
         });
         if tool == "click" {
@@ -168,10 +168,10 @@ async fn standalone_fallback_retries_only_a_refused_background_attempt() {
         let result = harness.registry.invoke(tool, args.clone()).await;
         assert_eq!(harness.hits(tool), 2, "{}", text(&result));
         assert_eq!(harness.last(tool)["delivery_mode"], "foreground");
-        assert_eq!(
-            result.structured_content.unwrap()["delivery_fallback"],
-            "foreground"
-        );
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let action: cua_driver_contract::ActionResult =
+            serde_json::from_value(result.structured_content.unwrap()).unwrap();
+        action.validate_invariants().unwrap();
 
         for extra in [
             json!({"delivery_mode": "background"}),

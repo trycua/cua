@@ -2168,16 +2168,8 @@ impl ToolRegistry {
                     // Re-enter policy, target validation and consent with
                     // the actual foreground request before any input.
                     retry["delivery_mode"] = Value::from("foreground");
-                    let mut result = self
-                        .invoke_authorized_unannotated(name, retry, context, evidence)
-                        .await;
-                    let details = result
-                        .structured_content
-                        .get_or_insert_with(|| serde_json::json!({}));
-                    if let Some(fields) = details.as_object_mut() {
-                        fields.insert("delivery_fallback".into(), Value::from("foreground"));
-                    }
-                    result
+                    self.invoke_authorized_unannotated(name, retry, context, evidence)
+                        .await
                 })
                 .await
             }

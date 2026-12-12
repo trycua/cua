@@ -199,7 +199,19 @@ pub(crate) struct DriverRuntime {
     lifecycle: tokio::sync::RwLock<()>,
     lifecycle_maintenance: Mutex<Option<LifecycleMaintenance>>,
     activity_observer: Option<Arc<dyn DriverActivityObserver>>,
+    /// Released at shutdown, so the session accessibility flags this runtime
+    /// turned on go back to how they were (#7961).
+    #[cfg_attr(
+        not(all(target_os = "linux", not(target_env = "musl"))),
+        allow(dead_code)
+    )]
+    accessibility_advertisement: Mutex<AccessibilityLease>,
 }
+
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+type AccessibilityLease = Option<platform_linux::a11y::AccessibilityAdvertisement>;
+#[cfg(not(all(target_os = "linux", not(target_env = "musl"))))]
+type AccessibilityLease = Option<std::convert::Infallible>;
 
 struct LifecycleMaintenance {
     shutdown: std::sync::mpsc::Sender<()>,
@@ -227,10 +239,11 @@ impl DriverRuntime {
                 .legacy_context()
                 .map_err(RuntimeCreateError::Authorization)?,
         };
-        let registry = Arc::new(cua_driver_core::tool::with_runtime_scope(
+        let (registry, accessibility_advertisement) = cua_driver_core::tool::with_runtime_scope(
             compatibility_context.runtime_scope_key(),
-            || build_registry(&options),
-        ));
+            || build_registry(&options, true),
+        );
+        let registry = Arc::new(registry);
         registry.init_self_weak();
         let runtime = Arc::new(Self {
             registry,
@@ -241,6 +254,7 @@ impl DriverRuntime {
             lifecycle: tokio::sync::RwLock::new(()),
             lifecycle_maintenance: Mutex::new(None),
             activity_observer: options.activity_observer.clone(),
+            accessibility_advertisement: Mutex::new(accessibility_advertisement),
         });
         *runtime.lifecycle_maintenance.lock().unwrap() =
             Some(spawn_lifecycle_maintenance(&runtime));
@@ -302,6 +316,12 @@ impl DriverRuntime {
         );
         let recording = self.registry.recording.clone();
         let _ = tokio::task::spawn_blocking(move || recording.stop(StopBy::Anyone)).await;
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        {
+            let advertisement = self.accessibility_advertisement.lock().unwrap().take();
+            // Releasing talks to the session bus; keep it off the async workers.
+            let _ = tokio::task::spawn_blocking(move || drop(advertisement)).await;
+        }
     }
 
     fn stop_lifecycle_maintenance(&self) {
@@ -538,6 +558,9 @@ impl Drop for DriverRuntime {
             let recording = self.registry.recording.clone();
             let _ = recording.stop(StopBy::Anyone);
         }
+        // A runtime dropped without `shutdown()` still releases its
+        // accessibility lease when `accessibility_advertisement` drops; each
+        // bus call in that release is bounded by a timeout.
     }
 }
 
@@ -629,10 +652,21 @@ fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) -> LifecycleMainten
 /// Session 0). Finite CLI inspection commands use it to preserve their
 /// desktop-free compatibility contract without weakening runtime admission.
 pub(crate) fn tool_inventory(options: RuntimeOptions) -> Value {
-    build_registry(&options).tools_list()
+    // Metadata only: no tool runs, so the session accessibility status is
+    // left untouched.
+    build_registry(&options, false).0.tools_list()
 }
 
-fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
+fn build_registry(
+    options: &RuntimeOptions,
+    advertise_accessibility: bool,
+) -> (ToolRegistry, AccessibilityLease) {
+    #[cfg(not(all(target_os = "linux", not(target_env = "musl"))))]
+    let accessibility_advertisement: AccessibilityLease = {
+        let _ = advertise_accessibility;
+        None
+    };
+
     #[cfg(target_os = "macos")]
     let mut registry = {
         platform_macos::register_tools_with_cursor_and_provider(
@@ -654,8 +688,10 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
     };
 
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    let accessibility_advertisement =
+        configure_linux_runtime(options.prepare_desktop_environment, advertise_accessibility);
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     let mut registry = {
-        configure_linux_runtime(options.prepare_desktop_environment);
         platform_linux::register_tools_with_cursor_and_provider(
             options.authorization_host.clone(),
             options.cursor.clone(),
@@ -699,21 +735,28 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
         },
     );
     registry.retain_session_end_hook(recording_session_end);
-    registry
+    (registry, accessibility_advertisement)
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-fn configure_linux_runtime(prepare_desktop_environment: bool) {
+fn configure_linux_runtime(
+    prepare_desktop_environment: bool,
+    advertise_accessibility: bool,
+) -> AccessibilityLease {
+    let mut advertisement = None;
     if prepare_desktop_environment {
         platform_linux::xauth::ensure_xauthority_discovered();
         platform_linux::session_bus::ensure_session_bus_discovered();
         if std::env::var_os("NO_AT_BRIDGE").as_deref() != Some(std::ffi::OsStr::new("1")) {
-            platform_linux::a11y::ensure_chromium_accessibility_enabled();
+            if advertise_accessibility {
+                advertisement = platform_linux::a11y::advertise_accessibility();
+            }
             if let Err(error) = platform_linux::atspi::ensure_listener_active() {
                 tracing::warn!("could not activate the persistent AT-SPI listener: {error}");
             }
         }
     }
+    advertisement
 }
 
 #[cfg(test)]
@@ -760,7 +803,7 @@ mod tests {
 
     #[test]
     fn every_registered_tool_schema_matches_the_dispatch_argument_check() {
-        let registry = build_registry(&RuntimeOptions::embedded(false));
+        let (registry, _) = build_registry(&RuntimeOptions::embedded(false), false);
         // These schemas declare `additionalProperties: true`.
         let open = [
             "get_browser_state",

@@ -2101,7 +2101,9 @@ fn run_browser_tool_roundtrip(fixture: &mut Fixture) -> Observation {
 
     let active_tab = format!("tab_id={tab_id} active=true ");
     assert!(
-        bind.text().lines().any(|line| line.starts_with(&active_tab)),
+        bind.text()
+            .lines()
+            .any(|line| line.starts_with(&active_tab)),
         "bind text must expose the active tab used for the next snapshot: {}",
         bind.text()
     );

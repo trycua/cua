@@ -42,24 +42,44 @@ fn menu_refusal(message: String) -> ToolResult {
     }))
 }
 
-/// The text for a menu command whose final action did not answer.
-fn menu_answer_note(answered: bool) -> &'static str {
-    if answered {
-        ""
-    } else {
-        "; it did not answer in time, as an item that opens a dialog answers only once the dialog closes"
+/// A modal GTK dialog can keep DoAction and subsequent AT-SPI reads
+/// blocked (#7931). A missing reply proves neither acceptance nor refusal.
+fn require_menu_reply(answered: bool) -> anyhow::Result<()> {
+    if !answered {
+        return Err(crate::atspi::InputMayHaveLanded(
+            "AT-SPI DoAction timed out. A modal dialog may be open and the app may be \
+             unresponsive to accessibility requests"
+                .into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn menu_command_evidence() -> cua_driver_core::action_record::ActionEvidence {
+    cua_driver_core::action_record::ActionEvidence {
+        kind: cua_driver_core::action_record::EvidenceKind::NativeApiResult,
+        detail: "Every menu hop resolved uniquely and AT-SPI accepted the final action".into(),
     }
 }
 
-fn menu_command_evidence(answered: bool) -> cua_driver_core::action_record::ActionEvidence {
-    cua_driver_core::action_record::ActionEvidence {
-        kind: cua_driver_core::action_record::EvidenceKind::NativeApiResult,
-        detail: if answered {
-            "Every menu hop resolved uniquely and AT-SPI accepted the final action"
-        } else {
-            "Every menu hop resolved uniquely; the final action was sent and did not answer in time"
-        }
-        .into(),
+#[cfg(test)]
+#[test]
+fn unanswered_menu_action_reports_timeout_without_inviting_replay() {
+    use crate::input::delivery::DeliveryMode;
+    let error = require_menu_reply(false).unwrap_err();
+    assert!(crate::atspi::input_may_have_landed(&error));
+    for delivery in [DeliveryMode::BackgroundPreferred, DeliveryMode::Foreground] {
+        let wire = serde_json::to_value(menu_command_outcome_unknown(delivery, &error)).unwrap();
+        assert_eq!(wire["isError"], true);
+        let text = wire["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("AT-SPI DoAction timed out"), "{text}");
+        assert!(text.contains("modal dialog"), "{text}");
+        let result = &wire["structuredContent"];
+        assert_eq!(result["effect"], "unverifiable");
+        assert_eq!(result["delivery"]["mode"], "unknown");
+        assert!(result.get("refusal").is_none());
+        assert!(result.get("escalation").is_none());
     }
 }
 
@@ -72,7 +92,7 @@ pub(super) fn menu_command_outcome_unknown(
 ) -> ToolResult {
     atspi_outcome_unknown(
         format!(
-            "invoke_menu: the final menu action was sent, but {error}; whether the command \
+            "invoke_menu: the final menu action was sent, but {error}. Whether the command \
              ran is unknown. Refresh state (get_window_state or a screenshot) before invoking \
              it again."
         ),
@@ -179,15 +199,15 @@ impl Tool for InvokeMenuTool {
                         &path,
                         crate::atspi::native::MenuOpening::Forbidden,
                     )
+                    .and_then(require_menu_reply)
                 })
             })
             .await;
             return match outcome {
-                Ok(Ok((answered, guard))) => attach_focus_guard(
-                    ToolResult::text(format!(
-                        "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=background, focus untouched){}; verify the command's semantic effect from fresh state.",
-                        menu_answer_note(answered)
-                    ))
+                Ok(Ok(((), guard))) => attach_focus_guard(
+                    ToolResult::text(
+                        "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=background, focus untouched); verify the command's semantic effect from fresh state.",
+                    )
                     .with_structured(json!({
                         "path": "ax",
                         "verified": false,
@@ -201,7 +221,7 @@ impl Tool for InvokeMenuTool {
                             RequestedDelivery::Background,
                         )
                         .actual_delivery(ActualDelivery::Background)
-                        .evidence(menu_command_evidence(answered))
+                        .evidence(menu_command_evidence())
                         .build()
                         .expect("invoke_menu record is valid"),
                     ),
@@ -255,7 +275,8 @@ impl Tool for InvokeMenuTool {
                 window_id,
                 &path,
                 crate::atspi::native::MenuOpening::Allowed,
-            );
+            )
+            .and_then(require_menu_reply);
             if let Some(Some(prior_window)) = activation {
                 let _ = crate::input::x11_activate_window_persistent(prior_window);
             }
@@ -264,10 +285,9 @@ impl Tool for InvokeMenuTool {
         .await;
 
         match outcome {
-            Ok(Ok(answered)) => ToolResult::text(format!(
-                "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=foreground){}; verify the command's semantic effect from fresh state.",
-                menu_answer_note(answered)
-            ))
+            Ok(Ok(())) => ToolResult::text(
+                "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=foreground); verify the command's semantic effect from fresh state.",
+            )
             .with_structured(json!({
                 "path": "ax",
                 "verified": false,
@@ -281,7 +301,7 @@ impl Tool for InvokeMenuTool {
                     RequestedDelivery::Foreground,
                 )
                 .actual_delivery(ActualDelivery::Foreground)
-                .evidence(menu_command_evidence(answered))
+                .evidence(menu_command_evidence())
                 .build()
                 .expect("invoke_menu record is valid"),
             ),

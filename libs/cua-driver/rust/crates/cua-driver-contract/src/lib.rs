@@ -23,6 +23,7 @@ mod outputs;
 mod session;
 mod verification;
 mod visual;
+pub mod window_id;
 mod windows;
 pub mod witness;
 pub use windows::*;
@@ -64,8 +65,8 @@ pub use inputs::{
 };
 pub use outputs::{
     advertised_output_schema, conforming_error_envelope, is_refusal_envelope,
-    refusal_envelope_schema, ActionDelivery, ActionDeliveryMode, ActionEffect, ActionError,
-    ActionEscalation, ActionEscalationReason, ActionEscalationTarget, ActionEvidence,
+    refusal_envelope_schema, ActionCommit, ActionDelivery, ActionDeliveryMode, ActionEffect,
+    ActionError, ActionEscalation, ActionEscalationReason, ActionEscalationTarget, ActionEvidence,
     ActionEvidenceKind, ActionNextCall, ActionResult, ActionResultValidationError, ActionRoute,
     AgentOverlayCapture, AgentOverlayCaptureStatus, ClipboardReadOutput, ClipboardWriteOutput,
     CursorBadgeOutput, CursorMotionOutput, CursorPointOutput, CursorPositionOutput,

@@ -406,3 +406,77 @@ async fn version_flag() {
         assert!(o.stdout.starts_with("cua "), "{o:?}");
     }
 }
+
+#[cfg(target_os = "windows")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_dpapi_login_survives_restart_and_is_read_by_default_store() {
+    let issuer = fake_issuer().await;
+    let mut h = Home::new();
+    h.set("CUA_OIDC_ISSUER", &issuer.url)
+        .set("CUA_OIDC_POLL_UNIT_MS", "5")
+        .set("CUA_CREDENTIAL_STORE", "dpapi");
+
+    // Not signed in initially.
+    let o = h.run(&["auth", "status"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+
+    // Sign in with CUA_CREDENTIAL_STORE=dpapi.
+    let o = h.run(&["auth", "login", "--no-browser"]).await;
+    o.ok();
+    assert!(o.stdout.contains("Logged in to Cua as tester."), "{o:?}");
+    assert!(
+        !h.cua_home().join("credentials.json").exists(),
+        "DPAPI store must never write plaintext credentials.json"
+    );
+    let dpapi_dir = h.cua_home().join("dpapi");
+    let blobs: Vec<_> = std::fs::read_dir(&dpapi_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "dpapi"))
+        .collect();
+    assert!(!blobs.is_empty(), "expected an encrypted .dpapi blob");
+    for b in &blobs {
+        let raw = std::fs::read(b.path()).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&raw).contains("rt-1"),
+            "DPAPI blob must not contain plaintext refresh token"
+        );
+    }
+
+    // Reopen (fresh process) with CUA_CREDENTIAL_STORE=dpapi.
+    let o = h.run(&["--json", "auth", "status"]).await;
+    o.ok();
+    let v = o.json();
+    assert_eq!(v["logged_in"], true);
+    assert!(
+        v["store"]
+            .as_str()
+            .is_some_and(|s| s.contains("Windows DPAPI store")),
+        "{v}"
+    );
+
+    // Reopen (fresh process) with NO CUA_CREDENTIAL_STORE (default Windows
+    // launch, as Cua Spaces / bundled CLI start without restarting Windows).
+    // Reads the DPAPI session directly without touching Credential Manager.
+    let mut default_h = Home::new();
+    default_h.env = h.env.clone();
+    default_h.env.remove("CUA_CREDENTIAL_STORE");
+    let o = default_h.run(&["--json", "auth", "status"]).await;
+    o.ok();
+    let v = o.json();
+    assert_eq!(v["logged_in"], true, "{v}");
+    assert!(
+        v["store"]
+            .as_str()
+            .is_some_and(|s| s.contains("Windows DPAPI fallback")),
+        "{v}"
+    );
+
+    // Logout with CUA_CREDENTIAL_STORE=dpapi cleans up the DPAPI blob and
+    // revokes the token without touching real Windows Credential Manager.
+    let o = h.run(&["auth", "logout"]).await;
+    o.ok();
+    assert!(o.stdout.contains("Logged out."), "{o:?}");
+    let o = h.run(&["auth", "status"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+}

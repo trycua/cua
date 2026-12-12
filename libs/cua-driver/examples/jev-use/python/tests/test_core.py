@@ -18,7 +18,6 @@ from core import (
     validate_choice,
 )
 
-
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
 
 
@@ -56,7 +55,13 @@ class CoreTest(unittest.TestCase):
         self.assertIs(selected, candidates[0])
         self.assertEqual(
             selected.arguments,
-            {"target_id": "target", "tab_id": "tab", "ref": "p1:0", "text": "expected", "replace": True},
+            {
+                "target_id": "target",
+                "tab_id": "tab",
+                "ref": "p1:0",
+                "text": "expected",
+                "replace": True,
+            },
         )
         with self.assertRaises(TypeError):
             selected.arguments["ref"] = "changed"
@@ -64,7 +69,9 @@ class CoreTest(unittest.TestCase):
             selected.capture_id = "changed"
 
     def test_reserved_candidates_are_always_available(self) -> None:
-        candidates = build_candidates({"target_id": "target", "tab_id": "tab", "refs": []}, "expected")
+        candidates = build_candidates(
+            {"target_id": "target", "tab_id": "tab", "refs": []}, "expected"
+        )
         self.assertEqual([candidate.id for candidate in candidates], ["reobserve", "abstain"])
         self.assertEqual(choose_mock(candidates)[0], "reobserve")
 
@@ -119,7 +126,10 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(without_ref[0].tool, "click")
         self.assertEqual(without_ref[0].capture_id, "capture-submit")
         self.assertEqual(
-            [candidate.id for candidate in build_candidates(page, "expected", None, capture_bound_click=True)],
+            [
+                candidate.id
+                for candidate in build_candidates(page, "expected", None, capture_bound_click=True)
+            ],
             ["reobserve", "abstain"],
         )
 
@@ -167,8 +177,11 @@ class CoreTest(unittest.TestCase):
         # Page-structure refs still win after escalation.
         self.assertEqual(
             build_candidates(
-                self.snapshot("expected"), "expected", visual,
-                capture_bound_click=True, visual_delivery="foreground",
+                self.snapshot("expected"),
+                "expected",
+                visual,
+                capture_bound_click=True,
+                visual_delivery="foreground",
             )[0].tool,
             "browser_click",
         )

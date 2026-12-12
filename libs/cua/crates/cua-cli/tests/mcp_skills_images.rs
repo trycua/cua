@@ -284,10 +284,9 @@ async fn daemon_mcp_starts_the_daemon_and_serves_its_spaces_runtime() {
     })
     .await;
     let mut h = Home::new();
-    // Teleport and agents never read the real home.
+    // Teleport never reads the real home.
     let host = h.dir.path().join("host-home").display().to_string();
-    h.set("CUA_SPACES_TELEPORT_HOME", host)
-        .set("CUA_SPACES_AGENT_CREDENTIALS_HOME", "none");
+    h.set("CUA_SPACES_TELEPORT_HOME", host);
     let _guard = DaemonGuard(&h);
     let mut m = Mcp::start(&h, &["daemon", "mcp"]);
     let init = m.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}})).await;

@@ -12,6 +12,10 @@ on:
       - "docs/scripts/check-hygiene.ts"
       - "docs/scripts/product-structure.test.ts"
       - "docs/scripts/page-budget.test.ts"
+      # agents-docs.test.ts checks the docs against these sources.
+      - "docs/scripts/agents-docs.test.ts"
+      - "libs/cua/crates/cua-agents/src/harness.rs"
+      - "libs/cua/crates/cua-spaces/src/agents/mod.rs"
       - "docs/scripts/rss-budget.py"
       - "docs/scripts/gen-doc-modules.mjs"
       - "docs/source.config.ts"

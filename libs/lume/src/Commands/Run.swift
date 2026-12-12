@@ -112,9 +112,15 @@ struct Run: AsyncParsableCommand {
     )
     var clipboard: Bool = false
 
+    @Option(
+        name: .customLong("audio-device"),
+        help: "Sound device for the guest: 'host' (default; host audio input and output), 'null-output' (an output-only device that discards the sound: guest apps can play audio, nothing reaches the host speakers, and there is no microphone), or 'none' (no sound device)."
+    )
+    var audioDevice: AudioDevice?
+
     @Flag(
         name: .customLong("no-audio-device"),
-        help: "Leave the virtio sound device (host audio input and output) out of the VM, so the guest has no audio device."
+        help: "Alias for '--audio-device none': leave the virtio sound device out of the VM, so the guest has no audio device. Cannot be combined with --audio-device."
     )
     var noAudioDevice: Bool = false
 
@@ -125,7 +131,11 @@ struct Run: AsyncParsableCommand {
     var noClipboardDevice: Bool = false
 
     var hostDevices: HostDeviceOptions {
-        HostDeviceOptions(audio: !noAudioDevice, clipboard: !noClipboardDevice)
+        get throws {
+            HostDeviceOptions(
+                audio: try AudioDevice.resolve(audioDevice: audioDevice, noAudioDevice: noAudioDevice),
+                clipboard: !noClipboardDevice)
+        }
     }
 
     @Option(
@@ -201,6 +211,9 @@ struct Run: AsyncParsableCommand {
     func validate() throws {
         if clipboard && noClipboardDevice {
             throw ValidationError("'--clipboard' cannot be combined with '--no-clipboard-device'.")
+        }
+        if noAudioDevice && audioDevice != nil {
+            throw ValidationError("'--no-audio-device' cannot be combined with '--audio-device'.")
         }
         if let timeVsock, !GuestTimeService.isValidPort(timeVsock) {
             throw ValidationError(

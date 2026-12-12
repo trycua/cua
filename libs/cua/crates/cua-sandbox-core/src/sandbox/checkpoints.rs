@@ -480,6 +480,7 @@ impl Sandboxes {
             warm: Some(false),
             mounts: vec![],
             forkable: false,
+            keep_files: None,
             name: new_name.to_string(),
             image: template
                 .image

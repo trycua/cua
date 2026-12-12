@@ -1675,6 +1675,10 @@ async fn member_client(
 
 #[async_trait]
 impl crate::pool::PoolHost for PoolHost {
+    fn cache_changed(&self, reason: &'static str) {
+        crate::maintenance::spawn_auto_gc(reason);
+    }
+
     async fn member_ready(
         &self,
         endpoints: &Endpoints,
@@ -2438,6 +2442,7 @@ impl VmmLocal {
         s.container_runtime = spec.container_runtime.clone();
         s.restrict_network = spec.restrict_network;
         s.forkable = spec.forkable;
+        s.keep_files = spec.keep_files;
         s.egress = spec.egress.clone();
         s.network = spec.network.clone();
         s.tree = spec.tree.clone();
@@ -2571,7 +2576,7 @@ impl LocalRuntime for VmmLocal {
         let recipe = cua_image::build::build_recipe(spec, &pinned, files, None);
         let tag = cua_image::build::build_name(&recipe);
         let reference = format!("{LOCAL_BUILD_REPO}:{tag}");
-        let ledger = cua_vmm::container::ledger::PullLedger::default();
+        let ledger = rt.pull_ledger();
         if rt.docker().inspect_image(&reference).await.is_ok() {
             tracing::info!(%reference, "local image build cached");
             ledger.touch(&reference);
@@ -2996,6 +3001,7 @@ impl LocalRuntime for VmmLocal {
         }
         s.env = spec.env.clone();
         s.forkable = spec.forkable;
+        s.keep_files = spec.keep_files;
         let inst = rt.start(&s).await.map_err(rt_err)?;
         Ok(LocalInstance {
             backend: runtime_label(&inst),
@@ -4744,6 +4750,7 @@ mod tests {
             warm: None,
             mounts: vec![],
             forkable: false,
+            keep_files: None,
         };
         let got = VmmLocal::default().prepare(&spec).await;
         cua_image::resolve::set_source(None);

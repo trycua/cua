@@ -1510,6 +1510,95 @@ class _UniffiFfiConverterOptionalTypeActionError(_UniffiConverterRustBuffer):
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+
+
+
+
+
+class ActionCommit(enum.Enum):
+    """
+    What the driver observed of the target application's own end-of-edit after
+    a value-setting action.
+"""
+
+    COMMITTED = 0
+    """
+    The edit session was observed to end with the written value in place.
+"""
+
+    NOT_COMMITTED = 1
+    """
+    The commit gesture could not be dispatched, or the application replaced
+    the written value at its end-of-edit.
+"""
+
+    UNPROVEN = 2
+    """
+    The value survived the gesture, but the only evidence is an
+    accessibility read-back. A control whose value is a binding target
+    echoes that read-back whether or not the application took the value.
+"""
+
+
+
+class _UniffiFfiConverterTypeActionCommit(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return ActionCommit.COMMITTED
+        if variant == 2:
+            return ActionCommit.NOT_COMMITTED
+        if variant == 3:
+            return ActionCommit.UNPROVEN
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == ActionCommit.COMMITTED:
+            return
+        if value == ActionCommit.NOT_COMMITTED:
+            return
+        if value == ActionCommit.UNPROVEN:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == ActionCommit.COMMITTED:
+            buf.write_i32(1)
+        if value == ActionCommit.NOT_COMMITTED:
+            buf.write_i32(2)
+        if value == ActionCommit.UNPROVEN:
+            buf.write_i32(3)
+
+
+
+class _UniffiFfiConverterOptionalTypeActionCommit(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeActionCommit.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeActionCommit.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeActionCommit.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 class _UniffiFfiConverterOptionalTypeActionNextCall(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -1537,7 +1626,7 @@ class _UniffiFfiConverterOptionalTypeActionNextCall(_UniffiConverterRustBuffer):
 
 @dataclass
 class ActionResult:
-    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str]):
+    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], committed:typing.Optional[ActionCommit] = _DEFAULT, hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str]):
         self.effect = effect
         self.route = route
         self.delivery = delivery
@@ -1545,6 +1634,10 @@ class ActionResult:
         self.escalation = escalation
         self.summary = summary
         self.error = error
+        if committed is _DEFAULT:
+            self.committed = None
+        else:
+            self.committed = committed
         self.hint = hint
         self.next_call = next_call
         self.fast_path = fast_path
@@ -1553,7 +1646,7 @@ class ActionResult:
 
 
     def __str__(self):
-        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, hint={}, next_call={}, fast_path={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.hint, self.next_call, self.fast_path)
+        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, committed={}, hint={}, next_call={}, fast_path={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.committed, self.hint, self.next_call, self.fast_path)
     def __eq__(self, other):
         if self.effect != other.effect:
             return False
@@ -1568,6 +1661,8 @@ class ActionResult:
         if self.summary != other.summary:
             return False
         if self.error != other.error:
+            return False
+        if self.committed != other.committed:
             return False
         if self.hint != other.hint:
             return False
@@ -1588,6 +1683,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
             escalation=_UniffiFfiConverterOptionalTypeActionEscalation.read(buf),
             summary=_UniffiFfiConverterOptionalString.read(buf),
             error=_UniffiFfiConverterOptionalTypeActionError.read(buf),
+            committed=_UniffiFfiConverterOptionalTypeActionCommit.read(buf),
             hint=_UniffiFfiConverterOptionalString.read(buf),
             next_call=_UniffiFfiConverterOptionalTypeActionNextCall.read(buf),
             fast_path=_UniffiFfiConverterOptionalString.read(buf),
@@ -1602,6 +1698,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionEscalation.check_lower(value.escalation)
         _UniffiFfiConverterOptionalString.check_lower(value.summary)
         _UniffiFfiConverterOptionalTypeActionError.check_lower(value.error)
+        _UniffiFfiConverterOptionalTypeActionCommit.check_lower(value.committed)
         _UniffiFfiConverterOptionalString.check_lower(value.hint)
         _UniffiFfiConverterOptionalTypeActionNextCall.check_lower(value.next_call)
         _UniffiFfiConverterOptionalString.check_lower(value.fast_path)
@@ -1615,6 +1712,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionEscalation.write(value.escalation, buf)
         _UniffiFfiConverterOptionalString.write(value.summary, buf)
         _UniffiFfiConverterOptionalTypeActionError.write(value.error, buf)
+        _UniffiFfiConverterOptionalTypeActionCommit.write(value.committed, buf)
         _UniffiFfiConverterOptionalString.write(value.hint, buf)
         _UniffiFfiConverterOptionalTypeActionNextCall.write(value.next_call, buf)
         _UniffiFfiConverterOptionalString.write(value.fast_path, buf)
@@ -5238,7 +5336,7 @@ class _UniffiFfiConverterOptionalSequenceUInt64(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowInfo:
-    def __init__(self, *, window_id:int, pid:typing.Optional[int], app_name:str, title:str, bounds:WindowBounds, is_on_screen:bool, z_index:typing.Optional[int], layer:typing.Optional[int], minimized:typing.Optional[bool], current_space_id:typing.Optional[int], on_current_space:typing.Optional[bool], space_ids:typing.Optional[typing.List[int]]):
+    def __init__(self, *, window_id:int, pid:typing.Optional[int], app_name:str, title:str, bounds:WindowBounds, is_on_screen:bool, z_index:typing.Optional[int], layer:typing.Optional[int], minimized:typing.Optional[bool], current_space_id:typing.Optional[int], on_current_space:typing.Optional[bool], space_ids:typing.Optional[typing.List[int]], kind:typing.Optional[str] = _DEFAULT):
         self.window_id = window_id
         self.pid = pid
         self.app_name = app_name
@@ -5251,12 +5349,16 @@ class WindowInfo:
         self.current_space_id = current_space_id
         self.on_current_space = on_current_space
         self.space_ids = space_ids
+        if kind is _DEFAULT:
+            self.kind = None
+        else:
+            self.kind = kind
 
 
 
 
     def __str__(self):
-        return "WindowInfo(window_id={}, pid={}, app_name={}, title={}, bounds={}, is_on_screen={}, z_index={}, layer={}, minimized={}, current_space_id={}, on_current_space={}, space_ids={})".format(self.window_id, self.pid, self.app_name, self.title, self.bounds, self.is_on_screen, self.z_index, self.layer, self.minimized, self.current_space_id, self.on_current_space, self.space_ids)
+        return "WindowInfo(window_id={}, pid={}, app_name={}, title={}, bounds={}, is_on_screen={}, z_index={}, layer={}, minimized={}, current_space_id={}, on_current_space={}, space_ids={}, kind={})".format(self.window_id, self.pid, self.app_name, self.title, self.bounds, self.is_on_screen, self.z_index, self.layer, self.minimized, self.current_space_id, self.on_current_space, self.space_ids, self.kind)
     def __eq__(self, other):
         if self.window_id != other.window_id:
             return False
@@ -5282,6 +5384,8 @@ class WindowInfo:
             return False
         if self.space_ids != other.space_ids:
             return False
+        if self.kind != other.kind:
+            return False
         return True
 
 class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
@@ -5300,6 +5404,7 @@ class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
             current_space_id=_UniffiFfiConverterOptionalUInt64.read(buf),
             on_current_space=_UniffiFfiConverterOptionalBoolean.read(buf),
             space_ids=_UniffiFfiConverterOptionalSequenceUInt64.read(buf),
+            kind=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -5316,6 +5421,7 @@ class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalUInt64.check_lower(value.current_space_id)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.on_current_space)
         _UniffiFfiConverterOptionalSequenceUInt64.check_lower(value.space_ids)
+        _UniffiFfiConverterOptionalString.check_lower(value.kind)
 
     @staticmethod
     def write(value, buf):
@@ -5331,6 +5437,7 @@ class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalUInt64.write(value.current_space_id, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.on_current_space, buf)
         _UniffiFfiConverterOptionalSequenceUInt64.write(value.space_ids, buf)
+        _UniffiFfiConverterOptionalString.write(value.kind, buf)
 
 class _UniffiFfiConverterSequenceTypeWindowInfo(_UniffiConverterRustBuffer):
     @classmethod
@@ -6834,7 +6941,7 @@ class _UniffiFfiConverterOptionalTypeScrollBy(_UniffiConverterRustBuffer):
 
 @dataclass
 class ScrollInput:
-    def __init__(self, *, x:float, y:float, direction:ScrollDirection, target:typing.Optional[ActionTarget], scope:typing.Optional[DesktopScope], session:typing.Optional[str], by:typing.Optional[ScrollBy], amount:typing.Optional[int]):
+    def __init__(self, *, x:float, y:float, direction:ScrollDirection, target:typing.Optional[ActionTarget], scope:typing.Optional[DesktopScope], session:typing.Optional[str], by:typing.Optional[ScrollBy], amount:typing.Optional[int], delivery_mode:typing.Optional[InputDeliveryMode] = _DEFAULT):
         self.x = x
         self.y = y
         self.direction = direction
@@ -6843,12 +6950,16 @@ class ScrollInput:
         self.session = session
         self.by = by
         self.amount = amount
+        if delivery_mode is _DEFAULT:
+            self.delivery_mode = None
+        else:
+            self.delivery_mode = delivery_mode
 
 
 
 
     def __str__(self):
-        return "ScrollInput(x={}, y={}, direction={}, target={}, scope={}, session={}, by={}, amount={})".format(self.x, self.y, self.direction, self.target, self.scope, self.session, self.by, self.amount)
+        return "ScrollInput(x={}, y={}, direction={}, target={}, scope={}, session={}, by={}, amount={}, delivery_mode={})".format(self.x, self.y, self.direction, self.target, self.scope, self.session, self.by, self.amount, self.delivery_mode)
     def __eq__(self, other):
         if self.x != other.x:
             return False
@@ -6866,6 +6977,8 @@ class ScrollInput:
             return False
         if self.amount != other.amount:
             return False
+        if self.delivery_mode != other.delivery_mode:
+            return False
         return True
 
 class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
@@ -6880,6 +6993,7 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
             session=_UniffiFfiConverterOptionalString.read(buf),
             by=_UniffiFfiConverterOptionalTypeScrollBy.read(buf),
             amount=_UniffiFfiConverterOptionalUInt64.read(buf),
+            delivery_mode=_UniffiFfiConverterOptionalTypeInputDeliveryMode.read(buf),
         )
 
     @staticmethod
@@ -6892,6 +7006,7 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.session)
         _UniffiFfiConverterOptionalTypeScrollBy.check_lower(value.by)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.amount)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.check_lower(value.delivery_mode)
 
     @staticmethod
     def write(value, buf):
@@ -6903,6 +7018,7 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.session, buf)
         _UniffiFfiConverterOptionalTypeScrollBy.write(value.by, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.amount, buf)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.write(value.delivery_mode, buf)
 
 
 
@@ -8986,6 +9102,7 @@ __all__ = [
     "ActionEvidenceKind",
     "ActionEffect",
     "ActionRoute",
+    "ActionCommit",
     "ActionTarget",
     "ClickPosition",
     "InputDeliveryMode",

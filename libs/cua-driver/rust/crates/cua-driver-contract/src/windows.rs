@@ -233,7 +233,19 @@ pub struct WindowInfo {
     pub on_current_space: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_ids: Option<Vec<u64>>,
+    /// What the window is when it is not an ordinary application window.
+    /// `"window_sharing_indicator"` marks the indicator macOS attaches to an
+    /// app while something captures it: it is listed so callers can see the
+    /// capture, but it is not one of the app's windows. Omitted for ordinary
+    /// windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub kind: Option<String>,
 }
+
+/// [`WindowInfo::kind`] of the window-sharing indicator macOS attaches to a
+/// captured app.
+pub const WINDOW_KIND_SHARING_INDICATOR: &str = "window_sharing_indicator";
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct ListWindowsOutput {
@@ -469,6 +481,7 @@ mod tests {
             json!({"pid":7,"z_index":4,"layer":0,"space_ids":[1],"current_space_id":1,"on_current_space":true}),
             json!({"pid":7,"z_index":0,"layer":0,"minimized":false}),
             json!({"pid":null,"z_index":null,"x":-10,"y":0,"width":100,"height":80}),
+            json!({"pid":7,"z_index":5,"layer":0,"kind":"window_sharing_indicator"}),
         ] {
             let mut window = json!({"window_id":9007199254740993_u64,"app_name":"Example","title":"Document","bounds":{"x":-10,"y":0,"width":100,"height":80},"is_on_screen":true});
             window

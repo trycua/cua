@@ -12,6 +12,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::action_record::EscalationKind;
 use crate::protocol::ToolResult;
 
 /// Closed vocabulary of browser refusal codes. Additive-only: renaming
@@ -97,6 +98,30 @@ impl BrowserRefusalCode {
             Self::BackgroundUnavailable => "background_unavailable",
         }
     }
+
+    /// What a caller does next after an action refused with this code.
+    pub fn escalation(self) -> Option<EscalationKind> {
+        match self {
+            Self::BrowserConsentRequired
+            | Self::BrowserConsentRevoked
+            | Self::BrowserOriginOutsideScope => Some(EscalationKind::RequestPermission),
+            Self::BrowserRequiresSetup
+            | Self::BrowserRouteUnavailable
+            | Self::BrowserEndpointOwnerMismatch
+            | Self::BrowserReconnectExhausted => Some(EscalationKind::PrepareSession),
+            Self::BrowserBindingAmbiguous
+            | Self::BrowserBindingStale
+            | Self::BrowserWrongTargetRefused
+            | Self::BrowserTabRequired
+            | Self::BrowserTabNotFound
+            | Self::BrowserRefStale
+            | Self::BrowserInputTrustUnavailable
+            | Self::BrowserActionUnavailable => Some(EscalationKind::RefreshPageState),
+            // A delivered prefix is reported as `effect: partial` with its
+            // delivered count; verification decides whether to stop.
+            Self::BrowserInputIncomplete | Self::BackgroundUnavailable => None,
+        }
+    }
 }
 
 /// A structured refusal: stable code + human-readable message +
@@ -121,6 +146,14 @@ impl BrowserRefusal {
     pub fn with_detail(mut self, detail: Value) -> Self {
         self.detail = Some(detail);
         self
+    }
+
+    /// The refusal for a dial Chromium answered with 403 while this driver had accepted no prompt for it.
+    pub(crate) fn connection_declined() -> Self {
+        Self::new(
+            BrowserRefusalCode::BrowserConsentRevoked,
+            "the browser refused the remote-debugging connection: a person declined its prompt, or it had no window to ask in",
+        )
     }
 }
 

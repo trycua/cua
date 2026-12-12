@@ -185,6 +185,11 @@ struct StateCapture {
     not_applicable: bool,
     /// Shared walk fields copied from the payload for the evidence manifest.
     walk: Option<serde_json::Map<String, Value>>,
+    /// Hook attempts made. Zero when no walk ran (a skip, or no hook).
+    attempts: u32,
+    /// Classification of each attempt that failed and was retried, in order,
+    /// so the evidence says a retry happened rather than hiding it.
+    retried_after: Vec<&'static str>,
 }
 
 impl StateCapture {
@@ -320,13 +325,70 @@ fn run_state_hook(
     }
 }
 
+/// Most walk attempts per phase. A single transient accessibility timeout (an
+/// application's main loop busy for a moment, for example a Chromium helper
+/// window while the screen is being recorded) must not cost the turn its
+/// evidence; a failure that persists across all attempts still does.
+pub const STATE_CAPTURE_MAX_ATTEMPTS: u32 = 3;
+
+/// Pause before retry number `n` (1-based): 150 ms, then 300 ms.
+const STATE_CAPTURE_RETRY_BACKOFF: Duration = Duration::from_millis(150);
+
+/// Budget for attempt `attempt` (0-based): doubles each retry, capped at the
+/// tool-wide maximum, so a retry gives a slow provider longer to answer.
+fn retry_budget(base: StateCaptureBudget, attempt: u32) -> StateCaptureBudget {
+    StateCaptureBudget {
+        timeout_ms: base
+            .timeout_ms
+            .saturating_mul(1u64 << attempt.min(8))
+            .min(crate::tool_schema::TIMEOUT_MS_MAX.max(base.timeout_ms)),
+    }
+}
+
+/// Run the state hook, retrying with bounded backoff and a longer budget when
+/// the walk comes back empty (`capture_failed`). A hung provider
+/// (`state_capture_timeout`) or a walk already in flight (`state_capture_busy`)
+/// is not retried: the first would only stack abandoned threads, the second
+/// is answered by the walk that is still running. Shared by every platform.
+fn capture_state_with_retry(
+    hook: &AxSnapshotFn,
+    window_id: Option<u64>,
+    pid: Option<i64>,
+    budget: StateCaptureBudget,
+    backoff: Duration,
+) -> StateCapture {
+    let mut retried_after = Vec::new();
+    for attempt in 0..STATE_CAPTURE_MAX_ATTEMPTS {
+        let mut capture =
+            run_state_hook(hook.clone(), window_id, pid, retry_budget(budget, attempt));
+        let retryable = capture.bytes.is_none() && capture.classification == Some("capture_failed");
+        if !retryable || attempt + 1 == STATE_CAPTURE_MAX_ATTEMPTS {
+            capture.attempts = attempt + 1;
+            capture.retried_after = retried_after;
+            return capture;
+        }
+        tracing::warn!(
+            target: "recording",
+            "application-state capture attempt {} of {STATE_CAPTURE_MAX_ATTEMPTS} for pid {} \
+             returned no tree; retrying",
+            attempt + 1,
+            pid.unwrap_or(-1)
+        );
+        retried_after.push("capture_failed");
+        std::thread::sleep(backoff * (attempt + 1));
+    }
+    unreachable!("the loop returns on its last attempt")
+}
+
 fn capture_state(
     window_id: Option<u64>,
     pid: Option<i64>,
     budget: StateCaptureBudget,
 ) -> StateCapture {
     match AX_SNAPSHOT_FN.get() {
-        Some(hook) => run_state_hook(hook.clone(), window_id, pid, budget),
+        Some(hook) => {
+            capture_state_with_retry(hook, window_id, pid, budget, STATE_CAPTURE_RETRY_BACKOFF)
+        }
         None => StateCapture::default(),
     }
 }
@@ -412,7 +474,9 @@ pub fn capture_dispatch_click_target(
         if retained.image.is_some() || retained.failure.is_some() {
             return;
         }
-        match capture() {
+        // Callers are async tool handlers; the capture is a synchronous
+        // screenshot, so it must not hold the runtime worker.
+        match crate::blocking::run_blocking_section(capture) {
             Some((png, x, y)) if point_in_image(&png, x, y) => {
                 retained.image = Some((png, x, y));
             }
@@ -1283,6 +1347,16 @@ fn state_status(state: &StateCapture, expected: bool) -> Value {
     if let (Some(walk), Some(object)) = (&state.walk, status.as_object_mut()) {
         // A partial tree is still captured evidence; say where it stopped.
         object.extend(walk.clone());
+    }
+    if state.attempts > 1 {
+        if let Some(object) = status.as_object_mut() {
+            // Honest evidence: this state needed more than one walk.
+            object.insert("attempts".into(), serde_json::json!(state.attempts));
+            object.insert(
+                "retried_after".into(),
+                serde_json::json!(state.retried_after),
+            );
+        }
     }
     status
 }
@@ -2695,6 +2769,80 @@ mod tests {
             serde_json::json!(50),
             "the hook receives the configured budget"
         );
+    }
+
+    #[test]
+    fn state_capture_retries_a_transient_empty_walk_and_records_it() {
+        const PID: i64 = 990_201;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = calls.clone();
+        // First walk: get_children timed out, nothing came back. Second: ok.
+        let flaky: AxSnapshotFn = Arc::new(move |_, _, budget| {
+            if counting.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert_eq!(budget.timeout_ms, 100);
+                None
+            } else {
+                assert_eq!(budget.timeout_ms, 200, "the retry gets a longer budget");
+                Some(br#"{"timeout_ms":200}"#.to_vec())
+            }
+        });
+        let capture = capture_state_with_retry(
+            &flaky,
+            None,
+            Some(PID),
+            StateCaptureBudget { timeout_ms: 100 },
+            Duration::from_millis(1),
+        );
+        assert!(capture.bytes.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let status = state_status(&capture, true);
+        assert_eq!(status["status"], "captured");
+        assert_eq!(status["attempts"], 2);
+        assert_eq!(
+            status["retried_after"],
+            serde_json::json!(["capture_failed"])
+        );
+    }
+
+    #[test]
+    fn state_capture_gives_up_after_bounded_attempts() {
+        const PID: i64 = 990_202;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = calls.clone();
+        let dead: AxSnapshotFn = Arc::new(move |_, _, _| {
+            counting.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let capture = capture_state_with_retry(
+            &dead,
+            None,
+            Some(PID),
+            StateCaptureBudget { timeout_ms: 100 },
+            Duration::from_millis(1),
+        );
+        assert!(capture.bytes.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            STATE_CAPTURE_MAX_ATTEMPTS as usize
+        );
+        let status = state_status(&capture, true);
+        assert_eq!(status["status"], "unavailable");
+        assert_eq!(status["classification"], "capture_failed");
+        assert_eq!(status["attempts"], STATE_CAPTURE_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn state_capture_does_not_retry_a_first_try_success() {
+        let ok: AxSnapshotFn = Arc::new(|_, _, _| Some(b"{}".to_vec()));
+        let capture = capture_state_with_retry(
+            &ok,
+            None,
+            Some(990_203),
+            StateCaptureBudget::default(),
+            Duration::from_millis(1),
+        );
+        let status = state_status(&capture, true);
+        assert!(status.get("attempts").is_none());
     }
 
     #[test]

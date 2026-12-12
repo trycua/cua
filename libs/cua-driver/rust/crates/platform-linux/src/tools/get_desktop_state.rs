@@ -81,21 +81,26 @@ impl Tool for GetDesktopStateTool {
                 None => (None, None),
             };
             let logical_frame = logical_layout.as_ref().map(|(_, frame)| frame);
-            let (native_png, overlay_capture) =
+            let ((native_png, coverage), overlay_capture) =
                 cursor_overlay::capture_exclusion::capture_excluding_overlays(
                     &crate::overlay_capture::OverlayExcluder,
                     |hidden| {
                         // A multi-monitor layout is composed from the frame
                         // read above, so the image is exactly that frame.
-                        let png = match &hyprland_plan {
-                            Some(plan) if plan.composite => {
-                                crate::wayland::hyprland::compose_desktop_capture(&plan.frame)?
-                            }
-                            _ => crate::capture::screenshot_display_bytes()?,
+                        let (png, coverage) = match (&hyprland_plan, &niri_frame) {
+                            (Some(plan), _) if plan.composite => (
+                                crate::wayland::hyprland::compose_desktop_capture(&plan.frame)?,
+                                crate::capture::DisplayCoverage::Screen,
+                            ),
+                            (_, Some(frame)) if frame.outputs.len() > 1 => (
+                                crate::wayland::niri::compose_desktop_capture(frame)?,
+                                crate::capture::DisplayCoverage::Screen,
+                            ),
+                            _ => crate::capture::screenshot_display_bytes_with_coverage()?,
                         };
-                        Ok::<_, anyhow::Error>(crate::overlay_capture::verify_hidden_capture(
-                            png, hidden,
-                        ))
+                        let (png, residual) =
+                            crate::overlay_capture::verify_hidden_capture(png, hidden);
+                        Ok::<_, anyhow::Error>(((png, coverage), residual))
                     },
                 )?;
             let (native_w, native_h) = crate::capture::png_dimensions_pub(&native_png)?;
@@ -112,6 +117,8 @@ impl Tool for GetDesktopStateTool {
             let (screen_w, screen_h) = if let Some(frame) = &hyprland_frame {
                 (frame.width, frame.height)
             } else if let Some(frame) = logical_frame {
+                (frame.width, frame.height)
+            } else if let Some(frame) = &niri_frame {
                 (frame.width, frame.height)
             } else if crate::wayland::is_wayland() {
                 crate::capture_action_frame::desktop_action_dimensions((native_w, native_h))?
@@ -199,6 +206,7 @@ impl Tool for GetDesktopStateTool {
                 capture_id,
                 overlay_capture,
                 kwin_distorted,
+                coverage,
             ))
         })
         .await;
@@ -216,6 +224,7 @@ impl Tool for GetDesktopStateTool {
                 capture_id,
                 overlay_capture,
                 kwin_distorted,
+                coverage,
             ))) => {
                 let frame_scale = if shot_w > 0 {
                     f64::from(screen_w) / f64::from(shot_w)
@@ -267,6 +276,7 @@ impl Tool for GetDesktopStateTool {
                     ));
                     structured["distorted_outputs"] = json!(distorted.outputs);
                 }
+                report_coverage(coverage, &mut frame_note, &mut structured);
                 if let Some(path) = written {
                     structured["screenshot_file_path"] = json!(path);
                     content.push(cua_driver_core::protocol::Content::text(format!(
@@ -288,6 +298,20 @@ impl Tool for GetDesktopStateTool {
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
+}
+
+/// Name a partial desktop capture in the summary and the structured result.
+fn report_coverage(
+    coverage: crate::capture::DisplayCoverage,
+    frame_note: &mut String,
+    structured: &mut Value,
+) {
+    if coverage == crate::capture::DisplayCoverage::Screen {
+        return;
+    }
+    frame_note.push_str("; this frame has ");
+    frame_note.push_str(crate::capture_action_frame::X11_WINDOWS_ONLY_NOTE);
+    structured["capture_coverage"] = json!(coverage.wire_name());
 }
 
 /// Text block naming every visible window with the `pid` / `window_id` pair
@@ -379,5 +403,28 @@ mod background_budget_tests {
         // A downsized desktop screenshot reports window rects in ITS pixels.
         let scaled = desktop_window_lines(&windows, 1.5);
         assert!(scaled.contains("1280x702 at (0,18)"), "{scaled}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::DisplayCoverage;
+
+    #[test]
+    fn only_a_frame_of_x11_windows_is_reported_as_partial() {
+        let mut note = String::new();
+        let mut structured = json!({});
+        report_coverage(DisplayCoverage::Screen, &mut note, &mut structured);
+        assert_eq!(note, "");
+        assert_eq!(structured, json!({}));
+
+        report_coverage(DisplayCoverage::X11WindowsOnly, &mut note, &mut structured);
+        assert!(
+            note.starts_with("; this frame has X11 windows only")
+                && note.contains("native Wayland windows are missing"),
+            "{note}"
+        );
+        assert_eq!(structured["capture_coverage"], "x11_windows_only");
     }
 }

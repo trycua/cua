@@ -1385,7 +1385,7 @@ final class LumeController {
                 "usb_storage_devices": "\(usbMassStoragePaths?.count ?? 0)",
                 "additional_disks": "\(additionalDiskPaths?.count ?? 0)",
                 "network_override": networkMode?.description ?? "vm-config",
-                "audio_device": "\(hostDevices.audio)",
+                "audio_device": hostDevices.audio.rawValue,
                 "clipboard_device": "\(hostDevices.clipboard)",
             ])
 

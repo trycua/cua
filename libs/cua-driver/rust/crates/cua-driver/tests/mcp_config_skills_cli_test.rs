@@ -138,6 +138,41 @@ fn the_generic_snippet_and_unsupported_clients_install_nothing() {
 }
 
 #[test]
+fn the_opencode_snippet_uses_the_v2_server_shape() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["--client", "opencode", "--no-skills"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = stdout(&output);
+    let json: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let config: serde_json::Value = serde_json::from_str(&json).expect("snippet is JSON");
+    let server = &config["mcp"]["servers"]["cua-driver"];
+    let command = server["command"][0]
+        .as_str()
+        .expect("command starts with the binary");
+    let driver = fs::canonicalize(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
+    assert_eq!(fs::canonicalize(command).unwrap(), driver);
+    assert_eq!(
+        server,
+        &serde_json::json!({
+            "type": "local",
+            "command": [command, "mcp"],
+            "codemode": false,
+            "disabled": false,
+        }),
+        "{text}"
+    );
+    assert_eq!(
+        config["mcp"].as_object().map(|mcp| mcp.len()),
+        Some(1),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_unknown_client_is_refused_before_anything_is_installed() {
     let sandbox = Sandbox::new();
     sandbox.has(".claude");

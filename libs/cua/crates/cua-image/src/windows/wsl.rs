@@ -51,7 +51,7 @@ impl Wsl for WslExe {
     }
 
     async fn sh(&self, script: &str, timeout: Duration) -> Result<(i32, String)> {
-        let run = tokio::process::Command::new("wsl.exe")
+        let run = cua_vmm::host::no_window_async(&mut tokio::process::Command::new("wsl.exe"))
             .args(["-e", "sh", "-c", script])
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)

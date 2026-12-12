@@ -655,6 +655,13 @@ LOCKFILE_RX = r"(^|/)(Cargo\.(toml|lock)|package(-lock)?\.json|pnpm-lock\.yaml|p
 TSX = "node docs/node_modules/tsx/dist/cli.mjs"
 # The pre-commit hook's Prettier.
 PRETTIER = "npx -y prettier@3.6.2"
+JEV_USE = "libs/cua-driver/examples/jev-use"
+JEV_USE_FORMAT_RX = r"^libs/cua-driver/examples/jev-use/(.*\.(py|ts)|pyproject\.toml)$"
+# The pre-commit hook's formatters, at its pins.
+JEV_USE_FORMAT_CHECK = (f"{PRETTIER} --check '{JEV_USE}/**/*.ts' && uvx isort==7.0.0 --profile black --check-only {JEV_USE} && "
+                        f"uvx black==25.9.0 --check {JEV_USE} && uvx ruff@0.14.1 format --check {JEV_USE}")
+JEV_USE_FORMAT_FIX = (f"{PRETTIER} --write '{JEV_USE}/**/*.ts' && uvx isort==7.0.0 --profile black {JEV_USE} && "
+                      f"uvx black==25.9.0 {JEV_USE} && uvx ruff@0.14.1 format {JEV_USE}")
 SPACES_APPS = "apps/cua-spaces/ apps/cua-spaces-web/ apps/cua-spaces-desktop/ apps/cua-spaces-mobile/"
 SPACES_PRETTIER_RX = r"^apps/cua-spaces(-web|-desktop|-mobile)?/.*\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|json|md|ya?ml|css|html)$"
 # CI's pnpm/action-setup reads the root package.json packageManager for docs.
@@ -729,7 +736,7 @@ SYNC_REFS: List[Tuple[str, str, str]] = [
 # Checks whose standalone GitHub workflow was deleted because `CI: Quick` runs them (CUA-3558). On a
 # runner (CUA_CI_REQUIRE_TOOLS=1, set by ci-quick.yml) a missing tool fails them instead of skipping
 # them, so a runner image change can never turn one of these checks into a silent pass.
-QUICK_COVERED_IDS = "spdx,spdx-driver,spaces-prettier,lockfiles,actionlint,larger-runners,image-refs,image-tests,python,rust-fmt,docs-image-refs"
+QUICK_COVERED_IDS = "spdx,spdx-driver,spaces-prettier,jev-use-format,lockfiles,actionlint,larger-runners,image-refs,image-tests,python,rust-fmt,docs-image-refs"
 REQUIRED_TOOL_CHECKS = set(QUICK_COVERED_IDS.split(",")) if os.environ.get("CUA_CI_REQUIRE_TOOLS") == "1" else set()
 
 
@@ -753,6 +760,13 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
                  f"git ls-files -z --others --exclude-standard -- {SPACES_APPS}; }} | {{ grep -zE '{SPACES_PRETTIER_RX}' || true; }} | sort -zu | xargs -0 -r ")
         add(Check("spaces-prettier", "Prettier on the changed Cua Spaces app files", f"{files}{PRETTIER} --check",
                   fix=f"{files}{PRETTIER} --write", safe_fix=True, tools=("npx",)))
+
+    # The jev-use example is formatted as a whole with the pre-commit hook's tools and pins, so a change
+    # there can never pick up another file's formatting churn (#7704).
+    if changes.touches(JEV_USE_FORMAT_RX):
+        add(Check("jev-use-format", "Prettier, isort, black and ruff format on the jev-use example",
+                  JEV_USE_FORMAT_CHECK, fix=JEV_USE_FORMAT_FIX,
+                  safe_fix=True, tools=("npx", "uvx")))
 
     lock_hits = changes.touches(LOCKFILE_RX)
     if lock_hits:

@@ -186,8 +186,8 @@ pub fn desktop_state() -> DesktopState {
 pub enum DesktopUnavailable {
     /// The Remote Desktop session is disconnected: Windows draws nothing.
     Disconnected,
-    /// The PC is locked (or on another secure desktop such as UAC).
-    Locked,
+    /// The input desktop is unnamed, inaccessible, or different from Default.
+    InputDesktopUnavailable,
 }
 
 impl DesktopUnavailable {
@@ -200,11 +200,9 @@ impl DesktopUnavailable {
                  a remote PC reachable, end Remote Desktop with \
                  `tscon %sessionname% /dest:console` (as administrator) instead of closing the window."
             }
-            Self::Locked => {
-                "This PC is locked, and Windows doesn't let apps see or use its lock screen. \
-                 Unlock it at the PC. For unattended access, turn off automatic locking \
-                 (Settings > Accounts > Sign-in options, and the screen saver's \"On resume, \
-                 display logon screen\")."
+            Self::InputDesktopUnavailable => {
+                "The Windows desktop is unavailable. The PC may be locked or showing a secure \
+                 prompt such as User Account Control (UAC). Check the screen at the PC, then retry."
             }
         }
     }
@@ -220,9 +218,8 @@ pub fn classify_desktop_unavailable(
     }
     match input_desktop_name {
         Some(name) if name.eq_ignore_ascii_case("Default") => None,
-        // Winlogon (locked, Ctrl+Alt+Del) or no access to the input desktop
-        // at all, which is what a locked session gives a user process.
-        _ => Some(DesktopUnavailable::Locked),
+        // Both a lock and a UAC prompt can put Winlogon on screen.
+        _ => Some(DesktopUnavailable::InputDesktopUnavailable),
     }
 }
 

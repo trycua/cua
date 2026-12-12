@@ -10,7 +10,7 @@
 # One Bench v2 trial on an existing X11 desktop with an EWMH window manager (XFCE/xfwm4 here), run as the desktop
 # user with the session's environment. The X11 counterpart of windows_session.py for the ten public tasks:
 #   BenchLab tasks (MB-09..MB-11, IR-01..IR-04): linux/benchlab.py + linux/sentinel.py;
-#   pack tasks (CDB-G02..CDB-G04): reset the workspace and start the apps of the task's own
+#   pack tasks (CDB-G02..CDB-G05): reset the workspace and start the apps of the task's own
 #   platform/launch.linux.json (LinuxCdbTask below, the Linux port of windows/cdb.py), place their windows.
 # Then: park the pointer (Amendment 24), arm the sentinel, run COMMAND with the GUI-only guard (hyprland/guard.py,
 # compositor-independent) watching, stop it at the limit or on a violation, disarm, run the checker, summarise the
@@ -38,7 +38,7 @@ import hyprland_session as hs  # noqa: E402
 v2, cdb_fairness, summarize_sentinel = hs.v2, hs.cdb_fairness, hs.summarize_sentinel
 BENCH = hs.BENCH
 LAB_TASKS = ("MB-09", "MB-10", "MB-11", "IR-01", "IR-02", "IR-03", "IR-04")
-CDB_TASKS = ("CDB-G02", "CDB-G03", "CDB-G04")
+CDB_TASKS = ("CDB-G02", "CDB-G03", "CDB-G04", "CDB-G05")
 TASKS = CDB_TASKS + LAB_TASKS
 LAB_FRAME = hs.LAB_FRAME
 WITNESS_FRAME = hs.WITNESS_FRAME

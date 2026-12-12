@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 # Copyright (c) 2026 Cua AI, Inc.
 
-"""Validation stand-ins for the agent in a Windows pack-task trial (CDB-G02 to CDB-G04). Never a bench setup.
+"""Validation stand-ins for the agent in a Windows pack-task trial (CDB-G02 to CDB-G05). Never a bench setup.
 
   cdb_oracle.py --task CDB-G02 --workspace {workspace}             scripted correct solution: the checker passes
   cdb_oracle.py --task CDB-G02 --workspace {workspace} --noop      does nothing: the checker fails, user undisturbed

@@ -70,6 +70,8 @@ SOURCE_ARM = {**cxn.SOURCE_ARM, **pia.SOURCE_ARM}
 # Arms that use no Claude seat: no quota gate, no Haiku probes
 NO_CLAUDE_SEAT = cxn.ARMS + pia.ARMS
 WEB_TASKS = ("WEB-01", "WEB-02")
+# Multi-app pack tasks outside bench_v2.V2_TASKS, selected with --tasks (#7531)
+EXTRA_MULTI_APP_TASKS = ("CDB-G05",)
 WORK = ca.WORK
 DEFAULT_LEDGER = WORK / "ledger" / "spend.jsonl"
 DEFAULT_RUNS = WORK / "runs"

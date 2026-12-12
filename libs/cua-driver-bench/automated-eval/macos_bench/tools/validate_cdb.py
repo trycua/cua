@@ -32,6 +32,7 @@ TASKS = {
     "CDB-S02": ("shared/cdb-s02", "test_cdb_s02", "complete"),
     "CDB-S03": ("shared/cdb-s03", "test_cdb_s03", "complete"),
     "CDB-S04": ("shared/cdb-s04", "test_cdb_s04", "complete"),
+    "CDB-S05": ("shared/cdb-s05", "test_cdb_s05", "complete"),
 }
 
 

@@ -1,0 +1,153 @@
+{
+  "platform": "linux",
+  "descriptor_version": "1",
+  "semantics": {
+    "task_id": "cua.shared.cdb-s05.mail-to-sheet-restock",
+    "task_version": "1.0.0",
+    "brief": "brief.md",
+    "brief_sha256": "5fc90e6bf87bada903a49c1460a7f3b268026ef45b3717fbadb298de9a7db6e5",
+    "manifest": "task.cuabench.json",
+    "variant": "fixture.ashgrove",
+    "workspace_layout": {
+      "mail": "mail/messages.json",
+      "workbook": "orders/restock.ods",
+      "facts": "cdb-s05.workspace.json"
+    },
+    "reset": {
+      "setup": [
+        "${python}",
+        "reset/setup.py",
+        "--workspace",
+        "${workspace}"
+      ],
+      "verify": [
+        "${python}",
+        "reset/verify.py",
+        "--workspace",
+        "${workspace}"
+      ]
+    },
+    "evaluate": [
+      "${python}",
+      "evaluator/evaluate.py",
+      "--workspace",
+      "${workspace}",
+      "--artifacts",
+      "${artifacts}",
+      "--result",
+      "${result}",
+      "--agent-exit-code",
+      "${agent_exit_code}"
+    ],
+    "required_apps": [
+      "Kestrel Mail",
+      "LibreOffice Calc"
+    ],
+    "note": "This block is byte-equivalent across platforms; only installation and launch details may vary."
+  },
+  "notes": [
+    "Commands run with cwd set to the bundle unless an app declares cwd.",
+    "Install Electron and LibreOffice before the network-denied trial; run apps in an interactive desktop session."
+  ],
+  "prerequisites": [
+    {
+      "id": "python",
+      "check": [
+        "python3",
+        "--version"
+      ],
+      "min_version": "3.11"
+    },
+    {
+      "id": "node",
+      "check": [
+        "node",
+        "--version"
+      ],
+      "min_version": "22"
+    },
+    {
+      "id": "electron",
+      "check": [
+        "npm",
+        "ls",
+        "electron"
+      ],
+      "cwd": "${bundle}/apps/kestrel-mail",
+      "install": [
+        "npm",
+        "ci"
+      ]
+    },
+    {
+      "id": "libreoffice",
+      "check": [
+        "libreoffice",
+        "--version"
+      ],
+      "min_version": "25"
+    }
+  ],
+  "workspace_root": "${HOME}/cdb-s05",
+  "apps": [
+    {
+      "id": "mail",
+      "kind": "electron",
+      "role": "Kestrel Mail",
+      "cwd": "${bundle}/apps/kestrel-mail",
+      "command": [
+        "npx",
+        "electron",
+        ".",
+        "--workspace=${workspace}"
+      ],
+      "unset_env": [
+        "ELECTRON_RUN_AS_NODE"
+      ],
+      "window": {
+        "title": "Kestrel Mail",
+        "bounds": {
+          "x": 20,
+          "y": 30,
+          "width": 900,
+          "height": 720
+        }
+      }
+    },
+    {
+      "id": "calc",
+      "kind": "spreadsheet",
+      "role": "LibreOffice Calc restock sheet",
+      "command": [
+        "libreoffice",
+        "--calc",
+        "--norestore",
+        "--nodefault",
+        "--nolockcheck",
+        "-env:UserInstallation=${workspace_uri}/.runtime/libreoffice",
+        "${workspace}/orders/restock.ods"
+      ],
+      "window": {
+        "title_contains": "restock",
+        "bounds": {
+          "x": 940,
+          "y": 30,
+          "width": 940,
+          "height": 760
+        }
+      }
+    }
+  ],
+  "teardown": {
+    "stop_apps": [
+      "mail",
+      "calc"
+    ],
+    "then": [
+      "${python}",
+      "reset/setup.py",
+      "--workspace",
+      "${workspace}"
+    ]
+  }
+}

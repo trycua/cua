@@ -1,0 +1,21 @@
+{
+  "task": "cua.shared.cdb-s05.mail-to-sheet-restock",
+  "workbook": "orders/restock.ods",
+  "sheet": "Restock",
+  "sheets": ["Restock"],
+  "header": ["Item", "Description", "Qty"],
+  "items": [
+    ["ASH-101", "Oat flour, 25 kg"],
+    ["ASH-102", "Rye berries, 10 kg"],
+    ["ASH-103", "Spelt flakes, 5 kg"],
+    ["ASH-104", "Cane sugar, 20 kg"],
+    ["ASH-105", "Sea salt, 1 kg"]
+  ],
+  "expected_qty": {
+    "ASH-101": 12,
+    "ASH-102": 8,
+    "ASH-103": null,
+    "ASH-104": 20,
+    "ASH-105": 6
+  }
+}

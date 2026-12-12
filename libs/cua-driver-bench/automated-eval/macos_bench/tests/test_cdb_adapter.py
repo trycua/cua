@@ -518,6 +518,35 @@ class WebWiringTest(unittest.TestCase):
         self.assertNotIn("web-common", done.stdout.splitlines())
         self.assertIn("web-01", done.stdout.splitlines())
         self.assertIn("web-02", done.stdout.splitlines())
+        self.assertIn("cdb-s05", done.stdout.splitlines())
+
+    def test_extra_multi_app_task_is_selectable_not_default(self) -> None:
+        tasks = rb.load_tasks(HERE / "probes")
+        pins = json.loads((HERE / "pins.json").read_text())["cdb_pack"]["tree_sha256"]
+        self.assertEqual(rb.EXTRA_MULTI_APP_TASKS, ("CDB-G05",))
+        for tid in rb.EXTRA_MULTI_APP_TASKS:
+            spec = rb.task_spec(tasks[tid])
+            self.assertEqual(spec["category"], "multi_app")
+            self.assertFalse(spec["coding_tools"])
+            self.assertNotIn("browser", spec)
+            self.assertEqual(spec["pack_task"], "shared/cdb-s05")
+            self.assertEqual(
+                pins[spec["pack_task"]],
+                cdb_adapter.tree_sha256(cdb_adapter.REPO_TASKPACK / "tasks" / spec["pack_task"]),
+            )
+            self.assertNotIn(tid, rb.v2.V2_TASKS)
+            self.assertFalse(rb.default_task(tasks, tid))
+            self.assertEqual(rb.v2.validate_tasks({tid: spec}, [tid]), [])
+            for platform in ("macos", "windows", "linux"):
+                descriptor = json.loads(
+                    (
+                        cdb_adapter.REPO_TASKPACK / "tasks" / spec["pack_task"]
+                        / f"platform/launch.{platform}.json"
+                    ).read_text()
+                )  # fmt: skip
+                self.assertEqual(
+                    [app["kind"] for app in descriptor["apps"]], ["electron", "spreadsheet"]
+                )
 
 
 class SideDoorTest(unittest.TestCase):

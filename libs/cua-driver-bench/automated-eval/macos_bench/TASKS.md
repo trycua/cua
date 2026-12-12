@@ -17,6 +17,26 @@ task has a `PROVENANCE.md` in `probes/<ID>/`.
 | IR-03 | `interruptions` | BenchLab `--mode irunsaved` | 360 | 45 |
 | IR-04 | `interruptions` | BenchLab `--mode irconsent` | 360 | 45 |
 
+## CDB-G05: a separately selectable short multi-app task
+
+CDB-G02 and CDB-G03 pair full-coverage Electron apps with LibreOffice Calc or
+GnuCash, but they are long reconciliation workflows and sit at the floor for
+every arm, so they show a partial-coverage fallback is used but not whether it
+works (#7531). CDB-G05 (`multi_app`, 360 seconds, 45 turns, no coding tools)
+keeps the pairing and shortens the work: read one message in Kestrel Mail
+(Electron, every control in the accessibility tree) and type four counts into
+a LibreOffice Calc sheet (cells behind one document node), then save. A decoy
+week and one item on hold keep it from being a blind copy.
+
+It is exposed as `run_bench.EXTRA_MULTI_APP_TASKS`, not added to
+`bench_v2.V2_TASKS`, and has `separate_run: true`, so default selection and the
+registered v2 list stay unchanged; joining v2 requires a dated amendment. Use
+`--tasks CDB-G05`. The X11 and Windows session launchers accept it.
+
+| Task | Pack tree | What the final-state checker reads |
+| --- | --- | --- |
+| CDB-G05 | `shared/cdb-s05` | `orders/restock.ods` logical cells: the four week 47 counts in Qty, ASH-103 blank, item ids, descriptions, rows and sheets unchanged; the mail store byte for byte |
+
 ## Amendment 24.3: separately selectable web tasks
 
 WEB-01 and WEB-02 belong to `web_forms` (Web apps & forms), with 360 seconds,

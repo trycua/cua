@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import NIOConcurrencyHelpers
 
 enum RemoteDesktopCopyError: Error, LocalizedError {
     case noFilesSelected
@@ -179,6 +180,11 @@ public final class SystemSSHClient: Sendable {
         environment["DISPLAY"] = ":0"
         process.environment = environment
 
+        return try Self.runCommand(process, timeout: timeout)
+    }
+
+    /// Capture both streams while the child runs: either pipe can fill before it exits.
+    static func runCommand(_ process: Process, timeout: TimeInterval) throws -> SSHResult {
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
@@ -197,12 +203,20 @@ public final class SystemSSHClient: Sendable {
             }
         }
 
-        process.waitUntilExit()
-
+        let stderrData = NIOLockedValueBox(Data())
+        let stderrReader = DispatchGroup()
+        stderrReader.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            stderrData.withLockedValue { $0 = data }
+            stderrReader.leave()
+        }
         let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        stderrReader.wait()
+
         let output = String(data: stdoutData, encoding: .utf8) ?? ""
-        let errorOutput = String(data: stderrData, encoding: .utf8) ?? ""
+        let errorOutput = stderrData.withLockedValue { String(data: $0, encoding: .utf8) ?? "" }
 
         // Filter out SSH warnings from stderr (known_hosts, etc.)
         let filteredError = errorOutput.components(separatedBy: "\n")

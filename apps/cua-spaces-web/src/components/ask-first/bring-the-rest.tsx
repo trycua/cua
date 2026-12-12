@@ -179,6 +179,7 @@ function WaitForFirstJob({ sinceMs }: { sinceMs: number }) {
  * (`AppsOnThisMac`), next to this one.
  */
 function Shown() {
+  const t = useT();
   const ctx = useContext(BridgeContext);
   const core = ctx?.core ?? null;
   const session = useSession();
@@ -189,7 +190,7 @@ function Shown() {
   const cli = useCliInstall(true);
   const cliName = settings.data?.cli?.name ?? null;
   const cliView = core && (cliMissing(cli.state) || cli.state.installed) ? firstRunCliView(core, { cli: cli.state, cliName }) : null;
-  const view = bringRestView({ os, cli: Boolean(cliView) });
+  const view = bringRestView({ os, cli: Boolean(cliView) }, t);
   const accountUrl = settings.data?.accountUrl ?? "https://app.cua.ai";
   return (
     <>

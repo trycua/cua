@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { ChevronDownIcon, ChevronRightIcon, CookieIcon, DatabaseIcon, EyeOffIcon, FileIcon, FolderIcon, GlobeIcon, KeyRoundIcon, SearchIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CookieIcon,
+  DatabaseIcon,
+  EyeOffIcon,
+  FileIcon,
+  FolderIcon,
+  GlobeIcon,
+  KeyRoundIcon,
+  SearchIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 
 import type { TeleportStore, Tri, VaultAction, VaultRow, VaultView } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { useT } from "@/i18n";
 import { vaultLines, type VaultLine } from "@/lib/keyvault";
 
 export const KIND_ICON = { cookie: CookieIcon, local_storage: DatabaseIcon, password: KeyRoundIcon, file: FileIcon } as const;
@@ -18,6 +30,7 @@ export const KIND_ICON = { cookie: CookieIcon, local_storage: DatabaseIcon, pass
  * keeps the selection; the review sends exactly it.
  */
 export function SavedItems({ view, query, teleport }: { view: VaultView; query: string; teleport: TeleportStore }) {
+  const t = useT();
   const send = (action: VaultAction) => teleport.sendVault(action);
   if (view.namesHidden) {
     return (
@@ -37,20 +50,20 @@ export function SavedItems({ view, query, teleport }: { view: VaultView; query: 
       <div className="flex items-center gap-2 px-4 py-1.5">
         <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <input
-          aria-label="Search saved items"
-          placeholder="Search saved items"
+          aria-label={t("teleport.saved.search")}
+          placeholder={t("teleport.saved.search")}
           value={query}
           onChange={(e) => send({ type: "query", text: e.target.value })}
           className="h-7 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-muted-foreground"
         />
         <span className="text-xs text-muted-foreground tabular-nums" data-saved-summary>
-          {view.selection.count} of {view.shown} selected
+          {t("teleport.saved.selection_summary", { selected: view.selection.count, total: view.shown })}
         </span>
         <button type="button" className="text-xs text-brand hover:underline" onClick={() => send({ type: "select-all" })}>
-          All
+          {t("teleport.saved.select_all")}
         </button>
         <button type="button" className="text-xs text-brand hover:underline" onClick={() => send({ type: "clear" })}>
-          None
+          {t("teleport.saved.select_none")}
         </button>
       </div>
       {view.emptyText ? <p className="px-4 py-3 text-[13px] text-muted-foreground">{view.emptyText}</p> : null}
@@ -68,13 +81,14 @@ export function SavedItems({ view, query, teleport }: { view: VaultView; query: 
 const triChecked = (t: Tri) => t === "on";
 
 function SavedLine({ line, send }: { line: VaultLine; send: (a: VaultAction) => void }) {
+  const t = useT();
   switch (line.type) {
     case "site":
       return (
         <Group
           selected={line.site.selected}
           open={line.site.open}
-          label={`Send ${line.site.site}`}
+          label={t("teleport.saved.send_item", { item: line.site.site })}
           icon={<GlobeIcon className="size-3.5 text-muted-foreground" />}
           title={line.site.site}
           detail={line.site.counts}
@@ -87,10 +101,11 @@ function SavedLine({ line, send }: { line: VaultLine; send: (a: VaultAction) => 
         <Group
           selected={line.files.selected}
           open={line.files.open}
-          label="Send Files"
+          label={t("teleport.saved.send_files")}
           icon={<FolderIcon className="size-3.5 text-muted-foreground" />}
-          title="Files"
-          detail={`${line.files.count} file${line.files.count === 1 ? "" : "s"}`}
+          title={t("teleport.saved.files")}
+          groupKey="Files"
+          detail={t("teleport.saved.file_count", { count: line.files.count })}
           onSelect={() => send({ type: "toggle-group", key: line.files.key })}
           onOpen={() => send({ type: "toggle-open", key: line.files.key })}
         />
@@ -108,6 +123,7 @@ function Group({
   label,
   icon,
   title,
+  groupKey,
   detail,
   onSelect,
   onOpen,
@@ -117,15 +133,23 @@ function Group({
   label: string;
   icon: ReactNode;
   title: string;
+  groupKey?: string;
   detail: string;
   onSelect: () => void;
   onOpen: () => void;
 }) {
+  const t = useT();
   const Chevron = open ? ChevronDownIcon : ChevronRightIcon;
   return (
-    <div className="flex items-center gap-2 px-4 py-2" data-saved-group={title}>
+    <div className="flex items-center gap-2 px-4 py-2" data-saved-group={groupKey ?? title}>
       <Checkbox aria-label={label} checked={triChecked(selected)} indeterminate={selected === "mixed"} onCheckedChange={onSelect} />
-      <button type="button" aria-label={open ? "Collapse" : "Expand"} aria-expanded={open} onClick={onOpen} className="text-muted-foreground">
+      <button
+        type="button"
+        aria-label={open ? t("teleport.saved.collapse") : t("teleport.saved.expand")}
+        aria-expanded={open}
+        onClick={onOpen}
+        className="text-muted-foreground"
+      >
         <Chevron className="size-3.5" />
       </button>
       {icon}
@@ -136,10 +160,11 @@ function Group({
 }
 
 function Item({ row, onToggle }: { row: VaultRow; onToggle: () => void }) {
+  const t = useT();
   const Icon = KIND_ICON[row.kind] ?? FileIcon;
   return (
     <label className="flex cursor-default items-center gap-2 py-2 pr-4 pl-10" data-saved-item={row.id}>
-      <Checkbox aria-label={`Send ${row.title}`} checked={row.selected} onCheckedChange={onToggle} />
+      <Checkbox aria-label={t("teleport.saved.send_item", { item: row.title })} checked={row.selected} onCheckedChange={onToggle} />
       <Icon className="size-3.5 shrink-0 text-muted-foreground" aria-label={row.kindLabel} />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[13px]">{row.title}</span>

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { useBridge, type ComputerResources, type SpaceResources } from "@/bridge";
+import { useT } from "@/i18n";
 import { lowDiskWarning, spacePanel, type DiskFitView, type SpacePanelInput, type SpacePanelView } from "@/lib/resources";
 import { cn } from "@/lib/utils";
 
@@ -33,11 +34,12 @@ export function SpaceResourcesPanel({
   /** Its base image's system ("Ubuntu 24.04"), when known. */
   baseName: string | null;
 }) {
+  const t = useT();
   const { core } = useBridge();
   const input: SpacePanelInput = { space, name, host, computer, spaces, baseName };
   const view = core.tryCall<SpacePanelView>("resources.spacePanel", { input }) ?? spacePanel(input);
   return (
-    <section data-space-resources="" aria-label="Resources" className="mt-6">
+    <section data-space-resources="" aria-label={t("space_detail.resources.section_label")} className="mt-6">
       <div className="grid gap-4 md:grid-cols-3">
         {view.cards.map((c) => (
           <div key={c.label} data-resource-card={c.label} className="rounded-lg bg-muted/60 p-4">
@@ -63,12 +65,13 @@ const SWATCH: Record<string, string> = {
 
 /** "How it fits on this Mac": your own files, this Space, other Spaces, each shared base once, free. */
 function DiskFit({ fit, host, computer }: { fit: DiskFitView; host: ComputerResources; computer: string }) {
+  const t = useT();
   const warning = lowDiskWarning(host, computer.charAt(0).toUpperCase() + computer.slice(1));
   const bar = fit.parts.filter((p) => p.kind !== "free");
   return (
     <div data-disk-fit="" className="mt-4 rounded-lg bg-muted/60 p-4">
       <div className="flex items-baseline justify-between gap-3">
-        <h3 className="text-[13px] font-semibold">How it fits on {computer}</h3>
+        <h3 className="text-[13px] font-semibold">{t("space_detail.resources.how_it_fits", { computer })}</h3>
         <span className="text-xs text-muted-foreground tabular-nums">{fit.total}</span>
       </div>
       <div

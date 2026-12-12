@@ -14,6 +14,7 @@ import { parseInline } from "@/lib/markdown";
 import { mentionSegments } from "@/lib/mentions";
 import { abilityOfAction } from "@/lib/agent-home/prompt";
 import { askText } from "@/lib/agent-home/requests";
+import { currentLocale, PSEUDO_LOCALE, t as tr, useT } from "@/i18n";
 import { cn, isMacPlatform } from "@/lib/utils";
 
 import { AgentTile, MemberAvatar } from "./avatar";
@@ -83,6 +84,7 @@ export function ThreadView({
   empty: ReactNode;
   className?: string;
 }) {
+  const t = useT();
   const ref = useRef<HTMLDivElement | null>(null);
   const atEnd = useRef(true);
   const opened = useRef(false);
@@ -137,7 +139,7 @@ export function ThreadView({
       ref={ref}
       data-thread=""
       role="log"
-      aria-label="Thread"
+      aria-label={t("thread.view.log_label")}
       onScroll={(e) => {
         const el = e.currentTarget;
         atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
@@ -217,13 +219,14 @@ export const ThreadItemView = memo(function Item({
   /** Beside each message's time (the DM's Space). */
   label?: ReactNode;
 }) {
+  const t = useT();
   const m = { roster, onOpenAttachment, onRemoveAgent, onReply, label };
   switch (item.type) {
     case "unread":
       return (
         <div data-unread="" className="my-2 flex items-center gap-2 text-[11px] font-medium text-brand-strong">
           <span className="h-px flex-1 bg-brand/40" />
-          New
+          {t("thread.view.unread_new")}
         </div>
       );
     case "system":
@@ -252,7 +255,7 @@ export const ThreadItemView = memo(function Item({
       // How the task is going is told by the chat: the live row, the agent's reply or its failure message. No chip here.
       return (
         <div data-task={item.entry.seq} data-task-state={item.state}>
-          <Message entry={item.entry} {...m} footnote={keysLine(item.entry, roster)} />
+          <Message entry={item.entry} {...m} footnote={keysLine(item.entry, roster, t)} />
         </div>
       );
     case "join_request":
@@ -263,10 +266,10 @@ export const ThreadItemView = memo(function Item({
 });
 
 /** "Runs on Ada's keys" under a task someone else gave an agent that uses the owner's provider keys. */
-function keysLine(entry: ThreadEntry, roster: Roster): string | null {
+function keysLine(entry: ThreadEntry, roster: Roster, t: typeof tr): string | null {
   const k = entry.runsOnKeysOf;
   if (!k) return null;
-  return roster.people.some((p) => p.me && p.id === k.id) ? "Runs on your keys" : `Runs on ${k.name}'s keys`;
+  return roster.people.some((p) => p.me && p.id === k.id) ? t("thread.view.runs_on_your_keys") : t("thread.view.runs_on_owners_keys", { name: k.name });
 }
 
 function Message({
@@ -302,6 +305,7 @@ function Message({
   /** The task this message replies to (its text, for a failed reply's Retry). */
   task?: { text: string; onRetry?: (text: string) => Promise<void> };
 }) {
+  const t = useT();
   const who = roster.author(entry.author);
   // Cua's own entries (the host's cards and notices): the name Cua, one APP tag and the app icon, all from the core.
   const { core } = useBridge();
@@ -332,8 +336,8 @@ function Message({
         replyTo
           ? (e) => {
               if (e.key.toLowerCase() !== "r" || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.nativeEvent.isComposing) return;
-              const t = e.target as HTMLElement;
-              if (t.closest("input, textarea, [contenteditable=true]")) return;
+              const target = e.target as HTMLElement;
+              if (target.closest("input, textarea, [contenteditable=true]")) return;
               e.preventDefault();
               onReply!(replyTo, entry.seq);
             }
@@ -344,8 +348,8 @@ function Message({
         <button
           type="button"
           data-reply={replyTo}
-          aria-label={`Reply to ${who.label}`}
-          title={`Reply to ${who.label} (R, or ${isMacPlatform() ? "⌘⇧A" : "Ctrl+Shift+A"} for the latest)`}
+          aria-label={t("thread.view.reply_to", { name: who.label })}
+          title={t("thread.view.reply_shortcut_title", { name: who.label, shortcut: isMacPlatform() ? "⌘⇧A" : "Ctrl+Shift+A" })}
           onClick={() => onReply!(replyTo, entry.seq)}
           className="absolute top-1 right-0 inline-flex size-7 cursor-default items-center justify-center rounded-lg bg-background text-muted-foreground opacity-0 shadow-sm outline-none ring-1 ring-border transition-opacity group-focus-within/msg:opacity-100 group-hover/msg:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring/60 max-md:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:size-9"
         >
@@ -461,6 +465,7 @@ export function ThreadText({ text, handles }: { text: string; handles: ReadonlyS
 }
 
 function AttachmentTile({ a, onOpen }: { a: ThreadAttachment; onOpen: () => void }) {
+  const t = useT();
   const image = a.mime?.startsWith("image/") ?? false;
   const Icon = image ? ImageIcon : FileTextIcon;
   return (
@@ -474,10 +479,27 @@ function AttachmentTile({ a, onOpen }: { a: ThreadAttachment; onOpen: () => void
       <Icon className="size-4 shrink-0 text-muted-foreground" />
       <span className="min-w-0">
         <span className="block max-w-48 truncate text-[12.5px] font-medium">{a.name}</span>
-        <span className="block text-[11px] text-muted-foreground">{a.size != null ? bytes(a.size) : image ? "Image" : fileKind(a)}</span>
+        <span className="block text-[11px] text-muted-foreground">
+          {a.size != null ? bytes(a.size) : image ? t("thread.view.attachment_image") : fileKind(a, t)}
+        </span>
       </span>
     </button>
   );
+}
+
+function approvalStateLabel(state: string, t: typeof tr): string {
+  switch (state) {
+    case "approved":
+      return t("thread.approval.state_approved");
+    case "denied":
+      return t("thread.approval.state_denied");
+    case "expired":
+      return t("thread.approval.state_expired");
+    case "cancelled":
+      return t("thread.approval.state_cancelled");
+    default:
+      return capital(state);
+  }
 }
 
 function Approval({
@@ -495,6 +517,7 @@ function Approval({
   onRemoveAgent?: (handle: string) => Promise<void>;
   label?: ReactNode;
 }) {
+  const t = useT();
   const [busy, setBusy] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { entry, answer } = item;
@@ -533,27 +556,12 @@ function Approval({
       >
         {answer.approve ? <CheckIcon className="size-3.5 shrink-0 text-success" /> : <XIcon className="size-3.5 shrink-0 text-destructive" />}
         <span className="min-w-0 truncate" title={new Date(answer.tsMs).toLocaleString()}>
-          {answer.approve ? card.resultApproved : card.resultDeclined} by {roster.author(answer.by).label}
+          {t("thread.approval.result_by", { result: answer.approve ? card.resultApproved : card.resultDeclined, name: roster.author(answer.by).label })}
         </span>
       </div>
     );
   }
-  // Answered: the card is one muted line.
-  if (card && answer) {
-    return (
-      <div
-        data-approval={entry.seq}
-        data-approval-state={answer.approve ? "approved" : "denied"}
-        data-approval-collapsed=""
-        className="my-1 flex items-center gap-2 py-1 text-xs text-muted-foreground"
-      >
-        {answer.approve ? <CheckIcon className="size-3.5 shrink-0 text-success" /> : <XIcon className="size-3.5 shrink-0 text-destructive" />}
-        <span className="min-w-0 truncate" title={new Date(answer.tsMs).toLocaleString()}>
-          {answer.approve ? card.resultApproved : card.resultDeclined} by {roster.author(answer.by).label}
-        </span>
-      </div>
-    );
-  }
+  const waitingNames = asker && Array.isArray(asker.rights.approve) ? holderNames(asker.rights.approve, asker.identity, roster) : null;
   return (
     <div
       data-approval={entry.seq}
@@ -572,7 +580,7 @@ function Approval({
           closed ? null : (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
               <span aria-hidden className="size-1.5 rounded-full bg-warning" />
-              Needs approval
+              {t("thread.approval.needs_approval")}
             </span>
           )
         }
@@ -594,24 +602,24 @@ function Approval({
           <p data-approval-answer="" className="flex items-center gap-1.5 text-xs text-muted-foreground">
             {answer.approve ? <CheckIcon className="size-3.5 text-success" /> : <XIcon className="size-3.5 text-destructive" />}
             <span title={new Date(answer.tsMs).toLocaleString()}>
-              {answer.approve ? "Approved" : "Denied"} by {roster.author(answer.by).label}
+              {answer.approve
+                ? t("thread.approval.approved_by", { name: roster.author(answer.by).label })
+                : t("thread.approval.denied_by", { name: roster.author(answer.by).label })}
             </span>
           </p>
         ) : closed ? (
-          <p className="text-xs text-muted-foreground">{capital(entry.approval?.state ?? "")}</p>
+          <p className="text-xs text-muted-foreground">{approvalStateLabel(entry.approval?.state ?? "", t)}</p>
         ) : !canAnswer && asker ? (
           <p data-approval-waiting="" className="text-xs text-muted-foreground">
-            {Array.isArray(asker.rights.approve) && holderNames(asker.rights.approve, asker.identity, roster)
-              ? `Waiting for ${holderNames(asker.rights.approve, asker.identity, roster)}`
-              : waitingFor(asker.rights.approve)}
+            {waitingNames ? t("thread.approval.waiting_for", { names: waitingNames }) : waitingFor(asker.rights.approve)}
           </p>
         ) : (
           <>
             <Button size="sm" disabled={busy !== null} onClick={() => press(true)}>
-              {ask ? ask.allow : "Approve"}
+              {ask ? ask.allow : t("thread.approval.approve")}
             </Button>
             <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => press(false)}>
-              {card ? card.deny : ask ? "Not now" : "Deny"}
+              {card ? card.deny : ask ? t("thread.approval.not_now") : t("thread.approval.deny")}
             </Button>
             {error ? <span className="text-xs text-destructive">{error}</span> : null}
           </>
@@ -635,6 +643,7 @@ function JoinRequestCard({
   roster: Roster;
   onAnswer: (approval: number, approve: boolean) => Promise<void>;
 }) {
+  const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { entry, answer } = item;
@@ -655,6 +664,15 @@ function JoinRequestCard({
     );
   };
   const name = i?.displayName ?? entry.author.name;
+  const bodyText = i
+    ? i.device
+      ? req.canTask === "owner"
+        ? t("thread.join_request.body_device_owner", { owner: i.owner.name, name: i.displayName, device: i.device.name })
+        : t("thread.join_request.body_device_members", { owner: i.owner.name, name: i.displayName, device: i.device.name })
+      : req.canTask === "owner"
+        ? t("thread.join_request.body_owner", { owner: i.owner.name, name: i.displayName })
+        : t("thread.join_request.body_members", { owner: i.owner.name, name: i.displayName })
+    : entry.text;
   return (
     <div data-join-request={entry.seq} data-join-request-state={state} className="-mx-3 my-1.5 flex gap-3 rounded-lg bg-muted/50 px-3 py-2.5">
       {i ? (
@@ -676,35 +694,33 @@ function JoinRequestCard({
           {state === "open" ? (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
               <span aria-hidden className="size-1.5 rounded-full bg-warning" />
-              Wants to join
+              {t("thread.join_request.wants_to_join")}
             </span>
           ) : null}
         </div>
-        <p className="text-[13px] leading-[1.55]">
-          {i
-            ? `${i.owner.name} connected ${i.displayName}${i.device ? ` from ${i.device.name}` : ""}. It will read this thread and take tasks from ${req.canTask === "owner" ? i.owner.name : "members"}.`
-            : entry.text}
-        </p>
+        <p className="text-[13px] leading-[1.55]">{bodyText}</p>
         <div className="mt-2.5 flex items-center gap-2">
           {answer ? (
             <p data-join-request-answer="" className="flex items-center gap-1.5 text-xs text-muted-foreground">
               {answer.approve ? <CheckIcon className="size-3.5 text-success" /> : <XIcon className="size-3.5 text-destructive" />}
-              {answer.approve ? `${roster.author(answer.by).label} let it join` : `${roster.author(answer.by).label} said no`}
+              {answer.approve
+                ? t("thread.join_request.let_join_by", { name: roster.author(answer.by).label })
+                : t("thread.join_request.denied_by", { name: roster.author(answer.by).label })}
             </p>
           ) : state !== "open" ? (
-            <p className="text-xs text-muted-foreground">{state === "expired" ? "The request was withdrawn" : capital(state)}</p>
+            <p className="text-xs text-muted-foreground">{state === "expired" ? t("thread.join_request.withdrawn") : approvalStateLabel(state, t)}</p>
           ) : canAnswer ? (
             <>
               <Button size="sm" data-join-request-allow="" disabled={busy} onClick={() => press(true)}>
-                Let it join
+                {t("thread.join_request.let_it_join")}
               </Button>
               <Button size="sm" variant="secondary" data-join-request-deny="" disabled={busy} onClick={() => press(false)}>
-                Deny
+                {t("thread.approval.deny")}
               </Button>
               {error ? <span className="text-xs text-destructive">{error}</span> : null}
             </>
           ) : (
-            <p className="text-xs text-muted-foreground">Waiting for the owner or an admin</p>
+            <p className="text-xs text-muted-foreground">{t("thread.rights.waiting_owner_or_admin")}</p>
           )}
         </div>
       </div>
@@ -720,15 +736,17 @@ export function clock(tsMs: number, now = Date.now()): string {
   const today = new Date(now);
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((day(today) - day(d)) / 86_400_000);
-  if (days <= 0) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  if (days === 1) return "Yesterday";
-  if (days < 7) return d.toLocaleDateString([], { weekday: "long" });
-  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  const locale = currentLocale();
+  const fmtLocale = locale === "en" || locale === PSEUDO_LOCALE ? [] : locale;
+  if (days <= 0) return d.toLocaleTimeString(fmtLocale, { hour: "2-digit", minute: "2-digit" });
+  if (days === 1) return tr("thread.view.yesterday");
+  if (days < 7) return d.toLocaleDateString(fmtLocale, { weekday: "long" });
+  return d.toLocaleDateString(fmtLocale, { month: "short", day: "numeric" });
 }
 
-function fileKind(a: ThreadAttachment): string {
+function fileKind(a: ThreadAttachment, t: typeof tr): string {
   const ext = a.name.includes(".") ? a.name.slice(a.name.lastIndexOf(".") + 1).toUpperCase() : "";
-  return ext || "File";
+  return ext || t("thread.view.attachment_file");
 }
 
 function bytes(n: number): string {

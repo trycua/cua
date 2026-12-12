@@ -24,6 +24,7 @@ import { Dialog, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { PromptLine } from "@/components/prompt-line";
 import { toastError } from "@/components/ui/toast";
+import { useT } from "@/i18n";
 import { createCommand, openCommand } from "@/lib/cli-commands";
 import { macosLimitText } from "@/lib/spaces";
 import { cn } from "@/lib/utils";
@@ -32,7 +33,7 @@ import { ConnectCloudDialog } from "./connect-cloud-dialog";
 import { ImageField } from "./image-field";
 import { MenuSelect } from "./menu-select";
 import { RuntimeFixRow } from "./runtime-fix";
-import { PRESETS, presetInfo } from "@/components/network/presets";
+import { presetsList, presetInfo } from "@/components/network/presets";
 import { useNetworkPreview } from "@/components/network/use-network";
 import type { NetworkPreset } from "@/bridge/contracts/network";
 
@@ -83,6 +84,7 @@ export function NewSpaceDialog() {
  * sometimes refused). The file is checked and remembered at once; the
  * create that follows installs from it. */
 function WindowsIsoRow({ image }: { image: string }) {
+  const t = useT();
   const { chooseWindowsIso } = useSpaces();
   const [chosen, setChosen] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -96,9 +98,9 @@ function WindowsIsoRow({ image }: { image: string }) {
   return (
     <div data-windows-iso="" className="mt-3 px-1 text-xs text-muted-foreground">
       <p>
-        {chosen ? `Windows installs from ${chosen}.` : "Cua downloads Windows from Microsoft the first time. Already have the disc image?"}{" "}
+        {chosen ? t("new_space.dialog.windows_iso_chosen", { name: chosen }) : t("new_space.dialog.windows_iso_prompt")}{" "}
         <button type="button" data-windows-iso-choose="" className="text-brand-strong hover:underline" onClick={choose}>
-          {chosen ? "Choose another" : "Choose Windows ISO\u2026"}
+          {chosen ? t("new_space.dialog.windows_iso_choose_another") : t("new_space.dialog.windows_iso_choose")}
         </button>
       </p>
       {problem ? (
@@ -192,8 +194,9 @@ function WizardBody({ view: v }: { view: WizardView }) {
 }
 
 function Steps({ steps }: { steps: WizardView["steps"] }) {
+  const t = useT();
   return (
-    <ol aria-label="Steps" className="flex items-center gap-1 text-xs">
+    <ol aria-label={t("new_space.dialog.steps_label")} className="flex items-center gap-1 text-xs">
       {steps.map((s, i) => (
         <li key={s.label} data-step-state={s.state} aria-current={s.state === "current" ? "step" : undefined} className="flex items-center gap-1">
           {i > 0 ? <ChevronRightIcon className="size-3 text-muted-foreground/50" /> : null}
@@ -255,6 +258,7 @@ function Row({
 /** "Use built-in Lume" beside "Run on"'s error: switches the runtime
  * setting, then This Mac's runtimes are read again. */
 function RuntimeSwitchButton({ change }: { change: RuntimeSwitch }) {
+  const t = useT();
   const { applyRuntimeSwitch } = useNewSpaceWizard();
   const [switching, setSwitching] = useState(false);
   return (
@@ -267,7 +271,7 @@ function RuntimeSwitchButton({ change }: { change: RuntimeSwitch }) {
         onClick={() => {
           setSwitching(true);
           void applyRuntimeSwitch(change)
-            .catch(toastError("Couldn't switch the runtime"))
+            .catch(toastError(t("new_space.dialog.switch_runtime_failed")))
             .finally(() => setSwitching(false));
         }}
       >
@@ -376,6 +380,7 @@ function SystemStep({ v }: { v: WizardView }) {
 const ADD_CLOUD = "add:cloud";
 
 function SystemRow({ field: f, v }: { field: WizardField; v: WizardView }) {
+  const t = useT();
   const { send } = useNewSpaceWizard();
   const connect = useConnectCloud();
   const error = f.error ? <FieldError id={f.id}>{f.error}</FieldError> : null;
@@ -407,7 +412,7 @@ function SystemRow({ field: f, v }: { field: WizardField; v: WizardView }) {
               ) : (
                 error
               )}
-              {error && v.placementPrompt ? <PromptLine id="add-machine" label="Or ask your agent" text={v.placementPrompt} /> : null}
+              {error && v.placementPrompt ? <PromptLine id="add-machine" label={t("new_space.dialog.or_ask_agent")} text={v.placementPrompt} /> : null}
               {error && !v.runtimeSwitch && v.plan.placement === "local" ? <RuntimeFixRow /> : null}
               {v.placementHint ? <Note data-placement-hint="">{v.placementHint}</Note> : null}
             </>
@@ -421,7 +426,7 @@ function SystemRow({ field: f, v }: { field: WizardField; v: WizardView }) {
               ...v.placements.map((o) => ({ value: o.id, label: o.label, detail: o.detail, disabled: !o.enabled, group: o.group })),
               // Only with the Your cloud experiment (the core offers the field); it opens the connect sheet.
               ...(v.fields.some((x) => x.id === "connect-cloud")
-                ? [{ value: ADD_CLOUD, label: "Add your cloud account\u2026", detail: "AWS, Google Cloud, Hetzner and others", group: ADD_CLOUD }]
+                ? [{ value: ADD_CLOUD, label: t("new_space.dialog.add_cloud_label"), detail: t("new_space.dialog.add_cloud_detail"), group: ADD_CLOUD }]
                 : []),
             ]}
             onValueChange={(on) => (on === ADD_CLOUD ? connect.show() : send({ type: "choose-placement", on }))}
@@ -455,16 +460,17 @@ function SystemRow({ field: f, v }: { field: WizardField; v: WizardView }) {
 /** What the new Space may reach; Internet only by default (the host's
  * create takes it as `config.network`). */
 function NetworkRow() {
+  const t = useT();
   const store = useNetworkPreview();
   if (!store) return null;
   return (
-    <Row id="network" label="Network">
+    <Row id="network" label={t("new_space.dialog.network_label")}>
       <MenuSelect
-        aria-label="Network"
+        aria-label={t("new_space.dialog.network_label")}
         dataName="network"
         side="top"
         value={store.wizardPreset}
-        items={PRESETS.map((p) => ({ value: p.id, label: p.title, detail: p.description, group: p.id === "custom" ? "custom" : "preset" }))}
+        items={presetsList(t).map((p) => ({ value: p.id, label: p.title, detail: p.description, group: p.id === "custom" ? "custom" : "preset" }))}
         onValueChange={(p) => store.setWizardPreset(p as NetworkPreset)}
       />
     </Row>
@@ -478,6 +484,7 @@ function NetworkRow() {
  * `commit-resource`); Return or leaving the field uses it, Escape keeps the
  * slider's value. */
 function SliderValue({ id, label, text, edit }: { id: "cpus" | "memory" | "disk"; label: string; text: string; edit: WizardView["resourceEdit"] }) {
+  const t = useT();
   const { send } = useNewSpaceWizard();
   if (edit?.field === id) {
     return (
@@ -514,7 +521,7 @@ function SliderValue({ id, label, text, edit }: { id: "cpus" | "memory" | "disk"
     <button
       type="button"
       data-value-text={id}
-      title={`Type a value for ${label.toLowerCase()}`}
+      title={t("new_space.dialog.type_value_for", { label: label.toLowerCase() })}
       onClick={() => send({ type: "edit-resource", field: id })}
       className="w-16 cursor-text rounded-lg px-1.5 text-right text-[13px] tabular-nums hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
     >
@@ -764,12 +771,13 @@ function SummaryRow({ fact }: { fact: { label: string; value: string } }) {
 }
 
 function SummaryStep({ v }: { v: WizardView }) {
+  const t = useT();
   const { send } = useNewSpaceWizard();
   const plain = v.summary.filter((f) => !SUMMARY_ADVANCED.has(f.label));
   const network = useNetworkPreview();
   const technical = [
     ...v.summary.filter((f) => SUMMARY_ADVANCED.has(f.label)),
-    ...(network ? [{ label: "Network", value: presetInfo(network.wizardPreset).short }] : []),
+    ...(network ? [{ label: t("new_space.dialog.network_label"), value: presetInfo(network.wizardPreset, t).short }] : []),
   ];
   return (
     <>

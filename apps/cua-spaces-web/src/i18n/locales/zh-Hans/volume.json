@@ -1,0 +1,13 @@
+{
+  "volume.page.title": "Volume",
+  "volume.off.title": "Cua Volume 已关闭",
+  "volume.off.body": "此功能目前为实验性功能。可在“设置”的“高级”中开启。",
+  "volume.unavailable.title": "此处不可用",
+  "volume.unavailable.body": "此窗口暂时无法访问 Cua Volume。请从 Cua Spaces 应用中打开。",
+  "volume.space_errors.title": "没有 Cua Volume 的 Spaces",
+  "volume.agents.skills_and_mcp": "{skills} 和 {mcp}",
+  "volume.agents.driver_unsupported": "cua-driver 需要在这台电脑上运行 Cua Spaces 应用。你可以稍后在设置中完成设置。",
+  "volume.storage.copied": "已复制",
+  "volume.driver.unsupported": "设置 cua-driver 需要在这台电脑上运行 Cua Spaces 应用。",
+  "volume.driver.for_agents": "适用于 {agents}。"
+}

@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { UpgradeCard } from "@/components/upgrade-card";
 import { UpsellPrompt } from "@/components/upsell-prompt";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -24,6 +25,7 @@ import { cn } from "@/lib/utils";
  * Sharing is for teams: without one the sheet says so and links to Teams.
  */
 export default function ShareSheet() {
+  const t = useT();
   const { session, sharing } = useShareSheet();
   useFeatureRecorded("share_open", Boolean(session));
   const choices = useTeamChoices(Boolean(session?.input.signedIn && session.input.shareable));
@@ -41,15 +43,15 @@ export default function ShareSheet() {
   const roles = v.roles.map((r) => ({ value: r.id, label: r.label }));
   const send = sharing.send.bind(sharing);
   const shared = new Set(v.rows.map((r) => r.who));
-  const offered = choices.teams.filter((t) => !shared.has(`team:${t.id}`));
+  const offered = choices.teams.filter((team) => !shared.has(`team:${team.id}`));
   const shareWithTeam = async (id: string) => {
     await send({ type: "set-who", who: `team:${id}` });
     await send({ type: "submit" });
   };
   // `team:<id>` rows read as the team's name.
   const label = (who: string) => {
-    const t = who.startsWith("team:") ? choices.all.find((x) => x.id === who.slice(5)) : undefined;
-    return t ? `${teamName(t)} (team)` : who;
+    const team = who.startsWith("team:") ? choices.all.find((x) => x.id === who.slice(5)) : undefined;
+    return team ? t("sharing.sheet.team_row", { team: teamName(team) }) : who;
   };
   return (
     <Dialog open onOpenChange={(open) => !open && sharing.close()}>
@@ -82,7 +84,7 @@ export default function ShareSheet() {
             />
             <span data-share-role={v.role}>
               <Select
-                aria-label="Role"
+                aria-label={t("sharing.sheet.role_label")}
                 className="h-8 min-w-28"
                 value={v.role}
                 options={roles}
@@ -95,9 +97,9 @@ export default function ShareSheet() {
           </form>
           {offered.length > 0 && !closed ? (
             <div className="mt-3 flex flex-wrap items-center gap-2" data-share-teams>
-              {offered.map((t) => (
-                <Button key={t.id} size="sm" variant="secondary" disabled={v.busy} onClick={() => void shareWithTeam(t.id)} data-share-team={t.id}>
-                  Share with {teamName(t)}
+              {offered.map((team) => (
+                <Button key={team.id} size="sm" variant="secondary" disabled={v.busy} onClick={() => void shareWithTeam(team.id)} data-share-team={team.id}>
+                  {t("sharing.sheet.share_with_team", { team: teamName(team) })}
                 </Button>
               ))}
             </div>
@@ -118,14 +120,14 @@ export default function ShareSheet() {
                 <GroupedRow key={row.who} className="gap-2.5 py-2" data-share-row={row.who} data-role={row.role} data-connected={row.connected || undefined}>
                   <span
                     className={cn("size-1.5 shrink-0 rounded-full", row.connected ? "bg-emerald-500" : "bg-muted-foreground/40")}
-                    title={row.connected ? "Connected now" : undefined}
+                    title={row.connected ? t("sharing.sheet.connected_now") : undefined}
                   />
                   <span className="min-w-0 flex-1 truncate text-[13px]">{label(row.who)}</span>
                   {locked ? (
                     <span className="text-xs text-muted-foreground">{roles.find((r) => r.value === row.role)?.label ?? row.role}</span>
                   ) : (
                     <Select
-                      aria-label={`Role for ${row.who}`}
+                      aria-label={t("sharing.sheet.role_for", { who: row.who })}
                       className="min-w-28"
                       value={row.role}
                       options={roles}
@@ -157,7 +159,7 @@ export default function ShareSheet() {
                 addAgent();
               }}
             >
-              Add an agent
+              {t("sharing.sheet.add_agent")}
             </Button>
           ) : null}
           <Button onClick={() => sharing.close()}>{v.doneLabel}</Button>

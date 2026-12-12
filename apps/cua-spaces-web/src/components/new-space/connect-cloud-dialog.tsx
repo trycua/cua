@@ -9,6 +9,7 @@ import { CloudLogo } from "@/components/cloud-logo";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/i18n";
 import { MenuSelect } from "./menu-select";
 
 /** The sheet's own background, not the glass over the page: AWS's dark logo (a white file) blends into it. */
@@ -25,6 +26,7 @@ const SOLID = { backgroundColor: "var(--popover)" } as const;
 const COMPARE_CLOUDS_URL = "https://cua.ai/compare/clouds";
 
 export function ConnectCloudDialog() {
+  const t = useT();
   const connect = useConnectCloud();
   const { openExternal } = useSession();
   const v = connect.view;
@@ -55,12 +57,12 @@ export function ConnectCloudDialog() {
                   onClick={() => void openExternal(COMPARE_CLOUDS_URL).catch(() => {})}
                   className="cursor-default whitespace-nowrap text-muted-foreground underline decoration-foreground/30 underline-offset-2 outline-none hover:text-foreground focus-visible:text-foreground"
                 >
-                  Compare clouds ↗
+                  {t("new_space.connect_cloud.compare_clouds")}
                 </button>
               </p>
 
               {v.stage === "picker" ? (
-                <div className="mt-3.5 divide-y border-y" role="list" aria-label="Clouds">
+                <div className="mt-3.5 divide-y border-y" role="list" aria-label={t("new_space.connect_cloud.clouds_label")}>
                   {v.rows.map((r) => (
                     <button
                       key={r.id}
@@ -220,6 +222,7 @@ function FieldRow({
 
 /** After AWS opened: what to do there, and what to bring back (the account id is the field above). */
 function TrustStep({ trust, openPage }: { trust: NonNullable<CloudSheetView["trust"]>; openPage: (url: string) => void }) {
+  const t = useT();
   return (
     <div className="mt-3 space-y-2" data-cloud-trust="">
       <p className="text-[13px] leading-relaxed text-muted-foreground">{trust.text}</p>
@@ -234,13 +237,14 @@ function TrustStep({ trust, openPage }: { trust: NonNullable<CloudSheetView["tru
           <ExternalLinkIcon className="size-3" />
         </button>
       ) : null}
-      {trust.paste ? <PromptField title="Paste this in AWS CloudShell" copyLabel={trust.copyLabel} prompt={trust.paste} mono /> : null}
+      {trust.paste ? <PromptField title={t("new_space.connect_cloud.paste_aws_cloudshell")} copyLabel={trust.copyLabel} prompt={trust.paste} mono /> : null}
     </div>
   );
 }
 
 /** "Or have your agent do it": the prompt in a read-only field, and Copy. */
 function PromptField({ title, copyLabel, prompt, mono }: { title: string; copyLabel: string; prompt: string; mono?: boolean }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   const copy = () =>
     void navigator.clipboard?.writeText(prompt).then(() => {
@@ -255,7 +259,7 @@ function PromptField({ title, copyLabel, prompt, mono }: { title: string; copyLa
         </label>
         <Button type="button" size="sm" variant="ghost" className="-mr-2" onClick={copy} data-cloud-copy="">
           {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
-          {copied ? "Copied" : copyLabel}
+          {copied ? t("new_space.connect_cloud.copied") : copyLabel}
         </Button>
       </div>
       <textarea

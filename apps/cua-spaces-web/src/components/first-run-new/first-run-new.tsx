@@ -12,6 +12,7 @@
 import { useNavigate } from "@tanstack/react-router";
 import { CheckIcon, ChevronDownIcon, CircleAlertIcon, CopyIcon, LoaderCircleIcon } from "lucide-react";
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Trans } from "react-i18next";
 
 import { folderLabel, isNeedsProof, useMachines, useSession, useSettings, type SignInPhase } from "@/bridge";
 import { BridgeContext } from "@/bridge/BridgeProvider";
@@ -28,6 +29,7 @@ import { AppMarkImage } from "@/components/agents/harness-mark";
 import { agoLabel, PICK_UP_LIMIT, recentThreads, useRecentThreads } from "@/components/ask-first/pick-up";
 import { CuaLogo } from "@/components/cua-logo";
 import { Switch } from "@/components/ui/switch";
+import { useT } from "@/i18n";
 import { permissionsStepView, type PermissionsStepView } from "@/lib/app-permissions";
 import { addImportedTask, hostSpaceId, type AskTask } from "@/lib/ask-first";
 import {
@@ -58,7 +60,6 @@ import {
   signInView,
   stepDots,
   stepOf,
-  WELCOME,
   welcomeUsage,
   type AgentView,
   type NewRunSaved,
@@ -72,7 +73,6 @@ import { cn } from "@/lib/utils";
 
 import { FloatKeys } from "./float-keys";
 import { CARD, GLASS_CHIP, GREY } from "./hero";
-import { thisComputerText } from "@/lib/host-labels";
 import { hostStatusWhenOnline, thisMacSetupSteps } from "@/lib/this-mac-target";
 
 /* ---- The site's pieces ------------------------------------------------------------------ */
@@ -112,20 +112,30 @@ const SUPER_INK_STYLE = {
   WebkitTextFillColor: "transparent",
 } as const;
 
-function SuperTitle({ text }: { text: string }) {
+function SuperTitle({ text, accent }: { text: string; accent?: string }) {
   const word = useRef<HTMLSpanElement>(null);
-  const cut = text.lastIndexOf(" ");
+  let before: string;
+  let tail: string | null;
+  if (accent && text.endsWith(accent) && accent.length < text.length) {
+    before = text.slice(0, text.length - accent.length);
+    tail = accent;
+  } else {
+    const cut = text.lastIndexOf(" ");
+    before = cut >= 0 ? text.slice(0, cut + 1) : text;
+    tail = cut >= 0 ? text.slice(cut + 1) : null;
+  }
   useEffect(() => {
     const el = word.current;
     const host = el?.closest<HTMLElement>("[data-new-first-run]");
-    if (!el || !host || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (!tail || !el || !host || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     return starsWord(el, host);
-  }, []);
+  }, [tail]);
+  if (!tail) return <>{text}</>;
   return (
     <>
-      {text.slice(0, cut + 1)}
+      {before}
       <span ref={word} className="inline-block">
-        <span style={SUPER_INK_STYLE}>{text.slice(cut + 1)}</span>
+        <span style={SUPER_INK_STYLE}>{tail}</span>
       </span>
     </>
   );
@@ -311,8 +321,9 @@ export function useMoreBelow(scroller: RefObject<HTMLElement | null>, screen: st
  * (never one past the sign-in). The left and right arrow keys move between the steps that can be opened.
  */
 export function StepDots({ dots, onGo }: { dots: StepDot[]; onGo: (i: number, viaKey: boolean) => void }) {
+  const t = useT();
   return (
-    <nav aria-label="Setup steps" className="relative z-20 shrink-0 pb-3.5 pl-[60px]" data-new-run-dots="">
+    <nav aria-label={t("onboarding.steps.nav_label")} className="relative z-20 shrink-0 pb-3.5 pl-[60px]" data-new-run-dots="">
       <ol className="flex">
         {dots.map((d, i) => (
           <li key={i}>
@@ -359,12 +370,13 @@ export function WelcomeScreen({
   onUsage?: (on: boolean) => void;
   onUsageLink?: () => void;
 }) {
+  const t = useT();
   return (
     <div data-new-run="welcome">
       <Title>
-        <SuperTitle text={WELCOME.title} />
+        <SuperTitle text={t("onboarding.welcome.title")} accent={t("onboarding.welcome.title_accent")} />
       </Title>
-      <Line>{WELCOME.line}</Line>
+      <Line>{t("onboarding.welcome.line")}</Line>
       {usage ? (
         // Before anything is sent: the hosts hold every usage event until the run leaves this screen.
         <div
@@ -395,7 +407,7 @@ export function WelcomeScreen({
       ) : null}
       <Actions>
         <button type="button" className={WHITE_BUTTON} onClick={onAdd} data-onboarding-primary="">
-          {WELCOME.primary}
+          {t("onboarding.welcome.primary")}
         </button>
       </Actions>
     </div>
@@ -413,11 +425,12 @@ export function SignInScreen({
   onUseCode: () => void;
   onOpen: (url: string) => void;
 }) {
+  const t = useT();
   // The code line waits 12 s: most sign-ins finish in the browser before then.
   const [codeHint, setCodeHint] = useState(false);
   useEffect(() => {
-    const t = setTimeout(() => setCodeHint(true), 12_000);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setCodeHint(true), 12_000);
+    return () => clearTimeout(timer);
   }, []);
   return (
     <div data-new-run="signin" data-state={view.state}>
@@ -428,7 +441,7 @@ export function SignInScreen({
           <span className="font-mono text-[28px] font-semibold tracking-[0.12em] text-white select-text">{view.code.code}</span>
           {view.code.url ? (
             <button type="button" className={cn(LINK, "self-start text-[14px]")} onClick={() => onOpen(view.code!.url!)}>
-              Open the sign-in page
+              {t("onboarding.signin.open_page")}
             </button>
           ) : null}
         </div>
@@ -443,10 +456,13 @@ export function SignInScreen({
           line that shows after a while, not a second button. Once sign-in failed it is a button again. */}
       {view.useCode && view.state === "waiting" && codeHint ? (
         <p className={cn("mt-4 text-[14px]", GREY)} data-new-run-code-hint="">
-          Browser on another device?{" "}
-          <button type="button" className="underline underline-offset-2 hover:text-white" onClick={onUseCode} data-new-run-use-code="">
-            Use a code instead
-          </button>
+          <Trans
+            i18nKey="onboarding.signin.code_hint"
+            ns="onboarding"
+            components={{
+              action: <button type="button" className="underline underline-offset-2 hover:text-white" onClick={onUseCode} data-new-run-use-code="" />,
+            }}
+          />
         </p>
       ) : null}
       <Actions className="flex flex-wrap items-center gap-3">
@@ -480,6 +496,7 @@ export function AgentScreen({
   onInstall: (agent: "claude-code" | "codex") => void;
   busy: boolean;
 }) {
+  const t = useT();
   const later = view.later ? (
     <button type="button" className={cn(LINK, "text-[15px]")} disabled={busy} onClick={onLater} data-new-run-agent-later="">
       {view.later}
@@ -531,7 +548,7 @@ export function AgentScreen({
         // Shown (greyed) while the agents are still being looked for, so it doesn't pop in once they're found.
         <Actions className="flex flex-wrap items-center gap-6">
           <button type="button" className={WHITE_BUTTON} disabled={!view.continueEnabled || busy} onClick={onContinue} data-onboarding-primary="">
-            {busy ? "Setting up…" : "Continue"}
+            {busy ? t("onboarding.agents.setting_up") : t("onboarding.agents.continue")}
           </button>
           {later}
         </Actions>
@@ -573,6 +590,7 @@ export function ChecklistScreen({
   onAction: (key: string, action: NonNullable<ChecklistRowView["action"]>["id"]) => void;
   onContinue: (() => void) | null;
 }) {
+  const t = useT();
   const shown = rows.filter((r) => r.status !== "skipped");
   return (
     <div data-new-run="agent" data-state="connecting">
@@ -618,7 +636,7 @@ export function ChecklistScreen({
       </ul>
       <Actions className="flex flex-wrap items-center gap-6">
         <button type="button" className={WHITE_BUTTON} disabled={!onContinue} onClick={() => onContinue?.()} data-onboarding-primary="">
-          {onContinue ? "Continue" : "Setting up…"}
+          {onContinue ? t("onboarding.agents.continue") : t("onboarding.agents.setting_up")}
         </button>
       </Actions>
     </div>
@@ -636,7 +654,7 @@ export function ChecklistScreen({
 export function PickUpWhereYouLeftOff({
   onContinue,
   agents,
-  place = thisComputerText(),
+  place = placeName(hostOs()),
   className,
 }: {
   onContinue: (task: AskTask) => void;
@@ -644,6 +662,7 @@ export function PickUpWhereYouLeftOff({
   place?: string;
   className?: string;
 }) {
+  const t = useT();
   const threads = useRecentThreads(PICK_UP_LIMIT, agents);
   if (threads && !threads.length) return null;
   return (
@@ -655,7 +674,7 @@ export function PickUpWhereYouLeftOff({
       data-pick-up-loading={threads ? undefined : ""}
     >
       <h2 id="pick-up-heading" className="text-[15px] font-semibold text-white">
-        Pick up where you left off
+        {t("onboarding.pick_up.title")}
       </h2>
       <ul className={cn(CARD, "mt-2.5 max-w-[600px]")}>
         {threads === null
@@ -669,31 +688,33 @@ export function PickUpWhereYouLeftOff({
               </li>
             ))
           : null}
-        {(threads ?? []).map((t) => {
-          const folder = folderLabel(t.cwd);
-          const when = agoLabel(t.lastActiveMs);
+        {(threads ?? []).map((thread) => {
+          const folder = folderLabel(thread.cwd);
+          const when = agoLabel(thread.lastActiveMs);
           return (
-            <li key={`${t.agent}:${t.id}`} className="flex items-center gap-3 px-3 py-2.5" data-pick-up-row={t.agent}>
+            <li key={`${thread.agent}:${thread.id}`} className="flex items-center gap-3 px-3 py-2.5" data-pick-up-row={thread.agent}>
               <span className="flex size-7 shrink-0 items-center justify-center rounded-full shadow-[inset_0_0_0_1px_rgb(255_255_255/0.28)]">
-                <AppMarkImage agent={t.agent} className="size-3.5" />
+                <AppMarkImage agent={thread.agent} className="size-3.5" />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[15px] leading-5 font-medium text-white">{t.title}</span>
-                <span className={cn("block truncate text-[13.5px] leading-[19px] font-medium", GREY)}>{folder ? `${folder}, ${when}` : when}</span>
+                <span className="block truncate text-[15px] leading-5 font-medium text-white">{thread.title}</span>
+                <span className={cn("block truncate text-[13.5px] leading-[19px] font-medium", GREY)}>
+                  {folder ? t("onboarding.pick_up.meta", { folder, when }) : when}
+                </span>
               </span>
               <button
                 type="button"
                 className={cn(GLASS_CHIP, "h-[30px] shrink-0 px-3 text-[13.5px]")}
-                onClick={() => onContinue(addImportedTask(t))}
+                onClick={() => onContinue(addImportedTask(thread))}
                 data-pick-up-continue=""
               >
-                Continue in Cua
+                {t("onboarding.pick_up.continue")}
               </button>
             </li>
           );
         })}
       </ul>
-      <p className={cn("mt-2 text-[13.5px] font-medium", GREY)}>Your chats stay on {place} until you pick one.</p>
+      <p className={cn("mt-2 text-[13.5px] font-medium", GREY)}>{t("onboarding.pick_up.privacy_note", { place })}</p>
     </section>
   );
 }
@@ -715,6 +736,7 @@ export function ReadyScreen({
   onCopied?: () => void;
   place?: string;
 }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   const copy = () => {
     onCopied?.();
@@ -738,7 +760,7 @@ export function ReadyScreen({
         </code>
         <button type="button" className={cn(GLASS_CHIP, "h-[30px] shrink-0 gap-1.5 px-3 text-[13.5px]")} onClick={copy} data-new-run-copy="">
           {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
-          {copied ? "Copied" : view.copy}
+          {copied ? t("onboarding.ready.copied") : view.copy}
         </button>
       </div>
       {/* The person's own recent chats with the agent they picked (CUA-3319), hidden when there are none. */}
@@ -772,6 +794,7 @@ export function PermissionsScreen({
   appName?: string;
   onContinue: () => void;
 }) {
+  const t = useT();
   return (
     <div data-new-run="permissions">
       <Title>{view.title}</Title>
@@ -781,7 +804,7 @@ export function PermissionsScreen({
         variant="hero"
         className="mt-[min(28px,3vh)]"
         footer={view.note}
-        extra={net?.available ? <LocalNetworkRow net={net} appName={appName ?? "Cua Spaces"} /> : null}
+        extra={net?.available ? <LocalNetworkRow net={net} appName={appName ?? t("common.app_name")} /> : null}
       />
       <Actions className="flex items-center gap-x-6">
         <button
@@ -858,6 +881,7 @@ function track(send: () => void): void {
 
 /** The new first run's whole page. */
 export function NewFirstRun() {
+  const t = useT();
   const navigate = useNavigate();
   const ctx = useContext(BridgeContext);
   const adapter = ctx?.adapter ?? null;
@@ -1047,11 +1071,11 @@ export function NewFirstRun() {
         .then((rows) => live && setFound(rows.filter((r) => r.installed).map((r) => r.agent)))
         .catch(() => live && setFound((f) => f ?? []));
     read();
-    const t = setInterval(read, 3_000);
+    const timer = setInterval(read, 3_000);
     window.addEventListener("focus", read);
     return () => {
       live = false;
-      clearInterval(t);
+      clearInterval(timer);
       window.removeEventListener("focus", read);
     };
   }, [s.screen, adapter]);
@@ -1092,12 +1116,12 @@ export function NewFirstRun() {
       for (const step of thisMacSetupSteps(await read())) {
         if (step === "add") {
           if (!(await (store?.addThisComputer(session.data?.identity ?? null) ?? Promise.resolve(false))))
-            throw new Error(store?.thisMachine.get().setupError?.message ?? `${placeName(os)} couldn't be added to your account.`);
+            throw new Error(store?.thisMachine.get().setupError?.message ?? t("onboarding.checklist.this_computer_add_failed", { place: placeName(os) }));
         } else await adapter.call("host.action", { action: step });
       }
       const after = await hostStatusWhenOnline(read, { timeoutMs: 30_000 });
-      if (!hostSpaceId(after)) throw new Error(after?.error ?? "Its desktop isn't shared yet. Try again.");
-      if (after?.online === false) throw new Error(`${placeName(os)} didn't come back online yet. Try again in a moment.`);
+      if (!hostSpaceId(after)) throw new Error(after?.error ?? t("onboarding.checklist.desktop_not_shared"));
+      if (after?.online === false) throw new Error(t("onboarding.checklist.not_back_online", { place: placeName(os) }));
       setRow(key, { status: "done", where: null, line: null });
       void machines.refresh().catch(() => {});
     } catch (e) {
@@ -1134,7 +1158,9 @@ export function NewFirstRun() {
       const r = await adapter.call("agents.signInWait", { id: started.id });
       setRow(
         item.key,
-        r.imported ? { status: "done", where: "Keyvault", line: null } : { status: "failed", where: null, line: r.line ?? "The sign-in didn't finish." },
+        r.imported
+          ? { status: "done", where: "Keyvault", line: null }
+          : { status: "failed", where: null, line: r.line ?? t("onboarding.checklist.sign_in_didnt_finish") },
       );
     } catch (e) {
       setRow(item.key, { status: "failed", where: null, line: message(e) });
@@ -1310,14 +1336,14 @@ export function NewFirstRun() {
       body = (
         <PermissionsScreen
           view={permissionsStepView({
-            appName: perms.data?.appName ?? "Cua Spaces",
+            appName: perms.data?.appName ?? t("common.app_name"),
             allGranted: perms.allGranted,
             off: perms.data?.permissions.filter((p) => !p.granted).map((p) => p.id),
             localNetwork: !net.available ? "none" : net.granted ? "on" : net.denied ? "denied" : "off",
           })}
           perms={perms}
           net={net}
-          appName={perms.data?.appName ?? "Cua Spaces"}
+          appName={perms.data?.appName ?? t("common.app_name")}
           onContinue={() => go(afterPermissions)}
         />
       );
@@ -1347,7 +1373,7 @@ export function NewFirstRun() {
           view={readyView({ os, agent: s.agent, agents: s.connected, computers, canMakeSeparate })}
           agent={s.agent}
           agents={s.connected}
-          place={placeName(os)}
+          place={placeName(os, t)}
           onDone={() => {
             funnel("step_completed", agentWord(s.agent));
             void finish();
@@ -1374,11 +1400,11 @@ export function NewFirstRun() {
       <header className="relative z-30 box-content flex h-9 shrink-0 items-center justify-between pt-[calc(var(--titlebar-height,0px)+12px)] pr-16 pb-2 pl-16">
         <span className="flex items-center gap-1.5" data-new-run-logo="">
           <CuaLogo className="size-5" />
-          <span className="font-display text-[19px] font-medium tracking-[-0.01em] text-white">Cua</span>
+          <span className="font-display text-[19px] font-medium tracking-[-0.01em] text-white">{t("onboarding.header.brand")}</span>
         </span>
         {showSkip ? (
           <button type="button" className={cn(GLASS_CHIP, "h-9 px-4 text-[14px]")} onClick={skip} data-onboarding-later="">
-            Skip for now
+            {t("onboarding.welcome.skip")}
           </button>
         ) : null}
       </header>
@@ -1408,7 +1434,7 @@ export function NewFirstRun() {
               }}
               data-new-run-more-below=""
             >
-              More below
+              {t("onboarding.footer.more_below")}
               <ChevronDownIcon aria-hidden className="size-3.5" />
             </button>
           </div>

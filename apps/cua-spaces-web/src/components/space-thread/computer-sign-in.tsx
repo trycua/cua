@@ -8,6 +8,7 @@ import { useBridge, type ComputerSignInAgent, type ComputerSignInState } from "@
 import { CopyButton } from "@/components/prompt-line";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/i18n";
 
 /** What each agent is called in the sign-in's words. */
 const AGENT_NAME: Record<ComputerSignInAgent, string> = { "claude-code": "Claude Code", "openai-codex": "Codex" };
@@ -38,6 +39,7 @@ export function ComputerSignIn({
   /** The agent is signed in there now (sends the message again). */
   onSignedIn: () => void;
 }) {
+  const t = useT();
   const { data } = useBridge();
   const [s, setS] = useState<ComputerSignInState | null>(null);
   const [busy, setBusy] = useState(false);
@@ -75,8 +77,8 @@ export function ComputerSignIn({
   const going = s?.state === "signing_in";
   useEffect(() => {
     if (!going) return;
-    const t = setInterval(() => void call("status"), SIGN_IN_POLL_MS);
-    return () => clearInterval(t);
+    const timer = setInterval(() => void call("status"), SIGN_IN_POLL_MS);
+    return () => clearInterval(timer);
   }, [going]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Signed in after it was offered: send the message again, once.
@@ -109,47 +111,45 @@ export function ComputerSignIn({
       onClick={onUseKey}
       className="inline-flex cursor-default items-center gap-1 text-xs text-muted-foreground outline-none hover:text-foreground hover:underline focus-visible:underline"
     >
-      <KeyRoundIcon className="size-3" /> or use an API key
+      <KeyRoundIcon className="size-3" /> {t("thread.sign_in.use_api_key")}
     </button>
   );
 
   if (s?.state === "signed_in")
     return (
       <span data-signin-state="signed_in" className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-        <CheckIcon className="size-3.5 text-success" /> {name} is signed in on {computerName}
+        <CheckIcon className="size-3.5 text-success" /> {t("thread.sign_in.signed_in", { name, computer: computerName })}
       </span>
     );
 
   if (s?.state === "signing_in")
     return (
       <div data-signin-state="signing_in" className="basis-full rounded-lg bg-muted/60 px-3 py-2.5 text-[13px]">
-        <p className="font-medium">
-          Sign in to {name} on {computerName}
-        </p>
+        <p className="font-medium">{t("thread.sign_in.title", { name, computer: computerName })}</p>
         {s.url ? (
           <>
             <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-muted-foreground">
               <li>
-                Open the sign-in page on your phone or computer and sign in with {ACCOUNT[agent]}.{" "}
+                {t("thread.sign_in.step_open", { account: ACCOUNT[agent] })}{" "}
                 <button
                   type="button"
                   data-signin-open={s.url}
                   onClick={() => void data?.call("session.openExternal", { url: s.url! }).catch(() => {})}
                   className="inline-flex cursor-default items-center gap-1 text-brand-strong outline-none hover:underline focus-visible:underline"
                 >
-                  Open sign-in page <ExternalLinkIcon className="size-3" />
+                  {t("thread.sign_in.open_page")} <ExternalLinkIcon className="size-3" />
                 </button>
               </li>
               {s.code ? (
                 <li>
-                  Type this code on that page:
+                  {t("thread.sign_in.step_type_code")}
                   <span className="mt-1 flex items-center gap-3" data-signin-code={s.code}>
                     <code className="font-mono text-[20px] font-medium tracking-[0.08em] text-foreground tabular-nums">{s.code}</code>
-                    <CopyButton text={s.code} label="Copy code" />
+                    <CopyButton text={s.code} label={t("thread.sign_in.copy_code")} />
                   </span>
                 </li>
               ) : null}
-              {s.pasteCode ? <li>Copy the code the page shows you and paste it here.</li> : null}
+              {s.pasteCode ? <li>{t("thread.sign_in.step_paste_code")}</li> : null}
             </ol>
             {s.pasteCode ? (
               <form
@@ -161,8 +161,8 @@ export function ComputerSignIn({
               >
                 <Input
                   data-signin-paste=""
-                  aria-label="Code from the sign-in page"
-                  placeholder="Paste the code"
+                  aria-label={t("thread.sign_in.code_input_label")}
+                  placeholder={t("thread.sign_in.code_input_placeholder")}
                   value={code}
                   onChange={(e) => setCode(e.target.value)}
                   autoComplete="off"
@@ -170,18 +170,18 @@ export function ComputerSignIn({
                   className="h-8 max-w-72 font-mono text-xs"
                 />
                 <Button size="sm" type="submit" disabled={!code.trim() || busy}>
-                  {busy ? <Loader2Icon className="animate-spin" /> : null} Finish
+                  {busy ? <Loader2Icon className="animate-spin" /> : null} {t("thread.sign_in.finish")}
                 </Button>
               </form>
             ) : (
               <p className="mt-2 inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                <Loader2Icon className="size-3 animate-spin" /> Waiting for you to finish. The message is sent again once {name} is signed in.
+                <Loader2Icon className="size-3 animate-spin" /> {t("thread.sign_in.waiting", { name })}
               </p>
             )}
           </>
         ) : (
           <p className="mt-1 inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-            <Loader2Icon className="size-3 animate-spin" /> Starting {name}'s sign-in on {computerName}…
+            <Loader2Icon className="size-3 animate-spin" /> {t("thread.sign_in.starting", { name, computer: computerName })}
           </p>
         )}
         <div className="mt-2 flex items-center gap-3">
@@ -191,7 +191,7 @@ export function ComputerSignIn({
             onClick={() => void run(() => call("cancel"))}
             className="cursor-default text-xs text-muted-foreground outline-none hover:text-foreground hover:underline focus-visible:underline"
           >
-            Cancel
+            {t("thread.sign_in.cancel")}
           </button>
           {keyLink}
         </div>
@@ -203,13 +203,12 @@ export function ComputerSignIn({
   return (
     <>
       <Button size="sm" variant="outline" data-signin-start="" data-signin-state={s?.state ?? "loading"} disabled={busy || !s} onClick={start}>
-        {busy ? <Loader2Icon className="animate-spin" /> : <LogInIcon />} {again ? "Sign in again" : "Sign in"} to {name} on {computerName}
+        {busy ? <Loader2Icon className="animate-spin" /> : <LogInIcon />}{" "}
+        {again ? t("thread.sign_in.start_again", { name, computer: computerName }) : t("thread.sign_in.start", { name, computer: computerName })}
       </Button>
       {keyLink}
       {s?.state === "expired" ? (
-        <span className="basis-full text-xs text-muted-foreground">
-          {name}'s sign-in on {computerName} has run out.
-        </span>
+        <span className="basis-full text-xs text-muted-foreground">{t("thread.sign_in.expired", { name, computer: computerName })}</span>
       ) : null}
       {s?.state === "failed" ? (
         <span data-signin-failed="" className="basis-full text-xs text-destructive">

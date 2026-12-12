@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 // Recovery at the shared dispatch seam; no native app launch or user input.
 use cua_driver_core::{
-    launch_guard::REMOTE_DEBUGGING_LAUNCH_REFUSAL,
-    protocol::ToolResult,
+    launch_guard::{CDP_DEBUGGING_PORT_LAUNCH_REFUSAL, REMOTE_DEBUGGING_LAUNCH_REFUSAL},
+    protocol::{Content, ToolResult},
     recovery_hint::{annotate, Seed},
 };
 use serde_json::json;
@@ -39,7 +39,7 @@ fn rejected_debugging_flags_need_structured_guidance_without_automatic_consent()
     let data = result
         .structured_content
         .expect("debugging refusal has no structured code or recovery guidance");
-    assert!(data["code"].as_str().is_some());
+    assert_eq!(data["code"], "invalid_arguments");
     assert!(data["hint"]
         .as_str()
         .is_some_and(|hint| hint.contains("browser_prepare")));
@@ -67,6 +67,7 @@ fn windows_and_linux_running_shape_gets_the_same_read_only_route() {
         &mut result,
     );
     let data = result.structured_content.unwrap();
+    assert!(data["hint"].as_str().unwrap().contains("list_apps"));
     assert_eq!(
         data["next_call"],
         json!({"tool":"list_windows","arguments":{"pid":4242,"session":"probe"}})
@@ -76,7 +77,7 @@ fn windows_and_linux_running_shape_gets_the_same_read_only_route() {
             <= cua_driver_core::recovery_hint::MAX_HINT_CHARS
     );
     assert!(
-        matches!(&result.content[0], cua_driver_core::protocol::Content::Text {text,..} if text.contains("Next: ") && text.contains("list_windows"))
+        matches!(&result.content[0], Content::Text {text,..} if text.contains("Next: ") && text.contains("list_windows"))
     );
 }
 
@@ -126,17 +127,24 @@ fn launch_recovery_keeps_producer_hints_and_is_idempotent() {
 
 #[test]
 fn legacy_debugging_parameter_and_flags_share_guidance_without_replaying_launch() {
-    for message in [REMOTE_DEBUGGING_LAUNCH_REFUSAL,"cdp_debugging_port moved to browser_prepare so DevTools is never enabled on an unproven user profile"] {
-        let mut result=ToolResult::error(message);
+    for message in [
+        REMOTE_DEBUGGING_LAUNCH_REFUSAL,
+        CDP_DEBUGGING_PORT_LAUNCH_REFUSAL,
+    ] {
+        let mut result = ToolResult::error(message);
         annotate("launch_app", &Seed::default(), &mut result);
-        let first=serde_json::to_value(&result).unwrap();
+        let first = serde_json::to_value(&result).unwrap();
         annotate("launch_app", &Seed::default(), &mut result);
-        assert_eq!(serde_json::to_value(&result).unwrap(),first);
-        assert_eq!(result.is_error,Some(true));
-        let data=result.structured_content.unwrap();
-        assert_eq!(data["code"],"invalid_arguments");
-        let hint=data["hint"].as_str().unwrap();
-        assert!(hint.contains("existing_profile") && hint.contains("isolated_new") && hint.contains("approval"));
+        assert_eq!(serde_json::to_value(&result).unwrap(), first);
+        assert_eq!(result.is_error, Some(true));
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["code"], "invalid_arguments");
+        let hint = data["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("existing_profile")
+                && hint.contains("isolated_new")
+                && hint.contains("approval")
+        );
         assert!(hint.chars().count() <= cua_driver_core::recovery_hint::MAX_HINT_CHARS);
         assert!(data.get("next_call").is_none());
     }
@@ -146,4 +154,45 @@ fn legacy_debugging_parameter_and_flags_share_guidance_without_replaying_launch(
     let mut unrelated = ToolResult::error("Failed to launch Example");
     annotate("launch_app", &Seed::default(), &mut unrelated);
     assert!(unrelated.structured_content.is_none());
+}
+
+#[test]
+fn error_launch_without_a_code_keeps_its_payload_and_text() {
+    let mut result = ToolResult::error("Launch failed")
+        .with_structured(json!({"pid":4242,"running":true,"windows":[]}));
+    let before = serde_json::to_value(&result).unwrap();
+    annotate("launch_app", &Seed::default(), &mut result);
+    assert_eq!(serde_json::to_value(&result).unwrap(), before);
+}
+
+#[test]
+fn ready_launch_with_producer_guidance_keeps_its_text() {
+    let mut result = ToolResult::text("Launched Example")
+        .with_structured(json!({"pid":4242,"windows":[{"window_id":7}],"launch_state":{"process_running":true,"window_ready":true},"hint":"Producer guidance","next_call":{"tool":"list_apps","arguments":{}}}));
+    let before = serde_json::to_value(&result).unwrap();
+    annotate("launch_app", &Seed::default(), &mut result);
+    assert_eq!(serde_json::to_value(&result).unwrap(), before);
+}
+
+#[test]
+fn macos_process_state_controls_pending_window_recovery() {
+    for state in [
+        json!({"process_running":false,"window_ready":false}),
+        json!({"process_running":false}),
+        json!({"process_running":true}),
+    ] {
+        let mut result = ToolResult::text("Launch")
+            .with_structured(json!({"pid":4242,"windows":[],"launch_state":state}));
+        annotate("launch_app", &Seed::default(), &mut result);
+        let data = result.structured_content.unwrap();
+        if state["process_running"] == true {
+            assert_eq!(
+                data["next_call"],
+                json!({"tool":"list_windows","arguments":{"pid":4242}})
+            );
+        } else {
+            assert!(data.get("hint").is_none());
+            assert!(data.get("next_call").is_none());
+        }
+    }
 }

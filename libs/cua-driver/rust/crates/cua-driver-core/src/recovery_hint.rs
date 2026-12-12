@@ -1182,7 +1182,7 @@ pub fn recovery_for(
                     arguments.insert("session".into(), json!(session));
                 }
                 return Some(RecoveryHint::new(
-                    "The process is running but no window was ready yet. Call list_windows for its pid; if still empty, wait briefly and read again instead of launching another instance.",
+                    "Process running; no window ready. Call list_windows for its pid. After a few empty reads, check list_apps: the app may have no windows or use another pid. Do not relaunch or select another window automatically.",
                 ).call(Some(NextCall { tool: "list_windows", arguments })));
             }
         }
@@ -1197,9 +1197,11 @@ pub fn recovery_for(
 /// message. Only unmistakable cases: everything else stays as it is.
 fn hint_for_plain_error(tool: &str, message: &str) -> Option<RecoveryHint> {
     if tool == "launch_app"
-        && matches!(message,
+        && matches!(
+            message,
             crate::launch_guard::REMOTE_DEBUGGING_LAUNCH_REFUSAL
-            | "cdp_debugging_port moved to browser_prepare so DevTools is never enabled on an unproven user profile")
+                | crate::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL
+        )
     {
         return Some(RecoveryHint::new(
             "Use browser_prepare: strategy.kind=existing_profile needs the approved browser pid and window_id; a new browser needs profile.mode=isolated_new and allow_launch=true. Obtain the required user approval before either route.",

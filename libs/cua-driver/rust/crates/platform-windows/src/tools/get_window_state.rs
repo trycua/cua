@@ -36,13 +36,14 @@ mod get_window_state_actions_tests {
             depth: 0,
             parent_element_index: None,
             in_web_content: false,
+            native_document: false,
         }
     }
 
     #[test]
     fn element_entry_includes_actions_when_present() {
         let n = node(vec!["invoke".to_owned(), "toggle".to_owned()]);
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert_eq!(entry["actions"], json!(["invoke", "toggle"]));
     }
 
@@ -57,7 +58,7 @@ mod get_window_state_actions_tests {
         blank.element_index = None;
         blank.name = None;
         let nodes = vec![node(vec!["invoke".to_owned()]), text, blank];
-        assert!(build_element_entry(&nodes[1], None).is_none());
+        assert!(build_element_entry(&nodes[1], None, false).is_none());
         let observations = build_observations(&nodes);
         assert_eq!(observations.len(), 1);
         assert_eq!(
@@ -69,26 +70,54 @@ mod get_window_state_actions_tests {
     #[test]
     fn element_entry_omits_actions_when_empty() {
         let n = node(Vec::new());
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert!(entry.get("actions").is_none());
+    }
+
+    #[test]
+    fn native_document_proof_is_only_for_verification() {
+        let mut n = node(vec!["set_value".to_owned(), "text".to_owned()]);
+        n.control_type = "Document".to_owned();
+        n.name = Some("Text editor".to_owned());
+        n.value = Some(String::new());
+        n.native_document = true;
+        let entry = build_element_entry(&n, None, false).unwrap();
+        assert!(entry.get("native_document").is_none());
+        let entry = build_element_entry(&n, None, true).unwrap();
+        assert_eq!(entry["value"], json!(""));
+        assert_eq!(entry["native_document"], json!(true));
+    }
+
+    #[test]
+    fn empty_value_preserves_the_automation_id_label() {
+        let mut n = node(vec!["set_value".to_owned()]);
+        n.control_type = "Edit".to_owned();
+        n.name = None;
+        n.automation_id = Some("search".to_owned());
+        n.value = Some(String::new());
+        let entry = build_element_entry(&n, None, true).unwrap();
+        assert_eq!(entry["label"], json!("search"));
+        assert_eq!(entry["value"], json!(""));
+        n.element_index = None;
+        assert_eq!(build_observations(&[n])[0].label.as_deref(), Some("search"));
     }
 
     #[test]
     fn element_entry_includes_is_password_when_known() {
         let mut n = node(vec!["set_value".to_owned()]);
         n.is_password = Some(true);
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert_eq!(entry["is_password"], json!(true));
 
         n.is_password = Some(false);
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert_eq!(entry["is_password"], json!(false));
     }
 
     #[test]
     fn element_entry_omits_is_password_when_unknown() {
         let n = node(vec!["invoke".to_owned()]);
-        let entry = build_element_entry(&n, None).unwrap();
+        let entry = build_element_entry(&n, None, false).unwrap();
         assert!(entry.get("is_password").is_none());
     }
 
@@ -140,20 +169,25 @@ mod get_window_state_actions_tests {
 
 // ── get_window_state ─────────────────────────────────────────────────────────
 
+// Empty document text is a value, but cannot identify a control.
+fn element_label(n: &crate::uia::UiaNode) -> Option<String> {
+    n.name
+        .as_ref()
+        .or_else(|| n.value.as_ref().filter(|v| !v.trim().is_empty()))
+        .or(n.automation_id.as_ref())
+        .or(n.help_text.as_ref())
+        .cloned()
+}
+
 /// Build a single structured element entry for `get_window_state`.
 /// Returns `None` when the node has no `element_index` (non-actionable rows).
 fn build_element_entry(
     n: &crate::uia::UiaNode,
     snapshot_id: Option<u32>,
+    observation_only: bool,
 ) -> Option<serde_json::Value> {
     let idx = n.element_index?;
-    // `label`: name → value → automation_id → help_text.
-    let label = n
-        .name
-        .clone()
-        .or_else(|| n.value.clone())
-        .or_else(|| n.automation_id.clone())
-        .or_else(|| n.help_text.clone());
+    let label = element_label(n);
     let mut entry = json!({
         "element_index": idx,
         "role": n.control_type,
@@ -168,12 +202,16 @@ fn build_element_entry(
     if let Some(label) = label {
         entry["label"] = json!(label);
     }
+    // Only the internal verify_state read needs provenance.
+    if observation_only && n.native_document {
+        entry["native_document"] = json!(true);
+    }
     // Surface the element's value separately from `label` (which collapses
     // name→value→automation_id→help): a control with both a name AND text
     // (a ValuePattern edit holding typed content) would otherwise hide the
-    // text from a caller reading the structured side. See the macOS
-    // get_window_state builder for the rationale.
-    if let Some(value) = n.value.clone().filter(|v| !v.is_empty()) {
+    // text from a caller reading the structured side. Empty text is real
+    // state once the provider proves a ValuePattern is present, so keep it.
+    if let Some(value) = &n.value {
         entry["value"] = json!(value);
     }
     if let Some(enabled) = n.enabled {
@@ -213,12 +251,7 @@ fn build_observations(
         .filter(|n| n.element_index.is_none())
         .filter_map(|n| {
             let value = n.value.clone().filter(|v| !v.is_empty());
-            let label = n
-                .name
-                .clone()
-                .or_else(|| n.value.clone())
-                .or_else(|| n.automation_id.clone())
-                .or_else(|| n.help_text.clone());
+            let label = element_label(n);
             (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
                 role: n.control_type.clone(),
                 depth: n.depth as u32,
@@ -679,7 +712,7 @@ impl Tool for GetWindowStateTool {
                     let elements: Vec<serde_json::Value> = tr
                         .nodes
                         .iter()
-                        .filter_map(|n| build_element_entry(n, snapshot_id))
+                        .filter_map(|n| build_element_entry(n, snapshot_id, observation_only))
                         .collect();
                     let elements = cua_driver_core::element_query::project_elements_for_query(
                         elements,

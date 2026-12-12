@@ -759,9 +759,15 @@ fn target_is_in_web_area(target: &Value, elements: &[Value]) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|role| {
                 let normalized = role.to_ascii_lowercase().replace(['_', ' '], "");
-                normalized.contains("webarea")
-                    || normalized.contains("document")
-                    || normalized == "embedded"
+                if normalized.contains("webarea") || normalized == "embedded" {
+                    return true;
+                }
+                // `Document` is ambiguous on Windows: browsers use it for a
+                // renderer-owned page, while native editors use the same UIA
+                // control type. A platform may positively prove the native
+                // case; without that proof keep the conservative web reading.
+                normalized.contains("document")
+                    && element.get("native_document").and_then(Value::as_bool) != Some(true)
             })
         {
             return true;
@@ -1035,6 +1041,46 @@ mod tests {
             element_source_trusted: true,
             elements_complete: false,
         }
+    }
+
+    #[test]
+    fn proven_native_document_value_is_verifiable() {
+        let check = |document: Value, expected: &str| {
+            let mut predicate = labelled("Text editor", Some(expected));
+            predicate.element.as_mut().unwrap().selector.role = Some("Document".into());
+            let outcomes = evaluate_predicates(&[predicate], &observed(vec![document]));
+            (outcomes[0].status, outcomes[0].unknown_reason)
+        };
+        let mut document = json!({
+            "element_index": 0,
+            "role": "Document",
+            "label": "Text editor",
+            "value": "",
+            "native_document": true
+        });
+        assert_eq!(
+            check(document.clone(), ""),
+            (VerificationStatus::Satisfied, None)
+        );
+        document["value"] = json!("typed text");
+        assert_eq!(
+            check(document.clone(), ""),
+            (VerificationStatus::Unsatisfied, None)
+        );
+        assert_eq!(
+            check(document.clone(), "typed text"),
+            (VerificationStatus::Satisfied, None)
+        );
+
+        let untrusted = (
+            VerificationStatus::Unknown,
+            Some(UnknownReason::UntrustedSource),
+        );
+        document["in_web_content"] = json!(true);
+        assert_eq!(check(document.clone(), "typed text"), untrusted);
+        document.as_object_mut().unwrap().remove("in_web_content");
+        document.as_object_mut().unwrap().remove("native_document");
+        assert_eq!(check(document, "typed text"), untrusted);
     }
 
     fn labelled(label: &str, value_equals: Option<&str>) -> StatePredicate {

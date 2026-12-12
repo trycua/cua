@@ -442,7 +442,6 @@ static RULES: &[Rule] = &[
             "authorization_suspended",
             "authorization_revoked",
             "bounded_resource_outside_manifest",
-            "foreign_process_termination_denied",
             "unbounded_operation_requires_unrestricted",
             "pending_operator_approval",
         ],
@@ -450,6 +449,16 @@ static RULES: &[Rule] = &[
             RecoveryHint::new(
                 "This session's permission rules, or the user, refused the call. Do not retry it or work \
                  around it. Tell the user what was refused and ask them to allow it if the task needs it.",
+            )
+        },
+    },
+    Rule {
+        codes: &["foreign_process_termination_denied"],
+        build: |_| {
+            RecoveryHint::new(
+                "Standard mode kills only processes this Cua runtime launched. If you launched it, repeat \
+                 its session label on kill_app; otherwise quit it cooperatively (invoke_menu Quit or close \
+                 shortcut) or ask the user. Permission cannot override this.",
             )
         },
     },

@@ -177,7 +177,10 @@ fn cli_call_succeeds_through_test_owned_daemon() {
 fn named_session_survives_across_one_shot_cli_calls() {
     let mut driver = CliDriver::new();
     assert!(driver.available(), "test daemon failed to start");
-    let session = format!("synthetic-cli-lifecycle-{}", std::process::id());
+    let session = format!(
+        "synthetic-cli-lifecycle-with-a-long-label-{}",
+        std::process::id()
+    );
 
     let started = driver.call(
         "start_session",
@@ -211,8 +214,15 @@ fn named_session_survives_across_one_shot_cli_calls() {
     let sessions: serde_json::Value =
         serde_json::from_slice(&sessions.stdout).expect("session list JSON");
     assert_eq!(sessions["count"], 1);
+    let listed_session = sessions["sessions"][0]["session"]
+        .as_str()
+        .expect("listed session label");
+    assert_eq!(listed_session, session);
 
-    let ended = driver.call("end_session", serde_json::json!({"session": session}));
+    let ended = driver.call(
+        "end_session",
+        serde_json::json!({"session": listed_session}),
+    );
     assert!(!ended.is_error(), "end failed: {}", ended.text());
 
     let sessions = Command::new(env!("CARGO_BIN_EXE_cua-driver"))

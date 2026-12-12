@@ -18,6 +18,7 @@
 #![cfg(target_os = "macos")]
 
 use std::fs;
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,15 +50,15 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+
 
 public class JavaAwtCanvasFixture {
     private static final List<String> EVENTS = new ArrayList<>();
-    private static final Map<Integer, Long> LAST_PRESS_NS = new HashMap<>();
+    private static final Map<Integer, Long> LAST_PRESS_MS = new HashMap<>();
     private static volatile String journalUrl;
     private static volatile JFrame frameRef;
     private static volatile Canvas canvasRef;
+    private static boolean armed;
     private static volatile boolean focusStolen = false;
 
     private static synchronized void postState() {
@@ -73,13 +74,12 @@ public class JavaAwtCanvasFixture {
                 ev.append(EVENTS.get(i));
             }
             ev.append(']');
-            String payload = String.format(
-                "{\"ready\":true,\"pid\":%d,\"active\":%s,\"focus_stolen\":%s,"
+            String payload = String.format(java.util.Locale.ROOT,
+                "{\"ready\":true,\"armed\":%s,\"active\":%s,\"focus_stolen\":%s,"
                 + "\"frame\":{\"w\":%d,\"h\":%d},"
                 + "\"canvas\":{\"local_x\":%d,\"local_y\":%d,\"w\":%d,\"h\":%d},"
                 + "\"events\":%s}",
-                ProcessHandle.current().pid(),
-                f.isActive(),
+                armed, f.isActive(),
                 focusStolen,
                 f.getWidth(),
                 f.getHeight(),
@@ -99,22 +99,23 @@ public class JavaAwtCanvasFixture {
             }
             conn.getResponseCode();
             conn.disconnect();
-        } catch (Exception ignored) {
+        } catch (Exception error) {
+            error.printStackTrace();
         }
     }
 
     private static synchronized void recordMouse(String kind, MouseEvent e) {
-        long now = System.nanoTime();
+        long now = e.getWhen();
         String dur = "null";
         if ("PRESSED".equals(kind)) {
-            LAST_PRESS_NS.put(e.getButton(), now);
+            LAST_PRESS_MS.put(e.getButton(), now);
         } else if ("RELEASED".equals(kind)) {
-            Long p = LAST_PRESS_NS.remove(e.getButton());
+            Long p = LAST_PRESS_MS.remove(e.getButton());
             if (p != null) {
-                dur = String.format(java.util.Locale.ROOT, "%.3f", (now - p) / 1_000_000.0);
+                dur = Long.toString(now - p);
             }
         }
-        EVENTS.add(String.format(
+        EVENTS.add(String.format(java.util.Locale.ROOT,
             "{\"kind\":\"%s\",\"x\":%d,\"y\":%d,\"button\":%d,\"click_count\":%d,\"press_to_release_ms\":%s}",
             kind, e.getX(), e.getY(), e.getButton(), e.getClickCount(), dur
         ));
@@ -124,8 +125,7 @@ public class JavaAwtCanvasFixture {
     public static void main(String[] args) throws Exception {
         journalUrl = args[0];
         String title = args[1];
-        CountDownLatch ready = new CountDownLatch(1);
-        SwingUtilities.invokeLater(() -> {
+        SwingUtilities.invokeAndWait(() -> {
             JFrame frame = new JFrame(title);
             frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
             frame.setLayout(new BorderLayout());
@@ -148,14 +148,15 @@ public class JavaAwtCanvasFixture {
             frame.setVisible(true);
             frameRef = frame;
             canvasRef = canvas;
-            ready.countDown();
+            postState();
         });
-        if (!ready.await(10, TimeUnit.SECONDS)) {
-            throw new IllegalStateException("Java AWT frame failed to initialize");
-        }
-        // Attach focus tracking after initial show/background handoff settles.
-        Thread.sleep(600);
-        SwingUtilities.invokeLater(() -> {
+        // Rust confirms a different app is frontmost before arming the listeners.
+        if (System.in.read() < 0) System.exit(1);
+        SwingUtilities.invokeAndWait(() -> {
+            if (frameRef.isActive() || frameRef.isFocused()) {
+                throw new IllegalStateException("AWT fixture still has focus");
+            }
+            armed = true;
             frameRef.addWindowListener(new WindowAdapter() {
                 @Override public void windowActivated(WindowEvent e) { focusStolen = true; postState(); }
             });
@@ -164,7 +165,6 @@ public class JavaAwtCanvasFixture {
             });
             postState();
         });
-        Thread.sleep(120_000);
     }
 }
 "#;
@@ -213,32 +213,13 @@ fn wait_for(mut predicate: impl FnMut() -> bool, message: &str) {
     }
 }
 
-fn activate_background_keeper(driver: &mut McpDriver, java_pid: i64) {
+fn frontmost_pid(driver: &mut McpDriver) -> Option<i64> {
     let apps = driver.call("list_apps", json!({}));
-    let active_pid = apps.structured()["apps"].as_array().and_then(|arr| {
-        arr.iter()
-            .find(|a| a["active"].as_bool() == Some(true))
-            .and_then(|a| a["pid"].as_i64())
-    });
-    if active_pid == Some(java_pid) {
-        let _ = Command::new("osascript")
-            .args(["-e", "tell application id \"com.apple.finder\" to activate"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        wait_for(
-            || {
-                let apps = driver.call("list_apps", json!({}));
-                apps.structured()["apps"].as_array().and_then(|arr| {
-                    arr.iter()
-                        .find(|a| a["active"].as_bool() == Some(true))
-                        .and_then(|a| a["pid"].as_i64())
-                }) != Some(java_pid)
-            },
-            "Java fixture remained frontmost before background test",
-        );
-    }
+    apps.structured()["apps"]
+        .as_array()?
+        .iter()
+        .find(|a| a["active"] == true)?["pid"]
+        .as_i64()
 }
 
 fn launch(label: &str) -> Option<JavaFixture> {
@@ -267,41 +248,43 @@ fn launch(label: &str) -> Option<JavaFixture> {
 
     let journal = FixtureJournal::start();
     let title = format!("Cua Java AWT Fixture [{label}]");
-    let child = spawn_in_job(
+    let mut driver =
+        McpDriver::spawn_macos_daemon_proxy_named(label).expect("connect to macOS daemon");
+    let mut child = spawn_in_job(
         Command::new("java")
             .arg("-cp")
             .arg(temp.path())
             .arg("JavaAwtCanvasFixture")
             .arg(journal.url())
             .arg(&title)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit()),
     )
     .expect("start Java AWT fixture");
 
-    let mut driver =
-        McpDriver::spawn_macos_daemon_proxy_named(label).expect("connect to macOS daemon");
+    let pid = i64::from(child.id());
+    let mut stdin = child.stdin.take().expect("Java fixture stdin");
     driver.reaper().push(child);
-
-    // Wait briefly for window, then background Java before attaching focus listeners.
-    thread::sleep(Duration::from_millis(300));
-    let _ = Command::new("osascript")
-        .args(["-e", "tell application id \"com.apple.finder\" to activate"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
     wait_for(
-        || journal.snapshot()["ready"].as_bool() == Some(true),
+        || journal.snapshot()["ready"] == true,
         "Java AWT fixture never published readiness",
     );
-    let pid = journal.snapshot()["pid"]
-        .as_i64()
-        .filter(|pid| *pid > 0)
-        .expect("fixture journal reports its pid");
-    activate_background_keeper(&mut driver, pid);
+    assert!(Command::new("osascript")
+        .args(["-e", "tell application id \"com.apple.finder\" to activate"])
+        .stdin(Stdio::null())
+        .status()
+        .expect("activate Finder")
+        .success());
+    wait_for(
+        || frontmost_pid(&mut driver).is_some_and(|active| active != pid),
+        "Java fixture remained frontmost before background test",
+    );
+    stdin.write_all(b"1").expect("arm focus listeners");
+    wait_for(
+        || journal.snapshot()["armed"] == true,
+        "Java fixture failed to arm while inactive",
+    );
 
     let (window_id, _) = driver
         .find_window(pid, &title)
@@ -376,137 +359,56 @@ fn java_awt_canvas_background_click_right_click_and_double_click_deliver_without
     let (sx, sy) = canvas_screenshot_point(&mut fixture);
     let cursor_before = pointer(&mut fixture);
 
-    // 1. Background left-click: lands at (210, 140), >=15ms hold (not 1ms Chromium tap), 0 focus steal.
-    let left = fixture.driver.call(
-        "click",
-        json!({
-            "session": fixture.session,
-            "pid": fixture.pid,
-            "window_id": fixture.window_id,
-            "x": sx,
-            "y": sy,
-            "button": "left",
-            "delivery_mode": "background",
-        }),
-    );
-    assert!(
-        !left.is_error(),
-        "background left click failed: {}",
-        left.raw
-    );
-    wait_for(
-        || {
-            let snap = fixture.journal.snapshot();
-            events_of(&snap)
-                .iter()
-                .any(|e| e["kind"] == "CLICKED" && e["button"] == 1 && e["click_count"] == 1)
-        },
-        &format!(
-            "Java AWT left click missing: {}",
-            fixture.journal.snapshot()
-        ),
-    );
-    let snap_after_left = fixture.journal.snapshot();
-    assert_eq!(snap_after_left["focus_stolen"], false, "{snap_after_left}");
-    let left_rel = events_of(&snap_after_left)
-        .iter()
-        .find(|e| e["kind"] == "RELEASED" && e["button"] == 1)
-        .expect("left RELEASED event");
-    assert_eq!(left_rel["x"], TARGET_CANVAS_X as i64);
-    assert_eq!(left_rel["y"], TARGET_CANVAS_Y as i64);
-    let hold_ms = left_rel["press_to_release_ms"]
-        .as_f64()
-        .expect("press_to_release_ms");
-    assert!(
-        hold_ms >= 15.0,
-        "native background click must hold >=15ms (not 1ms Chromium tap), got {hold_ms}ms"
-    );
-
-    // 2. Background right-click: lands at (210, 140) with button=3.
-    let prior_len = events_of(&snap_after_left).len();
-    let right = fixture.driver.call(
-        "right_click",
-        json!({
-            "session": fixture.session,
-            "pid": fixture.pid,
-            "window_id": fixture.window_id,
-            "x": sx,
-            "y": sy,
-            "delivery_mode": "background",
-        }),
-    );
-    assert!(
-        !right.is_error(),
-        "background right click failed: {}",
-        right.raw
-    );
-    wait_for(
-        || {
-            let snap = fixture.journal.snapshot();
-            events_of(&snap)[prior_len.min(events_of(&snap).len())..]
-                .iter()
-                .any(|e| e["kind"] == "CLICKED" && e["button"] == 3)
-        },
-        &format!(
-            "Java AWT right click missing: {}",
-            fixture.journal.snapshot()
-        ),
-    );
-    let snap_after_right = fixture.journal.snapshot();
-    assert_eq!(
-        snap_after_right["focus_stolen"], false,
-        "{snap_after_right}"
-    );
-    let right_rel = events_of(&snap_after_right)[prior_len..]
-        .iter()
-        .find(|e| e["kind"] == "RELEASED" && e["button"] == 3)
-        .expect("right RELEASED event");
-    assert_eq!(right_rel["x"], TARGET_CANVAS_X as i64);
-    assert_eq!(right_rel["y"], TARGET_CANVAS_Y as i64);
-
-    // 3. Background double-click: lands at (210, 140) with click_count=2.
-    let prior_len = events_of(&snap_after_right).len();
-    let dbl = fixture.driver.call(
-        "double_click",
-        json!({
-            "session": fixture.session,
-            "pid": fixture.pid,
-            "window_id": fixture.window_id,
-            "x": sx,
-            "y": sy,
-            "delivery_mode": "background",
-        }),
-    );
-    assert!(
-        !dbl.is_error(),
-        "background double click failed: {}",
-        dbl.raw
-    );
-    wait_for(
-        || {
-            let snap = fixture.journal.snapshot();
-            events_of(&snap)[prior_len.min(events_of(&snap).len())..]
-                .iter()
-                .any(|e| e["kind"] == "CLICKED" && e["button"] == 1 && e["click_count"] == 2)
-        },
-        &format!(
-            "Java AWT double click missing: {}",
-            fixture.journal.snapshot()
-        ),
-    );
-    let snap_after_dbl = fixture.journal.snapshot();
-    assert_eq!(snap_after_dbl["focus_stolen"], false, "{snap_after_dbl}");
-    let dbl_rel = events_of(&snap_after_dbl)[prior_len..]
-        .iter()
-        .find(|e| e["kind"] == "RELEASED" && e["button"] == 1 && e["click_count"] == 2)
-        .expect("double RELEASED event");
-    assert_eq!(dbl_rel["x"], TARGET_CANVAS_X as i64);
-    assert_eq!(dbl_rel["y"], TARGET_CANVAS_Y as i64);
-
-    let cursor_after = pointer(&mut fixture);
-    assert!(
-        (cursor_after.0 - cursor_before.0).abs() <= 1.0
-            && (cursor_after.1 - cursor_before.1).abs() <= 1.0,
-        "hardware cursor moved during background clicks: {cursor_before:?} -> {cursor_after:?}"
-    );
+    let mut prior = 0;
+    for (tool, button, pairs) in [
+        ("click", 1, 1),
+        ("right_click", 3, 1),
+        ("double_click", 1, 2),
+    ] {
+        let result = fixture.driver.call(
+            tool,
+            json!({
+                "session": fixture.session,
+                "pid": fixture.pid,
+                "window_id": fixture.window_id,
+                "x": sx,
+                "y": sy,
+                "delivery_mode": "background",
+            }),
+        );
+        assert!(!result.is_error(), "{tool}: {}", result.raw);
+        let total = prior + pairs * 3;
+        wait_for(
+            || events_of(&fixture.journal.snapshot()).len() >= total,
+            &format!("Java AWT did not receive all {tool} events"),
+        );
+        let snap = fixture.journal.snapshot();
+        assert_eq!(snap["focus_stolen"], false, "{snap}");
+        assert_eq!(snap["active"], false, "{snap}");
+        let events = events_of(&snap);
+        assert_eq!(events.len(), total, "{tool}: {snap}");
+        for (index, event) in events[prior..].iter().enumerate() {
+            assert_eq!(
+                event["kind"],
+                ["PRESSED", "RELEASED", "CLICKED"][index % 3],
+                "{snap}"
+            );
+            assert_eq!(event["button"], button, "{snap}");
+            assert_eq!(event["click_count"], index / 3 + 1, "{snap}");
+            assert_eq!(event["x"], TARGET_CANVAS_X as i64, "{snap}");
+            assert_eq!(event["y"], TARGET_CANVAS_Y as i64, "{snap}");
+            if event["kind"] == "RELEASED" {
+                assert!(
+                    event["press_to_release_ms"].as_i64().expect("hold") >= 15,
+                    "{snap}"
+                );
+            }
+        }
+        assert_eq!(
+            pointer(&mut fixture),
+            cursor_before,
+            "{tool} moved the hardware pointer"
+        );
+        prior = total;
+    }
 }

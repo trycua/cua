@@ -18,6 +18,7 @@ mod cua_compositor_capture;
 mod dynamic_library;
 pub mod ext_screencopy;
 pub mod ext_toplevel;
+mod gamescope_capture;
 pub mod hyprland;
 pub mod hyprland_capture;
 mod hyprland_compatibility;
@@ -55,6 +56,12 @@ pub mod libei;
 pub(crate) mod libpipewire;
 #[cfg(feature = "portal-capture")]
 pub(crate) mod portal_screencast;
+
+/// Whether this process was started under gamescope
+/// (`GAMESCOPE_WAYLAND_DISPLAY` names a socket).
+pub(crate) fn gamescope_session() -> bool {
+    gamescope_capture::session_socket().is_some()
+}
 
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
@@ -1513,6 +1520,14 @@ impl DisplayRoute {
     /// Capture the whole display on this route.
     pub(crate) fn run(self) -> Outcome<Vec<u8>> {
         match self {
+            DisplayRoute::Gamescope => match gamescope_capture::session_socket() {
+                Some(socket) => gamescope_capture::display_route(
+                    &socket,
+                    crate::desktop::desktop(),
+                    crate::capture::x11_root_size,
+                ),
+                None => Outcome::NotApplicable,
+            },
             DisplayRoute::Niri => {
                 if !niri::is_session() {
                     return Outcome::NotApplicable;

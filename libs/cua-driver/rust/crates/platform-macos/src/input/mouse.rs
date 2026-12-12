@@ -764,6 +764,86 @@ fn chromium_click_route_plan(
     steps
 }
 
+/// Native mouse route plan for background left-clicks on toolkits that read
+/// delivered `NSEvent` coordinates (such as Java AWT/Swing) and do not need
+/// Chromium's off-screen `(-1, -1)` activation primer or 1 ms tap hold.
+fn native_mouse_click_route_plan(
+    screen_target: (f64, f64),
+    win_local_target: (f64, f64),
+    count: usize,
+    pacing_ms: (u64, u64, u64),
+) -> Vec<ChromiumClickRouteStep> {
+    let (primer_settle_ms, hold_ms, multi_gap_ms) = pacing_ms;
+    let click_pairs = count.max(1);
+    let mut steps = Vec::with_capacity(1 + click_pairs * 2);
+    steps.push(ChromiumClickRouteStep {
+        kind: ChromiumClickEventKind::Move,
+        event_location: screen_target,
+        skylight_window_location: win_local_target,
+        public_window_location: win_local_target,
+        click_state: 0,
+        phase: 2,
+        button_number: 0,
+        subtype: 0,
+        delay_after_ms: primer_settle_ms,
+    });
+    for pair_index in 1..=click_pairs {
+        let click_state = pair_index as i64;
+        steps.push(ChromiumClickRouteStep {
+            kind: ChromiumClickEventKind::Down,
+            event_location: screen_target,
+            skylight_window_location: win_local_target,
+            public_window_location: win_local_target,
+            click_state,
+            phase: 3,
+            button_number: 0,
+            subtype: 0,
+            delay_after_ms: hold_ms,
+        });
+        steps.push(ChromiumClickRouteStep {
+            kind: ChromiumClickEventKind::Up,
+            event_location: screen_target,
+            skylight_window_location: win_local_target,
+            public_window_location: win_local_target,
+            click_state,
+            phase: 3,
+            button_number: 0,
+            subtype: 0,
+            delay_after_ms: if pair_index < click_pairs {
+                multi_gap_ms
+            } else {
+                0
+            },
+        });
+    }
+    steps
+}
+
+/// Post the route plan for a native background mouse left-click (no off-screen
+/// primer, `subtype=0`, pacing-configured down->up hold).
+#[allow(clippy::too_many_arguments)]
+pub fn click_at_xy_native_mouse(
+    pid: i32,
+    screen_x: f64,
+    screen_y: f64,
+    win_local_x: f64,
+    win_local_y: f64,
+    wid: u32,
+    count: usize,
+    modifiers: &[&str],
+) -> anyhow::Result<()> {
+    let primer_ms = cua_driver_core::input_pacing::mouse_primer_settle().as_millis() as u64;
+    let hold_ms = cua_driver_core::input_pacing::click_gap().as_millis() as u64;
+    let multi_ms = cua_driver_core::input_pacing::multi_click_gap().as_millis() as u64;
+    let route_plan = native_mouse_click_route_plan(
+        (screen_x, screen_y),
+        (win_local_x, win_local_y),
+        count,
+        (primer_ms, hold_ms, multi_ms),
+    );
+    post_background_click_route_plan_if(pid, wid, route_plan, modifiers, &|| true).map(drop)
+}
+
 /// Post the route plan for the Chromium-compatible background left-click
 /// recipe. `CGEvent::new_mouse_event` starts with the screen-space location,
 /// and `CGEventSetWindowLocation` gets the window-local point on both the
@@ -805,15 +885,25 @@ fn click_at_xy_chromium_if(
     modifiers: &[&str],
     still_target: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
+    let route_plan = chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count);
+    post_background_click_route_plan_if(pid, wid, route_plan, modifiers, still_target)
+}
+
+fn post_background_click_route_plan_if(
+    pid: i32,
+    wid: u32,
+    route_plan: Vec<ChromiumClickRouteStep>,
+    modifiers: &[&str],
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
-    let route_plan = chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count);
     let flags = parse_modifier_flags(modifiers);
     let window_id = wid as i64;
 
-    // All 5 events share the same click-group ID so WindowServer / Chromium
+    // All events share the same click-group ID so WindowServer / target views
     // treat the sequence as one gesture (Swift: field 58).
     let click_group_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -830,7 +920,7 @@ fn click_at_xy_chromium_if(
         set(0, step.phase); // kCGMouseEventNumber (gesture phase)
         set(1, step.click_state); // kCGMouseEventClickState
         set(3, step.button_number); // kCGMouseEventButtonNumber (left)
-        set(7, step.subtype); // kCGMouseEventSubtype (NSEventSubtypeTouch)
+        set(7, step.subtype); // kCGMouseEventSubtype
         set(40, pid as i64); // Chromium synthetic-event filter
         if window_id != 0 {
             set(51, window_id); // windowNumber (NSEvent bridge equivalent)
@@ -1591,7 +1681,7 @@ pub enum DragButton {
 /// only when the SPI is absent. Window-local stamping mirrors
 /// `right_click_at_xy_with_window_local`.
 pub fn middle_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow::Result<()> {
-    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Center)
+    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Center, 3)
 }
 
 pub fn middle_click_at_xy_with_window_local(
@@ -1611,12 +1701,13 @@ pub fn middle_click_at_xy_with_window_local(
         Some(wid),
         modifiers,
         CGMouseButton::Center,
+        3,
     )
 }
 
 /// Right-click at `(x, y)` with optional modifier keys (no window routing).
 pub fn right_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow::Result<()> {
-    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Right)
+    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Right, 3)
 }
 
 /// Like `right_click_at_xy` but stamps `CGEventSetWindowLocation` with the
@@ -1633,6 +1724,7 @@ pub fn right_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow
 /// once, through SkyLight (the public API only when the SPI is absent). Posting
 /// the same event through both transports delivered it to an AppKit view twice,
 /// so one right click arrived as down, down, up, up (#4679).
+#[allow(clippy::too_many_arguments)]
 pub fn right_click_at_xy_with_window_local(
     pid: i32,
     x: f64,
@@ -1641,6 +1733,7 @@ pub fn right_click_at_xy_with_window_local(
     wy: f64,
     wid: u32,
     modifiers: &[&str],
+    java_awt: bool,
 ) -> anyhow::Result<()> {
     right_click_at_xy_inner(
         pid,
@@ -1650,9 +1743,11 @@ pub fn right_click_at_xy_with_window_local(
         Some(wid),
         modifiers,
         CGMouseButton::Right,
+        if java_awt { 0 } else { 3 },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn right_click_at_xy_inner(
     pid: i32,
     x: f64,
@@ -1661,6 +1756,7 @@ fn right_click_at_xy_inner(
     wid: Option<u32>,
     modifiers: &[&str],
     button: CGMouseButton,
+    subtype: i64,
 ) -> anyhow::Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1680,18 +1776,6 @@ fn right_click_at_xy_inner(
             .unwrap_or_default()
             .subsec_nanos() as i64
     });
-
-    // AWT hit-tests the delivered NSEvent. Match the native mouse subtype
-    // and coordinate space of a working right drag (#8825) without moving.
-    let java_right = matches!(button, CGMouseButton::Right)
-        && wid.is_some()
-        && super::pointer_toolkit::is_java_awt(pid);
-    let subtype = if java_right { 0 } else { 3 };
-    let window_local = if java_right && !window_location_is_window_local() {
-        Some((x, y))
-    } else {
-        window_local
-    };
 
     post_mouse_moved_primer(
         pid,
@@ -1816,7 +1900,7 @@ fn post_mouse_event_with_mode(
         };
         set(1, click_state); // kCGMouseEventClickState
         set(3, button_number); // kCGMouseEventButtonNumber (0=left, 1=right, 2=middle)
-        set(7, subtype); // kCGMouseEventSubtype (normal mouse or touch)
+        set(7, subtype); // kCGMouseEventSubtype (touch for clicks, normal for drags)
         set(51, window_id); // windowNumber
         set(58, cgid); // click-group ID (gesture coalescing)
         set(91, window_id); // kCGMouseEventWindowUnderMousePointer
@@ -2476,9 +2560,69 @@ mod tests {
     }
 
     #[test]
+    fn native_mouse_route_skips_offscreen_primer_and_uses_normal_mouse_hold() {
+        let plan = native_mouse_click_route_plan((564.0, 504.0), (394.0, 310.0), 2, (12, 28, 80));
+        assert_eq!(
+            plan.len(),
+            5,
+            "move + two down/up pairs without (-1,-1) primer"
+        );
+        assert!(plan
+            .iter()
+            .all(|step| step.event_location == (564.0, 504.0)));
+        assert!(plan
+            .iter()
+            .all(|step| step.skylight_window_location == (394.0, 310.0)));
+        assert!(plan
+            .iter()
+            .all(|step| step.public_window_location == (394.0, 310.0)));
+        assert!(plan.iter().all(|step| step.subtype == 0));
+        assert_eq!(plan[0].kind, ChromiumClickEventKind::Move);
+        assert_eq!(plan[0].delay_after_ms, 12);
+        assert_eq!(plan[1].kind, ChromiumClickEventKind::Down);
+        assert_eq!(plan[1].click_state, 1);
+        assert_eq!(plan[1].delay_after_ms, 28);
+        assert_eq!(plan[2].kind, ChromiumClickEventKind::Up);
+        assert_eq!(plan[2].delay_after_ms, 80);
+        assert_eq!(plan[3].kind, ChromiumClickEventKind::Down);
+        assert_eq!(plan[3].click_state, 2);
+        assert_eq!(plan[3].delay_after_ms, 28);
+        assert_eq!(plan[4].kind, ChromiumClickEventKind::Up);
+        assert_eq!(plan[4].delay_after_ms, 0);
+    }
+
+    #[test]
+    fn native_mouse_background_click_posts_once_with_window_routing() {
+        let capture = Capture::start(true);
+        click_at_xy_native_mouse(1, 100.0, 100.0, 10.0, 10.0, 7, 1, &["shift"]).unwrap();
+        assert_eq!(
+            capture.posted(),
+            [
+                Posted::new("MouseMoved", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
+            ]
+        );
+        assert_eq!(capture.locations(), [(100.0, 100.0); 3]);
+        assert!(capture.window_routing().iter().all(|r| r[..3] == [7, 7, 7]));
+        assert!(capture
+            .modifiers()
+            .iter()
+            .all(|flags| *flags == CGEventFlags::CGEventFlagShift.bits()));
+
+        drop(capture);
+        let fallback = Capture::start(false);
+        click_at_xy_native_mouse(1, 100.0, 100.0, 10.0, 10.0, 7, 1, &[]).unwrap();
+        assert!(fallback
+            .posted()
+            .iter()
+            .all(|p| p.route == PostRoute::PublicPid));
+    }
+
+    #[test]
     fn background_right_click_posts_one_move_and_one_down_up_pair_through_skylight() {
         let capture = Capture::start(true);
-        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[]).unwrap();
+        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[], false).unwrap();
         assert_eq!(
             capture.posted(),
             [
@@ -2492,7 +2636,7 @@ mod tests {
     #[test]
     fn background_right_click_falls_back_to_the_public_api_once_without_the_spi() {
         let capture = Capture::start(false);
-        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[]).unwrap();
+        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[], false).unwrap();
         assert_eq!(
             capture.posted(),
             [
@@ -2536,8 +2680,17 @@ mod tests {
     #[test]
     fn right_click_modifiers_ride_on_the_single_down_and_up() {
         let capture = Capture::start(true);
-        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &["cmd", "shift"])
-            .unwrap();
+        right_click_at_xy_with_window_local(
+            1,
+            100.0,
+            100.0,
+            10.0,
+            10.0,
+            7,
+            &["cmd", "shift"],
+            false,
+        )
+        .unwrap();
         let posted = capture.posted();
         let modifiers = capture.modifiers();
         let names: Vec<_> = posted.iter().map(|p| p.event.as_str()).collect();

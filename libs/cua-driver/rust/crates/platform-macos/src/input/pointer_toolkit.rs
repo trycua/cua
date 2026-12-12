@@ -116,7 +116,7 @@ pub fn classify_image_path(path: &str) -> Option<PointerReadingToolkit> {
 /// (`libawt_lwawt.dylib`), which reads delivered `NSEvent` coordinates and
 /// accepts background mouse events without Chromium's off-screen activation
 /// primer.
-pub fn classify_java_awt_image_path(path: &str) -> bool {
+fn classify_java_awt_image_path(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or(path);
     file.eq_ignore_ascii_case("libawt_lwawt.dylib")
 }
@@ -132,15 +132,22 @@ pub fn detect(_pid: i32) -> Option<PointerReadingToolkit> {
     None
 }
 
-/// Return `true` when `pid` maps Java AWT's macOS native toolkit (`libawt_lwawt.dylib`).
-#[cfg(target_os = "macos")]
-pub fn is_java_awt(pid: i32) -> bool {
-    detect_matching(pid, |path| classify_java_awt_image_path(path).then_some(())).is_some()
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn is_java_awt(_pid: i32) -> bool {
-    false
+/// Keep scanning after AWT so a toolkit that requires refusal or AppKit
+/// activation takes precedence even when both libraries are loaded.
+pub(crate) fn detect_for_click(pid: i32) -> (Option<PointerReadingToolkit>, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let mut java_awt = false;
+        let toolkit = detect_matching(pid, |path| {
+            java_awt |= classify_java_awt_image_path(path);
+            classify_image_path(path)
+        });
+        (toolkit, java_awt)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (detect(pid), false)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -360,7 +367,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn is_java_awt_is_negative_for_a_non_java_process() {
-        assert!(!is_java_awt(std::process::id() as i32));
+        assert!(!detect_for_click(std::process::id() as i32).1);
     }
 
     /// Loads `_tkinter` without creating any window. Skips when the host

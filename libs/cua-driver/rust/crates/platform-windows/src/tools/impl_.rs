@@ -3,6 +3,7 @@
 
 //! Real Windows tool implementations (compiled only on Windows).
 
+use super::gesture_focus::GestureFocus;
 use async_trait::async_trait;
 
 /// Pin the agent-cursor overlay above `hwnd` in the z-order, normalising to
@@ -1143,14 +1144,13 @@ pub(crate) async fn chromium_click_short_circuit(
     // Capture the pre-click foreground so the poller can restore it even if
     // Chromium re-activates itself from a renderer-side handler (same pattern
     // and rationale as the ClickTool Chromium branch).
-    let prev_fg_addr =
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize };
+    let focus = GestureFocus::capture(hwnd, pid);
     let button_owned = button.to_string();
     let send_result = tokio::task::spawn_blocking(move || {
         crate::input::send_click_synthesized(hwnd, sx, sy, count, &button_owned)
     })
     .await;
-    tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+    focus.restore_after_gesture();
     Some(match send_result {
         Ok(Ok(())) => ToolResult::text(format!(
             "✅ Sent {gesture} via SendInput to pid {pid} at screen ({sx},{sy}) (Chromium target)."

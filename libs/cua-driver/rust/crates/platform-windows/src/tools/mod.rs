@@ -23,6 +23,8 @@ mod debug_window_info;
 mod double_click;
 #[cfg(target_os = "windows")]
 mod drag;
+#[cfg(any(target_os = "windows", test))]
+mod gesture_focus;
 #[cfg(target_os = "windows")]
 mod get_accessibility_tree;
 #[cfg(target_os = "windows")]

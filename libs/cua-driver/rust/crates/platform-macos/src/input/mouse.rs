@@ -525,6 +525,7 @@ fn click_at_xy_inner_if(
             window_local,
             wid,
             click_group_id,
+            3,
             post_mode,
         );
         std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
@@ -1680,6 +1681,18 @@ fn right_click_at_xy_inner(
             .subsec_nanos() as i64
     });
 
+    // AWT hit-tests the delivered NSEvent. Match the native mouse subtype
+    // and coordinate space of a working right drag (#8825) without moving.
+    let java_right = matches!(button, CGMouseButton::Right)
+        && wid.is_some()
+        && super::pointer_toolkit::is_java_awt(pid);
+    let subtype = if java_right { 0 } else { 3 };
+    let window_local = if java_right && !window_location_is_window_local() {
+        Some((x, y))
+    } else {
+        window_local
+    };
+
     post_mouse_moved_primer(
         pid,
         &source,
@@ -1687,6 +1700,7 @@ fn right_click_at_xy_inner(
         window_local,
         wid,
         click_group_id,
+        subtype,
         MousePostMode::SkyLightPreferred,
     );
     std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
@@ -1702,7 +1716,7 @@ fn right_click_at_xy_inner(
         click_group_id,
         1,
         button_number,
-        3,
+        subtype,
         MousePostMode::SkyLightPreferred,
     );
     std::thread::sleep(cua_driver_core::input_pacing::click_gap());
@@ -1718,7 +1732,7 @@ fn right_click_at_xy_inner(
         click_group_id,
         1,
         button_number,
-        3,
+        subtype,
         MousePostMode::SkyLightPreferred,
     );
 
@@ -1802,7 +1816,7 @@ fn post_mouse_event_with_mode(
         };
         set(1, click_state); // kCGMouseEventClickState
         set(3, button_number); // kCGMouseEventButtonNumber (0=left, 1=right, 2=middle)
-        set(7, subtype); // kCGMouseEventSubtype (touch for clicks, normal for drags)
+        set(7, subtype); // kCGMouseEventSubtype (normal mouse or touch)
         set(51, window_id); // windowNumber
         set(58, cgid); // click-group ID (gesture coalescing)
         set(91, window_id); // kCGMouseEventWindowUnderMousePointer
@@ -1826,6 +1840,7 @@ fn post_mouse_event_with_mode(
 /// default Rust pixel path had dropped. Click-state 0 / no button (move events
 /// carry no button); window-routing fields still stamped so the move reaches the
 /// right backgrounded window.
+#[allow(clippy::too_many_arguments)]
 fn post_mouse_moved_primer(
     pid: i32,
     source: &CGEventSource,
@@ -1833,6 +1848,7 @@ fn post_mouse_moved_primer(
     window_local: Option<(f64, f64)>,
     wid: Option<u32>,
     click_group_id: Option<i64>,
+    subtype: i64,
     mode: MousePostMode,
 ) {
     if let Ok(mv) = CGEvent::new_mouse_event(
@@ -1841,7 +1857,17 @@ fn post_mouse_moved_primer(
         point,
         CGMouseButton::Left,
     ) {
-        post_mouse_event_with_mode(pid, &mv, window_local, wid, click_group_id, 0, 0, 3, mode);
+        post_mouse_event_with_mode(
+            pid,
+            &mv,
+            window_local,
+            wid,
+            click_group_id,
+            0,
+            0,
+            subtype,
+            mode,
+        );
     }
 }
 
@@ -1907,6 +1933,7 @@ pub fn scroll_wheel_at_xy(
                 .unwrap_or_default()
                 .subsec_nanos() as i64,
         ),
+        3,
         MousePostMode::Both,
     );
     std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());

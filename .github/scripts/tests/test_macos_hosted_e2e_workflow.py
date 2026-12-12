@@ -346,7 +346,7 @@ def test_hosted_macos_runner_is_strict_and_uses_the_canonical_matrix() -> None:
     assert '"${ORIGINAL_KEYCHAINS[@]}"' in runner
     assert "run_bounded 30 codesign" in runner
     assert "--require-stable-signing" in runner
-    assert 'grep -Fq "certificate leaf"' in runner
+    assert runner.count('grep -Eq "certificate (leaf|root)"') == 2
     assert "ScreenCaptureApprovals.plist" in runner
     assert 'SCREEN_CAPTURE_CLIENT="com.trycua.driver.local"' in runner
     assert "kScreenCaptureApprovalLastAlerted" in runner

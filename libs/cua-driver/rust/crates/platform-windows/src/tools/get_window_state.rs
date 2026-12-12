@@ -165,7 +165,7 @@ fn build_element_entry(
     let label = n
         .name
         .clone()
-        .or_else(|| n.value.clone())
+        .or_else(|| n.value.clone().filter(|v| !v.trim().is_empty()))
         .or_else(|| n.automation_id.clone())
         .or_else(|| n.help_text.clone());
     let mut entry = json!({
@@ -182,7 +182,7 @@ fn build_element_entry(
     if let Some(label) = label {
         entry["label"] = json!(label);
     }
-    if let Some(name) = n.name.clone() {
+    if let Some(name) = &n.name {
         entry["name"] = json!(name);
     }
     if n.native_document {
@@ -193,7 +193,7 @@ fn build_element_entry(
     // (a ValuePattern edit holding typed content) would otherwise hide the
     // text from a caller reading the structured side. Empty text is real
     // state once the provider proves a ValuePattern is present, so keep it.
-    if let Some(value) = n.value.clone() {
+    if let Some(value) = &n.value {
         entry["value"] = json!(value);
     }
     if let Some(enabled) = n.enabled {

@@ -95,9 +95,7 @@ pub struct UiaNode {
     /// `element_index` of the nearest actionable ancestor, if any.
     /// Mirrors the markdown's parent-of-this-row.
     pub parent_element_index: Option<usize>,
-    /// True when this node sits below a renderer-owned document. Browser-owned
-    /// consent chrome must never match renderer-controlled descendants. The
-    /// document node itself is classified by its role plus `native_document`.
+    /// Descendants of every UIA Document stay excluded from browser chrome.
     pub in_web_content: bool,
     /// Positive proof that a UIA `Document` control is a native editor
     /// implementation rather than a web document. Absent/false is never proof
@@ -933,11 +931,7 @@ unsafe fn walk_native_level(
     Ok(())
 }
 
-/// Positive proof that a UIA `Document` is backed by a native RichEdit
-/// window class. Browser pages can influence the name, value and role of
-/// accessibility nodes, but not the Win32 window class of the document
-/// control. Unknown classes deliberately do not qualify: an unidentified
-/// document keeps the conservative web-content treatment it had before.
+/// Recognize only known RichEdit classes reported by UIA.
 fn is_proven_native_document(control_type: &str, class_name: Option<&str>) -> bool {
     control_type.eq_ignore_ascii_case("Document")
         && class_name.is_some_and(|class_name| {
@@ -969,10 +963,13 @@ fn emit_cached_node(
 ) -> Emitted {
     let control_type = read_cached_control_type(element);
     let name = read_cached_bstr_name(element);
-    let value = read_cached_bstr_value(element);
     let automation_id = read_cached_bstr(element, UIA_AutomationIdPropertyId);
-    let class_name = read_cached_bstr(element, UIA_ClassNamePropertyId);
-    let native_document = is_proven_native_document(&control_type, class_name.as_deref());
+    let native_document = !in_web_content
+        && is_proven_native_document(
+            &control_type,
+            read_cached_bstr(element, UIA_ClassNamePropertyId).as_deref(),
+        );
+    let value = read_cached_bstr_value(element, native_document);
     let help_text = read_cached_bstr(element, UIA_HelpTextPropertyId);
     let enabled = read_cached_bool(element, UIA_IsEnabledPropertyId);
     let selected = read_cached_selected(element);
@@ -1121,7 +1118,10 @@ fn read_cached_bstr_name(element: &IUIAutomationElement) -> Option<String> {
     }
 }
 
-fn read_cached_bstr_value(element: &IUIAutomationElement) -> Option<String> {
+fn read_cached_bstr_value(element: &IUIAutomationElement, native_document: bool) -> Option<String> {
+    if !native_document {
+        return read_cached_bstr(element, UIA_ValueValuePropertyId);
+    }
     unsafe {
         // Without a ValuePattern an empty BSTR is only UIA's default property
         // value, not document/control content. With the pattern, empty and
@@ -1131,7 +1131,7 @@ fn read_cached_bstr_value(element: &IUIAutomationElement) -> Option<String> {
             return None;
         }
         let variant = element
-            .GetCachedPropertyValue(UIA_ValueValuePropertyId)
+            .GetCachedPropertyValueEx(UIA_ValueValuePropertyId, TRUE.as_bool())
             .ok()?;
         (variant.vt() == VT_BSTR).then(|| variant.Anonymous.Anonymous.Anonymous.bstrVal.to_string())
     }
@@ -1460,6 +1460,7 @@ mod tests {
             depth: 0,
             parent_element_index: None,
             in_web_content: false,
+            native_document: false,
         };
         assert_eq!(
             format_node_line(&toggle),
@@ -1789,6 +1790,7 @@ mod tests {
             depth: 2,
             parent_element_index: None,
             in_web_content: false,
+            native_document: false,
         }
     }
 

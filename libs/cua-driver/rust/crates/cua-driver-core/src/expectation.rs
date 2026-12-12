@@ -353,27 +353,13 @@ impl Tool for VerifyStateTool {
             samples,
             predicates: last_outcomes,
         };
-        let mut text = format!(
+        let mut result = ToolResult::text(format!(
             "verify_state: {} after {} sample(s) in {} ms",
             status_label(status),
             samples,
             elapsed_ms
-        );
-        for outcome in &output.predicates {
-            if outcome.status == VerificationStatus::Unknown {
-                if let Some(reason) = outcome.unknown_reason {
-                    text.push_str(&format!(
-                        "\n- predicate {}: {} — {}",
-                        outcome.index,
-                        snake_reason(reason),
-                        unknown_reason_hint(reason)
-                    ));
-                }
-            }
-        }
-        let mut result = ToolResult::text(text).with_structured(
-            serde_json::to_value(&output).expect("VerifyStateOutput must serialize"),
-        );
+        ))
+        .with_structured(serde_json::to_value(&output).expect("VerifyStateOutput must serialize"));
 
         if input.include_screenshot == Some(true) {
             if let Ok(evidence) = self
@@ -430,38 +416,6 @@ fn status_label(status: VerificationStatus) -> &'static str {
         VerificationStatus::Satisfied => "satisfied",
         VerificationStatus::Unsatisfied => "unsatisfied",
         VerificationStatus::Unknown => "unknown",
-    }
-}
-
-fn snake_reason(reason: UnknownReason) -> &'static str {
-    match reason {
-        UnknownReason::InvalidPredicate => "invalid_predicate",
-        UnknownReason::UnsupportedPredicate => "unsupported_predicate",
-        UnknownReason::UntrustedSource => "untrusted_source",
-        UnknownReason::MultiMatch => "multi_match",
-        UnknownReason::TargetMissing => "target_missing",
-        UnknownReason::ObservationUnavailable => "observation_unavailable",
-        UnknownReason::StabilityUnproven => "stability_unproven",
-    }
-}
-
-fn unknown_reason_hint(reason: UnknownReason) -> &'static str {
-    match reason {
-        UnknownReason::InvalidPredicate => "correct the predicate shape and retry",
-        UnknownReason::UnsupportedPredicate => {
-            "the element does not publish the asserted field; choose a published field"
-        }
-        UnknownReason::UntrustedSource => {
-            "the match is inside web content; use browser/page evidence instead"
-        }
-        UnknownReason::MultiMatch => "narrow the selector to one trusted element",
-        UnknownReason::TargetMissing => "refresh the exact window and confirm the target exists",
-        UnknownReason::ObservationUnavailable => {
-            "re-read the window; the accessibility observation was incomplete"
-        }
-        UnknownReason::StabilityUnproven => {
-            "allow more time or stable samples for the state to settle"
-        }
     }
 }
 
@@ -1179,6 +1133,21 @@ mod tests {
             &observed(vec![document.clone()]),
         );
         assert_eq!(outcomes[0].status, VerificationStatus::Satisfied);
+
+        let mut nested = document.clone();
+        nested["in_web_content"] = json!(true);
+        let outcomes = evaluate_predicates(
+            &[StatePredicate {
+                window: None,
+                element: Some(predicate.clone()),
+            }],
+            &observed(vec![nested]),
+        );
+        assert_eq!(outcomes[0].status, VerificationStatus::Unknown);
+        assert_eq!(
+            outcomes[0].unknown_reason,
+            Some(UnknownReason::UntrustedSource)
+        );
 
         let mut unproven = document;
         unproven.as_object_mut().unwrap().remove("native_document");

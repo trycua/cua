@@ -27,6 +27,12 @@ const CANCELLATION_POLL: Duration = Duration::from_millis(25);
 /// native GTK burst, 25 ms passed `type_text("abc")`, Return, save and
 /// document read-back.
 const TEXT_ACTION_GAP: Duration = Duration::from_millis(25);
+/// A lane's agent seat is advertised only from `CLAIM` until the lane goes
+/// idle, so a target may bind it a moment after selection. While the plugin
+/// reports `bound: false`, select the target again for at most this long;
+/// a target that never binds then refuses `client_not_bound` as before.
+const SEAT_BIND_WAIT: Duration = Duration::from_secs(1);
+const SEAT_BIND_POLL: Duration = Duration::from_millis(25);
 const MAX_PACKET: usize = 2048;
 const MAX_LANES: usize = 2;
 
@@ -712,7 +718,7 @@ impl Client {
         if route == DeliveryRoute::Background {
             attest(self)?;
         }
-        let target = self.bind_target(&action, route)?;
+        let target = self.bind_target_after_seat(&action, route)?;
         if target["ok"] == false {
             return Ok(target);
         }
@@ -816,6 +822,28 @@ impl Client {
             validate_target_route(&target, route)?;
         }
         Ok(target)
+    }
+
+    /// Background selection waits, bounded, for the target to bind the lane's
+    /// newly advertised seat. Each poll is a fresh selection that retires the
+    /// previous unused grant, and no action is sent until it returns; plugins
+    /// that omit `bound` never wait.
+    fn bind_target_after_seat(&self, action: &Action, route: DeliveryRoute) -> Result<Value> {
+        let deadline = operation_deadline(SEAT_BIND_WAIT);
+        loop {
+            let target = self.bind_target(action, route)?;
+            if route != DeliveryRoute::Background
+                || target["ok"] != true
+                || target["bound"] != false
+                || Instant::now() >= deadline
+            {
+                return Ok(target);
+            }
+            self.cancellation.check()?;
+            std::thread::sleep(
+                SEAT_BIND_POLL.min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
     }
 
     fn target_packet_routed(&self, action: &Action, route: DeliveryRoute) -> String {
@@ -1790,6 +1818,107 @@ mod tests {
         assert_eq!(test_attestations(), 3);
         assert!(slot.is_some());
         drop(slot);
+        server.join().unwrap();
+    }
+
+    fn serve_unbound_targets(peer: &socket2::Socket, count: u64) {
+        for sequence in 0..count {
+            assert_eq!(read_packet(peer), "TARGET 1 1 2");
+            peer.send(
+                json!({"ok":true,"target":format!("{sequence:032x}"),"revision":1,
+                    "width":100,"height":100,"bound":false})
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn background_action_waits_for_the_target_to_bind_a_new_seat() {
+        reset_test_attestations();
+        let (client, peer) = production_test_client();
+        let server = std::thread::spawn(move || {
+            // The seat appeared at CLAIM; the target binds it two polls later.
+            serve_unbound_targets(&peer, 2);
+            serve_key_target(&peer, DeliveryRoute::Background, 1, 1);
+            peer.send(br#"{"ok":true,"effect":"unverifiable","route":"synthetic_events"}"#)
+                .unwrap();
+            peer
+        });
+        let mut slot = Some(client);
+        let result = dispatch_production_key(&mut slot, DeliveryRoute::Background).unwrap();
+        assert_eq!(result["ok"], true);
+        let peer = server.join().unwrap();
+        // Exactly one action was sent, after the bind; nothing else follows.
+        let mut rest = [0u8; 16];
+        let count = unsafe {
+            libc::recv(
+                peer.as_raw_fd(),
+                rest.as_mut_ptr().cast(),
+                rest.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        assert_eq!(count, -1);
+    }
+
+    #[test]
+    fn background_action_stops_waiting_for_a_seat_bind_and_reports_the_refusal() {
+        reset_test_attestations();
+        let (client, peer) = production_test_client();
+        let polls = (SEAT_BIND_WAIT.as_millis() / SEAT_BIND_POLL.as_millis()) as u64;
+        let server = std::thread::spawn(move || {
+            let mut targets = 0u64;
+            loop {
+                let packet = read_packet(&peer);
+                if packet != "TARGET 1 1 2" {
+                    assert_eq!(packet, format!("KEY 1 {:032x} 1 30 0", targets - 1));
+                    peer.send(
+                        br#"{"ok":false,"code":"client_not_bound","detail":"client_not_bound"}"#,
+                    )
+                    .unwrap();
+                    return targets;
+                }
+                peer.send(
+                    json!({"ok":true,"target":format!("{targets:032x}"),"revision":1,
+                        "width":100,"height":100,"bound":false})
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap();
+                targets += 1;
+            }
+        });
+        let started = Instant::now();
+        let mut slot = Some(client);
+        let result = dispatch_production_key(&mut slot, DeliveryRoute::Background).unwrap();
+        assert_eq!(result["code"], "client_not_bound");
+        assert!(started.elapsed() >= SEAT_BIND_WAIT);
+        let targets = server.join().unwrap();
+        assert!(targets >= 2 && targets <= polls + 2, "{targets} selections");
+    }
+
+    #[test]
+    fn foreground_selection_never_waits_for_an_agent_seat() {
+        reset_test_attestations();
+        let (client, peer) = production_test_client();
+        let server = std::thread::spawn(move || {
+            assert_eq!(read_packet(&peer), "FOREGROUND_TARGET 1 1 2");
+            peer.send(
+                json!({"ok":true,"route":"primary_foreground","target":format!("{:032x}", 1),
+                    "revision":1,"width":100,"height":100,"bound":false})
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(read_packet(&peer), format!("KEY 1 {:032x} 1 30 0", 1));
+            peer.send(br#"{"ok":true,"effect":"unverifiable","route":"primary_foreground"}"#)
+                .unwrap();
+        });
+        let mut slot = Some(client);
+        let result = dispatch_production_key(&mut slot, DeliveryRoute::Foreground).unwrap();
+        assert_eq!(result["ok"], true);
         server.join().unwrap();
     }
 

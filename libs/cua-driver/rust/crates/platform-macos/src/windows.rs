@@ -924,6 +924,40 @@ pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
     }
 }
 
+unsafe extern "C" {
+    fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
+}
+
+/// Chrome can own the frame while AppKit's Open and Save Panel Service
+/// draws the field and receives its keys. Match the focused frame only.
+pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
+    panel_key_recipient_in(&on_screen_windows_any_layer(), pid, window, |candidate| {
+        if unsafe { responsibility_get_pid_responsible_for_pid(candidate) } != pid {
+            return false;
+        }
+        executable_for_pid(candidate).is_some_and(|path| {
+            path.starts_with("/System/Library/")
+                && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
+        })
+    })
+}
+
+fn panel_key_recipient_in(
+    windows: &[WindowInfo],
+    pid: i32,
+    window: u32,
+    is_panel_for_app: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    let host = windows
+        .iter()
+        .find(|w| w.window_id == window && w.pid == pid)?;
+    let mut matches = windows.iter().filter(|w| {
+        w.pid != pid && w.layer == host.layer && w.bounds == host.bounds && is_panel_for_app(w.pid)
+    });
+    let recipient = matches.next()?.pid;
+    matches.all(|w| w.pid == recipient).then_some(recipient)
+}
+
 /// Select the best window_id for a pid.
 pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
     let mut pid_windows = enumerate_windows(
@@ -1637,5 +1671,36 @@ mod tests {
             WindowOwner::SamePid
         );
         assert_eq!(resolve_window_owner_in(&[], 900, 42), WindowOwner::Unknown);
+    }
+
+    #[test]
+    fn panel_keys_require_a_unique_service_over_the_addressed_frame() {
+        let mut frame = window(20684, 800, "Google Chrome");
+        frame.bounds.x = -1200.;
+        frame.layer = MODAL_PANEL_LAYER;
+        let mut service = frame.clone();
+        service.window_id = 20685;
+        service.pid = 900;
+        let mut windows = vec![window(11, 800, "Google Chrome"), frame, service];
+        let recipient =
+            |rows: &[WindowInfo], id| panel_key_recipient_in(rows, 800, id, |pid| pid == 900);
+        assert_eq!(recipient(&windows, 20684), Some(900));
+        assert_eq!(recipient(&windows, 11), None);
+        assert_eq!(recipient(&windows, 20685), None);
+        assert_eq!(
+            panel_key_recipient_in(&windows, 800, 20684, |_| false),
+            None
+        );
+        windows[2].bounds.x += 1.;
+        assert_eq!(recipient(&windows, 20684), None);
+        windows[2].bounds.x -= 1.;
+        windows[2].layer = 0;
+        assert_eq!(recipient(&windows, 20684), None);
+        windows[2].layer = MODAL_PANEL_LAYER;
+        let mut other = windows[2].clone();
+        other.pid = 901;
+        other.window_id = 20686;
+        windows.push(other);
+        assert_eq!(panel_key_recipient_in(&windows, 800, 20684, |_| true), None);
     }
 }

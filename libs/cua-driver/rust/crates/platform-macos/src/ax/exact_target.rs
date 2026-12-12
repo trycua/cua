@@ -176,7 +176,7 @@ unsafe fn element_in_app_menu_bar(app: AXUIElementRef, element: AXUIElementRef) 
 }
 
 /// The window ids an AX window or sheet answers to: its own CGWindowID and
-/// the top-level window it is attached to. A window is both. A sheet is its
+/// each enclosing sheet up to the top-level window. A sheet is its
 /// own WindowServer window but is modal to its parent, so input addressed to
 /// the parent reaches it, while input addressed to the sheet must not reach
 /// the parent (issue #4392).
@@ -184,16 +184,31 @@ unsafe fn element_in_app_menu_bar(app: AXUIElementRef, element: AXUIElementRef) 
 pub struct AxWindowId {
     pub own: u32,
     pub root: u32,
+    enclosing_sheets: [u32; MAX_SHEET_NESTING],
 }
 
 impl AxWindowId {
     pub fn window(id: u32) -> Self {
-        Self { own: id, root: id }
+        Self {
+            own: id,
+            root: id,
+            enclosing_sheets: [0; MAX_SHEET_NESTING],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sheet(own: u32, root: u32) -> Self {
+        Self {
+            own,
+            ..Self::window(root)
+        }
     }
 
     /// Whether a request addressed to `window_id` covers this window.
     pub fn is(self, window_id: u32) -> bool {
-        self.own == window_id || self.root == window_id
+        self.own == window_id
+            || self.root == window_id
+            || (window_id != 0 && self.enclosing_sheets.contains(&window_id))
     }
 }
 
@@ -444,9 +459,16 @@ fn resolve_owning_window<E>(
     let own = window_id(&start);
     let mut current = start;
     let mut root = None;
-    for _ in 0..=max_nesting {
+    // A Go-to-Folder field belongs to the Open panel between it and the
+    // document window. Keep those ids only if we reach a real AXWindow.
+    let mut enclosing_sheets = [0; MAX_SHEET_NESTING];
+    for depth in 0..=max_nesting.min(MAX_SHEET_NESTING) {
         match role(&current).as_deref() {
-            Some("AXSheet") => {}
+            Some("AXSheet") => {
+                if depth > 0 {
+                    enclosing_sheets[depth - 1] = window_id(&current).unwrap_or_default();
+                }
+            }
             Some("AXWindow") => {
                 root = window_id(&current);
                 break;
@@ -459,8 +481,12 @@ fn resolve_owning_window<E>(
         }
     }
     match (own, root) {
-        (Some(own), Some(root)) => Some(AxWindowId { own, root }),
-        (Some(id), None) | (None, Some(id)) => Some(AxWindowId::window(id)),
+        (Some(own), Some(root)) if own != root => Some(AxWindowId {
+            own,
+            root,
+            enclosing_sheets,
+        }),
+        (Some(id), _) | (None, Some(id)) => Some(AxWindowId::window(id)),
         (None, None) => None,
     }
 }
@@ -1009,13 +1035,7 @@ mod tests {
         ];
         let in_sheet = ids(&tree, 1);
         let in_parent = ids(&tree, 0);
-        assert_eq!(
-            in_sheet,
-            Some(AxWindowId {
-                own: 15304,
-                root: 167
-            })
-        );
+        assert_eq!(in_sheet, Some(AxWindowId::sheet(15304, 167)));
         // Addressed to the sheet: its own controls only, never the parent's.
         assert_eq!(
             element_ancestry(in_sheet, false, false, 15304),
@@ -1143,14 +1163,39 @@ mod tests {
     }
 
     #[test]
-    fn nested_sheets_map_to_the_root_window() {
+    fn go_to_folder_field_belongs_to_its_open_panel_and_root() {
+        use super::element_ancestry;
+        use cua_driver_core::background_input::ElementAncestry::*;
         let tree = [
             ("AXWindow", None, Some(167)),
             ("AXSheet", Some(0), Some(172)),
             ("AXSheet", Some(1), Some(180)),
         ];
         assert_eq!(resolve(&tree, 2), Some(167));
-        assert_eq!(ids(&tree, 2).map(|window| window.own), Some(180));
+        let field = ids(&tree, 2);
+        assert_eq!(field.map(|window| window.own), Some(180));
+        for target in [180, 172, 167] {
+            assert_eq!(
+                element_ancestry(field, false, false, target),
+                ProvenDescendant
+            );
+        }
+        assert_eq!(
+            element_ancestry(field, false, false, 181),
+            OutsideTargetWindow
+        );
+        assert_eq!(
+            element_ancestry(ids(&tree, 1), false, false, 180),
+            OutsideTargetWindow
+        );
+        let orphan = [
+            ("AXSheet", None, Some(172)),
+            ("AXSheet", Some(0), Some(180)),
+        ];
+        assert_eq!(
+            element_ancestry(ids(&orphan, 1), false, false, 172),
+            OutsideTargetWindow
+        );
     }
 
     #[test]

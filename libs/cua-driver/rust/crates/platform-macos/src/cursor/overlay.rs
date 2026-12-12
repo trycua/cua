@@ -314,22 +314,14 @@ fn paint_main_screen(pm: &mut tiny_skia::Pixmap, map: &RenderMap, origin: (f64, 
     );
 }
 
-/// Whether a cursor would be drawn: enabled, placed, revealed, and not
-/// pinned to a window on another Space.
-fn may_draw(core: &cursor_overlay::RenderStateCore) -> bool {
-    core.cfg.enabled
-        && finite_position(core.pos)
-        && core.is_revealed()
-        && !core.pinned_target_off_workspace
-}
-
-/// Above-all mode's one drawn cursor: the last active one when it can be
-/// drawn, else the one drawn before (`MacScreen::drawn`), else the last
-/// drawable one in insertion order. A command that only labels a session
-/// (`get_session`) makes it active without placing it; it must not hide or
-/// swap the cursor that is on screen.
+/// Prefer the last command's cursor, then the last painted cursor, then
+/// the most recently inserted drawable session.
 fn focus_cursor(map: &RenderMap) -> Option<&CursorKey> {
-    let drawable = |key: &&CursorKey| map.cursors.get(*key).is_some_and(|rs| may_draw(&rs.core));
+    let drawable = |key: &&CursorKey| {
+        map.cursors
+            .get(*key)
+            .is_some_and(cursor_is_externally_visible)
+    };
     map.last_active
         .as_ref()
         .filter(drawable)
@@ -338,7 +330,7 @@ fn focus_cursor(map: &RenderMap) -> Option<&CursorKey> {
             map.cursors
                 .iter()
                 .rev()
-                .find(|(_, rs)| may_draw(&rs.core))
+                .find(|(_, rs)| cursor_is_externally_visible(rs))
                 .map(|(key, _)| key)
         })
 }
@@ -470,10 +462,7 @@ fn cursor_paint_bounds<'a>(
 /// Whether any composed tile holds a visible pixel. The overlay windows stay
 /// ordered out while none does.
 fn tiles_have_pixels<'a>(tiles: impl IntoIterator<Item = &'a Option<PaintTile>>) -> bool {
-    tiles
-        .into_iter()
-        .flatten()
-        .any(|tile| tile.pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0))
+    tiles.into_iter().flatten().any(PaintTile::has_pixels)
 }
 
 /// One frame's pixels and where they sit on their display.
@@ -482,6 +471,12 @@ struct PaintTile {
     frame: [f64; 4],
     scale: f64,
     pixmap: tiny_skia::Pixmap,
+}
+
+impl PaintTile {
+    fn has_pixels(&self) -> bool {
+        self.pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0)
+    }
 }
 
 /// Paint only the region this frame covers.
@@ -496,8 +491,7 @@ fn paint_tile_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<PaintTil
 
 fn above_all_tile(map: &RenderMap, geometry: SurfaceGeometry) -> Option<PaintTile> {
     let cursor = map.cursors.get(focus_cursor(map)?)?;
-    cursor_tile(std::iter::once(cursor), geometry, true)
-        .filter(|tile| tile.pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0))
+    cursor_tile(std::iter::once(cursor), geometry, true).filter(|tile| tile.has_pixels())
 }
 
 /// The composed tile of `cursors` on one display.
@@ -547,8 +541,7 @@ struct MacScreen {
     /// rendered cursor is crisp at native resolution instead of being
     /// bilinear-upsampled by Core Animation from a logical-pixel buffer.
     backing_scale: f64,
-    /// Above-all mode's focus cursor after the last applied message, so a
-    /// label-only command keeps the cursor on screen (`focus_cursor`).
+    /// Session with visible pixels in the last above-all frame.
     drawn: Option<CursorKey>,
 }
 
@@ -608,11 +601,28 @@ fn showable_pin(
 }
 
 fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
+    apply_overlay_msg(map, msg, overlay_above_all())
+}
+
+fn apply_overlay_msg(map: &mut RenderMap, msg: OverlayMsg, above_all: bool) -> Option<CursorKey> {
+    // get_session refreshes a label even for a previously placed cursor.
+    // Keep the shared map's normal command ordering outside this mode.
+    let label_only = above_all
+        && matches!(
+            &msg,
+            OverlayMsg::Cmd(KeyedOverlayCommand {
+                cmd: OverlayCommand::SetSessionLabel(_),
+                ..
+            })
+        );
+    let previous = label_only.then(|| map.last_active.take());
     let outcome = map.apply_msg(msg);
+    if let Some(previous) = previous {
+        map.last_active = previous;
+    }
     if let MsgOutcome::Removed { key, .. } = &outcome {
         arrival_cancel(key);
     }
-    map.platform.drawn = focus_cursor(map).cloned();
     outcome.applied_key().cloned()
 }
 
@@ -717,8 +727,8 @@ pub fn is_visible_for_session(key: &str) -> bool {
         .and_then(|guard| {
             guard.as_ref().and_then(|map| {
                 // Above-all mode draws only the active cursor (`focus_cursor`).
-                if overlay_above_all() && focus_cursor(map).map(String::as_str) != Some(key) {
-                    return Some(false);
+                if overlay_above_all() {
+                    return Some(map.platform.drawn.as_deref() == Some(key));
                 }
                 map.cursors.get(key).map(cursor_is_externally_visible)
             })
@@ -1101,7 +1111,7 @@ unsafe fn create_surface(
     // otherwise show the overlay live while omitting it from an in-process
     // display recording.
     let _: () = msg_send![win, setSharingType: 1u64];
-    // NSNormalWindowLevel = 0.  The overlay lives at the normal window level so
+    // By default the overlay lives at NSNormalWindowLevel (0) so
     // it appears in CGWindowList layer=0 results (which agents inspect via
     // list_windows).  Z-ordering above the target is managed dynamically via
     // orderWindow:relativeTo: (see dispatch_pin_above / render_loop repin).
@@ -1240,12 +1250,12 @@ fn render_loop(
     mut layout: super::display_layout::DisplayLayout,
     rx: std::sync::mpsc::Receiver<OverlayMsg>,
 ) {
+    let above_all = overlay_above_all();
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels can change
     let hover_poll_ms = Duration::from_millis(80);
     let mut last_tick = Instant::now();
     // Whether the last composed frame had pixels. The windows' order is in
     // OVERLAY_ORDER, and differs while a show waits for its pin target.
-    let above_all = overlay_above_all();
     let mut painted = false;
     OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
     let mut show_request: u64 = 0;
@@ -1423,12 +1433,12 @@ fn render_loop(
         let mut has_pixels = painted;
         if had_msg || refit || hover_changed || frame_tick_needed || next_frame_tick_needed {
             let tiles = {
-                let guard = RENDER.lock().unwrap();
-                let Some(map) = guard.as_ref() else {
+                let mut guard = RENDER.lock().unwrap();
+                let Some(map) = guard.as_mut() else {
                     break;
                 };
                 note_overlay_frame(map.cursors.values().any(cursor_may_paint));
-                surfaces
+                let tiles = surfaces
                     .iter()
                     .map(|surface| {
                         if above_all {
@@ -1437,8 +1447,17 @@ fn render_loop(
                             paint_tile_for(map, surface.geometry)
                         }
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                if above_all {
+                    map.platform.drawn = if tiles.iter().any(Option::is_some) {
+                        focus_cursor(map).cloned()
+                    } else {
+                        None
+                    };
+                }
+                tiles
             };
+            // Only normal-level windows use the shared target-relative show request.
             has_pixels = !above_all && tiles_have_pixels(&tiles);
             painted = has_pixels;
             for (surface, mut tile) in surfaces.iter_mut().zip(tiles) {
@@ -2856,16 +2875,24 @@ mod tests {
     }
 
     #[test]
-    fn inspecting_a_third_session_keeps_the_cursor_on_screen() {
-        // A, then B, then A acts again; `get_session` then labels unplaced C.
+    fn inspecting_another_session_preserves_above_all_focus() {
         let mut map = empty_map();
         placed(&mut map, "sessA").core.pos = (100.0, 100.0);
         placed(&mut map, "sessB").core.pos = (500.0, 400.0);
-        placed(&mut map, "sessC").core.pos = (f64::NAN, f64::NAN);
         map.last_active = Some("sessA".to_owned());
-        map.platform.drawn = focus_cursor(&map).cloned();
-        map.last_active = Some("sessC".to_owned());
-        assert_eq!(focus_cursor(&map).map(String::as_str), Some("sessA"));
+        // get_session emits a label for both previously placed and new cursors.
+        for key in ["sessB", "sessC"] {
+            apply_overlay_msg(
+                &mut map,
+                OverlayMsg::Cmd(KeyedOverlayCommand {
+                    key: key.to_owned(),
+                    cmd: OverlayCommand::SetSessionLabel(key.to_owned()),
+                }),
+                true,
+            );
+            assert_eq!(focus_cursor(&map).map(String::as_str), Some("sessA"));
+            assert_eq!(map.cursors[key].core.session_label.as_deref(), Some(key));
+        }
     }
 
     #[test]

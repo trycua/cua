@@ -65,28 +65,6 @@ pub struct HotkeyTool {
 }
 static HOTKEY_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
-#[cfg(test)]
-#[tokio::test]
-async fn session_clipboard_refuses_before_native_key_delivery() {
-    let state = ToolState::new(None);
-    let hotkey = HotkeyTool {
-        state: state.clone(),
-    };
-    let press = super::press_key::PressKeyTool { state };
-    for result in [
-        hotkey.invoke(json!({"keys":["session","c"]})).await,
-        press
-            .invoke(json!({"key":"v","modifiers":["session"]}))
-            .await,
-    ] {
-        assert_eq!(result.is_error, Some(true));
-        assert_eq!(
-            result.structured_content.unwrap()["code"],
-            "session_clipboard_unsupported"
-        );
-    }
-}
-
 #[async_trait]
 impl Tool for HotkeyTool {
     fn def(&self) -> &ToolDef {

@@ -3779,3 +3779,118 @@ fn own_menu_window_on_screen(driver: &mut McpDriver, pid: u32) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// Manual opt-in on a disposable Mac. The observer reads the general
+/// pasteboard but never writes it or returns its contents to the test log.
+#[test]
+#[ignore = "requires CUA_TEST_ALLOW_CLIPBOARD=1, installed daemon and AppKit fixture"]
+fn harness_appkit_session_clipboard() {
+    use serde_json::json;
+
+    assert_eq!(
+        std::env::var("CUA_TEST_ALLOW_CLIPBOARD").as_deref(),
+        Ok("1")
+    );
+    fn pasteboard_fingerprint() -> Vec<u8> {
+        let output = Command::new("/usr/bin/swift")
+            .args([
+                "-e",
+                r#"
+import AppKit
+import CryptoKit
+let board = NSPasteboard.general
+let count = board.changeCount
+print(count)
+for item in board.pasteboardItems ?? [] {
+    print("item")
+    for type in item.types {
+        guard let data = item.data(forType: type) else { fatalError("unreadable pasteboard item") }
+        print(type.rawValue, SHA256.hash(data: data))
+    }
+}
+precondition(board.changeCount == count)
+"#,
+            ])
+            .output()
+            .expect("read pasteboard fingerprint");
+        assert!(output.status.success(), "pasteboard observer failed");
+        output.stdout
+    }
+
+    let launch = |text: &str| {
+        Harness::spawn(
+            None,
+            None,
+            false,
+            None,
+            &[("CUA_APPKIT_SELECTED_TEXT", text)],
+        )
+        .presented()
+    };
+    let mut driver = McpDriver::spawn_macos_daemon_proxy_named("session-clipboard").unwrap();
+    let mut peer = driver.spawn_peer_unrecorded().unwrap();
+    let source = launch("private-cua");
+    let dest = launch("replace-cua");
+    let locate = |driver: &mut McpDriver, app: &Harness| TargetWindow {
+        pid: app.pid,
+        native_id: driver
+            .find_window(app.pid.into(), "CuaTestHarness AppKit")
+            .unwrap()
+            .0,
+    };
+    let from = locate(&mut driver, &source);
+    let to = locate(&mut driver, &dest);
+    let field = |driver: &mut McpDriver, target: TargetWindow| {
+        let snapshot = snapshot_elements(driver, target.pid, target.native_id);
+        snapshot
+            .tree_text()
+            .lines()
+            .find(|line| has_id(line, "txt-input"))
+            .expect("fixture input missing")
+            .to_owned()
+    };
+    let edit = |driver: &mut McpDriver, target: TargetWindow, key: &str| {
+        let mut args = json!({"pid":target.pid,"window_id":target.native_id});
+        let tool = if key == "v" {
+            args["key"] = json!(key);
+            args["modifiers"] = json!(["session"]);
+            "press_key"
+        } else {
+            args["keys"] = json!(["session", key]);
+            "hotkey"
+        };
+        driver.call(tool, args)
+    };
+    let confirmed = |result: ToolResponse| {
+        assert!(!result.is_error(), "{}", result.text());
+        assert_eq!(result.action_effect(), Some("confirmed"));
+    };
+    run_with_background_oracles(&mut driver, from, |driver| {
+        assert!(field(driver, from).contains("private-cua"));
+        assert!(field(driver, to).contains("replace-cua"));
+        let before = pasteboard_fingerprint();
+        confirmed(edit(driver, from, "c"));
+        let empty = edit(&mut peer, to, "v");
+        assert!(empty.is_error());
+        assert_eq!(empty.structured()["code"], "session_clipboard_empty");
+        assert!(field(driver, to).contains("replace-cua"));
+        confirmed(edit(driver, to, "v"));
+        let pasted = field(driver, to);
+        assert!(pasted.contains("private-cua") && !pasted.contains("replace-cua"));
+        confirmed(edit(driver, from, "x"));
+        assert!(!field(driver, from).contains("private-cua"));
+        let no_selection = edit(driver, from, "c");
+        assert!(no_selection.is_error());
+        assert_eq!(
+            no_selection.structured()["code"],
+            "session_clipboard_no_selection"
+        );
+        confirmed(edit(driver, from, "v"));
+        assert!(field(driver, from).contains("private-cua"));
+        assert!(
+            pasteboard_fingerprint() == before,
+            "pasteboard content or change count changed"
+        );
+    })
+    .expect("background clipboard must preserve foreground and pointer");
+}

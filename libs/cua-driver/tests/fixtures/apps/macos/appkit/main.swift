@@ -306,6 +306,11 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     func show() {
         window.makeKeyAndOrderFront(nil)
         window.center()
+        if let selection = ProcessInfo.processInfo.environment["CUA_APPKIT_SELECTED_TEXT"] {
+            textInput.stringValue = selection
+            window.makeFirstResponder(textInput)
+            textInput.selectText(nil)
+        }
     }
 
     // MARK: - Layout

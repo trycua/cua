@@ -90,3 +90,15 @@ both tools before native input. Require equivalent coverage for new adapters.
 
 Should this opt-in modifier be the public interface, and should menu
 commands ever opt in? Maintainer decision pending.
+
+## Reproducing the native check
+
+On a disposable Mac with the AppKit fixture built and the candidate daemon
+installed with Accessibility permission, run from `libs/cua-driver/rust`:
+
+```sh
+CUA_TEST_ALLOW_CLIPBOARD=1 cargo test -p cua-driver-e2e --test harness_appkit_test -- --ignored --exact harness_appkit_session_clipboard --test-threads=1
+```
+
+The observer reads pasteboard items and compares their digests and the
+change count. It never seeds or restores the pasteboard.

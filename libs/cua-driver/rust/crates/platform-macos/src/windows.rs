@@ -924,6 +924,42 @@ pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
     }
 }
 
+unsafe extern "C" {
+    fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
+}
+
+/// The process macOS holds responsible for `pid`: the app an XPC service
+/// works for, or `pid` itself for an app. `None` when the query fails.
+pub(crate) fn responsible_pid(pid: i32) -> Option<i32> {
+    let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
+    (responsible > 0).then_some(responsible)
+}
+
+/// The process that draws `window` for `pid`, when that is another process:
+/// one macOS holds `pid` responsible for, with a window of the same layer
+/// exactly over `window`. A non-sandboxed app's Open and Save panel is drawn
+/// this way by `com.apple.appkit.xpc.openAndSavePanelService`, and keys for
+/// its fields reach only that process (issue #8899).
+pub fn content_owner_in(
+    windows: &[WindowInfo],
+    pid: i32,
+    window: u32,
+    responsible_for: impl Fn(i32) -> Option<i32>,
+) -> Option<i32> {
+    let host = windows
+        .iter()
+        .find(|w| w.window_id == window && w.pid == pid)?;
+    windows
+        .iter()
+        .find(|w| {
+            w.pid != pid
+                && w.layer == host.layer
+                && w.bounds == host.bounds
+                && responsible_for(w.pid) == Some(pid)
+        })
+        .map(|w| w.pid)
+}
+
 /// Select the best window_id for a pid.
 pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
     let mut pid_windows = enumerate_windows(
@@ -1637,5 +1673,33 @@ mod tests {
             WindowOwner::SamePid
         );
         assert_eq!(resolve_window_owner_in(&[], 900, 42), WindowOwner::Unknown);
+    }
+
+    /// Issue #8899: Chrome owns its Open panel's frame window, while the
+    /// panel service Chrome is responsible for draws the content exactly over it.
+    #[test]
+    fn content_owner_is_the_process_drawing_over_the_window() {
+        let windows = vec![
+            window(20684, 800, "Google Chrome"),
+            window(20685, 900, "Open and Save Panel Service"),
+            window(30000, 901, "Open and Save Panel Service"),
+        ];
+        let responsible = |pid| match pid {
+            900 => Some(800),
+            901 => Some(700),
+            _ => Some(pid),
+        };
+        assert_eq!(
+            content_owner_in(&windows, 800, 20684, responsible),
+            Some(900)
+        );
+        // Not a service drawing for another app, one at other bounds, or a
+        // window the pid does not own.
+        let other_app = [windows[0].clone(), windows[2].clone()];
+        assert_eq!(content_owner_in(&other_app, 800, 20684, responsible), None);
+        let mut moved = windows.clone();
+        moved[1].bounds.x += 1.;
+        assert_eq!(content_owner_in(&moved, 800, 20684, responsible), None);
+        assert_eq!(content_owner_in(&windows, 800, 20685, responsible), None);
     }
 }

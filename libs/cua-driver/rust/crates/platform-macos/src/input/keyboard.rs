@@ -98,6 +98,7 @@ pub fn press_key_while(
     };
 
     let [down, up] = pid_key_press(key_code, flags);
+    let pid = key_destination(pid);
     let (down, up) = (
         key_event(down.0, down.1, down.2)?,
         key_event(up.0, up.1, up.2)?,
@@ -309,6 +310,7 @@ pub fn type_text_while_keys(
 
 /// Type a string character-by-character to `pid`.
 pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
+    let pid = key_destination(pid);
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
 
@@ -342,6 +344,7 @@ pub fn type_text_while(
     inter_char_delay_ms: u64,
     mut may_send: impl FnMut() -> bool,
 ) -> anyhow::Result<usize> {
+    let pid = key_destination(pid);
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let mut sent = 0;
@@ -402,6 +405,7 @@ pub fn hotkey(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
 pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     let key_code = target_key_code(pid, key, modifiers)?;
     let [down, up] = pid_key_press(key_code, modifier_flags(modifiers));
+    let pid = key_destination(pid);
     post_key_no_auth(pid, down.0, down.1, down.2)?;
     key_gap_sleep();
     post_key_no_auth(pid, up.0, up.1, up.2)?;
@@ -897,6 +901,26 @@ fn physical_key_for_char(ch: char) -> Option<(u16, bool)> {
         _ => return None,
     };
     key_name_to_code(base).ok().map(|code| (code, shift))
+}
+
+/// The process that receives `pid`'s keys: the one drawing its focused
+/// window when that is another process (see
+/// [`crate::windows::content_owner_in`]), else `pid`. The focused window is
+/// read only while some window of `pid` is drawn that way.
+fn key_destination(pid: i32) -> i32 {
+    let windows = crate::windows::all_windows_without_spaces();
+    let drawn_by = |window| {
+        crate::windows::content_owner_in(&windows, pid, window, crate::windows::responsible_pid)
+    };
+    if !windows
+        .iter()
+        .any(|w| w.pid == pid && drawn_by(w.window_id).is_some())
+    {
+        return pid;
+    }
+    crate::ax::bindings::focused_window_id_of_pid(pid)
+        .and_then(|focused| drawn_by(focused.own))
+        .unwrap_or(pid)
 }
 
 /// Post a keyboard event to `pid` via SLEventPostToPid (with auth message for

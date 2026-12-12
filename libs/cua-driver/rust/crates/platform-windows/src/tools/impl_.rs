@@ -1755,7 +1755,7 @@ mod unanswered_window_tests {
                 .expect("create popup");
                 hwnd_tx.send(hwnd.0 as usize as u64).expect("send hwnd");
                 std::thread::sleep(HANG);
-                while stop_rx.try_recv().is_err() {
+                while matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     let mut msg = MSG::default();
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                         if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR) {
@@ -1868,11 +1868,14 @@ mod unanswered_window_tests {
             )
             .await,
         ] {
-            let code = result
-                .structured_content
-                .as_ref()
-                .and_then(|structured| structured.get("code"));
-            assert_ne!(code, Some(&json!("app_unresponsive")), "{result:?}");
+            let expected = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
+            ));
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            assert!(matches!(
+                result.content.as_slice(),
+                [cua_driver_core::protocol::Content::Text { text, .. }] if text == &expected.to_string()
+            ), "{result:?}");
         }
     }
 }

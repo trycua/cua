@@ -645,6 +645,9 @@ fn structured_launch_failure(error: &anyhow::Error) -> ToolResult {
             LaunchError::NoApp => ("LAUNCH_RESULT_MISSING", true),
             LaunchError::Timeout => ("LAUNCH_CALLBACK_TIMEOUT", true),
             LaunchError::BadUrl(_) => ("APP_URL_INVALID", false),
+            // The clean launch process did not start or did not answer, so
+            // no launch is known to have been requested.
+            LaunchError::Helper(_) => ("LAUNCH_HELPER_FAILED", false),
         }
     } else {
         ("LAUNCH_FAILED", false)
@@ -939,6 +942,19 @@ mod tests {
         assert_eq!(structured["launch_state"]["requested"], false);
         assert_eq!(structured["launch_state"]["process_running"], false);
         assert_eq!(structured["launch_state"]["window_ready"], false);
+    }
+
+    #[test]
+    fn launch_helper_failure_reports_request_was_not_sent() {
+        let error = anyhow::Error::new(crate::apps::nsworkspace::LaunchError::Helper(
+            "cannot start launch helper".to_owned(),
+        ))
+        .context("Failed to launch com.example.App");
+        let result = structured_launch_failure(&error);
+        let structured = result.structured_content.expect("structured error");
+
+        assert_eq!(structured["error"], "LAUNCH_HELPER_FAILED");
+        assert_eq!(structured["launch_state"]["requested"], false);
     }
 
     #[test]

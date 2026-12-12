@@ -15,11 +15,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import Candidate
 from native_tasks import (
-    AppStateOracle,
     COUNTER_TARGET,
+    TARGET_SIZE,
+    AppStateOracle,
     NativeTask,
     OracleError,
-    TARGET_SIZE,
     TaskStep,
     appkit_task,
     check_intermediate_effect,
@@ -36,35 +36,77 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def write_state(self, updates: dict[str, Any], *, pid: int = 42, schema: str = "cua.appkit_task_state_v1") -> None:
+    def write_state(
+        self, updates: dict[str, Any], *, pid: int = 42, schema: str = "cua.appkit_task_state_v1"
+    ) -> None:
         payload = {"schema": schema, "pid": pid, **updates}
         self.state_path.write_text(json.dumps(payload), encoding="utf-8")
 
     def test_check_intermediate_effect_counter(self) -> None:
         task = appkit_task("appkit-counter", self.state_path, pid=42)
         # Expected increment
-        self.assertTrue(check_intermediate_effect(task, "ax:button:increment", {"counter": 0}, {"counter": 1}))
-        self.assertTrue(check_intermediate_effect(task, "ax:button:increment", {"counter": 1}, {"counter": 2}))
+        self.assertTrue(
+            check_intermediate_effect(task, "ax:button:increment", {"counter": 0}, {"counter": 1})
+        )
+        self.assertTrue(
+            check_intermediate_effect(task, "ax:button:increment", {"counter": 1}, {"counter": 2})
+        )
         # Stale counter (not yet incremented)
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": 0}, {"counter": 0}))
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": 1}, {"counter": 1}))
+        self.assertFalse(
+            check_intermediate_effect(task, "ax:button:increment", {"counter": 0}, {"counter": 0})
+        )
+        self.assertFalse(
+            check_intermediate_effect(task, "ax:button:increment", {"counter": 1}, {"counter": 1})
+        )
         # Missing or non-int counter
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", None, {"counter": 1}))
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": "bad"}, {"counter": 1}))
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": 0}, {"counter": "bad"}))
+        self.assertFalse(
+            check_intermediate_effect(task, "ax:button:increment", None, {"counter": 1})
+        )
+        self.assertFalse(
+            check_intermediate_effect(
+                task, "ax:button:increment", {"counter": "bad"}, {"counter": 1}
+            )
+        )
+        self.assertFalse(
+            check_intermediate_effect(
+                task, "ax:button:increment", {"counter": 0}, {"counter": "bad"}
+            )
+        )
 
     def test_check_intermediate_effect_counter_rejects_bool_and_fractional(self) -> None:
         task = appkit_task("appkit-counter", self.state_path, pid=42)
         # In Python isinstance(True, int) is True, but type(True) is bool.
         # Counter predicate must reject bool values!
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": False}, {"counter": True}))
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": 0}, {"counter": True}))
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": False}, {"counter": 1}))
+        self.assertFalse(
+            check_intermediate_effect(
+                task, "ax:button:increment", {"counter": False}, {"counter": True}
+            )
+        )
+        self.assertFalse(
+            check_intermediate_effect(
+                task, "ax:button:increment", {"counter": 0}, {"counter": True}
+            )
+        )
+        self.assertFalse(
+            check_intermediate_effect(
+                task, "ax:button:increment", {"counter": False}, {"counter": 1}
+            )
+        )
         # Rejects fractional floats
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": 0.0}, {"counter": 1.0}))
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": 0}, {"counter": 1.5}))
+        self.assertFalse(
+            check_intermediate_effect(
+                task, "ax:button:increment", {"counter": 0.0}, {"counter": 1.0}
+            )
+        )
+        self.assertFalse(
+            check_intermediate_effect(task, "ax:button:increment", {"counter": 0}, {"counter": 1.5})
+        )
         # Rejects non-finite numbers
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", {"counter": 0}, {"counter": float("inf")}))
+        self.assertFalse(
+            check_intermediate_effect(
+                task, "ax:button:increment", {"counter": 0}, {"counter": float("inf")}
+            )
+        )
 
     def test_check_intermediate_effect_choose_size(self) -> None:
         task = appkit_task("appkit-choose-size", self.state_path, pid=42)
@@ -94,11 +136,15 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
             allowed_actions=frozenset({"press"}),
             oracle=base_task.oracle,
             check=lambda state: "pending",
-            steps=(TaskStep('Press button', "ax:button:increment", 3),),
+            steps=(TaskStep("Press button", "ax:button:increment", 3),),
         )
         self.assertIsNone(custom_task.intermediate_effect)
         # check_intermediate_effect returns None
-        self.assertIsNone(check_intermediate_effect(custom_task, "ax:button:increment", {"counter": 0}, {"counter": 1}))
+        self.assertIsNone(
+            check_intermediate_effect(
+                custom_task, "ax:button:increment", {"counter": 0}, {"counter": 1}
+            )
+        )
 
     async def test_custom_task_poll_oracle_retains_full_polling(self) -> None:
         base_task = appkit_task("appkit-counter", self.state_path, pid=42)
@@ -109,7 +155,7 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
             allowed_actions=frozenset({"press"}),
             oracle=base_task.oracle,
             check=lambda state: "pending",
-            steps=(TaskStep('Press button', "ax:button:increment", 3),),
+            steps=(TaskStep("Press button", "ax:button:increment", 3),),
         )
         cand = Candidate("ax:button:increment", "ax", "press", {"pid": 42})
         history = [custom_task.history_entry(1, cand.id)]
@@ -154,7 +200,10 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
                 return {"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 0}
             return {"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 1}
 
-        with patch.object(AppStateOracle, "read", side_effect=delayed_read), patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        with (
+            patch.object(AppStateOracle, "read", side_effect=delayed_read),
+            patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
             result = await poll_oracle(
                 task, steps=1, candidate=cand, pre_oracle={"counter": 0}, history=history
             )
@@ -177,7 +226,10 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
                 return {"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 0}
             return {"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 1}
 
-        with patch.object(AppStateOracle, "read", side_effect=delayed_read), patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        with (
+            patch.object(AppStateOracle, "read", side_effect=delayed_read),
+            patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
             result = await poll_oracle(
                 task, steps=1, candidate=cand, pre_oracle={"counter": 0}, history=history
             )
@@ -199,7 +251,10 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
                 return {"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 0}
             return {"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 1}
 
-        with patch.object(AppStateOracle, "read", side_effect=delayed_read), patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        with (
+            patch.object(AppStateOracle, "read", side_effect=delayed_read),
+            patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
             result = await poll_oracle(
                 task, steps=1, candidate=cand, pre_oracle={"counter": 0}, history=history
             )
@@ -226,7 +281,9 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
     async def test_foreground_retry_owes_the_same_intermediate_effect(self) -> None:
         task = appkit_task("appkit-counter", self.state_path, pid=42, allow_foreground=True)
         self.assertTrue(
-            check_intermediate_effect(task, "ax:button:increment:foreground", {"counter": 0}, {"counter": 1})
+            check_intermediate_effect(
+                task, "ax:button:increment:foreground", {"counter": 0}, {"counter": 1}
+            )
         )
         cand = Candidate("ax:button:increment:foreground", "ax", "press", {"pid": 42})
         history = [task.history_entry(1, cand.id)]
@@ -239,7 +296,9 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "intermediate_timeout")
         self.assertFalse(result.can_continue)
 
-    async def test_terminal_action_with_satisfied_low_level_effect_waits_for_terminal_oracle(self) -> None:
+    async def test_terminal_action_with_satisfied_low_level_effect_waits_for_terminal_oracle(
+        self,
+    ) -> None:
         # On a declared terminal action (3rd increment of 3), the intermediate low-level effect
         # is satisfied (counter=3 == pre 2 + 1), but declared steps remaining is 0!
         # The poller must NOT exit as intermediate_witnessed; it must wait for whole-task terminal success.
@@ -263,7 +322,10 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
             # On 3rd read, terminal state is reached
             return {"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 3}
 
-        with patch.object(AppStateOracle, "read", side_effect=delayed_terminal_read), patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        with (
+            patch.object(AppStateOracle, "read", side_effect=delayed_terminal_read),
+            patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
             result = await poll_oracle(
                 task, steps=3, candidate=cand, pre_oracle={"counter": 2}, history=history
             )
@@ -281,7 +343,9 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
         self.write_state({"counter": 1})
         history = [task.history_entry(1, cand.id)]
         with patch("asyncio.sleep", new_callable=AsyncMock) as sleeper:
-            result = await poll_oracle(task, 1, candidate=cand, pre_oracle={"counter": 0}, history=history)
+            result = await poll_oracle(
+                task, 1, candidate=cand, pre_oracle={"counter": 0}, history=history
+            )
         self.assertEqual(result.outcome, "budget_exhausted")
         self.assertEqual(sleeper.call_count, 20)
 
@@ -352,12 +416,16 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
         # Foreign PID failure
         self.write_state({"counter": 1}, pid=999)
         with self.assertRaises(OracleError):
-            await poll_oracle(task, steps=1, candidate=cand, pre_oracle={"counter": 0}, history=history)
+            await poll_oracle(
+                task, steps=1, candidate=cand, pre_oracle={"counter": 0}, history=history
+            )
 
         # Schema mismatch failure
         self.write_state({"counter": 1}, schema="cua.foreign_schema_v1")
         with self.assertRaises(OracleError):
-            await poll_oracle(task, steps=1, candidate=cand, pre_oracle={"counter": 0}, history=history)
+            await poll_oracle(
+                task, steps=1, candidate=cand, pre_oracle={"counter": 0}, history=history
+            )
 
     async def test_cancellation_propagation(self) -> None:
         task = appkit_task("appkit-counter", self.state_path, pid=42)
@@ -370,7 +438,9 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
 
         with patch("asyncio.sleep", side_effect=cancel_sleep):
             with self.assertRaises(asyncio.CancelledError):
-                await poll_oracle(task, steps=1, candidate=cand, pre_oracle={"counter": 0}, history=history)
+                await poll_oracle(
+                    task, steps=1, candidate=cand, pre_oracle={"counter": 0}, history=history
+                )
 
     async def test_unsupported_save_note_retains_full_polling(self) -> None:
         task = appkit_task("appkit-save-note", self.state_path, pid=42)
@@ -379,7 +449,9 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
         self.write_state({"note_saved": None})
 
         with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await poll_oracle(task, steps=1, candidate=cand, pre_oracle={}, history=history)
+            result = await poll_oracle(
+                task, steps=1, candidate=cand, pre_oracle={}, history=history
+            )
             self.assertEqual(result.outcome, "unknown")
             self.assertEqual(result.status, "continuation")
             self.assertTrue(result.can_continue)
@@ -394,7 +466,9 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
         self.write_state({"counter": 2})
 
         with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await poll_oracle(task, steps=2, candidate=cand, pre_oracle={"counter": 1}, history=history)
+            result = await poll_oracle(
+                task, steps=2, candidate=cand, pre_oracle={"counter": 1}, history=history
+            )
             self.assertEqual(result.status, "intermediate_witnessed")
             self.assertTrue(result.can_continue)
             mock_sleep.assert_not_called()
@@ -407,7 +481,9 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
         current_oracle = {"counter": 1}
 
         # Production predicate rejects stale counter
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", pre_oracle, current_oracle))
+        self.assertFalse(
+            check_intermediate_effect(task, "ax:button:increment", pre_oracle, current_oracle)
+        )
 
         # Mutant implementation accepting any positive counter
         def mutant_check(cand: str, pre: dict, curr: dict) -> bool:
@@ -425,15 +501,34 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
         current_oracle = {"counter": 0}
 
         # Production predicate fails to satisfy because effect is not yet in app state
-        self.assertFalse(check_intermediate_effect(task, "ax:button:increment", pre_oracle, current_oracle))
+        self.assertFalse(
+            check_intermediate_effect(task, "ax:button:increment", pre_oracle, current_oracle)
+        )
 
     async def test_run_task_integration_success(self) -> None:
-        initial_ws = json.loads((Path(__file__).resolve().parents[2] / "fixtures/native/appkit-window-state-initial-v1.json").read_text())
+        initial_ws = json.loads(
+            (
+                Path(__file__).resolve().parents[2]
+                / "fixtures/native/appkit-window-state-initial-v1.json"
+            ).read_text()
+        )
         pid = initial_ws["pid"]
         self.write_state({"counter": 0}, pid=pid)
         task = appkit_task("appkit-counter", self.state_path, pid=pid)
         from run_native import parse_args
-        args = parse_args(["--task", "appkit-counter", "--pid", str(pid), "--state-file", str(self.state_path), "--log", str(Path(self.temp_dir.name) / "run1.log")])
+
+        args = parse_args(
+            [
+                "--task",
+                "appkit-counter",
+                "--pid",
+                str(pid),
+                "--state-file",
+                str(self.state_path),
+                "--log",
+                str(Path(self.temp_dir.name) / "run1.log"),
+            ]
+        )
 
         class MockTool:
             def __init__(self, name: str) -> None:
@@ -442,7 +537,9 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[MockTool("click"), MockTool("get_window_state")]))
+        mock_session.list_tools = AsyncMock(
+            return_value=MagicMock(tools=[MockTool("click"), MockTool("get_window_state")])
+        )
 
         current_counter = 0
 
@@ -456,12 +553,16 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
                 return {"success": True}
             return {}
 
-        with patch("run_native.stdio_client") as mock_stdio, \
-             patch("run_native.ClientSession") as mock_cs, \
-             patch("run_native.find_window", return_value={"window_id": initial_ws["window_id"], "pid": pid}), \
-             patch("run_native.Driver.call", side_effect=mock_call), \
-             patch("asyncio.sleep", new_callable=AsyncMock):
-
+        with (
+            patch("run_native.stdio_client") as mock_stdio,
+            patch("run_native.ClientSession") as mock_cs,
+            patch(
+                "run_native.find_window",
+                return_value={"window_id": initial_ws["window_id"], "pid": pid},
+            ),
+            patch("run_native.Driver.call", side_effect=mock_call),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
             mock_stdio.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
             mock_cs.return_value.__aenter__.return_value = mock_session
 
@@ -470,12 +571,29 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current_counter, 3)
 
     async def test_run_task_integration_intermediate_timeout_halts(self) -> None:
-        initial_ws = json.loads((Path(__file__).resolve().parents[2] / "fixtures/native/appkit-window-state-initial-v1.json").read_text())
+        initial_ws = json.loads(
+            (
+                Path(__file__).resolve().parents[2]
+                / "fixtures/native/appkit-window-state-initial-v1.json"
+            ).read_text()
+        )
         pid = initial_ws["pid"]
         self.write_state({"counter": 0}, pid=pid)
         task = appkit_task("appkit-counter", self.state_path, pid=pid)
         from run_native import parse_args
-        args = parse_args(["--task", "appkit-counter", "--pid", str(pid), "--state-file", str(self.state_path), "--log", str(Path(self.temp_dir.name) / "run2.log")])
+
+        args = parse_args(
+            [
+                "--task",
+                "appkit-counter",
+                "--pid",
+                str(pid),
+                "--state-file",
+                str(self.state_path),
+                "--log",
+                str(Path(self.temp_dir.name) / "run2.log"),
+            ]
+        )
 
         class MockTool:
             def __init__(self, name: str) -> None:
@@ -484,7 +602,9 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[MockTool("click"), MockTool("get_window_state")]))
+        mock_session.list_tools = AsyncMock(
+            return_value=MagicMock(tools=[MockTool("click"), MockTool("get_window_state")])
+        )
 
         dispatched_actions = 0
 
@@ -497,12 +617,16 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
                 return {"success": True}
             return {}
 
-        with patch("run_native.stdio_client") as mock_stdio, \
-             patch("run_native.ClientSession") as mock_cs, \
-             patch("run_native.find_window", return_value={"window_id": initial_ws["window_id"], "pid": pid}), \
-             patch("run_native.Driver.call", side_effect=mock_call), \
-             patch("asyncio.sleep", new_callable=AsyncMock):
-
+        with (
+            patch("run_native.stdio_client") as mock_stdio,
+            patch("run_native.ClientSession") as mock_cs,
+            patch(
+                "run_native.find_window",
+                return_value={"window_id": initial_ws["window_id"], "pid": pid},
+            ),
+            patch("run_native.Driver.call", side_effect=mock_call),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
             mock_stdio.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
             mock_cs.return_value.__aenter__.return_value = mock_session
 

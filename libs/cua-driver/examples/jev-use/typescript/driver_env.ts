@@ -20,9 +20,7 @@ export const DESKTOP_SESSION_VARS = [
 ] as const;
 const DRIVER_VAR_PREFIX = 'CUA_DRIVER_';
 
-export function driverEnvironment(
-  source: NodeJS.ProcessEnv = process.env,
-): Record<string, string> {
+export function driverEnvironment(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env = getDefaultEnvironment();
   const desktop: ReadonlySet<string> = new Set(DESKTOP_SESSION_VARS);
   for (const [key, value] of Object.entries(source)) {

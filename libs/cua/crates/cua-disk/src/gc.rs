@@ -477,12 +477,15 @@ async fn remove(scanner: &Scanner, item: &Item) -> Result<(), String> {
             }
             Ok(())
         }
-        Target::DockerImage(r) => {
-            let d = scanner.docker().ok_or("container engine not reachable")?;
-            d.remove_image(r).await?;
+        Target::DockerImage(r) | Target::DesktopImage(r) => {
+            let (engine, ledger) =
+                scanner.image_source(matches!(item.target, Target::DesktopImage(_)));
+            engine
+                .ok_or("container engine not reachable")?
+                .remove_image(r)
+                .await?;
             if item.kind == "pulled-image" {
-                cua_vmm::container::ledger::PullLedger::new(scanner.layout().docker_pulls())
-                    .forget(r);
+                ledger.forget(r);
             }
             Ok(())
         }

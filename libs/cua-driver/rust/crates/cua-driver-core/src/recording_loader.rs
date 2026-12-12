@@ -57,7 +57,10 @@ pub enum LoadError {
     SessionMissing(PathBuf),
     #[error("session.json at {0} is malformed: {1}")]
     SessionMalformed(PathBuf, String),
-    #[error("recording.mp4 not found at {0}")]
+    #[error(
+        "recording.mp4 not found at {0}; record with video on \
+         (`cua-driver recording start <dir> --video`, or `record_video: true` for start_recording)"
+    )]
     VideoMissing(PathBuf),
 }
 

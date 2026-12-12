@@ -150,10 +150,7 @@ export async function chooseBoundedWithDrex(
     Object.keys(probabilities).length !== ids.length ||
     !ids.every((id) => Object.hasOwn(probabilities, id) && finiteUnit(probabilities[id]))
   ) {
-    throw new OpenJevError(
-      'invalid_response',
-      'Drex probabilities do not match the candidate set'
-    );
+    throw new OpenJevError('invalid_response', 'Drex probabilities do not match the candidate set');
   }
   const numeric = Object.fromEntries(ids.map((id) => [id, probabilities[id] as number]));
   const mass = Object.values(numeric).reduce((sum, value) => sum + value, 0);

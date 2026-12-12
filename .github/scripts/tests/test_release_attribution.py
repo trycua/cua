@@ -35,6 +35,7 @@ from release_attribution import (
     render_social,
     resolve_pull_for_commit,
     source_pull_numbers,
+    unsigned_cla_contributors,
     validate_pr_title,
 )
 
@@ -1360,3 +1361,44 @@ def test_github_get_gives_up_after_bounded_attempts(monkeypatch):
     with pytest.raises(ReleaseError, match="503"):
         GitHubClient("t").get("repos/x/y/pulls/1")
     assert len(calls) == ra.GET_ATTEMPTS
+
+
+class NoSearchGitHub:
+    """No public email matches; any source pull read is an error."""
+
+    def login_for_email(self, email):
+        return None
+
+
+def _cla_commit(email, login, message="change"):
+    return {
+        "commit": {"author": {"name": "x", "email": email}, "message": message},
+        "author": {"login": login} if login else None,
+    }
+
+
+def test_cla_coauthor_trailer_uses_the_pull_requests_own_commit_email_link():
+    email = "signer@example.com"
+    trailer = f"fix\n\nCo-authored-by: Signer <{email}>"
+    commits = [
+        _cla_commit(email, "signer"),
+        _cla_commit("lead@example.com", "lead", trailer),
+    ]
+    pull = {"number": 7, "user": {"login": "lead"}, "body": ""}
+
+    def unsigned(items, signed):
+        return unsigned_cla_contributors(
+            repository="o/r",
+            pull=pull,
+            commits=items,
+            config={},
+            signed=signed,
+            github=NoSearchGitHub(),
+        )
+
+    assert unsigned(commits, {"lead", "signer"}) == []
+    assert unsigned(commits, {"lead"}) == ["@signer has not signed the CLA; sign it on #7"]
+    # Without the linking commit the trailer is an unknown person.
+    assert unsigned(commits[1:], {"lead", "signer"}) == [
+        f"Signer <{email}> (no GitHub login) has not signed the CLA; sign it on #7"
+    ]

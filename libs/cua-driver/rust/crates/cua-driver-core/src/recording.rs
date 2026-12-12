@@ -474,7 +474,9 @@ pub fn capture_dispatch_click_target(
         if retained.image.is_some() || retained.failure.is_some() {
             return;
         }
-        match capture() {
+        // Callers are async tool handlers; the capture is a synchronous
+        // screenshot, so it must not hold the runtime worker.
+        match crate::blocking::run_blocking_section(capture) {
             Some((png, x, y)) if point_in_image(&png, x, y) => {
                 retained.image = Some((png, x, y));
             }

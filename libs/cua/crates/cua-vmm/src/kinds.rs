@@ -423,7 +423,10 @@ fn version_command(bin: &Path) -> tokio::process::Command {
     {
         return l.tokio_command();
     }
-    tokio::process::Command::new(bin)
+    // Settings asks for these versions: no console window on Windows (#7641).
+    let mut cmd = tokio::process::Command::new(bin);
+    crate::host::no_window_async(&mut cmd);
+    cmd
 }
 
 fn executable(p: &Path) -> bool {

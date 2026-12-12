@@ -12,6 +12,7 @@ allowBuilds:
 # intermediates and is newer than the release-age cooldown.
 minimumReleaseAgeExclude:
   - electron@44.9.1
+  - tar@8.0.5
 # The UniFFI runtime lowers a TypeScript object (a callback such as
 # Teleport's run listener) inside an optional, a sequence or a record as it
 # lowers a bare argument (test/teleport-native.test.ts).
@@ -26,3 +27,4 @@ virtualStoreDirMaxLength: 40
 # until electron-builder ships an @electron/rebuild that uses node-gyp 13+.
 overrides:
   "undici@<7": ">=6.29.1 <7"
+  "tar@<8.0.2": "8.0.5"

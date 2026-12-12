@@ -810,8 +810,6 @@ fn click_at_xy_chromium_if(
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let route_plan = chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count);
     let flags = parse_modifier_flags(modifiers);
-    let window_id = wid as i64;
-
     // All 5 events share the same click-group ID so WindowServer / Chromium
     // treat the sequence as one gesture (Swift: field 58).
     let click_group_id = SystemTime::now()
@@ -819,6 +817,50 @@ fn click_at_xy_chromium_if(
         .unwrap_or_default()
         .subsec_nanos() as i64;
 
+    post_left_click_steps(
+        &source,
+        pid,
+        wid,
+        click_group_id,
+        flags,
+        route_plan,
+        still_target,
+    )
+}
+
+/// A live gesture can span batches and become a drag. Send the primers and
+/// target down together, but release only at the viewer's actual up point.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn post_stream_left_button(
+    source: &CGEventSource,
+    pid: i32,
+    wid: u32,
+    click_group_id: i64,
+    point: CGPoint,
+    local: (f64, f64),
+    flags: CGEventFlags,
+    down: bool,
+) -> anyhow::Result<()> {
+    let mut steps = chromium_click_route_plan(point.x, point.y, local.0, local.1, 1);
+    let release = steps.pop().expect("single click ends with target up");
+    if !down {
+        steps.clear();
+        steps.push(release);
+    }
+    post_left_click_steps(source, pid, wid, click_group_id, flags, steps, &|| true)?;
+    Ok(())
+}
+
+fn post_left_click_steps(
+    source: &CGEventSource,
+    pid: i32,
+    wid: u32,
+    click_group_id: i64,
+    flags: CGEventFlags,
+    route_plan: Vec<ChromiumClickRouteStep>,
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
+    let window_id = wid as i64;
     // Stamp required fields onto a CGEvent.  All captured values are Copy so
     // this closure is Fn (callable multiple times).
     let stamp = |event: &CGEvent, step: &ChromiumClickRouteStep| {
@@ -2154,6 +2196,55 @@ mod post_sink {
 mod tests {
     use super::post_sink::{Capture, Posted};
     use super::*;
+
+    #[test]
+    fn streamed_left_click_primes_once_and_waits_for_the_viewers_release() {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        for (available, route) in [(true, PostRoute::SkyLight), (false, PostRoute::PublicPid)] {
+            let capture = Capture::start(available);
+            let post = |down, x| {
+                post_stream_left_button(
+                    &source,
+                    1,
+                    7,
+                    42,
+                    CGPoint::new(x, 120.0),
+                    (x - 90.0, 20.0),
+                    CGEventFlags::CGEventFlagShift,
+                    down,
+                )
+                .unwrap();
+            };
+            post(true, 100.0);
+            assert_eq!(
+                capture.posted(),
+                [
+                    Posted::new("MouseMoved", route, 0),
+                    Posted::new("LeftMouseDown", route, 0),
+                    Posted::new("LeftMouseUp", route, 0),
+                    Posted::new("LeftMouseDown", route, 0),
+                ]
+            );
+            post(false, 105.0);
+            assert_eq!(capture.posted()[4], Posted::new("LeftMouseUp", route, 0));
+            assert_eq!(
+                capture.locations(),
+                [
+                    (100.0, 120.0),
+                    (-1.0, -1.0),
+                    (-1.0, -1.0),
+                    (100.0, 120.0),
+                    (105.0, 120.0),
+                ]
+            );
+            assert_eq!(capture.window_routing(), [[7, 7, 7, 42]; 5]);
+            assert_eq!(
+                capture.modifiers(),
+                [CGEventFlags::CGEventFlagShift.bits(); 5]
+            );
+            assert_eq!(capture.warps(), 0);
+        }
+    }
 
     #[test]
     fn background_middle_click_preserves_exact_window_routing() {

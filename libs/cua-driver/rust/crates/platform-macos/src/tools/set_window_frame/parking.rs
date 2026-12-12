@@ -47,6 +47,8 @@ pub(super) struct Parked {
     frame: Frame,
     pub(super) minimized: Option<bool>,
     pub(super) thumbnail: bool,
+    #[serde(default)]
+    fixed_size: bool,
 }
 
 #[derive(Default)]
@@ -94,7 +96,13 @@ fn destination(entry: &Parked, screen: &DisplayInfo, same: bool) -> Frame {
     f.height = f.height.min(screen.height);
     f.x = f.x.clamp(screen.x, screen.x + (screen.width - f.width));
     f.y = f.y.clamp(screen.y, screen.y + (screen.height - f.height));
-    f
+    // Clamp the origin using the portion that fits, but never advertise
+    // an AXSize write the app cannot accept for an early return.
+    if entry.fixed_size {
+        f.with_current_size(entry.frame)
+    } else {
+        f
+    }
 }
 
 fn visible_main(mut main: DisplayInfo) -> DisplayInfo {
@@ -216,6 +224,7 @@ impl Journal {
         frame: Frame,
         minimized: Option<bool>,
         thumbnail: bool,
+        fixed_size: bool,
     ) -> Result<Option<Pending>, String> {
         let agents = virtual_display::list();
         if agents.is_empty() {
@@ -238,6 +247,7 @@ impl Journal {
                 frame,
                 minimized,
                 thumbnail,
+                fixed_size,
             })
         })
     }
@@ -425,6 +435,7 @@ mod tests {
             frame: frame(1),
             minimized: Some(true),
             thumbnail: false,
+            fixed_size: false,
         })
     }
 
@@ -517,7 +528,26 @@ mod tests {
             height: 480.,
             ..screen(2)
         };
-        let fixed = destination(&entry, &visible, false).with_current_size(frame(2));
+        let fixed_entry = Parked {
+            fixed_size: true,
+            ..entry.clone()
+        };
+        let fixed = destination(&fixed_entry, &visible, false);
+        let screens = ReturnScreens {
+            user: vec![(screen(4), None)],
+            fallback: DisplayInfo {
+                display_id: 4,
+                ..visible.clone()
+            }
+            .into(),
+        };
+        let mut list = String::new();
+        Journal {
+            entries: vec![fixed_entry],
+            ..Journal::default()
+        }
+        .describe_on(&mut list, &screens);
+        assert!(list.contains("returns to display 4 at x=50, y=60, width=700, height=560."));
         assert_eq!(
             fixed,
             Frame {

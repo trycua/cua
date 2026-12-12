@@ -300,6 +300,7 @@ fn apply_frame(
                             current,
                             minimized,
                             before.is_thumbnail_of(current),
+                            !is_attribute_settable(target, "AXSize"),
                         )?,
                         Operation::Restore(_, Some(display))
                             if !parking::overlaps(display, current) =>

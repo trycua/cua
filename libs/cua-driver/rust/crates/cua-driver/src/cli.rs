@@ -4095,9 +4095,7 @@ fn run_permissions_status(json: bool) {
             }
             return;
         }
-        result
-            .and_then(|res| res.get("structuredContent").cloned())
-            .filter(|status| status.get("accessibility").is_some())
+        result.as_ref().and_then(daemon_permission_status)
     } else {
         None
     };
@@ -4140,6 +4138,13 @@ fn run_permissions_status(json: bool) {
         return;
     }
     print!("{}", permission_status_text(&structured, cli_name));
+}
+
+fn daemon_permission_status(result: &serde_json::Value) -> Option<serde_json::Value> {
+    result
+        .get("structuredContent")
+        .filter(|status| status.get("accessibility").is_some())
+        .cloned()
 }
 
 /// Trust the booleans only when they belong to the Cua Driver app itself
@@ -7486,6 +7491,27 @@ mod tests {
             args.get("probe_direct_capture"),
             Some(&serde_json::json!(false))
         );
+    }
+
+    #[test]
+    fn permission_status_preserves_native_fields_without_macos_grants() {
+        use serde_json::json;
+
+        for status in [
+            json!({
+                "uia": true, "post_message": true, "elevated": true,
+                "integrity_level": "High", "integrity_level_rid": 12288,
+            }),
+            json!({
+                "uia": true, "post_message": true, "elevated": false,
+                "integrity_level": "Unavailable", "integrity_level_rid": null,
+            }),
+            json!({"x11": false, "wayland": true, "atspi": false, "xsend_event": false}),
+        ] {
+            let result = json!({"structuredContent": status});
+            assert_eq!(daemon_permission_status(&result), Some(status));
+        }
+        assert_eq!(daemon_permission_status(&json!({"structuredContent": {}})), None);
     }
 
     #[test]

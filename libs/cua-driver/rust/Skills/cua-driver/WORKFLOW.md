@@ -56,7 +56,7 @@ The accessibility model may lag or disagree with rendered state: Electron text s
 
 Use the `element_token` `<snapshot_id>:N` for row `[N]` of the latest snapshot of the intended window, for example `"s0000002a:11"`. A bare `"11"` is accepted only together with `window_id`, and only while the current snapshot is the one your read printed: as soon as that window is read again the number no longer says which read it came from, and the call is refused with `stale_bare_row` naming the current token for that row. It is never re-pointed at whatever element now sits at row 11. Do not mix a row number from one read with the `snapshot_id` of another. A later snapshot can invalidate a pending action, including when another agent observes the same window.
 
-Example CLI window action, with IDs and token replaced from the preceding response:
+Example CLI window action, with IDs and token replaced from the preceding response. The `session` label is not optional for a multi-call CLI run: tokens and captures resolve only in the session that read them, and an unnamed CLI call's session ends with that call. Pass the same label on the read and the action:
 
 ```bash
 cua-driver click '{"target":{"kind":"window","pid":844,"window_id":10725},"element_token":"s0000002a:14","session":"run-1"}'

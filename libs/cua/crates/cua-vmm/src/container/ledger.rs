@@ -46,6 +46,31 @@ impl PullLedger {
         Self { dir: dir.into() }
     }
 
+    /// Never infer ownership on Desktop or the VM from a pre-upgrade
+    /// record: either engine could have written it, even for the same id.
+    pub fn for_endpoint(self, uri: &str) -> Self {
+        if !cfg!(target_os = "macos") {
+            return self;
+        }
+        if crate::managed::is_endpoint(uri) {
+            self.builtin()
+        } else if super::engine::classify(uri) == super::EngineKind::DockerDesktop {
+            self.desktop()
+        } else {
+            self
+        }
+    }
+
+    /// The built-in engine's records are invisible to a system engine scan.
+    pub fn builtin(self) -> Self {
+        Self::new(self.dir.join("builtin"))
+    }
+
+    /// The local Docker Desktop engine.
+    pub fn desktop(self) -> Self {
+        Self::new(self.dir.join("desktop"))
+    }
+
     /// The directory.
     pub fn dir(&self) -> &Path {
         &self.dir

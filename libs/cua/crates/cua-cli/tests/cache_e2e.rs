@@ -54,20 +54,21 @@ fn pull_three_prune_with_budget_running_sandbox_survives() {
     let mut h = Home::new();
     // The real engine (HOME is a temp dir, so point the docker config back
     // at the engine this user runs), a temp cua home, nothing automatic.
-    if let Ok(host) = std::env::var("DOCKER_HOST") {
-        h.set("DOCKER_HOST", host);
-    } else if let Some(sock) = [
-        format!(
-            "{}/.colima/default/docker.sock",
-            std::env::var("HOME").unwrap()
-        ),
-        format!("{}/.docker/run/docker.sock", std::env::var("HOME").unwrap()),
-        "/var/run/docker.sock".to_string(),
-    ]
-    .into_iter()
-    .find(|p| std::path::Path::new(p).exists())
-    {
-        h.set("DOCKER_HOST", format!("unix://{sock}"));
+    let endpoint = std::env::var("DOCKER_HOST").ok().or_else(|| {
+        [
+            format!(
+                "{}/.colima/default/docker.sock",
+                std::env::var("HOME").unwrap()
+            ),
+            format!("{}/.docker/run/docker.sock", std::env::var("HOME").unwrap()),
+            "/var/run/docker.sock".to_string(),
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .map(|sock| format!("unix://{sock}"))
+    });
+    if let Some(uri) = &endpoint {
+        h.set("DOCKER_HOST", uri.as_str());
     }
     h.set("CUA_CACHE_AUTO_GC", "0")
         .set("CUA_DAEMON_MAINTENANCE", "0")
@@ -75,7 +76,8 @@ fn pull_three_prune_with_budget_running_sandbox_survives() {
         .set("LUME_API", "http://127.0.0.1:9");
     let name = format!("cua-e2e-disk-{:08x}", rand_u32());
 
-    let ledger = cua_vmm::container::ledger::PullLedger::new(h.cua_home().join("docker/pulls"));
+    let ledger = cua_vmm::container::ledger::PullLedger::new(h.cua_home().join("docker/pulls"))
+        .for_endpoint(endpoint.as_deref().unwrap_or_default());
     // What the engine holds for this test: the pinned references the SDK
     // recorded (a pull resolves the tag to a digest; an image already in
     // the engine is never recorded, so it is never a candidate).

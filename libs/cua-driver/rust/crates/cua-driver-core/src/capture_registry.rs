@@ -522,8 +522,7 @@ impl CaptureLookupError {
 pub const CAPTURE_SESSION_HINT: &str =
     "Captures belong to the session that took them, and an unnamed one-shot CLI call's \
      session ends with that call, so pass the same \"session\" label to the capture read and \
-     to this call. If both already share a label, the capture was spent by an earlier action \
-     or its session ended: take a fresh capture in that session.";
+     to this call. If both already share a label, take a fresh capture in that session.";
 
 impl CaptureLookupError {
     /// Session recovery hint for misses a missing or mismatched `session`

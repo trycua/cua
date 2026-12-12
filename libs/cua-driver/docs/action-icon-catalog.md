@@ -195,11 +195,10 @@ distinct resolved action IDs.
 | `check_for_update`         | `update.inspect`                                      |
 | `install_ffmpeg`           | `dependency.ffmpeg.plan`, `dependency.ffmpeg.install` |
 
-## Complete public tool-name union
+## Public tool icons
 
-The source-built macOS registry contains 50 tools. Windows adds
-`debug_window_info` and shares `get_user_input_events` with macOS. Linux adds four low-level
-pointer tools. The union is 55 public tool names.
+Windows and macOS share `get_user_input_events`. For the full list of tools
+available on each platform, see the [generated MCP reference](../../../docs/content/docs/cua-driver/reference/mcp-tools/index.mdx).
 
 |   # | Tool                       | Category                    | Platform                              | Primary icon intent                                                   |
 | --: | -------------------------- | --------------------------- | ------------------------------------- | --------------------------------------------------------------------- |

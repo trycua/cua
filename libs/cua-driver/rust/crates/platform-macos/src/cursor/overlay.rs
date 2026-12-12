@@ -98,6 +98,36 @@ static RENDER_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
 /// settles well inside it; a stalled render loop must never wedge a tool.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Environment variable a host sets to `1` to keep the agent cursor above every
+/// application window instead of directly above its target window.
+///
+/// By default the overlay sits at the normal window level, ordered just above
+/// the window being driven, so it never paints over an unrelated foreground
+/// app. A host that drives windows *behind* the user's (background computer
+/// use) then never shows the cursor, because the user's own windows cover the
+/// target. With this set, the overlay lives at the status window level: always
+/// visible, still click-through (`ignoresMouseEvents`), still excluded from the
+/// driver's own per-window captures. Each display's window covers only the last
+/// active cursor, so other sessions' cursors are not drawn while one is active.
+/// Read once, at overlay start.
+pub const OVERLAY_ABOVE_ALL_ENV: &str = "CUA_DRIVER_OVERLAY_ABOVE_ALL";
+
+/// `NSStatusWindowLevel` (25): above normal and floating windows and the menu bar (24), below
+/// pop-up menus (101).
+const ABOVE_ALL_WINDOW_LEVEL: i64 = 25;
+
+/// Whether the host asked for the above-all overlay (see [`OVERLAY_ABOVE_ALL_ENV`]).
+pub(crate) fn overlay_above_all() -> bool {
+    static ABOVE_ALL: OnceLock<bool> = OnceLock::new();
+    *ABOVE_ALL
+        .get_or_init(|| above_all_requested(std::env::var(OVERLAY_ABOVE_ALL_ENV).ok().as_deref()))
+}
+
+/// Only the exact value `1` turns it on, like the driver's other boolean host variables.
+fn above_all_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 /// Whether the overlay windows are ordered in, as `request << 2 | state`.
 /// The render loop requests a show under a new request id; the main queue
 /// settles that request once, confirming it when AppKit ordered the windows
@@ -284,6 +314,27 @@ fn paint_main_screen(pm: &mut tiny_skia::Pixmap, map: &RenderMap, origin: (f64, 
     );
 }
 
+/// Prefer the last command's cursor, then the last painted cursor, then
+/// the most recently inserted drawable session.
+fn focus_cursor(map: &RenderMap) -> Option<&CursorKey> {
+    let drawable = |key: &&CursorKey| {
+        map.cursors
+            .get(*key)
+            .is_some_and(cursor_is_externally_visible)
+    };
+    map.last_active
+        .as_ref()
+        .filter(drawable)
+        .or_else(|| map.platform.drawn.as_ref().filter(drawable))
+        .or_else(|| {
+            map.cursors
+                .iter()
+                .rev()
+                .find(|(_, rs)| cursor_is_externally_visible(rs))
+                .map(|(key, _)| key)
+        })
+}
+
 fn finite_position(pos: (f64, f64)) -> bool {
     pos.0.is_finite() && pos.1.is_finite()
 }
@@ -328,7 +379,7 @@ fn paint_surface<'a>(
 /// nothing paints.
 #[cfg(test)]
 fn paint_bounds(map: &RenderMap) -> Option<[f64; 4]> {
-    cursor_paint_bounds(map.cursors.values(), main_geometry(map))
+    cursor_paint_bounds(map.cursors.values(), main_geometry(map), false)
 }
 
 #[cfg(test)]
@@ -342,6 +393,7 @@ fn main_geometry(map: &RenderMap) -> SurfaceGeometry {
 fn cursor_paint_bounds<'a>(
     cursors: impl Iterator<Item = &'a RenderState>,
     geometry: SurfaceGeometry,
+    above_all: bool,
 ) -> Option<[f64; 4]> {
     let mut bounds: Option<[f64; 4]> = None;
     let mut add = |[x0, y0, x1, y1]: [f64; 4]| {
@@ -361,10 +413,11 @@ fn cursor_paint_bounds<'a>(
         if !finite_position(core.pos) || !core.is_revealed() || core.pinned_target_off_workspace {
             continue;
         }
-        if core
-            .theme
-            .as_ref()
-            .is_some_and(|theme| theme.id != cursor_overlay::DEFAULT_THEME_ID)
+        if !above_all
+            && core
+                .theme
+                .as_ref()
+                .is_some_and(|theme| theme.id != cursor_overlay::DEFAULT_THEME_ID)
         {
             add([ox, oy, ox + w, oy + h]);
         }
@@ -394,7 +447,7 @@ fn cursor_paint_bounds<'a>(
                 ]);
             }
         }
-        if let Some([x, y, w, h]) = core.effect_bounds() {
+        if let Some([x, y, w, h]) = core.effect_bounds().filter(|_| !above_all) {
             add([x, y, x + w, y + h]);
         }
     }
@@ -409,10 +462,7 @@ fn cursor_paint_bounds<'a>(
 /// Whether any composed tile holds a visible pixel. The overlay windows stay
 /// ordered out while none does.
 fn tiles_have_pixels<'a>(tiles: impl IntoIterator<Item = &'a Option<PaintTile>>) -> bool {
-    tiles
-        .into_iter()
-        .flatten()
-        .any(|tile| tile.pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0))
+    tiles.into_iter().flatten().any(PaintTile::has_pixels)
 }
 
 /// One frame's pixels and where they sit on their display.
@@ -423,6 +473,12 @@ struct PaintTile {
     pixmap: tiny_skia::Pixmap,
 }
 
+impl PaintTile {
+    fn has_pixels(&self) -> bool {
+        self.pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0)
+    }
+}
+
 /// Paint only the region this frame covers.
 #[cfg(test)]
 fn paint_tile(map: &RenderMap) -> Option<PaintTile> {
@@ -430,15 +486,21 @@ fn paint_tile(map: &RenderMap) -> Option<PaintTile> {
 }
 
 fn paint_tile_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<PaintTile> {
-    cursor_tile(map.cursors.values(), geometry)
+    cursor_tile(map.cursors.values(), geometry, false)
+}
+
+fn above_all_tile(map: &RenderMap, geometry: SurfaceGeometry) -> Option<PaintTile> {
+    let cursor = map.cursors.get(focus_cursor(map)?)?;
+    cursor_tile(std::iter::once(cursor), geometry, true).filter(|tile| tile.has_pixels())
 }
 
 /// The composed tile of `cursors` on one display.
 fn cursor_tile<'a>(
     cursors: impl Iterator<Item = &'a RenderState> + Clone,
     geometry: SurfaceGeometry,
+    above_all: bool,
 ) -> Option<PaintTile> {
-    let [left, top, right, bottom] = cursor_paint_bounds(cursors.clone(), geometry)?;
+    let [left, top, right, bottom] = cursor_paint_bounds(cursors.clone(), geometry, above_all)?;
     let scale = geometry.scale.max(1.0);
     let mut pixmap = tiny_skia::Pixmap::new(
         ((right - left) * scale).ceil() as u32,
@@ -479,6 +541,8 @@ struct MacScreen {
     /// rendered cursor is crisp at native resolution instead of being
     /// bilinear-upsampled by Core Animation from a logical-pixel buffer.
     backing_scale: f64,
+    /// Session with visible pixels in the last above-all frame.
+    drawn: Option<CursorKey>,
 }
 
 type RenderMap = cursor_overlay::RenderMap<RenderState, MacScreen>;
@@ -520,8 +584,9 @@ fn cursor_paints_on_a_display(
     mut displays: impl Iterator<Item = SurfaceGeometry>,
 ) -> bool {
     cursor_is_externally_visible(state)
-        && displays
-            .any(|geometry| tiles_have_pixels(&[cursor_tile(std::iter::once(state), geometry)]))
+        && displays.any(|geometry| {
+            tiles_have_pixels(&[cursor_tile(std::iter::once(state), geometry, false)])
+        })
 }
 
 /// The first painting cursor the overlay can be shown for: one pinned to a
@@ -536,7 +601,25 @@ fn showable_pin(
 }
 
 fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
+    apply_overlay_msg(map, msg, overlay_above_all())
+}
+
+fn apply_overlay_msg(map: &mut RenderMap, msg: OverlayMsg, above_all: bool) -> Option<CursorKey> {
+    // get_session refreshes a label even for a previously placed cursor.
+    // Keep the shared map's normal command ordering outside this mode.
+    let label_only = above_all
+        && matches!(
+            &msg,
+            OverlayMsg::Cmd(KeyedOverlayCommand {
+                cmd: OverlayCommand::SetSessionLabel(_),
+                ..
+            })
+        );
+    let previous = label_only.then(|| map.last_active.take());
     let outcome = map.apply_msg(msg);
+    if let Some(previous) = previous {
+        map.last_active = previous;
+    }
     if let MsgOutcome::Removed { key, .. } = &outcome {
         arrival_cancel(key);
     }
@@ -556,6 +639,7 @@ pub fn init(cfg: CursorConfig) {
         *RENDER.lock().unwrap() = Some(RenderMap::new(
             cfg,
             MacScreen {
+                drawn: None,
                 win_w: 0.0,
                 win_h: 0.0,
                 backing_scale: 1.0,
@@ -641,10 +725,13 @@ pub fn is_visible_for_session(key: &str) -> bool {
         .lock()
         .ok()
         .and_then(|guard| {
-            guard
-                .as_ref()
-                .and_then(|map| map.cursors.get(key))
-                .map(cursor_is_externally_visible)
+            guard.as_ref().and_then(|map| {
+                // Above-all mode draws only the active cursor (`focus_cursor`).
+                if overlay_above_all() {
+                    return Some(map.platform.drawn.as_deref() == Some(key));
+                }
+                map.cursors.get(key).map(cursor_is_externally_visible)
+            })
         })
         .unwrap_or(false)
 }
@@ -980,6 +1067,12 @@ struct DisplaySurface {
     win_ptr: usize,
     layer_ptr: usize,
     window_id: u32,
+    /// The display's AppKit frame `[x, y, width, height]` (bottom-left origin), where the window
+    /// starts. Above-all mode shrinks the window to the cursor's painted tile inside it.
+    display_frame: [f64; 4],
+    /// Above-all mode: the tile frame the window was last fitted to (`Some(None)`: ordered out);
+    /// `None` until the first fit.
+    fitted: Option<Option<[f64; 4]>>,
 }
 
 /// AppKit window creation and disposal are confined to its main queue.
@@ -1018,11 +1111,16 @@ unsafe fn create_surface(
     // otherwise show the overlay live while omitting it from an in-process
     // display recording.
     let _: () = msg_send![win, setSharingType: 1u64];
-    // NSNormalWindowLevel = 0.  The overlay lives at the normal window level so
+    // By default the overlay lives at NSNormalWindowLevel (0) so
     // it appears in CGWindowList layer=0 results (which agents inspect via
     // list_windows).  Z-ordering above the target is managed dynamically via
     // orderWindow:relativeTo: (see dispatch_pin_above / render_loop repin).
-    let _: () = msg_send![win, setLevel: 0i64];
+    let level = if overlay_above_all() {
+        ABOVE_ALL_WINDOW_LEVEL
+    } else {
+        0i64
+    };
+    let _: () = msg_send![win, setLevel: level];
     // Join every Space without participating in keyboard window cycling.
     let _: () = msg_send![win, setCollectionBehavior: (1u64 | (1<<8) | (1<<4) | (1<<6))];
     let _: () = msg_send![win, setReleasedWhenClosed: false];
@@ -1043,6 +1141,13 @@ unsafe fn create_surface(
         win_ptr: win as usize,
         layer_ptr: tile_layer as usize,
         window_id: u32::try_from(number).ok()?,
+        display_frame: [
+            screen_frame.origin.x,
+            screen_frame.origin.y,
+            screen_frame.size.width,
+            screen_frame.size.height,
+        ],
+        fitted: None,
     })
 }
 
@@ -1145,6 +1250,7 @@ fn render_loop(
     mut layout: super::display_layout::DisplayLayout,
     rx: std::sync::mpsc::Receiver<OverlayMsg>,
 ) {
+    let above_all = overlay_above_all();
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels can change
     let hover_poll_ms = Duration::from_millis(80);
     let mut last_tick = Instant::now();
@@ -1327,20 +1433,54 @@ fn render_loop(
         let mut has_pixels = painted;
         if had_msg || refit || hover_changed || frame_tick_needed || next_frame_tick_needed {
             let tiles = {
-                let guard = RENDER.lock().unwrap();
-                let Some(map) = guard.as_ref() else {
+                let mut guard = RENDER.lock().unwrap();
+                let Some(map) = guard.as_mut() else {
                     break;
                 };
                 note_overlay_frame(map.cursors.values().any(cursor_may_paint));
-                surfaces
+                let tiles = surfaces
                     .iter()
-                    .map(|surface| (surface.layer_ptr, paint_tile_for(map, surface.geometry)))
-                    .collect::<Vec<_>>()
+                    .map(|surface| {
+                        if above_all {
+                            above_all_tile(map, surface.geometry)
+                        } else {
+                            paint_tile_for(map, surface.geometry)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if above_all {
+                    map.platform.drawn = if tiles.iter().any(Option::is_some) {
+                        focus_cursor(map).cloned()
+                    } else {
+                        None
+                    };
+                }
+                tiles
             };
-            has_pixels = tiles_have_pixels(tiles.iter().map(|(_, tile)| tile));
+            // Only normal-level windows use the shared target-relative show request.
+            has_pixels = !above_all && tiles_have_pixels(&tiles);
             painted = has_pixels;
-            for (layer, tile) in tiles {
-                dispatch_set_layer_contents(layer, tile);
+            for (surface, mut tile) in surfaces.iter_mut().zip(tiles) {
+                if above_all {
+                    // The window covers only the painted cursor, never the whole display: a
+                    // full-display window above every app would sit under every point of the
+                    // screen and break other tools' point hit-testing. It is moved (and shown or
+                    // hidden) only when its tile changes, and once per new cursor command, so a
+                    // same-level window that covered a resting cursor gives way. The tile then
+                    // fills the window from its origin.
+                    let wanted = tile.as_ref().map(|tile| tile.frame);
+                    if had_msg || surface.fitted != Some(wanted) {
+                        // Ordered front only when it was hidden (or unknown), or on a new
+                        // command; a gliding cursor's window is only moved.
+                        let raise = had_msg || !matches!(surface.fitted, Some(Some(_)));
+                        surface.fitted = Some(wanted);
+                        dispatch_fit_window(surface.win_ptr, surface.display_frame, wanted, raise);
+                    }
+                    if let Some(tile) = tile.as_mut() {
+                        tile.frame = [0.0, 0.0, tile.frame[2], tile.frame[3]];
+                    }
+                }
+                dispatch_set_layer_contents(surface.layer_ptr, tile);
             }
         }
 
@@ -1456,6 +1596,67 @@ fn cursor_is_externally_visible(state: &RenderState) -> bool {
         && !state.core.pinned_target_off_workspace
         && finite_position(state.core.pos)
         && state.core.idle_alpha >= 0.004
+}
+
+/// Above-all mode: resize overlay window `win_ptr` to `tile` (display-local points, top-left origin)
+/// inside the display whose AppKit frame is `display_frame` and order it front, or order it out when
+/// nothing is painted. Queued on the main queue before the tile's contents, so the window is in place
+/// when they land. The render loop calls it when the tile frame changes and once per new cursor
+/// command.
+fn dispatch_fit_window(
+    win_ptr: usize,
+    display_frame: [f64; 4],
+    tile: Option<[f64; 4]>,
+    raise: bool,
+) {
+    #[link(name = "System", kind = "framework")]
+    extern "C" {
+        static _dispatch_main_q: u8;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+    }
+
+    unsafe extern "C" fn fit_cb(ctx: *mut c_void) {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSRect;
+        let (win_ptr, display_frame, tile, raise): (usize, [f64; 4], Option<[f64; 4]>, bool) =
+            *Box::from_raw(ctx as *mut _);
+        let win = win_ptr as *mut AnyObject;
+        if let Some(tile) = tile {
+            let [x, y, w, h] = fitted_window_frame(display_frame, tile);
+            let frame = NSRect::new(
+                objc2_foundation::NSPoint::new(x, y),
+                objc2_foundation::NSSize::new(w, h),
+            );
+            let _: () = msg_send![win, setFrame: frame display: false];
+            // Shown (when it was hidden, or once per new command) without activating the
+            // driver; the level keeps it above every app window.
+            if raise {
+                let _: () = msg_send![win, orderFrontRegardless];
+            }
+        } else {
+            // Nothing painted: out of the window list, so no hit test anywhere can find it.
+            let _: () = msg_send![win, orderOut: std::ptr::null::<AnyObject>()];
+        }
+    }
+
+    let payload = Box::new((win_ptr, display_frame, tile, raise));
+    unsafe {
+        let main_queue = &raw const _dispatch_main_q as *const c_void;
+        dispatch_async_f(main_queue, Box::into_raw(payload) as *mut c_void, fit_cb);
+    }
+}
+
+/// The AppKit window frame for [`dispatch_fit_window`]: the tile (display-local, top-left origin)
+/// flipped into the display's bottom-left coordinates.
+fn fitted_window_frame(display_frame: [f64; 4], tile: [f64; 4]) -> [f64; 4] {
+    let [dx, dy, _, dh] = display_frame;
+    let [left, top, w, h] = tile;
+    [dx + left, dy + dh - top - h, w, h]
 }
 
 /// Place `tile` on the tile `CALayer` via `dispatch_async(main_queue, ...)`;
@@ -2011,10 +2212,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_above_all_window_covers_only_the_painted_tile() {
+        // A 3008 x 1692 display whose AppKit origin is (0, 0); a 96 x 96 tile 200 pt from the top.
+        let display = [0.0, 0.0, 3008.0, 1692.0];
+        assert_eq!(
+            fitted_window_frame(display, [500.0, 200.0, 96.0, 96.0]),
+            [500.0, 1692.0 - 200.0 - 96.0, 96.0, 96.0]
+        );
+        // A display left of and above the primary keeps its own origin.
+        assert_eq!(
+            fitted_window_frame([-2048.0, -378.0, 2048.0, 2304.0], [10.0, 20.0, 50.0, 60.0]),
+            [-2038.0, -378.0 + 2304.0 - 20.0 - 60.0, 50.0, 60.0]
+        );
+    }
+
+    #[test]
+    fn overlay_above_all_needs_exactly_one() {
+        assert!(above_all_requested(Some("1")));
+        assert!(!above_all_requested(None));
+        assert!(!above_all_requested(Some("")));
+        assert!(!above_all_requested(Some("0")));
+        assert!(!above_all_requested(Some("true")));
+    }
+
     fn empty_map() -> RenderMap {
         RenderMap::new(
             CursorConfig::default(),
             MacScreen {
+                drawn: None,
                 win_w: 100.0,
                 win_h: 100.0,
                 backing_scale: 1.0,
@@ -2539,6 +2765,7 @@ mod tests {
                         let mut map = RenderMap::new(
                             CursorConfig::default(),
                             MacScreen {
+                                drawn: None,
                                 win_w: 400.0,
                                 win_h: 300.0,
                                 backing_scale: scale,
@@ -2605,6 +2832,97 @@ mod tests {
         theme.id = "com.example.custom".into();
         map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(theme));
         assert_eq!(paint_bounds(&map), Some([0.0, 0.0, 400.0, 300.0]));
+    }
+
+    #[test]
+    fn an_above_all_tile_covers_only_the_last_active_cursor() {
+        let geometry = SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, 3000.0, 1600.0), 2.0);
+        let mut map = empty_map();
+        placed(&mut map, "sessA").core.pos = (200.0, 200.0);
+        placed(&mut map, "sessB").core.pos = (2700.0, 1400.0);
+        map.last_active = Some("sessB".to_owned());
+        // A custom theme would paint the whole screen in the default mode.
+        let mut theme = (*cursor_overlay::embedded_default_theme()).clone();
+        theme.id = "com.example.custom".into();
+        map.cursors.get_mut("sessB").unwrap().core.theme = Some(std::sync::Arc::new(theme));
+        assert_eq!(
+            cursor_paint_bounds(map.cursors.values(), geometry, false),
+            Some([0.0, 0.0, 3000.0, 1600.0])
+        );
+
+        let [left, top, width, height] = above_all_tile(&map, geometry).unwrap().frame;
+        assert!(
+            width <= 400.0 && height <= 400.0,
+            "{:?}",
+            [left, top, width, height]
+        );
+        assert!(
+            left <= 2700.0 && 2700.0 <= left + width && top <= 1400.0 && 1400.0 <= top + height
+        );
+    }
+
+    #[test]
+    fn a_session_that_is_active_but_not_placed_does_not_hide_the_drawn_cursor() {
+        // `get_session` labels session B, which makes it last active without placing it.
+        let geometry = SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, 800.0, 600.0), 2.0);
+        let mut map = empty_map();
+        placed(&mut map, "sessA").core.pos = (400.0, 300.0);
+        placed(&mut map, "sessB").core.pos = (f64::NAN, f64::NAN);
+        map.last_active = Some("sessB".to_owned());
+        assert_eq!(focus_cursor(&map).map(String::as_str), Some("sessA"));
+        let [left, top, width, height] = above_all_tile(&map, geometry).unwrap().frame;
+        assert!(left <= 400.0 && 400.0 <= left + width && top <= 300.0 && 300.0 <= top + height);
+    }
+
+    #[test]
+    fn inspecting_another_session_preserves_above_all_focus() {
+        let mut map = empty_map();
+        placed(&mut map, "sessA").core.pos = (100.0, 100.0);
+        placed(&mut map, "sessB").core.pos = (500.0, 400.0);
+        map.last_active = Some("sessA".to_owned());
+        // get_session emits a label for both previously placed and new cursors.
+        for key in ["sessB", "sessC"] {
+            apply_overlay_msg(
+                &mut map,
+                OverlayMsg::Cmd(KeyedOverlayCommand {
+                    key: key.to_owned(),
+                    cmd: OverlayCommand::SetSessionLabel(key.to_owned()),
+                }),
+                true,
+            );
+            assert_eq!(focus_cursor(&map).map(String::as_str), Some("sessA"));
+            assert_eq!(map.cursors[key].core.session_label.as_deref(), Some(key));
+        }
+    }
+
+    #[test]
+    fn a_disabled_cursor_is_never_drawn() {
+        let mut map = empty_map();
+        placed(&mut map, "sessA").core.pos = (100.0, 100.0);
+        map.cursors.get_mut("sessA").unwrap().core.cfg.enabled = false;
+        map.last_active = Some("sessA".to_owned());
+        assert_eq!(focus_cursor(&map), None);
+    }
+
+    #[test]
+    fn an_above_all_tile_paints_only_the_active_cursor() {
+        let geometry = SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, 800.0, 600.0), 2.0);
+        let mut alone = empty_map();
+        placed(&mut alone, "sessB").core.pos = (400.0, 300.0);
+        alone.last_active = Some("sessB".to_owned());
+        let expected = above_all_tile(&alone, geometry).unwrap();
+
+        // A second session's cursor close enough to fall inside B's tile.
+        let mut both = empty_map();
+        placed(&mut both, "sessA").core.pos = (420.0, 320.0);
+        placed(&mut both, "sessB").core.pos = (400.0, 300.0);
+        both.last_active = Some("sessB".to_owned());
+        let tile = above_all_tile(&both, geometry).unwrap();
+        assert_eq!(tile.frame, expected.frame);
+        assert!(
+            tile.pixmap.data() == expected.pixmap.data(),
+            "another session's cursor was painted"
+        );
     }
 
     #[test]

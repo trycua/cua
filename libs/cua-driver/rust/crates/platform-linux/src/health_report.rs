@@ -457,7 +457,7 @@ async fn check_wayland_backend() -> CheckEntry {
         &snap,
         portal_input_enabled(),
         remote_desktop_portal_reachable,
-        target_activation_available(),
+        target_activation_available(snap.kwin),
     );
     if let Some(note) = tokio::task::spawn_blocking(compositor_note)
         .await
@@ -493,6 +493,11 @@ fn classify_wayland_backend(
     }
     if !snap.virtual_pointer {
         if remote_desktop_portal_reachable && target_activation_available {
+            let targeting = if snap.kwin {
+                "The KWin input gate restricts foreground input to the target window or its transients."
+            } else {
+                "The compositor helper also provides verified target activation before focus-bound portal input."
+            };
             return CheckEntry::pass(
                 NAME_WAYLAND_BACKEND,
                 format!(
@@ -502,9 +507,23 @@ fn classify_wayland_backend(
                      select_devices → start → connect_to_eis handshake is NOT \
                      exercised here, to avoid a consent prompt on every doctor \
                      run, so this is not a guarantee that injection succeeds). \
-                     The compositor helper also provides verified target \
-                     activation before focus-bound portal input."
+                     {targeting}"
                 ),
+            );
+        }
+        if remote_desktop_portal_reachable && snap.kwin {
+            return CheckEntry::fail(
+                NAME_WAYLAND_BACKEND,
+                format!(
+                    "The RemoteDesktop portal is reachable, but the KWin input gate \
+                     is unavailable ({msg}). A focus change could send portal/libei \
+                     input to the wrong application, so cua-driver refuses foreground \
+                     dispatch."
+                ),
+                "Run `cua-driver kwin-capture status` to check the Cua KWin helper. \
+                 Install kwin-target-helper (protocol 2) built for your KWin version \
+                 and run `cua-driver kwin-capture on` to load it. AT-SPI actions \
+                 remain available.",
             );
         }
         if remote_desktop_portal_reachable {
@@ -518,10 +537,8 @@ fn classify_wayland_backend(
                      refuses foreground dispatch."
                 ),
                 "On GNOME, install and enable the bundled WinRects Shell helper, then \
-                 log out and back in. On KDE, foreground input needs the Cua KWin \
-                 helper (kwin-target-helper, protocol 2) installed and \
-                 `cua-driver kwin-capture on`, which loads it; AX actions and exact background \
-                 refusals remain usable.",
+                 log out and back in. AX actions and exact background refusals remain \
+                 usable.",
             );
         }
         if portal_libei_enabled {
@@ -674,13 +691,13 @@ fn portal_input_enabled() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn target_activation_available() -> bool {
+fn target_activation_available(kwin: bool) -> bool {
     crate::wayland::kwin_helper::available()
-        || crate::wayland::shell_helper::list_windows(None).is_some()
+        || (!kwin && crate::wayland::shell_helper::list_windows(None).is_some())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn target_activation_available() -> bool {
+fn target_activation_available(_kwin: bool) -> bool {
     false
 }
 
@@ -781,6 +798,7 @@ struct WaylandManagers {
     ext_output_image_capture_source: bool,
     virtual_pointer: bool,
     wl_shm: bool,
+    kwin: bool,
 }
 
 /// `PRETTY_NAME=` out of `/etc/os-release`. Fails to "Linux" so the
@@ -947,6 +965,7 @@ mod tests {
             ext_output_image_capture_source: false,
             virtual_pointer: false,
             wl_shm: true,
+            kwin: false,
         };
 
         let entry = classify_wayland_backend(&snap, true, true, true);
@@ -965,6 +984,7 @@ mod tests {
             ext_output_image_capture_source: false,
             virtual_pointer: false,
             wl_shm: true,
+            kwin: false,
         };
 
         let entry = classify_wayland_backend(&snap, true, false, false);
@@ -987,6 +1007,7 @@ mod tests {
             ext_output_image_capture_source: false,
             virtual_pointer: false,
             wl_shm: true,
+            kwin: false,
         };
 
         let entry = classify_wayland_backend(&snap, true, true, false);
@@ -999,6 +1020,45 @@ mod tests {
         );
         assert!(
             entry.message.contains("wrong application"),
+            "{}",
+            entry.message
+        );
+        let hint = entry.hint.as_deref().unwrap_or("");
+        assert!(hint.contains("WinRects"), "{hint}");
+        assert!(!hint.contains("KWin"), "{hint}");
+    }
+
+    #[test]
+    fn wayland_backend_reports_whether_the_kwin_input_gate_is_available() {
+        let snap = WaylandManagers {
+            foreign_toplevel: false,
+            screencopy: false,
+            ext_image_copy_capture: false,
+            ext_output_image_capture_source: false,
+            virtual_pointer: false,
+            wl_shm: true,
+            kwin: true,
+        };
+
+        let entry = classify_wayland_backend(&snap, true, true, false);
+
+        assert_eq!(entry.status, CheckStatus::Fail);
+        assert!(entry.message.contains("KWin"), "{}", entry.message);
+        assert!(
+            entry.message.contains("wrong application"),
+            "{}",
+            entry.message
+        );
+        let hint = entry.hint.as_deref().unwrap_or("");
+        assert!(hint.contains("protocol 2"), "{hint}");
+        assert!(hint.contains("kwin-capture status"), "{hint}");
+        assert!(hint.contains("kwin-capture on"), "{hint}");
+        assert!(!hint.contains("WinRects"), "{hint}");
+
+        let entry = classify_wayland_backend(&snap, true, true, true);
+        assert_eq!(entry.status, CheckStatus::Pass);
+        assert!(
+            entry.message.contains("KWin input gate"),
             "{}",
             entry.message
         );

@@ -206,7 +206,7 @@ impl Dispatch<ZxdgOutputV1, usize> for Report {
 /// the names change between releases: 6.8 replaced `kde_output_device_v2` with
 /// `kde_output_device_registry_v2`, and an exact match then looks like another
 /// compositor and silently loses the logical frame.
-fn announces_kwin(interface: &str) -> bool {
+pub(crate) fn announces_kwin(interface: &str) -> bool {
     interface.starts_with("kde_output_")
 }
 

@@ -31,6 +31,12 @@ AT-SPI does not change that. See
 checks the window's current PID, and it returns `foreground_unavailable` when
 another process owns the window.
 
+When the RemoteDesktop portal is reachable, `cua-driver doctor` reports whether
+the KWin input gate is available in the `wayland_backend` check. If the gate
+is missing, run `cua-driver kwin-capture status`. Install the protocol 2 helper
+built for your KWin version and run `cua-driver kwin-capture on` to load it.
+A passing check does not exercise the portal consent prompt or send input.
+
 ## Turning it on and off
 
 The adapter is off by default on every KWin release. The person running the

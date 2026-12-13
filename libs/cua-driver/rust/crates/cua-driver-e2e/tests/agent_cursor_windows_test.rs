@@ -265,7 +265,10 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         assert_not_topmost(overlay);
 
         assert_idle_popup_z_order(overlay, HWND(target.native_id as *mut _));
-        assert_eq!(unsafe { GetForegroundWindow().0 as u64 }, foreground.native_id);
+        assert_eq!(
+            unsafe { GetForegroundWindow().0 as u64 },
+            foreground.native_id
+        );
 
         let disabled = driver.call(
             "set_agent_cursor_enabled",

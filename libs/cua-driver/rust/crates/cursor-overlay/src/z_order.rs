@@ -21,8 +21,10 @@
 //!   the user's foreground keeps rendering on top of the synthetic cursor.
 //!   A popup the target's own app opened above it (context menu, dropdown)
 //!   is part of the application under test, not a third window: the overlay
-//!   sits one position above that popup instead, entering the always-on-top
-//!   band only while the popup itself is there. Windows implements this today.
+//!   sits one position above that popup instead. Windows matches the band
+//!   of the selected window, including a topmost target. For unowned menus,
+//!   Windows requires a topmost popup on the target UI thread that touches
+//!   or overlaps the target. Other platforms still pin to the target itself.
 //!
 //! - `target = None` — the overlay must reliably sit at the top of the
 //!   **non-topmost** band. It must never remain persistently promoted into the

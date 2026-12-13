@@ -113,7 +113,7 @@ fn immersive_window_info(hwnd: u64) -> Option<WindowInfo> {
 
 /// Immersive flyouts need positive evidence that they are uncloaked.
 /// For ordinary windows a failed DWM query leaves visibility unchanged.
-fn window_is_cloaked(hwnd: HWND) -> Option<bool> {
+pub(crate) fn window_is_cloaked(hwnd: HWND) -> Option<bool> {
     let mut cloaked = 0u32;
     unsafe {
         DwmGetWindowAttribute(
@@ -231,7 +231,7 @@ fn target_dismissed(current_pid: Option<u32>, snapshot_pid: u32, hidden: bool) -
     }
 }
 
-fn owner_chain_reaches_target(
+pub(crate) fn owner_chain_reaches_target(
     target: u64,
     actual: u64,
     mut owner_of: impl FnMut(u64) -> Option<u64>,

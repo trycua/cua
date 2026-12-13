@@ -1601,19 +1601,8 @@ unsafe fn topmost_of(ids: &[u64]) -> Option<u64> {
     ids.first().copied()
 }
 
-/// The window the overlay pins just above for `target`: the highest visible
-/// popup window of `target`'s process stacked above `target`, or `target`
-/// itself when there is none.
-///
-/// A context menu, dropdown or tooltip is its own top-level window, stacked
-/// above the window that opened it and usually in the topmost band. A WPF
-/// `ContextMenu` popup is not even owned by its window (its owner is null), so
-/// this matches on the process. Pinning above `target` alone left the agent
-/// cursor drawn UNDER the menu its own right-click had just opened.
-///
-/// Only captionless `WS_POPUP` windows count, so a separate captioned window
-/// of the same app (a second document, a floating tool window) does not pull
-/// the overlay above the user's foreground windows.
+/// Pin above the highest popup associated with the target. WPF dropdowns
+/// can be unowned, so they need a separate check from owned popups.
 #[cfg(target_os = "windows")]
 unsafe fn app_pin_window(
     target: windows::Win32::Foundation::HWND,
@@ -1622,27 +1611,55 @@ unsafe fn app_pin_window(
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    let mut target_pid = 0u32;
-    GetWindowThreadProcessId(target, Some(&mut target_pid));
-    if target_pid == 0 {
+    use crate::win32::windows::{owner_chain_reaches_target, window_is_cloaked, window_owner};
+
+    let mut target_pid = 0;
+    let target_thread = GetWindowThreadProcessId(target, Some(&mut target_pid));
+    if target_thread == 0 {
         return target;
     }
 
-    // Top -> bottom: the first match is the highest one above `target`.
-    let mut h = GetTopWindow(None).unwrap_or(HWND(std::ptr::null_mut()));
+    let is_target_popup = |h: HWND| {
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid != target_pid || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        if style & WS_POPUP.0 == 0 || style & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(h, &mut rect).is_err()
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+            || window_is_cloaked(h) == Some(true)
+        {
+            return false;
+        }
+
+        let id = h.0 as u64;
+        if window_owner(id).is_some() {
+            return owner_chain_reaches_target(target.0 as u64, id, window_owner);
+        }
+
+        // A process can also host unrelated windows, including Explorer's
+        // taskbar. Only infer an unowned menu on the same UI thread, in
+        // the topmost band, touching or overlapping the target.
+        let mut bounds = RECT::default();
+        thread == target_thread
+            && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+            && GetWindowRect(target, &mut bounds).is_ok()
+            && rect.left <= bounds.right
+            && rect.right >= bounds.left
+            && rect.top <= bounds.bottom
+            && rect.bottom >= bounds.top
+    };
+
+    let mut h = GetTopWindow(None).unwrap_or_default();
     while !h.0.is_null() && h != target {
-        if h != overlay && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
-            let is_popup = style & WS_POPUP.0 != 0 && style & WS_CAPTION.0 != WS_CAPTION.0;
-            let mut rect = RECT::default();
-            let has_area = GetWindowRect(h, &mut rect).is_ok()
-                && rect.right > rect.left
-                && rect.bottom > rect.top;
-            if pid == target_pid && is_popup && has_area {
-                return h;
-            }
+        if h != overlay && is_target_popup(h) {
+            return h;
         }
         h = GetWindow(h, GW_HWNDNEXT).unwrap_or(HWND(std::ptr::null_mut()));
     }
@@ -1663,10 +1680,10 @@ impl WinZOrderEnforcer {
             use windows::Win32::UI::WindowsAndMessaging::*;
             let Some(target) = target else { return true };
             let target = HWND(target as *mut _);
-            if !IsWindow(Some(target)).as_bool() {
-                return true;
-            }
             let overlay = HWND(self.hwnd_isize as *mut _);
+            if !IsWindow(Some(target)).as_bool() {
+                return GetWindowLongPtrW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0;
+            }
             let pin = app_pin_window(target, overlay);
             let is_topmost =
                 |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;

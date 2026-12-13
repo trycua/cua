@@ -213,3 +213,45 @@ the upstream repositories:
 | `uniffi_core`     | 0.31.0  | all targets | <https://crates.io/crates/uniffi_core/0.31.0>; <https://github.com/mozilla/uniffi-rs>     |
 | `uniffi_pipeline` | 0.31.0  | all targets | <https://crates.io/crates/uniffi_pipeline/0.31.0>; <https://github.com/mozilla/uniffi-rs> |
 | `option-ext`      | 0.2.0   | Linux       | <https://crates.io/crates/option-ext/0.2.0>; <https://github.com/soc/option-ext>          |
+
+## Node.js runtime
+
+The archived `cua_driver_node_runtime.node` includes the `runtimes/core` and
+`runtimes/napi` sources from
+[uniffi-bindgen-react-native 0.31.0-3](https://registry.npmjs.org/uniffi-bindgen-react-native/-/uniffi-bindgen-react-native-0.31.0-3.tgz),
+with changes to buffer handling and callback caching. The modified runtime
+is available under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/).
+
+To obtain the changes for this binary, select the matching
+`cua-driver-rs-v<version>` tag in the [Cua repository](https://github.com/trycua/cua/tags).
+Under `libs/cua-driver/scripts/`, `build-node-runtime.mjs` contains the source
+patches and copies `node-runtime-trampoline-cache.rs` into
+`runtimes/napi/src/callback/cache.rs` before compilation.
+
+### libffi
+
+The Node.js runtime includes libffi through `libffi-sys`.
+
+```text
+libffi - Copyright (c) 1996-2025  Anthony Green, Red Hat, Inc and others.
+See source files for details.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+``Software''), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED ``AS IS'', WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```

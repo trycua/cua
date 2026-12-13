@@ -266,7 +266,9 @@ unsafe fn probe_web_content(app_element: AXUIElementRef) -> WebContent {
     }
 }
 
-fn pump_for(seconds: f64) {
+/// Wait `seconds`, turning the main run loop a bounded number of times so
+/// AppKit can act, then sleeping out the rest. Off the main thread it sleeps.
+pub(crate) fn pump_for(seconds: f64) {
     pump_bounded(seconds, |remaining| {
         crate::permissions::panel::pump_run_loop_briefly(remaining)
     });

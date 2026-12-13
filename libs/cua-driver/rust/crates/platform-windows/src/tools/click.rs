@@ -133,10 +133,13 @@ fn element_click_pattern_order(
         UIA_ListItemControlTypeId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
     };
     use ElementClickPattern::*;
-    if matches!(
-        control_type,
-        UIA_ListItemControlTypeId | UIA_TreeItemControlTypeId | UIA_TabItemControlTypeId
-    ) {
+    if [
+        UIA_ListItemControlTypeId,
+        UIA_TreeItemControlTypeId,
+        UIA_TabItemControlTypeId,
+    ]
+    .contains(&control_type)
+    {
         [SelectionItem, Invoke, Toggle, ExpandCollapse]
     } else {
         [Invoke, Toggle, SelectionItem, ExpandCollapse]

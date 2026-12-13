@@ -374,7 +374,10 @@ fn hit_test_acts_on(
 
 /// AX errors that AppKit apps return from a press they performed (#3835).
 /// Errors that mean the request never reached the app (illegal argument,
-/// invalid element, cannot complete, API disabled) are not among them.
+/// invalid element, API disabled) are not among them. Cannot complete is not
+/// either: alone it proves nothing, so only
+/// [`press_error_may_have_opened_sheet`] accepts it, and only with a sheet
+/// that opened after the press.
 fn press_error_may_have_acted(err: crate::ax::bindings::AXError) -> bool {
     use crate::ax::bindings::{
         kAXErrorActionUnsupported, kAXErrorAttributeUnsupported, kAXErrorFailure,

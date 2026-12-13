@@ -2845,6 +2845,132 @@ mod tests {
         assert!(status.get("attempts").is_none());
     }
 
+    /// Every way a phase's capture can end publishes the same `attempts` and
+    /// `retried_after` pair: both absent without a retry, otherwise one reason
+    /// per retry in order and one more attempt than reasons.
+    #[test]
+    fn state_capture_retry_evidence_matches_the_retry_history() {
+        #[derive(Clone, Copy)]
+        enum Walk {
+            Tree,
+            Empty,
+            Hang,
+            /// Empty, and another walk for the pid starts before the retry.
+            EmptyThenBusy(i64),
+        }
+        fn run(pid: i64, walks: &'static [Walk]) -> (Value, usize) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counting = calls.clone();
+            let hook: AxSnapshotFn = Arc::new(move |_, _, _| {
+                match walks[counting.fetch_add(1, Ordering::SeqCst)] {
+                    Walk::Tree => Some(b"{}".to_vec()),
+                    Walk::Empty => None,
+                    Walk::Hang => {
+                        std::thread::sleep(Duration::from_millis(1_500));
+                        None
+                    }
+                    Walk::EmptyThenBusy(pid) => {
+                        // Claim the pid once this walk's slot is released.
+                        std::thread::spawn(move || loop {
+                            let mut workers = state_capture_workers();
+                            if !workers.contains_key(&pid) {
+                                workers.insert(pid, Worker::Running);
+                                return;
+                            }
+                            drop(workers);
+                            std::thread::sleep(Duration::from_millis(1));
+                        });
+                        None
+                    }
+                }
+            });
+            let capture = capture_state_with_retry(
+                &hook,
+                None,
+                Some(pid),
+                StateCaptureBudget { timeout_ms: 100 },
+                Duration::from_millis(200),
+            );
+            (state_status(&capture, true), calls.load(Ordering::SeqCst))
+        }
+        let captured = serde_json::json!({"status": "captured"});
+        let unavailable = |classification: &str| serde_json::json!({"status": "unavailable", "classification": classification});
+        let retried = |mut status: Value, reasons: &[&str]| {
+            let object = status.as_object_mut().unwrap();
+            object.insert("attempts".into(), serde_json::json!(reasons.len() + 1));
+            object.insert("retried_after".into(), serde_json::json!(reasons));
+            status
+        };
+
+        // No walk ran: a deliberate skip, or no hook installed.
+        assert_eq!(
+            state_status(&StateCapture::skipped(STATE_SKIPPED_DISABLED), true),
+            serde_json::json!({"status": "not_applicable", "classification": STATE_SKIPPED_DISABLED})
+        );
+        assert_eq!(
+            state_status(&StateCapture::default(), true),
+            unavailable("capture_failed")
+        );
+
+        const PID: i64 = 990_301;
+        state_capture_workers().insert(PID, Worker::Running);
+        let immediate_busy = run(PID, &[]);
+        state_capture_workers().remove(&PID);
+        assert_eq!(immediate_busy, (unavailable("state_capture_busy"), 0));
+
+        for (pid, walks, expected) in [
+            (PID + 1, &[Walk::Tree][..], (captured.clone(), 1)),
+            (
+                PID + 2,
+                &[Walk::Empty, Walk::Tree],
+                (retried(captured.clone(), &["capture_failed"]), 2),
+            ),
+            (
+                PID + 3,
+                &[Walk::Empty, Walk::Empty, Walk::Tree],
+                (
+                    retried(captured.clone(), &["capture_failed", "capture_failed"]),
+                    3,
+                ),
+            ),
+            (
+                PID + 5,
+                &[Walk::Empty, Walk::Empty, Walk::Empty],
+                (
+                    retried(
+                        unavailable("capture_failed"),
+                        &["capture_failed", "capture_failed"],
+                    ),
+                    3,
+                ),
+            ),
+            (
+                PID + 6,
+                &[Walk::Hang],
+                (unavailable("state_capture_timeout"), 1),
+            ),
+            (
+                PID + 7,
+                &[Walk::Empty, Walk::Hang],
+                (
+                    retried(unavailable("state_capture_timeout"), &["capture_failed"]),
+                    2,
+                ),
+            ),
+            (
+                PID + 8,
+                &[Walk::EmptyThenBusy(PID + 8)],
+                (
+                    retried(unavailable("state_capture_busy"), &["capture_failed"]),
+                    1,
+                ),
+            ),
+        ] {
+            assert_eq!(run(pid, walks), expected, "pid {pid}");
+        }
+        state_capture_workers().remove(&(PID + 8));
+    }
+
     #[test]
     fn state_hook_admits_one_running_walk_per_pid() {
         const PID: i64 = 990_101;

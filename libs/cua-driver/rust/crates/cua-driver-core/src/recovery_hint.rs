@@ -321,6 +321,16 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["app_unresponsive"],
+        build: |c| {
+            RecoveryHint::new(
+                "The app did not answer in time, so nothing was sent. Wait until it responds, then \
+                 read the window again and retry.",
+            )
+            .call(c.read_window())
+        },
+    },
+    Rule {
         codes: &["target_changed", "stale_target", "stale_observation"],
         build: |c| {
             RecoveryHint::new(
@@ -383,6 +393,15 @@ static RULES: &[Rule] = &[
             "px_window_not_found",
         ],
         build: |c| {
+            if c.structured.get("stale_pid_alive") == Some(&Value::Bool(false)) {
+                return RecoveryHint::new(
+                    "The requested pid is gone. List windows without that pid and select the app's current pid and window_id.",
+                )
+                .call(Some(NextCall {
+                    tool: "list_windows",
+                    arguments: Map::new(),
+                }));
+            }
             RecoveryHint::new(
                 "No window matches that target now. List the app's windows and use a current window_id; \
                  launch or restore the app if it has none.",

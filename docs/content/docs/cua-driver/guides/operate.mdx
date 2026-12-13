@@ -18,11 +18,17 @@ running daemon. Apps that use `CuaDriver.create()` do not.
 <Tabs items={['macOS', 'Windows', 'Linux']}>
   <Tab value="macOS">
 
-Save a LaunchAgent at `~/Library/LaunchAgents/com.trycua.cua-driver.plist`
-(from a repo checkout, `bash libs/cua-driver/scripts/install-local.sh --autostart`
-writes it for you):
+For the release app, run this once in your macOS desktop session. It creates
+a per-user LaunchAgent and refuses to overwrite an existing file. Customize
+the `serve` arguments and environment before running it. The example disables
+Automation prompts and sets the keyboard gap.
 
-```xml skip="host-install"
+```bash skip="host-install"
+(
+  set -eC
+  umask 077
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,21 +40,40 @@ writes it for you):
   <array>
     <string>/Applications/CuaDriver.app/Contents/MacOS/cua-driver</string>
     <string>serve</string>
+    <string>--no-automation-prompts</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CUA_DRIVER_KEY_GAP_MS</key>
+    <string>7</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
 </dict>
 </plist>
+PLIST
+)
 ```
+
+To authorize attachment to an existing browser profile at **every** start,
+add `<string>--grant</string>` and `<string>existing-profile</string>` as two
+entries after `serve`. Only add grants you intend to keep. Put other launch
+settings such as `CUA_DRIVER_FAST_PATH` in `EnvironmentVariables`.
+
+Stop any manually started daemon with `cua-driver stop`, then load the job:
 
 ```bash skip="host-install"
-launchctl load ~/Library/LaunchAgents/com.trycua.cua-driver.plist
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist"
 ```
 
-The LaunchAgent daemon is attributed to `com.trycua.driver`, so its grants
-persist across reboots.
+To change settings, run `launchctl bootout "gui/$(id -u)/com.trycua.cua-driver"`,
+edit the file and repeat the bootstrap command. To disable autostart, boot
+out the job and move the file out of `~/Library/LaunchAgents`. The local
+development installer manages a separate `com.trycua.cua-driver-local` job.
 
 When the daemon is down, `cua-driver mcp` and `cua-driver permissions grant`
 start this LaunchAgent rather than a second daemon, so the daemon keeps the
@@ -109,7 +134,8 @@ cua-driver status
 cua-driver stop
 ```
 
-`stop` ends the daemon; the autostart entry brings it back at the next logon.
+`stop` ends the daemon. With the macOS `KeepAlive` setting above, launchd
+starts it again immediately with the same arguments and environment.
 
 ### Pin a permission mode
 
@@ -184,10 +210,11 @@ cua-driver update --apply
 ```
 
 `check-update` only checks (`--json` for scripts, `--no-cache` to skip the
-1-hour cache); `update --apply` runs the canonical installer. Then restart the
-daemon with your usual start command (`cua-driver permissions grant`,
-`cua-driver autostart kick`, or `cua-driver serve`), keeping any mode flags. The
-same check is the `check_for_update` MCP tool.
+1-hour cache). The `check_for_update` MCP tool runs the same check.
+`update --apply` runs the canonical installer. On macOS it reloads the active
+LaunchAgent above with its saved arguments and environment. An unloaded job
+stays unloaded. For other setups, restart the daemon with your usual start
+command, keeping any mode flags and environment settings.
 
 The check reads the version the installer itself would install, so it agrees
 with `curl -fsSL https://cua.ai/driver/install.sh | bash`, and it does not spend

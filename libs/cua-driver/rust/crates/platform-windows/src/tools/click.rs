@@ -14,11 +14,11 @@ use std::sync::Arc;
 
 use crate::uia::snapshot::RetainedElement;
 
+use super::gesture_focus::GestureFocus;
 use super::impl_::{
     bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
     overlay_glide_to, overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort, screenshot_scale,
-    winui3_background_gesture, ToolState,
+    resolve_onscreen_point_with_scroll, screenshot_scale, winui3_background_gesture, ToolState,
 };
 
 fn tool_result_text(result: ToolResult) -> String {
@@ -34,11 +34,20 @@ fn tool_result_text(result: ToolResult) -> String {
 
 fn capture_admission_refusal(error: anyhow::Error) -> ToolResult {
     let code = cua_driver_core::capture_runtime::admission_error_code(&error);
-    ToolResult::error(format!("Capture-bound click refused: {error}")).with_structured(json!({
+    let hint = cua_driver_core::capture_runtime::admission_session_hint(&error);
+    let mut structured = json!({
         "code": code,
         "effect": "refused",
         "detail": error.to_string(),
-    }))
+    });
+    let message = match hint {
+        Some(hint) => {
+            structured["hint"] = json!(hint);
+            format!("Capture-bound click refused: {error}. {hint}")
+        }
+        None => format!("Capture-bound click refused: {error}"),
+    };
+    ToolResult::error(message).with_structured(structured)
 }
 
 // ── click ─────────────────────────────────────────────────────────────────────
@@ -744,9 +753,7 @@ impl Tool for ClickTool {
                     },
                 );
                 let btn_fg = button.clone();
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
+                let focus = GestureFocus::capture(hwnd, pid);
                 let mods_owned = modifiers.clone();
                 let activate = delivery == DeliveryMode::Foreground;
                 let send_result = tokio::task::spawn_blocking({
@@ -766,7 +773,7 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                focus.restore_after_gesture();
                 let half = if want_expand { "dropdown" } else { "press" };
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
@@ -915,9 +922,7 @@ impl Tool for ClickTool {
                 }
                 let btn_fg = btn.clone();
                 let mods_owned = modifiers.clone();
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
+                let focus = GestureFocus::capture(hwnd, pid);
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
@@ -929,7 +934,7 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
@@ -1220,9 +1225,7 @@ impl Tool for ClickTool {
             // background-safe and would deliver the click without the
             // foreground swap the caller asked for).
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
+                let focus = GestureFocus::capture(hwnd, pid);
                 let mods_owned = modifiers.clone();
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
@@ -1235,7 +1238,7 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => {
                         let click_word = match count {
@@ -1627,5 +1630,31 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
+    }
+}
+
+#[cfg(test)]
+mod capture_admission_refusal_tests {
+    use super::capture_admission_refusal;
+    use cua_driver_core::capture_runtime::{
+        CaptureActionError, CaptureLookupError, CAPTURE_SESSION_HINT,
+    };
+
+    #[test]
+    fn session_explained_misses_carry_the_session_hint() {
+        let refusal = capture_admission_refusal(anyhow::Error::new(CaptureActionError::Lookup(
+            CaptureLookupError::GenerationMismatch,
+        )));
+        let data = refusal.structured_content.unwrap();
+        assert_eq!(data["code"], "capture_generation_mismatch");
+        assert_eq!(data["effect"], "refused");
+        assert_eq!(data["hint"], CAPTURE_SESSION_HINT);
+
+        let refusal = capture_admission_refusal(anyhow::Error::new(
+            CaptureActionError::NativeActionFrameMismatch,
+        ));
+        let data = refusal.structured_content.unwrap();
+        assert_eq!(data["code"], "capture_frame_mismatch");
+        assert!(data.get("hint").is_none());
     }
 }

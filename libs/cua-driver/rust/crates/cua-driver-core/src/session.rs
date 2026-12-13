@@ -113,6 +113,18 @@ pub enum SessionClientKind {
     TypescriptSdk,
 }
 
+impl SessionClientKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Direct => "direct",
+            Self::Mcp => "mcp",
+            Self::PythonSdk => "python_sdk",
+            Self::TypescriptSdk => "typescript_sdk",
+        }
+    }
+}
+
 pub fn infer_transport_metadata(owner: &str) -> (SessionTransport, SessionClientKind) {
     if owner.contains(":http-") {
         (SessionTransport::McpHttp, SessionClientKind::Mcp)
@@ -748,22 +760,7 @@ impl Lifecycle {
     /// Forget closed owners past [`CLOSED_OWNER_GRACE`] that no labelled
     /// episode, live or ended, names.
     fn forget_closed_owners(&mut self, now: Instant) {
-        if self
-            .closed_transports
-            .values()
-            .all(|closed_at| now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE)
-        {
-            return;
-        }
-        let named = self
-            .episodes
-            .iter()
-            .filter_map(|(id, episode)| episode.owner().filter(|owner| *owner != id.as_str()))
-            .collect::<HashSet<_>>();
-        self.closed_transports.retain(|owner, closed_at| {
-            now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE
-                || named.contains(owner.as_str())
-        });
+        forget_closed_owners_in(&self.episodes, &mut self.closed_transports, now);
     }
 
     /// Ids whose episode is live or ending and passes `keep`.
@@ -785,6 +782,31 @@ impl Lifecycle {
             .map(|(id, _)| id.clone())
             .collect()
     }
+}
+
+/// Forget closed owners in `closed` past [`CLOSED_OWNER_GRACE`] that no
+/// labelled episode in `episodes`, live or ended, names. Split from
+/// [`Lifecycle::forget_closed_owners`] so a test can prune its own copy
+/// instead of the process-global set that parallel tests share.
+fn forget_closed_owners_in(
+    episodes: &HashMap<String, Episode>,
+    closed: &mut HashMap<String, Instant>,
+    now: Instant,
+) {
+    if closed
+        .values()
+        .all(|closed_at| now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE)
+    {
+        return;
+    }
+    let named = episodes
+        .iter()
+        .filter_map(|(id, episode)| episode.owner().filter(|owner| *owner != id.as_str()))
+        .collect::<HashSet<_>>();
+    closed.retain(|owner, closed_at| {
+        now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE
+            || named.contains(owner.as_str())
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -2271,6 +2293,56 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
+    #[test]
+    fn session_metadata_spellings_match_the_contract_serialization() {
+        use cua_driver_contract::{SessionClientKindOutput, SessionTransportOutput};
+        let transports = [
+            (SessionTransport::Cli, SessionTransportOutput::Cli, "cli"),
+            (
+                SessionTransport::Daemon,
+                SessionTransportOutput::Daemon,
+                "daemon",
+            ),
+            (
+                SessionTransport::McpStdio,
+                SessionTransportOutput::McpStdio,
+                "mcp_stdio",
+            ),
+            (
+                SessionTransport::McpHttp,
+                SessionTransportOutput::McpHttp,
+                "mcp_http",
+            ),
+        ];
+        for (transport, output, spelling) in transports {
+            assert_eq!(transport.as_str(), spelling);
+            assert_eq!(serde_json::to_value(output).unwrap(), spelling);
+        }
+        let client_kinds = [
+            (SessionClientKind::Cli, SessionClientKindOutput::Cli, "cli"),
+            (
+                SessionClientKind::Direct,
+                SessionClientKindOutput::Direct,
+                "direct",
+            ),
+            (SessionClientKind::Mcp, SessionClientKindOutput::Mcp, "mcp"),
+            (
+                SessionClientKind::PythonSdk,
+                SessionClientKindOutput::PythonSdk,
+                "python_sdk",
+            ),
+            (
+                SessionClientKind::TypescriptSdk,
+                SessionClientKindOutput::TypescriptSdk,
+                "typescript_sdk",
+            ),
+        ];
+        for (kind, output, spelling) in client_kinds {
+            assert_eq!(kind.as_str(), spelling);
+            assert_eq!(serde_json::to_value(output).unwrap(), spelling);
+        }
+    }
+
     /// A slow session-end hook (the browser hook turning remote debugging back
     /// off) must not stall the daemon's runtime: on a multi-thread runtime
     /// whose only worker runs `end_session`, a timer task spawned meanwhile
@@ -3249,14 +3321,22 @@ mod tests {
         );
 
         {
-            let mut lifecycle = lifecycle();
+            let lifecycle = lifecycle();
+            // Prune a copy: pruning the shared set past the grace would
+            // forget owners that tests running in parallel just closed.
+            let mut closed = lifecycle
+                .closed_transports
+                .iter()
+                .filter(|(owner, _)| [idle, labelled].contains(&owner.as_str()))
+                .map(|(owner, closed_at)| (owner.clone(), *closed_at))
+                .collect::<HashMap<_, _>>();
             let now = Instant::now();
-            lifecycle.forget_closed_owners(now);
-            assert!(lifecycle.is_closed(idle) && lifecycle.is_closed(labelled));
-            lifecycle.forget_closed_owners(now + CLOSED_OWNER_GRACE);
-            assert!(!lifecycle.is_closed(idle), "nothing names it");
+            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now);
+            assert!(closed.contains_key(idle) && closed.contains_key(labelled));
+            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now + CLOSED_OWNER_GRACE);
+            assert!(!closed.contains_key(idle), "nothing names it");
             assert!(
-                lifecycle.is_closed(labelled),
+                closed.contains_key(labelled),
                 "its ended episode still names it"
             );
         }

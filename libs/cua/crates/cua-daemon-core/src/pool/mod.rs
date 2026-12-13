@@ -214,6 +214,9 @@ pub fn memory_floor_mb(total_mb: u64) -> u64 {
 /// What the pool asks of the machine.
 #[async_trait]
 pub trait PoolHost: Send + Sync {
+    /// Schedule rate-limited cache collection after the pool grows the cache.
+    fn cache_changed(&self, reason: &'static str);
+
     /// Waits until the member at `endpoints` answers as a ready Space with
     /// its pool `secret` (cua-spacesd up, the first command served, and
     /// with a `desktop` its desktop ready and a screenshot served), for at
@@ -1976,6 +1979,9 @@ impl WarmPool {
             spec.labels
                 .insert(cua_vmm::container::LABEL_POOL.into(), "true".into());
             let inst = rt.start(&spec).await.map_err(|e| e.to_string())?;
+            if from.is_none() {
+                self.inner.host.cache_changed("pool-start");
+            }
             if backend == BackendKind::Container {
                 self.inner
                     .host
@@ -2013,6 +2019,7 @@ impl WarmPool {
                 let saving = Instant::now();
                 match rt.save_prepared(&name, &tag).await {
                     Ok(Some(_)) => {
+                        self.inner.host.cache_changed("pool-save");
                         let entry = PreparedEntry {
                             tag: tag.clone(),
                             base: base.clone(),
@@ -2145,6 +2152,11 @@ impl WarmPool {
                     self.index_remove(tag);
                 }
                 let inst = inst?;
+                // Starting from the base may have pulled it, even when
+                // this shape never saves a prepared filesystem.
+                if saved.is_none() {
+                    self.inner.host.cache_changed("pool-start");
+                }
                 // A container member runs with its pool secret: it is ready
                 // once it serves a command and a screenshot. Other backends
                 // return from `start` with a member ready to claim (a microVM
@@ -2936,6 +2948,7 @@ mod tests {
     /// cua-spacesd of every member: a token per instance port, rotated by
     /// `Init` only when the caller presents the current one.
     struct FakeHost {
+        cache_changes: Mutex<Vec<&'static str>>,
         memory: Mutex<Memory>,
         rotations: Mutex<Vec<(String, String)>>,
         fail_rotate: AtomicBool,
@@ -2960,6 +2973,7 @@ mod tests {
                     total_mb: 96 * 1024,
                     available_mb: 80 * 1024,
                 }),
+                cache_changes: Mutex::default(),
                 rotations: Mutex::new(vec![]),
                 fail_rotate: AtomicBool::new(false),
                 ready: AtomicBool::new(true),
@@ -2977,6 +2991,10 @@ mod tests {
 
     #[async_trait]
     impl PoolHost for FakeHost {
+        fn cache_changed(&self, reason: &'static str) {
+            self.cache_changes.lock().unwrap().push(reason);
+        }
+
         async fn member_ready(
             &self,
             _: &Endpoints,
@@ -4234,6 +4252,10 @@ mod tests {
             "{images:?}"
         );
         assert_eq!(f.rt.saved.lock().unwrap().len(), 1, "kept once");
+        assert_eq!(
+            *f.host.cache_changes.lock().unwrap(),
+            ["pool-start", "pool-start", "pool-save"]
+        );
         assert!(f.pool.records().iter().all(|r| r.prepared));
         // A daemon that stops keeps it for the next one.
         f.pool.retain_explicit(|src| src != WARM_SOURCE);

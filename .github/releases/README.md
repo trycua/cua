@@ -27,8 +27,10 @@ is pushed and replaces only the release body (draft or published), using
 from `release-please-config.json`. On a release PR, `CI: Release metadata`
 runs the same render first, so a changelog or attribution problem fails there
 rather than at release time. If the job fails after tagging, the release keeps
-Release Please's changelog; fix the cause and re-run **Release: Changelog and
-contributor notes** with the tag.
+Release Please's changelog. Both push and manual runs check out the tag.
+A rerun can resolve a transient API failure, but it reads the same tagged
+changelog and scripts. See [Spaces 0.41.49](#spaces-04149-notes-recovery)
+for a missing citation.
 
 | Package | Release Please path | Tag | Builds and publishes |
 |---|---|---|---|
@@ -204,3 +206,39 @@ unreadable state fails closed with a repair command. Product-home overrides must
 relocate the file so installer and updater tests remain isolated. Cua Driver and
 Lume are the reference implementations; [RFC 3101](../../docs/rfcs/3101-persistent-release-channel-selection.md)
 records the full rationale and acceptance matrix.
+
+## Spaces 0.41.49 notes recovery
+
+[Release PR #9119](https://github.com/trycua/cua/pull/9119) was based on
+`a34d795356`. The tag also includes [#9116](https://github.com/trycua/cua/pull/9116),
+which updated the Mac app's Driver pin to 0.72.0. The [notes job](https://github.com/trycua/cua/actions/runs/46878950741/job/143452541230)
+rejected the section listing only #9094. The tagged Spaces renderer does
+not load Driver's changelog addenda.
+
+To prepare a candidate from the repository root with full tag history,
+use a disposable detached worktree and a read-only `GH_TOKEN`. The patch
+adds one citation to the local generator input. Keep the tag unchanged.
+
+```bash
+set -eu
+tag=cua-spaces-v0.41.49
+sha=26923219d9d7ad479f4c1da2e0fb8d136231a61f
+test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$sha"
+scratch=$(mktemp -d)
+git worktree add --detach "$scratch/source" "$sha"
+git -C "$scratch/source" apply "$PWD/.github/releases/$tag.patch"
+(
+  cd "$scratch/source"
+  python3 .github/scripts/release_notes.py render --tag "$tag" --sha "$sha" \
+    --repository trycua/cua --out-dir "$scratch/notes"
+)
+git -C "$scratch/source" restore apps/cua-spaces-macos/CHANGELOG.md
+git worktree remove "$scratch/source"
+echo "$scratch/notes"
+```
+
+Check `release-manifest.json` and `release-body.md` for both #9094 and #9116
+and the comparison from 0.41.48. The manifest hashes the corrected local
+section. Only the release owner should decide whether to update the
+[published body](https://github.com/trycua/cua/releases/tag/cua-spaces-v0.41.49)
+after comparing it with the candidate and preserving any later edits.

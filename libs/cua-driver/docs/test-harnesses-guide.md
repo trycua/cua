@@ -321,8 +321,9 @@ cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --l
 cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --lib virtual_display::tests::native_layout_multiple_displays_preserve_the_primary_and_cleanup -- --ignored --exact --test-threads=1
 ```
 
-The first fixture deliberately mirrors a temporary display, then verifies repair
-of the topology and preservation of the physical screen. The second checks two
+The first fixture makes the temporary display primary and mirrors it on the
+original screen. It checks that repair restores the original primary, bounds
+and mode. The second checks two
 simultaneous displays and cancellation of an invalid configuration. Both restore
 the captured layout on exit. Check the physical display's primary status, bounds,
 and resolution independently after the test process exits. On the macOS 15.7

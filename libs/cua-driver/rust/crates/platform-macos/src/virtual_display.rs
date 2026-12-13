@@ -534,7 +534,11 @@ mod tests {
         restore.owned.push(id);
         let primary = CGDisplay::new(restore.layout.main);
         let config = primary.begin_configuration().unwrap();
-        let setup = CGDisplay::new(id).configure_display_mirror_of_display(&config, &primary);
+        // In #9185 the virtual display is the master and the built-in panel follows it.
+        let agent = CGDisplay::new(id);
+        let setup = agent
+            .configure_display_origin(&config, 0, 0)
+            .and_then(|()| primary.configure_display_mirror_of_display(&config, &agent));
         if let Err(error) = setup {
             let _ = primary.cancel_configuration(&config);
             panic!("fixture mirror setup failed: {error}");
@@ -544,15 +548,17 @@ mod tests {
         {
             panic!("fixture mirror commit failed: {error}");
         }
-        assert!(
-            primary.is_in_mirror_set(),
-            "fixture must reproduce native mirroring"
-        );
+        assert_eq!(primary.mirrors_display(), id);
+        assert_eq!(CGDisplay::main().id, id);
         restore.layout.extend(id).unwrap();
         assert!(!CGDisplay::new(id).is_in_mirror_set());
         assert_eq!(CGDisplay::main().id, restore.layout.main);
         for saved in &restore.layout.displays {
             assert_eq!(bounds_of(saved.info.display_id), saved.info);
+            if let Some(mode) = &saved.mode {
+                let current = CGDisplay::new(saved.info.display_id).display_mode().unwrap();
+                assert_eq!(mode_key(&current), mode_key(mode));
+            }
         }
     }
 

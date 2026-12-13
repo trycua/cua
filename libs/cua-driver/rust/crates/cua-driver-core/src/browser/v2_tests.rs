@@ -151,6 +151,9 @@ pub(super) struct FixtureState {
     dom_click_throws: bool,
     /// A trusted `mouseReleased` changes the target's semantic readback.
     trusted_click_changes_readback: bool,
+    click_mutates_page: bool,
+    click_changes_url: bool,
+    click_watch: Option<Value>,
     dom_click_readback_available: bool,
     /// `DOM.resolveNode` answers a CDP error.
     resolve_node_fails: bool,
@@ -226,6 +229,9 @@ impl Default for FixtureState {
             dom_click_page_mutations: 0,
             dom_click_throws: false,
             trusted_click_changes_readback: false,
+            click_mutates_page: false,
+            click_changes_url: false,
+            click_watch: None,
             dom_click_readback_available: true,
             resolve_node_fails: false,
             dom_click_stall_after: None,
@@ -1012,8 +1018,16 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     .as_str()
                     .unwrap()
                     .contains("activeElement"));
+                let key = &call.params["arguments"][0]["value"];
+                let baseline = call.params["arguments"][1]["value"].as_u64().unwrap() > 0;
+                if baseline {
+                    st.click_watch = Some(key.clone());
+                }
+                let watched = !baseline && st.click_watch.as_ref() == Some(key);
                 let value = json!({
-                    "innerText": format!("counter={}", st.dom_click_generation)
+                    "state": { "innerText": format!("counter={}", st.dom_click_generation) },
+                    "mutated": watched && st.click_mutates_page,
+                    "href": if !baseline && st.click_changes_url { "#next" } else { "#start" },
                 });
                 let mut reply = MockReply::ok(json!({ "result": { "value": value } }));
                 reply.delay = st.dom_click_readback_delay;
@@ -4866,6 +4880,49 @@ async fn dom_event_click_remains_unverifiable_when_only_focus_changes() {
         public["escalation"]["reason"], "effect_unconfirmed",
         "{public}"
     );
+}
+
+#[tokio::test]
+async fn click_readback_stops_at_the_first_page_mutation_and_confirms_only_the_target() {
+    for (route, target_changes, url_only, effect) in [
+        ("dom_event", false, false, "unverifiable"),
+        ("dom_event", true, false, "confirmed"),
+        ("trusted", false, false, "unverifiable"),
+        ("trusted", true, false, "confirmed"),
+        ("trusted", false, true, "unverifiable"),
+    ] {
+        let f = fixture_with(|state| {
+            state.click_mutates_page = !url_only;
+            state.click_changes_url = url_only;
+            state.dom_click_changes_readback = route == "dom_event" && target_changes;
+            state.trusted_click_changes_readback = route == "trusted" && target_changes;
+        })
+        .await;
+        let (target, tab) = bind(&f).await;
+        let snap = snapshot(&f, &target, &tab).await;
+        let main_ref = ref_of(&snap, "main", "main-btn");
+        let result = BrowserClickTool::new(f.engine.clone())
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "ref": main_ref,
+                "input_route": route, "session": SESSION,
+            }))
+            .await;
+        let public = public_action_result(&result);
+        assert_eq!(public["effect"], effect, "{route}: {public}");
+        assert_eq!(
+            public["evidence"][0]["kind"], "value_readback",
+            "{route}: {public}"
+        );
+        let reads = recorded_calls(&f, "Runtime.callFunctionOn")
+            .into_iter()
+            .filter(|(_, params)| {
+                params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|declaration| declaration.contains("ariaPressed"))
+            })
+            .count();
+        assert_eq!(reads, 2, "{route}: the baseline and one post-click read");
+    }
 }
 
 #[tokio::test]

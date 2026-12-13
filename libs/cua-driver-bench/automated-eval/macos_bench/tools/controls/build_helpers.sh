@@ -7,3 +7,4 @@ cd "$(dirname "$0")" && xcrun swiftc -O RaiseHelper.swift -o RaiseHelper && code
 xcrun swiftc -O GestureHelper.swift -o GestureHelper && codesign --force --sign - GestureHelper && echo built-gesture
 xcrun swiftc -O DisplayHelper.swift -o DisplayHelper && codesign --force --sign - DisplayHelper && echo built-display
 xcrun swiftc -O WindowHelper.swift -o WindowHelper && codesign --force --sign - WindowHelper && echo built-window
+xcrun swiftc -O DndFixture.swift -o DndFixture && codesign --force --sign - DndFixture && echo built-dnd

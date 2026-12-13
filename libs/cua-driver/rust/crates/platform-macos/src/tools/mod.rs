@@ -24,7 +24,7 @@ mod press_key;
 mod right_click;
 mod scroll;
 mod set_value;
-mod set_window_frame;
+pub(crate) mod set_window_frame;
 mod type_text;
 // `screenshot` / `screenshot_compat` modules removed in PR #1692 —
 // `get_window_state` capture_mode:"vision" is the canonical screenshot
@@ -55,6 +55,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{ax::snapshot::Snapshots, cursor::state::CursorRegistry};
+
+/// Whether the kernel has `pid`. `EPERM` still proves the process exists.
+fn process_exists(pid: i32) -> bool {
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
 
 fn native_window_id(
     window_id: Option<u64>,
@@ -969,7 +976,7 @@ pub(crate) async fn finish_window_observation(
 /// type_text or Cmd+V. Otherwise prefer non-destructive AX focus; the
 /// foreground rung falls back to a real pixel click when needed.
 /// Reuses ClickTool's exact coordinate translation and delivery mode.
-/// `Ok(())` on success; `Err(ToolResult)` short-circuits the caller.
+/// `Ok(false)` when the point's element already held the focus, `Ok(true)` when a focus action ran; `Err(ToolResult)` short-circuits the caller.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn focus_by_pixel(
     state: &Arc<ToolState>,
@@ -981,14 +988,11 @@ pub(crate) async fn focus_by_pixel(
     session: Option<String>,
     session_id: Option<String>,
     from_zoom: bool,
+    native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::tool::Tool;
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "background",
-        "action": "focus",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "background", "focus", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
         if let Some(lease) = mutation_lease {
@@ -1007,7 +1011,7 @@ pub(crate) async fn focus_by_pixel(
     // enclosing AXGroup that rejects AXFocused, so the fallback click moved
     // the caret and dropped the selection (#4125).
     if focused_element_holds_point(pid, window_id, x, y, true).await {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(ref s) = session {
         click_args["session"] = serde_json::json!(s);
@@ -1035,7 +1039,7 @@ pub(crate) async fn focus_by_pixel(
         // success alone, which is exactly what the ladder forbids. Confirm the
         // focus actually moved before claiming this rung worked.
         if await_pixel_focus(pid, window_id, x, y).await || !foreground {
-            return Ok(());
+            return Ok(true);
         }
     } else if !foreground {
         return Err(cua_driver_core::protocol::ToolResult::error(format!(
@@ -1045,11 +1049,7 @@ pub(crate) async fn focus_by_pixel(
 
     // Some renderer surfaces do not expose a usable AX focus action. The
     // explicit foreground rung retains its real-click fallback for them.
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "foreground",
-        "action": "press",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "foreground", "press", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
     }
@@ -1072,7 +1072,30 @@ pub(crate) async fn focus_by_pixel(
     }
     // Let the renderer register focus before the keystrokes.
     await_pixel_focus(pid, window_id, x, y).await;
-    Ok(())
+    Ok(true)
+}
+
+/// The ClickTool arguments for one rung of [`focus_by_pixel`]. A point that is
+/// already in native window pixels (a web element's AX centre) is marked so
+/// ClickTool does not rescale it by the last screenshot's ratio (#9155);
+/// caller pixels stay in screenshot space.
+fn focus_click_args(
+    pid: i32,
+    x: f64,
+    y: f64,
+    delivery_mode: &str,
+    action: &str,
+    native_pixels: bool,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({
+        "pid": pid, "x": x, "y": y,
+        "delivery_mode": delivery_mode,
+        "action": action,
+    });
+    if native_pixels {
+        args[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
+    }
+    args
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
@@ -2043,6 +2066,40 @@ mod cursor_overlay_facility_tests {
             .invoke(serde_json::json!({"x": 10, "y": 20, "session": "test"}))
             .await;
         assert_facility_unavailable(result);
+    }
+}
+
+#[cfg(test)]
+mod focus_click_args_tests {
+    use super::focus_click_args;
+    use crate::ax::snapshot::AxSnapshot;
+    use cua_driver_core::snapshot_store::{SnapshotStore, NATIVE_WINDOW_PIXELS_ARG};
+
+    #[test]
+    fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
+        // #9155: web_ax_focus_point returns native window pixels. Without the
+        // marker, ClickTool multiplied them by the last screenshot's downscale
+        // ratio (a miss), or refused when the latest read had no screenshot.
+        for (delivery, action) in [("background", "focus"), ("foreground", "press")] {
+            let store = SnapshotStore::new();
+            store.publish(1, 2, AxSnapshot::from_nodes(&[]));
+            let native = focus_click_args(1, 280.0, 510.0, delivery, action, true);
+            assert_eq!(native[NATIVE_WINDOW_PIXELS_ARG], serde_json::json!(true));
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            let caller = focus_click_args(1, 280.0, 510.0, delivery, action, false);
+            assert!(caller.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
+            let refusal = store.screenshot_scale(1, Some(2), &caller).unwrap_err();
+            assert_eq!(
+                refusal.structured_content.unwrap()["code"],
+                "screenshot_context_missing"
+            );
+
+            store
+                .publish_for_session(1, 2, AxSnapshot::from_nodes(&[]), None, Some(2.5))
+                .unwrap();
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            assert_eq!(store.screenshot_scale(1, Some(2), &caller).unwrap(), 2.5);
+        }
     }
 }
 

@@ -4981,8 +4981,12 @@ pub(crate) fn inject_terminal_input(pid: u32, xid: u64, text: &str) -> anyhow::R
 
 pub(crate) fn capture_admission_error(error: anyhow::Error) -> ToolResult {
     let code = cua_driver_core::capture_runtime::admission_error_code(&error);
-    ToolResult::error(format!("capture-bound click refused: {error}"))
-        .with_structured(json!({ "code": code, "effect": "refused" }))
+    match cua_driver_core::capture_runtime::admission_session_hint(&error) {
+        Some(hint) => ToolResult::error(format!("capture-bound click refused: {error}. {hint}"))
+            .with_structured(json!({ "code": code, "effect": "refused", "hint": hint })),
+        None => ToolResult::error(format!("capture-bound click refused: {error}"))
+            .with_structured(json!({ "code": code, "effect": "refused" })),
+    }
 }
 
 // ── px-focus helper (keyboard family) ───────────────────────────────────────
@@ -5579,6 +5583,19 @@ mod desktop_capture_frame_tests {
         let structured = refusal.structured_content.unwrap();
         assert_eq!(structured["code"], "capture_frame_mismatch");
         assert_eq!(structured["effect"], "refused");
+        assert!(structured.get("hint").is_none());
+
+        let refusal = capture_admission_error(anyhow::Error::new(
+            cua_driver_core::capture_runtime::CaptureActionError::Lookup(
+                cua_driver_core::capture_runtime::CaptureLookupError::Unknown,
+            ),
+        ));
+        let structured = refusal.structured_content.unwrap();
+        assert_eq!(structured["code"], "capture_not_found");
+        assert_eq!(
+            structured["hint"],
+            cua_driver_core::capture_runtime::CAPTURE_SESSION_HINT
+        );
     }
 }
 

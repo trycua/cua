@@ -452,7 +452,6 @@ static RULES: &[Rule] = &[
             "authorization_suspended",
             "authorization_revoked",
             "bounded_resource_outside_manifest",
-            "foreign_process_termination_denied",
             "unbounded_operation_requires_unrestricted",
             "pending_operator_approval",
         ],
@@ -460,6 +459,16 @@ static RULES: &[Rule] = &[
             RecoveryHint::new(
                 "This session's permission rules, or the user, refused the call. Do not retry it or work \
                  around it. Tell the user what was refused and ask them to allow it if the task needs it.",
+            )
+        },
+    },
+    Rule {
+        codes: &["foreign_process_termination_denied"],
+        build: |_| {
+            RecoveryHint::new(
+                "If you launched it, retry kill_app with the session label launch_app used (none if it \
+                 used none). Otherwise quit it cooperatively (invoke_menu Quit or its shortcut) or ask the \
+                 user; permissions cannot override this.",
             )
         },
     },

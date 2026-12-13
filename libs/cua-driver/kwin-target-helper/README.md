@@ -36,6 +36,14 @@ whether the helper is installed, loaded, and set to start. `./install.sh
 Run `./install.sh` again after a KWin upgrade: KWin loads only a helper built
 for its own version, and the status then reads "installed but not loaded".
 
+The helper must match the KWin process that is running, not the one on disk.
+Installing the KWin development packages can itself upgrade the on-disk
+`kwin-wayland` (for example from the distribution's `-updates` pocket) while
+the older KWin keeps running. The helper then builds for the newer version and
+stays "installed but not loaded", even after `cua-driver kwin-capture on`,
+until the session runs that KWin. Log out and back in, then check
+`cua-driver kwin-capture status` again before concluding the build failed.
+
 The script installs one file in KWin's effect plugin namespace:
 
 ```text
@@ -142,11 +150,3 @@ upgrades. To roll back a user-local test installation, unload the effect and
 remove only the exact module installed by that test; do not remove KWin or
 change the desktop session. The portable Cua Driver continues to build without
 this optional helper and without KWin development packages.
-
-The helper must match the KWin process that is currently running, not just the
-distribution. Installing the KWin development packages can upgrade the on-disk
-`kwin-wayland` (for example from the distribution's `-updates` pocket) while the
-older compositor keeps running; a helper built against the newer headers then
-stays "installed but not loaded" across `cua-driver kwin-capture on` until the
-session runs the matching KWin. Log out and back in, then check
-`cua-driver kwin-capture status` again before concluding the build failed.

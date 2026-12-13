@@ -1699,7 +1699,10 @@ fn keyboard_now(
         match desktop.lock_keys {
             Some(locks) => locks,
             None if several_layouts && desktop.active_layout.is_none() => {
-                return Err(layout_unknown(map.num_layouts()))
+                return Err(layout_unknown(
+                    map.num_layouts(),
+                    " or which lock and modifier keys are on",
+                ))
             }
             None => return Err(refused(
                 "the compositor doesn't say which lock and modifier keys are on, so keys could \
@@ -1726,7 +1729,10 @@ fn keyboard_now(
                 })
             });
             if !same {
-                return Err(layout_unknown(map.num_layouts()));
+                return Err(layout_unknown(
+                    map.num_layouts(),
+                    ", and its layouts type this text with different keys",
+                ));
             }
             0
         }
@@ -1743,14 +1749,12 @@ fn lock_mask(map: &xkb::Keymap, locks: LockKeys) -> u32 {
     mask(locks.caps, xkb::MOD_NAME_CAPS) | mask(locks.num, xkb::MOD_NAME_NUM)
 }
 
-/// A refusal that names what the user can change when the compositor offers
-/// several layouts but not the one that is active.
-fn layout_unknown(count: u32) -> anyhow::Error {
+/// A refusal for a keymap with several layouts and no word on which is active,
+/// saying what else the compositor left unknown.
+fn layout_unknown(count: u32, and_also: &str) -> anyhow::Error {
     refused(format!(
-        "the compositor's keymap has {count} layouts and it doesn't say which is active; check \
-         the session's input sources (GNOME: Settings > Keyboard > Input Sources; KDE: System \
-         Settings > Input Devices > Keyboard > Layouts), or use set_value on the element, or \
-         clipboard_write and then hotkey ctrl+v"
+        "the compositor's keymap has {count} layouts and it doesn't say which is active\
+         {and_also}; use set_value on the element, or clipboard_write and then hotkey ctrl+v"
     ))
 }
 
@@ -2896,10 +2900,8 @@ mod typing_route_tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "foreground_unavailable: the compositor's keymap has 2 layouts and it doesn't say \
-             which is active; check the session's input sources (GNOME: Settings > Keyboard > \
-             Input Sources; KDE: System Settings > Input Devices > Keyboard > Layouts), or use \
-             set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was \
-             typed"
+             which is active or which lock and modifier keys are on; use set_value on the \
+             element, or clipboard_write and then hotkey ctrl+v; nothing was typed"
         );
         assert_eq!(events, []);
     }
@@ -2946,8 +2948,7 @@ mod typing_route_tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "foreground_unavailable: the compositor's keymap has 2 layouts and it doesn't say \
-             which is active; check the session's input sources (GNOME: Settings > Keyboard > \
-             Input Sources; KDE: System Settings > Input Devices > Keyboard > Layouts), or use \
+             which is active, and its layouts type this text with different keys; use \
              set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was \
              typed"
         );
@@ -3020,10 +3021,8 @@ mod typing_route_tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "foreground_unavailable: the compositor's keymap has 2 layouts and it doesn't say \
-             which is active; check the session's input sources (GNOME: Settings > Keyboard > \
-             Input Sources; KDE: System Settings > Input Devices > Keyboard > Layouts), or use \
-             set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was \
-             typed"
+             which is active or which lock and modifier keys are on; use set_value on the \
+             element, or clipboard_write and then hotkey ctrl+v; nothing was typed"
         );
         assert_eq!(events, []);
 

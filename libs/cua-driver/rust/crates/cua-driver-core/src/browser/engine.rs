@@ -3578,6 +3578,57 @@ mod tests {
         (engine, platform)
     }
 
+    #[test]
+    fn semantic_outcome_counts_selected_nodes_not_emitted_refs() {
+        use super::super::semantic::{compose_accessibility_tree, LayoutIndex, Viewport};
+        use crate::browser::store::FrameRef;
+
+        let engine = BrowserEngine::new(Arc::new(SlowCleanupPlatform {
+            delay: std::time::Duration::ZERO,
+            started: Default::default(),
+        }));
+        let document = compose_accessibility_tree(
+            &serde_json::json!({"nodes": [
+                {"nodeId": "1", "role": {"value": "group"},
+                 "name": {"value": "Container"}, "backendDOMNodeId": 101,
+                 "childIds": ["2"]},
+                {"nodeId": "2", "parentId": "1", "role": {"value": "button"},
+                 "name": {"value": "Unreferenced"}}
+            ]}),
+            &Default::default(),
+            &LayoutIndex::default(),
+            &Viewport::default(),
+            FrameRef::main_unproven(),
+        );
+        let outcome = |page| {
+            engine
+                .semantic_outcome(
+                    1,
+                    String::new(),
+                    String::new(),
+                    page,
+                    true,
+                    "page",
+                    OopifStatus::Unsupported,
+                    0,
+                )
+                .0
+        };
+
+        let matched = outcome(document.page(0, 300, Some("Unreferenced"), None));
+        assert_eq!(matched.selected_nodes, 1);
+        assert!(matched.refs.is_empty() && matched.content_refs.is_empty());
+        assert_eq!(
+            matched.outline,
+            "- group \"Container\"\n  - button \"Unreferenced\""
+        );
+
+        let past_end = outcome(document.page(2, 300, None, None));
+        assert_eq!(past_end.selected_nodes, 0);
+        assert_eq!(past_end.total_nodes, 2);
+        assert!(past_end.complete);
+    }
+
     /// How long a 10 ms timer task takes to fire while a grant's cleanup
     /// blocks its thread for 1.5 s.
     async fn timer_latency_during_cleanup() -> std::time::Duration {

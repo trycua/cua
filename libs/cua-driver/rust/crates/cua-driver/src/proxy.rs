@@ -1030,9 +1030,14 @@ mod tests {
                 "resources/read",
                 json!({"uri":"skill://cua-driver/SKILL.md"}),
             ),
-            (4, "tools/call", json!({"name":"get_config","arguments":[]})),
             (
-                5,
+                4,
+                "skills/get",
+                json!({"uri":"skill://cua-driver/SKILL.md"}),
+            ),
+            (5, "tools/call", json!({"name":"get_config","arguments":[]})),
+            (
+                6,
                 "tools/call",
                 json!({"name":"unknown_tool","arguments":{"session":"must-not-start"}}),
             ),
@@ -1062,7 +1067,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(replies.len(), 5);
+        assert_eq!(replies.len(), 6);
         assert_eq!(
             replies[0]["result"]["supportedVersions"],
             json!(["2026-07-28"])
@@ -1075,11 +1080,16 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("---"));
-        for reply in &replies[..3] {
+        assert_eq!(
+            replies[3]["result"]["skill"],
+            replies[1]["result"]["skills"][0]
+        );
+        for reply in &replies[..4] {
             assert_eq!(reply["result"]["resultType"], "complete");
+            assert_eq!(reply["result"]["ttlMs"], 0);
             assert_eq!(reply["result"]["cacheScope"], "private");
         }
-        for reply in &replies[3..] {
+        for reply in &replies[4..] {
             assert_eq!(reply["error"]["code"], -32602);
         }
     }

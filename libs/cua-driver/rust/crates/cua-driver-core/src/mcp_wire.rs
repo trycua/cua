@@ -133,7 +133,11 @@ pub fn finish_response(era: ProtocolEra, method: &str, mut response: Response) -
                 }
                 meta["io.modelcontextprotocol/serverInfo"] =
                     json!({"name": "cua-driver", "version": env!("CARGO_PKG_VERSION")});
+                // The base protocol and the Skills extension at ext-skills
+                // c040fe23 require cache hints on these results. Uncached and
+                // private is the conservative choice for every one of them.
                 if method == "server/discover"
+                    || method == "skills/get"
                     || method.ends_with("/list")
                     || method.ends_with("/read")
                 {

@@ -662,6 +662,21 @@ impl RenderState {
 // ── Win32 message-loop thread ─────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
+const NON_RUDE_HWND_PROP: windows::core::PCWSTR = windows::core::w!("NonRudeHWND");
+
+/// Ask Explorer to exclude the virtual-screen overlay from full-screen
+/// detection so it doesn't suppress notifications or demote the taskbar.
+#[cfg(target_os = "windows")]
+unsafe fn mark_non_rude_hwnd(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    let marker = HANDLE(std::ptr::without_provenance_mut(1));
+    if let Err(error) = SetPropW(hwnd, NON_RUDE_HWND_PROP, Some(marker)) {
+        tracing::warn!("Win32 overlay: could not set NonRudeHWND: {error}");
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
     use windows::core::PCWSTR;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -742,8 +757,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     }
     let hwnd = hwnd.unwrap();
 
-    // Show without activation.
+    // Explorer can classify the window as soon as it becomes visible.
     unsafe {
+        mark_non_rude_hwnd(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
@@ -1545,6 +1561,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = RemovePropW(hwnd, NON_RUDE_HWND_PROP);
             PostQuitMessage(0);
             LRESULT(0)
         }

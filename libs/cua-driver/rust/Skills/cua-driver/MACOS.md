@@ -677,8 +677,15 @@ window there with `set_window_frame` inside that rectangle, so the app,
 and any window it brings forward, stays off the user's screen. The
 calling session owns the display: `agent_display({action:"remove",
 display_id})`, `end_session`, the idle timeout or the daemon exiting
-removes it, and macOS moves its windows back to the main screen.
-`{action:"list"}` returns the displays this daemon created. Screenshots of
+removes it. The driver first tries to return windows moved there by
+`set_window_frame` to their original frames and minimized state. If
+the original screen is gone, it fits them on the main screen. After a
+crash the next daemon on that socket retries from its local journal.
+Windows opened on the agent display have no saved location. Stage
+Manager controls grouping and may keep a returned window in its strip.
+`{action:"list"}` lists the displays and describes parked windows and their
+return frames. Move a window back early with `set_window_frame` to clear
+its saved location. Screenshots of
 a virtual display are 1:1 pixels, not Retina. The tool uses private
 CoreGraphics classes and returns an error, rather than a display, on a
 macOS build that lacks them. It is macOS only: Linux and Windows do not

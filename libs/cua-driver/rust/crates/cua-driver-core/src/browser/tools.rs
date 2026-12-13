@@ -2365,14 +2365,22 @@ const FOCUS_EMULATION_READY_CHECK: &str = "function() { \
 // is not a shape we know how to select. Selection is the only clearing path
 // that keeps input semantics intact: assigning `value` directly would skip the
 // beforeinput/input events that frameworks bind their state to.
-// Email and number inputs support select(), but their selection offsets are
-// always null. Other input types must still prove that the selection succeeded.
+// Email and number inputs expose null offsets and can show text absent from
+// value (whitespace or an incomplete number). Read their native selection so
+// clearing never mistakes visible editing text for an empty field.
 const SELECT_ALL_IN_ELEMENT: &str = "function() { \
     if (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA') { \
         const value = this.value || ''; \
         if (this.tagName === 'INPUT' && (this.type === 'email' || this.type === 'number')) { \
             try { this.select(); } catch (_) { return -1; } \
-            return Array.from(value).length; \
+            const root = this.getRootNode(); \
+            if (!this.isConnected || root.activeElement !== this) return -1; \
+            const owner = ('getSelection' in root) ? root : this.ownerDocument; \
+            const selection = owner.getSelection(); \
+            if (!selection) return -1; \
+            const selected = selection.toString(); \
+            if (!selected && (value.length > 0 || this.validity.badInput)) return -1; \
+            return Array.from(selected).length; \
         } \
         try { this.setSelectionRange(0, value.length); } catch (e) { \
             try { this.select(); } catch (_) { return -1; } \

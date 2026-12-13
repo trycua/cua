@@ -264,6 +264,9 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         );
         assert_not_topmost(overlay);
 
+        assert_idle_popup_z_order(overlay, HWND(target.native_id as *mut _));
+        assert_eq!(unsafe { GetForegroundWindow().0 as u64 }, foreground.native_id);
+
         let disabled = driver.call(
             "set_agent_cursor_enabled",
             serde_json::json!({"enabled": false}),
@@ -551,6 +554,68 @@ fn real_cursor_position() -> (i32, i32) {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.expect("read real cursor position");
     (point.x, point.y)
+}
+
+fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsWindowVisible, SendMessageTimeoutW, SetWindowPos, GW_OWNER,
+        SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_APP,
+    };
+
+    let show_popup = |open: bool| {
+        let mut result = 0;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                target,
+                WM_APP + 42,
+                WPARAM(usize::from(open)),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                2000,
+                Some(&mut result),
+            )
+        };
+        assert_ne!(sent.0, 0, "WPF popup request failed");
+        HWND(result as *mut _)
+    };
+    let topmost = |h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 };
+    let directly_above = |h| unsafe { GetWindow(h, GW_HWNDPREV).ok() == Some(overlay) };
+    let restored = || !topmost(overlay) && directly_above(target);
+    let timeout = Duration::from_secs(2);
+    for move_away in [false, true] {
+        let popup = show_popup(true);
+        assert!(!popup.0.is_null());
+        assert!(unsafe { GetWindow(popup, GW_OWNER) }.is_err());
+        assert_eq!(unsafe { GetWindowThreadProcessId(popup, None) }, unsafe {
+            GetWindowThreadProcessId(target, None)
+        });
+        wait_until(timeout, "cursor directly above open WPF popup", || {
+            topmost(popup) && topmost(overlay) && directly_above(popup)
+        });
+        if move_away {
+            // A detached popup on the very same UI thread must not keep
+            // the cursor above the independent foreground window.
+            let mut rect = RECT::default();
+            unsafe {
+                GetWindowRect(target, &mut rect).unwrap();
+                SetWindowPos(
+                    popup,
+                    None,
+                    rect.right + 1,
+                    rect.top,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                )
+                .unwrap();
+            }
+            wait_until(timeout, "cursor below unrelated popup", restored);
+            assert!(unsafe { IsWindowVisible(popup) }.as_bool() && topmost(popup));
+        }
+        show_popup(false);
+        wait_until(timeout, "cursor restored after popup closes", restored);
+    }
 }
 
 fn assert_not_topmost(window: HWND) {

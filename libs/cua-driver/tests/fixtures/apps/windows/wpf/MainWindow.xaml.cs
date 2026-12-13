@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 
@@ -73,6 +74,17 @@ public partial class MainWindow : Window
         PublishFixtureState();
     }
 
+    // Let the cursor test open and dismiss a dropdown without moving the
+    // pointer or sending the driver another action while it is idle.
+    private const int WM_CURSOR_POPUP = 0x8000 + 42;
+    private readonly Popup _cursorPopup = new()
+    {
+        Child = new Button { Content = "Popup item" },
+        Placement = PlacementMode.Center,
+        StaysOpen = true,
+        AllowsTransparency = true,
+    };
+
     private const int WM_VSCROLL    = 0x0115;
     private const int SB_LINEUP     = 0;
     private const int SB_LINEDOWN   = 1;
@@ -81,6 +93,15 @@ public partial class MainWindow : Window
 
     private IntPtr OnWindowMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == WM_CURSOR_POPUP)
+        {
+            handled = true;
+            _cursorPopup.PlacementTarget = BtnIncrement;
+            _cursorPopup.IsOpen = wParam != IntPtr.Zero;
+            return _cursorPopup.IsOpen
+                ? ((HwndSource)PresentationSource.FromVisual(_cursorPopup.Child)).Handle
+                : IntPtr.Zero;
+        }
         if (msg != WM_VSCROLL || ScrollTall == null) return IntPtr.Zero;
         int code = (int)((long)wParam & 0xFFFF);
         const double LINE = 16.0;  // ~one TextBlock line

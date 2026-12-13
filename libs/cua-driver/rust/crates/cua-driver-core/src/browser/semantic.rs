@@ -409,18 +409,12 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
     index
 }
 
-#[cfg(test)]
-pub(crate) fn build_layout_index(snapshot: &Value) -> LayoutIndex {
-    build_layout_index_scaled(snapshot, 1.0)
-}
-
-/// CSS pixels per DOMSnapshot layout unit. Chromium reports DOMSnapshot
-/// bounds in device pixels when it zooms for the device scale factor (macOS
-/// Retina: 2x), while the viewport comes from `cssVisualViewport` in CSS
-/// pixels. Compared unscaled, everything below the top half of a Retina
-/// viewport was classified `near_viewport`. Calibrated from the same page's
-/// content width in both spaces instead of assuming a device scale factor.
-pub(crate) fn layout_to_css_scale(snapshot: &Value, metrics: &Value) -> f64 {
+/// CSS pixels per DOMSnapshot layout unit. DOMSnapshot reports bounds in
+/// device pixels when Chromium zooms for the device scale factor (2x on
+/// Retina), while `cssVisualViewport` is in CSS pixels. The ratio comes from
+/// the same page's content width in both spaces, so no scale factor is
+/// assumed; without both widths it is 1.0.
+fn layout_to_css_scale(snapshot: &Value, metrics: &Value) -> f64 {
     let layout_width = snapshot
         .pointer("/documents/0/contentWidth")
         .and_then(Value::as_f64);
@@ -440,7 +434,8 @@ pub(crate) fn layout_to_css_scale(snapshot: &Value, metrics: &Value) -> f64 {
     }
 }
 
-pub(crate) fn build_layout_index_scaled(snapshot: &Value, css_per_unit: f64) -> LayoutIndex {
+pub(crate) fn build_layout_index(snapshot: &Value, metrics: &Value) -> LayoutIndex {
+    let css_per_unit = layout_to_css_scale(snapshot, metrics);
     let to_css = |rect: Rect| rect.scaled(css_per_unit);
     let Some(strings) = snapshot.get("strings").and_then(Value::as_array) else {
         return LayoutIndex::default();
@@ -1254,6 +1249,10 @@ fn render_outline(nodes: &[SemanticNode], selected: &HashSet<usize>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    use super::*;
+
     #[test]
     fn retina_layout_bounds_are_compared_in_css_pixels() {
         // Device-pixel DOMSnapshot (2x) against a 1000x634 CSS viewport: a
@@ -1270,9 +1269,8 @@ mod tests {
             "cssContentSize": {"x": 0.0, "y": 0.0, "width": 1000.0, "height": 634.0},
             "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0, "clientWidth": 1000.0, "clientHeight": 634.0}
         });
-        let factor = layout_to_css_scale(&snapshot, &metrics);
-        assert_eq!(factor, 0.5);
-        let layout = build_layout_index_scaled(&snapshot, factor);
+        assert_eq!(layout_to_css_scale(&snapshot, &metrics), 0.5);
+        let layout = build_layout_index(&snapshot, &metrics);
         let viewport = parse_viewport(&metrics);
         assert_eq!(
             classify_visibility(None, layout.nodes.get(&7), &viewport),
@@ -1280,10 +1278,6 @@ mod tests {
         );
         assert_eq!(layout_to_css_scale(&snapshot, &json!({})), 1.0);
     }
-
-    use serde_json::json;
-
-    use super::*;
 
     #[test]
     fn file_inputs_expose_upload_instead_of_text_typing() {
@@ -1622,18 +1616,21 @@ mod tests {
                  ]}
             ]
         }));
-        let layout = build_layout_index(&json!({
-            "strings": ["block", "visible", "1", "auto"],
-            "documents": [{
-                "nodes": {"backendNodeId": [2, 5]},
-                "layout": {
-                    "nodeIndex": [0, 1],
-                    "bounds": [[10, 10, 200, 30], [10, 50, 200, 30]],
-                    "styles": [[0, 1, 2, 3, 3, 3, 3], [0, 1, 2, 3, 3, 3, 3]],
-                    "paintOrders": [1, 2]
-                }
-            }]
-        }));
+        let layout = build_layout_index(
+            &json!({
+                "strings": ["block", "visible", "1", "auto"],
+                "documents": [{
+                    "nodes": {"backendNodeId": [2, 5]},
+                    "layout": {
+                        "nodeIndex": [0, 1],
+                        "bounds": [[10, 10, 200, 30], [10, 50, 200, 30]],
+                        "styles": [[0, 1, 2, 3, 3, 3, 3], [0, 1, 2, 3, 3, 3, 3]],
+                        "paintOrders": [1, 2]
+                    }
+                }]
+            }),
+            &json!({}),
+        );
         let viewport = parse_viewport(&json!({
             "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0,
                                   "clientWidth": 800.0, "clientHeight": 600.0}
@@ -1670,18 +1667,21 @@ mod tests {
                  "attributes": ["aria-label", "Static panel"]}
             ]
         }));
-        let layout = build_layout_index(&json!({
-            "strings": ["block", "visible", "1", "auto"],
-            "documents": [{
-                "nodes": {"backendNodeId": [1, 2]},
-                "layout": {
-                    "nodeIndex": [0, 1],
-                    "bounds": [[10, 10, 100, 30], [10, 50, 100, 30]],
-                    "styles": [[0, 1, 2, 3, 3, 3, 3], [0, 1, 2, 3, 3, 3, 3]],
-                    "paintOrders": [1, 2]
-                }
-            }]
-        }));
+        let layout = build_layout_index(
+            &json!({
+                "strings": ["block", "visible", "1", "auto"],
+                "documents": [{
+                    "nodes": {"backendNodeId": [1, 2]},
+                    "layout": {
+                        "nodeIndex": [0, 1],
+                        "bounds": [[10, 10, 100, 30], [10, 50, 100, 30]],
+                        "styles": [[0, 1, 2, 3, 3, 3, 3], [0, 1, 2, 3, 3, 3, 3]],
+                        "paintOrders": [1, 2]
+                    }
+                }]
+            }),
+            &json!({}),
+        );
         let viewport = parse_viewport(&json!({
             "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0,
                                   "clientWidth": 800.0, "clientHeight": 600.0}
@@ -1717,23 +1717,26 @@ mod tests {
                  "attributes": ["aria-label", "Overflow-visible panel"]}
             ]
         }));
-        let layout = build_layout_index(&json!({
-            "strings": ["block", "visible", "1", "auto", "default", "static", "0", "scroll"],
-            "documents": [{
-                "nodes": {"backendNodeId": [1, 2]},
-                "layout": {
-                    "nodeIndex": [0, 1],
-                    "bounds": [[10, 10, 100, 50], [10, 80, 100, 50]],
-                    "clientRects": [[10, 10, 100, 50], [10, 80, 100, 50]],
-                    "scrollRects": [[0, 0, 100, 250], [0, 0, 100, 250]],
-                    "styles": [
-                        [0, 1, 2, 3, 4, 5, 6, 3, 7],
-                        [0, 1, 2, 3, 4, 5, 6, 1, 1]
-                    ],
-                    "paintOrders": [1, 2]
-                }
-            }]
-        }));
+        let layout = build_layout_index(
+            &json!({
+                "strings": ["block", "visible", "1", "auto", "default", "static", "0", "scroll"],
+                "documents": [{
+                    "nodes": {"backendNodeId": [1, 2]},
+                    "layout": {
+                        "nodeIndex": [0, 1],
+                        "bounds": [[10, 10, 100, 50], [10, 80, 100, 50]],
+                        "clientRects": [[10, 10, 100, 50], [10, 80, 100, 50]],
+                        "scrollRects": [[0, 0, 100, 250], [0, 0, 100, 250]],
+                        "styles": [
+                            [0, 1, 2, 3, 4, 5, 6, 3, 7],
+                            [0, 1, 2, 3, 4, 5, 6, 1, 1]
+                        ],
+                        "paintOrders": [1, 2]
+                    }
+                }]
+            }),
+            &json!({}),
+        );
         let viewport = parse_viewport(&json!({
             "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0,
                                   "clientWidth": 800.0, "clientHeight": 600.0}
@@ -1768,18 +1771,21 @@ mod tests {
                 {"nodeType": 1, "nodeName": "BUTTON", "backendNodeId": 2}
             ]
         }));
-        let layout = build_layout_index(&json!({
-            "strings": ["block", "visible", "1", "auto", "pointer"],
-            "documents": [{
-                "nodes": {"backendNodeId": [1, 2]},
-                "layout": {
-                    "nodeIndex": [0, 1],
-                    "bounds": [[0, 5000, 100, 20], [10, 10, 100, 30]],
-                    "styles": [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]],
-                    "paintOrders": [1, 2]
-                }
-            }]
-        }));
+        let layout = build_layout_index(
+            &json!({
+                "strings": ["block", "visible", "1", "auto", "pointer"],
+                "documents": [{
+                    "nodes": {"backendNodeId": [1, 2]},
+                    "layout": {
+                        "nodeIndex": [0, 1],
+                        "bounds": [[0, 5000, 100, 20], [10, 10, 100, 30]],
+                        "styles": [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]],
+                        "paintOrders": [1, 2]
+                    }
+                }]
+            }),
+            &json!({}),
+        );
         let viewport = parse_viewport(&json!({
             "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0,
                                   "clientWidth": 800.0, "clientHeight": 600.0}
@@ -1810,18 +1816,21 @@ mod tests {
                 {"nodeType": 1, "nodeName": "DIV", "backendNodeId": 2}
             ]
         }));
-        let layout = build_layout_index(&json!({
-            "strings": ["block", "visible", "1", "auto", "fixed", "100"],
-            "documents": [{
-                "nodes": {"backendNodeId": [1, 2]},
-                "layout": {
-                    "nodeIndex": [0, 1],
-                    "bounds": [[10, 10, 100, 30], [0, 0, 800, 600]],
-                    "styles": [[0, 1, 2, 3, 3, 3, 3], [0, 1, 2, 3, 3, 4, 5]],
-                    "paintOrders": [1, 2]
-                }
-            }]
-        }));
+        let layout = build_layout_index(
+            &json!({
+                "strings": ["block", "visible", "1", "auto", "fixed", "100"],
+                "documents": [{
+                    "nodes": {"backendNodeId": [1, 2]},
+                    "layout": {
+                        "nodeIndex": [0, 1],
+                        "bounds": [[10, 10, 100, 30], [0, 0, 800, 600]],
+                        "styles": [[0, 1, 2, 3, 3, 3, 3], [0, 1, 2, 3, 3, 4, 5]],
+                        "paintOrders": [1, 2]
+                    }
+                }]
+            }),
+            &json!({}),
+        );
         let viewport = parse_viewport(&json!({
             "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0,
                                   "clientWidth": 800.0, "clientHeight": 600.0}
@@ -1860,22 +1869,25 @@ mod tests {
                 ]
             }]
         }));
-        let layout = build_layout_index(&json!({
-            "strings": ["block", "visible", "1", "auto", "default", "static", "0", "fixed", "100"],
-            "documents": [{
-                "nodes": {"backendNodeId": [10, 11, 12]},
-                "layout": {
-                    "nodeIndex": [0, 1, 2],
-                    "bounds": [[0, 0, 800, 600], [250, 400, 120, 36], [390, 400, 120, 36]],
-                    "styles": [
-                        [0, 1, 2, 3, 4, 7, 8, 3, 3],
-                        [0, 1, 2, 3, 4, 5, 6, 3, 3],
-                        [0, 1, 2, 3, 4, 5, 6, 3, 3]
-                    ],
-                    "paintOrders": [100, 10, 11]
-                }
-            }]
-        }));
+        let layout = build_layout_index(
+            &json!({
+                "strings": ["block", "visible", "1", "auto", "default", "static", "0", "fixed", "100"],
+                "documents": [{
+                    "nodes": {"backendNodeId": [10, 11, 12]},
+                    "layout": {
+                        "nodeIndex": [0, 1, 2],
+                        "bounds": [[0, 0, 800, 600], [250, 400, 120, 36], [390, 400, 120, 36]],
+                        "styles": [
+                            [0, 1, 2, 3, 4, 7, 8, 3, 3],
+                            [0, 1, 2, 3, 4, 5, 6, 3, 3],
+                            [0, 1, 2, 3, 4, 5, 6, 3, 3]
+                        ],
+                        "paintOrders": [100, 10, 11]
+                    }
+                }]
+            }),
+            &json!({}),
+        );
         let viewport = parse_viewport(&json!({
             "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0,
                                   "clientWidth": 800.0, "clientHeight": 600.0}

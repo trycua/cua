@@ -184,6 +184,51 @@ pub(super) fn menu_allows_key_fallback(result: &ToolResult) -> bool {
         && data.and_then(|v| v["menu_may_be_open"].as_bool()) != Some(true)
 }
 
+/// The result of a background combo whose menu route answered `result`, or
+/// `None` when the combo goes out as keys.
+fn menu_route_result(
+    mut result: ToolResult,
+    vcl: bool,
+    focused: Option<&str>,
+) -> Option<ToolResult> {
+    let unavailable = menu_allows_key_fallback(&result);
+    if unavailable && vcl {
+        return None;
+    }
+    if let Some(focused) = focused.filter(|_| result.is_error == Some(true)) {
+        note_focus(&mut result, focused);
+    }
+    if !unavailable {
+        return Some(result);
+    }
+    if let Some(structured) = result.structured_content.as_mut() {
+        structured["escalation"] = serde_json::json!({
+            "recommended": "foreground",
+            "reason": "macOS keeps this menu item disabled while the app is in the background, \
+                       and background key events never reach a native app's menus.",
+            "requires": ["window_id"]
+        });
+    }
+    Some(result)
+}
+
+fn note_focus(result: &mut ToolResult, focused: &str) {
+    let note = format!(" Before the menu command, the call wrote the keyboard focus to {focused}.");
+    if let Some(cua_driver_core::protocol::Content::Text { text, .. }) = result.content.first_mut()
+    {
+        text.push_str(&note);
+    }
+    if let Some(message) = result
+        .structured_content
+        .as_mut()
+        .and_then(|structured| structured.pointer_mut("/refusal/message"))
+    {
+        if let Some(text) = message.as_str() {
+            *message = format!("{text}{note}").into();
+        }
+    }
+}
+
 /// Format a modifier list and base key for menu-equivalent result summaries
 /// (e.g. `["cmd"]`, `"a"` -> `"cmd+a"`).
 pub(super) fn format_chord_display(modifiers: &[String], key: &str) -> String {
@@ -233,12 +278,13 @@ pub(super) async fn web_ax_focus_point(
     .unwrap_or(None)
 }
 
-/// Result of attempting to run a background Command chord via the app's menu bar.
+/// What the background menu route did with a combo.
 pub(super) enum BackgroundMenuDispatch {
-    /// Not a background menu key equivalent, or plain `background_unavailable`
-    /// fallback: continue with normal key-event delivery.
+    /// The combo goes out as key events: it is no menu key equivalent here,
+    /// or LibreOffice takes a disabled item's shortcut as keys. Carries the
+    /// key-window scope the route acquired, if any.
     FallThrough(Option<crate::input::skylight::WindowKeyScope>),
-    /// The menu route handled the request (success or non-fallback refusal).
+    /// The menu route ran the item or refused; send no keys.
     Handled(ToolResult),
 }
 
@@ -256,11 +302,13 @@ pub(super) struct BackgroundMenuTarget<'a> {
     pub element_index: Option<usize>,
 }
 
-/// Run a background Command chord through accessibility when it matches a menu
-/// item's key equivalent in a native app that is not frontmost.
+/// Run a background combo that is a menu item's key equivalent in a native
+/// app that is not in front through accessibility, or refuse when macOS
+/// keeps the item disabled. No key events are sent on this route.
 ///
-/// Must run before the caller acquires a background mutation lease for `pid`,
-/// because `invoke_menu::run_in_background` acquires its own per-pid lease.
+/// `focus_ax` focuses an AX element target and refuses when it cannot.
+/// Call this before taking a background mutation lease for `pid`:
+/// `invoke_menu::run_in_background` takes its own.
 pub(super) async fn try_run_background_menu_equivalent<F>(
     target: BackgroundMenuTarget<'_>,
     focus_ax: F,
@@ -308,6 +356,11 @@ where
         }
         _ => None,
     };
+    let mut focused = match (target.element_index, focus_xy) {
+        (Some(index), _) => Some(format!("element [{index}]")),
+        (None, Some((x, y))) => Some(format!("the element at ({x:.0}, {y:.0})")),
+        (None, None) => None,
+    };
     if let Some((x, y)) = focus_xy {
         let lease = match super::gate_background_window_action(
             pid,
@@ -322,7 +375,7 @@ where
             Ok(lease) => lease,
             Err(refusal) => return BackgroundMenuDispatch::Handled(refusal),
         };
-        if let Err(error) = super::focus_by_pixel(
+        match super::focus_by_pixel(
             target.state,
             pid,
             Some(wid),
@@ -340,7 +393,9 @@ where
         )
         .await
         {
-            return BackgroundMenuDispatch::Handled(error);
+            Ok(true) => {}
+            Ok(false) => focused = None,
+            Err(error) => return BackgroundMenuDispatch::Handled(error),
         }
     } else if let Some(ptr) = element_ptr {
         match tokio::task::spawn_blocking(move || focus_ax(ptr)).await {
@@ -362,12 +417,19 @@ where
         false,
     )
     .await;
-    // Only unavailable background menus may fall back to keys; target-safety
-    // refusals must survive this route unchanged.
-    if !menu_allows_key_fallback(&menu_result) {
-        return BackgroundMenuDispatch::Handled(menu_result);
+    // Only LibreOffice's VCL takes a disabled item's shortcut as keys (#5306);
+    // target-safety refusals survive unchanged.
+    let vcl = menu_allows_key_fallback(&menu_result)
+        && tokio::task::spawn_blocking(move || {
+            crate::input::pointer_toolkit::detect(pid)
+                == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl)
+        })
+        .await
+        .unwrap_or(false);
+    match menu_route_result(menu_result, vcl, focused.as_deref()) {
+        Some(result) => BackgroundMenuDispatch::Handled(result),
+        None => BackgroundMenuDispatch::FallThrough(key_scope),
     }
-    BackgroundMenuDispatch::FallThrough(key_scope)
 }
 
 #[cfg(test)]
@@ -377,6 +439,91 @@ mod tests {
     fn combo(modifiers: &[&str], key: &str) -> Option<Combo> {
         let modifiers: Vec<String> = modifiers.iter().map(|m| m.to_string()).collect();
         Combo::parse(&modifiers, key)
+    }
+
+    #[test]
+    fn menu_safety_refusals_do_not_fall_back_to_keys() {
+        for code in [
+            "window_not_key",
+            "background_unavailable",
+            "automation_consent_required",
+        ] {
+            let result =
+                ToolResult::error("refused").with_structured(serde_json::json!({ "code": code }));
+            assert_eq!(
+                menu_allows_key_fallback(&result),
+                code == "background_unavailable"
+            );
+        }
+        assert!(!menu_allows_key_fallback(&ToolResult::error("unknown")));
+        assert!(!menu_allows_key_fallback(&ToolResult::text("done")));
+        // A menu the route opened may still be open: keys would land in it.
+        let open = ToolResult::error("refused").with_structured(serde_json::json!({
+            "code": "background_unavailable",
+            "menu_may_be_open": true
+        }));
+        assert!(!menu_allows_key_fallback(&open));
+    }
+
+    #[test]
+    fn a_disabled_menu_item_is_refused_unless_the_app_takes_its_shortcut_as_keys() {
+        let unavailable = || {
+            ToolResult::error("disabled").with_structured(serde_json::json!({
+                "status": "refused",
+                "code": "background_unavailable",
+                "effect": "refused",
+            }))
+        };
+        let refused = menu_route_result(unavailable(), false, None).expect("a native app refuses");
+        assert_eq!(refused.is_error, Some(true));
+        let structured = refused.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "background_unavailable");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["escalation"]["recommended"], "foreground");
+        assert!(
+            menu_route_result(unavailable(), true, None).is_none(),
+            "LibreOffice takes the shortcut as keys"
+        );
+        let unbound = ToolResult::error("refused")
+            .with_structured(serde_json::json!({ "code": "window_not_key" }));
+        assert!(menu_route_result(unbound, true, None).is_some());
+        assert!(menu_route_result(ToolResult::text("done"), true, None).is_some());
+    }
+
+    #[test]
+    fn a_disabled_menu_refusal_names_the_element_the_call_focused() {
+        let text = |result: ToolResult| match &result.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+            _ => panic!("a text reply"),
+        };
+        let unavailable = || {
+            ToolResult::error("disabled").with_structured(serde_json::json!({
+                "code": "background_unavailable",
+                "refusal": { "code": "background_unavailable", "message": "disabled" },
+            }))
+        };
+        let note = " Before the menu command, the call wrote the keyboard focus to element [3].";
+        let refused =
+            menu_route_result(unavailable(), false, Some("element [3]")).expect("refused");
+        let message = refused.structured_content.as_ref().expect("structured")["refusal"]
+            ["message"]
+            .as_str()
+            .expect("message")
+            .to_owned();
+        let focused = text(refused);
+        assert!(focused.ends_with(note), "{focused}");
+        assert_eq!(message, focused, "the text and the refusal message match");
+        let unfocused = text(menu_route_result(unavailable(), false, None).expect("refused"));
+        assert_eq!(unfocused, "disabled");
+        let consent = ToolResult::error("no consent").with_structured(serde_json::json!({
+            "code": "automation_consent_required",
+        }));
+        let consent = text(menu_route_result(consent, true, Some("element [3]")).expect("refused"));
+        assert!(consent.ends_with(note), "{consent}");
+        let done = text(
+            menu_route_result(ToolResult::text("done"), true, Some("element [3]")).expect("done"),
+        );
+        assert_eq!(done, "done");
     }
 
     #[test]

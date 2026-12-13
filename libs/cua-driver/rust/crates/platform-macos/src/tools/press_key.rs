@@ -311,7 +311,7 @@ fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "press_key".into(),
         description: "Press and release one key. `delivery_mode` as in click/type_text.\n\
-            - `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first. When a Command chord matches a background native app's menu key equivalent (e.g. cmd+a, cmd+s), it runs that menu item through accessibility instead (matching `hotkey`).\n\
+            - `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first. When the key and its modifiers are a menu item's key equivalent (cmd+a, cmd+s, ...) in a native app that is not in front, that menu item runs through accessibility instead, as in `hotkey` (a Save may ask for per-app Automation consent), and an item macOS keeps disabled in the background is refused with `background_unavailable`; no keys are sent.\n\
             - `foreground`: fronts the exact window (needs `window_id`), sends a real HID key transition (Chromium content, inline editors, menu equivalents), then restores the prior app.\n\
             \n\
             An element target whose focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key dispatched.\n\
@@ -467,21 +467,14 @@ impl Tool for PressKeyTool {
             }
         }
 
-        // ── Exact-target background gate (macOS background input v1) ──
-        // A window-addressed background key is process-scoped transport: it
-        // must prove exact delivery to the requested window (fresh AXWindows
-        // membership, not minimized/hidden, no competing same-pid keyboard
-        // destination, proven element ancestry) BEFORE anything is sent —
-        // including the px focus click. delivery_mode:"foreground" stays the
-        // caller's explicit last resort and is not gated here.
         let locked_input = args.get("locked_input").and_then(Value::as_bool) == Some(true);
 
         // ── Menu key equivalents in a background app (#7892) ──
-        // Background PID-routed key events never reach a native app's NSMenu
-        // key equivalents (e.g. cmd+a Select All in TextEdit). Mirror `hotkey`
-        // by routing matching background Command chords through accessibility
-        // before acquiring a background mutation lease. Skipped for foreground
-        // and locked_input calls.
+        // Background key events never reach a native app's menu key
+        // equivalents (cmd+a Select All in TextEdit). As in `hotkey`, such a
+        // combo runs its menu item through accessibility, or is refused when
+        // macOS keeps the item disabled. The route takes its own lease, so it
+        // runs before the gate below.
         let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
         if should_route_background_menu_equivalent(fg, locked_input, window_id) {
             if let Some(wid) = window_id {
@@ -524,6 +517,13 @@ impl Tool for PressKeyTool {
             }
         }
 
+        // ── Exact-target background gate (macOS background input v1) ──
+        // A window-addressed background key is process-scoped transport: it
+        // must prove exact delivery to the requested window (fresh AXWindows
+        // membership, not minimized/hidden, no competing same-pid keyboard
+        // destination, proven element ancestry) BEFORE anything is sent —
+        // including the px focus click. delivery_mode:"foreground" stays the
+        // caller's explicit last resort and is not gated here.
         let (_mutation_lease, under_lock) = if !fg {
             if let Some(wid) = window_id {
                 match super::gate_background_keys(

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.25](https://github.com/trycua/cua/compare/cua-sdk-v0.31.24...cua-sdk-v0.31.25) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cua-volume:** report head counts when the batch replication test times out ([#9540](https://github.com/trycua/cua/issues/9540)) ([a9238b8](https://github.com/trycua/cua/commit/a9238b84ca42e86c2f5416d0655562b545931bf3))
+
 ## [0.31.24](https://github.com/trycua/cua/compare/cua-sdk-v0.31.23...cua-sdk-v0.31.24) (2026-12-12)
 
 

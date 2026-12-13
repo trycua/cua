@@ -667,24 +667,26 @@ fn rebinding_a_browser_needs_the_native_window() {
 }
 
 #[test]
-fn a_lost_binding_does_not_claim_the_browser_window_changed() {
+fn a_stale_binding_names_a_driver_restart_as_well_as_a_changed_window() {
     let hint = hint_for(
         "browser_click",
-        &seed(json!({"pid": 4242, "window_id": 17})),
+        &Seed::default(),
         false,
         json!({"status": "refused", "refusal": {
             "code": "browser_binding_stale",
             "message": "target bt-x is not a live binding in this session — re-run get_browser_state with pid + window_id",
         }}),
     );
-    assert_eq!(
-        call_value(&hint),
-        json!({"tool": "get_browser_state", "arguments": {"pid": 4242, "window_id": 17}})
+    assert!(
+        hint.hint.contains("driver may have restarted"),
+        "{}",
+        hint.hint
     );
-    assert!(!hint
-        .hint
-        .contains("The browser window or process changed since you bound it"));
-    assert!(hint.hint.contains("driver may have restarted"));
+    assert!(
+        hint.hint.contains("window may have changed"),
+        "{}",
+        hint.hint
+    );
 }
 
 #[test]

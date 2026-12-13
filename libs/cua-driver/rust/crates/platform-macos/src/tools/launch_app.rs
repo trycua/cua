@@ -107,7 +107,7 @@ impl Tool for LaunchAppTool {
             .collect();
         if args.get("cdp_debugging_port").is_some() {
             return ToolResult::error(
-                "cdp_debugging_port moved to browser_prepare so DevTools is never enabled on an unproven user profile",
+                cua_driver_core::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL,
             );
         }
         let webkit_inspector_port = args.opt_u64("webkit_inspector_port").map(|v| v as u16);

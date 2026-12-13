@@ -466,9 +466,9 @@ static RULES: &[Rule] = &[
         codes: &["foreign_process_termination_denied"],
         build: |_| {
             RecoveryHint::new(
-                "Standard mode kills only processes this Cua runtime launched. If you launched it, repeat \
-                 its session label on kill_app; otherwise quit it cooperatively (invoke_menu Quit or close \
-                 shortcut) or ask the user. Permission cannot override this.",
+                "If you launched it, retry kill_app with the session label launch_app used (none if it \
+                 used none). Otherwise quit it cooperatively (invoke_menu Quit or its shortcut) or ask the \
+                 user; permissions cannot override this.",
             )
         },
     },

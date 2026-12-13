@@ -68,8 +68,8 @@ fn foreign_process_termination_denial_names_the_routes_that_work() {
     ] {
         let hint = hint_for("kill_app", &seed, true, value);
         assert!(
-            hint.hint.contains("session label"),
-            "must name the session-label retry: {}",
+            hint.hint.contains("session label") && hint.hint.contains("none if it used none"),
+            "must name the session-label retry, including the sessionless launch: {}",
             hint.hint
         );
         assert!(

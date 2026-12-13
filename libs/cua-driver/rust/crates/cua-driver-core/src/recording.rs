@@ -2100,6 +2100,139 @@ mod tests {
         assert!(!point_in_image(b"invalid PNG", 0.0, 0.0));
     }
 
+    /// Pins what each dispatch-click outcome writes: the action point and
+    /// image, the click and click-source evidence, and the two click files.
+    #[tokio::test]
+    async fn dispatch_click_outcomes_write_pinned_evidence() {
+        setup_test_marker();
+        let good = || crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
+        let forbidden = || -> Option<(Vec<u8>, f64, f64)> { panic!("unexpected capture") };
+        let unattempted = serde_json::json!({
+            "click_point": {"x": 2.0, "y": 1.0},
+            "click_point_image": null,
+            "click": {"status": "captured", "source_image": "before.png"},
+            "click_source": null,
+            "click_source.png": null,
+            "click.png": "before marked at (2, 1)",
+        });
+        let captured = serde_json::json!({
+            "click_point": {"x": 1.0, "y": 0.5},
+            "click_point_image": "click_source.png",
+            "click": {"status": "captured", "source_image": "click_source.png"},
+            "click_source": {"status": "captured", "source_image": "click_source.png"},
+            "click_source.png": "dispatch image",
+            "click.png": "dispatch image marked at (1, 0.5)",
+        });
+        let failed = |reason: &str| {
+            serde_json::json!({
+                "click_point": null,
+                "click_point_image": "click_source.png",
+                "click": {
+                    "status": "unavailable",
+                    "classification": "capture_failed",
+                    "source_image": "click_source.png",
+                },
+                "click_source": {"status": "unavailable", "classification": reason},
+                "click_source.png": null,
+                "click.png": null,
+            })
+        };
+        let cases: [(&str, Value); 11] = [
+            ("no_scope", unattempted.clone()),
+            ("unattempted", unattempted.clone()),
+            ("mismatched_target", unattempted.clone()),
+            ("masked", unattempted),
+            ("captured", captured.clone()),
+            ("captured_then_repeat", captured),
+            ("capture_failed", failed("capture_failed")),
+            ("failed_then_repeat", failed("capture_failed")),
+            ("cancelled_after_failure", failed("capture_failed")),
+            ("invalid_png", failed("invalid_capture")),
+            ("out_of_bounds", failed("invalid_capture")),
+        ];
+        for (name, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut pending = dispatch_pending(root.path());
+            pending.click_point = Some((2.0, 1.0));
+            if name == "no_scope" {
+                pending.dispatch_click = None;
+            }
+            let before = pending.before.screenshot.clone().unwrap();
+            let capture = |result: Option<(Vec<u8>, f64, f64)>| {
+                capture_dispatch_click_target(902, 901, move || result)
+            };
+            if name == "cancelled_after_failure" {
+                let mut cancelled = Box::pin(scope_dispatch_click_capture(Some(&pending), async {
+                    capture(None);
+                    std::future::pending::<()>().await;
+                }));
+                assert!(std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(cancelled.as_mut(), cx))
+                })
+                .await
+                .is_pending());
+                drop(cancelled);
+                capture_dispatch_click_target(902, 901, forbidden);
+            } else {
+                scope_dispatch_click_capture(Some(&pending), async {
+                    match name {
+                        "captured" => capture(Some((good(), 1.0, 0.5))),
+                        "captured_then_repeat" => {
+                            capture(Some((good(), 1.0, 0.5)));
+                            capture_dispatch_click_target(902, 901, forbidden);
+                        }
+                        "capture_failed" => capture(None),
+                        "failed_then_repeat" => {
+                            capture(None);
+                            capture_dispatch_click_target(902, 901, forbidden);
+                        }
+                        "invalid_png" => capture(Some((b"not a PNG".to_vec(), 0.0, 0.0))),
+                        "out_of_bounds" => capture(Some((good(), 2.0, 0.0))),
+                        "mismatched_target" => {
+                            capture_dispatch_click_target(903, 901, forbidden);
+                            capture_dispatch_click_target(902, 903, forbidden);
+                        }
+                        "masked" => {
+                            scope_dispatch_click_capture(None, async {
+                                capture_dispatch_click_target(902, 901, forbidden);
+                            })
+                            .await
+                        }
+                        _ => {}
+                    }
+                })
+                .await;
+            }
+            write_turn(pending, "clicked", None, false).unwrap();
+            let read = |file: &str| -> Value {
+                serde_json::from_slice(&std::fs::read(root.path().join(file)).unwrap()).unwrap()
+            };
+            let file = |file: &str| {
+                let bytes = std::fs::read(root.path().join(file)).ok()?;
+                let crosshair = crate::image_utils::crosshair_png_bytes;
+                Some(if bytes == good() {
+                    "dispatch image"
+                } else if bytes == crosshair(&good(), 1.0, 0.5).unwrap() {
+                    "dispatch image marked at (1, 0.5)"
+                } else if bytes == crosshair(&before, 2.0, 1.0).unwrap() {
+                    "before marked at (2, 1)"
+                } else {
+                    "unexpected bytes"
+                })
+            };
+            let (action, evidence) = (read("action.json"), read("evidence.json"));
+            let actual = serde_json::json!({
+                "click_point": action.get("click_point"),
+                "click_point_image": action.get("click_point_image"),
+                "click": evidence["click"],
+                "click_source": evidence.get("click_source"),
+                "click_source.png": file("click_source.png"),
+                "click.png": file("click.png"),
+            });
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+
     #[test]
     fn windows_semantic_exception_requires_matching_uia_attempt() {
         let mut action = semantic_click_fixture();

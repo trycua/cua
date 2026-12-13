@@ -2100,6 +2100,143 @@ mod tests {
         assert!(!point_in_image(b"invalid PNG", 0.0, 0.0));
     }
 
+    /// Record one dispatch-click outcome through `write_turn` and describe
+    /// what a reader sees: action.json without clock fields, evidence.json,
+    /// and which bytes each turn file holds.
+    async fn dispatch_click_outcome(case: &str, semantic: bool) -> Value {
+        use crate::action_record::{
+            ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
+        };
+        use std::future::Future;
+        setup_test_marker();
+        let root = tempfile::tempdir().unwrap();
+        let mut pending = dispatch_pending(root.path());
+        pending.click_point = (!semantic).then_some((1.0, 1.0));
+        let before = pending.before.screenshot.clone().unwrap();
+        let source = crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
+        let forbidden = || -> Option<(Vec<u8>, f64, f64)> { panic!("unexpected capture") };
+        match case {
+            "unattempted" => {}
+            "masked" => {
+                scope_dispatch_click_capture(Some(&pending), async {
+                    capture_dispatch_click_target(903, 901, forbidden);
+                    scope_dispatch_click_capture(None, async {
+                        capture_dispatch_click_target(902, 901, forbidden);
+                    })
+                    .await;
+                })
+                .await
+            }
+            "cancelled" => {
+                let mut cancelled = Box::pin(scope_dispatch_click_capture(Some(&pending), async {
+                    capture_dispatch_click_target(902, 901, || None);
+                    std::future::pending::<()>().await;
+                }));
+                assert!(
+                    std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(cancelled.as_mut().poll(cx).is_pending())
+                    })
+                    .await
+                );
+                drop(cancelled);
+                capture_dispatch_click_target(902, 901, forbidden);
+            }
+            _ => {
+                let first = match case {
+                    "good" => Some((source.clone(), 1.0, 0.5)),
+                    "missing" => None,
+                    "invalid_png" => Some((b"invalid PNG".to_vec(), 0.0, 0.0)),
+                    "out_of_bounds" => Some((source.clone(), 2.0, 0.0)),
+                    other => panic!("unknown case {other}"),
+                };
+                scope_dispatch_click_capture(Some(&pending), async {
+                    capture_dispatch_click_target(902, 901, || first);
+                    capture_dispatch_click_target(902, 901, forbidden);
+                })
+                .await
+            }
+        }
+        let record = semantic.then(|| {
+            ActionExecutionRecord::builder(
+                ActionEffect::Unverifiable,
+                ActionTransport::LinuxAtSpiAction,
+                RequestedDelivery::Background,
+            )
+            .actual_delivery(ActualDelivery::Background)
+            .build()
+            .unwrap()
+        });
+        write_turn(pending, "clicked", record.as_ref(), false).unwrap();
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(root.path().join(name)).unwrap()).unwrap()
+        };
+        let mut action = read("action.json");
+        for clock in ["timestamp", "t_ms_from_session_start"] {
+            action.as_object_mut().unwrap().remove(clock).unwrap();
+        }
+        let known = [
+            ("before", before.clone()),
+            ("source", source.clone()),
+            (
+                "marker(before,1,1)",
+                crate::image_utils::crosshair_png_bytes(&before, 1.0, 1.0).unwrap(),
+            ),
+            (
+                "marker(source,1,0.5)",
+                crate::image_utils::crosshair_png_bytes(&source, 1.0, 0.5).unwrap(),
+            ),
+        ];
+        let mut files = serde_json::Map::new();
+        for entry in std::fs::read_dir(root.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if name.ends_with(".json") {
+                continue;
+            }
+            let bytes = std::fs::read(entry.path()).unwrap();
+            let label = known.iter().find(|(_, known)| *known == bytes).map_or_else(
+                || format!("{} bytes", bytes.len()),
+                |(label, _)| label.to_string(),
+            );
+            files.insert(name, Value::String(label));
+        }
+        serde_json::json!({"action": action, "evidence": read("evidence.json"), "files": files})
+    }
+
+    /// Pins the files and JSON each dispatch-click outcome produces: never
+    /// attempted, captured, failed, and callbacks that are repeated, masked,
+    /// or cancelled.
+    #[tokio::test]
+    async fn dispatch_click_outcomes_keep_recorded_evidence() {
+        let expected: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/dispatch_click_outcomes.json"
+        ))
+        .unwrap();
+        let mut actual = serde_json::Map::new();
+        for case in [
+            "unattempted",
+            "masked",
+            "cancelled",
+            "good",
+            "missing",
+            "invalid_png",
+            "out_of_bounds",
+        ] {
+            for semantic in [false, true] {
+                actual.insert(
+                    format!("{case}{}", if semantic { "/semantic" } else { "" }),
+                    dispatch_click_outcome(case, semantic).await,
+                );
+            }
+        }
+        let actual = Value::Object(actual);
+        assert!(
+            actual == expected,
+            "dispatch click outcomes changed; actual:\n{}",
+            serde_json::to_string_pretty(&actual).unwrap()
+        );
+    }
+
     #[test]
     fn windows_semantic_exception_requires_matching_uia_attempt() {
         let mut action = semantic_click_fixture();

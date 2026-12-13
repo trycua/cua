@@ -22,6 +22,9 @@ public sealed class WinFormsKeyboardWindow : Form
     // to posted WM_CHAR; KeyPress still records every character it receives.
     private readonly TextBox _charTarget = new() { Name = "char-target", AccessibleName = "Char target", ReadOnly = true, Top = 140, Left = 20, Width = 260 };
     private readonly LinkLabel _link = new() { Name = "key-link-container", AccessibleName = "Link container", Text = "Key link", Top = 100, Left = 20, Width = 260 };
+    // WinForms gives every ListItem an InvokePattern whose Invoke only focuses
+    // the item, so a click that tries Invoke first never selects it (#8513).
+    private readonly ListBox _list = new() { Name = "list-items", AccessibleName = "List items", Top = 180, Left = 20, Width = 260, Height = 80 };
     private int _linkClicks;
     private int _activations;
     private int _focusChanges;
@@ -41,9 +44,11 @@ public sealed class WinFormsKeyboardWindow : Form
     {
         Text = "CuaTestHarness WinForms Keyboard";
         Width = 340;
-        Height = 220;
+        Height = 320;
         StartPosition = FormStartPosition.CenterScreen;
-        Controls.AddRange(new Control[] { _target, _decoy, _link, _charTarget });
+        _list.Items.AddRange(new object[] { "List alpha", "List bravo", "List charlie" });
+        Controls.AddRange(new Control[] { _target, _decoy, _link, _charTarget, _list });
+        _list.SelectedIndexChanged += (_, _) => Publish();
         _link.LinkClicked += (_, _) => { _linkClicks++; Publish(); };
         Activated += (_, _) => { _activations++; Publish(); };
         Shown += (_, _) => { _decoy.Focus(); Publish(); };
@@ -94,6 +99,8 @@ public sealed class WinFormsKeyboardWindow : Form
             decoy_focused = _decoy.Focused,
             target_text = _target.Text,
             decoy_text = _decoy.Text,
+            list_selected = _list.SelectedItem as string ?? "",
+            list_focused = _list.Focused,
             char_target_chars = _charTargetChars,
             decoy_chars = _decoyChars,
         };

@@ -158,12 +158,35 @@ fn element_pattern_action<P: windows::core::Interface + 'static>(
     }
 }
 
-/// Click an element through its UIA patterns, in order of click-semantics
-/// specificity:
-///   1. Invoke      - buttons / hyperlinks (canonical)
-///   2. Toggle      - checkboxes (no Invoke)
-///   3. SelectionItem - radio buttons, listbox items
-///   4. ExpandCollapse - combo boxes, tree nodes
+/// Read `element`'s control type under the pattern-action deadline. `None`
+/// when the provider did not answer in time.
+fn element_control_type(
+    element: RetainedElement,
+) -> Option<windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID> {
+    use crate::uia::windows_enum::{
+        run_pattern_action_with_deadline, PatternActionWait, PATTERN_ACTION_TIMEOUT,
+    };
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::IUIAutomationElement;
+    let wait = run_pattern_action_with_deadline(
+        "element control type",
+        PATTERN_ACTION_TIMEOUT,
+        move |_| {
+            // `element` holds the reference; this view must not release it.
+            let view = std::mem::ManuallyDrop::new(unsafe {
+                IUIAutomationElement::from_raw(element.as_ptr() as *mut _)
+            });
+            unsafe { view.CurrentControlType() }.unwrap_or_default()
+        },
+    );
+    match wait {
+        PatternActionWait::Finished(control_type) => Some(control_type),
+        PatternActionWait::Started | PatternActionWait::NotStarted => None,
+    }
+}
+
+/// Click an element through the first UIA pattern that succeeds, in
+/// `element_click_pattern_order` for its control type.
 ///
 /// Each call is wrapped in the UWP foreground-steal bypass. PR #1699's WinUI3
 /// control parity tests surfaced these pattern-dispatch gaps: PostMessage does
@@ -239,7 +262,14 @@ fn click_element_patterns(
         ),
     ];
     let timeout_secs = crate::uia::windows_enum::PATTERN_ACTION_TIMEOUT.as_secs();
-    for (name, transport, attempt) in attempts {
+    let Some(control_type) = element_control_type(element.clone()) else {
+        anyhow::bail!(
+            "UIA provider for [{idx}] did not report its control type within \
+             {timeout_secs}s; nothing was sent."
+        );
+    };
+    for pattern in element_click_pattern_order(control_type) {
+        let (name, transport, attempt) = attempts[pattern as usize];
         let message = match attempt(element.clone(), hwnd) {
             ElementPatternAction::Unsupported => continue,
             ElementPatternAction::Failed(error) => {
@@ -285,6 +315,42 @@ enum BackgroundElementClick {
         y: i32,
         failed_calls: Vec<ActionTransport>,
     },
+}
+
+/// Discriminants index `click_element_patterns`' attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElementClickPattern {
+    Invoke = 0,
+    Toggle,
+    SelectionItem,
+    ExpandCollapse,
+}
+
+/// The order in which a single element click tries UIA patterns. A click on a
+/// list, tree or tab item selects it, so those try SelectionItem first. Their
+/// Invoke runs the item's default action, not a click: WinForms and the MSAA
+/// proxy give every list item an Invoke, and a WinForms ListBox item's Invoke
+/// only focuses it, so Invoke-first reported success with nothing selected. Everything
+/// else keeps Invoke first: buttons and links, then Toggle for checkboxes, then
+/// SelectionItem for radio buttons, then ExpandCollapse for combo boxes.
+fn element_click_pattern_order(
+    control_type: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+) -> [ElementClickPattern; 4] {
+    use windows::Win32::UI::Accessibility::{
+        UIA_ListItemControlTypeId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    };
+    use ElementClickPattern::*;
+    if [
+        UIA_ListItemControlTypeId,
+        UIA_TreeItemControlTypeId,
+        UIA_TabItemControlTypeId,
+    ]
+    .contains(&control_type)
+    {
+        [SelectionItem, Invoke, Toggle, ExpandCollapse]
+    } else {
+        [Invoke, Toggle, SelectionItem, ExpandCollapse]
+    }
 }
 
 fn background_element_click_result(
@@ -1630,6 +1696,39 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
+    }
+}
+
+#[cfg(test)]
+mod element_click_pattern_order_tests {
+    use super::{element_click_pattern_order, ElementClickPattern::*};
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ListItemControlTypeId,
+        UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    };
+
+    #[test]
+    fn item_clicks_select_before_invoking() {
+        for item in [
+            UIA_ListItemControlTypeId,
+            UIA_TreeItemControlTypeId,
+            UIA_TabItemControlTypeId,
+        ] {
+            assert_eq!(
+                element_click_pattern_order(item),
+                [SelectionItem, Invoke, Toggle, ExpandCollapse]
+            );
+        }
+        for control in [
+            UIA_ButtonControlTypeId,
+            UIA_CheckBoxControlTypeId,
+            UIA_RadioButtonControlTypeId,
+        ] {
+            assert_eq!(
+                element_click_pattern_order(control),
+                [Invoke, Toggle, SelectionItem, ExpandCollapse]
+            );
+        }
     }
 }
 

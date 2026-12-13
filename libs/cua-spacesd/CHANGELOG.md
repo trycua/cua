@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.4...cua-spacesd-v0.19.5) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-driver:** restore parked macOS windows when agent displays close ([#9515](https://github.com/trycua/cua/issues/9515)) ([d653ece](https://github.com/trycua/cua/commit/d653ece4b4c7183967b751119abfd923858b3b19))
+
 ## [0.19.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.3...cua-spacesd-v0.19.4) (2026-12-12)
 
 

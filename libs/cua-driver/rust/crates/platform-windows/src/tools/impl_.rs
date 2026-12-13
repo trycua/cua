@@ -200,6 +200,30 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
     })))
 }
 
+pub(crate) fn app_unresponsive_refusal(message: String) -> ToolResult {
+    ToolResult::error(message.clone()).with_structured(json!({
+        "status": "refused",
+        "code": "app_unresponsive",
+        "effect": "refused",
+        "refusal": {
+            "code": "app_unresponsive",
+            "message": message,
+        }
+    }))
+}
+
+pub(crate) async fn refuse_if_window_unanswered(hwnd: u64, tool: &str) -> Option<ToolResult> {
+    match tokio::task::spawn_blocking(move || crate::input::keyboard::post_target_answers(hwnd)).await {
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some(app_unresponsive_refusal(format!(
+            "Window {hwnd} did not answer within {} s, so {tool} sent no input. Retry once the app responds.",
+            crate::input::keyboard::POST_TARGET_ANSWER_MS / 1000
+        ))),
+        Ok(Err(error)) => Some(ToolResult::error(error.to_string())),
+        Err(error) => Some(ToolResult::error(format!("Window probe failed: {error}"))),
+    }
+}
+
 /// Re-read `IsEnabled` on an admitted token target and refuse a disabled one
 /// before any cursor or input work, as macOS does (`element_disabled`). The
 /// snapshot's `enabled` can be stale. An element whose state cannot be read
@@ -1667,5 +1691,192 @@ mod foreground_element_focus_tests {
              element [3] in HWND 0x10; UIA SetFocus failed: provider refused; no keyboard \
              input was sent"
         );
+    }
+}
+
+#[cfg(test)]
+mod unanswered_window_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    use cua_driver_core::{protocol::ToolResult, tool::Tool};
+    use serde_json::{json, Value};
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
+        WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN, WS_POPUP,
+    };
+
+    use super::{HotkeyTool, PressKeyTool, ToolState, TypeTextTool};
+
+    const HANG: Duration = Duration::from_secs(10);
+
+    async fn timed(tool: &dyn Tool, args: Value) -> (ToolResult, Duration) {
+        let started = Instant::now();
+        let result = tool.invoke(args).await;
+        (result, started.elapsed())
+    }
+
+    fn wait_until(deadline: Duration, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() && started.elapsed() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_window_target_refuses_every_posted_key_route_and_receives_nothing() {
+        let keys = Arc::new(AtomicUsize::new(0));
+        let awake = Arc::new(AtomicBool::new(false));
+        let (hwnd_tx, hwnd_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let target = std::thread::spawn({
+            let (keys, awake) = (keys.clone(), awake.clone());
+            move || unsafe {
+                let instance = GetModuleHandleW(None).expect("module handle");
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    10,
+                    10,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .expect("create popup");
+                hwnd_tx.send(hwnd.0 as usize as u64).expect("send hwnd");
+                std::thread::sleep(HANG);
+                while matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR) {
+                            keys.fetch_add(1, Ordering::SeqCst);
+                        }
+                        DispatchMessageW(&msg);
+                    }
+                    awake.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        let hwnd = hwnd_rx.recv().expect("target hwnd");
+        let state = ToolState::new(None);
+        let pid = std::process::id();
+
+        let hung = [
+            timed(
+                &PressKeyTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
+            )
+            .await,
+            timed(
+                &HotkeyTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "keys": ["f5"] }),
+            )
+            .await,
+            timed(
+                &TypeTextTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "text": "hi" }),
+            )
+            .await,
+        ];
+        wait_until(HANG * 2, || awake.load(Ordering::SeqCst));
+        let received_while_hung = keys.load(Ordering::SeqCst);
+        let (answered, _) = timed(
+            &PressKeyTool { state },
+            json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
+        )
+        .await;
+        wait_until(Duration::from_secs(2), || keys.load(Ordering::SeqCst) > 0);
+        let received_after_wake = keys.load(Ordering::SeqCst);
+        let _ = stop_tx.send(());
+        target.join().expect("target thread");
+
+        for (result, elapsed) in &hung {
+            let structured = result.structured_content.as_ref().expect("refusal");
+            assert_eq!(structured["code"], "app_unresponsive", "{result:?}");
+            assert_eq!(structured["effect"], "refused", "{result:?}");
+            assert!(
+                elapsed < &Duration::from_secs(3),
+                "refused after {elapsed:?}"
+            );
+        }
+        assert_eq!(received_while_hung, 0, "a refused call posted input");
+        assert_ne!(answered.is_error, Some(true), "{answered:?}");
+        assert_eq!(received_after_wake, 1, "the awake target got one key");
+    }
+
+    #[tokio::test]
+    async fn a_destroyed_window_target_is_not_refused_as_unresponsive() {
+        let hwnd = unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create popup");
+            DestroyWindow(hwnd).expect("destroy popup");
+            hwnd.0 as usize as u64
+        };
+        let state = ToolState::new(None);
+        let pid = std::process::id();
+
+        for (result, _) in [
+            timed(
+                &PressKeyTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
+            )
+            .await,
+            timed(
+                &HotkeyTool {
+                    state: state.clone(),
+                },
+                json!({ "pid": pid, "window_id": hwnd, "keys": ["f5"] }),
+            )
+            .await,
+            timed(
+                &TypeTextTool { state },
+                json!({ "pid": pid, "window_id": hwnd, "text": "hi" }),
+            )
+            .await,
+        ] {
+            let expected = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
+            ));
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            assert!(
+                matches!(
+                    result.content.as_slice(),
+                    [cua_driver_core::protocol::Content::Text { text, .. }] if text == &expected.to_string()
+                ),
+                "{result:?}"
+            );
+        }
     }
 }

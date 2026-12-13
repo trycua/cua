@@ -409,25 +409,12 @@ impl SdkAdapter {
                 .chars()
                 .rev()
                 .collect::<String>();
-            let transport = match session.transport {
-                cua_driver_core::session::SessionTransport::Cli => "cli",
-                cua_driver_core::session::SessionTransport::Daemon => "daemon",
-                cua_driver_core::session::SessionTransport::McpStdio => "mcp_stdio",
-                cua_driver_core::session::SessionTransport::McpHttp => "mcp_http",
-            };
-            let client_kind = match session.client_kind {
-                cua_driver_core::session::SessionClientKind::Cli => "cli",
-                cua_driver_core::session::SessionClientKind::Direct => "direct",
-                cua_driver_core::session::SessionClientKind::Mcp => "mcp",
-                cua_driver_core::session::SessionClientKind::PythonSdk => "python_sdk",
-                cua_driver_core::session::SessionClientKind::TypescriptSdk => "typescript_sdk",
-            };
             json!({
                 "session": session.public_label.as_deref().and_then(cursor_overlay::sanitize_session_label),
                 "implicit": session.implicit,
                 "state": if session.ending { "ending" } else { "active" },
-                "client_kind": client_kind,
-                "transport": transport,
+                "client_kind": session.client_kind.as_str(),
+                "transport": session.transport.as_str(),
                 "owner_short_id": owner_short_id,
                 "cursor_visible": cua_driver_core::session::cursor_visible(&session.runtime_id),
                 "recording_active": cua_driver_core::session::recording_active(&session.runtime_id),
@@ -753,5 +740,49 @@ mod tests {
             sdk.public_session_observation_state(session).ended,
             "a failed in-band end must not erase an out-of-band tombstone"
         );
+    }
+
+    #[tokio::test]
+    async fn host_and_operator_inventories_agree_except_the_owner_id() {
+        let _runtime_guard = crate::test_runtime_lock().lock().await;
+        let sdk = SdkAdapter::load(host_driver()).await.expect("SDK adapter");
+        let session = "host-operator-inventory";
+        sdk.invoke_raw("start_session", json!({"session": session}))
+            .await
+            .expect("start session");
+
+        let find = |listed: &Value| {
+            listed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["session"] == session)
+                .cloned()
+                .unwrap_or_else(|| panic!("listing omitted {session}: {listed}"))
+        };
+        let host: Value =
+            serde_json::from_str(&sdk.driver.list_host_sessions_json().await.unwrap()).unwrap();
+        let mut host = find(&host);
+        let mut operator = find(&sdk.operator_sessions_json());
+
+        assert!(host.get("owner_short_id").is_none());
+        let owner_short_id = operator
+            .as_object_mut()
+            .unwrap()
+            .remove("owner_short_id")
+            .expect("operator view carries owner_short_id");
+        assert!(owner_short_id.as_str().is_some_and(|id| !id.is_empty()));
+        for timer in ["started_seconds_ago", "idle_seconds", "expires_in_seconds"] {
+            assert!(host[timer].is_u64() && operator[timer].is_u64(), "{timer}");
+            host.as_object_mut().unwrap().remove(timer);
+            operator.as_object_mut().unwrap().remove(timer);
+        }
+        assert_eq!(host, operator);
+        assert_eq!(host["state"], "active");
+        assert_eq!(host["client_kind"], "direct");
+        assert_eq!(host["transport"], "daemon");
+
+        sdk.end_session(session).await.expect("end session");
+        sdk.shutdown().await.expect("shutdown");
     }
 }

@@ -112,8 +112,8 @@ One exception: a Save (the ⌘S item) of a document window that stays disabled i
 saved through the app's scripting interface instead, still in the background,
 and the result says so; TextEdit disables Save whenever it is behind the user's
 window.
-A Save is verified on disk. A scripted save that was sent but did not confirm (the app still reports unsaved changes, answered something unexpected, or its modified flag could not be read afterwards), or that timed out after 30 s and may have reached the app, returns `save_indeterminate` with `effect: "indeterminate"`: read the document's state (the window's edited mark or the file on disk) before saving again, and do not resend the save in the foreground blindly. A timeout for an app macOS had not yet asked Automation consent for, whose consent is still pending or was declined, sent nothing and is refused with `background_unavailable`. A background `hotkey` whose combo is a menu item's
-key equivalent (⌘S, ⌘W, ⌘C, ...) in a native app takes the same route, because
+A Save is verified on disk. A scripted save that was sent but did not confirm (the app still reports unsaved changes, answered something unexpected, or its modified flag could not be read afterwards), or that timed out after 30 s and may have reached the app, returns `save_indeterminate` with `effect: "indeterminate"`: read the document's state (the window's edited mark or the file on disk) before saving again, and do not resend the save in the foreground blindly. A timeout for an app macOS had not yet asked Automation consent for, whose consent is still pending or was declined, sent nothing and is refused with `background_unavailable`. A background `hotkey` or `press_key` whose combo is a
+menu item's key equivalent (⌘S, ⌘W, ⌘C, ...) in a native app takes the same route, because
 background key events never reach an app's menus; no keys are sent. With `x`,`y`
 or an element in web content, the field is focused by a pixel focus click
 first, so a background ⌘V in a WebKit app (Tauri, WKWebView) pastes into it
@@ -677,8 +677,15 @@ window there with `set_window_frame` inside that rectangle, so the app,
 and any window it brings forward, stays off the user's screen. The
 calling session owns the display: `agent_display({action:"remove",
 display_id})`, `end_session`, the idle timeout or the daemon exiting
-removes it, and macOS moves its windows back to the main screen.
-`{action:"list"}` returns the displays this daemon created. Screenshots of
+removes it. The driver first tries to return windows moved there by
+`set_window_frame` to their original frames and minimized state. If
+the original screen is gone, it fits them on the main screen. After a
+crash the next daemon on that socket retries from its local journal.
+Windows opened on the agent display have no saved location. Stage
+Manager controls grouping and may keep a returned window in its strip.
+`{action:"list"}` lists the displays and describes parked windows and their
+return frames. Move a window back early with `set_window_frame` to clear
+its saved location. Screenshots of
 a virtual display are 1:1 pixels, not Retina. The tool uses private
 CoreGraphics classes and returns an error, rather than a display, on a
 macOS build that lacks them. It is macOS only: Linux and Windows do not

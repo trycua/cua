@@ -555,6 +555,12 @@ fn editable_text_value(
     Some(text_content.to_owned())
 }
 
+/// Whether a lowercased AT-SPI role is a password field, whose Text is its
+/// mask rather than its value.
+fn is_password_role(role_lower: &str) -> bool {
+    role_lower.contains("password")
+}
+
 /// The `(value, name)` the walk records for a node from its Text content.
 ///
 /// An editable text widget's typed content is its value, reported separately
@@ -578,7 +584,7 @@ fn promote_text_content(
     mut name: String,
 ) -> (Option<String>, String) {
     let terminal = is_terminal_role(role_lower);
-    let text_is_value = (has_editable || terminal) && !role_lower.contains("password");
+    let text_is_value = (has_editable || terminal) && !is_password_role(role_lower);
     let value = editable_text_value(text_is_value, has_value, value, &text_content);
     if name.trim().is_empty() && !text_content.trim().is_empty() && !has_value && !terminal {
         name = text_content;
@@ -2945,6 +2951,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             observations.push(cua_driver_contract::WindowObservation {
                 role: v.role.clone(),
                 depth: v.depth as u32,
+                automation_id: None,
                 label: Some(v.name.clone()),
                 value: v.value.clone().filter(|value| !value.is_empty()),
                 frame: None,
@@ -7780,7 +7787,9 @@ async fn selected_child_name(
 
 /// Current value of a cached element for read-back after a write: the
 /// `Value` interface's number, else the `Text` content. `None` when the
-/// element exposes neither (or does not answer in time).
+/// element exposes neither (or does not answer in time). A password field's
+/// Text is its mask (Chromium's bullets), never what was typed, so as in
+/// [`promote_text_content`] it is not read back as the value.
 pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
     bounded_for(
         REF_ACTION_BUDGET,
@@ -7802,7 +7811,7 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                     }
                 }
             }
-            if ifaces.contains(Interface::Text) {
+            if ifaces.contains(Interface::Text) && !is_password_role(&role.to_ascii_lowercase()) {
                 if let Some(Ok(tp)) = call(proxies.text()).await {
                     let count = call(tp.character_count())
                         .await

@@ -1554,13 +1554,13 @@
    "subcommands": []
   },
   {
-   "abstract": "Print a pasteable install-layout and permission-attribution report.",
+   "abstract": "Print a diagnostic report to paste into an issue.",
    "arguments": [],
-   "discussion": "",
+   "discussion": "On macOS it reports the running build and its code signature, Accessibility and Screen Recording status, the install layout, TCC database rows, and config and state paths. On Windows it reports the running build, whether the daemon's named pipe answers, and the doctor probes.",
    "examples": [
     {
      "command": "cua-driver diagnose",
-     "description": "Print an install and permission report to paste into an issue"
+     "description": "Print a diagnostic report to paste into an issue"
     }
    ],
    "flags": [],

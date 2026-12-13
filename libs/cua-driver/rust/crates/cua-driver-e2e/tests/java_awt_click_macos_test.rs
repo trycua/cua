@@ -364,18 +364,20 @@ fn java_awt_canvas_background_click_right_click_and_double_click_deliver_without
         ("click", 1, 1),
         ("right_click", 3, 1),
         ("double_click", 1, 2),
+        ("click", 3, 1),
     ] {
-        let result = fixture.driver.call(
-            tool,
-            json!({
-                "session": fixture.session,
-                "pid": fixture.pid,
-                "window_id": fixture.window_id,
-                "x": sx,
-                "y": sy,
-                "delivery_mode": "background",
-            }),
-        );
+        let mut args = json!({
+            "session": fixture.session,
+            "pid": fixture.pid,
+            "window_id": fixture.window_id,
+            "x": sx,
+            "y": sy,
+            "delivery_mode": "background",
+        });
+        if tool == "click" && button == 3 {
+            args["button"] = json!("right");
+        }
+        let result = fixture.driver.call(tool, args);
         assert!(!result.is_error(), "{tool}: {}", result.raw);
         let total = prior + pairs * 3;
         wait_for(

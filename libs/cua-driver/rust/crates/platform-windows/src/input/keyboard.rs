@@ -30,8 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextW,
-    GetWindowThreadProcessId, IsChild, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetWindowThreadProcessId, IsChild, IsWindow, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN,
+    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
@@ -243,6 +243,8 @@ pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
 
 const KEY_DELAY_MS: u64 = 4;
 
+pub(crate) const POST_TARGET_ANSWER_MS: u32 = 2000;
+
 /// If any UI thread under the target has a focused child window that's a
 /// descendant of `parent`, return that child. Otherwise `None`. Used to retarget
 /// `PostMessage(WM_CHAR/WM_KEYDOWN)` from the top-level frame to the actual
@@ -426,6 +428,17 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     post_text_messages(h, text, inter_char_ms)
 }
 
+/// Post `text` to an already admitted native control, without retargeting to
+/// a focused descendant. When no window in the session is active the target
+/// thread has no focused HWND, so the frame route drops element-addressed
+/// text; the control's own HWND still receives it (#6104).
+pub fn post_type_text_to_hwnd_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> Result<()> {
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        anyhow::bail!(msg);
+    }
+    post_text_messages(HWND(hwnd as *mut _), text, inter_char_ms)
+}
+
 fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
     let units = text_units(text);
     let batched = type_pacing::is_batched(inter_char_ms);
@@ -517,23 +530,29 @@ const POST_CHUNK_UNITS: usize = 32;
 /// returns once the target has gone around its loop after everything posted
 /// so far. Bounded and best effort: a hung target just times out.
 fn wait_for_target_pump(h: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
-    };
     for _ in 0..2 {
-        let mut out = 0usize;
-        let _ = unsafe {
-            SendMessageTimeoutW(
-                h,
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                250,
-                Some(&mut out),
-            )
-        };
+        crate::input::inject::answers_within(h, 250);
     }
+}
+
+pub(crate) fn post_target_answers(hwnd: u64) -> Result<bool> {
+    let h = HWND(hwnd as *mut _);
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        // Match PostMessageW without letting type_text read desktop focus for a dead target.
+        return Err(
+            windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
+            ))
+            .into(),
+        );
+    }
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        bail!(msg);
+    }
+    Ok(crate::input::inject::answers_within(
+        focused_descendant(h).unwrap_or(h),
+        POST_TARGET_ANSWER_MS,
+    ))
 }
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.

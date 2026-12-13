@@ -1525,6 +1525,63 @@ fn harness_winforms_background_windowless_key_refuses_without_focus() {
 
 #[test]
 #[ignore]
+fn harness_winforms_background_element_text_reaches_exact_control() {
+    // #6104: element-addressed background text that falls back to posted
+    // WM_CHAR must reach the element's own HWND, not the thread's focused
+    // control (the decoy here) or the frame when nothing is focused.
+    let case = native_background_case(
+        "winforms",
+        "type_text",
+        Targeting::Ax,
+        DriverRoute::PostMessage,
+    );
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let token = element_token_by_id(&snap, "char-target");
+        let (response, passed) = observe_background(driver, pid, wid, |driver| {
+            let before = keyboard_fixture_state(state_path);
+            let response = driver.call(
+                "type_text",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": token,
+                    "text": "Ab1", "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "native background text: {}",
+                response.text()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = keyboard_fixture_state(state_path);
+                if state["char_target_chars"] == "Ab1" {
+                    println!("native background text before={before} after={state}");
+                    assert_eq!(state["decoy_chars"], before["decoy_chars"]);
+                    assert_eq!(state["decoy_text"], before["decoy_text"]);
+                    assert_eq!(state["focus_changes"], before["focus_changes"]);
+                    assert_eq!(state["decoy_focused"], before["decoy_focused"]);
+                    assert_eq!(
+                        state["activations"], before["activations"],
+                        "target activated during background text"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "text did not reach exact native control: {state}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            response
+        });
+        assert_eq!(response.structured()["route"], "synthetic_events");
+        delivered_with_fixture_state(passed)
+    });
+}
+
+#[test]
+#[ignore]
 fn harness_winforms_foreground_element_key_reaches_exact_control() {
     let case = native_foreground_case(
         "winforms",

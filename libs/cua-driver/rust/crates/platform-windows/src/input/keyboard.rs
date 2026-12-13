@@ -1727,11 +1727,15 @@ fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
         "capslock" => VK_CAPITAL,
         "numlock" => VK_NUMLOCK,
         _ => {
-            // Single printable character.
-            let ch = key
-                .chars()
+            // Single printable character. A longer name is not in the table,
+            // so refuse it rather than sending its first letter (#9292).
+            let mut chars = key.chars();
+            let ch = chars
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("Empty key name"))?;
+            if chars.next().is_some() {
+                bail!("Unknown key: {key}");
+            }
             // VkKeyScanW returns VK in low byte.
             let vk_scan =
                 unsafe { windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(ch as u16) };
@@ -1861,6 +1865,29 @@ mod extended_key_tests {
             let flags = unsafe { input.Anonymous.ki.dwFlags };
             assert_ne!(flags.0 & KEYEVENTF_EXTENDEDKEY.0, 0, "{flags:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod key_name_tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_BACK};
+
+    /// A name the key table does not know must be refused, not typed as its
+    /// first letter: "back" used to send `b` and report success (#9292).
+    #[test]
+    fn an_unknown_multi_character_name_is_refused() {
+        for name in ["back", "bksp", "ctrl+a", "enterr", "pgup2"] {
+            let error = key_name_to_vk(name).unwrap_err();
+            assert_eq!(error.to_string(), format!("Unknown key: {name}"));
+        }
+    }
+
+    #[test]
+    fn known_names_still_resolve() {
+        assert_eq!(key_name_to_vk("backspace").unwrap(), VK_BACK);
+        assert_eq!(key_name_to_vk("BackSpace").unwrap(), VK_BACK);
+        assert_eq!(key_name_to_vk("a").unwrap(), VK_A);
     }
 }
 

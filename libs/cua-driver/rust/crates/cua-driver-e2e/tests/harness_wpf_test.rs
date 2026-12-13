@@ -1594,7 +1594,7 @@ fn harness_winforms_background_list_item_click_selects() {
         let snap = snapshot(driver, pid, wid);
         let index = ax::element_index_containing(snap.text(), "\"List bravo\"")
             .unwrap_or_else(|| panic!("list item not in snapshot: {}", snap.text()));
-        let (response, passed) = observe_background(driver, pid, wid, |driver| {
+        let (_, passed) = observe_background(driver, pid, wid, |driver| {
             let before = keyboard_fixture_state(state_path);
             assert_eq!(before["list_selected"], "", "list starts with a selection");
             let response = driver.call(

@@ -3,7 +3,8 @@
 
 //! Read-only transport for the canonical, compiled-in Cua Driver skill pack.
 //!
-//! Implements SEP-2640 at d6b31a03504c15677d49b922b6b6ace0ef65728d.
+//! Implements SEP-2640; list/get results follow modelcontextprotocol/ext-skills
+//! at c040fe23ec084fbb540390f994a50c8c75e72f7b.
 //! Reading these resources neither activates a skill nor grants execution authority.
 
 use std::sync::OnceLock;

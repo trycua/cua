@@ -1152,6 +1152,79 @@ mod dispatch_contract_tests {
         }
     }
 
+    /// Validate against the pinned upstream wire schema, not a restatement
+    /// of it: both results require `resultType`, `ttlMs` and `cacheScope`.
+    #[tokio::test]
+    async fn modern_skills_results_conform_to_the_pinned_extension_schema() {
+        let upstream: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/ext_skills_results.schema.json"
+        ))
+        .unwrap();
+        let skill_uri = "skill://cua-driver/SKILL.md";
+        let mut entries = Vec::new();
+        for (method, definition) in [
+            ("skills/list", "ListSkillsResult"),
+            ("skills/get", "GetSkillResult"),
+        ] {
+            let modern = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method,
+                "params": {"uri": skill_uri, "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "extensions": {"io.modelcontextprotocol/skills": {}}
+                    }
+                }}
+            }))
+            .unwrap();
+            let wire = serde_json::to_value(
+                handle_request(modern, serde_json::json!(1), &NeverInvokeProvider).await,
+            )
+            .unwrap();
+            let result = &wire["result"];
+            let schema = serde_json::json!({
+                "$schema": upstream["$schema"],
+                "$defs": upstream["$defs"],
+                "$ref": format!("#/$defs/{definition}"),
+            });
+            let validator = jsonschema::validator_for(&schema).expect("upstream schema compiles");
+            let errors: Vec<String> = validator
+                .iter_errors(result)
+                .map(|error| error.to_string())
+                .collect();
+            assert!(
+                errors.is_empty(),
+                "{method} violates {definition}: {errors:?}"
+            );
+            assert_eq!(result["resultType"], "complete");
+            assert_eq!(result["ttlMs"], 0);
+            assert_eq!(result["cacheScope"], "private");
+
+            let legacy = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": {"uri": skill_uri}
+            }))
+            .unwrap();
+            let legacy = serde_json::to_value(
+                handle_request(legacy, serde_json::json!(1), &NeverInvokeProvider).await,
+            )
+            .unwrap();
+            for key in ["resultType", "ttlMs", "cacheScope", "_meta"] {
+                assert!(
+                    legacy["result"].get(key).is_none(),
+                    "legacy {method} has {key}"
+                );
+            }
+            let entry_of = |result: &serde_json::Value| match method {
+                "skills/list" => result["skills"][0].clone(),
+                _ => result["skill"].clone(),
+            };
+            entries.push(entry_of(result));
+            entries.push(entry_of(&legacy["result"]));
+        }
+        // Envelope fields never alter the entry, so its manifest and digests
+        // are identical in every era and method.
+        assert!(entries.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
     struct StubProvider(Result<serde_json::Value, String>);
 
     #[async_trait::async_trait]

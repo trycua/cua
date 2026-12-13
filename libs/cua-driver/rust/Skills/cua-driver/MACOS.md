@@ -112,7 +112,7 @@ One exception: a Save (the ⌘S item) of a document window that stays disabled i
 saved through the app's scripting interface instead, still in the background,
 and the result says so; TextEdit disables Save whenever it is behind the user's
 window.
-A Save is verified on disk. A background `hotkey` whose combo is a menu item's
+A Save is verified on disk. A scripted save that was sent but did not confirm (the app still reports unsaved changes, answered something unexpected, or its modified flag could not be read afterwards), or that timed out after 30 s and may have reached the app, returns `save_indeterminate` with `effect: "indeterminate"`: read the document's state (the window's edited mark or the file on disk) before saving again, and do not resend the save in the foreground blindly. A timeout for an app macOS had not yet asked Automation consent for, whose consent is still pending or was declined, sent nothing and is refused with `background_unavailable`. A background `hotkey` whose combo is a menu item's
 key equivalent (⌘S, ⌘W, ⌘C, ...) in a native app takes the same route, because
 background key events never reach an app's menus; no keys are sent. With `x`,`y`
 or an element in web content, the field is focused by a pixel focus click
@@ -677,8 +677,15 @@ window there with `set_window_frame` inside that rectangle, so the app,
 and any window it brings forward, stays off the user's screen. The
 calling session owns the display: `agent_display({action:"remove",
 display_id})`, `end_session`, the idle timeout or the daemon exiting
-removes it, and macOS moves its windows back to the main screen.
-`{action:"list"}` returns the displays this daemon created. Screenshots of
+removes it. The driver first tries to return windows moved there by
+`set_window_frame` to their original frames and minimized state. If
+the original screen is gone, it fits them on the main screen. After a
+crash the next daemon on that socket retries from its local journal.
+Windows opened on the agent display have no saved location. Stage
+Manager controls grouping and may keep a returned window in its strip.
+`{action:"list"}` lists the displays and describes parked windows and their
+return frames. Move a window back early with `set_window_frame` to clear
+its saved location. Screenshots of
 a virtual display are 1:1 pixels, not Retina. The tool uses private
 CoreGraphics classes and returns an error, rather than a display, on a
 macOS build that lacks them. It is macOS only: Linux and Windows do not
@@ -1035,7 +1042,7 @@ above (`invoke_menu` with a path such as `["Go", "Downloads"]`).
 
 ### LibreOffice, Numbers and other editors in the background
 
-With `window_id`, `type_text`, `press_key` and `hotkey` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `window_not_key` and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. A command key whose menu route is refused (item disabled while the app is in the background) falls through to key events in that window. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A `window_not_key` refusal now names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
+With `window_id`, `type_text`, `press_key` and `hotkey` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `window_not_key` and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. When the menu route of a command key returns `background_unavailable` (the item is disabled while the app is in the background), the combo falls through to key events in that window only in LibreOffice, whose VCL handles its shortcuts from key events; in any other native app (Numbers, TextEdit) `hotkey` refuses it with `background_unavailable` and no key sent, with an escalation to `delivery_mode:"foreground"`. The exception is Save: a disabled Save of a file-backed document is saved in the background through its scripting interface when the driver may send the app Apple Events: Automation already granted, or, unless the daemon runs with `--no-automation-prompts`, allowed by the user at macOS's consent prompt within 30 s. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A `window_not_key` refusal now names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
 
 ### Preview: export before resizing
 

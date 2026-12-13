@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.41.74](https://github.com/trycua/cua/compare/cua-spaces-v0.41.73...cua-spaces-v0.41.74) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cua-volume:** report head counts when the batch replication test times out ([#9540](https://github.com/trycua/cua/issues/9540)) ([a9238b8](https://github.com/trycua/cua/commit/a9238b84ca42e86c2f5416d0655562b545931bf3))
+
+## [0.41.73](https://github.com/trycua/cua/compare/cua-spaces-v0.41.72...cua-spaces-v0.41.73) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua:** collect warm-pool images across the macOS runtime switch ([#9486](https://github.com/trycua/cua/issues/9486)) ([f7d4f93](https://github.com/trycua/cua/commit/f7d4f93fd538332cfe9e1f3e362adcf0ab4f0dd5))
+
+## [0.41.72](https://github.com/trycua/cua/compare/cua-spaces-v0.41.71...cua-spaces-v0.41.72) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-cli:** load the relay session for embedded doctor --machine ([#9458](https://github.com/trycua/cua/issues/9458)) ([b7a62f6](https://github.com/trycua/cua/commit/b7a62f6fd4576244b469f26962a12593ca3356b7))
+
+## [0.41.71](https://github.com/trycua/cua/compare/cua-spaces-v0.41.70...cua-spaces-v0.41.71) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-daemon:** wait for the Space's relay row to come online in relay_spaces test ([#9406](https://github.com/trycua/cua/issues/9406)) ([2cbfd89](https://github.com/trycua/cua/commit/2cbfd8935b1456d7d76f20d5edbb77c97e39ee66)), closes [#8039](https://github.com/trycua/cua/issues/8039)
+
+## [0.41.70](https://github.com/trycua/cua/compare/cua-spaces-v0.41.69...cua-spaces-v0.41.70) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua:** install the daemon's SIGTERM handler before it publishes daemon.json ([#9396](https://github.com/trycua/cua/issues/9396)) ([1f2d89e](https://github.com/trycua/cua/commit/1f2d89e7774a7bbeec393753203529ecaf4bcfc4))
+
 ## [0.41.69](https://github.com/trycua/cua/compare/cua-spaces-v0.41.68...cua-spaces-v0.41.69) (2026-12-10)
 
 

@@ -60,10 +60,10 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
-const DOM_CLICK_READBACK: &str = r#"function() {
+const DOM_CLICK_READBACK: &str = r#"function(key, lifetime) {
   const bounded = value => typeof value === 'string' ? value.slice(0, 512) : null;
   const attr = name => bounded(this.getAttribute(name));
-  return {
+  const state = {
     ariaPressed: attr('aria-pressed'),
     ariaSelected: attr('aria-selected'),
     ariaChecked: attr('aria-checked'),
@@ -73,11 +73,34 @@ const DOM_CLICK_READBACK: &str = r#"function() {
     disabled: 'disabled' in this ? Boolean(this.disabled) : null,
     checked: 'checked' in this ? Boolean(this.checked) : null,
     value: 'value' in this ? bounded(String(this.value)) : null,
-    innerText: bounded(this.innerText),
-    href: this.ownerDocument && this.ownerDocument.location
-      ? bounded(this.ownerDocument.location.href)
-      : null
+    innerText: bounded(this.innerText)
   };
+  const doc = this.ownerDocument;
+  const href = doc && doc.location ? bounded(doc.location.href) : null;
+  // Keep each click independent without a remote CDP handle or an extra
+  // round trip. A non-enumerable JS property generates no DOM mutation.
+  if (lifetime) {
+    try {
+      const view = doc.defaultView;
+      const watch = { mutated: false };
+      const observer = new view.MutationObserver(() => {
+        watch.mutated = true;
+        observer.disconnect();
+      });
+      // Also clean up on quiet pages, dialogs and interrupted dispatch.
+      view.setTimeout(() => {
+        observer.disconnect();
+        delete this[key];
+      }, lifetime);
+      Object.defineProperty(this, key, { value: watch, configurable: true });
+      for (const scope of new Set([doc, this.getRootNode()])) {
+        observer.observe(scope, {
+          subtree: true, childList: true, attributes: true, characterData: true
+        });
+      }
+    } catch (_) { /* Target readback still works without a watch. */ }
+  }
+  return { state, href, mutated: Boolean(this[key]?.mutated) };
 }"#;
 
 const DOM_CLICK_READBACK_DEADLINE: Duration = Duration::from_millis(400);
@@ -95,13 +118,28 @@ struct DomClickObservation {
     page_changed: bool,
 }
 
+struct DomClickRead {
+    state: Value,
+    href: Value,
+    page_mutated: bool,
+}
+
 async fn read_dom_click_state(
     conn: &CdpConnection,
     cdp: &str,
     object_id: &str,
-    budget: Duration,
-) -> Option<Value> {
-    tokio::time::timeout(
+    key: &str,
+    baseline: bool,
+) -> Option<DomClickRead> {
+    let (budget, lifetime) = if baseline {
+        (
+            DOM_CLICK_BASELINE_DEADLINE,
+            (DOM_CLICK_BASELINE_DEADLINE + DOM_CLICK_READBACK_DEADLINE).as_millis(),
+        )
+    } else {
+        (DOM_CLICK_READBACK_DEADLINE, 0)
+    };
+    let reply = tokio::time::timeout(
         budget,
         conn.call(
             Some(cdp),
@@ -109,29 +147,31 @@ async fn read_dom_click_state(
             json!({
                 "objectId": object_id,
                 "functionDeclaration": DOM_CLICK_READBACK,
+                "arguments": [{ "value": key }, { "value": lifetime }],
                 "returnByValue": true,
             }),
         ),
     )
     .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|reply| reply.pointer("/result/value").cloned())
-    .filter(Value::is_object)
-}
-
-fn dom_click_state_changed(before: &Value, after: &Value) -> bool {
-    before
-        .as_object()
-        .zip(after.as_object())
-        .is_some_and(|(before, after)| before != after)
+    .ok()?
+    .ok()?;
+    let value = reply.pointer("/result/value")?;
+    Some(DomClickRead {
+        state: value
+            .get("state")
+            .filter(|state| state.is_object())?
+            .clone(),
+        href: value["href"].clone(),
+        page_mutated: value["mutated"].as_bool().unwrap_or(false),
+    })
 }
 
 async fn observe_dom_click(
     conn: &CdpConnection,
     cdp: &str,
     object_id: &str,
-    before: Option<Value>,
+    key: &str,
+    before: Option<DomClickRead>,
 ) -> DomClickObservation {
     let Some(before) = before else {
         return DomClickObservation {
@@ -153,12 +193,17 @@ async fn observe_dom_click(
         // keeps a full budget. Clipping an in-flight read to the window's
         // remainder reported a slow-but-answering page as "readback
         // unavailable" instead of "state unchanged".
-        if let Some(after) =
-            read_dom_click_state(conn, cdp, object_id, DOM_CLICK_READBACK_DEADLINE).await
-        {
-            if dom_click_state_changed(&before, &after) {
+        if let Some(after) = read_dom_click_state(conn, cdp, object_id, key, false).await {
+            // A document change can be unrelated to dispatch. It ends
+            // polling but only target evidence confirms in this fallback.
+            let changed = before.state != after.state;
+            if changed || after.page_mutated || before.href != after.href {
                 return DomClickObservation {
-                    effect: effect_from_value_readback(true, true, true),
+                    effect: if changed {
+                        ActionEffect::Confirmed
+                    } else {
+                        ActionEffect::Unverifiable
+                    },
                     readback_available: true,
                     page_changed: false,
                 };
@@ -541,6 +586,60 @@ fn screenshot_request(args: &Value) -> Result<TabScreenshotRequest, ToolResult> 
         encoding,
         clip: screenshot_clip(args)?,
     })
+}
+
+fn format_bind_result(target_id: String, record: &super::store::TargetRecord) -> ToolResult {
+    use std::fmt::Write as _;
+
+    let tabs: Vec<Value> = record
+        .tabs
+        .values()
+        .map(|t| {
+            json!({
+                "tab_id": t.tab_id,
+                "title": t.title,
+                "url": t.url,
+                "active": t.active,
+            })
+        })
+        .collect();
+    let quality = match record.quality {
+        BindingQuality::Exact => "exact",
+        BindingQuality::Heuristic => "heuristic",
+    };
+    let binding_route = if record.cdp_window_id.is_some() {
+        "native_cdp_window"
+    } else {
+        "embedded_single_page"
+    };
+    let mut text = format!(
+        "bound target {target_id} ({quality}) with {} tab(s)",
+        tabs.len()
+    );
+    for tab in record.tabs.values() {
+        let active = match tab.active {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        let _ = write!(
+            text,
+            "\ntab_id={} active={active} title={:?}",
+            tab.tab_id, tab.title
+        );
+    }
+    ToolResult::text(text).with_structured(json!({
+        "status": "ok",
+        "mode": "bind",
+        "target_id": target_id,
+        "binding_quality": quality,
+        "binding_route": binding_route,
+        "endpoint_transport": record.endpoint_transport,
+        "endpoint_access_class": record.endpoint_access_class,
+        "mutation_allowed": record.quality == BindingQuality::Exact,
+        "native_title": record.native_title,
+        "tabs": tabs,
+    }))
 }
 
 // ── get_browser_state ────────────────────────────────────────────────────────
@@ -963,45 +1062,7 @@ impl Tool for GetBrowserStateTool {
             .bind_native(&session, transport_session.as_deref(), pid, window_id)
             .await
         {
-            Ok((target_id, record)) => {
-                let tabs: Vec<Value> = record
-                    .tabs
-                    .values()
-                    .map(|t| {
-                        json!({
-                            "tab_id": t.tab_id,
-                            "title": t.title,
-                            "url": t.url,
-                            "active": t.active,
-                        })
-                    })
-                    .collect();
-                let quality = match record.quality {
-                    BindingQuality::Exact => "exact",
-                    BindingQuality::Heuristic => "heuristic",
-                };
-                let binding_route = if record.cdp_window_id.is_some() {
-                    "native_cdp_window"
-                } else {
-                    "embedded_single_page"
-                };
-                ToolResult::text(format!(
-                    "bound target {target_id} ({quality}) with {} tab(s)",
-                    tabs.len()
-                ))
-                .with_structured(json!({
-                    "status": "ok",
-                    "mode": "bind",
-                    "target_id": target_id,
-                    "binding_quality": quality,
-                    "binding_route": binding_route,
-                    "endpoint_transport": record.endpoint_transport,
-                    "endpoint_access_class": record.endpoint_access_class,
-                    "mutation_allowed": record.quality == BindingQuality::Exact,
-                    "native_title": record.native_title,
-                    "tabs": tabs,
-                }))
-            }
+            Ok((target_id, record)) => format_bind_result(target_id, &record),
             Err(refusal) => refusal.to_tool_result(),
         }
     }
@@ -1850,8 +1911,8 @@ impl BrowserClickTool {
                     )
                     .await;
             }
-            let before =
-                read_dom_click_state(conn, cdp, &object_id, DOM_CLICK_BASELINE_DEADLINE).await;
+            let key = uuid::Uuid::new_v4().to_string();
+            let before = read_dom_click_state(conn, cdp, &object_id, &key, true).await;
             let click = conn.call(
                 Some(cdp),
                 "Runtime.callFunctionOn",
@@ -1882,7 +1943,7 @@ impl BrowserClickTool {
                             page_changed,
                         }
                     } else {
-                        observe_dom_click(conn, cdp, &object_id, before).await
+                        observe_dom_click(conn, cdp, &object_id, &key, before).await
                     };
                     let text = match observation.effect {
                         ActionEffect::Confirmed if observation.page_changed => format!(
@@ -1981,10 +2042,9 @@ impl BrowserClickTool {
                 }),
             None => None,
         };
+        let key = uuid::Uuid::new_v4().to_string();
         let before = match readback_object.as_deref() {
-            Some(object_id) => {
-                read_dom_click_state(conn, cdp, object_id, DOM_CLICK_BASELINE_DEADLINE).await
-            }
+            Some(object_id) => read_dom_click_state(conn, cdp, object_id, &key, true).await,
             None => None,
         };
         let ref_targeted = backend_node_id.is_some();
@@ -2103,7 +2163,7 @@ impl BrowserClickTool {
                     .with_action_record(action_record));
             }
             let observation = match readback_object.as_deref() {
-                Some(object_id) => observe_dom_click(conn, cdp, object_id, before).await,
+                Some(object_id) => observe_dom_click(conn, cdp, object_id, &key, before).await,
                 None => DomClickObservation {
                     effect: effect_from_value_readback(false, false, false),
                     readback_available: false,
@@ -5322,5 +5382,88 @@ mod tests {
             0,
             "session end must clean the store"
         );
+    }
+
+    #[test]
+    fn bind_result_text_lists_tab_ids_active_state_and_titles() {
+        use crate::browser::types::{BindingQuality, Rect};
+        use indexmap::IndexMap;
+        use std::collections::HashMap;
+
+        let mut tabs = IndexMap::new();
+        for (id, title, active) in [
+            ("tab-1", "Home Page", Some(true)),
+            ("tab-2", "Line\nBreak", Some(false)),
+            ("tab-3", "Unknown Active", None),
+        ] {
+            tabs.insert(
+                id.into(),
+                crate::browser::store::TabRecord {
+                    tab_id: id.into(),
+                    cdp_target_id: format!("cdp-{id}"),
+                    title: title.into(),
+                    url: format!("https://example.test/{id}"),
+                    active,
+                    generation: 0,
+                    snapshots: HashMap::new(),
+                },
+            );
+        }
+
+        let record = crate::browser::store::TargetRecord {
+            target_id: "bt-123".into(),
+            pid: 42,
+            window_id: 7,
+            ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
+            endpoint_owner_pid: 42,
+            endpoint_transport: crate::browser::types::EndpointTransport::DevToolsActivePort,
+            endpoint_access_class: crate::browser::types::EndpointAccessClass::EmbeddedApplication,
+            generation: 1,
+            transport_session: None,
+            fingerprint: ProcessFingerprint {
+                pid: 42,
+                start_time: Some(1),
+                executable: None,
+            },
+            native_title: "Home Page - Edge".into(),
+            native_bounds: Rect::new(0.0, 0.0, 1280.0, 800.0),
+            cdp_target_id: "cdp-tab-1".into(),
+            cdp_window_id: Some(5),
+            quality: BindingQuality::Exact,
+            tabs,
+        };
+
+        let result = format_bind_result("bt-123".into(), &record);
+        let text = match &result.content[0] {
+            Content::Text { text, .. } => text,
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_eq!(
+            text,
+            concat!(
+                "bound target bt-123 (exact) with 3 tab(s)\n",
+                "tab_id=tab-1 active=true title=\"Home Page\"\n",
+                "tab_id=tab-2 active=false title=\"Line\\nBreak\"\n",
+                "tab_id=tab-3 active=null title=\"Unknown Active\""
+            )
+        );
+        assert_eq!(
+            structured(&result)["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tab| tab["tab_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["tab-1", "tab-2", "tab-3"]
+        );
+
+        let mut empty_record = record;
+        empty_record.tabs.clear();
+        let empty_result = format_bind_result("bt-empty".into(), &empty_record);
+        let empty_text = match &empty_result.content[0] {
+            Content::Text { text, .. } => text,
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_eq!(empty_text, "bound target bt-empty (exact) with 0 tab(s)");
     }
 }

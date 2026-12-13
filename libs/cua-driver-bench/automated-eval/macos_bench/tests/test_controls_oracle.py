@@ -253,5 +253,92 @@ class Report(unittest.TestCase):
         self.assertIn("| menu/C-direct | 20 | 20 | 0 | 0 | 0 | 0.84-1.00 | - |", md)
 
 
+class MultiMonOracle(unittest.TestCase):
+    D1 = {"x": 0.0, "y": 0.0, "w": 1400.0, "h": 800.0}
+    D2 = {"x": 1400.0, "y": 0.0, "w": 1024.0, "h": 768.0}
+
+    def verdict(self, lines: list[dict], tp: list[dict], variant: str = "drag") -> dict:
+        return oracle.multimon_verdict(window(lines), tp, variant, HELPER_PID, self.D1, self.D2)
+
+    def test_clean_gesture_on_display_one(self) -> None:
+        v = self.verdict(sentinel(), tape())
+        self.assertEqual(v["verdict"], "CLEAN")
+        self.assertFalse(v["pointer_on_display2"])
+
+    def test_pointer_warped_onto_display_two_is_disturbed_and_flagged(self) -> None:
+        v = self.verdict(sentinel(), tape(ptr_dev={30: (1700.0, 300.0), 31: (1700.0, 300.0)}))
+        self.assertEqual(v["verdict"], "DISTURBED")
+        self.assertTrue(v["pointer_on_display2"])
+        self.assertTrue(v["pointer_off_display1"])
+        self.assertTrue(v["flags"]["pointer_moved"])
+
+    def test_front_change_to_the_target_app_is_disturbed(self) -> None:
+        v = self.verdict(sentinel(front_at={40: "ai.cua.benchlab"}), tape())
+        self.assertEqual(v["verdict"], "DISTURBED")
+        self.assertTrue(v["flags"]["focus_change"])
+
+    def test_typing_that_lands_elsewhere_is_disturbed(self) -> None:
+        v = self.verdict(sentinel(keys_at=[1, 2]), tape("typing", keys_sent=5), "typing")
+        self.assertTrue(v["flags"]["typing_lost"])
+
+    def test_first_disturbance_time_and_attribution(self) -> None:
+        lines = sentinel(key_lost_at=40)
+        tp = tape(ptr_dev={60: (1700.0, 300.0)})
+        t = oracle.first_disturbance_ms(lines, tp, T0, T0 + 5000)
+        self.assertEqual(t, T0 + 40 * 50)
+        calls = [
+            {"tool": "get_window_state", "t0": T0 + 1000, "t1": T0 + 1500},
+            {"tool": "click", "t0": T0 + 1900, "t1": T0 + 2300},
+        ]
+        self.assertEqual(oracle.attribute(calls, t)["tool"], "click")
+        self.assertIsNone(oracle.attribute(calls, T0 + 4000))
+        self.assertIsNone(oracle.first_disturbance_ms(sentinel(), tape(), T0, T0 + 5000))
+
+
+class ArrangementReport(unittest.TestCase):
+    @staticmethod
+    def row(
+        arr: str, verdict: str = "CLEAN", landed: bool | None = True, ok: bool = True, **kw
+    ) -> dict:
+        return {
+            "arrangement": arr,
+            "action": "click_token",
+            "mode": "default",
+            "variant": "drag",
+            "trial": 0,
+            "verdict": verdict,
+            "landed": landed,
+            "ok": ok,
+            **kw,
+        }
+
+    def test_a_refusal_where_the_single_display_cell_completes_is_flagged(self) -> None:
+        import controls_arrangements as arrs  # noqa: PLC0415
+
+        rows = [self.row("A1-single") for _ in range(20)] + [
+            self.row(
+                "A2-d2-right", landed=False, ok=False, refusal_codes=["background_unavailable"]
+            )
+            for _ in range(20)
+        ]
+        md = arrs.report(rows)
+        self.assertIn("CAPABILITY-REGRESSION vs A1", md)
+        self.assertIn("background_unavailable x20", md)
+        self.assertIn("| A1-single | click_token | default | 20 | 20/20", md)
+
+    def test_disturbance_causes_are_counted_per_call_and_delivery(self) -> None:
+        import controls_arrangements as arrs  # noqa: PLC0415
+
+        cause = {"tool": "click", "delivery_mode": "foreground", "route": "global_input"}
+        rows = [self.row("A2-d2-right", "DISTURBED", cause=cause) for _ in range(4)]
+        self.assertIn("click[foreground/global_input] x4", arrs.report(rows))
+
+    def test_every_arrangement_is_listed_with_text_and_unsupported_ones_say_why(self) -> None:
+        import controls_arrangements as arrs  # noqa: PLC0415
+
+        self.assertTrue(all(a.text for a in arrs.ARRANGEMENTS.values()))
+        self.assertTrue(all(len(why) > 20 for why in arrs.NOT_COVERABLE.values()))
+
+
 if __name__ == "__main__":
     unittest.main()

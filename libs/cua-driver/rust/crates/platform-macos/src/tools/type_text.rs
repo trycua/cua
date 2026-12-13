@@ -67,7 +67,7 @@ fn def() -> &'static ToolDef {
         name: "type_text".into(),
         description: "Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron) or unsafe (LibreOffice), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.\n\
             \n\
-            Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab use the `page` tool. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
+            Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab the text is sent but never confirmed: check the screenshot, or use `browser_type` (after `get_browser_state`), `set_value` on the field, or `press_key`. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
             When key events are needed, an `element_token` target whose keyboard focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key sent.".into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -304,6 +304,7 @@ impl Tool for TypeTextTool {
                 args.opt_str("session"),
                 args.opt_str("_session_id"),
                 from_zoom,
+                false,
                 _mutation_lease.as_ref(),
             )
             .await
@@ -513,8 +514,10 @@ impl Tool for TypeTextTool {
                         "The pixel-focus rung already ran, so do not repeat it; verify the \
                          result via the screenshot."
                     } else {
-                        "For a browser tab use the `page` tool (it drives the DOM); for an \
-                         embedded web view, re-type with the px form (x,y)."
+                        "Nothing confirmed that the text landed: check the screenshot before \
+                         relying on it. For a browser tab use `browser_type` (it drives the \
+                         DOM), `set_value` on the field, or `press_key`; for an embedded web \
+                         view, re-type with the px form (x,y)."
                     };
                     (
                         "📨 Sent (unverified)",
@@ -583,16 +586,13 @@ impl Tool for TypeTextTool {
                                 )),
                                 Some("page") => Some((
                                     "page",
-                                    "Browser web content — AXValue read-back cannot prove \
-                                 that the DOM observed the input (and AX type_text on a \
-                                 contenteditable is racy). Drive the tab's DOM with the \
-                                 `page` tool: execute_javascript + el.value/innerText for a \
-                                 plain input; for a rich-text contenteditable \
-                                 (Draft.js/Lexical/Slate-style editors can silently discard \
-                                 a one-shot DOM write on their next render) try insert_text \
-                                 first (one CDP call, cheap), then type_keystrokes if that \
-                                 also gets discarded (real per-character keyboard events, \
-                                 slower but most durable). Or confirm via the screenshot.",
+                                    "Browser web content: nothing confirmed that the DOM \
+                                 observed the input (AXValue read-back cannot prove it, and AX \
+                                 type_text on a contenteditable is racy). Check the screenshot. To \
+                                 be sure, drive the tab's DOM with get_browser_state then \
+                                 browser_type (rich-text editors that discard a one-shot write \
+                                 take its real key events), or write a plain input with \
+                                 set_value, or send keys with press_key.",
                                 )),
                                 _ => None,
                             };
@@ -721,7 +721,9 @@ fn after_unlanded_ax_write(
         Some(TypedProgress::Unchanged) => UnlandedAxWrite::TypeKeys(AxAttempt::Unchanged),
         Some(TypedProgress::Unverifiable) => UnlandedAxWrite::TypeKeys(AxAttempt::Unverifiable),
         None => UnlandedAxWrite::TypeKeys(AxAttempt::Rejected),
-        Some(TypedProgress::Complete | TypedProgress::Partial(_)) => unreachable!(),
+        Some(TypedProgress::Complete | TypedProgress::Partial(_) | TypedProgress::Changed) => {
+            unreachable!()
+        }
     }
 }
 
@@ -947,8 +949,8 @@ const DEFAULT_DELAY_MS: u64 = 0;
 /// Pace used to retype the undelivered tail when a batched send did not land.
 const RETYPE_TAIL_DELAY_MS: u64 = 30;
 
-/// A readable field that has not changed at all after this long is not going
-/// to (an app ignoring synthesized keys, or web content echoing a stale
+/// A readable field that has not grown and has not moved for this long is not
+/// going to (an app ignoring synthesized keys, or web content echoing a stale
 /// AXValue). Stop polling instead of burning the whole drain timeout.
 const UNCHANGED_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -1079,6 +1081,7 @@ enum TypedProgress {
     Complete,
     Partial(usize),
     Unchanged,
+    Changed,
     Unverifiable,
 }
 
@@ -1136,15 +1139,12 @@ fn typed_progress(
     let Some(before) = before else {
         return TypedProgress::Unverifiable;
     };
-    let delivered = after
-        .chars()
-        .count()
-        .saturating_sub(before.chars().count())
-        .min(text.chars().count());
-    if delivered == 0 {
-        TypedProgress::Unchanged
-    } else {
-        TypedProgress::Partial(delivered)
+    if after == before {
+        return TypedProgress::Unchanged;
+    }
+    match after.chars().count().saturating_sub(before.chars().count()) {
+        0 => TypedProgress::Changed,
+        delivered => TypedProgress::Partial(delivered.min(text.chars().count())),
     }
 }
 
@@ -1355,6 +1355,28 @@ pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     is_chromium_identity(&bundle_id) || crate::browser::electron_js::ElectronJs::is_electron(pid)
 }
 
+/// Longest text sent as one key pair per character (about 20 ms each, so 40 s): a longer text keeps the
+/// batched Unicode path, whose cost does not grow per character, as before.
+const REAL_KEY_MAX_CHARS: usize = 2000;
+
+/// Whether the CGEvent rung sends each character as its real key code (see
+/// `type_text_while_keys`): only a Chromium browser in the background (no foreground settle) with no
+/// exact-window key loop. A foreground delivery, an Electron app (whose bundle is not a browser's), a
+/// terminal and every other app keep the Unicode payload.
+fn sends_real_key_codes(
+    settle_ms: u64,
+    is_terminal_target: bool,
+    exact_keys_window: Option<u32>,
+    bundle_id: &str,
+    chars: usize,
+) -> bool {
+    settle_ms == 0
+        && chars <= REAL_KEY_MAX_CHARS
+        && !is_terminal_target
+        && exact_keys_window.is_none()
+        && is_chromium_identity(bundle_id)
+}
+
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
     bundle_id
         .to_ascii_lowercase()
@@ -1455,10 +1477,35 @@ fn cgevent_type_verified(
 ) -> anyhow::Result<(bool, Option<usize>)> {
     // Every key press first checks that no sibling window holds the focus; a
     // send stopped that way returns how many characters it posted.
+    // A Chromium browser in the background drops Unicode-payload keys on key
+    // code 0 but takes real key codes (see `type_text_while_keys`).
+    let real_keys = sends_real_key_codes(
+        settle_ms,
+        is_terminal_target,
+        exact_keys_window,
+        &bundle_id_of(pid),
+        text.chars().count(),
+    );
     let send = |text: &str, delay_ms: u64| match exact_keys_window {
-        Some(wid) => crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
-            !crate::input::skylight::sibling_window_focused(pid, wid)
-        }),
+        Some(wid) => {
+            // AX focus and read-back stay with the host even when AppKit
+            // receives the keys. Stop if the particular sheet goes away.
+            let panel = crate::ax::bindings::focused_window_id_of_pid(pid)
+                .filter(|focused| focused.is(wid))
+                .and_then(|focused| {
+                    crate::windows::panel_key_recipient(pid, focused.own)
+                        .map(|recipient| (recipient, focused.own))
+                });
+            let recipient = panel.map_or(pid, |(recipient, _)| recipient);
+            crate::input::keyboard::type_text_while(recipient, text, delay_ms, || match panel {
+                Some((_, sheet)) => crate::ax::bindings::focused_window_id_of_pid(pid)
+                    .is_some_and(|focused| focused.own == sheet && focused.is(wid)),
+                None => !crate::input::skylight::sibling_window_focused(pid, wid),
+            })
+        }
+        None if real_keys => {
+            crate::input::keyboard::type_text_while_keys(pid, text, delay_ms, || true)
+        }
         None => crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)
             .map(|()| text.chars().count()),
     };
@@ -1599,33 +1646,61 @@ fn await_typed_delivery(
     text: &str,
     terminal: bool,
     deadline: std::time::Instant,
+    read_value: impl FnMut() -> Option<String>,
+    is_web: impl FnOnce() -> bool,
+) -> (bool, Option<usize>) {
+    await_typed_delivery_on(
+        before,
+        text,
+        terminal,
+        deadline,
+        read_value,
+        is_web,
+        std::time::Instant::now,
+    )
+}
+
+fn await_typed_delivery_on(
+    before: Option<&str>,
+    text: &str,
+    terminal: bool,
+    deadline: std::time::Instant,
     mut read_value: impl FnMut() -> Option<String>,
     is_web: impl FnOnce() -> bool,
+    mut now: impl FnMut() -> std::time::Instant,
 ) -> (bool, Option<usize>) {
     let terminal_copies =
         terminal.then(|| before.map_or(usize::MAX, |before| before.matches(text).count()));
     let mut best_partial = None;
-    let started = std::time::Instant::now();
+    let mut last_value = None;
+    let mut still_since = now();
     let mut deadline = deadline;
     loop {
         let after = read_value();
-        match typed_progress(before, after.as_deref(), text, terminal_copies) {
+        let progress = typed_progress(before, after.as_deref(), text, terminal_copies);
+        if last_value.is_some() && after != last_value {
+            still_since = now();
+        }
+        last_value = after;
+        match progress {
             TypedProgress::Complete => return (true, Some(text.chars().count())),
             TypedProgress::Partial(delivered) => {
                 best_partial =
                     Some(best_partial.map_or(delivered, |best: usize| best.max(delivered)));
             }
             TypedProgress::Unverifiable => return (false, None),
+            TypedProgress::Changed => best_partial = None,
             TypedProgress::Unchanged => {
-                // A readable unchanged value is an observed zero-character
-                // delivery, not an unverifiable success.
+                // A stale read can echo the original value after a prefix.
+                // Keep waiting for the rest of the text in that case.
                 best_partial.get_or_insert(0);
-                if best_partial == Some(0) && started.elapsed() >= UNCHANGED_GIVE_UP {
-                    deadline = std::time::Instant::now();
-                }
             }
         }
-        if std::time::Instant::now() >= deadline {
+        if best_partial.unwrap_or(0) == 0 && now().duration_since(still_since) >= UNCHANGED_GIVE_UP
+        {
+            deadline = now();
+        }
+        if now() >= deadline {
             if best_partial == Some(0) && is_web() {
                 best_partial = None;
             }
@@ -1929,7 +2004,7 @@ fn type_text_in_key_window(
                         }
                         // The remembered field is focused again; the read-back
                         // follows the focused element.
-                        typed_delivery = do_type(element_ptr_and_idx, None)?;
+                        typed_delivery = do_type(element_ptr_and_idx, Some(wid))?;
                         Ok(())
                     });
                 unsafe {
@@ -2016,7 +2091,7 @@ fn type_text_in_key_window(
     // Without an explicit element, a window-addressed request may only write
     // to the focused element when it provably belongs to the exact target
     // window — a sibling window's focused field is not the requested target.
-    let ax_target: Option<(AXUIElementRef, bool, Option<usize>)> = match element_ptr_and_idx {
+    let mut ax_target: Option<(AXUIElementRef, bool, Option<usize>)> = match element_ptr_and_idx {
         Some((ptr, idx)) => Some((ptr as AXUIElementRef, /*owns=*/ false, idx)),
         None => match window_id {
             Some(wid) => unsafe { crate::ax::exact_target::focused_element_in_window(pid, wid) }
@@ -2033,10 +2108,24 @@ fn type_text_in_key_window(
     // item). Refuse before anything is sent.
     if !explicit_target && window_id.is_some() {
         let accepts_text = match ax_target {
-            Some((element, _, _)) => unsafe {
-                focused_accepts_text(element)
-                    || focused_is_editor_surface(pid, element)
-                    || target_in_web_area(pid, Some((element as usize, None)), window_id)
+            Some((element, owns, _)) => unsafe {
+                let role = copy_string_attr(element, "AXRole").unwrap_or_default();
+                if focused_accepts_text(element, &role) {
+                    true
+                } else if owns
+                    && role == "AXWindow"
+                    && canvas_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid), element)
+                {
+                    // The canvas has no AX insertion target. Keep the caret and
+                    // take the same key route as a window with absent focus.
+                    CFRelease(element as _);
+                    ax_target = None;
+                    true
+                } else {
+                    (is_editor_surface_role(&role)
+                        && editor_surface_accepts_keys(&role, &bundle_id_of(pid)))
+                        || target_in_web_area(pid, Some((element as usize, None)), window_id)
+                }
             },
             // No focused element, but the window is the confirmed key window:
             // post the keys to it, as press_key does.
@@ -2207,20 +2296,16 @@ fn type_text_in_key_window(
                 delivered_chars: None,
             }));
         }
-        if let Some(TypedProgress::Partial(delivered_chars)) = ax_progress {
-            let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
-            return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
-                detail: format!(" via partial AX write into{idx_str} {role} \"{title}\""),
-                path: PATH_AX,
-                verified: false,
-                delivered_chars: Some(delivered_chars),
-            }));
+        let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
+        if let Some(outcome) =
+            unconfirmed_ax_write(ax_progress, &format!("{idx_str} {role} \"{title}\""))
+        {
+            return Ok(TypeTextDelivery::Typed(outcome));
         }
         ax_attempt = match after_unlanded_ax_write(ax_progress, write_applies_late) {
             UnlandedAxWrite::TypeKeys(attempt) => attempt,
             // Firefox accepts the write but updates AXValue later (#5383).
             UnlandedAxWrite::MayHaveLanded => {
-                let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
                 let return_note = if submit_body.is_some() {
                     "; Return was not sent"
                 } else {
@@ -2285,6 +2370,22 @@ fn type_text_in_key_window(
         verified,
         delivered_chars,
     }))
+}
+
+fn unconfirmed_ax_write(progress: Option<TypedProgress>, target: &str) -> Option<TypeTextOutcome> {
+    let (via, delivered_chars) = match progress? {
+        TypedProgress::Partial(delivered) => ("partial AX write", Some(delivered)),
+        TypedProgress::Changed => ("AX write", None),
+        TypedProgress::Complete | TypedProgress::Unchanged | TypedProgress::Unverifiable => {
+            return None
+        }
+    };
+    Some(TypeTextOutcome {
+        detail: format!(" via {via} into{target}"),
+        path: PATH_AX,
+        verified: false,
+        delivered_chars,
+    })
 }
 
 /// The text view an `AXValue` insert writes to.
@@ -2472,9 +2573,8 @@ unsafe fn app_window_id(pid: i32) -> Option<u32> {
 ///
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
-unsafe fn focused_accepts_text(element: AXUIElementRef) -> bool {
-    let role = copy_string_attr(element, "AXRole").unwrap_or_default();
-    is_text_input_role(&role)
+unsafe fn focused_accepts_text(element: AXUIElementRef, role: &str) -> bool {
+    is_text_input_role(role)
         || copy_raw_attr(element, SELECTED_RANGE).is_some_and(|range| {
             CFRelease(range);
             true
@@ -2590,8 +2690,44 @@ fn is_editor_surface_role(role: &str) -> bool {
     )
 }
 
-/// Apps whose focused views of those roles are file or item browsers, where
-/// typed keys drive type-to-select rather than edit.
+/// Custom editors can expose just the window and its traffic lights (#8690).
+fn canvas_accepts_keys(
+    confirmed: bool,
+    bundle: &str,
+    mut subroles: impl Iterator<Item = Option<String>>,
+) -> bool {
+    unfocused_window_accepts_keys(confirmed, bundle)
+        && subroles.all(|subrole| {
+            matches!(
+                subrole.as_deref(),
+                Some("AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton")
+            )
+        })
+}
+
+/// # Safety
+/// `window` must be a live AX window.
+unsafe fn canvas_window_accepts_keys(
+    confirmed: bool,
+    bundle: &str,
+    window: AXUIElementRef,
+) -> bool {
+    let Ok(children) = crate::ax::bindings::copy_children_checked(window) else {
+        return false;
+    };
+    let accepts = canvas_accepts_keys(
+        confirmed,
+        bundle,
+        children
+            .iter()
+            .map(|&child| copy_string_attr(child, "AXSubrole")),
+    );
+    for child in children {
+        CFRelease(child as _);
+    }
+    accepts
+}
+
 /// A window with no focused element takes keys only when it is the confirmed
 /// key window and the app is not an item browser.
 fn unfocused_window_accepts_keys(key_window_confirmed: bool, bundle_id: &str) -> bool {
@@ -2608,20 +2744,6 @@ fn is_item_browser_app(bundle_id: &str) -> bool {
 
 fn editor_surface_accepts_keys(role: &str, bundle_id: &str) -> bool {
     is_editor_surface_role(role) && !is_item_browser_app(bundle_id)
-}
-
-/// Whether the focused element is an editing surface that takes typed keys
-/// even though it is not a text field (CUA-1767).
-///
-/// # Safety
-/// `element` must be a live `AXUIElementRef`.
-unsafe fn focused_is_editor_surface(pid: i32, element: AXUIElementRef) -> bool {
-    let role = copy_string_attr(element, "AXRole").unwrap_or_default();
-    if !is_editor_surface_role(&role) {
-        return false;
-    }
-    let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
-    editor_surface_accepts_keys(&role, &bundle_id)
 }
 
 const NO_FOCUSED_TEXT_INPUT: &str = "no_focused_text_input";
@@ -2648,6 +2770,10 @@ fn no_focused_text_input_refusal(
 
 #[cfg(test)]
 mod tests {
+    const CLOCK_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+    const GIVE_UP_READS: u32 =
+        (super::UNCHANGED_GIVE_UP.as_millis() / CLOCK_STEP.as_millis()) as u32;
+
     /// A kitty text view whose `AXValue` writes return `err`. It reads
     /// `before` (blank, as an unfocused kitty reads) until written to, then
     /// `after`.
@@ -2801,6 +2927,34 @@ mod tests {
     }
 
     #[test]
+    fn canvas_window_exposes_only_window_controls() {
+        let chrome =
+            ["AXCloseButton", "AXMinimizeButton", "AXZoomButton"].map(|role| Some(role.to_owned()));
+        let accepts = |confirmed, bundle: &str| {
+            canvas_accepts_keys(confirmed, bundle, chrome.clone().into_iter())
+        };
+        assert!(accepts(true, "example.editor"));
+        assert!(!accepts(false, "example.editor"));
+        assert!(!accepts(true, "com.apple.finder"));
+        assert!(!accepts(true, "com.apple.dock"));
+        assert!(canvas_accepts_keys(
+            true,
+            "example.editor",
+            std::iter::empty()
+        ));
+        for content in [None, Some("AXStandardButton"), Some("AXOutlineRow")] {
+            assert!(!canvas_accepts_keys(
+                true,
+                "example.editor",
+                chrome
+                    .clone()
+                    .into_iter()
+                    .chain([content.map(str::to_owned)])
+            ));
+        }
+    }
+
+    #[test]
     fn unfocused_window_needs_a_confirmed_key_window() {
         assert!(super::unfocused_window_accepts_keys(
             true,
@@ -2851,6 +3005,42 @@ mod tests {
         // Plain text still inserts (with a note); other surfaces are untouched.
         assert!(super::chromium_native_field_submit_refusal(true, "example.com").is_none());
         assert!(super::chromium_native_field_submit_refusal(false, "example.com\n").is_none());
+    }
+
+    /// `page` is read-only now: a browser tab's typing is steered to the tools that write.
+    #[test]
+    fn the_description_steers_a_browser_tab_to_the_tools_that_write() {
+        let description = &super::def().description;
+        assert!(!description.contains("`page` tool"), "{description}");
+        for tool in ["browser_type", "set_value", "press_key"] {
+            assert!(description.contains(tool), "{tool}: {description}");
+        }
+    }
+
+    #[test]
+    fn only_a_background_chromium_browser_gets_real_key_codes() {
+        let chrome = "com.google.Chrome";
+        assert!(super::sends_real_key_codes(0, false, None, chrome, 5));
+        // Foreground delivery settles after fronting: unchanged.
+        assert!(!super::sends_real_key_codes(250, false, None, chrome, 5));
+        // The exact-window key loop and terminals keep their own paths.
+        assert!(!super::sends_real_key_codes(0, false, Some(7), chrome, 5));
+        assert!(!super::sends_real_key_codes(0, true, None, chrome, 5));
+        // A very long text keeps the batched Unicode path (its cost does not grow per character).
+        assert!(super::sends_real_key_codes(0, false, None, chrome, 2000));
+        assert!(!super::sends_real_key_codes(0, false, None, chrome, 2001));
+        // Electron apps and every other app: unchanged.
+        for id in [
+            "com.github.Electron",
+            "com.microsoft.VSCode",
+            "com.tinyspeck.slackmacgap",
+            "com.apple.Safari",
+            "com.apple.TextEdit",
+            "org.mozilla.firefox",
+            "",
+        ] {
+            assert!(!super::sends_real_key_codes(0, false, None, id, 5), "{id}");
+        }
     }
 
     #[test]
@@ -3258,17 +3448,120 @@ mod tests {
 
     #[test]
     fn zero_progress_stops_polling_after_the_give_up_window() {
-        let started = std::time::Instant::now();
+        assert_eq!(
+            reads_until_settled(Some("abc"), &["abc"], "xyz"),
+            ((false, Some(0)), GIVE_UP_READS)
+        );
+    }
+
+    #[test]
+    fn a_stale_value_after_a_prefix_does_not_end_the_drain_early() {
+        let mut values = vec!["a"];
+        values.extend(std::iter::repeat_n("", GIVE_UP_READS as usize + 1));
+        values.push("abc");
+        assert_eq!(
+            reads_until_settled(Some(""), &values, "abc"),
+            ((true, Some(3)), values.len() as u32)
+        );
+    }
+
+    #[test]
+    fn a_changed_read_back_that_did_not_grow_is_not_a_zero_delivery() {
+        let text = "abcdefghijklmnopq";
+        assert_eq!(
+            typed_progress(Some("xx"), Some("aq"), text, None),
+            TypedProgress::Changed
+        );
+        assert_eq!(
+            typed_progress(Some("xxx"), Some("a"), text, None),
+            TypedProgress::Changed
+        );
+        assert_eq!(
+            typed_progress(
+                Some("say hello world"),
+                Some("say \u{201c}hi\u{201d}"),
+                "\"hi\"",
+                None
+            ),
+            TypedProgress::Changed
+        );
+        assert_eq!(
+            typed_progress(Some("$ "), Some("$ "), text, None),
+            TypedProgress::Unchanged
+        );
+        assert_eq!(
+            typed_progress(Some(""), Some("ab"), text, None),
+            TypedProgress::Partial(2)
+        );
+    }
+
+    #[test]
+    fn a_shrinking_read_back_keeps_polling_until_the_text_shows() {
+        let mut values = std::collections::VecDeque::from(["h", "hi"]);
+        let mut reads = 0;
         let outcome = await_typed_delivery(
-            Some("abc"),
-            "xyz",
+            Some("xx"),
+            "hi",
             false,
-            started + DELIVERY_DRAIN_TIMEOUT,
-            || Some("abc".to_string()),
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            || {
+                reads += 1;
+                values.pop_front().map(str::to_owned)
+            },
             || false,
         );
-        assert_eq!(outcome, (false, Some(0)));
-        assert!(started.elapsed() < DELIVERY_DRAIN_TIMEOUT / 2);
+        assert_eq!(outcome, (true, Some(2)));
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn a_still_changed_read_back_stops_polling_after_the_give_up_window() {
+        assert_eq!(
+            reads_until_settled(Some("xx"), &["aq"], "abcdefghijklmnopq"),
+            ((false, None), GIVE_UP_READS)
+        );
+    }
+
+    #[test]
+    fn a_moving_changed_read_back_keeps_polling_until_the_text_shows() {
+        let values = ["d", "dr", "dra", "draf", "draft", "draft ", "final"];
+        assert!(values.len() as u32 > GIVE_UP_READS);
+        assert_eq!(
+            reads_until_settled(Some("draft one"), &values, "final"),
+            ((true, Some(5)), values.len() as u32)
+        );
+    }
+
+    #[test]
+    fn an_ax_write_that_changed_the_field_is_not_typed_again() {
+        let target = " [3] AXTextField \"Name\"";
+        let changed = unconfirmed_ax_write(Some(TypedProgress::Changed), target)
+            .expect("a changed field took the write");
+        assert_eq!(changed.path, PATH_AX);
+        assert!(!changed.verified);
+        assert_eq!(changed.delivered_chars, None);
+        assert_eq!(
+            changed.detail,
+            " via AX write into [3] AXTextField \"Name\""
+        );
+        let partial = unconfirmed_ax_write(Some(TypedProgress::Partial(2)), target)
+            .expect("a partial write is reported");
+        assert_eq!(partial.delivered_chars, Some(2));
+        assert_eq!(
+            partial.detail,
+            " via partial AX write into [3] AXTextField \"Name\""
+        );
+        for progress in [
+            None,
+            Some(TypedProgress::Complete),
+            Some(TypedProgress::Unchanged),
+            Some(TypedProgress::Unverifiable),
+        ] {
+            assert!(
+                unconfirmed_ax_write(progress, target).is_none(),
+                "{progress:?}"
+            );
+        }
     }
 
     #[test]
@@ -3366,7 +3659,7 @@ mod tests {
             (ran, "$ git push\nok\n$ git pu", true, Partial(6)),
             ("$ ", "$ git push", true, Complete),
             (ran, "$ git push\nok\n$ git push", true, Complete),
-            ("$ git push\nok\n$ clear", "$ git push", true, Unchanged),
+            ("$ git push\nok\n$ clear", "$ git push", true, Changed),
             (ran, ran, true, Unchanged),
             ("git push", "git push", false, Complete),
             (ran, "$ git push\nok\n$ git pu", false, Complete),
@@ -3654,5 +3947,28 @@ mod tests {
             assert!(key_forwarder_delivery_error(Some(forwarder), true, Some(7)).is_none());
         }
         assert!(key_forwarder_delivery_error(None, false, None).is_none());
+    }
+
+    fn reads_until_settled(
+        before: Option<&str>,
+        values: &[&str],
+        text: &str,
+    ) -> ((bool, Option<usize>), u32) {
+        let start = std::time::Instant::now();
+        let reads = std::cell::Cell::new(0);
+        let outcome = await_typed_delivery_on(
+            before,
+            text,
+            false,
+            start + DELIVERY_DRAIN_TIMEOUT,
+            || {
+                let index = (reads.get() as usize).min(values.len() - 1);
+                reads.set(reads.get() + 1);
+                Some(values[index].to_owned())
+            },
+            || false,
+            || start + CLOCK_STEP * reads.get(),
+        );
+        (outcome, reads.get())
     }
 }

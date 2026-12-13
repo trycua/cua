@@ -21,6 +21,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use serde_json::{json, Value};
 
+use super::process_exists;
 use crate::ax::bindings::raise_exact_window_of_pid;
 use crate::windows::{overlap_area, WindowBounds, WindowInfo};
 
@@ -66,13 +67,6 @@ impl AppMissing {
             "request_accepted": false,
         }))
     }
-}
-
-/// Whether the kernel has `pid`. `EPERM` still proves the process exists.
-fn process_exists(pid: i32) -> bool {
-    pid > 0
-        && (unsafe { libc::kill(pid, 0) } == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
 /// The running application for `pid`.

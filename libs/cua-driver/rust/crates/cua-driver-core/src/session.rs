@@ -748,22 +748,7 @@ impl Lifecycle {
     /// Forget closed owners past [`CLOSED_OWNER_GRACE`] that no labelled
     /// episode, live or ended, names.
     fn forget_closed_owners(&mut self, now: Instant) {
-        if self
-            .closed_transports
-            .values()
-            .all(|closed_at| now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE)
-        {
-            return;
-        }
-        let named = self
-            .episodes
-            .iter()
-            .filter_map(|(id, episode)| episode.owner().filter(|owner| *owner != id.as_str()))
-            .collect::<HashSet<_>>();
-        self.closed_transports.retain(|owner, closed_at| {
-            now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE
-                || named.contains(owner.as_str())
-        });
+        forget_closed_owners_in(&self.episodes, &mut self.closed_transports, now);
     }
 
     /// Ids whose episode is live or ending and passes `keep`.
@@ -785,6 +770,31 @@ impl Lifecycle {
             .map(|(id, _)| id.clone())
             .collect()
     }
+}
+
+/// Forget closed owners in `closed` past [`CLOSED_OWNER_GRACE`] that no
+/// labelled episode in `episodes`, live or ended, names. Split from
+/// [`Lifecycle::forget_closed_owners`] so a test can prune its own copy
+/// instead of the process-global set that parallel tests share.
+fn forget_closed_owners_in(
+    episodes: &HashMap<String, Episode>,
+    closed: &mut HashMap<String, Instant>,
+    now: Instant,
+) {
+    if closed
+        .values()
+        .all(|closed_at| now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE)
+    {
+        return;
+    }
+    let named = episodes
+        .iter()
+        .filter_map(|(id, episode)| episode.owner().filter(|owner| *owner != id.as_str()))
+        .collect::<HashSet<_>>();
+    closed.retain(|owner, closed_at| {
+        now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE
+            || named.contains(owner.as_str())
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -1054,25 +1064,15 @@ pub fn activate_or_revive_session_for_owner(
     transport: SessionTransport,
     client_kind: SessionClientKind,
     idle_ttl: Option<Duration>,
-) -> Result<bool, &'static str> {
-    let refused = |refusal: DispatchRefusal| match refusal {
-        DispatchRefusal::CleanupIncomplete => {
-            "session cleanup is incomplete; retry end_session before revival"
-        }
-        _ => "session is not available to this transport",
-    };
-    let claimed = lifecycle()
-        .claim(session_id, owner_transport, Claim::Start)
-        .map_err(refused)?;
+) -> Result<bool, DispatchRefusal> {
+    let claimed = lifecycle().claim(session_id, owner_transport, Claim::Start)?;
     if claimed == Claimed::Replaces && !retry_session_cleanup(session_id).complete {
-        return Err(refused(DispatchRefusal::CleanupIncomplete));
+        return Err(DispatchRefusal::CleanupIncomplete);
     }
     let mut lifecycle = lifecycle();
-    let claimed = lifecycle
-        .claim(session_id, owner_transport, Claim::Start)
-        .map_err(refused)?;
+    let claimed = lifecycle.claim(session_id, owner_transport, Claim::Start)?;
     if claimed == Claimed::Replaces && lifecycle.cleanup_pending(session_id) {
-        return Err(refused(DispatchRefusal::CleanupIncomplete));
+        return Err(DispatchRefusal::CleanupIncomplete);
     }
     lifecycle.bind(
         claimed,
@@ -2617,6 +2617,44 @@ mod tests {
     }
 
     #[test]
+    fn atomic_start_reports_the_live_holder_without_mutating_its_session() {
+        for holder in [
+            SessionTransport::McpStdio,
+            SessionTransport::McpHttp,
+            SessionTransport::Cli,
+        ] {
+            let sid = format!("test-atomic-live-owner-7813-{}", holder.as_str());
+            let start = |owner, ttl| {
+                activate_or_revive_session_for_owner(
+                    &sid,
+                    Some("shared-label"),
+                    owner,
+                    false,
+                    holder,
+                    SessionClientKind::Mcp,
+                    ttl,
+                )
+            };
+            let live = || lifecycle().episodes[sid.as_str()].live().unwrap().clone();
+            assert_eq!(start("owner", Some(Duration::from_secs(120))), Ok(false));
+            let before = live();
+            assert_eq!(
+                start("foreign", Some(Duration::from_secs(1))),
+                Err(DispatchRefusal::OwnedByOtherTransport(holder))
+            );
+            let after = live();
+            assert_eq!(after.owner_transport, before.owner_transport);
+            assert_eq!(after.last_activity, before.last_activity);
+            assert_eq!(after.idle_ttl, before.idle_ttl);
+            assert_eq!(start("owner", None), Ok(false));
+            assert!(end_session_for_owner(&sid, "owner"));
+            assert_eq!(start("foreign", None), Err(DispatchRefusal::Ended));
+            assert_eq!(start("owner", None), Ok(true));
+            assert!(end_session_for_owner(&sid, "owner"));
+        }
+    }
+
+    #[test]
     fn atomic_start_cannot_transfer_an_ended_label_to_another_transport() {
         let sid = "test-atomic-owner-revival-B1C2D3";
         let owner_a = "test-atomic-owner-a";
@@ -2757,10 +2795,7 @@ mod tests {
             begin(ended_label, owner_a).err(),
             Some(DispatchRefusal::Ended)
         );
-        assert_eq!(
-            start(ended_label, owner_b),
-            Err("session is not available to this transport")
-        );
+        assert_eq!(start(ended_label, owner_b), Err(DispatchRefusal::Ended));
 
         assert_eq!(
             end_sessions_for_owner(owner_a, SessionEndReason::ProcessExit),
@@ -2778,7 +2813,7 @@ mod tests {
         assert_eq!(begin(owner_a, owner_b).err(), Some(DispatchRefusal::Ended));
         assert_eq!(
             start(ended_label, owner_a),
-            Err("session is not available to this transport"),
+            Err(DispatchRefusal::TransportClosed),
             "the closed transport cannot start_session its old label either"
         );
         assert_eq!(
@@ -3120,10 +3155,7 @@ mod tests {
             0
         );
         assert_eq!(begin(owner_a).err(), Some(DispatchRefusal::TransportClosed));
-        assert_eq!(
-            start(owner_a),
-            Err("session is not available to this transport")
-        );
+        assert_eq!(start(owner_a), Err(DispatchRefusal::TransportClosed));
         assert!(!recreates_on_next_call(label, owner_a));
 
         // The label stays free for every other transport.
@@ -3227,14 +3259,22 @@ mod tests {
         );
 
         {
-            let mut lifecycle = lifecycle();
+            let lifecycle = lifecycle();
+            // Prune a copy: pruning the shared set past the grace would
+            // forget owners that tests running in parallel just closed.
+            let mut closed = lifecycle
+                .closed_transports
+                .iter()
+                .filter(|(owner, _)| [idle, labelled].contains(&owner.as_str()))
+                .map(|(owner, closed_at)| (owner.clone(), *closed_at))
+                .collect::<HashMap<_, _>>();
             let now = Instant::now();
-            lifecycle.forget_closed_owners(now);
-            assert!(lifecycle.is_closed(idle) && lifecycle.is_closed(labelled));
-            lifecycle.forget_closed_owners(now + CLOSED_OWNER_GRACE);
-            assert!(!lifecycle.is_closed(idle), "nothing names it");
+            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now);
+            assert!(closed.contains_key(idle) && closed.contains_key(labelled));
+            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now + CLOSED_OWNER_GRACE);
+            assert!(!closed.contains_key(idle), "nothing names it");
             assert!(
-                lifecycle.is_closed(labelled),
+                closed.contains_key(labelled),
                 "its ended episode still names it"
             );
         }

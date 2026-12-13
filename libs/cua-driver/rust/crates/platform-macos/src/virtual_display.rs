@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::tools::set_window_frame::parking;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -30,7 +31,7 @@ struct Handle(Retained<AnyObject>);
 
 unsafe impl Send for Handle {}
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DisplayInfo {
     pub display_id: u32,
     pub x: f64,
@@ -66,6 +67,14 @@ pub fn bounds_of(display_id: u32) -> DisplayInfo {
     }
 }
 
+pub(crate) fn has_displays() -> bool {
+    DISPLAYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|m| !m.is_empty())
+}
+
 pub fn list() -> Vec<DisplayInfo> {
     let guard = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
     let mut ids: Vec<u32> = guard
@@ -88,6 +97,7 @@ pub fn list() -> Vec<DisplayInfo> {
 
 pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String> {
     validate_size(width, height)?;
+    let _guard = parking::lock();
     let mut guard = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= MAX_DISPLAYS {
@@ -104,12 +114,50 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
 }
 
 pub fn remove(display_id: u32) -> Result<(), String> {
-    let mut guard = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_mut().and_then(|map| map.remove(&display_id)) {
-        Some(_) => Ok(()),
-        None => Err(format!(
+    let mut journal = parking::lock();
+    if !owns(display_id) {
+        return Err(format!(
             "display {display_id} was not created by this driver"
-        )),
+        ));
+    }
+    journal.restore(Some(display_id));
+    if let Some(map) = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&display_id);
+    }
+    Ok(())
+}
+
+fn owns(id: u32) -> bool {
+    DISPLAYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&id))
+}
+
+/// Lives inside the daemon socket's exclusive lifetime.
+#[must_use]
+pub struct DisplayLifetime(());
+
+pub fn start_daemon(path: std::path::PathBuf) -> DisplayLifetime {
+    parking::recover(path);
+    DisplayLifetime(())
+}
+
+impl Drop for DisplayLifetime {
+    fn drop(&mut self) {
+        let mut journal = parking::lock();
+        let ids: Vec<_> = DISPLAYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flat_map(|map| map.keys().copied())
+            .collect();
+        for id in ids {
+            journal.restore(Some(id));
+        }
+        *DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *journal = Default::default();
     }
 }
 

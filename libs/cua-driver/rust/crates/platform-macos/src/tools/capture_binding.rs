@@ -8,8 +8,8 @@
 
 use cua_driver_core::{
     capture_runtime::{
-        CaptureActionRequest, CaptureIdParseError, CapturePublication, CaptureService,
-        CaptureTarget, EncodedScreenshotDimensions, NativeActionDimensions,
+        CaptureActionError, CaptureActionRequest, CaptureIdParseError, CapturePublication,
+        CaptureService, CaptureTarget, EncodedScreenshotDimensions, NativeActionDimensions,
         ScreenshotToActionTransform,
     },
     protocol::ToolResult,
@@ -167,7 +167,7 @@ impl MacCaptureBindings {
                 screenshot_y: y,
             })
             .map(|admission| (admission.action_x, admission.action_y))
-            .map_err(|error| capture_error(error.wire_code(), error))
+            .map_err(admission_refusal)
     }
 
     pub(super) fn retire_session(&self, session_id: &str) {
@@ -246,6 +246,20 @@ fn scale_transform(
         0.0,
     )
     .map_err(|error| capture_error("capture_publication_failed", error))
+}
+
+fn admission_refusal(error: CaptureActionError) -> ToolResult {
+    let Some(hint) = error.session_hint() else {
+        return capture_error(error.wire_code(), error);
+    };
+    ToolResult::error(format!(
+        "capture binding failed: {error}. Not dispatching click. {hint}"
+    ))
+    .with_structured(serde_json::json!({
+        "code": error.wire_code(),
+        "effect": "refused",
+        "hint": hint
+    }))
 }
 
 fn capture_error(code: &str, error: impl std::fmt::Display) -> ToolResult {
@@ -407,9 +421,11 @@ mod tests {
             (2, 2),
         )
         .unwrap_err();
+        let structured = error.structured_content.unwrap();
+        assert_eq!(structured["code"], "capture_generation_mismatch");
         assert_eq!(
-            error.structured_content.unwrap()["code"],
-            "capture_generation_mismatch"
+            structured["hint"],
+            cua_driver_core::capture_runtime::CAPTURE_SESSION_HINT
         );
     }
 
@@ -423,9 +439,11 @@ mod tests {
             .unwrap();
         bindings.retire_session("retired-session");
         let error = admit_desktop(&bindings, &capture_id, &args, 1.0, 1.0, (2, 2)).unwrap_err();
+        let structured = error.structured_content.unwrap();
+        assert_eq!(structured["code"], "capture_not_found");
         assert_eq!(
-            error.structured_content.unwrap()["code"],
-            "capture_not_found"
+            structured["hint"],
+            cua_driver_core::capture_runtime::CAPTURE_SESSION_HINT
         );
     }
 

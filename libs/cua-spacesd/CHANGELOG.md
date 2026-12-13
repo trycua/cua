@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.19.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.4...cua-spacesd-v0.19.5) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-driver:** restore parked macOS windows when agent displays close ([#9515](https://github.com/trycua/cua/issues/9515)) ([d653ece](https://github.com/trycua/cua/commit/d653ece4b4c7183967b751119abfd923858b3b19))
+
+## [0.19.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.3...cua-spacesd-v0.19.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** detect abstract-only X11 displays on Linux ([#9478](https://github.com/trycua/cua/issues/9478)) ([cabaaf9](https://github.com/trycua/cua/commit/cabaaf9ad8ee8592a8694e90db23cdb38c16bccd))
+
+## [0.19.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.2...cua-spacesd-v0.19.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** use the published x64 executable on Windows ARM64 ([#9477](https://github.com/trycua/cua/issues/9477)) ([6889bcf](https://github.com/trycua/cua/commit/6889bcf91d38a4307ae05a933d000069175e7347))
+
+## [0.19.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.1...cua-spacesd-v0.19.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** resolve the focused macOS window for GetTree and Find ([#9455](https://github.com/trycua/cua/issues/9455)) ([762689d](https://github.com/trycua/cua/commit/762689d73b27db15b52cac27539360b03b45a687))
+
 ## [0.19.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.0...cua-spacesd-v0.19.1) (2026-12-09)
 
 

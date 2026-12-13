@@ -206,7 +206,7 @@ Windows transport: WM_VSCROLL / WM_HSCROLL posted to the window; the same events
 
 Mapping: `by: "page"` → SB_PAGEDOWN/UP/LEFT/RIGHT × amount; `by: "line"` → SB_LINEDOWN/UP/LEFT/RIGHT × amount.
 
-Note: `element_token` is accepted for cross-platform parity but currently no-op on Windows (UIA SetFocus not wired up yet; same caveat as `press_key`).
+`element_token` resolves the snapshot element and its window, then scrolls that element through UIA ScrollPattern; when the element has no UIA scroll route, scroll falls back to the window-level path for its delivery_mode.
 
 **Windows parameters**
 

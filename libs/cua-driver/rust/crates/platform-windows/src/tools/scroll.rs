@@ -35,8 +35,9 @@ impl Tool for ScrollTool {
                 approaches reach backgrounded windows.\n\n\
                 Mapping: `by: \"page\"` → SB_PAGEDOWN/UP/LEFT/RIGHT × amount; \
                 `by: \"line\"` → SB_LINEDOWN/UP/LEFT/RIGHT × amount.\n\n\
-                Note: `element_token` is accepted for cross-platform parity but currently \
-                no-op on Windows (UIA SetFocus not wired up yet — same caveat as `press_key`).".into(),
+                `element_token` resolves the snapshot element and its window, then scrolls \
+                that element through UIA ScrollPattern; when the element has no UIA scroll \
+                route, scroll falls back to the window-level path for its delivery_mode.".into(),
             input_schema: json!({
                 "type":"object","required":["direction"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -428,5 +429,24 @@ impl Tool for ScrollTool {
             Ok(Err(e)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // An element_token scroll resolves the snapshot target and tries the UIA
+    // ScrollPattern route before the window-level fallback, so the catalog must
+    // not describe the token as a no-op.
+    #[test]
+    fn schema_describes_the_element_token_uia_route() {
+        let tool = ScrollTool {
+            state: super::super::ToolState::new(None),
+        };
+        let def = tool.def();
+        assert!(def.description.contains("through UIA ScrollPattern"));
+        assert!(!def.description.contains("no-op"));
+        assert!(def.input_schema["properties"]["element_token"].is_object());
     }
 }

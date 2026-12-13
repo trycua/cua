@@ -253,6 +253,26 @@ mod launch_app_tests {
         assert!(match_installed_app(&apps, "gnome-calculator").is_none());
         assert!(match_installed_app(&apps, "").is_none());
     }
+
+    // bundle_id stays an accepted input, but on Linux it cannot launch an app
+    // by itself, so the catalog must not rank it in the resolution precedence.
+    #[tokio::test]
+    async fn bundle_id_alone_is_accepted_but_launches_nothing() {
+        let tool = LaunchAppTool;
+        let def = tool.def();
+        assert!(def.input_schema["properties"]["bundle_id"].is_object());
+        assert!(def
+            .description
+            .contains("Resolution precedence: urls > launch_path > name."));
+        assert!(def.description.contains("cannot launch an app by itself"));
+
+        let result = tool
+            .invoke(serde_json::json!({ "bundle_id": "org.gnome.Calculator" }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_value(&result.content).unwrap()[0]["text"].clone();
+        assert_eq!(text, "Provide at least one of: launch_path, name, or urls.");
+    }
 }
 
 #[async_trait]
@@ -263,13 +283,14 @@ impl Tool for LaunchAppTool {
             description: "Launch a Linux app in the background. Provide launch_path (preferred — \
                 round-trip the value from list_apps), name (tried as a direct command, then \
                 matched against installed .desktop applications, then handed to xdg-open if it \
-                is a URL or existing file path), bundle_id (ignored on Linux), or urls (list of \
-                URLs to open). Resolution precedence: launch_path > name > bundle_id. Errors \
-                when the name resolves to nothing launchable.".into(),
+                is a URL or existing file path), or urls (list of URLs to open). Resolution \
+                precedence: urls > launch_path > name. bundle_id is accepted but ignored on \
+                Linux, so it cannot launch an app by itself. Errors when the name resolves to \
+                nothing launchable.".into(),
             input_schema: json!({"type":"object","properties":{
-                "launch_path":{"type":"string","description":"Round-trip the `launch_path` returned by `list_apps` — the Exec= command from the .desktop file with XDG field codes already stripped. Highest precedence on Linux; spawned directly via the system shell."},
+                "launch_path":{"type":"string","description":"Round-trip the `launch_path` returned by `list_apps` — the Exec= command from the .desktop file with XDG field codes already stripped. Takes precedence over name (urls, when given, win); split on whitespace and spawned directly, without a shell."},
                 "name":{"type":"string","description":"App name or command to launch. Tried as a direct command first, then matched against installed .desktop applications (exact display name, desktop-file id, or Exec basename; else an unambiguous display-name substring)."},
-                "bundle_id":{"type":"string","description":"Ignored on Linux (macOS/Windows concept)."},
+                "bundle_id":{"type":"string","description":"Accepted but ignored on Linux (macOS/Windows concept); pass launch_path, name or urls to launch."},
                 "urls":{"type":"array","items":{"type":"string"},"description":"URLs to open via xdg-open."},
                 "additional_arguments":{"type":"array","items":{"type":"string"},"description":"Extra command-line arguments passed to the launched process."}
             },"additionalProperties":false}),

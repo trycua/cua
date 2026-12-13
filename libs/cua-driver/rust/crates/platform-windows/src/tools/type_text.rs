@@ -416,7 +416,7 @@ impl Tool for TypeTextTool {
         //    for WPF / WinForms / UWP / XAML and many web inputs, sets the value
         //    through the accessibility channel (no keystrokes), and the `_noact`
         //    guard blocks any self-foreground — so it never raises. Auto-falls-
-        //    back to the WM_CHAR path below if the element has no ValuePattern
+        //    back to the WM_CHAR path below if the element has no writable ValuePattern
         //    (most legacy Win32 EDITs consume WM_CHAR fine without focus steal).
         if let Some(idx) = elem_idx {
             let text_for_uia = text.clone();
@@ -438,7 +438,12 @@ impl Tool for TypeTextTool {
                         unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
                     let pattern = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }
                         .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>())
-                        .ok();
+                        .ok()
+                        // Read-only controls can still handle WM_CHAR. Skip SetValue
+                        // before dispatch only when the provider confirms read-only.
+                        .filter(|vp| {
+                            !unsafe { vp.CurrentIsReadOnly() }.is_ok_and(|flag| flag.as_bool())
+                        });
                     let result = attempt_value_write(pattern, |vp| {
                         // Shield the SetValue against host self-foreground. A
                         // Chromium/Electron (or XAML) ValuePattern.SetValue handler
@@ -582,7 +587,7 @@ impl Tool for TypeTextTool {
                     s
                 });
             }
-            // ValuePattern unavailable → fall through to the WM_CHAR path.
+            // ValuePattern unavailable or read-only → fall through to the WM_CHAR path.
         }
 
         // 2. No element_index on a WPF target: WM_CHAR is dropped and there's no
@@ -1206,8 +1211,9 @@ struct ValueWrite {
     provider_failed: bool,
 }
 
-// Only a missing pattern permits WM_CHAR fallback. A provider can apply the
-// write and then return a COM error, so every attempt needs a fresh read-back.
+// Only the absence of a writable pattern permits WM_CHAR fallback. A provider
+// can apply the write and then return a COM error, so every attempt needs a
+// fresh read-back.
 fn attempt_value_write<P, E>(
     pattern: Option<P>,
     dispatch: impl FnOnce(P) -> (String, ValueInsertion, Result<(), E>),

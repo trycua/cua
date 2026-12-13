@@ -18,7 +18,7 @@ public sealed class WinFormsKeyboardWindow : Form
     private readonly TextBox _target = new() { Name = "key-target", AccessibleName = "Key target", Top = 20, Left = 20, Width = 260 };
     private readonly TextBox _decoy = new() { Name = "key-decoy", AccessibleName = "Key decoy", Top = 60, Left = 20, Width = 260 };
     // A LinkLabel link is a real windowless UIA child, not a fabricated provider.
-    // Read-only, so UIA ValuePattern.SetValue fails and type_text falls back
+    // Read-only, so type_text skips UIA ValuePattern.SetValue and falls back
     // to posted WM_CHAR; KeyPress still records every character it receives.
     private readonly TextBox _charTarget = new() { Name = "char-target", AccessibleName = "Char target", ReadOnly = true, Top = 140, Left = 20, Width = 260 };
     private readonly LinkLabel _link = new() { Name = "key-link-container", AccessibleName = "Link container", Text = "Key link", Top = 100, Left = 20, Width = 260 };

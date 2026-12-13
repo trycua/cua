@@ -33,7 +33,12 @@ def window_state(token="s1:1", *, value="", pid=7, duplicate=False, truncated=Fa
         "frame": {"x": 10, "y": 10, "w": 80, "h": 20},
     }
     elements = [
-        {"element_index": 0, "role": "AXWindow", "label": "Main", "frame": {"x": 0, "y": 0, "w": 500, "h": 400}},
+        {
+            "element_index": 0,
+            "role": "AXWindow",
+            "label": "Main",
+            "frame": {"x": 0, "y": 0, "w": 500, "h": 400},
+        },
         target,
     ]
     if duplicate:
@@ -65,7 +70,18 @@ class Driver:
 
 
 class ExecuteTests(unittest.IsolatedAsyncioTestCase):
-    async def run_plan(self, driver, *, step_ok=True, final_ok=True, context_ok=True, choose=None, steps=None, pid=7, window_id=9):
+    async def run_plan(
+        self,
+        driver,
+        *,
+        step_ok=True,
+        final_ok=True,
+        context_ok=True,
+        choose=None,
+        steps=None,
+        pid=7,
+        window_id=9,
+    ):
         async def verify_step(step):
             return step_ok
 
@@ -87,25 +103,52 @@ class ExecuteTests(unittest.IsolatedAsyncioTestCase):
     async def test_sets_exact_literal_through_the_fresh_token(self):
         driver = Driver([window_state(), window_state("s2:1")])
         result = await self.run_plan(driver)
-        self.assertEqual(result, {"status": "verified_complete", "steps": [{"label": "Email", "verified": True}]})
+        self.assertEqual(
+            result, {"status": "verified_complete", "steps": [{"label": "Email", "verified": True}]}
+        )
         self.assertEqual(
             driver.inputs,
-            [("set_value", {"pid": 7, "window_id": 9, "element_token": "s2:1", "value": "caller literal"})],
+            [
+                (
+                    "set_value",
+                    {"pid": 7, "window_id": 9, "element_token": "s2:1", "value": "caller literal"},
+                )
+            ],
         )
 
     async def test_checked_in_appkit_window(self):
         payload = json.loads(APPKIT.read_text())
         driver = Driver([payload, payload])
-        await self.run_plan(driver, pid=payload["pid"], window_id=payload["window_id"], steps=[LiteralTextStep("Note", "hello")])
+        await self.run_plan(
+            driver,
+            pid=payload["pid"],
+            window_id=payload["window_id"],
+            steps=[LiteralTextStep("Note", "hello")],
+        )
         self.assertEqual(
             driver.inputs,
-            [("set_value", {"pid": payload["pid"], "window_id": payload["window_id"], "element_token": "s00000086:21", "value": "hello"})],
+            [
+                (
+                    "set_value",
+                    {
+                        "pid": payload["pid"],
+                        "window_id": payload["window_id"],
+                        "element_token": "s00000086:21",
+                        "value": "hello",
+                    },
+                )
+            ],
         )
         self.assertTrue(all(args.get("full_output") is True for args in driver.observations))
 
     async def test_two_steps_need_no_chooser(self):
         state = window_state()
-        name = {**state["elements"][1], "element_index": 2, "label": "Name", "element_token": "s1:2"}
+        name = {
+            **state["elements"][1],
+            "element_index": 2,
+            "label": "Name",
+            "element_token": "s1:2",
+        }
         state["elements"].append(name)
         driver = Driver([state] * 4)
         verified = []
@@ -127,7 +170,10 @@ class ExecuteTests(unittest.IsolatedAsyncioTestCase):
             verify_final=verify_final,
             verify_context=lambda observation: True,
         )
-        self.assertEqual([(args["element_token"], args["value"]) for _, args in driver.inputs], [("s1:2", "Ada"), ("s1:1", "ada@example.test")])
+        self.assertEqual(
+            [(args["element_token"], args["value"]) for _, args in driver.inputs],
+            [("s1:2", "Ada"), ("s1:1", "ada@example.test")],
+        )
         self.assertEqual(verified, ["Name", "Email"])
 
     async def test_changed_field_before_input_hands_off(self):
@@ -215,7 +261,9 @@ class ExecuteTests(unittest.IsolatedAsyncioTestCase):
 
         driver = RefusingDriver([window_state(), window_state("s2:1")])
         with self.assertRaisesRegex(RuntimeError, "structured refusal"):
-            await self.run_plan(driver, steps=[LiteralTextStep("Email", "x"), LiteralTextStep("Name", "y")])
+            await self.run_plan(
+                driver, steps=[LiteralTextStep("Email", "x"), LiteralTextStep("Name", "y")]
+            )
         self.assertEqual(len(driver.inputs), 1)
 
     async def test_timeout_after_input_neither_retries_nor_completes(self):
@@ -260,11 +308,17 @@ class ValidateTests(unittest.TestCase):
 
     def test_exact_transcription_is_accepted(self):
         expected = [LiteralTextStep("Email", "x")]
-        self.assertEqual(validate_literal_text_plan(self.BASE, pid=7, window_id=9, expected=expected), tuple(expected))
+        self.assertEqual(
+            validate_literal_text_plan(self.BASE, pid=7, window_id=9, expected=expected),
+            tuple(expected),
+        )
 
     def test_reordered_steps_are_refused(self):
         expected = [LiteralTextStep("Name", "person"), LiteralTextStep("Email", "x")]
-        payload = {"owner": {"pid": 7, "window_id": 9}, "steps": [{"label": "Email", "value": "x"}, {"label": "Name", "value": "person"}]}
+        payload = {
+            "owner": {"pid": 7, "window_id": 9},
+            "steps": [{"label": "Email", "value": "x"}, {"label": "Name", "value": "person"}],
+        }
         with self.assertRaises(LiteralPlanHandoff):
             validate_literal_text_plan(payload, pid=7, window_id=9, expected=expected)
 
@@ -288,7 +342,9 @@ class ValidateTests(unittest.TestCase):
         ]
         for item in variants:
             with self.subTest(item=item), self.assertRaises(LiteralPlanHandoff):
-                validate_literal_text_plan(item, pid=7, window_id=9, expected=[LiteralTextStep("Email", "x")])
+                validate_literal_text_plan(
+                    item, pid=7, window_id=9, expected=[LiteralTextStep("Email", "x")]
+                )
 
 
 if __name__ == "__main__":

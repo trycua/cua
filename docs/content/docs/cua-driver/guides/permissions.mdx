@@ -116,6 +116,12 @@ resources:
     write:
       - dir: /data/output
         recursive: true
+    deny:
+      - /data/input/secrets
+
+  clipboard:
+    system_clipboard:
+      content_kind: [text]
 
   desktop:
     display: false
@@ -126,7 +132,22 @@ resources:
   `launch_app` needs `launch: true` on a matching entry, and the call must name
   the app by that exact `bundle_id` or absolute path, not by display name.
 - Files: roots are compared by canonical path component; `recursive: false`
-  allows direct children only.
+  allows direct children only. `deny` lists absolute path prefixes that win
+  over any `read` or `write` grant and cover their whole subtree. Every tool
+  that takes a local path is checked, after the path is canonicalized. A
+  directory a tool works inside (a download destination, a recording output,
+  a trajectory to replay) is refused when a denied path lies within it, or
+  when a link inside it leads into a denied path or is broken. Deny is
+  checked when a call is admitted, by canonical path, like `read` and
+  `write`. A link or folder that another process creates inside an approved
+  directory later, for example during a long recording, is not caught.
+  `deny` never refuses `stop_recording`; its output directory still needs
+  the `write` grant.
+- Clipboard: without `clipboard`, a manifest refuses `clipboard_read` and
+  `clipboard_write`. `content_kind` takes `text`, `types`, `image`, and
+  `file_url`; `text` allows text reads and writes, and `types` allows reading
+  only the list of clipboard formats. Image and file writes also need the
+  source file in `files.read`.
 - `desktop.display: true` allows full-display capture and screen-coordinate
   input. Keep it `false` unless needed.
 - `expires_after` and `idle_timeout` are optional, but required in `bounded`.

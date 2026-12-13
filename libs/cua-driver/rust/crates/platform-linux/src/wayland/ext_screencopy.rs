@@ -32,6 +32,7 @@ use wayland_client::{
     event_created_child,
     protocol::{
         wl_buffer::WlBuffer,
+        wl_callback::WlCallback,
         wl_output::WlOutput,
         wl_registry,
         wl_shm::{self, WlShm},
@@ -81,7 +82,7 @@ struct CapState {
 /// Capture the first `wl_output` via ext-image-copy-capture-v1, return raw
 /// PNG bytes. Falls back to the caller's next tier when the compositor
 /// doesn't expose the protocol — surface a typed anyhow::Error so the
-/// cascade in `screenshot_display_dispatch` can branch.
+/// `DisplayRoute::ExtImageCopy` can pass on to the portal.
 pub fn screenshot_via_ext_copy() -> anyhow::Result<Vec<u8>> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<CapState>();
@@ -102,14 +103,32 @@ pub fn screenshot_via_ext_copy() -> anyhow::Result<Vec<u8>> {
         anyhow::anyhow!("compositor does not expose ext_output_image_capture_source_manager_v1")
     })?;
     let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&output, &qh, ());
-    copy_source(&mut queue, &mut state, source)
+    copy_source(&conn, &mut queue, &mut state, source, None)
 }
 
 /// Capture the toplevel whose `ext_foreign_toplevel_handle_v1` carries
 /// `identifier`, return raw PNG bytes. The compositor copies that window's
 /// own content, so covering windows and other workspaces never show.
 pub fn screenshot_toplevel(identifier: &str) -> anyhow::Result<Vec<u8>> {
-    let conn = Connection::connect_to_env()?;
+    toplevel_copy(Connection::connect_to_env()?, identifier, None)
+}
+
+/// [`screenshot_toplevel`] on the attested niri socket, with every round
+/// trip bounded by `deadline`, so a stalled niri ends the copy instead of
+/// hanging it.
+pub(super) fn screenshot_niri_toplevel(
+    identifier: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Vec<u8>> {
+    let conn = Connection::from_socket(super::niri::attested_wayland_socket()?)?;
+    toplevel_copy(conn, identifier, Some(deadline))
+}
+
+fn toplevel_copy(
+    conn: Connection,
+    identifier: &str,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<Vec<u8>> {
     let mut queue = conn.new_event_queue::<CapState>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
@@ -118,7 +137,7 @@ pub fn screenshot_toplevel(identifier: &str) -> anyhow::Result<Vec<u8>> {
         toplevel_capture: true,
         ..CapState::default()
     };
-    queue.roundtrip(&mut state)?;
+    sync(&conn, &mut queue, &mut state, deadline)?;
     if state.toplevel_list.is_none() {
         anyhow::bail!("compositor does not expose ext_foreign_toplevel_list_v1");
     }
@@ -128,7 +147,7 @@ pub fn screenshot_toplevel(identifier: &str) -> anyhow::Result<Vec<u8>> {
         )
     })?;
     for _ in 0..3 {
-        queue.roundtrip(&mut state)?;
+        sync(&conn, &mut queue, &mut state, deadline)?;
     }
 
     let handle = state
@@ -137,14 +156,30 @@ pub fn screenshot_toplevel(identifier: &str) -> anyhow::Result<Vec<u8>> {
         .find_map(|(handle, known)| (known == identifier).then(|| handle.clone()))
         .ok_or_else(|| anyhow::anyhow!("the compositor no longer lists toplevel {identifier:?}"))?;
     let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&handle, &qh, ());
-    copy_source(&mut queue, &mut state, source)
+    copy_source(&conn, &mut queue, &mut state, source, deadline)
 }
 
-/// Copy one frame of `source` into a wl_shm buffer and PNG-encode it.
+/// One round trip, bounded by `deadline` when there is one.
+fn sync(
+    conn: &Connection,
+    queue: &mut EventQueue<CapState>,
+    state: &mut CapState,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<()> {
+    match deadline {
+        Some(deadline) => super::bounded_roundtrip(conn, queue, state, deadline),
+        None => queue.roundtrip(state).map(drop).map_err(Into::into),
+    }
+}
+
+/// Copy one frame of `source` into a wl_shm buffer and PNG-encode it. With a
+/// `deadline`, no wait outlasts it.
 fn copy_source(
+    conn: &Connection,
     queue: &mut EventQueue<CapState>,
     state: &mut CapState,
     source: ExtImageCaptureSourceV1,
+    deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<Vec<u8>> {
     let qh = queue.handle();
     let copy_mgr = state.copy_mgr.clone().ok_or_else(|| {
@@ -163,9 +198,13 @@ fn copy_source(
     );
 
     // Wait for the session to announce buffer dimensions + format + done.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while !state.done && !state.stopped && std::time::Instant::now() < deadline {
-        queue.roundtrip(state)?;
+    let within = |wait: Duration| {
+        let until = std::time::Instant::now() + wait;
+        deadline.map_or(until, |deadline| deadline.min(until))
+    };
+    let specs_by = within(Duration::from_secs(3));
+    while !state.done && !state.stopped && std::time::Instant::now() < specs_by {
+        sync(conn, queue, state, deadline)?;
         if state.width > 0 && state.height > 0 && state.fmt.is_some() {
             // Some compositors don't emit `done` explicitly — proceed once
             // we have geometry + format.
@@ -239,11 +278,12 @@ fn copy_source(
     let frame: ExtImageCopyCaptureFrameV1 = session.create_frame(&qh, ());
     frame.attach_buffer(&buffer);
     frame.capture();
-    queue.roundtrip(state)?;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !state.ready && !state.failed && !state.stopped && std::time::Instant::now() < deadline {
-        queue.roundtrip(state)?;
+    let frame_by = within(Duration::from_secs(5));
+    while !state.ready && !state.failed && !state.stopped && std::time::Instant::now() < frame_by {
+        if let Err(error) = sync(conn, queue, state, deadline) {
+            super::cleanup_mmap(ptr, size, fd);
+            return Err(error);
+        }
     }
     if state.failed {
         super::cleanup_mmap(ptr, size, fd);
@@ -268,7 +308,7 @@ fn copy_source(
     session.destroy();
     source.destroy();
     pool.destroy();
-    queue.roundtrip(state).ok();
+    sync(conn, queue, state, deadline).ok();
     super::cleanup_mmap(ptr, size, fd);
 
     Ok(png)
@@ -315,6 +355,8 @@ fn encode_buffer_to_png(
 }
 
 // ── Wayland Dispatch impls ───────────────────────────────────────────────
+
+wayland_client::delegate_dispatch!(CapState: [WlCallback: super::Answered] => super::Answered);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for CapState {
     fn event(

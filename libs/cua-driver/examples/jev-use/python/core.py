@@ -234,17 +234,13 @@ def has_executable_candidate(candidates: list[Candidate]) -> bool:
 
 def choose_mock(candidates: list[Candidate]) -> tuple[str | None, float, dict[str, float]]:
     ids = {candidate.id for candidate in candidates}
-    selected = (
-        "type-verification-value"
-        if "type-verification-value" in ids
-        else "submit-form"
-        if "submit-form" in ids
-        else "submit-form-foreground"
-        if "submit-form-foreground" in ids
-        else "reobserve"
-        if "reobserve" in ids
-        else None
+    preference = (
+        "type-verification-value",
+        "submit-form",
+        "submit-form-foreground",
+        "reobserve",
     )
+    selected = next((candidate_id for candidate_id in preference if candidate_id in ids), None)
     probabilities = {candidate.id: float(candidate.id == selected) for candidate in candidates}
     return selected, 1.0 if selected else 0.0, probabilities
 

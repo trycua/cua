@@ -27,6 +27,7 @@ use super::batch::{NodeAttr, NodeAttributes};
 use super::bindings::{
     copy_element_attr, copy_string_attr, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
+use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 use super::snapshot::RetainedElement;
 
 /// How long after the press the page may take to show its change. A press the
@@ -186,30 +187,34 @@ const PAGE_ATTRS: [NodeAttr; 10] = [
 /// One digest of the subtree under `window`, or `None` when the read did not
 /// cover every node within the budget.
 unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
+    super::responsiveness::install_default_messaging_timeout();
     // A hidden or covered Chromium window holds back its page changes until it
     // is asked something; ask first so the read sees the page as it is now.
     super::enablement::flush_pending_web_updates(pid, window);
     let started = Instant::now();
     let mut hasher = DefaultHasher::new();
-    let mut stack = vec![(RetainedElement::retain(window as usize), false)];
+    // (node, parent_in_page, parent_in_native_menu)
+    let mut stack = vec![(RetainedElement::retain(window as usize), false, false)];
     let mut visited = 0usize;
-    while let Some((node, parent_in_page)) = stack.pop() {
+    while let Some((node, parent_in_page, parent_in_native_menu)) = stack.pop() {
         visited += 1;
         if visited > MAX_NODES || started.elapsed() > READ_BUDGET {
             return None;
         }
         let el = node.as_ptr() as AXUIElementRef;
         AXUIElementSetMessagingTimeout(el, MESSAGING_TIMEOUT_SECONDS);
-        // Only a batched reply whose every digested attribute answered is
-        // read: the one-by-one fallback and a failed attribute read cannot be
-        // told from a missing attribute, so two failed reads could match and
-        // pass for an unchanged page.
-        let attrs = NodeAttributes::read(el);
+        let attrs = NodeAttributes::read(el, children_read_for(parent_in_native_menu));
         if !matches!(attrs, NodeAttributes::Batch(_)) {
             return None;
         }
         let role = attrs.string(NodeAttr::Role);
+        // Compute in_page BEFORE the menu-read decision: ARIA menuitem
+        // elements inside web content must always have their children read.
         let in_page = parent_in_page || role.as_deref() == Some("AXWebArea");
+        // Sticky: once inside a native menu, stay there even through
+        // intermediate AXGroup/AXScrollArea wrappers.
+        let in_native_menu = !in_page
+            && (parent_in_native_menu || role.as_deref().is_some_and(is_native_menu_subtree_root));
         let is_window = el == window;
         let digested: &[NodeAttr] = if in_page { &PAGE_ATTRS } else { &CHROME_ATTRS };
         if digested.iter().any(|&attr| attrs.read_failed(attr))
@@ -220,7 +225,30 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
         if is_window {
             attrs.string(NodeAttr::Title).hash(&mut hasher);
         }
-        let children = attrs.children();
+        // In web content, always read children (ARIA menus are safe).
+        let reads_children = in_page
+            || may_read_children(
+                role.as_deref().unwrap_or_default(),
+                attrs.bool(NodeAttr::Selected),
+                attrs.screen_rect().is_some(),
+            );
+
+        // A Single fallback whose circuit breaker tripped on the scalar reads
+        // above must bail before the children branch, which otherwise skips the
+        // timed_out check when reads_children is false.
+        if attrs.timed_out() {
+            return None;
+        }
+
+        let children = if reads_children {
+            let (children, timed_out) = attrs.children_of(el);
+            if timed_out {
+                return None;
+            }
+            children
+        } else {
+            Vec::new()
+        };
         NodeFacts {
             subrole: attrs.string(NodeAttr::Subrole),
             value: attrs
@@ -239,7 +267,11 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
         .hash(&mut hasher);
         drop(attrs);
         for child in children.into_iter().rev() {
-            stack.push((RetainedElement::retain(child as usize), in_page));
+            stack.push((
+                RetainedElement::retain(child as usize),
+                in_page,
+                in_native_menu,
+            ));
             CFRelease(child as CFTypeRef);
         }
     }

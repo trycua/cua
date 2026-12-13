@@ -164,6 +164,10 @@ pub fn newer_choice<T: PartialEq>(
 pub enum GuardRestore {
     /// The action closed the window that held the focus: nothing to restore.
     PriorClosed,
+    /// The action opened a dialog transient for the window that held the
+    /// focus, and the dialog took the focus. A modal blocks its parent, so
+    /// giving the focus back cannot hold; the dialog is the action's effect.
+    ModalOfPrior,
     /// The target app owned the focus before and still does: it opened one
     /// of its own windows (a dialog). Not an intrusion; leave it.
     SameAppDialog,
@@ -180,6 +184,7 @@ pub enum GuardRestore {
 /// Unknown owners never qualify.
 pub fn guard_restore(
     prior_closed: bool,
+    modal_of_prior: bool,
     target_pid: Option<u32>,
     previous_owner: Option<u32>,
     new_owner: Option<u32>,
@@ -187,6 +192,7 @@ pub fn guard_restore(
 ) -> GuardRestore {
     match (target_pid, previous_owner, new_owner) {
         _ if prior_closed => GuardRestore::PriorClosed,
+        _ if modal_of_prior => GuardRestore::ModalOfPrior,
         (Some(target), Some(previous), Some(new)) if previous == target && new == target => {
             GuardRestore::SameAppDialog
         }
@@ -246,11 +252,11 @@ mod tests {
     #[test]
     fn same_app_rule_only_when_the_target_owned_the_focus_before_and_after() {
         assert_eq!(
-            guard_restore(false, Some(7), Some(7), Some(7), true),
+            guard_restore(false, false, Some(7), Some(7), Some(7), true),
             GuardRestore::SameAppDialog
         );
         assert_eq!(
-            guard_restore(true, Some(7), Some(7), Some(7), true),
+            guard_restore(true, false, Some(7), Some(7), Some(7), true),
             GuardRestore::PriorClosed
         );
         for (target, previous, new) in [
@@ -261,14 +267,33 @@ mod tests {
             (None, Some(7), Some(7)),
         ] {
             assert_eq!(
-                guard_restore(false, target, previous, new, false),
+                guard_restore(false, false, target, previous, new, false),
                 GuardRestore::Restore
             );
             assert_eq!(
-                guard_restore(false, target, previous, new, true),
+                guard_restore(false, false, target, previous, new, true),
                 GuardRestore::GrabHeld
             );
         }
+    }
+
+    #[test]
+    fn a_modal_of_the_prior_window_is_left_whoever_owns_it() {
+        for (target, previous, new, grab) in [
+            (Some(7), Some(7), Some(7), false),
+            (Some(7), Some(3), Some(3), false),
+            (None, None, None, false),
+            (Some(7), Some(7), Some(7), true),
+        ] {
+            assert_eq!(
+                guard_restore(false, true, target, previous, new, grab),
+                GuardRestore::ModalOfPrior
+            );
+        }
+        assert_eq!(
+            guard_restore(true, true, None, None, None, false),
+            GuardRestore::PriorClosed
+        );
     }
 
     fn unknown<T>() -> Fact<T> {

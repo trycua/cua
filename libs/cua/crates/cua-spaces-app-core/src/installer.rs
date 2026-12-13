@@ -430,7 +430,10 @@ fn add_to_windows_user_path(dir: &Path) -> Result<(), String> {
          if($parts -notcontains $d){{[Environment]::SetEnvironmentVariable('Path',(($parts+$d) -join ';'),'User')}}",
         dir.display().to_string().replace('\'', "''")
     );
-    let status = std::process::Command::new("powershell.exe")
+    let mut cmd = std::process::Command::new("powershell.exe");
+    // CREATE_NO_WINDOW: the app has no console, so PowerShell would open one (#7641).
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    let status = cmd
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status()
         .map_err(|e| format!("cannot run powershell: {e}"))?;
@@ -560,7 +563,11 @@ pub async fn cli_version(cli: &Path) -> Option<String> {
     // process forked elsewhere still holds its write handle: try again.
     let mut attempt = 0;
     let out = loop {
-        let run = tokio::process::Command::new(cli)
+        let mut cmd = tokio::process::Command::new(cli);
+        // No console window from the app on Windows (#7641).
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let run = cmd
             .arg("--version")
             .stdin(Stdio::null())
             .stderr(Stdio::null())

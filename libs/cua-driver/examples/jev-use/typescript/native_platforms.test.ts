@@ -24,30 +24,36 @@ import type { TaskSources } from './tasks.js';
 const PLATFORM_HARNESSES = ['wpf', 'winui3', 'gtk3'] as const;
 
 function windowState(harness: string, name: string): any {
-  const url = new URL(`../fixtures/native/${harness}-window-state-${name}-v1.json`, import.meta.url);
+  const url = new URL(
+    `../fixtures/native/${harness}-window-state-${name}-v1.json`,
+    import.meta.url
+  );
   return JSON.parse(readFileSync(url, 'utf8'));
 }
 const observe = (payload: any) => parseWindowState(payload, payload.pid, payload.window_id);
 
 function sources(task: NativeTask, harness: string, name: string): TaskSources {
   return {
-    ax: NativeAccessibilitySource.fromObservation(observe(windowState(harness, name)), HARNESSES[harness].platform, {
-      redact: task.redactText,
-      textMethod: task.textMethod,
-    }),
+    ax: NativeAccessibilitySource.fromObservation(
+      observe(windowState(harness, name)),
+      HARNESSES[harness].platform,
+      {
+        redact: task.redactText,
+        textMethod: task.textMethod,
+      }
+    ),
     visualPath: false,
     foregroundIds: new Set(),
   };
 }
 
 test('every harness has the same three tasks', () => {
-  assert.deepEqual(
-    NATIVE_TASK_IDS,
-    [
-      ...['appkit', 'wpf', 'winui3', 'gtk3'].flatMap((h) => ['counter', 'save-note', 'choose-size'].map((k) => `${h}-${k}`)),
-      'canvas-cancel',
-    ]
-  );
+  assert.deepEqual(NATIVE_TASK_IDS, [
+    ...['appkit', 'wpf', 'winui3', 'gtk3'].flatMap((h) =>
+      ['counter', 'save-note', 'choose-size'].map((k) => `${h}-${k}`)
+    ),
+    'canvas-cancel',
+  ]);
   for (const taskId of NATIVE_TASK_IDS) {
     if (taskId === 'canvas-cancel') continue; // not a form harness (see native_canvas.test.ts)
     const [harness, kind] = splitTaskId(taskId);
@@ -55,7 +61,10 @@ test('every harness has the same three tasks', () => {
     assert.equal(task.scope.windowTitle, harness.windowTitle);
     assert.equal(task.oracle.schema, harness.stateSchema);
     assert.equal(task.oracle.expectedPid, 7);
-    assert.deepEqual(task.mockPreferences, nativeTask(`appkit-${kind}`, '/tmp/none.json').mockPreferences);
+    assert.deepEqual(
+      task.mockPreferences,
+      nativeTask(`appkit-${kind}`, '/tmp/none.json').mockPreferences
+    );
   }
   assert.equal(HARNESSES.wpf.windowTitle, 'CuaTestHarness WPF Tasks');
   assert.equal(HARNESSES.winui3.windowTitle, 'CuaTestHarness WinUI3 Tasks');
@@ -75,7 +84,11 @@ test('recorded task controls map to the same candidate IDs', () => {
     const step = note.plan(noteSources);
     const ids = step.candidates.map((c) => c.id);
     assert.deepEqual(ids.slice(-2), ['reobserve', 'abstain'], harness);
-    for (const expected of ['ax:text_input:note:set:note', 'ax:button:save-note', 'ax:button:increment']) {
+    for (const expected of [
+      'ax:text_input:note:set:note',
+      'ax:button:save-note',
+      'ax:button:increment',
+    ]) {
       assert.ok(ids.includes(expected), `${harness} ${expected}`);
     }
     assert.ok(!ids.includes('ax:button:reset') && !ids.includes('ax:button:exit'), harness);
@@ -91,10 +104,18 @@ test('recorded task controls map to the same candidate IDs', () => {
     const size = nativeTask(`${harness}-choose-size`, '/tmp/none.json');
     const initial = sources(size, harness, 'initial');
     const sizeIds = size.candidates(initial).map((c) => c.id);
-    for (const expected of ['ax:radio:small', 'ax:radio:medium', 'ax:radio:large', 'ax:checkbox:i-agree']) {
+    for (const expected of [
+      'ax:radio:small',
+      'ax:radio:medium',
+      'ax:radio:large',
+      'ax:checkbox:i-agree',
+    ]) {
       assert.ok(sizeIds.includes(expected), `${harness} ${expected}`);
     }
-    assert.equal(chooseMockForTask(size, initial, size.candidates(initial), []).choice, 'ax:radio:large');
+    assert.equal(
+      chooseMockForTask(size, initial, size.candidates(initial), []).choice,
+      'ax:radio:large'
+    );
     const after = sources(size, harness, 'after-choose-size');
     const controls = new Map(after.ax!.controls.map((c) => [c.id, c]));
     assert.equal(controls.get('ax:radio:large')?.selected, true, harness);
@@ -139,9 +160,15 @@ test('the Windows title bar is window chrome and GTK3 roles map', () => {
   assert.deepEqual(
     gtk3.controls.map((c) => [c.roleClass, c.label]),
     [
-      ['button', 'Increment'], ['button', 'Reset'], ['checkbox', 'I agree'],
-      ['radio', 'Small'], ['radio', 'Medium'], ['radio', 'Large'],
-      ['text_input', 'Note'], ['button', 'Save note'], ['button', 'Exit'],
+      ['button', 'Increment'],
+      ['button', 'Reset'],
+      ['checkbox', 'I agree'],
+      ['radio', 'Small'],
+      ['radio', 'Medium'],
+      ['radio', 'Large'],
+      ['text_input', 'Note'],
+      ['button', 'Save note'],
+      ['button', 'Exit'],
     ]
   );
 });
@@ -153,7 +180,11 @@ test('WinUI3 roles map through the Windows table with no WinUI3-specific row', (
   const windowsRows = new Set(Object.values(RAW_ROLES.windows).flat());
   for (const name of ['initial', 'after-save-note', 'after-choose-size']) {
     const roles = new Set<string>(windowState('winui3', name).elements.map((e: any) => e.role));
-    assert.deepEqual([...roles].filter((r) => !windowsRows.has(r)).sort(), ['Text', 'TitleBar'], name);
+    assert.deepEqual(
+      [...roles].filter((r) => !windowsRows.has(r)).sort(),
+      ['Text', 'TitleBar'],
+      name
+    );
   }
   assert.equal(roleClass('Text', 'windows'), null);
   const winui3 = eligibleControls(observe(windowState('winui3', 'initial')), 'windows');
@@ -161,11 +192,20 @@ test('WinUI3 roles map through the Windows table with no WinUI3-specific row', (
   assert.deepEqual(
     winui3.controls.map((c) => [c.roleClass, c.label]),
     [
-      ['button', 'Increment'], ['button', 'Reset'], ['checkbox', 'I agree'],
-      ['radio', 'Small'], ['radio', 'Medium'], ['radio', 'Large'],
-      ['text_input', 'Note'], ['button', 'Save note'], ['button', 'Exit'],
+      ['button', 'Increment'],
+      ['button', 'Reset'],
+      ['checkbox', 'I agree'],
+      ['radio', 'Small'],
+      ['radio', 'Medium'],
+      ['radio', 'Large'],
+      ['text_input', 'Note'],
+      ['button', 'Save note'],
+      ['button', 'Exit'],
     ]
   );
   const wpf = eligibleControls(observe(windowState('wpf', 'initial')), 'windows');
-  assert.deepEqual(winui3.controls.map((c) => c.id), wpf.controls.map((c) => c.id));
+  assert.deepEqual(
+    winui3.controls.map((c) => c.id),
+    wpf.controls.map((c) => c.id)
+  );
 });

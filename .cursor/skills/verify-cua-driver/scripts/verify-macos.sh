@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 LUME_E2E="${LUME_E2E:-$HOME/.local/bin/lume-e2e}"
 usage() {
-  echo 'usage: verify-macos.sh [--source CLEAN_CHECKOUT] focus <registered-cell> | full [--standalone-browser] | doctor' >&2
+  echo 'usage: verify-macos.sh [--source CLEAN_CHECKOUT] focus <registered-cell> | full [--standalone-browser] | doctor | prune [--dry-run]' >&2
   exit 2
 }
 SOURCE="$ROOT"
@@ -22,13 +22,22 @@ case "$MODE" in
   focus) [[ $# == 1 ]] || usage; args=(--focus-cell "$1") ;;
   full) [[ $# == 0 || "$*" == --standalone-browser ]] || usage; args=("$@") ;;
   doctor) [[ $# == 0 ]] || usage ;;
+  prune) [[ $# == 0 || "$*" == --dry-run ]] || usage; args=("$@") ;;
   *) usage ;;
 esac
 [[ "$(uname -s)" == Darwin ]] || { echo 'macOS lane runs on the Lume host only' >&2; exit 2; }
+# Apply the run-store retention before a run, so old evidence does not take the
+# disk under the doctor's free-space floor. doctor itself stays read-only.
+PRUNE="$ROOT/.cursor/skills/verify-cua-driver/scripts/prune-macos-runs.sh"
+RUNS="${CUA_LUME_E2E_RUNS:-$HOME/.local/share/cua-lume-e2e/runs}"
+if [[ "$MODE" == prune ]]; then
+  exec "$PRUNE" ${args[@]+"${args[@]}"} "$RUNS"
+fi
 [[ -x "$LUME_E2E" ]] || {
   echo "no lume-e2e wrapper at $LUME_E2E; on another Mac follow libs/cua-driver/tests/runners/macos-lume/README.md by hand" >&2
   exit 2
 }
+[[ "$MODE" == doctor ]] || "$PRUNE" "$RUNS" || echo "prune failed; doctor checks free disk next" >&2
 "$LUME_E2E" --doctor
 [[ "$MODE" == doctor ]] && exit 0
 SHA="$(git -C "$SOURCE" rev-parse HEAD)"

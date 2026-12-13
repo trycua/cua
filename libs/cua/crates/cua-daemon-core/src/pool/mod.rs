@@ -214,6 +214,9 @@ pub fn memory_floor_mb(total_mb: u64) -> u64 {
 /// What the pool asks of the machine.
 #[async_trait]
 pub trait PoolHost: Send + Sync {
+    /// Schedule rate-limited cache collection after the pool grows the cache.
+    fn cache_changed(&self, reason: &'static str);
+
     /// Waits until the member at `endpoints` answers as a ready Space with
     /// its pool `secret` (cua-spacesd up, the first command served, and
     /// with a `desktop` its desktop ready and a screenshot served), for at
@@ -690,6 +693,16 @@ pub fn shape_key(spec: &StartSpec, backend: BackendKind, spacesd: bool) -> Optio
         && !spec.pool_member
         // A fork source's RAM is a shared file; a member's is not.
         && !spec.forkable
+        // A member's runtime is fixed when it is prepared, with this
+        // machine's default for whether a container keeps its files: a
+        // Space that asks for the other way does not claim one.
+        && spec.keep_files.is_none_or(|keep| {
+            keep == cua_vmm::container::keep_files_from(
+                std::env::var(cua_vmm::container::snapshot::FILES_ENV)
+                    .ok()
+                    .as_deref(),
+            )
+        })
         && TOKEN_ENV.iter().any(|k| spec.env.contains_key(*k));
     let image = match &spec.image {
         cua_vmm::ImageSource::Oci { reference } => reference.as_str(),
@@ -1966,6 +1979,9 @@ impl WarmPool {
             spec.labels
                 .insert(cua_vmm::container::LABEL_POOL.into(), "true".into());
             let inst = rt.start(&spec).await.map_err(|e| e.to_string())?;
+            if from.is_none() {
+                self.inner.host.cache_changed("pool-start");
+            }
             if backend == BackendKind::Container {
                 self.inner
                     .host
@@ -2003,6 +2019,7 @@ impl WarmPool {
                 let saving = Instant::now();
                 match rt.save_prepared(&name, &tag).await {
                     Ok(Some(_)) => {
+                        self.inner.host.cache_changed("pool-save");
                         let entry = PreparedEntry {
                             tag: tag.clone(),
                             base: base.clone(),
@@ -2135,6 +2152,11 @@ impl WarmPool {
                     self.index_remove(tag);
                 }
                 let inst = inst?;
+                // Starting from the base may have pulled it, even when
+                // this shape never saves a prepared filesystem.
+                if saved.is_none() {
+                    self.inner.host.cache_changed("pool-start");
+                }
                 // A container member runs with its pool secret: it is ready
                 // once it serves a command and a screenshot. Other backends
                 // return from `start` with a member ready to claim (a microVM
@@ -2926,6 +2948,7 @@ mod tests {
     /// cua-spacesd of every member: a token per instance port, rotated by
     /// `Init` only when the caller presents the current one.
     struct FakeHost {
+        cache_changes: Mutex<Vec<&'static str>>,
         memory: Mutex<Memory>,
         rotations: Mutex<Vec<(String, String)>>,
         fail_rotate: AtomicBool,
@@ -2950,6 +2973,7 @@ mod tests {
                     total_mb: 96 * 1024,
                     available_mb: 80 * 1024,
                 }),
+                cache_changes: Mutex::default(),
                 rotations: Mutex::new(vec![]),
                 fail_rotate: AtomicBool::new(false),
                 ready: AtomicBool::new(true),
@@ -2967,6 +2991,10 @@ mod tests {
 
     #[async_trait]
     impl PoolHost for FakeHost {
+        fn cache_changed(&self, reason: &'static str) {
+            self.cache_changes.lock().unwrap().push(reason);
+        }
+
         async fn member_ready(
             &self,
             _: &Endpoints,
@@ -3123,6 +3151,26 @@ mod tests {
         let mut img = spec("a", "t");
         img.image = ImageSource::oci("ghcr.io/trycua/linux@sha256:fedcba9876543210");
         assert_ne!(k(&a), k(&img), "another digest is another shape");
+    }
+
+    /// A member is made with the machine's default for `files`; a Space that
+    /// asks for the other way must not claim one (it would be told it kept, or
+    /// discarded, its files and not be).
+    #[test]
+    fn a_space_asking_for_the_other_files_setting_does_not_pool() {
+        let k = |s: &StartSpec| shape_key(s, BackendKind::Container, true);
+        let default_keep = cua_vmm::container::keep_files_from(
+            std::env::var(cua_vmm::container::snapshot::FILES_ENV)
+                .ok()
+                .as_deref(),
+        );
+        let mut same = spec("a", "t");
+        same.keep_files = Some(default_keep);
+        let mut other = spec("a", "t");
+        other.keep_files = Some(!default_keep);
+        assert!(k(&spec("a", "t")).is_some(), "the default pools");
+        assert!(k(&same).is_some(), "asking for the default pools");
+        assert!(k(&other).is_none(), "the other way does not");
     }
 
     #[test]
@@ -4204,6 +4252,10 @@ mod tests {
             "{images:?}"
         );
         assert_eq!(f.rt.saved.lock().unwrap().len(), 1, "kept once");
+        assert_eq!(
+            *f.host.cache_changes.lock().unwrap(),
+            ["pool-start", "pool-start", "pool-save"]
+        );
         assert!(f.pool.records().iter().all(|r| r.prepared));
         // A daemon that stops keeps it for the next one.
         f.pool.retain_explicit(|src| src != WARM_SOURCE);

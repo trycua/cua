@@ -53,9 +53,7 @@ def action_coordinate_mapping(coordinate_space: Any) -> AffineCoefficients:
     return (m11, m12, m21, m22, tx, ty)
 
 
-def map_screenshot_point(
-    mapping: AffineCoefficients, x: float, y: float
-) -> tuple[float, float]:
+def map_screenshot_point(mapping: AffineCoefficients, x: float, y: float) -> tuple[float, float]:
     """Map one screenshot point, refusing a mapping that overflows it."""
     m11, m12, m21, m22, tx, ty = mapping
     action_x = m11 * x + m12 * y + tx

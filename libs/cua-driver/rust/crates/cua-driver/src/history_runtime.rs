@@ -307,13 +307,12 @@ fn validate_history_app_signature(
             "installed Cua Driver signing identifier does not match the selected namespace"
         );
     }
+    if !require_release_entitlements && requirement.contains("certificate root") {
+        return Ok(());
+    }
     if !requirement.contains("certificate leaf") {
         anyhow::bail!("installed Cua Driver signature is not certificate-backed");
     }
-    // A stable self-signed local-development certificate has a certificate-leaf
-    // designated requirement but no Apple TeamIdentifier. That leaf pins local
-    // history to the same signing identity across rebuilds. Production still
-    // requires the exact Apple team and device-protected Keychain entitlements.
     if !require_release_entitlements {
         return Ok(());
     }
@@ -426,45 +425,7 @@ pub fn register_host_tools(registry: &mut ToolRegistry) {
 }
 
 pub fn history_root() -> PathBuf {
-    if let Some(home) = std::env::var_os("CUA_DRIVER_RS_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home).join("computer-history");
-    }
-    default_history_root()
-}
-
-fn default_history_root() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        home.join("Library")
-            .join("Application Support")
-            .join(crate::bundle::state_namespace())
-            .join("computer-history")
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let root = std::env::var_os("XDG_STATE_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".local/state"))
-            })
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        root.join(crate::bundle::state_namespace())
-            .join("computer-history")
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let root = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("C:/Temp"));
-        root.join(crate::bundle::state_namespace())
-            .join("computer-history")
-    }
+    crate::bundle::app_paths().history_root
 }
 
 fn platform_name() -> &'static str {
@@ -508,15 +469,6 @@ fn platform_application_identity_provider() -> std::sync::Arc<dyn ApplicationIde
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_root_is_namespace_specific() {
-        let root = default_history_root();
-        assert!(root.ends_with(format!(
-            "{}/computer-history",
-            crate::bundle::state_namespace()
-        )));
-    }
 
     #[test]
     fn admission_preference_roundtrips_and_rejects_malformed_state() {
@@ -567,15 +519,17 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn local_history_accepts_certificate_identity_without_apple_team_identifier() {
-        validate_history_app_signature(
-            "Identifier=com.trycua.driver.local\nTeamIdentifier=not set",
-            "designated => identifier \"com.trycua.driver.local\" and certificate leaf = H\"d2badc24c61056ede3b61724c54c5a7d1649ce4d\"",
-            "",
-            "",
-            "com.trycua.driver.local",
-            false,
-        )
-        .unwrap();
+        for certificate in ["leaf", "root"] {
+            validate_history_app_signature(
+                "Identifier=com.trycua.driver.local\nTeamIdentifier=not set",
+                &format!("designated => identifier \"com.trycua.driver.local\" and certificate {certificate} = H\"d2badc24c61056ede3b61724c54c5a7d1649ce4d\""),
+                "",
+                "",
+                "com.trycua.driver.local",
+                false,
+            )
+            .unwrap();
+        }
     }
 
     #[test]
@@ -649,5 +603,37 @@ mod tests {
             true,
         )
         .is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_local_history_accepts_a_root_only_certificate_requirement() {
+        let requirement = |bundle: &str| {
+            format!("designated => anchor apple generic and identifier \"{bundle}\" and certificate root = H\"d2badc24c61056ede3b61724c54c5a7d1649ce4d\"")
+        };
+        let release_error = validate_history_app_signature(
+            &format!("Identifier=com.trycua.driver\nTeamIdentifier={RELEASE_TEAM_IDENTIFIER}"),
+            &requirement("com.trycua.driver"),
+            RELEASE_TEAM_IDENTIFIER,
+            &format!(
+                "<key>com.apple.application-identifier</key><string>{RELEASE_TEAM_IDENTIFIER}.com.trycua.driver</string><key>keychain-access-groups</key><array><string>{RELEASE_TEAM_IDENTIFIER}.com.trycua.driver</string></array>"
+            ),
+            "com.trycua.driver",
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            release_error.to_string(),
+            "installed Cua Driver signature is not certificate-backed"
+        );
+        validate_history_app_signature(
+            "Identifier=com.trycua.driver.local\nTeamIdentifier=not set",
+            &requirement("com.trycua.driver.local"),
+            "",
+            "",
+            "com.trycua.driver.local",
+            false,
+        )
+        .unwrap();
     }
 }

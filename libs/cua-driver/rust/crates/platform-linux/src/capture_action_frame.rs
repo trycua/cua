@@ -161,6 +161,7 @@ fn admit_with_live_dimensions(
 
 #[cfg(target_os = "linux")]
 fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeActionDimensions> {
+    use crate::routes::LinuxCapture as _;
     let dimensions = match target {
         CaptureTarget::Window { pid, window_id } => {
             let identity_matches = if crate::wayland::is_wayland() {
@@ -172,7 +173,7 @@ fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeAction
                 identity_matches,
                 "native window identity changed after capture"
             );
-            let png = crate::wayland::screenshot_dispatch_with_pid(*window_id, *pid)?;
+            let png = crate::routes::routes().capture_window(*window_id, Some(*pid))?;
             crate::capture::png_dimensions_pub(&png)?
         }
         CaptureTarget::PrimaryDesktop => {
@@ -274,6 +275,13 @@ pub fn admit_desktop_click(
 pub fn retire_runtime(service: &CaptureService) {
     service.retire_runtime();
 }
+
+/// What the agent and `cua-driver doctor` are told when a desktop capture
+/// holds the X11 windows only, after "this frame has" or "each frame has".
+pub(crate) const X11_WINDOWS_ONLY_NOTE: &str = "X11 windows only: the X \
+     server cannot read its root window (rootless Xwayland) and no compositor capture \
+     route answered, so native Wayland windows are missing from it and X11 windows \
+     under them show through";
 
 #[cfg(test)]
 mod tests {
@@ -445,6 +453,29 @@ mod tests {
         assert_eq!(
             admit_desktop(&service, &call_args, &id, (800.0, 500.0), logical).unwrap(),
             (800.0, 500.0)
+        );
+    }
+
+    #[test]
+    fn multi_output_desktop_uses_the_full_bounding_box() {
+        let native = (1920, 1080);
+        let logical = select_desktop_action_dimensions(native, Some((3840, 1080))).unwrap();
+        assert_eq!(logical, (3840, 1080));
+
+        let service = CaptureService::default();
+        let call_args = args("multi-output");
+        let id = publish_desktop(
+            &service,
+            &call_args,
+            &png(logical.0, logical.1, 0x51),
+            logical,
+            logical,
+        )
+        .unwrap();
+        // A point on the second output maps to the same frame coordinate.
+        assert_eq!(
+            admit_desktop(&service, &call_args, &id, (2000.0, 500.0), logical).unwrap(),
+            (2000.0, 500.0)
         );
     }
 

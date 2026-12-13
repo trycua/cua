@@ -4,6 +4,8 @@
 //! Application-state snapshots used by trajectory recording on Linux.
 
 #[cfg(target_os = "linux")]
+use crate::routes::LinuxCapture as _;
+#[cfg(target_os = "linux")]
 use cua_driver_core::video::{VideoBackend, VideoBackendFactory};
 
 #[cfg(target_os = "linux")]
@@ -70,8 +72,8 @@ fn app_state_json_for_blocking(
     };
     let timeout = std::time::Duration::from_millis(budget.timeout_ms);
     let result = if crate::wayland::is_inject_mode() {
-        // Evidence capture runs inside the daemon call. One attempt only, so
-        // an unresponsive renderer cannot block input past the budget.
+        // One attempt per call: the shared recorder retries an empty walk with
+        // bounded backoff and a longer budget (see `capture_state_with_retry`).
         crate::atspi::walk_tree_for_recording(pid, window_id, timeout)
     } else {
         crate::atspi::walk_tree_bounded_within(pid, window_id, None, None, None, timeout)
@@ -125,17 +127,17 @@ pub fn screenshot_for_recording(
         // Wayland surface ids are connection-scoped, so a later recording hook
         // cannot safely re-attest the action call's per-window crop. Preserve
         // ownership by recording the compositor's complete rendered output.
-        return capture(crate::wayland::screenshot_display_dispatch().ok());
+        return capture(crate::capture::screenshot_display_bytes().ok());
     }
     if let Some(window_id) = window_id {
-        capture(crate::wayland::screenshot_dispatch(window_id).ok())
+        capture(crate::routes::routes().capture_window(window_id, None).ok())
     } else if target_pid.is_some() {
         let windows = crate::wayland::list_windows_dispatch(target_pid);
-        capture(
-            windows
-                .first()
-                .and_then(|window| crate::wayland::screenshot_dispatch(window.xid).ok()),
-        )
+        capture(windows.first().and_then(|window| {
+            crate::routes::routes()
+                .capture_window(window.xid, None)
+                .ok()
+        }))
     } else {
         capture(crate::capture::screenshot_display_bytes().ok())
     }

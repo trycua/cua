@@ -33,16 +33,38 @@
 //! macOS 26.6 a daemon can find no entry for the bundle after that grant
 //! (#6831), so the approvals file alone would block every capture the user
 //! just allowed.
+//!
+//! Opening the approvals file can block indefinitely when the host's capture
+//! state is wedged (#7596). The read runs on one worker thread with a time
+//! bound, so a capture reports the file as unreadable and skips instead of
+//! hanging the tool call, and later calls share that one stuck read rather
+//! than each leaving another blocked thread behind.
+//!
+//! `replayd` writes the approvals file under the user's account home
+//! directory, the one in the account record, whatever `HOME` the driver runs
+//! with. A driver started as a daemon with `HOME` pointed at a private state
+//! directory would otherwise look for the file in that directory, never find
+//! it, and block every capture the user already allowed. So the file is
+//! looked up under the account home from `getpwuid_r` (the same lookup
+//! `launch_app` uses for the environment it gives apps), and under `HOME` only
+//! when the account record is unavailable. The `permissions grant` record is
+//! different: it is the driver's own state, written and read by the driver
+//! under its `HOME`, so it stays there.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::permission_observation::DirectCaptureEvidenceStore;
 
 /// Machine-readable code carried in the capture error.
 pub const CONSENT_REQUIRED_CODE: &str = "direct_capture_consent_required";
+
+/// Code carried in the capture error when the approvals file did not open in
+/// time, so the consent state is not known.
+pub const CONSENT_UNREADABLE_CODE: &str = "direct_capture_consent_unreadable";
 
 /// Set to `1` to capture anyway and let macOS show its alert (for unattended
 /// machines where nobody is at the screen).
@@ -54,11 +76,18 @@ const APPROVALS_RELATIVE_PATH: &str =
 /// How long a "no consent yet" answer is reused before the file is read again.
 const NEGATIVE_RECHECK: Duration = Duration::from_secs(2);
 
+/// How long a capture waits for the approvals file to be read. A healthy read
+/// takes milliseconds; a wedged host can block `open()` forever (#7596).
+const APPROVALS_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The one reader of the approvals file, shared by every capture.
+static APPROVALS_READER: BoundedFileReader = BoundedFileReader::new();
+
 /// Error when an implicit capture would raise the consent alert, `None` when
 /// the capture may run.
 pub fn capture_blocked_reason() -> Option<String> {
     static RECORDED: AtomicBool = AtomicBool::new(false);
-    static LAST_MISS: Mutex<Option<Instant>> = Mutex::new(None);
+    static LAST_MISS: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
     if RECORDED.load(Ordering::Relaxed) {
         return None;
@@ -76,31 +105,84 @@ pub fn capture_blocked_reason() -> Option<String> {
         return None;
     }
     if let Ok(last) = LAST_MISS.lock() {
-        if last.is_some_and(|at| at.elapsed() < NEGATIVE_RECHECK) {
-            return Some(blocked_message(&bundle));
+        if let Some((at, message)) = last.as_ref() {
+            if at.elapsed() < NEGATIVE_RECHECK {
+                return Some(message.clone());
+            }
         }
     }
-    let home = std::env::var_os("HOME")?;
-    let home = Path::new(&home);
+    let approvals = approvals_path()?;
     let bundle_id = crate::tools::main_bundle_identifier();
     let evidence = crate::tools::driver_daemon_direct_capture_evidence_store();
-    match consent_state(
-        &home.join(APPROVALS_RELATIVE_PATH),
-        &bundle,
-        bundle_id.as_deref(),
-        evidence.as_ref(),
-    ) {
+    let message = match consent_state(&approvals, &bundle, bundle_id.as_deref(), evidence.as_ref())
+    {
         ConsentState::Recorded | ConsentState::Unknown => {
             RECORDED.store(true, Ordering::Relaxed);
-            None
+            return None;
         }
-        ConsentState::Missing => {
-            if let Ok(mut last) = LAST_MISS.lock() {
-                *last = Some(Instant::now());
-            }
-            Some(blocked_message(&bundle))
-        }
+        ConsentState::Missing => blocked_message(&bundle),
+        // Not latched: the next capture after the recheck window reads again,
+        // sharing the read still in flight if the file has not opened yet.
+        ConsentState::TimedOut => unreadable_message(),
+    };
+    if let Ok(mut last) = LAST_MISS.lock() {
+        *last = Some((Instant::now(), message.clone()));
     }
+    Some(message)
+}
+
+/// Whether a capture is known not to raise the consent alert: this macOS is
+/// older than 15, which has no such alert, or it recorded this app bundle's
+/// approval. Unlike [`capture_blocked_reason`], an answer it cannot work out
+/// (an unknown macOS version, a bare binary, an unreadable approvals file,
+/// the alert override) is no, for optional captures the user never asked for.
+pub fn direct_capture_consented() -> bool {
+    static CONSENTED: AtomicBool = AtomicBool::new(false);
+
+    if CONSENTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let before_alert = crate::tools::macos_product_version()
+        .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
+        .is_some_and(|major| major < 15);
+    let consented = before_alert
+        || own_app_bundle().is_some_and(|bundle| {
+            approvals_path().is_some_and(|approvals| {
+                consent_state(
+                    &approvals,
+                    &bundle,
+                    crate::tools::main_bundle_identifier().as_deref(),
+                    crate::tools::driver_daemon_direct_capture_evidence_store().as_ref(),
+                ) == ConsentState::Recorded
+            })
+        });
+    if consented {
+        CONSENTED.store(true, Ordering::Relaxed);
+    }
+    consented
+}
+
+/// Where `replayd` keeps its approvals for this user, or `None` when neither
+/// the account record nor `HOME` names a home directory.
+fn approvals_path() -> Option<PathBuf> {
+    static ACCOUNT_HOME: OnceLock<Option<String>> = OnceLock::new();
+    let account_home = ACCOUNT_HOME.get_or_init(|| {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        crate::apps::launch_env::user_account(uid).map(|account| account.home)
+    });
+    let home = resolve_account_home(account_home.as_deref(), std::env::var_os("HOME"))?;
+    Some(home.join(APPROVALS_RELATIVE_PATH))
+}
+
+/// The user's home directory as `replayd` sees it: the account record's home
+/// (`account_home`, from `getpwuid_r`), or the process's `HOME` (`env_home`)
+/// only when there is no usable account record.
+fn resolve_account_home(account_home: Option<&str>, env_home: Option<OsString>) -> Option<PathBuf> {
+    if let Some(home) = account_home.filter(|home| home.starts_with('/')) {
+        return Some(PathBuf::from(home));
+    }
+    env_home.filter(|home| !home.is_empty()).map(PathBuf::from)
 }
 
 fn blocked_message(bundle: &Path) -> String {
@@ -118,6 +200,17 @@ fn blocked_message(bundle: &Path) -> String {
     )
 }
 
+fn unreadable_message() -> String {
+    format!(
+        "{CONSENT_UNREADABLE_CODE}: screen capture skipped. macOS's screen-capture approvals \
+         file ({APPROVALS_RELATIVE_PATH}) could not be read within {} ms, so whether this capture \
+         would show the direct-capture consent alert is unknown; the host's screen capture \
+         state may be stuck. The accessibility tree is unaffected. Retry the capture later, \
+         or set {ALLOW_ALERT_ENV}=1 on the daemon to capture without this check.",
+        APPROVALS_READ_TIMEOUT.as_millis()
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConsentState {
     Recorded,
@@ -125,6 +218,108 @@ enum ConsentState {
     /// The file exists but could not be read or parsed: do not block on a
     /// format this code does not understand.
     Unknown,
+    /// The file was not read in time (#7596), or the read could not be
+    /// started: not latched, so a later capture tries again.
+    TimedOut,
+}
+
+/// Outcome of one bounded read of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoundedRead {
+    Bytes(Vec<u8>),
+    NotFound,
+    Failed,
+    TimedOut,
+}
+
+/// One in-flight read, shared by every caller that asks while it runs.
+struct PendingRead {
+    path: PathBuf,
+    result: Mutex<Option<BoundedRead>>,
+    done: Condvar,
+}
+
+/// Reads a file on a worker thread and waits for it only up to a timeout.
+///
+/// At most one read runs at a time: a caller that arrives while a read is in
+/// flight waits on that read instead of starting another, so a file whose
+/// `open()` never returns costs one blocked thread, not one per call.
+struct BoundedFileReader {
+    pending: Mutex<Option<Arc<PendingRead>>>,
+}
+
+impl BoundedFileReader {
+    const fn new() -> Self {
+        Self {
+            pending: Mutex::new(None),
+        }
+    }
+
+    /// A read that could not be started or waited on reports `TimedOut`,
+    /// not `Failed`: neither says anything about the file, so the caller must
+    /// not treat it as an unparseable approvals file and latch capture on.
+    fn read(&'static self, path: &Path, timeout: Duration) -> BoundedRead {
+        let Some(pending) = self.join_or_start(path) else {
+            return BoundedRead::TimedOut;
+        };
+        let Ok(result) = pending.result.lock() else {
+            return BoundedRead::TimedOut;
+        };
+        let outcome = match pending
+            .done
+            .wait_timeout_while(result, timeout, |result| result.is_none())
+        {
+            Ok((result, _)) => result.clone().unwrap_or(BoundedRead::TimedOut),
+            Err(_) => BoundedRead::TimedOut,
+        };
+        outcome
+    }
+
+    /// The read in flight for `path`, or a new one started on a worker thread.
+    fn join_or_start(&'static self, path: &Path) -> Option<Arc<PendingRead>> {
+        let mut slot = self.pending.lock().ok()?;
+        if let Some(pending) = slot.as_ref().filter(|pending| pending.path == path) {
+            return Some(Arc::clone(pending));
+        }
+        let pending = Arc::new(PendingRead {
+            path: path.to_path_buf(),
+            result: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        let worker = Arc::clone(&pending);
+        std::thread::Builder::new()
+            .name("cua-capture-approvals-read".into())
+            .spawn(move || {
+                let result = match std::fs::read(&worker.path) {
+                    Ok(bytes) => BoundedRead::Bytes(bytes),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        BoundedRead::NotFound
+                    }
+                    Err(_) => BoundedRead::Failed,
+                };
+                // Publish and free the slot together, under the slot lock: a
+                // caller sees either this read in flight or no read at all,
+                // never a finished one it would reuse as a stale answer.
+                {
+                    let slot = self.pending.lock();
+                    if let Ok(mut done) = worker.result.lock() {
+                        *done = Some(result);
+                    }
+                    if let Ok(mut slot) = slot {
+                        if slot
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &worker))
+                        {
+                            *slot = None;
+                        }
+                    }
+                }
+                worker.done.notify_all();
+            })
+            .ok()?;
+        *slot = Some(Arc::clone(&pending));
+        Some(pending)
+    }
 }
 
 fn consent_state(
@@ -136,10 +331,11 @@ fn consent_state(
     if evidence.is_some_and(DirectCaptureEvidenceStore::records_consent_alert) {
         return ConsentState::Recorded;
     }
-    let bytes = match std::fs::read(approvals) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ConsentState::Missing,
-        Err(_) => return ConsentState::Unknown,
+    let bytes = match APPROVALS_READER.read(approvals, APPROVALS_READ_TIMEOUT) {
+        BoundedRead::Bytes(bytes) => bytes,
+        BoundedRead::NotFound => return ConsentState::Missing,
+        BoundedRead::Failed => return ConsentState::Unknown,
+        BoundedRead::TimedOut => return ConsentState::TimedOut,
     };
     match approval_keys(&bytes) {
         Some(keys) if keys.iter().any(|key| key_names_app(key, bundle, bundle_id)) => {
@@ -347,6 +543,158 @@ mod tests {
             ConsentState::Unknown
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blocked_approvals_open_times_out_and_shares_one_read() {
+        static READER: BoundedFileReader = BoundedFileReader::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Opening a FIFO for reading blocks until a writer opens it: the same
+        // never-returning `open()` a wedged replayd leaves behind (#7596).
+        let fifo = dir.path().join("ScreenCaptureApprovals.plist");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        assert_eq!(READER.read(&fifo, timeout), BoundedRead::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let first = READER
+            .pending
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the blocked read stays in flight");
+
+        // A second caller waits on the same read rather than starting another.
+        assert_eq!(READER.read(&fifo, timeout), BoundedRead::TimedOut);
+        let second = READER.pending.lock().unwrap().clone().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Once the file opens, the worker publishes its result and frees the
+        // slot together.
+        std::fs::write(&fifo, b"late").expect("unblock the reader");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while READER.pending.lock().unwrap().is_some() {
+            assert!(Instant::now() < deadline, "the worker never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *first.result.lock().unwrap(),
+            Some(BoundedRead::Bytes(b"late".to_vec()))
+        );
+
+        let plain = dir.path().join("plain.plist");
+        assert_eq!(READER.read(&plain, timeout), BoundedRead::NotFound);
+        std::fs::write(&plain, b"ok").unwrap();
+        assert_eq!(
+            READER.read(&plain, timeout),
+            BoundedRead::Bytes(b"ok".to_vec())
+        );
+    }
+
+    #[test]
+    fn account_home_wins_over_a_private_home() {
+        assert_eq!(
+            resolve_account_home(
+                Some("/Users/alice"),
+                Some(OsString::from("/tmp/driver-state"))
+            ),
+            Some(PathBuf::from("/Users/alice"))
+        );
+    }
+
+    #[test]
+    fn home_is_used_only_without_a_usable_account_record() {
+        let env_home = || Some(OsString::from("/tmp/driver-state"));
+        assert_eq!(
+            resolve_account_home(None, env_home()),
+            Some(PathBuf::from("/tmp/driver-state"))
+        );
+        // A record whose home is not an absolute path is not usable.
+        assert_eq!(
+            resolve_account_home(Some(""), env_home()),
+            Some(PathBuf::from("/tmp/driver-state"))
+        );
+        assert_eq!(
+            resolve_account_home(Some("relative/home"), env_home()),
+            Some(PathBuf::from("/tmp/driver-state"))
+        );
+        assert_eq!(resolve_account_home(None, Some(OsString::new())), None);
+        assert_eq!(resolve_account_home(None, None), None);
+    }
+
+    #[test]
+    fn approvals_path_uses_the_current_account_home() {
+        let uid = unsafe { libc::geteuid() };
+        let account = crate::apps::launch_env::user_account(uid)
+            .expect("the test user has an account record");
+        assert_eq!(
+            approvals_path(),
+            Some(Path::new(&account.home).join(APPROVALS_RELATIVE_PATH))
+        );
+    }
+
+    /// A daemon whose `HOME` is a private state directory still finds the
+    /// approval `replayd` wrote under the account home, and does not take a
+    /// stray file under the private `HOME` as consent.
+    #[test]
+    fn daemon_with_private_home_reads_approvals_from_the_account_home() {
+        let account_home = tempfile::tempdir().expect("tempdir");
+        let private_home = tempfile::tempdir().expect("tempdir");
+        let bundle = Path::new("/Applications/CuaDriver.app");
+        let id = Some("com.trycua.driver");
+        let approvals_in = |home: &Path| {
+            let file = home.join(APPROVALS_RELATIVE_PATH);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            file
+        };
+        let resolved = |account: &Path| {
+            resolve_account_home(
+                account.to_str(),
+                Some(private_home.path().as_os_str().to_owned()),
+            )
+            .unwrap()
+            .join(APPROVALS_RELATIVE_PATH)
+        };
+
+        // The approval lives under the account home only.
+        write_plist(
+            &approvals_in(account_home.path()),
+            &["file:///Applications/CuaDriver.app/"],
+        );
+        let path = resolved(account_home.path());
+        assert!(path.starts_with(account_home.path()));
+        assert_eq!(
+            consent_state(&path, bundle, id, None),
+            ConsentState::Recorded
+        );
+        write_plist(&approvals_in(account_home.path()), &["com.trycua.driver"]);
+        assert_eq!(
+            consent_state(&path, bundle, id, None),
+            ConsentState::Recorded
+        );
+
+        // No approval for this app in the account home: still Missing, even
+        // though the private HOME holds a file naming the app.
+        write_plist(
+            &approvals_in(account_home.path()),
+            &["file:///Applications/Other.app/"],
+        );
+        write_plist(
+            &approvals_in(private_home.path()),
+            &["file:///Applications/CuaDriver.app/", "com.trycua.driver"],
+        );
+        assert_eq!(
+            consent_state(&path, bundle, id, None),
+            ConsentState::Missing
+        );
+        std::fs::remove_file(account_home.path().join(APPROVALS_RELATIVE_PATH)).unwrap();
+        assert_eq!(
+            consent_state(&path, bundle, id, None),
+            ConsentState::Missing
+        );
     }
 
     #[test]

@@ -5,8 +5,8 @@
 //!
 //! Shown by the startup gate when the bundled app is missing a permission.
 //! It follows the guide window in Cua Spaces (a step, a reason, a button to
-//! the right System Settings pane, and an app tile to drag into the list),
-//! drawn natively with AppKit through raw `objc2::msg_send!`, like
+//! the right System Settings pane, the + route with the app's path, and,
+//! before macOS 27, an app tile to drag into the list), drawn natively with AppKit through raw `objc2::msg_send!`, like
 //! `cursor/overlay.rs`.
 //!
 //! ```text
@@ -20,7 +20,9 @@
 //! │ ◌ Waiting for the switch to turn on…            │
 //! │ [ Open System Settings ]                        │
 //! │                                                 │
-//! │ If Cua Driver isn't in the list, drag this in:  │
+//! │ If Cua Driver isn't in the list, click + under  │
+//! │ it and choose /Applications/CuaDriver.app. Or   │
+//! │ drag this into it:                              │
 //! │ ┌─────────────────────────────────────────────┐ │
 //! │ │ [icon]  Cua Driver                    ✋ Drag │ │
 //! │ └─────────────────────────────────────────────┘ │
@@ -28,11 +30,39 @@
 //! └─────────────────────────────────────────────────┘
 //! ```
 //!
+//! From macOS 27 the lists refuse a drop, so "Or drag this into it" and the
+//! tile show only before 27.
+//!
 //! A 1 Hz timer reads a fresh status (from a short-lived helper process,
-//! see `gate::fresh_status`) and feeds it to [`GuideMachine`], which moves
+//! see `gate::fresh_status`) when [`PollSchedule`] says a check is due, and
+//! feeds it to [`GuideMachine`], which moves
 //! to the next step by itself, asks macOS for Screen Recording only once
 //! Accessibility is on, and opens the next pane. When both are on it shows
 //! "All set. Cua Driver can now use this Mac." and closes itself.
+//!
+//! ## Docking under System Settings
+//!
+//! While System Settings has a window, the guide shrinks to what the person
+//! needs there and docks under that window's pane, moving with it, as the
+//! Cua Spaces guide does:
+//!
+//! ```text
+//! ┌─ System Settings ──┬──────────────────────────────┐
+//! │ (sidebar)          │ Accessibility                │
+//! │                    │  Cua Driver            [ ◯ ] │
+//! └────────────────────┴──────────────────────────────┘
+//!                      ┌─ Set up Cua Driver ──────────┐
+//!                      │ Let Cua Driver use your …    │
+//!                      │ In System Settings, turn on …│
+//!                      │ If Cua Driver isn't in the … │
+//!                      │ [icon]  Cua Driver   ✋ Drag  │
+//!                      └──────────────────────────────┘
+//! ```
+//!
+//! A 30 Hz timer reads System Settings' frame from the window server
+//! (`settings_window`; no permission needed) and places the guide with the
+//! geometry in `dock`. When System Settings has had no window for a moment,
+//! or the guide finishes, the full window comes back where it was.
 //!
 //! ## Threading
 //!
@@ -47,8 +77,12 @@ use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{class, msg_send};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
+use crate::permissions::dock;
 use crate::permissions::gate::MissingPermission;
-use crate::permissions::guide::{self, GuideEffect, GuideMachine, GuideStep};
+use crate::permissions::guide::{
+    self, GuideEffect, GuideMachine, GuideStep, PollCadence, PollSchedule,
+};
+use crate::permissions::settings_window;
 use crate::permissions::status::PermissionsStatus;
 
 // ── Public API ──────────────────────────────────────────────────────────
@@ -235,8 +269,9 @@ fn running_inside_app_bundle() -> bool {
 // ── Layout ──────────────────────────────────────────────────────────────
 //
 // Measured from the top of the content view (AppKit's origin is
-// bottom-left, so `top()` converts). The step rows stack in `ROWS` order and
-// grow to fit their words, and the window grows to hold them.
+// bottom-left, so `rect()` converts). The step rows stack in `ROWS` order and
+// grow to fit their words, and the window grows to hold them. The docked
+// view does the same with `DOCK_ROWS`.
 
 const WIN_W: f64 = 480.0;
 const WIN_H: f64 = 420.0;
@@ -244,12 +279,14 @@ const PAD: f64 = 24.0;
 const CONTENT_W: f64 = WIN_W - 2.0 * PAD;
 const TILE_H: f64 = 60.0;
 const ICON: f64 = 36.0;
-/// Ticks (1 s each) the finished state stays up before the window closes.
+/// Time between the window's timer ticks.
+const TICK: std::time::Duration = std::time::Duration::from_secs(1);
+/// Ticks the finished state stays up before the window closes.
 const DONE_TICKS: u32 = 2;
 
 /// The step view's rows, top to bottom: the gap above each and the least
 /// height it takes. Counter, title, why, how, waiting line, Open System
-/// Settings, drag hint, tile, note.
+/// Settings, add hint, drag tile, note.
 const ROWS: [(f64, f64); 9] = [
     (20.0, 16.0),
     (4.0, 26.0),
@@ -264,28 +301,76 @@ const ROWS: [(f64, f64); 9] = [
 /// Below the last row: a gap, then Not Now 16 pt above the bottom edge.
 const BELOW_ROWS: f64 = 20.0 + 32.0 + 16.0;
 
+/// The drag tile's place in `ROWS`.
+const TILE_ROW: usize = 7;
+
+/// The docked view's rows, as `ROWS`: title, what to do, add hint, drag
+/// tile.
+const DOCK_ROWS: [(f64, f64); 4] = [(14.0, 18.0), (4.0, 16.0), (4.0, 16.0), (8.0, TILE_H)];
+/// Below the docked view's last row.
+const DOCK_BELOW: f64 = 14.0;
+/// The drag tile's place in `DOCK_ROWS`.
+const DOCK_TILE_ROW: usize = 3;
+/// How often the docked guide re-reads where System Settings is, so it
+/// moves with the window.
+const FOLLOW_INTERVAL: f64 = 1.0 / 30.0;
+/// Follow ticks System Settings may be missing (opening, swapping panes)
+/// before the guide goes back to its full layout.
+const UNDOCK_AFTER_MISSES: u32 = 12;
+
 /// Each row's top and height for the heights its contents need, and the
-/// window height that holds them.
-fn stack(needed: [f64; 9]) -> ([(f64, f64); 9], f64) {
+/// window height that holds them. Without the drag tile its row takes no
+/// room.
+fn stack(needed: [f64; 9], tile: bool) -> ([(f64, f64); 9], f64) {
+    stack_rows(ROWS, needed, (!tile).then_some(TILE_ROW), BELOW_ROWS)
+}
+
+/// [`stack`] for the docked view.
+fn dock_stack(needed: [f64; 4], tile: bool) -> ([(f64, f64); 4], f64) {
+    stack_rows(
+        DOCK_ROWS,
+        needed,
+        (!tile).then_some(DOCK_TILE_ROW),
+        DOCK_BELOW,
+    )
+}
+
+/// Stack `table`'s rows, `skip` taking no room, with `below` under the
+/// last one.
+fn stack_rows<const N: usize>(
+    table: [(f64, f64); N],
+    needed: [f64; N],
+    skip: Option<usize>,
+    below: f64,
+) -> ([(f64, f64); N], f64) {
     let mut y = 0.0;
-    let mut rows = [(0.0, 0.0); 9];
-    for (row, ((gap, least), need)) in rows.iter_mut().zip(ROWS.into_iter().zip(needed)) {
+    let mut rows = [(0.0, 0.0); N];
+    for (i, (row, ((gap, least), need))) in rows
+        .iter_mut()
+        .zip(table.into_iter().zip(needed))
+        .enumerate()
+    {
+        if Some(i) == skip {
+            *row = (y, 0.0);
+            continue;
+        }
         y += gap;
         *row = (y, least.max(need.ceil()));
         y += row.1;
     }
-    (rows, y + BELOW_ROWS)
-}
-
-fn top(y_from_top: f64, height: f64) -> f64 {
-    WIN_H - y_from_top - height
+    (rows, y + below)
 }
 
 fn rect(x: f64, y_from_top: f64, w: f64, h: f64) -> NSRect {
+    rect_in(WIN_H, x, y_from_top, w, h)
+}
+
+/// [`rect`] in a view `view_h` tall (the docked layout).
+fn rect_in(view_h: f64, x: f64, y_from_top: f64, w: f64, h: f64) -> NSRect {
     NSRect {
         origin: NSPoint {
             x,
-            y: top(y_from_top, h),
+            y: view_h - y_from_top - h,
         },
         size: NSSize {
             width: w,
@@ -302,6 +387,7 @@ struct Views {
     window: usize,
     step_view: usize,
     done_view: usize,
+    docked_view: usize,
     counter: usize,
     title: usize,
     why: usize,
@@ -310,16 +396,35 @@ struct Views {
     spinner: usize,
     /// The step rows in `ROWS` order.
     rows: [usize; 9],
+    /// Whether the drag tile shows (`guide::lists_accept_drops`).
+    tile: bool,
     /// Content height, the most either step needs.
     win_h: f64,
+    dock_title: usize,
+    dock_how: usize,
+    /// The docked rows in `DOCK_ROWS` order.
+    dock_rows: [usize; 4],
+    /// Docked content height, the most either step needs.
+    dock_h: f64,
 }
 
 struct Session {
     machine: GuideMachine,
+    schedule: PollSchedule,
     hooks: PanelHooks,
     views: Views,
     app: String,
     done_ticks: u32,
+    dock: DockState,
+}
+
+/// Whether the guide is docked under System Settings, and where the full
+/// window goes back to when it undocks.
+#[derive(Default)]
+struct DockState {
+    docked: bool,
+    misses: u32,
+    home: Option<NSRect>,
 }
 
 thread_local! {
@@ -422,8 +527,14 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let _: () = msg_send![open_btn, setKeyEquivalent: ns_string("\r")];
     let _: () = msg_send![step_view, addSubview: open_btn];
 
+    let bundle = app_bundle_path();
+    let drops = guide::lists_accept_drops(
+        crate::tools::health_report::sw_vers_product_version()
+            .as_deref()
+            .and_then(guide::macos_major),
+    );
     let hint = label(
-        &guide::for_app(guide::DRAG_HINT, &app_name),
+        &guide::add_hint(&app_name, bundle.as_deref(), drops),
         12.0,
         false,
         rect(PAD, 228.0, CONTENT_W, 18.0),
@@ -431,9 +542,9 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     set_secondary(hint);
     let _: () = msg_send![step_view, addSubview: hint];
 
-    let bundle = app_bundle_path();
     TILE_BUNDLE.with(|cell| *cell.borrow_mut() = bundle.clone());
     let tile = drag_tile(CONTENT_W, bundle.as_deref(), &app_name);
+    let _: () = msg_send![tile, setHidden: !drops];
     let _: () = msg_send![step_view, addSubview: tile];
 
     let note = label("", 11.0, false, rect(PAD, 320.0, CONTENT_W, 32.0));
@@ -492,10 +603,31 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let _: () = msg_send![done_view, addSubview: done_why];
     let _: () = msg_send![content, addSubview: done_view];
 
+    // ---- Docked view: under System Settings, only what to do there ----
+    let docked_view = new_view(rect(0.0, 0.0, WIN_W, WIN_H));
+    let _: () = msg_send![docked_view, setHidden: true];
+    let dock_title = label("", 13.0, true, rect(PAD, 0.0, CONTENT_W, 18.0));
+    let _: () = msg_send![docked_view, addSubview: dock_title];
+    let dock_how = label("", 12.0, false, rect(PAD, 0.0, CONTENT_W, 16.0));
+    let _: () = msg_send![docked_view, addSubview: dock_how];
+    let dock_hint = label(
+        &guide::add_hint(&app_name, bundle.as_deref(), drops),
+        12.0,
+        false,
+        rect(PAD, 0.0, CONTENT_W, 16.0),
+    );
+    set_secondary(dock_hint);
+    let _: () = msg_send![docked_view, addSubview: dock_hint];
+    let dock_tile = drag_tile(CONTENT_W, bundle.as_deref(), &app_name);
+    let _: () = msg_send![dock_tile, setHidden: !drops];
+    let _: () = msg_send![docked_view, addSubview: dock_tile];
+    let _: () = msg_send![content, addSubview: docked_view];
+
     let mut views = Views {
         window: window as usize,
         step_view: step_view as usize,
         done_view: done_view as usize,
+        docked_view: docked_view as usize,
         counter: counter as usize,
         title: title as usize,
         why: why as usize,
@@ -506,48 +638,64 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
             counter, title, why, how, waiting, open_btn, hint, tile, note,
         ]
         .map(|v| v as usize),
+        tile: drops,
         win_h: WIN_H,
+        dock_title: dock_title as usize,
+        dock_how: dock_how as usize,
+        dock_rows: [dock_title, dock_how, dock_hint, dock_tile].map(|v| v as usize),
+        dock_h: 0.0,
     };
     // Tall enough for either step, so the window keeps its size between them.
-    views.win_h = [GuideStep::Accessibility, GuideStep::ScreenRecording]
-        .into_iter()
-        .map(|step| {
-            set_words(&views, step, &app_name);
-            stack(views.rows.map(|v| needed_height(ptr(v)))).1
-        })
-        .fold(WIN_H, f64::max);
+    for step in [GuideStep::Accessibility, GuideStep::ScreenRecording] {
+        set_words(&views, step, &app_name);
+        views.win_h = views
+            .win_h
+            .max(stack(views.rows.map(|v| needed_height(ptr(v))), views.tile).1);
+        views.dock_h = views
+            .dock_h
+            .max(dock_stack(views.dock_rows.map(|v| needed_height(ptr(v))), views.tile).1);
+    }
     // Not Now and the finished view keep their place from the bottom.
     for view in [step_view, done_view] {
         // NSViewWidthSizable | NSViewHeightSizable.
         let _: () = msg_send![view, setAutoresizingMask: 2u64 | 16u64];
     }
+    let _: () =
+        msg_send![docked_view, setFrame: rect_in(views.dock_h, 0.0, 0.0, WIN_W, views.dock_h)];
     let _: () = msg_send![window, setContentSize: NSSize { width: WIN_W, height: views.win_h }];
-    render(&views, machine.step(), &app_name);
+    render(&views, machine.step(), &app_name, false);
     OUTCOME.with(|cell| *cell.borrow_mut() = None);
     let views_h = views.win_h;
     SESSION.with(|cell| {
         *cell.borrow_mut() = Some(Session {
             machine,
+            schedule: PollSchedule::new(PollCadence::INTERACTIVE, std::time::Instant::now()),
             hooks,
             views,
             app: app_name,
             done_ticks: 0,
+            dock: DockState::default(),
         })
     });
 
+    // Top left of the screen while System Settings is closed; `follow`
+    // docks the guide under System Settings once it is open.
     let visible: NSRect = msg_send![main_screen, visibleFrame];
     let _: () = msg_send![window, setFrameOrigin: guide_origin(visible, views_h)];
     let _: () = msg_send![window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
     let _: () = msg_send![window, orderFrontRegardless];
     let _: () = msg_send![app, activateIgnoringOtherApps: true];
 
-    let timer = schedule_tick(target);
+    let timer = schedule_timer(target, TICK.as_secs_f64(), objc2::sel!(pollTick:));
+    let follow_timer = schedule_timer(target, FOLLOW_INTERVAL, objc2::sel!(followTick:));
     // Run one tick now so a pending request goes out without a 1 s delay.
     tick();
+    follow();
     if OUTCOME.with(|cell| cell.borrow().is_none()) {
         let _: i64 = msg_send![app, runModalForWindow: window];
     }
     let _: () = msg_send![timer, invalidate];
+    let _: () = msg_send![follow_timer, invalidate];
     let _: () = msg_send![window, setDelegate: std::ptr::null::<AnyObject>()];
 
     let outcome = OUTCOME
@@ -569,15 +717,13 @@ fn guide_origin(visible: NSRect, win_h: f64) -> NSPoint {
 }
 
 /// Draw `step`: the step's words, or the finished view.
-unsafe fn render(views: &Views, step: GuideStep, app: &str) {
-    let done = step == GuideStep::Done;
-    let _: () = msg_send![ptr(views.step_view), setHidden: done];
-    let _: () = msg_send![ptr(views.done_view), setHidden: !done];
-    if done {
+unsafe fn render(views: &Views, step: GuideStep, app: &str, docked: bool) {
+    show_layout(views, step, docked);
+    if step == GuideStep::Done {
         return;
     }
     set_words(views, step, app);
-    let (rows, _) = stack(views.rows.map(|v| needed_height(ptr(v))));
+    let (rows, _) = stack(views.rows.map(|v| needed_height(ptr(v))), views.tile);
     for (&view, (y, h)) in views.rows.iter().zip(rows) {
         let mut frame: NSRect = msg_send![ptr(view), frame];
         frame.origin.y = views.win_h - y - h;
@@ -589,6 +735,13 @@ unsafe fn render(views: &Views, step: GuideStep, app: &str) {
         x: PAD,
         y: views.win_h - waiting_y - 2.0 - 16.0,
     }];
+    let (rows, _) = dock_stack(views.dock_rows.map(|v| needed_height(ptr(v))), views.tile);
+    for (&view, (y, h)) in views.dock_rows.iter().zip(rows) {
+        let mut frame: NSRect = msg_send![ptr(view), frame];
+        frame.origin.y = views.dock_h - y - h;
+        frame.size.height = h;
+        let _: () = msg_send![ptr(view), setFrame: frame];
+    }
 }
 
 /// Put `step`'s words in the step view's labels.
@@ -603,18 +756,130 @@ unsafe fn set_words(views: &Views, step: GuideStep, app: &str) {
         msg_send![ptr(views.how), setStringValue: ns_string(&guide::for_app(copy.how, app))];
     let _: () =
         msg_send![ptr(views.note), setStringValue: ns_string(&guide::for_app(copy.note, app))];
+    let _: () = msg_send![ptr(views.dock_title), setStringValue: ns_string(&guide::for_app(copy.title, app))];
+    let _: () =
+        msg_send![ptr(views.dock_how), setStringValue: ns_string(&guide::for_app(copy.how, app))];
     let _: () = msg_send![ptr(views.window), setTitle: ns_string(&guide::for_app(guide::WINDOW_TITLE, app))];
+}
+
+// ── Docking under System Settings ────────────────────────────────────────
+
+/// One follow step: dock under System Settings while it has a window, move
+/// with it, and go back to the full layout once it has been gone for a
+/// moment or the guide has finished.
+fn follow() {
+    SESSION.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(session) = guard.as_mut() else {
+            return;
+        };
+        let step = session.machine.step();
+        let finished = step == GuideStep::Done;
+        let settings = if finished {
+            None
+        } else {
+            settings_window::frame()
+        };
+        unsafe {
+            match settings {
+                Some(settings) => {
+                    session.dock.misses = 0;
+                    place_docked(&session.views, &mut session.dock, settings, step);
+                }
+                None if session.dock.docked => {
+                    session.dock.misses += 1;
+                    if finished || session.dock.misses >= UNDOCK_AFTER_MISSES {
+                        undock(&session.views, &mut session.dock, step);
+                    }
+                }
+                None => {}
+            }
+        }
+    });
+}
+
+unsafe fn place_docked(
+    views: &Views,
+    dock_state: &mut DockState,
+    settings: dock::Rect,
+    step: GuideStep,
+) {
+    let window = ptr(views.window);
+    if !dock_state.docked {
+        let home: NSRect = msg_send![window, frame];
+        dock_state.home = Some(home);
+        dock_state.docked = true;
+        show_layout(views, step, true);
+        let _: () = msg_send![window, setMovable: false];
+    }
+    let screens = settings_window::screens();
+    let Some(screen) = dock::screen_for(settings, &screens).or_else(|| screens.first().copied())
+    else {
+        return;
+    };
+    let size = window_size_for_content(window, WIN_W, views.dock_h);
+    let target = dock::docked_frame(settings, screen.visible, size.width, size.height);
+    let target = NSRect {
+        origin: NSPoint {
+            x: target.x,
+            y: target.y,
+        },
+        size,
+    };
+    let current: NSRect = msg_send![window, frame];
+    if !same_rect(current, target) {
+        let _: () = msg_send![window, setFrame: target display: true];
+    }
+}
+
+unsafe fn undock(views: &Views, dock_state: &mut DockState, step: GuideStep) {
+    let window = ptr(views.window);
+    dock_state.docked = false;
+    dock_state.misses = 0;
+    show_layout(views, step, false);
+    let size = window_size_for_content(window, WIN_W, views.win_h);
+    let current: NSRect = msg_send![window, frame];
+    let origin = dock_state
+        .home
+        .take()
+        .map_or(current.origin, |home| home.origin);
+    let _: () = msg_send![window, setFrame: NSRect { origin, size } display: true];
+    let _: () = msg_send![window, setMovable: true];
+}
+
+/// Show the docked layout, or the full window's step or finished view.
+unsafe fn show_layout(views: &Views, step: GuideStep, docked: bool) {
+    let done = step == GuideStep::Done;
+    let _: () = msg_send![ptr(views.docked_view), setHidden: !docked];
+    let _: () = msg_send![ptr(views.step_view), setHidden: docked || done];
+    let _: () = msg_send![ptr(views.done_view), setHidden: docked || !done];
+}
+
+unsafe fn window_size_for_content(window: *mut AnyObject, width: f64, height: f64) -> NSSize {
+    let content = NSRect {
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: NSSize { width, height },
+    };
+    let frame: NSRect = msg_send![window, frameRectForContentRect: content];
+    frame.size
+}
+
+fn same_rect(a: NSRect, b: NSRect) -> bool {
+    (a.origin.x - b.origin.x).abs() < 0.5
+        && (a.origin.y - b.origin.y).abs() < 0.5
+        && (a.size.width - b.size.width).abs() < 0.5
+        && (a.size.height - b.size.height).abs() < 0.5
 }
 
 // ── Timer, buttons, window close ─────────────────────────────────────────
 
-unsafe fn schedule_tick(target: *mut AnyObject) -> *mut AnyObject {
+unsafe fn schedule_timer(target: *mut AnyObject, interval: f64, selector: Sel) -> *mut AnyObject {
     // `runModalForWindow:` runs the loop in NSModalPanelRunLoopMode, which a
     // default-scheduled timer never fires in, so add it to that mode.
     let timer: *mut AnyObject = msg_send![class!(NSTimer),
-        timerWithTimeInterval: 1.0_f64
+        timerWithTimeInterval: interval
         target: target
-        selector: objc2::sel!(pollTick:)
+        selector: selector
         userInfo: std::ptr::null::<AnyObject>()
         repeats: true
     ];
@@ -637,14 +902,28 @@ fn tick() {
             finish = session.done_ticks >= DONE_TICKS;
             return;
         }
+        // Ticks land about a second apart, so count a check due within half
+        // a tick as due now.
+        let now = std::time::Instant::now();
+        if session.schedule.wait(now) > TICK / 2 {
+            return;
+        }
         let status = (session.hooks.status)();
-        for effect in session.machine.on_status(status) {
+        session.schedule.checked(now);
+        let effects = session.machine.on_status(status);
+        if !effects.is_empty() {
+            session.schedule.note_activity(now);
+        }
+        for effect in effects {
             match effect {
                 GuideEffect::Show(step) => unsafe {
                     if step == GuideStep::ScreenRecording {
                         guide::write_resume_marker();
                     }
-                    render(&session.views, step, &session.app);
+                    if step == GuideStep::Done && session.dock.docked {
+                        undock(&session.views, &mut session.dock, step);
+                    }
+                    render(&session.views, step, &session.app, session.dock.docked);
                 },
                 GuideEffect::Request(permission) => {
                     if permission == MissingPermission::ScreenRecording {
@@ -673,10 +952,19 @@ extern "C" fn on_poll_tick(_this: *mut AnyObject, _cmd: Sel, _timer: *mut AnyObj
     }
 }
 
+extern "C" fn on_follow_tick(_this: *mut AnyObject, _cmd: Sel, _timer: *mut AnyObject) {
+    // Following System Settings is a convenience: if it fails, leave the
+    // guide where it is rather than closing it.
+    if std::panic::catch_unwind(follow).is_err() {
+        eprintln!("[cua-driver] permission guide could not follow System Settings");
+    }
+}
+
 extern "C" fn on_open_settings(_this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
     SESSION.with(|cell| {
         if let Some(session) = cell.borrow_mut().as_mut() {
             if let Some(permission) = session.machine.step().permission() {
+                session.schedule.note_activity(std::time::Instant::now());
                 (session.hooks.open_settings)(permission);
             }
         }
@@ -751,6 +1039,10 @@ fn target_class() -> &'static objc2::runtime::AnyClass {
             builder.add_method(
                 objc2::sel!(pollTick:),
                 on_poll_tick as extern "C" fn(_, _, _),
+            );
+            builder.add_method(
+                objc2::sel!(followTick:),
+                on_follow_tick as extern "C" fn(_, _, _),
             );
             builder.add_method(
                 objc2::sel!(windowWillClose:),
@@ -855,7 +1147,7 @@ unsafe fn drag_tile(width: f64, bundle: Option<&std::path::Path>, app: &str) -> 
     let _: () = msg_send![tile, addSubview: drag];
 
     // Tooltip, and the role VoiceOver reads.
-    let _: () = msg_send![tile, setToolTip: ns_string(&guide::for_app(guide::DRAG_HINT, app))];
+    let _: () = msg_send![tile, setToolTip: ns_string(&guide::for_app(guide::TILE_TOOLTIP, app))];
     tile
 }
 
@@ -1217,7 +1509,7 @@ mod tests {
 
     #[test]
     fn layout_fits_the_window() {
-        let (rows, win_h) = stack([0.0; 9]);
+        let (rows, win_h) = stack([0.0; 9], true);
         let tops: Vec<f64> = rows.iter().map(|&(y, _)| y).collect();
         assert_eq!(
             tops,
@@ -1232,17 +1524,44 @@ mod tests {
     }
 
     #[test]
+    fn without_the_drag_tile_its_row_takes_no_room() {
+        let (with, with_h) = stack([0.0; 9], true);
+        let (without, without_h) = stack([0.0; 9], false);
+        assert_eq!(without[TILE_ROW].1, 0.0);
+        assert_eq!(without[8].0, with[8].0 - ROWS[TILE_ROW].0 - TILE_H);
+        assert_eq!(without_h, with_h - ROWS[TILE_ROW].0 - TILE_H);
+        assert_eq!(without[..TILE_ROW], with[..TILE_ROW]);
+    }
+
+    #[test]
     fn rows_grow_to_fit_a_long_host_name() {
-        let (short, short_h) = stack([0.0; 9]);
+        let (short, short_h) = stack([0.0; 9], true);
         let mut needed = [0.0; 9];
         needed[1] = 52.0;
         needed[3] = 35.2;
-        let (long, long_h) = stack(needed);
+        let (long, long_h) = stack(needed, true);
         assert_eq!(long[1], (40.0, 52.0));
         assert_eq!(long[3], (140.0, 36.0));
         assert_eq!(long[8].0, short[8].0 + 26.0 + 18.0);
         assert_eq!(long_h, short_h + 26.0 + 18.0);
         let (last_y, last_h) = long[8];
         assert!(long_h - last_y - last_h >= BELOW_ROWS);
+    }
+
+    #[test]
+    fn docked_rows_stack_inside_their_view() {
+        for tile in [true, false] {
+            // A wrapped add hint (the + route with a long path) and a long
+            // host name in the title.
+            let (rows, h) = dock_stack([36.0, 0.0, 48.0, 0.0], tile);
+            for pair in rows.windows(2) {
+                let (y, rh) = pair[0];
+                assert!(y + rh <= pair[1].0, "docked row at {y} overlaps the next");
+            }
+            let (last_y, last_h) = rows[DOCK_TILE_ROW];
+            assert!(last_y + last_h + DOCK_BELOW <= h);
+            assert_eq!(rows[2].1, 48.0);
+            assert_eq!(rows[DOCK_TILE_ROW].1 == 0.0, !tile);
+        }
     }
 }

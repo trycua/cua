@@ -23,6 +23,7 @@ pub use inject::{
     ForegroundLockGuard, NoActivateGuard,
 };
 pub use keyboard::{
+    exe_path_routes_as_xaml, has_xaml_descendant_window, is_packaged_exe_path, is_xaml_host_class,
     is_xaml_host_hwnd, post_char, post_key, post_type_text, post_type_text_with_delay,
     send_key_synthesized, send_key_synthesized_after_focus, send_text_synthesized,
     send_text_synthesized_after_focus, send_text_synthesized_paced_after_focus,

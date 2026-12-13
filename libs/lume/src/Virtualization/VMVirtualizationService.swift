@@ -17,8 +17,22 @@ struct VMVirtualizationServiceContext {
     let usbMassStoragePaths: [Path]?
     let additionalDiskPaths: [Path]?
     let networkMode: NetworkMode
-    /// Adds a virtio socket device (for host port forwards over vsock).
+    /// Adds a virtio socket device (for host port forwards over vsock and
+    /// the guest time service).
     var socketDevice: Bool = false
+    /// Host audio and clipboard devices to attach; all by default.
+    var hostDevices: HostDeviceOptions = .all
+    /// Vsock port on which the host serves its wall-clock time to the guest
+    /// ([`GuestTimeService`]). Setting it also adds the socket device.
+    var guestTimePort: UInt32? = nil
+    /// Guest vsock ports carried to host Unix sockets
+    /// ([`VsockUnixForwarder`]). Any mapping also adds the socket device.
+    var vsockUnixForwards: [VsockUnixForward] = []
+
+    /// Whether the configuration needs a virtio socket device.
+    var needsSocketDevice: Bool {
+        socketDevice || guestTimePort != nil || !vsockUnixForwards.isEmpty
+    }
 }
 
 /// Protocol defining the interface for virtualization operations
@@ -42,10 +56,15 @@ protocol VMVirtualizationService {
     /// Opens vsock streams to the guest, when the VM has a virtio socket
     /// device.
     func vsockConnector() -> VsockForwarder.Connect?
+    /// Stops the host services that serve guest vsock connections (the
+    /// `--vsock-unix` forwards): their listeners are removed and their open
+    /// connections closed. Called when the VM's run ends.
+    func stopVsockServices()
 }
 
 extension VMVirtualizationService {
     func vsockConnector() -> VsockForwarder.Connect? { nil }
+    func stopVsockServices() {}
 }
 
 /// Base implementation of VMVirtualizationService using VZVirtualMachine
@@ -65,6 +84,12 @@ class BaseVirtualizationService: VMVirtualizationService {
     var virtualMachine: VZVirtualMachine { virtualMachineHandle.machine }
     let recoveryMode: Bool  // Store whether we should start in recovery mode
     private let lifecycleMonitor: VMVirtualMachineLifecycleMonitor
+    /// The guest time service and its listener. The device holds the
+    /// listener and the listener its delegate weakly, so both live here.
+    private var guestTimeService: (service: GuestTimeService, listener: VZVirtioSocketListener)?
+    /// The `--vsock-unix` forwarders and their listeners, held for the same
+    /// reason.
+    private var vsockUnixForwarders: [(forwarder: VsockUnixForwarder, listener: VZVirtioSocketListener)] = []
 
     var state: VZVirtualMachine.State {
         let handle = virtualMachineHandle
@@ -201,6 +226,77 @@ class BaseVirtualizationService: VMVirtualizationService {
 
     func waitForStop() async throws {
         try await lifecycleMonitor.waitForStop()
+    }
+
+    /// Starts serving the host's time on vsock `port` ([`GuestTimeService`]).
+    /// Called before the VM starts, so the guest finds it from early boot.
+    func startGuestTimeService(port: UInt32) throws {
+        let service = GuestTimeService(port: port)
+        let listener = VZVirtioSocketListener()
+        listener.delegate = service
+        let handle = virtualMachineHandle
+        let attached = handle.queue.sync { () -> Bool in
+            guard let device = handle.machine.socketDevices.first as? VZVirtioSocketDevice
+            else { return false }
+            device.setSocketListener(listener, forPort: port)
+            return true
+        }
+        guard attached else {
+            throw VMError.internalError(
+                "The guest time service needs a virtio socket device")
+        }
+        guestTimeService = (service, listener)
+        Logger.info("Serving the host's time to the guest over vsock", metadata: ["port": "\(port)"])
+    }
+
+    /// Carries guest connections on each mapping's vsock port to its host
+    /// Unix socket ([`VsockUnixForwarder`]). Called before the VM starts.
+    func startVsockUnixForwards(
+        _ forwards: [VsockUnixForward], guestTimePort: UInt32? = nil
+    ) throws {
+        try VsockUnixForward.validate(forwards, guestTimePort: guestTimePort)
+        var started: [(forwarder: VsockUnixForwarder, listener: VZVirtioSocketListener)] = []
+        for forward in forwards {
+            let forwarder = try VsockUnixForwarder(forward: forward)
+            let listener = VZVirtioSocketListener()
+            listener.delegate = forwarder
+            started.append((forwarder, listener))
+        }
+        let handle = virtualMachineHandle
+        let attached = handle.queue.sync { () -> Bool in
+            guard let device = handle.machine.socketDevices.first as? VZVirtioSocketDevice
+            else { return false }
+            for (forwarder, listener) in started {
+                device.setSocketListener(listener, forPort: forwarder.forward.port)
+            }
+            return true
+        }
+        guard attached else {
+            throw VMError.internalError("--vsock-unix needs a virtio socket device")
+        }
+        vsockUnixForwarders.append(contentsOf: started)
+        for forward in forwards {
+            Logger.info(
+                "Forwarding guest vsock connections to a host Unix socket",
+                metadata: ["port": "\(forward.port)", "path": forward.path])
+        }
+    }
+
+    func stopVsockServices() {
+        guard !vsockUnixForwarders.isEmpty else { return }
+        let forwarders = vsockUnixForwarders
+        vsockUnixForwarders = []
+        let handle = virtualMachineHandle
+        handle.queue.sync {
+            guard let device = handle.machine.socketDevices.first as? VZVirtioSocketDevice
+            else { return }
+            for (forwarder, _) in forwarders {
+                device.removeSocketListener(forPort: forwarder.forward.port)
+            }
+        }
+        for (forwarder, _) in forwarders {
+            forwarder.stop()
+        }
     }
 
     func vsockConnector() -> VsockForwarder.Connect? {
@@ -487,30 +583,12 @@ final class DarwinVirtualizationService: BaseVirtualizationService {
         ]
         vzConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
         vzConfig.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
-        if config.socketDevice {
+        if config.needsSocketDevice {
             vzConfig.socketDevices = [VZVirtioSocketDeviceConfiguration()]
         }
         
-        // Audio configuration
-        let soundDeviceConfiguration = VZVirtioSoundDeviceConfiguration()
-        let inputAudioStreamConfiguration = VZVirtioSoundDeviceInputStreamConfiguration()
-        let outputAudioStreamConfiguration = VZVirtioSoundDeviceOutputStreamConfiguration()
-        
-        inputAudioStreamConfiguration.source = VZHostAudioInputStreamSource()
-        outputAudioStreamConfiguration.sink = VZHostAudioOutputStreamSink()
-        
-        soundDeviceConfiguration.streams = [inputAudioStreamConfiguration, outputAudioStreamConfiguration]
-        vzConfig.audioDevices = [soundDeviceConfiguration]
-        
-        // Clipboard sharing via Spice agent
-        let spiceAgentConsoleDevice = VZVirtioConsoleDeviceConfiguration()
-        let spiceAgentPort = VZVirtioConsolePortConfiguration()
-        spiceAgentPort.name = VZSpiceAgentPortAttachment.spiceAgentPortName
-        let spiceAgentPortAttachment = VZSpiceAgentPortAttachment()
-        spiceAgentPortAttachment.sharesClipboard = true
-        spiceAgentPort.attachment = spiceAgentPortAttachment
-        spiceAgentConsoleDevice.ports[0] = spiceAgentPort
-        vzConfig.consoleDevices.append(spiceAgentConsoleDevice)
+        // Host audio and clipboard devices (each can be left out).
+        config.hostDevices.apply(to: vzConfig)
 
         // Optional serial console for debugging. When LUME_SERIAL_CONSOLE points
         // at a writable path, attach a virtio serial port whose output is written
@@ -600,6 +678,13 @@ final class DarwinVirtualizationService: BaseVirtualizationService {
             virtualMachine: VZVirtualMachine(configuration: vzConfig, queue: queue),
             queue: queue,
             recoveryMode: configuration.recoveryMode)
+        if let port = configuration.guestTimePort {
+            try startGuestTimeService(port: port)
+        }
+        if !configuration.vsockUnixForwards.isEmpty {
+            try startVsockUnixForwards(
+                configuration.vsockUnixForwards, guestTimePort: configuration.guestTimePort)
+        }
     }
 
     func installMacOS(imagePath: Path, progressHandler: (@Sendable (Double) -> Void)?) async throws
@@ -712,30 +797,12 @@ final class LinuxVirtualizationService: BaseVirtualizationService {
         ]
         vzConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
         vzConfig.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
-        if config.socketDevice {
+        if config.needsSocketDevice {
             vzConfig.socketDevices = [VZVirtioSocketDeviceConfiguration()]
         }
 
-        // Audio configuration
-        let soundDeviceConfiguration = VZVirtioSoundDeviceConfiguration()
-        let inputAudioStreamConfiguration = VZVirtioSoundDeviceInputStreamConfiguration()
-        let outputAudioStreamConfiguration = VZVirtioSoundDeviceOutputStreamConfiguration()
-        
-        inputAudioStreamConfiguration.source = VZHostAudioInputStreamSource()
-        outputAudioStreamConfiguration.sink = VZHostAudioOutputStreamSink()
-        
-        soundDeviceConfiguration.streams = [inputAudioStreamConfiguration, outputAudioStreamConfiguration]
-        vzConfig.audioDevices = [soundDeviceConfiguration]
-
-        // Clipboard sharing via Spice agent
-        let spiceAgentConsoleDevice = VZVirtioConsoleDeviceConfiguration()
-        let spiceAgentPort = VZVirtioConsolePortConfiguration()
-        spiceAgentPort.name = VZSpiceAgentPortAttachment.spiceAgentPortName
-        let spiceAgentPortAttachment = VZSpiceAgentPortAttachment()
-        spiceAgentPortAttachment.sharesClipboard = true
-        spiceAgentPort.attachment = spiceAgentPortAttachment
-        spiceAgentConsoleDevice.ports[0] = spiceAgentPort
-        vzConfig.consoleDevices.append(spiceAgentConsoleDevice)
+        // Host audio and clipboard devices (each can be left out).
+        config.hostDevices.apply(to: vzConfig)
 
         // Directory sharing
         var directorySharingDevices = createDirectorySharingDevices(
@@ -790,6 +857,13 @@ final class LinuxVirtualizationService: BaseVirtualizationService {
             virtualMachine: VZVirtualMachine(configuration: vzConfig, queue: queue),
             queue: queue
         )
+        if let port = configuration.guestTimePort {
+            try startGuestTimeService(port: port)
+        }
+        if !configuration.vsockUnixForwards.isEmpty {
+            try startVsockUnixForwards(
+                configuration.vsockUnixForwards, guestTimePort: configuration.guestTimePort)
+        }
     }
 }
 

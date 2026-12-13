@@ -12,7 +12,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from run_native import parse_args
-from s1_service import S1ServiceError, choose_s1_service, s1_service_url, validate_decision
+from s1_service import (
+    S1ServiceError,
+    choose_s1_service,
+    s1_service_url,
+    validate_decision,
+)
 
 REQUEST = {
     "schema": "cua.jev_choice_request_v2",
@@ -74,7 +79,11 @@ class Service:
 
 class S1ServiceUrlTest(unittest.TestCase):
     def test_accepts_loopback_http(self):
-        for url in ("http://127.0.0.1:8791/decide", "http://localhost:8791/decide", "http://[::1]:8791/decide"):
+        for url in (
+            "http://127.0.0.1:8791/decide",
+            "http://localhost:8791/decide",
+            "http://[::1]:8791/decide",
+        ):
             self.assertEqual(s1_service_url(url), url)
 
     def test_rejects_remote_tls_credentials_and_missing(self):
@@ -91,10 +100,19 @@ class S1ServiceUrlTest(unittest.TestCase):
 
 class ValidateDecisionTest(unittest.TestCase):
     def test_accepts_selected_reobserve_and_abstain(self):
-        self.assertEqual(validate_decision(decision(), REQUEST)["selected_id"], "ax:button:increment")
+        self.assertEqual(
+            validate_decision(decision(), REQUEST)["selected_id"], "ax:button:increment"
+        )
         for choice in ("reobserve", "abstain"):
-            probabilities = {"ax:button:increment": 0.1, "reobserve": 0.1, "abstain": 0.1, choice: 0.8}
-            value = decision(kind=choice, selected_id=choice, confidence=0.8, probabilities=probabilities)
+            probabilities = {
+                "ax:button:increment": 0.1,
+                "reobserve": 0.1,
+                "abstain": 0.1,
+                choice: 0.8,
+            }
+            value = decision(
+                kind=choice, selected_id=choice, confidence=0.8, probabilities=probabilities
+            )
             self.assertEqual(validate_decision(value, REQUEST)["kind"], choice)
 
     def test_rejects_malformed_decisions(self):
@@ -147,7 +165,9 @@ class ChooseS1ServiceTest(unittest.TestCase):
 
 class RunnerArgumentsTest(unittest.TestCase):
     def test_runner_accepts_the_s1_provider(self):
-        args = parse_args(["--task", "appkit-counter", "--provider", "s1", "--pid", "1", "--state-file", "s"])
+        args = parse_args(
+            ["--task", "appkit-counter", "--provider", "s1", "--pid", "1", "--state-file", "s"]
+        )
         self.assertEqual(args.provider, "s1")
 
 

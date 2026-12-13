@@ -36,6 +36,32 @@ pub fn with_screenshot_frames(elements: Vec<Value>, origin: (f64, f64), scale: f
         .collect()
 }
 
+/// `frame_note` on a window read: which coordinate space each field is in.
+pub const WINDOW_FRAME_NOTE: &str =
+    "x/y for click / double_click / right_click / drag / scroll on this window are pixels of \
+     THIS screenshot (window-local, 0..screenshot_width x 0..screenshot_height), as is each \
+     element's screenshot_frame; an element's frame is in screen coordinates, so pass the \
+     centre of its screenshot_frame, not of its frame, as x/y. frame_scale < 1 says the window \
+     was downsized to this screenshot. window_bounds is where it sits on the screen. Pass \
+     scope:\"desktop\" only for get_desktop_state pixels.";
+
+/// Mark a window read's pointer coordinates as window-local screenshot pixels.
+pub fn publish_window_coordinate_frame(structured: &mut Value) {
+    structured["coordinate_frame"] = json!("window");
+    structured["frame_note"] = json!(WINDOW_FRAME_NOTE);
+}
+
+/// Publish `frame_scale` (delivered screenshot pixels per captured window
+/// pixel) and the captured width, only when the capture was downsized. A
+/// caller that reads no `frame_scale` can take screenshot pixels as window
+/// pixels.
+pub fn publish_frame_scale(structured: &mut Value, delivered_width: u32, captured_width: u32) {
+    if captured_width > 0 && delivered_width < captured_width {
+        structured["frame_scale"] = json!(f64::from(delivered_width) / f64::from(captured_width));
+        structured["screenshot_original_width"] = json!(captured_width);
+    }
+}
+
 fn screenshot_frame(frame: &Value, (ox, oy): (f64, f64), scale: f64) -> Option<Value> {
     let x = frame.get("x")?.as_f64()?;
     let y = frame.get("y")?.as_f64()?;
@@ -77,6 +103,33 @@ mod tests {
             out[0]["screenshot_frame"],
             json!({"x": 21, "y": 40, "w": 60, "h": 20})
         );
+    }
+
+    #[test]
+    fn frame_scale_is_published_only_for_a_downsized_capture() {
+        let mut downsized = json!({});
+        publish_frame_scale(&mut downsized, 1568, 2560);
+        assert_eq!(downsized["frame_scale"], json!(1568.0 / 2560.0));
+        assert_eq!(downsized["screenshot_original_width"], 2560);
+
+        for (delivered, captured) in [(1334, 1334), (100, 0)] {
+            let mut native = json!({});
+            publish_frame_scale(&mut native, delivered, captured);
+            assert_eq!(native, json!({}), "{delivered}/{captured}");
+        }
+    }
+
+    /// A caller that clicks an element by its screen `frame` lands off target
+    /// whenever the window is not at the screen origin or was downsized
+    /// (cua#3343); the note must point it at `screenshot_frame`.
+    #[test]
+    fn window_frame_note_names_the_click_space() {
+        let mut structured = json!({});
+        publish_window_coordinate_frame(&mut structured);
+        assert_eq!(structured["coordinate_frame"], "window");
+        let note = structured["frame_note"].as_str().unwrap();
+        assert!(note.contains("screenshot_frame"), "{note}");
+        assert!(note.contains("screen coordinates"), "{note}");
     }
 
     #[test]

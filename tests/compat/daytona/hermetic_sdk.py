@@ -104,6 +104,12 @@ def run(daytona, sb):
 
     def events_connected():
         disp = getattr(daytona, "_event_dispatcher", None)
+        # SDK 2.5 opens the event connection lazily, on the first wait for a
+        # sandbox state; older SDKs connect when the client is built. Ask for
+        # the connection the way that first wait would.
+        ensure = getattr(disp, "ensure_connected", None)
+        if ensure is not None:
+            ensure()
         for _ in range(50):
             if disp is not None and getattr(disp, "_connected", False):
                 return

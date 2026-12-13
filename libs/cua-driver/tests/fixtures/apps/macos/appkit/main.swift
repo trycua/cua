@@ -78,6 +78,8 @@ let kActivationsAID = "lbl-activations"
 let kSelectionStateAID = "lbl-selection-state"
 let kRowHelpGroupAID = "grp-row-help"
 let kRowHelpGroupStateAID = "lbl-group-state"
+let kUnlabeledActionGroupAID = "grp-unlabeled-action"
+let kUnlabeledActionStateAID = "lbl-unlabeled-action-state"
 let kContextButtonAID = "btn-context"
 let kMenuActionAID = "lbl-menu-action"
 let kPopupAID = "pop-team"
@@ -189,6 +191,28 @@ final class HelpOnlyGroupView: NSView {
     override func accessibilityActionNames() -> [NSAccessibility.Action] { [] }
 }
 
+/// A group with no name, value or help whose only action is an app's custom
+/// action: the snapshot must still publish it so the action is reachable by
+/// name or envelope (#7714).
+final class UnlabeledActionGroupView: NSView {
+    var onCustomAction: () -> Void = {}
+
+    private lazy var archiveAction = NSAccessibilityCustomAction(name: "Archive Row", handler: { [weak self] in
+        self?.onCustomAction()
+        return true
+    })
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        [archiveAction]
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+
+    override func accessibilityActionNames() -> [NSAccessibility.Action] { [] }
+}
+
 // MARK: - Controller
 
 final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuItemValidation {
@@ -220,6 +244,9 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     let rowHelpGroup = HelpfulGroupView()
     let rowHelpGroupStateLabel = NSTextField(labelWithString: "group_pressed=0")
     let helpOnlyGroup = HelpOnlyGroupView()
+    let unlabeledActionGroup = UnlabeledActionGroupView()
+    let unlabeledActionStateLabel = NSTextField(labelWithString: "unlabeled_custom=0")
+    var unlabeledCustomActions = 0
     var rowHelpGroupPresses = 0
     var rowCustomActions = 0
     let menuActionLabel = NSTextField(labelWithString: "menu_action=none")
@@ -439,6 +466,26 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
             helpOnlyGroup.heightAnchor.constraint(equalToConstant: 28),
         ])
         content.addArrangedSubview(groupRow)
+
+        unlabeledActionGroup.setAccessibilityIdentifier(kUnlabeledActionGroupAID)
+        unlabeledActionGroup.translatesAutoresizingMaskIntoConstraints = false
+        unlabeledActionGroup.onCustomAction = { [weak self] in
+            guard let self else { return }
+            self.unlabeledCustomActions += 1
+            self.unlabeledActionStateLabel.stringValue = "unlabeled_custom=\(self.unlabeledCustomActions)"
+        }
+        unlabeledActionStateLabel.setAccessibilityIdentifier(kUnlabeledActionStateAID)
+        unlabeledActionStateLabel.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        let unlabeledRow = NSStackView()
+        unlabeledRow.orientation = .horizontal
+        unlabeledRow.spacing = 12
+        unlabeledRow.addArrangedSubview(unlabeledActionGroup)
+        unlabeledRow.addArrangedSubview(unlabeledActionStateLabel)
+        NSLayoutConstraint.activate([
+            unlabeledActionGroup.widthAnchor.constraint(equalToConstant: 28),
+            unlabeledActionGroup.heightAnchor.constraint(equalToConstant: 28),
+        ])
+        content.addArrangedSubview(unlabeledRow)
 
         // context_menu — NSButton with an attached NSMenu. Right-click opens the
         // native contextual menu; selecting an item updates menu_action=.

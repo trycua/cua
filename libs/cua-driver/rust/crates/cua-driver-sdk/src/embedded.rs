@@ -162,7 +162,7 @@ struct EndpointIdentity {
 #[derive(Debug, Clone)]
 struct EndpointIdentity;
 
-struct ManagedChild {
+struct DaemonProcess {
     child: Child,
     liveness: Option<ChildStdin>,
     stderr_pump: Option<StderrPump>,
@@ -171,7 +171,7 @@ struct ManagedChild {
 
 struct RunningProcess {
     connection: EmbeddedDriverConnection,
-    process: ManagedChild,
+    process: DaemonProcess,
     endpoint_identity: EndpointIdentity,
 }
 
@@ -266,7 +266,7 @@ impl Drop for StderrPump {
     }
 }
 
-impl ManagedChild {
+impl DaemonProcess {
     fn close_liveness(&mut self) {
         drop(self.liveness.take());
     }
@@ -695,7 +695,7 @@ impl EmbeddedCuaDriverHost {
         } else {
             None
         };
-        let mut process = ManagedChild {
+        let mut process = DaemonProcess {
             child,
             liveness: Some(liveness),
             stderr_pump,
@@ -1099,6 +1099,7 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "CUA_LOG"
                 | "CUA_DRIVER_RS_HOME"
                 | "CUA_DRIVER_RS_TELEMETRY_ENABLED"
+                | "CUA_DRIVER_DISABLE_SCREENCAPTURE"
                 | "CUA_TELEMETRY_ENABLED"
                 | "CUA_DRIVER_RS_UPDATE_CHECK"
         )
@@ -1425,15 +1426,18 @@ async fn finish_stderr_task(task: Option<JoinHandle<()>>) {
     }
 }
 
+/// A host without a console would open a console window for the daemon; a
+/// host with one shares it.
 #[cfg(target_os = "windows")]
 fn prevent_console_window(command: &mut Command) {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetConsoleCP() -> u32;
     }
     if unsafe { GetConsoleCP() } == 0 {
-        command.creation_flags(CREATE_NO_WINDOW);
+        cua_driver_core::process::ManagedChild::builder()
+            .no_window()
+            .configure(command.as_std_mut());
     }
 }
 
@@ -1867,7 +1871,7 @@ mod tests {
                     environment: Vec::new(),
                 },
             },
-            process: ManagedChild {
+            process: DaemonProcess {
                 child,
                 liveness,
                 stderr_pump: None,
@@ -1942,7 +1946,7 @@ mod tests {
                     environment: Vec::new(),
                 },
             },
-            process: ManagedChild {
+            process: DaemonProcess {
                 child,
                 liveness: None,
                 stderr_pump: None,
@@ -2076,6 +2080,21 @@ mod tests {
         assert!(merged
             .iter()
             .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_KEY_GAP_MS") && v.value == "3"));
+    }
+
+    /// A host that turns `screencapture` off (#5938) must reach the embedded
+    /// child, or the driver would still start the tool.
+    #[test]
+    fn disable_screencapture_env_propagates() {
+        assert!(allowed_environment_name("CUA_DRIVER_DISABLE_SCREENCAPTURE"));
+        let overrides = vec![EmbeddedEnvironmentVariable {
+            name: "CUA_DRIVER_DISABLE_SCREENCAPTURE".to_owned(),
+            value: "1".to_owned(),
+        }];
+        let merged = merge_safe_environment(std::iter::empty(), &overrides);
+        assert!(merged
+            .iter()
+            .any(|v| v.name == "CUA_DRIVER_DISABLE_SCREENCAPTURE" && v.value == "1"));
     }
 
     /// `CUA_DRIVER_BATCH_PACING` must reach an embedded child, or a host that

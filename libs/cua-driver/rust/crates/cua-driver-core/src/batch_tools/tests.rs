@@ -244,6 +244,27 @@ async fn a_one_step_batch_keeps_the_full_waits() {
     assert_eq!(pacings, vec![("click".to_owned(), Single)]);
 }
 
+/// #5617: a step names a window id above 2^53 - 1 by the decimal string the
+/// MCP boundary emitted for it; the step and the end observation of that
+/// window both run against the exact `u64`.
+#[tokio::test]
+async fn a_decimal_string_window_id_in_a_step_addresses_the_exact_window() {
+    const ID: u64 = 8_150_598_731_930_175_945;
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "steps": [{"tool": "click", "args": {"pid": 46, "window_id": ID.to_string()}}],
+            "observe": {},
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.last("click")["window_id"].as_u64(), Some(ID));
+    assert_eq!(
+        harness.last("get_window_state")["window_id"].as_u64(),
+        Some(ID)
+    );
+}
+
 #[tokio::test]
 async fn runs_steps_in_order_and_reports_each() {
     let harness = Harness::new();
@@ -745,6 +766,92 @@ async fn click_step_refuses_null_target_and_button_five() {
     assert!(text(&refused).contains("/button"), "{}", text(&refused));
 }
 
+// #8090: a step's own typed window target names its window; the batch's
+// window and an earlier step's window must not be added beside it.
+#[tokio::test]
+async fn a_typed_window_target_step_ignores_the_batch_window() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "pid": 4090,
+            "window_id": 7,
+            "steps": [{"tool": "hotkey", "args": {
+                "target": {"kind": "window", "pid": 4090, "window_id": 7},
+                "keys": ["ctrl", "s"],
+            }}],
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let call = harness.last("hotkey");
+    assert_eq!(call["pid"], 4090);
+    assert_eq!(call["window_id"], 7);
+    assert_eq!(call["scope"], "window");
+}
+
+#[tokio::test]
+async fn a_typed_window_target_step_after_a_token_step_runs() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "steps": [
+                {"tool": "click", "args": {"element_token": "s00000001:3"}},
+                {"tool": "hotkey", "args": {
+                    "target": {"kind": "window", "pid": 4091, "window_id": 8},
+                    "keys": ["ctrl", "s"],
+                }},
+            ],
+            "observe": {},
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.hits("click"), 1);
+    let call = harness.last("hotkey");
+    assert_eq!(call["pid"], 4091);
+    assert_eq!(call["window_id"], 8);
+    // The end read looks at the window the last step targeted.
+    let observed = harness.last("get_window_state");
+    assert_eq!(observed["pid"], 4091);
+    assert_eq!(observed["window_id"], 8);
+}
+
+// A typed `target` names the step's window, so a selector beside it would be
+// silently dropped; the plan refuses it before any step runs.
+#[tokio::test]
+async fn a_typed_target_step_refuses_a_window_or_element_selector() {
+    for selector in [
+        json!({"app": "Mousepad"}),
+        json!({"window": "Untitled"}),
+        json!({"role": "button", "name": "Save"}),
+    ] {
+        let harness = Harness::new();
+        let mut args = json!({
+            "target": {"kind": "window", "pid": 4090, "window_id": 7},
+            "keys": ["ctrl", "s"],
+        });
+        for (key, value) in selector.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        let result = harness
+            .run(json!({
+                "pid": 4090,
+                "window_id": 7,
+                "steps": [
+                    {"tool": "click", "args": {"x": 1, "y": 1}},
+                    {"tool": "hotkey", "args": args},
+                ],
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true), "{selector}: {}", text(&result));
+        assert!(
+            text(&result).contains("`target` names the window"),
+            "{selector}: {}",
+            text(&result)
+        );
+        assert_eq!(harness.hits("click"), 0, "{selector}");
+        assert_eq!(harness.hits("hotkey"), 0, "{selector}");
+    }
+}
+
 #[cfg(test)]
 #[path = "reliability_tests.rs"]
 mod reliability_tests;
@@ -909,4 +1016,26 @@ async fn args_mixed_with_a_stray_field_is_still_refused() {
         text(&result)
     );
     assert_eq!(harness.hits("press_key"), 0);
+}
+
+#[test]
+fn a_refused_step_line_names_the_structured_reason() {
+    // A refusal's first line is cut at the message limit before it says why
+    // ("... call bring_to_fr..."); the line carries the
+    // structured reason and the popup's type_select instead.
+    let refusal = json!({
+        "code": "background_unavailable",
+        "reason": "popup_menu_would_raise_window",
+        "type_select": "activation_showed_windows",
+    });
+    assert_eq!(
+        super::refusal_reason_note(Some(&refusal)),
+        " (reason: popup_menu_would_raise_window, type_select: activation_showed_windows)"
+    );
+    assert_eq!(
+        super::refusal_reason_note(Some(&json!({"reason": "window_not_key"}))),
+        " (reason: window_not_key)"
+    );
+    assert_eq!(super::refusal_reason_note(Some(&json!({"code": "x"}))), "");
+    assert_eq!(super::refusal_reason_note(None), "");
 }

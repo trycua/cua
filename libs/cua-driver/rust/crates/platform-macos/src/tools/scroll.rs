@@ -981,6 +981,8 @@ mod tests {
             competing_keyboard_destinations: 1,
             element: ElementAncestry::NotAddressed,
             screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
         };
         let decision = decide_background_input(target, &facts, keyboard_fallback_action());
         if crate::input::skylight::is_focus_without_raise_available() {

@@ -136,7 +136,6 @@ pub(crate) fn standard_user_token_unavailable_message(reason: &str) -> String {
     )
 }
 
-const BACKSLASH: u16 = b'\\' as u16;
 const QUOTE: u16 = b'"' as u16;
 
 /// Build a `CreateProcess` command line whose `CommandLineToArgvW` parse is
@@ -155,37 +154,9 @@ pub(crate) fn windows_command_line(program: &[u16], args: &[Vec<u16>]) -> Result
             return Err("a browser argument contains a NUL character".to_owned());
         }
         line.push(b' ' as u16);
-        append_quoted_argument(&mut line, arg);
+        crate::cmdline_quote::append_quoted_argument(&mut line, arg);
     }
     Ok(line)
-}
-
-fn append_quoted_argument(line: &mut Vec<u16>, arg: &[u16]) {
-    let needs_quotes = arg.is_empty()
-        || arg
-            .iter()
-            .any(|&unit| matches!(unit, 0x20 | 0x09 | 0x0a | 0x0b) || unit == QUOTE);
-    if needs_quotes {
-        line.push(QUOTE);
-    }
-    let mut backslashes = 0usize;
-    for &unit in arg {
-        if unit == BACKSLASH {
-            backslashes += 1;
-        } else {
-            if unit == QUOTE {
-                // Double the preceding backslashes and escape the quote.
-                line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
-            }
-            backslashes = 0;
-        }
-        line.push(unit);
-    }
-    if needs_quotes {
-        // Trailing backslashes before the closing quote must be doubled.
-        line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
-        line.push(QUOTE);
-    }
 }
 
 #[cfg(test)]

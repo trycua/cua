@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.75.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.3...cua-driver-rs-v0.75.4) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cua-driver:** type_text types into a background Chrome as real key codes ([#9420](https://github.com/trycua/cua/issues/9420)) ([cbbea26](https://github.com/trycua/cua/commit/cbbea2640c39a22e45a6ecf6b732f9fb48b0b735))
+
+## [0.75.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.2...cua-driver-rs-v0.75.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cua-driver:** correct stale 20-hour cache duration in --help ([#9423](https://github.com/trycua/cua/issues/9423)) ([a416169](https://github.com/trycua/cua/commit/a4161698baafc3ed2adc965d2304e66f8a482aa8))
+* **cua-driver:** honor a run_steps step's typed window target ([#9425](https://github.com/trycua/cua/issues/9425)) ([81843c4](https://github.com/trycua/cua/commit/81843c46451edc200d0b4d8e1f846273fc59c330))
+
 ## [0.75.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.1...cua-driver-rs-v0.75.2) (2026-12-11)
 
 

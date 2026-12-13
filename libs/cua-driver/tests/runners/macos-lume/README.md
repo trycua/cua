@@ -220,7 +220,7 @@ for the life of the seed:
 security find-certificate \
   -c 'CuaDriver Local Signing (cua-driver-rs)' -Z "$SIGNING_KEYCHAIN"
 codesign -d -r- /Applications/CuaDriverLocal.app 2>&1 \
-  | grep 'certificate leaf'
+  | grep -E 'certificate (leaf|root)'
 ```
 
 Recreating the certificate changes the app identity and invalidates inherited
@@ -292,7 +292,7 @@ the second is intentionally prompt-capable and must be run by the human:
   and (.direct_capture_verification.verified_at | endswith("Z"))
   and .direct_capture_verification.bundle_id == "com.trycua.driver.local"
 '
-codesign -d -r- /Applications/CuaDriverLocal.app 2>&1 | grep 'certificate leaf'
+codesign -d -r- /Applications/CuaDriverLocal.app 2>&1 | grep -E 'certificate (leaf|root)'
 csrutil status
 ```
 

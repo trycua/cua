@@ -1582,13 +1582,11 @@ fn dispatch_visibility(win_ptrs: Vec<usize>, visible: bool, request: Option<u64>
     }
 }
 
-/// Order the overlay NSWindow just above `target_wid` in the global window
-/// server list.  Called from the render thread; dispatches to the main queue
-/// (AppKit must be used on the main thread).
-///
-/// `NSWindowAbove = 1`; `orderWindow:relativeTo:` accepts any CGWindowID as
-/// the `relativeTo` argument — it works cross-application via CGS.
-fn target_is_frontmost_visible_window(
+/// Whether window `target_wid` is the frontmost visible window of the
+/// frontmost app: on screen at the normal level, its app frontmost, no other
+/// app's window over it, and its app's topmost window. Also used by scroll to
+/// decide whether a wheel event reaches the window.
+pub(crate) fn target_is_frontmost_visible_window(
     target_wid: u64,
     frontmost_pid: Option<i32>,
     windows: &[crate::windows::WindowInfo],

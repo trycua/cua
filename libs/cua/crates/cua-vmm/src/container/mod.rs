@@ -361,6 +361,11 @@ impl ContainerRuntime {
         &self.endpoint
     }
 
+    /// Pulls belong to the engine that received them.
+    pub fn pull_ledger(&self) -> ledger::PullLedger {
+        ledger::PullLedger::default().for_endpoint(&self.endpoint.uri)
+    }
+
     pub fn docker(&self) -> &Docker {
         &self.docker
     }
@@ -610,7 +615,7 @@ impl ContainerRuntime {
         layers: &[(String, u64)],
     ) -> Result<()> {
         if self.docker.inspect_image(reference).await.is_ok() {
-            ledger::PullLedger::default().touch(reference);
+            self.pull_ledger().touch(reference);
             return Ok(());
         }
         // One pull per image at a time in this process: the engine does not
@@ -620,7 +625,7 @@ impl ContainerRuntime {
         let gate = pull_gate(reference);
         let _one = gate.lock().await;
         if self.docker.inspect_image(reference).await.is_ok() {
-            ledger::PullLedger::default().touch(reference);
+            self.pull_ledger().touch(reference);
             return Ok(());
         }
         // The engine writes images under its own data root. For dockerd
@@ -793,7 +798,7 @@ impl ContainerRuntime {
         if let Ok(i) = self.docker.inspect_image(reference).await
             && let Some(id) = i.id
         {
-            ledger::PullLedger::default().record(reference, &id);
+            self.pull_ledger().record(reference, &id);
         }
         Ok(())
     }

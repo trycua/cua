@@ -18,10 +18,13 @@ public sealed class WinFormsKeyboardWindow : Form
     private readonly TextBox _target = new() { Name = "key-target", AccessibleName = "Key target", Top = 20, Left = 20, Width = 260 };
     private readonly TextBox _decoy = new() { Name = "key-decoy", AccessibleName = "Key decoy", Top = 60, Left = 20, Width = 260 };
     // A LinkLabel link is a real windowless UIA child, not a fabricated provider.
+    // Read-only, so type_text skips UIA ValuePattern.SetValue and falls back
+    // to posted WM_CHAR; KeyPress still records every character it receives.
+    private readonly TextBox _charTarget = new() { Name = "char-target", AccessibleName = "Char target", ReadOnly = true, Top = 140, Left = 20, Width = 260 };
     private readonly LinkLabel _link = new() { Name = "key-link-container", AccessibleName = "Link container", Text = "Key link", Top = 100, Left = 20, Width = 260 };
     // WinForms gives every ListItem an InvokePattern whose Invoke only focuses
     // the item, so a click that tries Invoke first never selects it (#8513).
-    private readonly ListBox _list = new() { Name = "list-items", AccessibleName = "List items", Top = 140, Left = 20, Width = 260, Height = 80 };
+    private readonly ListBox _list = new() { Name = "list-items", AccessibleName = "List items", Top = 180, Left = 20, Width = 260, Height = 80 };
     private int _linkClicks;
     private int _activations;
     private int _focusChanges;
@@ -32,6 +35,8 @@ public sealed class WinFormsKeyboardWindow : Form
     private readonly Dictionary<string, int> _targetUpByKey = new();
     private readonly Dictionary<string, int> _decoyDownByKey = new();
     private readonly Dictionary<string, string> _targetModifiersByKey = new();
+    private string _charTargetChars = "";
+    private string _decoyChars = "";
     private string _lastKey = "";
     private string _lastModifiers = "";
 
@@ -39,10 +44,10 @@ public sealed class WinFormsKeyboardWindow : Form
     {
         Text = "CuaTestHarness WinForms Keyboard";
         Width = 340;
-        Height = 280;
+        Height = 320;
         StartPosition = FormStartPosition.CenterScreen;
         _list.Items.AddRange(new object[] { "List alpha", "List bravo", "List charlie" });
-        Controls.AddRange(new Control[] { _target, _decoy, _link, _list });
+        Controls.AddRange(new Control[] { _target, _decoy, _link, _charTarget, _list });
         _list.SelectedIndexChanged += (_, _) => Publish();
         _link.LinkClicked += (_, _) => { _linkClicks++; Publish(); };
         Activated += (_, _) => { _activations++; Publish(); };
@@ -58,6 +63,8 @@ public sealed class WinFormsKeyboardWindow : Form
         };
         _target.KeyUp += (_, e) => { _targetUp++; Count(_targetUpByKey, e.KeyCode); Publish(); };
         _decoy.KeyDown += (_, e) => { _decoyDown++; Count(_decoyDownByKey, e.KeyCode); Publish(); };
+        _charTarget.KeyPress += (_, e) => { _charTargetChars += e.KeyChar; Publish(); };
+        _decoy.KeyPress += (_, e) => { _decoyChars += e.KeyChar; Publish(); };
         _target.TextChanged += (_, _) => Publish();
         _decoy.TextChanged += (_, _) => Publish();
         _target.GotFocus += (_, _) => { _focusChanges++; Publish(); };
@@ -94,6 +101,8 @@ public sealed class WinFormsKeyboardWindow : Form
             decoy_text = _decoy.Text,
             list_selected = _list.SelectedItem as string ?? "",
             list_focused = _list.Focused,
+            char_target_chars = _charTargetChars,
+            decoy_chars = _decoyChars,
         };
         var temporaryPath = $"{_statePath}.{Environment.ProcessId}.tmp";
         File.WriteAllText(temporaryPath, JsonSerializer.Serialize(state));

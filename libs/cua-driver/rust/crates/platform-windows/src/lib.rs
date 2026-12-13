@@ -26,6 +26,8 @@
 
 use cua_driver_core::tool::ToolRegistry;
 
+#[cfg(any(target_os = "windows", test))]
+mod cmdline_quote;
 pub mod diagnostics;
 #[cfg(target_os = "windows")]
 pub mod dpi;
@@ -136,6 +138,8 @@ pub mod input;
 #[cfg(target_os = "windows")]
 pub mod capture;
 mod capture_admission;
+#[cfg(any(target_os = "windows", test))]
+mod capture_source;
 #[cfg(target_os = "windows")]
 mod clipboard;
 

@@ -18,11 +18,11 @@
 
 use cua_driver_core::walk_budget::WalkBudget;
 use windows::core::{Interface, HRESULT};
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, TRUE};
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, TRUE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
@@ -31,11 +31,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
+    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
     UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
     UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
+use windows::Win32::UI::WindowsAndMessaging::{IsChild, IsWindow};
 
 pub mod fg_bypass;
 pub(crate) mod focused_document;
@@ -528,57 +529,39 @@ unsafe fn walk_tree_unsafe(
         &mut walk_state,
     );
 
-    // Fallback for CoreWindow-class apps (Calculator, Settings, older UWPs).
-    // `ElementFromHandle(hwnd)` on a `Windows.UI.Core.CoreWindow` HWND returns
-    // an empty wrapper — the actual XAML tree is registered at the desktop
-    // root as a separate UIA element with the same ProcessId, not as a child
-    // of the hwnd's UIA element. inspect.exe walks from root for these apps;
-    // we mirror that here when the primary path yields nothing actionable.
-    //
-    // Trigger: walk produced zero actionable nodes (the primary path may have
-    // still pushed a wrapper-only node — that's why we filter on
-    // `element_index.is_some()`).
-    //
-    // Stage the fallback walk into fresh accumulators and only swap them in
-    // if the fallback actually finds actionable elements. Otherwise the
-    // wrapper-only node from the primary walk stays the result. Both paths
-    // share the caller's time and node budget.
-    if nodes.iter().filter(|n| n.element_index.is_some()).count() == 0 {
-        // An empty HWND wrapper cannot prove a complete window snapshot. The
-        // fallback may discover controls in other windows of the process, so
-        // it remains discovery evidence rather than an exact-window proof.
+    // A CoreWindow can expose only a wrapper via ElementFromHandle and
+    // register its XAML tree separately under the desktop. Keep the wrapper
+    // unless a root tied to this window supplies actionable controls.
+    if !nodes.iter().any(|n| n.element_index.is_some()) {
         walk_state.mark_incomplete();
-        // SAL windows already returned through the MSAA path above.
-        if !walk_state.budget.expired() {
-            if let Some(target_pid) = pid_from_hwnd(hwnd_win) {
-                let mut fallback_nodes: Vec<UiaNode> = Vec::new();
-                let mut fallback_lines: Vec<(usize, String)> = Vec::new();
-                let mut fallback_counter = 0usize;
-                // The fallback's rows replace the primary walk's, so its
-                // matches start from a full `max_elements`.
-                walk_state.budget.restart_matches();
+        if !walk_state.budget.expired() && IsWindow(Some(hwnd_win)).as_bool() {
+            let mut fallback_nodes: Vec<UiaNode> = Vec::new();
+            let mut fallback_lines: Vec<(usize, String)> = Vec::new();
+            let mut fallback_counter = 0usize;
+            // The fallback's rows replace the primary walk's, so its
+            // matches start from a full `max_elements`.
+            walk_state.budget.restart_matches();
 
-                tracing::debug!(
-                    target: "uia",
-                    "ElementFromHandle returned empty tree for hwnd 0x{hwnd:x}; \
-                     falling back to GetRootElement + filter ProcessId={target_pid}"
-                );
-                walk_root_by_pid(
-                    &automation,
-                    &cache_req,
-                    target_pid,
-                    &mut fallback_nodes,
-                    &mut fallback_lines,
-                    &mut fallback_counter,
-                    &mut walk_state,
-                );
+            tracing::debug!(
+                target: "uia",
+                "ElementFromHandle returned empty tree for hwnd 0x{hwnd:x}; \
+                 falling back to GetRootElement + filter by native window"
+            );
+            walk_window_roots(
+                &automation,
+                &cache_req,
+                hwnd_win,
+                &mut fallback_nodes,
+                &mut fallback_lines,
+                &mut fallback_counter,
+                &mut walk_state,
+            );
 
-                if fallback_nodes.iter().any(|n| n.element_index.is_some()) {
-                    release_walk_nodes(std::mem::replace(&mut nodes, fallback_nodes));
-                    lines = fallback_lines;
-                } else {
-                    release_walk_nodes(fallback_nodes);
-                }
+            if fallback_nodes.iter().any(|n| n.element_index.is_some()) {
+                release_walk_nodes(std::mem::replace(&mut nodes, fallback_nodes));
+                lines = fallback_lines;
+            } else {
+                release_walk_nodes(fallback_nodes);
             }
         }
     }
@@ -596,33 +579,22 @@ unsafe fn walk_tree_unsafe(
     }
 }
 
-/// Resolve the owning process id of `hwnd` via `GetWindowThreadProcessId`.
-/// Returns `None` if the API fails or the HWND is invalid.
-unsafe fn pid_from_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-    let mut pid: u32 = 0;
-    let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if tid == 0 || pid == 0 {
-        None
-    } else {
-        Some(pid)
-    }
+// ApplicationFrameHost can own multiple unrelated frames. A hosted
+// CoreWindow can also run in a different process from its parent frame.
+// Only native window ancestry establishes membership in either case.
+fn root_belongs_to_window(
+    target: HWND,
+    native: Option<HWND>,
+    is_child: impl FnOnce(HWND, HWND) -> bool,
+) -> bool {
+    native.is_some_and(|hwnd| !hwnd.0.is_null() && (hwnd == target || is_child(target, hwnd)))
 }
 
-/// Root-walk UIA fallback for apps whose top-level window is a
-/// `Windows.UI.Core.CoreWindow` (Calculator, Settings, older UWPs).
-///
-/// `ElementFromHandle(CoreWindow_hwnd)` returns an empty wrapper for these —
-/// the actual XAML tree is registered at the desktop root as a sibling
-/// element with the same `ProcessId`. We enumerate the root's children
-/// (filtered by `ProcessId == target_pid`) and walk descendants from there,
-/// reusing the caller's `cache_req` so the same properties + patterns get
-/// pre-fetched as the primary path.
 #[allow(clippy::too_many_arguments)]
-unsafe fn walk_root_by_pid(
+unsafe fn walk_window_roots(
     automation: &IUIAutomation,
     cache_req: &IUIAutomationCacheRequest,
-    target_pid: u32,
+    target: HWND,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
@@ -669,34 +641,17 @@ unsafe fn walk_root_by_pid(
                 continue;
             }
         };
-        // Read ProcessId without a cache — root.FindAll didn't use one.
-        // VARIANT for VT_I4 (UIA's ProcessId type) puts the int at
-        // Anonymous.Anonymous.Anonymous.lVal; mirrors the read_cached_bool
-        // pattern below for VT_BOOL.
-        let pid: u32 = match elem.GetCurrentPropertyValue(UIA_ProcessIdPropertyId) {
-            Ok(v) => {
-                if v.vt() != VT_I4 {
-                    walk_state.mark_incomplete();
-                    continue;
-                }
-                v.Anonymous.Anonymous.Anonymous.lVal as u32
-            }
-            Err(e) => {
-                tracing::debug!(target: "uia", "root child {i} ProcessId read failed: {e}");
-                walk_state.mark_incomplete();
-                continue;
-            }
-        };
-        if pid != target_pid {
+        if !root_belongs_to_window(
+            target,
+            elem.CurrentNativeWindowHandle().ok(),
+            |parent, child| IsChild(parent, child).as_bool(),
+        ) {
             continue;
         }
-        // Match — pull a cached subtree from this element using the same
-        // cache_req shape as the primary path so walk_cached_bounded sees the same
-        // properties + patterns.
         let cached = match elem.BuildUpdatedCache(cache_req) {
             Ok(e) => e,
             Err(e) => {
-                tracing::debug!(target: "uia", "BuildUpdatedCache on pid={target_pid} match failed: {e}");
+                tracing::debug!(target: "uia", "BuildUpdatedCache on root child {i} failed: {e}");
                 walk_state.mark_incomplete();
                 continue;
             }
@@ -1361,6 +1316,26 @@ fn render_lines(lines: &[(usize, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_fallback_excludes_other_frames_in_the_same_host_process() {
+        let settings = HWND(101 as *mut _);
+        let calculator = HWND(102 as *mut _);
+        let settings_core = HWND(103 as *mut _);
+        let calculator_core = HWND(104 as *mut _);
+        let is_child = |parent, child| {
+            (parent, child) == (settings, settings_core)
+                || (parent, child) == (calculator, calculator_core)
+        };
+        let accepts = |native| root_belongs_to_window(settings, native, is_child);
+
+        assert!(!accepts(Some(calculator)));
+        assert!(!accepts(Some(calculator_core)));
+        assert!(!accepts(None));
+        assert!(!accepts(Some(HWND::default())));
+        assert!(accepts(Some(settings)));
+        assert!(accepts(Some(settings_core)));
+    }
 
     #[test]
     fn a_disabled_control_row_says_so() {

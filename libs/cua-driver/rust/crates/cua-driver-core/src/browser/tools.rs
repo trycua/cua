@@ -219,6 +219,39 @@ async fn observe_dom_click(
     }
 }
 
+/// A typing record: confirmed when the field reads back with the typed text, a
+/// suspected no-op when it reads back without it, unverifiable with no readback.
+fn typing_action_record(
+    action: BrowserAction,
+    text_present: Option<bool>,
+    delivered_count: u32,
+) -> ActionExecutionRecord {
+    let builder = match text_present {
+        None => {
+            return action
+                .unverifiable(ActualDelivery::Background)
+                .delivered_count(delivered_count)
+                .build()
+                .expect("a typing record satisfies the stable contract")
+        }
+        Some(true) => action.record(ActionEffect::Confirmed),
+        Some(false) => action.record(ActionEffect::SuspectedNoop),
+    };
+    builder
+        .actual_delivery(ActualDelivery::Background)
+        .delivered_count(delivered_count)
+        .evidence(ActionEvidence {
+            kind: EvidenceKind::BrowserReadback,
+            detail: if text_present == Some(true) {
+                "the field contains the typed text".to_owned()
+            } else {
+                "the field does not contain the typed text".to_owned()
+            },
+        })
+        .build()
+        .expect("a typing record satisfies the stable contract")
+}
+
 fn click_readback_action_record(
     observation: &DomClickObservation,
     action: BrowserAction,
@@ -2347,6 +2380,20 @@ const EDITABLE_AND_FOCUSED_CHECK: &str = "function() { \
         .includes((this.type || 'text').toLowerCase()); \
 }";
 
+/// Readback after typing, evaluated ON the ref's node (`this`): does the field,
+/// or the element inside it that took focus, now contain the typed text?
+/// Returns true or false, or null when the element has no readable value. Only
+/// the boolean leaves the page, never the field's contents (it may be a password).
+const TYPED_TEXT_PRESENT_CHECK: &str = r#"function(text) {
+  const root = this.getRootNode && this.getRootNode();
+  const active = root && root.activeElement;
+  const el = active && (active === this || (this.contains && this.contains(active))) ? active : this;
+  let value = null;
+  if ('value' in el && typeof el.value === 'string') value = el.value;
+  else if (el.isContentEditable) value = el.innerText;
+  return value === null ? null : value.includes(text);
+}"#;
+
 /// Whether the element is a single-line field, where a newline cannot be
 /// content and conventionally means "submit". A textarea or contenteditable
 /// keeps a newline as text, so this is false for them.
@@ -3116,6 +3163,26 @@ impl BrowserTypeTool {
         };
 
         let enter_pressed = enter == EnterDelivery::Pressed;
+        // Read the field back in the same call, so a caller learns whether the text
+        // landed without a separate page read. Not after Enter: the page may already
+        // be submitting or navigating, and the field may be gone or cleared.
+        let text_present = if typed.is_ok() && !enter_pressed && !text.is_empty() {
+            conn.call(
+                Some(cdp),
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": TYPED_TEXT_PRESENT_CHECK,
+                    "arguments": [{ "value": text }],
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|v| v["result"]["value"].as_bool())
+        } else {
+            None
+        };
         let delivered_count = u32::try_from(delivered_chars).unwrap_or(u32::MAX);
         match typed {
             Ok(()) => Ok(ToolResult::text(format!(
@@ -3150,13 +3217,11 @@ impl BrowserTypeTool {
                 // real Enter rather than typed; say so instead of counting it.
                 "enter_pressed": enter_pressed,
             }))
-            .with_action_record(
-                action
-                    .unverifiable(ActualDelivery::Background)
-                    .delivered_count(delivered_count)
-                    .build()
-                    .expect("a typing record satisfies the stable contract"),
-            )),
+            .with_action_record(typing_action_record(
+                action,
+                text_present,
+                delivered_count,
+            ))),
             Err(e) => {
                 let refusal = BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputIncomplete,

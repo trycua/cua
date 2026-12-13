@@ -66,6 +66,8 @@ pub(super) struct FixtureState {
     fail_enter_char: bool,
     /// The single-line field probe errors instead of answering.
     single_line_probe_fails: bool,
+    /// What the post-typing readback returns (`null`: no readable value).
+    typed_text_present: Value,
     /// A synthetic `this.click()` opens a confirm() dialog: the mock emits
     /// `Page.javascriptDialogOpening` and never answers the call.
     click_opens_dialog: bool,
@@ -198,6 +200,7 @@ impl Default for FixtureState {
             completed_key_pairs: 0,
             fail_enter_char: false,
             single_line_probe_fails: false,
+            typed_text_present: Value::Null,
             click_opens_dialog: false,
             dialog_vanished: false,
             trusted_click_opens_dialog: None,
@@ -1046,6 +1049,13 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 let mut reply = MockReply::ok(json!({ "result": { "value": value } }));
                 reply.delay = st.dom_click_readback_delay;
                 reply
+            }
+            "Runtime.callFunctionOn"
+                if call.params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|declaration| declaration.contains("value.includes(text)")) =>
+            {
+                MockReply::ok(json!({ "result": { "value": st.typed_text_present.clone() } }))
             }
             "Runtime.callFunctionOn"
                 if call.params["functionDeclaration"]
@@ -5315,6 +5325,47 @@ async fn typing_into_composed_shadow_input_uses_the_tab_session() {
     );
     assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
     assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+#[tokio::test]
+async fn typing_reads_the_field_back_to_set_its_effect() {
+    for (present, effect) in [
+        (json!(true), "confirmed"),
+        (json!(false), "suspected_noop"),
+        (Value::Null, "unverifiable"),
+    ] {
+        let f = fixture().await;
+        let (target, tab) = bind(&f).await;
+        let snap = snapshot(&f, &target, &tab).await;
+        let input = ref_of(&snap, "main", "Shadow Input");
+        f.state.lock().unwrap().typed_text_present = present.clone();
+
+        let result = BrowserTypeTool::new(f.engine.clone())
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "ref": input,
+                "text": "hi", "session": SESSION
+            }))
+            .await;
+        assert_eq!(structured(&result)["status"], "ok");
+        let public = result
+            .action_record
+            .as_ref()
+            .expect("typing action record")
+            .public_result()
+            .expect("public typing result");
+        let public = serde_json::to_value(public).expect("serialize public result");
+        assert_eq!(public["effect"], effect, "readback {present}: {public}");
+        let readbacks = recorded_calls(&f, "Runtime.callFunctionOn")
+            .into_iter()
+            .filter(|(_, params)| {
+                params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("value.includes(text)"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(readbacks.len(), 1);
+        assert_eq!(readbacks[0].1["arguments"][0]["value"], "hi");
+    }
 }
 
 #[tokio::test]

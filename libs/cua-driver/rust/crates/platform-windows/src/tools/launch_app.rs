@@ -174,7 +174,7 @@ impl Tool for LaunchAppTool {
                 "path":{"type":"string","description":"Full path to executable. Windows-only; takes precedence over name/bundle_id/aumid (but not over `launch_path`)."},
                 "launch_path":{"type":"string","description":"Round-trip the `launch_path` returned by `list_apps`. Highest precedence — when set, this exact string is handed to ShellExecuteEx unchanged. For Windows desktop apps it's the full `.exe` commandline (path + arguments preserved from the source shortcut); for UWP apps it's `shell:appsFolder\\{PackageFamilyName}!{AppId}`. For precise UWP pid capture, prefer `aumid` over `launch_path`."},
                 "urls":{"type":"array","items":{"type":"string"},"description":"URLs to open in the default browser via ShellExecuteEx (no activation)."},
-                "additional_arguments":{"type":"array","items":{"type":"string"},"description":"Extra command-line arguments passed to the launched process (or activation arguments for packaged apps)."},
+                "additional_arguments":{"type":"array","items":{"type":"string"},"description":"Pass one argument per element without adding quotes. Windows quoting preserves spaces and literal quotes. Packaged apps receive the resulting command line as their activation string."},
                 "webkit_inspector_port":{"type":"integer","description":"Accepted for cross-platform parity; no-op on Windows."},
                 "creates_new_application_instance":{"type":"boolean","description":"Accepted for parity; no-op on Windows (ShellExecuteEx always creates a new process)."},
                 "start_minimized":{"type":"boolean","description":"When true, launch the app's window minimized to the taskbar instead of restored-but-not-activated. Use this when the agent wants to drive the app entirely in the background — the user's previously-frontmost window (e.g. terminal) stays visually on top. Desktop launches hold the foreground lock through startup and use SW_SHOWMINNOACTIVE; packaged-app activation remains broker-controlled and receives a best-effort SW_SHOWMINNOACTIVE post-pass. UIA / background dispatch still work on a minimized window; only window screenshots and `delivery_mode:\"foreground\"` need it restored."}
@@ -429,7 +429,7 @@ impl Tool for LaunchAppTool {
         // there. No-op for AUMID tokens / plain paths without args / UWP
         // `shell:appsFolder\..!..` tokens.
         let (target_file_opt, extra_joined) = {
-            let base_extra = extra_args.join(" ");
+            let base_extra = crate::cmdline_quote::join_windows_args(&extra_args);
             if launch_path_opt.is_some() {
                 if let Some(t) = resolved_target.as_deref() {
                     let (file, args_tail) = split_launchable_target(t);

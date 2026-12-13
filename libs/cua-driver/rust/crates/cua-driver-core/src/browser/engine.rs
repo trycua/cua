@@ -465,11 +465,16 @@ const MAX_SEMANTIC_DOM_SCAN_NODES: usize = 50_000;
 struct DomCoverageScan {
     truncated: Vec<i64>,
     visited_nodes: usize,
-    budget_exhausted: bool,
+}
+
+impl DomCoverageScan {
+    fn budget_exhausted(&self) -> bool {
+        self.visited_nodes > MAX_SEMANTIC_DOM_SCAN_NODES
+    }
 }
 
 fn scan_dom_coverage(value: &Value, scan: &mut DomCoverageScan) {
-    if scan.budget_exhausted {
+    if scan.budget_exhausted() {
         return;
     }
     match value {
@@ -481,8 +486,7 @@ fn scan_dom_coverage(value: &Value, scan: &mut DomCoverageScan) {
         Value::Object(object) => {
             if object.contains_key("nodeType") {
                 scan.visited_nodes += 1;
-                if scan.visited_nodes > MAX_SEMANTIC_DOM_SCAN_NODES {
-                    scan.budget_exhausted = true;
+                if scan.budget_exhausted() {
                     return;
                 }
                 let expected = object
@@ -2921,7 +2925,7 @@ impl BrowserEngine {
         for _ in 0..MAX_SEMANTIC_DOM_HYDRATION_CALLS {
             let mut scan = DomCoverageScan::default();
             scan_dom_coverage(&document, &mut scan);
-            if scan.budget_exhausted {
+            if scan.budget_exhausted() {
                 break;
             }
             let Some(backend_node_id) = scan
@@ -3494,6 +3498,29 @@ async fn live_title(conn: &Arc<CdpConnection>, cdp_target_id: &str, fallback: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dom_coverage_scan_collects_at_the_budget_and_stops_past_it() {
+        let truncated = |backend_node_id: i64| {
+            json!({
+                "nodeType": 1,
+                "backendNodeId": backend_node_id,
+                "childNodeCount": 1,
+                "children": [],
+            })
+        };
+        let siblings = json!([truncated(101), truncated(102), truncated(103)]);
+        let mut scan = DomCoverageScan {
+            visited_nodes: MAX_SEMANTIC_DOM_SCAN_NODES - 1,
+            ..DomCoverageScan::default()
+        };
+
+        scan_dom_coverage(&siblings, &mut scan);
+
+        assert_eq!(scan.truncated, vec![101]);
+        assert_eq!(scan.visited_nodes, MAX_SEMANTIC_DOM_SCAN_NODES + 1);
+        assert!(scan.budget_exhausted());
+    }
 
     /// A platform whose remote-debugging cleanup blocks the calling thread
     /// for `delay` and then fails, as a stuck browser UI would.

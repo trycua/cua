@@ -193,7 +193,8 @@ impl ExactWindowObservation {
 
     fn exact_window_front_in_process_on_display(self, window_id: u32) -> bool {
         self.target_visible_ordinary
-            && self.matches_target_or_attached_sheet(self.process_front_window_on_display, window_id)
+            && self
+                .matches_target_or_attached_sheet(self.process_front_window_on_display, window_id)
     }
 
     fn exact_window_frontmost_ordinary(self, window_id: u32) -> bool {
@@ -409,7 +410,10 @@ pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
     let Ok(app) = running_application(pid) else {
         return false;
     };
-    let key_target = native_key_target(crate::ax::bindings::focused_window_id_of_pid(pid), window_id);
+    let key_target = native_key_target(
+        crate::ax::bindings::focused_window_id_of_pid(pid),
+        window_id,
+    );
     crate::input::skylight::set_front_process_persistently(pid, window_id);
     crate::input::skylight::make_exact_window_key(pid, key_target);
     unsafe {
@@ -630,8 +634,10 @@ impl BringToFrontTool {
             // native-key. Pair both with public Cocoa activation and re-assert
             // only the exact AX window below; the three independent
             // postconditions remain authoritative over every request receipt.
-            let key_target =
-                native_key_target(crate::ax::bindings::focused_window_id_of_pid(pid), window_id);
+            let key_target = native_key_target(
+                crate::ax::bindings::focused_window_id_of_pid(pid),
+                window_id,
+            );
             let skylight_process_accepted =
                 crate::input::skylight::set_front_process_persistently(pid, window_id);
             let skylight_exact_accepted =
@@ -1102,7 +1108,10 @@ mod tests {
             })
         );
         // Below the target.
-        assert_eq!(occluding_window(&[target.clone(), covering(5)], 7, None), None);
+        assert_eq!(
+            occluding_window(&[target.clone(), covering(5)], 7, None),
+            None
+        );
         // Front, but on the other display.
         assert_eq!(
             occluding_window(&[target.clone(), window(400, 200, 20, 2000.0)], 7, None),
@@ -1409,7 +1418,8 @@ mod tests {
     }
 
     #[test]
-    fn nested_modal_sheet_satisfies_root_and_intermediate_sheet_but_rejects_sibling_or_parent_above() {
+    fn nested_modal_sheet_satisfies_root_and_intermediate_sheet_but_rejects_sibling_or_parent_above(
+    ) {
         // GoToWindow 82 -> NSOpenPanel 70 -> MainWindow 43.
         let nested = ExactWindowObservation {
             workspace_frontmost_pid: Some(42),

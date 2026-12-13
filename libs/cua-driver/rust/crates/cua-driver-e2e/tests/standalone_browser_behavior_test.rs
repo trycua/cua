@@ -6369,7 +6369,17 @@ fn run_type_replace(spec: &BrowserSpec) {
         spec.name
     );
     execute_case(case(&spec.name, "browser_type_replace"), |evidence| {
-        let mut fixture = launch_browser(spec, &scenario);
+        let html = standalone_fixture_html().replace(
+            "</body>",
+            r#"<input type="email" id="email-input" data-cua-id="email-input"
+                      aria-label="email-input" value="old@example.com" />
+                <input type="date" id="date-input" data-cua-id="date-input"
+                      aria-label="date-input" value="2026-12-13" />
+                <input type="range" id="range-input" data-cua-id="range-input"
+                      aria-label="range-input" value="42" />
+                </body>"#,
+        );
+        let mut fixture = launch_browser_with_html(spec, &scenario, html);
         *evidence = recording_evidence(fixture.driver.recording_dir());
         let session = format!("standalone-type-replace-{}", fixture.pid);
         prepare_same_space_attachment(&mut fixture, &session);
@@ -6377,42 +6387,46 @@ fn run_type_replace(spec: &BrowserSpec) {
             let (target, tab, snapshot) = bind(fixture, &session);
             let input_ref = ref_by_label(&snapshot, "id=txt-input");
             let number_input_ref = ref_by_label(&snapshot, "id=number-input");
+            let email_input_ref = ref_by_label(&snapshot, "id=email-input");
+            let range_input_ref = ref_by_label(&snapshot, "id=range-input");
+            let date_input_ref = ref_by_label(&snapshot, "id=date-input");
 
-            let mut type_text = |text: &str, replace: Option<bool>, mode: Option<&str>| {
-                let mut args = serde_json::json!({
-                    "target_id": target,
-                    "tab_id": tab,
-                    "ref": input_ref,
-                    "text": text,
-                    "session": session,
-                });
-                if let Some(replace) = replace {
-                    args["replace"] = serde_json::json!(replace);
-                }
-                if let Some(mode) = mode {
-                    args["mode"] = serde_json::json!(mode);
-                }
-                let response = fixture.driver.call("browser_type", args);
-                assert_eq!(
-                    response.action_effect(),
-                    Some("unverifiable"),
-                    "{}",
-                    response.raw
-                );
-                response
-            };
+            let mut type_text =
+                |input_ref: &str, text: &str, replace: Option<bool>, mode: Option<&str>| {
+                    let mut args = serde_json::json!({
+                        "target_id": target,
+                        "tab_id": tab,
+                        "ref": input_ref,
+                        "text": text,
+                        "session": session,
+                    });
+                    if let Some(replace) = replace {
+                        args["replace"] = serde_json::json!(replace);
+                    }
+                    if let Some(mode) = mode {
+                        args["mode"] = serde_json::json!(mode);
+                    }
+                    let response = fixture.driver.call("browser_type", args);
+                    assert_eq!(
+                        response.action_effect(),
+                        Some("unverifiable"),
+                        "{}",
+                        response.raw
+                    );
+                    response
+                };
 
             // The default must keep appending. This is the control: without it
             // a passing replace case could simply mean the tool always sets.
-            type_text("first", None, None);
+            type_text(&input_ref, "first", None, None);
             wait_for_value(&fixture.server, "txt-input", "first");
-            type_text("second", None, None);
+            type_text(&input_ref, "second", None, None);
             wait_for_value(&fixture.server, "txt-input", "firstsecond");
 
             // replace=true sets the field instead of extending it. The narrow
             // action result does not duplicate page state; the fixture is the
             // independent postcondition oracle.
-            let replaced = type_text("third🙂", Some(true), None);
+            let replaced = type_text(&input_ref, "third🙂", Some(true), None);
             wait_for_value(&fixture.server, "txt-input", "third🙂");
             assert_eq!(
                 replaced.action_effect(),
@@ -6423,7 +6437,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             assert!(replaced.structured().get("replaced_chars").is_none());
 
             // The trusted keystroke path replaces through the same selection.
-            let replaced_unicode = type_text("fourth", Some(true), Some("keystrokes"));
+            let replaced_unicode = type_text(&input_ref, "fourth", Some(true), Some("keystrokes"));
             wait_for_value(&fixture.server, "txt-input", "fourth");
             assert_eq!(
                 replaced_unicode.action_effect(),
@@ -6433,7 +6447,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             );
 
             // Empty text with replace=true is the only way to clear a field.
-            let cleared = type_text("", Some(true), None);
+            let cleared = type_text(&input_ref, "", Some(true), None);
             wait_for_value(&fixture.server, "txt-input", "");
             assert_eq!(
                 cleared.action_effect(),
@@ -6442,32 +6456,67 @@ fn run_type_replace(spec: &BrowserSpec) {
                 cleared.raw
             );
 
-            // Input types without a real selection API must fail closed. If
-            // this silently proceeded, Input.insertText would append and turn
-            // 42 into 427 while reporting a successful replacement.
-            let unsupported = fixture.driver.call(
-                "browser_type",
-                serde_json::json!({
-                    "target_id": target,
-                    "tab_id": tab,
-                    "ref": number_input_ref,
-                    "text": "7",
-                    "replace": true,
-                    "session": session,
-                }),
-            );
-            assert_eq!(
-                unsupported.action_effect(),
-                Some("refused"),
-                "{}",
-                unsupported.raw
-            );
-            assert!(
-                unsupported.text().contains("browser_action_unavailable"),
-                "{}",
-                unsupported.raw
-            );
-            wait_for_value(&fixture.server, "number-input", "42");
+            // Email and number inputs support select(), but expose no selection
+            // offsets. Both input paths must replace, clear, and refill them.
+            for (id, input_ref, first, second) in [
+                (
+                    "email-input",
+                    &email_input_ref,
+                    "first@example.com",
+                    "next@example.com",
+                ),
+                ("number-input", &number_input_ref, "123", "456"),
+            ] {
+                for mode in ["insert_text", "keystrokes"] {
+                    for text in [first, second, "", first, "", ""] {
+                        type_text(input_ref, text, Some(true), Some(mode));
+                        wait_for_value(&fixture.server, id, text);
+                    }
+                }
+            }
+
+            // A date input reaches selection but cannot expose a verified
+            // text selection. A slider is rejected by the earlier editability
+            // check. Neither may be admitted just because offsets are null.
+            for (input_ref, id, value, code) in [
+                (
+                    &date_input_ref,
+                    "date-input",
+                    "2026-12-13",
+                    "browser_action_unavailable",
+                ),
+                (
+                    &range_input_ref,
+                    "range-input",
+                    "42",
+                    "browser_input_trust_unavailable",
+                ),
+            ] {
+                let unsupported = fixture.driver.call(
+                    "browser_type",
+                    serde_json::json!({
+                        "target_id": target,
+                        "tab_id": tab,
+                        "ref": input_ref,
+                        "text": "7",
+                        "replace": true,
+                        "session": session,
+                    }),
+                );
+                assert_eq!(
+                    unsupported.action_effect(),
+                    Some("refused"),
+                    "{}",
+                    unsupported.raw
+                );
+                assert_eq!(
+                    unsupported.structured()["error"]["code"],
+                    code,
+                    "{}",
+                    unsupported.raw
+                );
+                wait_for_value(&fixture.server, id, value);
+            }
 
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         })

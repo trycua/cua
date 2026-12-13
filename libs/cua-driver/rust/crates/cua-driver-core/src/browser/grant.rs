@@ -211,10 +211,6 @@ impl ExistingProfileGrants {
         Self::default()
     }
 
-    pub(crate) fn with_parked_idle_ttl(parked_idle_ttl: Duration) -> Self {
-        Self::with_ttls(parked_idle_ttl, GRANT_ABSOLUTE_TTL)
-    }
-
     pub(crate) fn with_ttls(parked_idle_ttl: Duration, absolute_ttl: Duration) -> Self {
         Self {
             inner: Default::default(),
@@ -239,11 +235,6 @@ impl ExistingProfileGrants {
     /// How long a parked socket outlives its session.
     pub fn parked_idle_ttl(&self) -> Duration {
         self.parked_idle_ttl
-    }
-
-    /// How long a grant may live from the consent prompt, however active.
-    pub fn absolute_ttl(&self) -> Duration {
-        self.absolute_ttl
     }
 
     // Minting deliberately captures the complete immutable browser grant in
@@ -1042,7 +1033,7 @@ mod tests {
         let absolute = Duration::from_secs(60);
         let grants = ExistingProfileGrants::with_ttls(idle, absolute);
         assert_eq!(grants.parked_idle_ttl(), idle);
-        assert_eq!(grants.absolute_ttl(), absolute);
+        assert_eq!(grants.absolute_ttl, absolute);
         mint(&grants, "a", false);
         let key = ExistingProfileGrants::key("a", None, 42);
         {

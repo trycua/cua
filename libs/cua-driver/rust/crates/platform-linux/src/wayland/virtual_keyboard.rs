@@ -136,21 +136,27 @@ fn text_keymap(chars: &[char]) -> String {
     map
 }
 
+/// Why [`type_text`] did not deliver its text.
+pub(super) enum TextError {
+    /// Nothing was sent, so another route may type the text.
+    Unavailable(anyhow::Error),
+    /// Input may have started, so no route may replay it.
+    Refused(anyhow::Error),
+}
+
 /// Literal text on printable physical keys, in one virtual-keyboard lifetime.
 /// Each keymap is bounded; it changes only between completed key pairs.
-pub(super) fn type_text(text: &str, gap: std::time::Duration) -> crate::routes::Outcome<()> {
-    use crate::routes::Outcome;
+pub(super) fn type_text(text: &str, gap: std::time::Duration) -> Result<(), TextError> {
     // KWin's bound input filter observes only libei, never virtual keyboards.
     if super::kwin_gate::armed() {
-        return Outcome::NotApplicable;
+        return Err(TextError::Unavailable(anyhow::anyhow!(
+            "KWin input goes through libei"
+        )));
     }
-    let text = match super::text_keys::typable_text(text) {
-        Ok(text) => text,
-        Err(error) => return Outcome::Refused(error),
-    };
+    let text = super::text_keys::typable_text(text).map_err(TextError::Refused)?;
     let chars: Vec<char> = text.chars().collect();
     let Some(first) = chars.chunks(TEXT_CODES.len()).next() else {
-        return Outcome::Done(());
+        return Ok(());
     };
     let mut started = false;
     let result = with_keyboard(&text_keymap(first), |keyboard, queue, state| {
@@ -176,13 +182,15 @@ pub(super) fn type_text(text: &str, gap: std::time::Duration) -> crate::routes::
         }
         Ok(())
     });
-    match result {
-        Ok(()) => Outcome::Done(()),
-        Err(error) if started => Outcome::Refused(
-            error.context("text input may be partial; read the field before retrying"),
-        ),
-        Err(_) => Outcome::NotApplicable,
-    }
+    result.map_err(|error| {
+        if started {
+            TextError::Refused(
+                error.context("text input may be partial; read the field before retrying"),
+            )
+        } else {
+            TextError::Unavailable(error)
+        }
+    })
 }
 
 pub(super) fn hotkey(modifiers: &[String], key: &str) -> anyhow::Result<()> {

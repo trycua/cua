@@ -3506,20 +3506,38 @@ impl KeyboardRoute {
 
 fn virtual_text(window: Option<u64>, text: &str, gap: std::time::Duration) -> Outcome<()> {
     match virtual_keyboard::type_text(text, gap) {
-        Outcome::Done(()) => {
+        Ok(()) => {
             note_route(KeyboardVia::VirtualKeyboard);
             Outcome::Done(())
         }
-        Outcome::Refused(error) => Outcome::Refused(error),
-        Outcome::NotApplicable => with_wtype_libei_fallback(
-            || {
-                libei_wait_keyboard_ready()?;
-                window.map_or(Ok(()), activate_window_for_input)?;
-                paced_text(text, gap, libei_type_text)
-            },
-            Ok("virtual keyboard unavailable before typing".into()),
-        )
-        .into(),
+        Err(virtual_keyboard::TextError::Refused(error)) => Outcome::Refused(error),
+        Err(virtual_keyboard::TextError::Unavailable(error)) => {
+            virtual_text_libei_fallback(window, text, gap, error).into()
+        }
+    }
+}
+
+/// Type through libei on a portal-input build when the virtual keyboard sent
+/// nothing; otherwise refuse with the virtual keyboard's own cause.
+fn virtual_text_libei_fallback(
+    window: Option<u64>,
+    text: &str,
+    gap: std::time::Duration,
+    error: anyhow::Error,
+) -> anyhow::Result<()> {
+    #[cfg(feature = "portal-input")]
+    {
+        tracing::info!(
+            "virtual keyboard unavailable ({error:#}); falling back to libei/portal typing"
+        );
+        libei_wait_keyboard_ready()?;
+        window.map_or(Ok(()), activate_window_for_input)?;
+        paced_text(text, gap, libei_type_text)
+    }
+    #[cfg(not(feature = "portal-input"))]
+    {
+        let _ = (window, text, gap);
+        Err(error.context("virtual keyboard unavailable; nothing was typed"))
     }
 }
 

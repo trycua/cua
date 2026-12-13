@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Prepare a fresh GitHub-hosted macOS 26 runner and run one canonical E2E lane.
 # The shared, native, and capture lanes partition the repo-local matrix. The
-# browser lane runs the standalone installed Chrome/Edge matrix, which the Lume
-# gate runs after its repo-local matrix.
+# browser lane runs the standalone Chrome/Edge matrix plus Helium when installed
+# by the hosted workflow.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,6 +22,11 @@ STANDALONE_BROWSER_APPS=(
   "/Applications/Google Chrome.app|com.google.Chrome|EQHXZ8M8AV"
   "/Applications/Microsoft Edge.app|com.microsoft.edgemac|UBF8T346G9"
 )
+# The hosted browser lane enables Helium after installing the pinned app.
+if [[ "${CUA_E2E_INCLUDE_HELIUM:-0}" == 1 ]]; then
+  STANDALONE_BROWSER_PRODUCTS+=",helium"
+  STANDALONE_BROWSER_APPS+=("/Applications/Helium.app|net.imput.helium|S4Q33XPHB4")
+fi
 KEYCHAIN="${RUNNER_TEMP:-}/cua-driver-hosted-signing.keychain-db"
 DAEMON_SOCKET="${HOME}/Library/Caches/cua-driver-local/cua-driver-local.sock"
 SCREEN_CAPTURE_APPROVALS="${HOME}/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"

@@ -162,7 +162,7 @@ impl Tool for TypeTextTool {
         // UIA/WM_CHAR path can't establish on its own, then fall through to the
         // focused-window WM_CHAR path below (which lands once focused). Reuses
         // ClickTool's exact coordinate translation + delivery_mode. Mirrors macOS.
-        {
+        let px_focus = {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
             if let (Some(cx), Some(cy)) = (px, py) {
@@ -191,22 +191,12 @@ impl Tool for TypeTextTool {
                 {
                     return e;
                 }
-                // elem_idx stays None → the type path below writes to the now-
-                // focused element via the WM_CHAR (key_events) rung.
+                true
+            } else {
+                false
             }
-        }
-
-        // Same no-raise guard as click: a XAML/WPF ValuePattern.SetValue handler
-        // calls UIElement.Focus()→SetForegroundWindow; WS_EX_NOACTIVATE on the
-        // target makes that a no-op while the value still gets set. Safe because
-        // type_text never uses the SendInput foreground-swap path. No-op for
-        // delivery_mode:"foreground" and when no window_id was given.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(h as *mut _),
-            )),
-            _ => None,
         };
+
         let _delay_ms = cua_driver_core::type_pacing::delay_from_args(&args);
         let hwnd = match hwnd_opt {
             Some(h) => h,
@@ -229,6 +219,20 @@ impl Tool for TypeTextTool {
                     }
                 }
             }
+        };
+        if elem_idx.is_none() && delivery.is_background() && !px_focus {
+            if let Some(refusal) =
+                super::impl_::refuse_if_window_unanswered(hwnd, "type_text").await
+            {
+                return refusal;
+            }
+        }
+        // SetWindowLongPtr can block on a hung app. Probe before arming this guard.
+        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
+            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
+                windows::Win32::Foundation::HWND(h as *mut _),
+            )),
+            _ => None,
         };
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;

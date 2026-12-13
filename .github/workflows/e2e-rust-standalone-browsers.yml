@@ -198,6 +198,10 @@ jobs:
             os: ubuntu-latest
             artifact: rust-browser-linux-x11-brave
             products: brave
+          - label: Linux X11
+            os: ubuntu-latest
+            artifact: rust-browser-linux-x11-helium
+            products: helium
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -269,6 +273,22 @@ jobs:
           # the Chrome payload is normalized to above.
           sudo chown root:root /opt/brave.com /opt/brave.com/brave /opt/brave.com/brave/brave
           sudo chmod go-w /opt/brave.com /opt/brave.com/brave /opt/brave.com/brave/brave
+      - name: Download pinned Helium on Linux
+        if: matrix.products == 'helium'
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 --output /tmp/helium.deb \
+            https://github.com/imputnet/helium-linux/releases/download/0.18.1.1/helium-bin_0.18.1.1-1_amd64.deb
+          echo 'c85c270cc5eca756c1a48fab2c4d414b83345c5a7e4b78601e1decdb3ed84805  /tmp/helium.deb' | sha256sum --check
+      - name: Install pinned Helium on Linux
+        if: matrix.products == 'helium'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: /tmp/helium.deb
+      - name: Check Helium package
+        if: matrix.products == 'helium'
+        shell: bash
+        run: dpkg-query -W helium-bin
       - name: Build source driver on Linux
         shell: bash
         run: cargo build --release -p cua-driver --features portal-input --manifest-path libs/cua-driver/rust/Cargo.toml

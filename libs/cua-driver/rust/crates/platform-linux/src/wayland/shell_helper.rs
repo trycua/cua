@@ -1325,8 +1325,9 @@ mod tests {
     #[test]
     fn bundled_helper_uses_host_owned_modifier_badge_chips() {
         assert!(EXTENSION_SOURCE.contains("GetVersion()"));
-        // v12 draws the tip, not the canvas centre, on the cursor point.
-        assert!(EXTENSION_SOURCE.contains("return 12;"));
+        // v13 adds Move(id, x, y) for compositor-side window placement.
+        assert!(EXTENSION_SOURCE.contains("return 13;"));
+        assert!(EXTENSION_SOURCE.contains("<method name=\"Move\">"));
         assert!(EXTENSION_SOURCE.contains("PlayCursorPath(trackJson)"));
         assert!(EXTENSION_SOURCE.contains("SetCursorLook(lookJson)"));
         assert!(EXTENSION_SOURCE.contains("function drawCursorHalo"));
@@ -1356,7 +1357,7 @@ mod tests {
         assert!(!EXTENSION_SOURCE.contains("function drawModifiers"));
         let metadata: serde_json::Value =
             serde_json::from_str(EXTENSION_METADATA).expect("valid bundled helper metadata");
-        assert_eq!(metadata["version"], 12);
+        assert_eq!(metadata["version"], 13);
 
         for action in [
             "idle", "observe", "click", "drag", "scroll", "text", "key", "navigate", "app",

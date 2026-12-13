@@ -53,9 +53,10 @@ forward Jev or any other decision-provider credential.
 ## Capture, parse, act once, and reobserve
 
 Use one persistent MCP connection or one typed SDK runtime for the stateful
-loop. A one-shot CLI tool call owns a disposable runtime, so a later process
-cannot resolve its `capture_id`. Keep the four stages separate within the same
-runtime:
+loop. Over the CLI, pass the same explicit `session` label on the capture, the
+parse, and the action: an unnamed one-shot CLI call's session ends with that
+call, so a later call cannot resolve its `capture_id`. Keep the four stages
+separate within the same session:
 
 1. Capture the exact native window with `get_window_state`, or an explicitly
    authorized desktop with `get_desktop_state`. Use a
@@ -97,8 +98,13 @@ move, scroll, navigation, display-layout change, or target-identity change.
 - `not_installed`: the optional `cua-perception` extension is absent. Continue with
   accessibility, browser, or caller-owned visual reasoning unless the user has
   chosen to inspect and install the extension.
-- `capture_not_found`, `capture_expired`, `capture_stale`, or
-  `capture_generation_mismatch`: take a fresh capture and parse that new ID.
+- `capture_not_found` or `capture_generation_mismatch`: first check that the
+  capture and this call passed the same explicit `session` label. Without one,
+  every CLI call gets its own short-lived session, so a fresh capture fails the
+  same way. With matching labels, take a fresh capture in that session and
+  parse that new ID.
+- `capture_expired` or `capture_stale`: take a fresh capture and parse that
+  new ID.
 - `unsupported_target` or `unsupported_platform`: use another observation
   route and preserve the reported limitation.
 - `incompatible_protocol` or `artifact_invalid`: stop using the extension;

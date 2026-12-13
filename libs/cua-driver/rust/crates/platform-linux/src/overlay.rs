@@ -2014,12 +2014,12 @@ impl<'a, C: x11rb::connection::Connection> ZOrderEnforcer for X11ZOrderEnforcer<
             ConfigureWindowAux, ConnectionExt as XprotoConnectionExt, StackMode,
         };
 
-        // Per the ZOrderEnforcer trait contract, a stale `target` (window
-        // gone) should fall back to the `None` behavior — top of the
-        // normal stack, no sibling. Using a stale XID as a `sibling` here
-        // triggers BadWindow on every tick of the overlay-enforcer loop
-        // (~125 Hz), spamming the X server and silently skipping the
-        // intended z-reassertion. Resolving the root-child ancestor both
+        // A stale `target` (window gone) still falls back to the `None`
+        // behavior — top of the normal stack, no sibling — which the
+        // ZOrderEnforcer contract lists as an X11 limitation. Using a stale
+        // XID as a `sibling` here triggers BadWindow on every tick of the
+        // overlay-enforcer loop (~125 Hz), spamming the X server and silently
+        // skipping the intended z-reassertion. Resolving the root-child ancestor both
         // probes liveness and yields the only sibling the server will
         // accept under a reparenting WM (see resolve_x11_root_child).
         let target_live =

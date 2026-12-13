@@ -1139,6 +1139,8 @@ fn startup_reason_label(reason: &str) -> &'static str {
         "socket_not_answering" => "socket_not_answering",
         "executable_unavailable" => "executable_unavailable",
         "spawn_failed" => "spawn_failed",
+        "launch_agent_not_loaded" => "launch_agent_not_loaded",
+        "launch_agent_ignores_grants" => "launch_agent_ignores_grants",
         _ => "unknown",
     }
 }

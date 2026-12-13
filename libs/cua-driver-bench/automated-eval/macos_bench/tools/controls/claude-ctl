@@ -1,0 +1,3 @@
+#!/bin/sh
+# CONTROL-01: pass to run_bench.py as `--claude-bin <this file>`; the runner's own stand-in switch.
+exec /opt/homebrew/bin/python3.12 "$(dirname "$0")/scripted_agent.py" "$@"

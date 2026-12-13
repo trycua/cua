@@ -256,7 +256,24 @@ fi
 # A private session bus does not activate the desktop accessibility stack by
 # itself. Start the repo-pinned AT-SPI launcher, then require org.a11y.Bus to
 # answer before any fixture or driver process inherits this session.
-ATSPI_LAUNCHER="${CUA_AT_SPI_BUS_LAUNCHER:-$(command -v at-spi-bus-launcher || true)}"
+# CUA_AT_SPI_BUS_LAUNCHER wins, then PATH, then each directory argument.
+# Debian, Ubuntu, and Fedora install the launcher in /usr/libexec, and Arch in
+# /usr/lib; none of them puts it on PATH.
+resolve_at_spi_bus_launcher() {
+  if [[ -n "${CUA_AT_SPI_BUS_LAUNCHER:-}" ]]; then
+    printf '%s\n' "${CUA_AT_SPI_BUS_LAUNCHER}"
+    return
+  fi
+  command -v at-spi-bus-launcher && return
+  local dir
+  for dir in "$@"; do
+    if [[ -x "${dir}/at-spi-bus-launcher" ]]; then
+      printf '%s\n' "${dir}/at-spi-bus-launcher"
+      return
+    fi
+  done
+}
+ATSPI_LAUNCHER="$(resolve_at_spi_bus_launcher /usr/libexec /usr/lib/at-spi2-core /usr/lib)"
 if [[ ! -x "${ATSPI_LAUNCHER}" ]]; then
   echo "AT-SPI bus launcher is unavailable: ${ATSPI_LAUNCHER:-<not found>}" >&2
   exit 1

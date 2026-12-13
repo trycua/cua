@@ -85,6 +85,13 @@ accessibility data was captured, and the required trajectory and finalized MP4
 remain present. Any
 other missing image still fails closed.
 
+Application-state capture retries a walk that returns no tree: up to three
+attempts on every platform, with 150 ms then 300 ms of backoff and a budget
+that doubles each retry. A transient accessibility timeout therefore does not
+cost a turn its `after_state.json`. A turn that needed a retry records
+`attempts` and `retried_after` in its evidence manifest; a failure that persists
+through all attempts is still classified `capture_failed`.
+
 A click-family call refused before its target can be resolved is the other
 explicit non-capture case: `action.json` records `result_error: true` without a
 `click_point`, and `evidence.json` records the click phase as

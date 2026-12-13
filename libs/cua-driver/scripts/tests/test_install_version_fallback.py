@@ -645,6 +645,10 @@ def _run_download(
                         printf '401'
                         return 0
                         ;;
+                    edge618)
+                        printf '618'
+                        return 0
+                        ;;
                     network)
                         printf '000'
                         return 7
@@ -687,6 +691,15 @@ def test_unix_download_retries_transient_failure_without_fallback(
     assert sleeps == ["5", "10", "15", "30", "30", "30"]
     assert "download failed after 7 attempt(s)" in stderr
     assert "refusing to fall back to an older release" in stderr
+
+
+@requires_posix_bash
+def test_unix_download_retries_non_standard_status_618(tmp_path: Path) -> None:
+    returncode, calls, stderr, sleeps = _run_download(tmp_path, "edge618")
+    assert returncode == 1
+    assert len(calls) == 7
+    assert sleeps == ["5", "10", "15", "30", "30", "30"]
+    assert "HTTP 618" in stderr
 
 
 @requires_posix_bash

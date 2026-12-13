@@ -981,6 +981,18 @@ pub struct ScrollInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "scroll_amount_schema")]
     pub amount: Option<u64>,
+    /// `background` keeps the user's pointer and focus; `foreground` may use the real pointer.
+    /// A desktop target scrolls with the real pointer, so it refuses `background` with
+    /// `background_unavailable`; pass `foreground` there, as for a desktop click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "input_delivery_mode_schema")]
+    #[uniffi(default = None)]
+    pub delivery_mode: Option<InputDeliveryMode>,
+}
+
+impl ScrollInput {
+    pub const DESKTOP_BACKGROUND_MESSAGE: &'static str =
+        "desktop scrolls require delivery_mode:\"foreground\"; background delivery is unavailable for desktop targets";
 }
 
 impl ToolInput for ScrollInput {

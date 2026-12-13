@@ -12,16 +12,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import uuid
 import json
 import os
+import uuid
 from pathlib import Path
 from typing import Any
 
+from driver_env import driver_environment
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-
-from driver_env import driver_environment
 from run import Driver
 from run_native import find_window
 
@@ -43,7 +42,9 @@ def sanitize(payload: dict[str, Any], source: str) -> dict[str, Any]:
     return result
 
 
-async def capture(pid: int, title: str, source: str, max_depth: int | None = None) -> dict[str, Any]:
+async def capture(
+    pid: int, title: str, source: str, max_depth: int | None = None
+) -> dict[str, Any]:
     params = StdioServerParameters(
         command=os.getenv("CUA_DRIVER_BIN", "cua-driver"), args=["mcp"], env=driver_environment()
     )
@@ -71,7 +72,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pid", type=int, required=True)
     parser.add_argument("--title", required=True, help="exact task window title")
-    parser.add_argument("--source", required=True, help="fixture provenance, e.g. harness and Driver version")
+    parser.add_argument(
+        "--source", required=True, help="fixture provenance, e.g. harness and Driver version"
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-depth", type=int, help="the task scope's walk depth, if it sets one")
     args = parser.parse_args()

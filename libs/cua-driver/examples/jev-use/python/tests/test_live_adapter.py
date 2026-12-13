@@ -44,8 +44,7 @@ class LiveAdapterTest(unittest.TestCase):
         snapshot["refs"][0]["value"] = "expected"
         payload = json.loads(
             (
-                Path(__file__).resolve().parents[2]
-                / "fixtures/parse-visual-regions-submit-v1.json"
+                Path(__file__).resolve().parents[2] / "fixtures/parse-visual-regions-submit-v1.json"
             ).read_text(encoding="utf-8")
         )
         visual = parse_visual_regions(

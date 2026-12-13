@@ -34,6 +34,36 @@ Use a container for most Linux work: it starts fastest and runs on the most
 computers. Use a VM for Windows or macOS, or a full Linux desktop OS. Use a
 microVM to run any Linux image, such as untrusted code, behind its own kernel.
 
+### What a stopped container Space keeps
+
+Stopping a container Space keeps its files. Your home directory, `/opt` and
+`/var/tmp` are there after the next start. `/tmp` is memory in gVisor and starts
+empty, as it does after a reboot, and processes start again (the Space boots).
+
+Ask for it on create with `files`: `cua spaces create IMAGE --files keep`, the
+`files` option of `create_space`, or `files` in the SDKs. `keep` is the default.
+
+```bash skip="host-install"
+cua spaces create ghcr.io/trycua/linux:24.04-slim --files discard
+```
+
+A Space that keeps its files runs on plain gVisor (`runsc`) with its root
+filesystem on the engine's disk (`--overlay2=none --host-uds=create`, which the
+built-in runtime registers). It starts cold and does not take memory
+checkpoints: a checkpoint and a fork carry its files, not its memory, and
+writes that sync to disk are slower.
+
+`discard` runs the Space under the `cua-runsc` wrapper where the engine has it,
+so it starts warm from a memory checkpoint and can be checkpointed and forked
+with its memory, and its root filesystem is gone after a stop. Keep files you
+need on a [Cua Volume](/spaces/guides/cua-volume). `keep` fails with a message
+on an engine whose `runsc` lacks `--overlay2=none` (`cua runtime doctor` shows
+how to register it); a default create on such an engine runs as `discard`.
+`CUA_GVISOR_FILES=discard` makes `discard` the default for a computer. A VM, a
+container on `runc`, and a Space in a cloud or on another computer keep their
+disk, and ignore `files`. A Space created before this keeps the runtime it was
+created with until it is recreated.
+
 ## Which computers run which kind
 
 | Computer | `container` | `vm` | `microvm` |

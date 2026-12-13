@@ -67,6 +67,39 @@ mod get_window_state_actions_tests {
     }
 
     #[test]
+    fn rows_carry_their_uia_automation_id() {
+        let mut field = node(vec!["set_value".to_owned()]);
+        field.control_type = "Edit".to_owned();
+        field.automation_id = Some("dtReturn".to_owned());
+        let mut agent = node(Vec::new());
+        agent.element_index = None;
+        agent.control_type = "Text".to_owned();
+        agent.name = Some("RP-20417".to_owned());
+        agent.automation_id = Some("lblAgent".to_owned());
+        let mut caption = agent.clone();
+        caption.name = Some("Agent:".to_owned());
+        caption.automation_id = Some(String::new());
+
+        assert_eq!(
+            build_element_entry(&field, Some(7)).unwrap()["automation_id"],
+            json!("dtReturn")
+        );
+        assert!(build_element_entry(&node(Vec::new()), None)
+            .unwrap()
+            .get("automation_id")
+            .is_none());
+        let observations = build_observations(&[field, caption, agent]);
+        assert_eq!(
+            observations[0].automation_id, None,
+            "an empty AutomationId is absent"
+        );
+        assert_eq!(
+            serde_json::to_value(&observations[1]).unwrap(),
+            json!({"role": "Text", "depth": 0, "automation_id": "lblAgent", "label": "RP-20417"})
+        );
+    }
+
+    #[test]
     fn element_entry_omits_actions_when_empty() {
         let n = node(Vec::new());
         let entry = build_element_entry(&n, None).unwrap();
@@ -162,6 +195,9 @@ fn build_element_entry(
     if let Some(snapshot_id) = snapshot_id {
         entry["element_token"] = json!(cua_driver_core::element_token::token_for(snapshot_id, idx));
     }
+    if let Some(id) = automation_id(n) {
+        entry["automation_id"] = json!(id);
+    }
     if n.in_web_content {
         entry["in_web_content"] = json!(true);
     }
@@ -202,6 +238,11 @@ fn build_element_entry(
     Some(entry)
 }
 
+/// UIA `AutomationId`, which a provider may report as an empty string.
+fn automation_id(n: &crate::uia::UiaNode) -> Option<String> {
+    n.automation_id.clone().filter(|id| !id.is_empty())
+}
+
 /// The walk's display-only rows (static text, read-only values) as
 /// `observations`. They carry no `element_index` or `element_token` because
 /// no action can target them (#2958).
@@ -222,6 +263,7 @@ fn build_observations(
             (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
                 role: n.control_type.clone(),
                 depth: n.depth as u32,
+                automation_id: automation_id(n),
                 label,
                 value,
                 frame: n
@@ -272,7 +314,9 @@ impl Tool for GetWindowStateTool {
                 `snapshot_id` is printed in the response header and returned in structuredContent. \
                 Pass `tree_format:\"elements\"` for the structured `elements` array instead \
                 (explicit `element_token`, `frame`, `parent_index`, `value`, `actions` per row), \
-                or `\"both\"` for both (about twice the size). `Edit` elements carry \
+                or `\"both\"` for both (about twice the size). Rows in `elements` and \
+                `observations` carry `automation_id` when UIA reports an AutomationId. \
+                `Edit` elements carry \
                 `is_password` (`true` for a password field), and the Markdown row marks a \
                 password field with `password`.\n\n\
                 Size: a read is bounded by default (`max_elements` 250, or the saved \
@@ -322,6 +366,13 @@ impl Tool for GetWindowStateTool {
                 error. Optional `max_image_dimension` overrides the configured screenshot \
                 long-edge limit for this call; pass 0 for native resolution. Legacy \
                 `max_dimension` remains a cap on the configured limit.\n\n\
+                COORDINATES: x/y for the pointer tools are pixels of the delivered \
+                screenshot, top-left origin. In the `elements` array, `frame` is the \
+                element's rectangle in screen coordinates (the `scope:\"desktop\"` space) and \
+                `screenshot_frame` is the same rectangle in screenshot pixels: click the \
+                centre of `screenshot_frame`, never of `frame`, or the click lands offset by \
+                the window's screen position and any downsizing. `frame_scale` < 1 reports \
+                that the screenshot was downsized from the captured window.\n\n\
                 Uses `IUIAutomationCacheRequest` to batch-fetch all element properties in a \
                 single COM call (Chrome's ~5000-element tree returns in ~2-3s instead of \
                 timing out at 4s with per-property RPCs).\n\n\
@@ -349,8 +400,8 @@ impl Tool for GetWindowStateTool {
                 "include_screenshot":{"type":"boolean","description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
                 "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
                 "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count; elements_complete continues to describe the underlying unprojected walk. A query that matches nothing says `0 of N elements match`."},
-                "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250, or the saved get_window_state.max_elements (5 000 with query or full_output:true); the response states when the tree was cut. Raise it to read further into a large window."},
-                "max_depth":{"type":"integer","minimum":1,"description":"Cap on the UIA-tree walk depth. Nodes whose rendered indent would exceed this are omitted. Omit for the default (25, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deep menu / Electron trees."},
+                "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search."},
+                "max_depth":{"type":"integer","minimum":1,"description":"Cap on the UIA-tree walk depth. Anonymous Group/Pane/Custom wrappers (no name, value, automation id, help or action, such as Electron's nested divs) do not count toward it; the raw depth stays capped at 25. Omit for the default (25, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deep menu / Electron trees."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
                 "max_image_dimension":{"type":"integer","minimum":0,"description":"Per-call long-edge limit for the returned screenshot, in pixels (aspect ratio preserved). Explicit values override configured behavior; 0 returns native resolution. Omit to preserve the configured default."},
                 "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved). Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted; the tighter wins."}
@@ -478,7 +529,7 @@ impl Tool for GetWindowStateTool {
         let max_depth = view
             .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
             .unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
-        let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
+        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
 
         // Always walk the UIA tree. The screenshot is returned by DEFAULT — the
         // grounding frame the agent cross-checks the (sometimes-lying) tree
@@ -568,9 +619,9 @@ impl Tool for GetWindowStateTool {
             // to call `bring_to_front` instead of retrying).
             // The previous `Err(_) => None` silently dropped the error and
             // upstream agents saw an empty response with no signal.
-            let (screenshot, screenshot_err) = if do_shot {
-                match crate::capture::screenshot_window_bytes(hwnd) {
-                    Ok(raw) => {
+            let (screenshot, screenshot_err, composited) = if do_shot {
+                match crate::capture::screenshot_window_bytes_with_source(hwnd) {
+                    Ok((raw, source)) => {
                         let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
                         let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
                         let (w, h) = crate::capture::png_dimensions_pub(&png)?;
@@ -582,21 +633,23 @@ impl Tool for GetWindowStateTool {
                             (
                                 Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
                                 None,
+                                source.composited(),
                             )
                         } else {
                             use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
                             (
                                 Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
                                 None,
+                                source.composited(),
                             )
                         }
                     }
-                    Err(e) => (None, Some(format!("{e}"))),
+                    Err(e) => (None, Some(format!("{e}")), false),
                 }
             } else {
-                (None, None)
+                (None, None, false)
             };
-            Ok((screenshot, screenshot_err))
+            Ok((screenshot, screenshot_err, composited))
         });
         let result: anyhow::Result<_> =
             match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
@@ -609,13 +662,15 @@ impl Tool for GetWindowStateTool {
                         "window capture did not finish within {}s",
                         UIA_SCREENSHOT_TIMEOUT.as_secs()
                     )),
+                    false,
                 )),
             };
-        let result =
-            result.map(|(screenshot, screenshot_err)| (tree_result, screenshot, screenshot_err));
+        let result = result.map(|(screenshot, screenshot_err, composited)| {
+            (tree_result, screenshot, screenshot_err, composited)
+        });
 
         match result {
-            Ok((tree_opt, screenshot_opt, screenshot_err)) => {
+            Ok((tree_opt, screenshot_opt, screenshot_err, composited)) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
                 let screenshot_scale = screenshot_opt
@@ -851,6 +906,11 @@ impl Tool for GetWindowStateTool {
                     }
                     structured["screenshot_width"] = json!(w);
                     structured["screenshot_height"] = json!(h);
+                    cua_driver_core::element_frame::publish_frame_scale(
+                        &mut structured,
+                        w,
+                        native_w,
+                    );
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
                     // magic bytes off the base64 to know the format.
@@ -887,6 +947,20 @@ impl Tool for GetWindowStateTool {
                 }
                 if let Some(name) = app_name.as_deref().filter(|n| !n.is_empty()) {
                     structured["app_name"] = json!(name);
+                }
+                // Dialogs this window owns are their own window_ids, but their
+                // elements are in this window's tree: name them so a caller
+                // can use either id with this snapshot's element_tokens.
+                let owned: Vec<_> = crate::win32::owned_windows(hwnd)
+                    .into_iter()
+                    .map(|(window_id, title)| json!({ "window_id": window_id, "title": title }))
+                    .collect();
+                if !owned.is_empty() {
+                    structured["owned_windows"] = json!(owned);
+                }
+                cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
+                if composited {
+                    structured["screenshot_composited"] = json!(true);
                 }
 
                 cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(

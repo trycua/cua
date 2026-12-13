@@ -75,7 +75,15 @@ fn window_of(list: &Value, pid: i64) -> Option<i64> {
         .as_array()?
         .iter()
         .filter(|w| w["pid"].as_i64() == Some(pid))
-        .find_map(|w| w["window_id"].as_i64())
+        .find_map(|w| window_id(&w["window_id"]))
+}
+
+/// cua-driver sends a window id above 2^53 - 1 as its decimal string so
+/// JSON-double clients keep it exact (#5617); smaller ids are integers.
+fn window_id(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
 }
 
 /// The active tab of a bind result (else its first tab).
@@ -301,6 +309,8 @@ mod tests {
         ]});
         assert_eq!(window_of(&list, 365), Some(39845892));
         assert_eq!(window_of(&list, 9), None);
+        let large = json!({"windows": [{"pid": 365, "window_id": "8150598731930175945"}]});
+        assert_eq!(window_of(&large, 365), Some(8_150_598_731_930_175_945));
         let bind = json!({"tabs": [
             {"tab_id": "a", "active": false},
             {"tab_id": "b", "active": true},

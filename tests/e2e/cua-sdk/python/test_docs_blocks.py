@@ -250,7 +250,6 @@ def _hermetic_env(block, request, home: Path) -> dict:
             env["CUA_DOCS_SPACE_URL"] = fx["spaces_url"]
             env["CUA_DOCS_SPACE_TOKEN"] = fx["spaces_token"]
             env["CUA_SPACES_TELEPORT_HOME"] = fx["teleport_host_home"]
-            env["CUA_SPACES_AGENT_CREDENTIALS_HOME"] = "none"
     return env
 
 

@@ -17,7 +17,9 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 type Json = Record<string, any>;
-const contract: Json = JSON.parse(readFileSync(path.join(root, 'fixtures/native/timing-contract-v1.json'), 'utf8'));
+const contract: Json = JSON.parse(
+  readFileSync(path.join(root, 'fixtures/native/timing-contract-v1.json'), 'utf8')
+);
 const tolerance: number = contract.tolerance_ms;
 
 function runScenario(name: string): { events: Json[]; calls: string[] } {
@@ -29,8 +31,23 @@ function runScenario(name: string): { events: Json[]; calls: string[] } {
     const calls = path.join(directory, 'calls.txt');
     const result = spawnSync(
       process.execPath,
-      ['--import', 'tsx', 'typescript/run_native.ts', '--task', scenario.task, '--pid', String(scenario.pid),
-        '--state-file', state, '--provider', 'mock', '--platform', scenario.platform, '--log', log],
+      [
+        '--import',
+        'tsx',
+        'typescript/run_native.ts',
+        '--task',
+        scenario.task,
+        '--pid',
+        String(scenario.pid),
+        '--state-file',
+        state,
+        '--provider',
+        'mock',
+        '--platform',
+        scenario.platform,
+        '--log',
+        log,
+      ],
       {
         cwd: root,
         encoding: 'utf8',
@@ -46,9 +63,16 @@ function runScenario(name: string): { events: Json[]; calls: string[] } {
         },
       }
     );
-    assert.equal(result.status, 0, `run_native.ts exited ${result.status}: ${result.stderr.slice(-600)}`);
+    assert.equal(
+      result.status,
+      0,
+      `run_native.ts exited ${result.status}: ${result.stderr.slice(-600)}`
+    );
     return {
-      events: readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line)),
+      events: readFileSync(log, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
       calls: readFileSync(calls, 'utf8').split(/\s+/).filter(Boolean),
     };
   } finally {
@@ -82,7 +106,10 @@ function checkScenario(name: string): void {
     }
 
     const observeCalls = step.observation.reobserved ? 2 : 1;
-    assert.ok(step.semantic_observe_ms + tolerance >= delays.observe * observeCalls, 'semantic_observe_ms');
+    assert.ok(
+      step.semantic_observe_ms + tolerance >= delays.observe * observeCalls,
+      'semantic_observe_ms'
+    );
     assert.ok(step.action_ms + tolerance >= delays.act, 'action_ms');
     // observe_ms spans the semantic observation plus the source/plan work in observeStep.
     assert.ok(step.observation.observe_ms + tolerance >= step.semantic_observe_ms, 'observe_ms');
@@ -96,13 +123,17 @@ function checkScenario(name: string): void {
     assert.equal(step.visual.status, scenario.visual_status);
 
     const named =
-      step.semantic_observe_ms + step.visual_observe_ms + step.candidate_build_ms + step.provider_decision_ms;
+      step.semantic_observe_ms +
+      step.visual_observe_ms +
+      step.candidate_build_ms +
+      step.provider_decision_ms;
     assert.ok(step.decision_ms + tolerance >= named, 'decision_ms');
     assert.ok(step.total_step_ms + tolerance >= step.decision_ms + step.action_ms, 'total_step_ms');
   }
 }
 
-const skip = process.platform === 'win32' ? 'the scripted driver is a POSIX executable script' : false;
+const skip =
+  process.platform === 'win32' ? 'the scripted driver is a POSIX executable script' : false;
 
 test('form task reports common fields without a visual parse', { skip }, () => {
   checkScenario('counter');

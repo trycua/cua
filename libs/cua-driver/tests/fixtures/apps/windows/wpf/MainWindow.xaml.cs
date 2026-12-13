@@ -96,7 +96,8 @@ public partial class MainWindow : Window
         if (msg == WM_CURSOR_POPUP)
         {
             handled = true;
-            _cursorPopup.PlacementTarget = BtnIncrement;
+            // The increment button can be below the scroll viewport on small desktops.
+            _cursorPopup.PlacementTarget = this;
             _cursorPopup.IsOpen = wParam != IntPtr.Zero;
             return _cursorPopup.IsOpen
                 ? ((HwndSource)PresentationSource.FromVisual(_cursorPopup.Child)).Handle

@@ -594,15 +594,26 @@ fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
         assert_eq!(unsafe { GetWindowThreadProcessId(popup, None) }, unsafe {
             GetWindowThreadProcessId(target, None)
         });
+        let mut rect = RECT::default();
+        let mut popup_rect = RECT::default();
+        unsafe {
+            GetWindowRect(target, &mut rect).unwrap();
+            GetWindowRect(popup, &mut popup_rect).unwrap();
+        }
+        assert!(
+            popup_rect.left < rect.right
+                && popup_rect.right > rect.left
+                && popup_rect.top < rect.bottom
+                && popup_rect.bottom > rect.top,
+            "WPF popup {popup_rect:?} must overlap the target {rect:?} before moving away"
+        );
         wait_until(timeout, "cursor directly above open WPF popup", || {
             topmost(popup) && topmost(overlay) && directly_above(popup)
         });
         if move_away {
             // A detached popup on the very same UI thread must not keep
             // the cursor above the independent foreground window.
-            let mut rect = RECT::default();
             unsafe {
-                GetWindowRect(target, &mut rect).unwrap();
                 SetWindowPos(
                     popup,
                     None,

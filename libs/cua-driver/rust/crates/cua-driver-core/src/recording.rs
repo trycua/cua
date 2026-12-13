@@ -441,10 +441,17 @@ struct TurnCapture {
     screenshot_classification: Option<&'static str>,
 }
 
+/// The one supplemental capture attempt a recorded dispatch click allows.
 #[derive(Default)]
-struct DispatchClickCapture {
-    image: Option<(Vec<u8>, f64, f64)>,
-    failure: Option<&'static str>,
+enum DispatchClickCapture {
+    #[default]
+    Unattempted,
+    Captured {
+        png: Vec<u8>,
+        x: f64,
+        y: f64,
+    },
+    Failed(&'static str),
 }
 
 struct DispatchClickScope {
@@ -471,18 +478,18 @@ pub fn capture_dispatch_click_target(
             return;
         }
         let mut retained = scope.capture.lock().unwrap();
-        if retained.image.is_some() || retained.failure.is_some() {
+        if !matches!(*retained, DispatchClickCapture::Unattempted) {
             return;
         }
         // Callers are async tool handlers; the capture is a synchronous
         // screenshot, so it must not hold the runtime worker.
-        match crate::blocking::run_blocking_section(capture) {
+        *retained = match crate::blocking::run_blocking_section(capture) {
             Some((png, x, y)) if point_in_image(&png, x, y) => {
-                retained.image = Some((png, x, y));
+                DispatchClickCapture::Captured { png, x, y }
             }
-            Some(_) => retained.failure = Some("invalid_capture"),
-            None => retained.failure = Some("capture_failed"),
-        }
+            Some(_) => DispatchClickCapture::Failed("invalid_capture"),
+            None => DispatchClickCapture::Failed("capture_failed"),
+        };
     });
 }
 
@@ -1404,18 +1411,18 @@ fn write_evidence_manifest(
             })
         },
     });
-    manifest["click"]["source_image"] = serde_json::json!(if supplemental.image.is_some()
-        || supplemental.failure.is_some()
-    {
-        "click_source.png"
-    } else {
-        "before.png"
+    manifest["click"]["source_image"] = serde_json::json!(match supplemental {
+        DispatchClickCapture::Unattempted => "before.png",
+        _ => "click_source.png",
     });
-    if supplemental.image.is_some() || supplemental.failure.is_some() {
-        manifest["click_source"] =
-            capture_status(supplemental.image.is_some(), true, supplemental.failure);
-        if supplemental.image.is_some() {
+    match supplemental {
+        DispatchClickCapture::Unattempted => {}
+        DispatchClickCapture::Captured { .. } => {
+            manifest["click_source"] = capture_status(true, true, None);
             manifest["click_source"]["source_image"] = serde_json::json!("click_source.png");
+        }
+        DispatchClickCapture::Failed(reason) => {
+            manifest["click_source"] = capture_status(false, true, Some(*reason));
         }
     }
     write_json_atomic(&turn_dir.join("evidence.json"), &manifest)
@@ -1540,21 +1547,13 @@ fn write_turn_with_after(
     let supplemental = dispatch_click
         .map(|scope| std::mem::take(&mut *scope.capture.lock().unwrap()))
         .unwrap_or_default();
-    let click_source = supplemental
-        .image
-        .as_ref()
-        .map(|(png, _, _)| png.as_slice());
-    let click_point = supplemental
-        .image
-        .as_ref()
-        .map(|(_, x, y)| (*x, *y))
-        .or_else(|| {
-            supplemental
-                .failure
-                .is_none()
-                .then_some(click_point)
-                .flatten()
-        });
+    // A failed capture never falls back to the pre-action point.
+    let (click_source, click_point) = match &supplemental {
+        DispatchClickCapture::Unattempted => (None, click_point),
+        DispatchClickCapture::Captured { png, x, y } => (Some(png.as_slice()), Some((*x, *y))),
+        DispatchClickCapture::Failed(_) => (None, None),
+    };
+    let capture_attempted = !matches!(supplemental, DispatchClickCapture::Unattempted);
     let marker_source = click_source.or(before.screenshot.as_deref());
     // Offscreen accessibility bounds can be sentinel coordinates. Only a
     // point inside a readable pre-action image can ground a spatial marker.
@@ -1604,7 +1603,7 @@ fn write_turn_with_after(
     if let Some((cx, cy)) = click_point {
         payload["click_point"] = serde_json::json!({"x": cx, "y": cy});
     }
-    if click_source.is_some() || supplemental.failure.is_some() {
+    if capture_attempted {
         payload["click_point_image"] = serde_json::json!("click_source.png");
     }
     if let Some(action_record) = action_record {
@@ -1618,8 +1617,8 @@ fn write_turn_with_after(
     if arguments_redacted {
         payload["redacted"] = Value::Bool(true);
     }
-    let semantic_without_point =
-        supplemental.failure.is_none() && semantic_action_without_point(&payload);
+    let semantic_without_point = !matches!(supplemental, DispatchClickCapture::Failed(_))
+        && semantic_action_without_point(&payload);
     let click_expected = click_family
         && !refused_before_target_resolution
         && !refused_before_dispatch
@@ -1953,17 +1952,16 @@ mod tests {
         ));
         drop(cancelled);
         capture_dispatch_click_target(902, 901, forbidden);
-        assert_eq!(
-            pending
+        assert!(matches!(
+            *pending
                 .dispatch_click
                 .as_ref()
                 .unwrap()
                 .capture
                 .lock()
-                .unwrap()
-                .failure,
-            Some("capture_failed")
-        );
+                .unwrap(),
+            DispatchClickCapture::Failed("capture_failed")
+        ));
     }
 
     #[tokio::test]
@@ -1986,7 +1984,9 @@ mod tests {
             .await;
             let scope = pending.dispatch_click.unwrap();
             let retained = scope.capture.lock().unwrap();
-            let (png, x, y) = retained.image.as_ref().unwrap();
+            let DispatchClickCapture::Captured { png, x, y } = &*retained else {
+                panic!("capture was not retained");
+            };
             assert_eq!(
                 *png,
                 crate::image_utils::encode_rgba_to_png(&[byte; 16], 2, 2).unwrap()

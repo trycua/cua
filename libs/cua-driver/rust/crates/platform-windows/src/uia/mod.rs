@@ -372,6 +372,16 @@ unsafe fn walk_tree_unsafe(
     max_depth: usize,
     budget: &mut WalkBudget,
 ) -> UiaTreeResult {
+    // Refuse before any UIA call: walking a higher-integrity window's tree
+    // has crashed uiautomationcore.dll inside the Driver (#3656).
+    if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd) {
+        return UiaTreeResult {
+            tree_markdown: refusal,
+            nodes: Vec::new(),
+            elements_complete: false,
+        };
+    }
+
     // Layered + noactivate + toolwindow overlays (the Wails floating ball in
     // #5783) have been seen to crash uiautomationcore.dll during the subtree
     // walk, taking the daemon down. Walk them through MSAA, like SAL windows.
@@ -796,6 +806,9 @@ unsafe fn node_cache_request(
 /// Returns `Err` when any native level cannot be read. A partial native tree
 /// would misstate tab topology, so callers must treat it as unavailable.
 pub fn walk_native_tree(hwnd: u64) -> Result<Vec<UiaNode>, String> {
+    if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd) {
+        return Err(refusal);
+    }
     unsafe {
         ensure_com()?;
         let automation: IUIAutomation =

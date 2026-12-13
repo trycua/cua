@@ -337,8 +337,9 @@ impl Tool for ClickTool {
             );
 
             // Click the HWND that owned the pixel before the driver overlay
-            // moved there. The active SendInput path performs the foreground
-            // swap and UIPI checks needed for Chromium and retained-mode apps.
+            // moved there. The desktop SendInput path keeps the UIPI check but
+            // does not activate or restack the window: Windows routes the point
+            // and owns any focus change, as it does for a physical click.
             let send_result = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
                 let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::send_click_synthesized_desktop_mods(

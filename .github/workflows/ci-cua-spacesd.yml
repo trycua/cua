@@ -205,6 +205,10 @@ jobs:
         working-directory: libs/cua-spacesd
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Test standalone Windows installer downloads
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/tests/install-download.ps1
       # The workspace's debug test binaries outgrow the root disk's 13 GB
       # free (the linker died with SIGBUS). No-op off Linux.
       - uses: ./.github/actions/linux-rust-prep

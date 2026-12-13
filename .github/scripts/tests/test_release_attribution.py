@@ -35,6 +35,7 @@ from release_attribution import (
     render_social,
     resolve_pull_for_commit,
     source_pull_numbers,
+    unsigned_cla_contributors,
     validate_pr_title,
 )
 
@@ -1293,3 +1294,111 @@ def test_changelog_addenda_accept_a_pull_request_the_tag_carries_but_the_changel
     addenda.write_text(json.dumps({"t": {"pull_requests": {"13": " "}}}))
     with pytest.raises(ReleaseError, match="needs a numeric pull request and a reason"):
         load_changelog_addenda(addenda, "t")
+
+
+def _http_error(code: int):
+    import io
+    from urllib.error import HTTPError
+
+    return HTTPError("https://api.github.com/x", code, "err", {}, io.BytesIO(b""))
+
+
+class _Response:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self, *_):
+        return b'{"ok": true}'
+
+
+def test_github_get_retries_transient_errors(monkeypatch):
+    import release_attribution as ra
+
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(1)
+        if len(calls) < 3:
+            raise _http_error(500)
+        return _Response()
+
+    monkeypatch.setattr(ra, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ra, "sleep", lambda _s: None)
+    assert GitHubClient("t").get("repos/x/y/pulls/1") == {"ok": True}
+    assert len(calls) == 3
+
+
+def test_github_get_does_not_retry_client_errors(monkeypatch):
+    import release_attribution as ra
+
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(1)
+        raise _http_error(404)
+
+    monkeypatch.setattr(ra, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ra, "sleep", lambda _s: None)
+    with pytest.raises(ReleaseError, match="404"):
+        GitHubClient("t").get("repos/x/y/pulls/1")
+    assert len(calls) == 1
+
+
+def test_github_get_gives_up_after_bounded_attempts(monkeypatch):
+    import release_attribution as ra
+
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(1)
+        raise _http_error(503)
+
+    monkeypatch.setattr(ra, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ra, "sleep", lambda _s: None)
+    with pytest.raises(ReleaseError, match="503"):
+        GitHubClient("t").get("repos/x/y/pulls/1")
+    assert len(calls) == ra.GET_ATTEMPTS
+
+
+class NoSearchGitHub:
+    """No public email matches; any source pull read is an error."""
+
+    def login_for_email(self, email):
+        return None
+
+
+def _cla_commit(email, login, message="change"):
+    return {
+        "commit": {"author": {"name": "x", "email": email}, "message": message},
+        "author": {"login": login} if login else None,
+    }
+
+
+def test_cla_coauthor_trailer_uses_the_pull_requests_own_commit_email_link():
+    email = "signer@example.com"
+    trailer = f"fix\n\nCo-authored-by: Signer <{email}>"
+    commits = [
+        _cla_commit(email, "signer"),
+        _cla_commit("lead@example.com", "lead", trailer),
+    ]
+    pull = {"number": 7, "user": {"login": "lead"}, "body": ""}
+
+    def unsigned(items, signed):
+        return unsigned_cla_contributors(
+            repository="o/r",
+            pull=pull,
+            commits=items,
+            config={},
+            signed=signed,
+            github=NoSearchGitHub(),
+        )
+
+    assert unsigned(commits, {"lead", "signer"}) == []
+    assert unsigned(commits, {"lead"}) == ["@signer has not signed the CLA; sign it on #7"]
+    # Without the linking commit the trailer is an unknown person.
+    assert unsigned(commits[1:], {"lead", "signer"}) == [
+        f"Signer <{email}> (no GitHub login) has not signed the CLA; sign it on #7"
+    ]

@@ -493,12 +493,15 @@ jobs:
           git commit -q -m "$TITLE"
           # Only the files the script owns may differ from main.
           test "$(git diff --name-only origin/main HEAD | sort)" = "$(printf '%s\n' "${CHANGED_PATHS[@]}" | sort)"
-          # Rebuilt from main on every run; push only when the content differs,
-          # with a lease on the SHA just observed.
+          # Rebuilt from main on every run; push only when the files the script
+          # owns differ from the branch, with a lease on the SHA just observed.
+          # Comparing whole trees would also see every unrelated commit main
+          # gained since the branch was cut, and force-push a branch that may
+          # already sit in the merge queue (GH006), failing this workflow.
           if git ls-remote --exit-code --heads "$REMOTE" "$BOUND_BRANCH" > /dev/null; then
             git fetch -q "$REMOTE" "+refs/heads/$BOUND_BRANCH:refs/remotes/origin/$BOUND_BRANCH"
             REMOTE_HEAD=$(git rev-parse "origin/$BOUND_BRANCH")
-            if git diff --quiet "origin/$BOUND_BRANCH" HEAD; then
+            if git diff --quiet "origin/$BOUND_BRANCH" HEAD -- "${CHANGED_PATHS[@]}"; then
               HEAD_SHA=$REMOTE_HEAD
             else
               git push --force-with-lease="refs/heads/$BOUND_BRANCH:$REMOTE_HEAD" \

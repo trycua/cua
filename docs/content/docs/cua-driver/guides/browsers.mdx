@@ -1,6 +1,6 @@
 ---
 title: Drive a browser
-description: Bind a browser window, snapshot its tab, and navigate, click, and type without raising it; attach to a logged-in Chrome or Edge profile.
+description: Bind a browser window, snapshot its tab, and navigate, click, and type without raising it; attach to a logged-in Chrome, Edge or Brave profile.
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
@@ -148,7 +148,7 @@ or endpoint the driver did not launch, and sessions already ending, have no
 
 ## Attach to a logged-in profile
 
-Use an existing Chrome or Edge profile only when the task needs its signed-in
+Use an existing Chrome, Edge or Brave profile only when the task needs its signed-in
 session, on a trusted machine. CDP exposes that profile's pages, cookies, and
 storage, and loopback is not authentication: other processes running as the
 same user can reach an open endpoint.
@@ -206,7 +206,10 @@ cua-driver serve \
 
 For a standalone standard-mode launch instead, use
 `cua-driver mcp --grant existing-profile` or
-`cua-driver serve --grant existing-profile`. Then request the exact window:
+`cua-driver serve --grant existing-profile`. On macOS with the
+[LaunchAgent](/cua-driver/guides/operate#keep-it-running) installed, `mcp`
+starts the agent's daemon instead, so put `--grant existing-profile` in the
+agent's `serve` arguments. Then request the exact window:
 
 ```jsonc skip="pseudo"
 browser_prepare({
@@ -216,7 +219,7 @@ browser_prepare({
 ```
 
 If the browser has no DevTools endpoint, the driver opens a temporary tab at
-`chrome://inspect/#remote-debugging` (or `edge://…`), turns on **Allow remote
+`chrome://inspect/#remote-debugging` (or `edge://…`, `brave://…`), turns on **Allow remote
 debugging for this browser instance**, proves the new listener is loopback and
 owned by that process, and closes the tab. It presses only the browser's own
 consent button. On Chrome 144 and later it connects through the running
@@ -240,6 +243,12 @@ Cua Driver turns on the browser's accessibility tree itself, so no
 English UI labels only. On Windows, setup does not depend on the UI language. On
 Linux, setup accepts a localized browser, but the browser's internal setup page
 must show its English heading and checkbox.
+
+Helium on Linux and macOS attaches only when its profile already has a
+DevToolsActivePort endpoint owned by the approved process; the driver does not
+run setup for it. Its default profile is `~/.config/net.imput.helium` on Linux
+and `~/Library/Application Support/net.imput.helium` on macOS. Windows Helium is
+not recognized.
 
 On macOS 27 and later, reading the Chrome and Edge profile folders needs Full
 Disk Access or a per-app grant, so attachment through the daemon refuses with

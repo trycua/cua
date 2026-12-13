@@ -20,8 +20,9 @@
 //!   telemetry state.
 //! - **Windows**: interactive desktop session detection (Session 0 warning),
 //!   UI Automation COM availability, top-level window enumeration count.
-//! - **Linux**: `DISPLAY` / `WAYLAND_DISPLAY` presence, X11 connection
-//!   reachability, AT-SPI bus availability hint.
+//! - **Linux**: the session as the driver routes it (X11, Wayland through
+//!   XWayland, or the opted-in native Wayland backend), top-level window
+//!   enumeration over that route, AT-SPI bus availability hint.
 //! - **macOS**: existing legacy-cleanup steps (LaunchAgent plist + update
 //!   script), plus a hint to run `cua-driver diagnose` for a full
 //!   TCC / cdhash / install layout dump.
@@ -215,22 +216,29 @@ fn probe_install_layout() -> Probe {
     }
 }
 
-/// Probe: package-home directory (`~/.cua-driver`) — counts cached
-/// release dirs so the user can sanity-check
-/// `CUA_DRIVER_RS_KEEP_VERSIONS` is doing the right thing. Renamed from
-/// `.cua-driver-rs/` in v0.2.16 to match the install-path rename (PR #1644).
-fn probe_home_dir(cua_home: Option<&Path>) -> Probe {
+/// Probe: the package home (`~/.cua-driver`, or `CUA_DRIVER_RS_HOME` as the
+/// installers honor it) — counts cached release dirs so the user can
+/// sanity-check `CUA_DRIVER_RS_KEEP_VERSIONS` is doing the right thing, and
+/// names where `config.json` lives when that is somewhere else.
+fn probe_home_dir(cua_home: Option<&Path>, config_home: Option<&Path>) -> Probe {
     let Some(cua_home) = cua_home else {
         return Probe::warn("home dir", "neither HOME nor USERPROFILE set");
     };
+    let with_config = |probe: Probe| match config_home {
+        Some(config_home) if config_home != cua_home => probe.with_detail(format!(
+            "config.json: {}",
+            config_home.join("config.json").display()
+        )),
+        _ => probe,
+    };
     if !cua_home.exists() {
-        return Probe::warn(
+        return with_config(Probe::warn(
             "home dir",
             format!(
                 "{} does not exist yet (created on first run)",
                 cua_home.display()
             ),
-        );
+        ));
     }
     let releases = cua_home.join("packages").join("releases");
     // Only count subdirectories — bare files inside `releases/` (stray
@@ -244,14 +252,14 @@ fn probe_home_dir(cua_home: Option<&Path>) -> Probe {
                 .count()
         })
         .unwrap_or(0);
-    Probe::ok(
+    with_config(Probe::ok(
         "home dir",
         format!(
             "{} ({release_count} release dir{} cached)",
             cua_home.display(),
             if release_count == 1 { "" } else { "s" },
         ),
-    )
+    ))
 }
 
 /// Probe the same effective persisted/environment state as `telemetry status`.
@@ -458,59 +466,41 @@ fn wait_for_child(
 
 #[cfg(target_os = "linux")]
 fn append_platform_probes(report: &mut Report) {
-    // Display server probe. Order matters: Wayland wins when both are set
-    // (XWayland leaves DISPLAY pointing at the X server XWayland exposes,
-    // but the actual session is still Wayland).
+    // Classify the session the way the driver routes it, not from the raw
+    // variables alone: a Wayland session takes the X11 routes through
+    // XWayland unless the native backend is opted in.
+    let desktop = platform_linux::desktop::desktop();
     let display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
-    let wayland = std::env::var("WAYLAND_DISPLAY")
-        .ok()
-        .filter(|v| !v.is_empty());
-    match (display.as_deref(), wayland.as_deref()) {
-        (None, None) => report.push(
-            Probe::warn(
-                "display server",
-                "neither DISPLAY nor WAYLAND_DISPLAY set — window-driving tools will fail",
-            )
-            .with_detail(
-                "run from an interactive desktop session (X11 / Wayland with XWayland) or set DISPLAY explicitly.",
-            ),
-        ),
-        (Some(d), None) => report.push(Probe::ok(
-            "display server",
-            format!("X11 (DISPLAY={d})"),
-        )),
-        (None, Some(w)) => report.push(
-            Probe::warn(
-                "display server",
-                format!("Wayland only (WAYLAND_DISPLAY={w}, DISPLAY unset)"),
-            )
-            .with_detail(
-                "X11 window discovery and capture (list_windows, get_window_state) need XWayland — start your session with XWayland enabled.",
-            ),
-        ),
-        (Some(d), Some(w)) => report.push(Probe::ok(
-            "display server",
-            format!("Wayland+XWayland (WAYLAND_DISPLAY={w}, DISPLAY={d})"),
-        )),
-    }
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    report.push(display_server_probe(
+        desktop,
+        display.as_deref(),
+        wayland.as_deref(),
+    ));
 
-    // X11 window enumeration probe. An empty result could mean either an
-    // unreachable display or a healthy display with no top-level windows
-    // open — `list_windows` doesn't distinguish the two — so the warning
-    // hedges instead of asserting a connection failure.
-    match platform_linux::x11::list_windows(None) {
-        v if v.is_empty() => report.push(Probe::warn(
-            "X11 connection",
-            "no top-level windows returned (possible disconnected or inaccessible X11 display)",
-        )),
-        v => report.push(Probe::ok(
-            "X11 connection",
-            format!(
-                "connected, {} visible top-level window{}",
-                v.len(),
-                if v.len() == 1 { "" } else { "s" }
-            ),
-        )),
+    // Window enumeration probe, over the route `list_windows` takes. An empty
+    // result could mean either an unreachable display or a healthy display
+    // with no top-level windows open — `list_windows` doesn't distinguish the
+    // two — so the warning hedges instead of asserting a connection failure.
+    if matches!(desktop, platform_linux::desktop::Desktop::Wayland(_)) {
+        report.push(native_wayland_windows_probe(
+            platform_linux::wayland::list_windows_dispatch(None).len(),
+        ));
+    } else {
+        match platform_linux::x11::list_windows(None) {
+            v if v.is_empty() => report.push(Probe::warn(
+                "X11 connection",
+                "no top-level windows returned (possible disconnected or inaccessible X11 display)",
+            )),
+            v => report.push(Probe::ok(
+                "X11 connection",
+                format!(
+                    "connected, {} visible top-level window{}",
+                    v.len(),
+                    if v.len() == 1 { "" } else { "s" }
+                ),
+            )),
+        }
     }
 
     // AT-SPI bus probe. We don't link D-Bus directly — instead, check for
@@ -545,6 +535,81 @@ fn append_platform_probes(report: &mut Report) {
             }
         }
     }
+}
+
+/// The display-server probe for a session the driver classified as
+/// `desktop`. `display` is a non-empty `DISPLAY`; `wayland` is
+/// `WAYLAND_DISPLAY` as set.
+#[cfg(target_os = "linux")]
+fn display_server_probe(
+    desktop: platform_linux::desktop::Desktop,
+    display: Option<&str>,
+    wayland: Option<&str>,
+) -> Probe {
+    use platform_linux::desktop::{Desktop, ENABLE_WAYLAND_ENV};
+    let w = wayland.unwrap_or_default();
+    match (desktop, display) {
+        (Desktop::X11, None) => Probe::warn(
+            "display server",
+            "neither DISPLAY nor WAYLAND_DISPLAY set — window-driving tools will fail",
+        )
+        .with_detail(format!(
+            "run from an interactive desktop session (X11, or Wayland with XWayland or \
+             {ENABLE_WAYLAND_ENV}=1) or set DISPLAY explicitly."
+        )),
+        (Desktop::X11, Some(d)) => Probe::ok("display server", format!("X11 (DISPLAY={d})")),
+        (Desktop::XWayland(_), Some(d)) => Probe::ok(
+            "display server",
+            format!("Wayland+XWayland (WAYLAND_DISPLAY={w}, DISPLAY={d})"),
+        )
+        .with_detail(format!(
+            "Window discovery, capture and input take the X11 routes through XWayland \
+             and reach only X11 clients. Set {ENABLE_WAYLAND_ENV}=1 for the experimental \
+             native Wayland backend."
+        )),
+        (Desktop::XWayland(_), None) => Probe::warn(
+            "display server",
+            format!("Wayland only (WAYLAND_DISPLAY={w}, DISPLAY unset)"),
+        )
+        .with_detail(format!(
+            "Without the native backend, window discovery, capture and input take the X11 \
+             routes, which need XWayland. Start your session with XWayland enabled, or set \
+             {ENABLE_WAYLAND_ENV}=1 for the experimental native Wayland backend."
+        )),
+        (Desktop::Wayland(_), display) => Probe::ok(
+            "display server",
+            match display {
+                Some(d) => format!(
+                    "native Wayland (WAYLAND_DISPLAY={w}, {ENABLE_WAYLAND_ENV} set; DISPLAY={d})"
+                ),
+                None => format!("native Wayland (WAYLAND_DISPLAY={w}, {ENABLE_WAYLAND_ENV} set)"),
+            },
+        )
+        .with_detail(
+            "The health_report tool's wayland_backend check lists the compositor \
+             protocols the native backend can use.",
+        ),
+    }
+}
+
+/// The window probe for the native Wayland backend, from the number of
+/// top-level windows `list_windows` would return.
+#[cfg(target_os = "linux")]
+fn native_wayland_windows_probe(count: usize) -> Probe {
+    if count == 0 {
+        return Probe::warn(
+            "Wayland windows",
+            "no top-level windows returned (no app window open, or the compositor offers no \
+             window listing the native backend can read)",
+        );
+    }
+    Probe::ok(
+        "Wayland windows",
+        format!(
+            "{count} top-level window{}",
+            if count == 1 { "" } else { "s" }
+        ),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -629,9 +694,11 @@ fn append_platform_probes(report: &mut Report) {
 /// can be repaired safely: on macOS it makes LaunchServices forget every other
 /// copy of the app (no files are deleted).
 pub fn run(fix: bool) -> Report {
+    let paths = crate::bundle::app_paths();
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut report = assemble(
-        crate::bundle::app_paths().home.as_deref(),
+        paths.package_home.as_deref(),
+        paths.home.as_deref(),
         &crate::telemetry::status(),
         append_platform_probes,
     );
@@ -690,13 +757,14 @@ fn append_install_hygiene_probes(report: &mut Report, fix: bool) {
 /// The cross-platform probes over explicit host inputs, then `platform`'s.
 fn assemble(
     cua_home: Option<&Path>,
+    config_home: Option<&Path>,
     telemetry: &crate::telemetry::TelemetryStatus,
     platform: impl FnOnce(&mut Report),
 ) -> Report {
     let mut report = Report::default();
     report.push(probe_version());
     report.push(probe_install_layout());
-    report.push(probe_home_dir(cua_home));
+    report.push(probe_home_dir(cua_home, config_home));
     report.push(probe_telemetry(telemetry));
     platform(&mut report);
     report
@@ -764,6 +832,100 @@ mod tests {
         child.wait().unwrap();
     }
 
+    /// Every session kind `doctor` can classify, as the driver routes it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn display_server_probe_follows_the_driver_route() {
+        use platform_linux::desktop::{Compositor, Desktop, ENABLE_WAYLAND_ENV};
+        let opt_in = format!("{ENABLE_WAYLAND_ENV}=1");
+        let detail = |probe: &Probe| probe.detail.clone().unwrap_or_default();
+
+        let none = display_server_probe(Desktop::X11, None, None);
+        assert_eq!(none.status, Status::Warn);
+        assert!(none
+            .message
+            .starts_with("neither DISPLAY nor WAYLAND_DISPLAY"));
+
+        let x11 = display_server_probe(Desktop::X11, Some(":0"), None);
+        assert_eq!(
+            (x11.status, x11.message.as_str()),
+            (Status::Ok, "X11 (DISPLAY=:0)")
+        );
+
+        let xwayland = display_server_probe(
+            Desktop::XWayland(Compositor::Other),
+            Some(":1"),
+            Some("wayland-0"),
+        );
+        assert_eq!(xwayland.status, Status::Ok);
+        assert_eq!(
+            xwayland.message,
+            "Wayland+XWayland (WAYLAND_DISPLAY=wayland-0, DISPLAY=:1)"
+        );
+        assert!(detail(&xwayland).contains(&opt_in), "{xwayland:?}");
+
+        // Without the opt-in, a Wayland-only session has no route: it needs
+        // XWayland or the native backend, and the warning names both.
+        let wayland_only = display_server_probe(
+            Desktop::XWayland(Compositor::Other),
+            None,
+            Some("wayland-0"),
+        );
+        assert_eq!(wayland_only.status, Status::Warn);
+        assert_eq!(
+            wayland_only.message,
+            "Wayland only (WAYLAND_DISPLAY=wayland-0, DISPLAY unset)"
+        );
+        assert!(
+            detail(&wayland_only).contains("XWayland"),
+            "{wayland_only:?}"
+        );
+        assert!(detail(&wayland_only).contains(&opt_in), "{wayland_only:?}");
+
+        // With the opt-in, the native backend is the route: no XWayland
+        // needed, with or without a DISPLAY beside it.
+        let native =
+            display_server_probe(Desktop::Wayland(Compositor::Other), None, Some("wayland-1"));
+        assert_eq!(native.status, Status::Ok);
+        assert_eq!(
+            native.message,
+            format!("native Wayland (WAYLAND_DISPLAY=wayland-1, {ENABLE_WAYLAND_ENV} set)")
+        );
+        assert!(!detail(&native).contains("XWayland"), "{native:?}");
+        let hybrid = display_server_probe(
+            Desktop::Wayland(Compositor::Hyprland),
+            Some(":1"),
+            Some("wayland-1"),
+        );
+        assert_eq!(hybrid.status, Status::Ok);
+        assert_eq!(
+            hybrid.message,
+            format!(
+                "native Wayland (WAYLAND_DISPLAY=wayland-1, {ENABLE_WAYLAND_ENV} set; DISPLAY=:1)"
+            )
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_wayland_window_probe_counts_what_list_windows_would_return() {
+        let empty = native_wayland_windows_probe(0);
+        assert_eq!(
+            (empty.label.as_str(), empty.status),
+            ("Wayland windows", Status::Warn)
+        );
+        let one = native_wayland_windows_probe(1);
+        assert_eq!(
+            (one.status, one.message.as_str()),
+            (Status::Ok, "1 top-level window")
+        );
+        let two = native_wayland_windows_probe(2);
+        assert_eq!(
+            (two.status, two.message.as_str()),
+            (Status::Ok, "2 top-level windows")
+        );
+    }
+
     fn telemetry_status() -> crate::telemetry::TelemetryStatus {
         crate::telemetry::TelemetryStatus {
             enabled: false,
@@ -786,17 +948,49 @@ mod tests {
         assert_eq!(v.label, "binary");
         let i = probe_install_layout();
         assert_eq!(i.label, "install dir");
-        let h = probe_home_dir(Some(home.path()));
+        let h = probe_home_dir(Some(home.path()), Some(home.path()));
         assert_eq!(h.label, "home dir");
-        assert_eq!(probe_home_dir(None).status, Status::Warn);
+        assert_eq!(probe_home_dir(None, None).status, Status::Warn);
         let t = probe_telemetry(&telemetry_status());
         assert_eq!(t.label, "telemetry");
     }
 
     #[test]
+    fn home_dir_probe_reports_the_package_home_and_where_config_lives() {
+        let package_home = tempfile::tempdir().unwrap();
+        let config_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(package_home.path().join("packages/releases/1.0.0")).unwrap();
+
+        let split = probe_home_dir(Some(package_home.path()), Some(config_home.path()));
+        assert_eq!(split.status, Status::Ok);
+        assert_eq!(
+            split.message,
+            format!("{} (1 release dir cached)", package_home.path().display())
+        );
+        assert_eq!(
+            split.detail.as_deref(),
+            Some(
+                format!(
+                    "config.json: {}",
+                    config_home.path().join("config.json").display()
+                )
+                .as_str()
+            )
+        );
+
+        let missing = package_home.path().join("not-yet");
+        let warned = probe_home_dir(Some(&missing), Some(config_home.path()));
+        assert_eq!(warned.status, Status::Warn);
+        assert_eq!(split.detail, warned.detail);
+
+        let same = probe_home_dir(Some(package_home.path()), Some(package_home.path()));
+        assert_eq!(same.detail, None);
+    }
+
+    #[test]
     fn run_emits_at_least_cross_platform_probes() {
         let home = tempfile::tempdir().unwrap();
-        let report = assemble(Some(home.path()), &telemetry_status(), |report| {
+        let report = assemble(Some(home.path()), None, &telemetry_status(), |report| {
             report.push(Probe::ok("platform", "probed"))
         });
         // 4 cross-platform + the platform-specific ones.

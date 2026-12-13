@@ -2827,8 +2827,8 @@ def make_ctx(args: argparse.Namespace) -> Ctx:
     if task_set not in sets:
         raise SystemExit(f"unknown --task-set {task_set!r}; known {sorted(sets)}")
     defaults = list(sets[task_set]) if bench_v2 else [t for t in tasks if default_task(tasks, t)]
-    if bench_v2 and task_set != "v2":
-        # a set other than v2 honours each task's `conditions` (taskpack/v2-taskset.json)
+    if bench_v2:
+        # every v2 set, the default one too, honours each task's `conditions` (taskpack/v2-taskset.json)
         manifest = {e["id"]: e for e in v2.load_taskset()["tasks"]}
         condition = getattr(args, "condition", "foreground")
         specs = {

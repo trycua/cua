@@ -87,9 +87,7 @@ class FixtureTaskSpecTest(unittest.TestCase):
         [parameter] = task.parameters
         self.assertTrue(parameter.secret)
         self.assertEqual((parameter.value, parameter.redaction), ("secret-token", REDACTED_TOKEN))
-        self.assertEqual(
-            task.redact({"a": ["x secret-token y"]}), {"a": [f"x {REDACTED_TOKEN} y"]}
-        )
+        self.assertEqual(task.redact({"a": ["x secret-token y"]}), {"a": [f"x {REDACTED_TOKEN} y"]})
 
     def test_oracle_classification_uses_the_task_budget(self) -> None:
         task = FixtureFormTask("t", max_steps=2)

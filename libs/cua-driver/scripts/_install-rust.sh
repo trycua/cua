@@ -344,6 +344,32 @@ MACOS_APP_SWAP_STARTED=0
 MACOS_APP_HAD_PREVIOUS=0
 MACOS_APP_INSTALL_COMMITTED=0
 MACOS_APP_BACKUP=""
+MACOS_AGENT_TO_RELOAD=""
+
+# KeepAlive can respawn the old executable between stop and ditto. Only
+# suspend the documented release job if it was loaded in this GUI session.
+pause_macos_launch_agent() {
+    local plist="$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist"
+    local service="gui/$UID/com.trycua.cua-driver"
+    [[ -f "$plist" ]] || return 0
+    launchctl print "$service" >/dev/null 2>&1 || return 0
+    if ! launchctl bootout "$service"; then
+        err "could not stop $service before replacing CuaDriver.app"
+        return 1
+    fi
+    MACOS_AGENT_TO_RELOAD="$plist"
+}
+
+resume_macos_launch_agent() {
+    local plist="$MACOS_AGENT_TO_RELOAD"
+    [[ -n "$plist" ]] || return 0
+    MACOS_AGENT_TO_RELOAD=""
+    if ! launchctl bootstrap "gui/$UID" "$plist"; then
+        err "could not restore the Cua Driver LaunchAgent. Retry with: launchctl bootstrap gui/$UID \"$plist\""
+        return 1
+    fi
+    log "reloaded the Cua Driver LaunchAgent with its existing settings"
+}
 
 restore_macos_app_backup_on_exit() {
     [[ "$MACOS_APP_SWAP_STARTED" == "1" ]] || return 0
@@ -395,6 +421,7 @@ forget_staged_macos_app() {
 
 cleanup_on_exit() {
     restore_macos_app_backup_on_exit
+    resume_macos_launch_agent || true
     forget_staged_macos_app
     rm -rf "$TMP_DIR" 2>/dev/null || true
     release_install_lock
@@ -738,7 +765,7 @@ done
 # asset — see the recovery at the download step below.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-CUA_DRIVER_RS_BAKED_VERSION="0.70.0" # published-installer-version
+CUA_DRIVER_RS_BAKED_VERSION="0.73.7" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a macOS archive published unsigned) are
@@ -993,8 +1020,11 @@ release_tarball_name() {
 }
 
 # Fetches one release asset URL ($1) to $2. A confirmed HTTP 404 returns 44 at
-# once. A curl failure, 408, 429 or 5xx is retried at the same URL after each
-# delay in turn; any other failure, or the last retry failing, returns 1.
+# once. Any other 4xx (400, 401, 403, 410, ...) is a definite client-side
+# answer and returns 1 at once. Everything else is treated as transient and
+# retried at the same URL after each delay in turn: a curl failure, 408, 425,
+# 429, 5xx, and any status that is not a standard 1xx-5xx code (GitHub's edge
+# has answered with 618). The last retry failing returns 1.
 # RELEASE_HTTP_CODE, RELEASE_CURL_STATUS and RELEASE_ATTEMPTS describe the last
 # attempt.
 fetch_release_url() {
@@ -1017,8 +1047,8 @@ fetch_release_url() {
         rm -f "$partial" 2>/dev/null || true
         [[ "$RELEASE_HTTP_CODE" == "404" ]] && return 44
         if (( RELEASE_CURL_STATUS == 0 )) \
-            && [[ "$RELEASE_HTTP_CODE" != "408" && "$RELEASE_HTTP_CODE" != "429" ]] \
-            && [[ ! "$RELEASE_HTTP_CODE" =~ ^5[0-9][0-9]$ ]]; then
+            && [[ "$RELEASE_HTTP_CODE" =~ ^4[0-9][0-9]$ ]] \
+            && [[ "$RELEASE_HTTP_CODE" != "408" && "$RELEASE_HTTP_CODE" != "425" && "$RELEASE_HTTP_CODE" != "429" ]]; then
             return 1
         fi
         (( RELEASE_ATTEMPTS > ${#delays[@]} )) && return 1
@@ -1412,8 +1442,8 @@ if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
         fi
     fi
 
-    # Stop the old daemon while its verified bundle still exists. This avoids
-    # leaving a running process whose executable path disappears mid-upgrade.
+    # Stop the old daemon while its verified bundle still exists.
+    pause_macos_launch_agent
     stop_cua_driver_daemons
     show_cua_driver_daemon_survivors
     DAEMONS_STOPPED_BEFORE_SWAP=1
@@ -1512,6 +1542,7 @@ if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
     if ! macos_reset_tcc_after_requirement_change "$REQUIREMENT_COMPATIBILITY"; then
         exit 1
     fi
+    resume_macos_launch_agent
 else
     # Linux: versioned-dirs + atomic `current` symlink swap.
     #

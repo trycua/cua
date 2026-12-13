@@ -2334,7 +2334,7 @@ pub(crate) enum KeyRoute {
     /// Activated the window and injected via XTest.
     Foreground(crate::input::ForegroundReport),
     /// Real key events through the session's XI2 virtual master keyboard.
-    Mpx(crate::input::KeyboardDeliveryReport),
+    Mpx(Box<crate::input::KeyboardDeliveryReport>),
     /// Legacy synthetic XSendEvent (core-only toolkits, Tk, xterm).
     Synthetic,
     /// Written to the terminal's pty master.
@@ -2418,7 +2418,7 @@ pub(crate) fn background_key_route(
         match delivered {
             Ok((mut report, guard)) => {
                 report.focus_guard = guard;
-                return Ok(KeyRoute::Mpx(report));
+                return Ok(KeyRoute::Mpx(Box::new(report)));
             }
             Err(error) if crate::input::is_uinput_unavailable(&error) => return Err(error),
             Err(error) if is_popup_keyboard_grab(&error) => return Err(error),
@@ -5036,8 +5036,12 @@ pub(crate) fn inject_terminal_input(pid: u32, xid: u64, text: &str) -> anyhow::R
 
 pub(crate) fn capture_admission_error(error: anyhow::Error) -> ToolResult {
     let code = cua_driver_core::capture_runtime::admission_error_code(&error);
-    ToolResult::error(format!("capture-bound click refused: {error}"))
-        .with_structured(json!({ "code": code, "effect": "refused" }))
+    match cua_driver_core::capture_runtime::admission_session_hint(&error) {
+        Some(hint) => ToolResult::error(format!("capture-bound click refused: {error}. {hint}"))
+            .with_structured(json!({ "code": code, "effect": "refused", "hint": hint })),
+        None => ToolResult::error(format!("capture-bound click refused: {error}"))
+            .with_structured(json!({ "code": code, "effect": "refused" })),
+    }
 }
 
 // ── px-focus helper (keyboard family) ───────────────────────────────────────
@@ -5634,6 +5638,19 @@ mod desktop_capture_frame_tests {
         let structured = refusal.structured_content.unwrap();
         assert_eq!(structured["code"], "capture_frame_mismatch");
         assert_eq!(structured["effect"], "refused");
+        assert!(structured.get("hint").is_none());
+
+        let refusal = capture_admission_error(anyhow::Error::new(
+            cua_driver_core::capture_runtime::CaptureActionError::Lookup(
+                cua_driver_core::capture_runtime::CaptureLookupError::Unknown,
+            ),
+        ));
+        let structured = refusal.structured_content.unwrap();
+        assert_eq!(structured["code"], "capture_not_found");
+        assert_eq!(
+            structured["hint"],
+            cua_driver_core::capture_runtime::CAPTURE_SESSION_HINT
+        );
     }
 }
 

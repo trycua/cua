@@ -90,25 +90,12 @@ fn host_sessions_json_for_prefix(runtime_prefix: &str) -> Value {
     )
     .into_iter()
     .map(|session| {
-        let transport = match session.transport {
-            cua_driver_core::session::SessionTransport::Cli => "cli",
-            cua_driver_core::session::SessionTransport::Daemon => "daemon",
-            cua_driver_core::session::SessionTransport::McpStdio => "mcp_stdio",
-            cua_driver_core::session::SessionTransport::McpHttp => "mcp_http",
-        };
-        let client_kind = match session.client_kind {
-            cua_driver_core::session::SessionClientKind::Cli => "cli",
-            cua_driver_core::session::SessionClientKind::Direct => "direct",
-            cua_driver_core::session::SessionClientKind::Mcp => "mcp",
-            cua_driver_core::session::SessionClientKind::PythonSdk => "python_sdk",
-            cua_driver_core::session::SessionClientKind::TypescriptSdk => "typescript_sdk",
-        };
         serde_json::json!({
             "session": session.public_label.as_deref().and_then(cursor_overlay::sanitize_session_label),
             "implicit": session.implicit,
             "state": if session.ending { "ending" } else { "active" },
-            "client_kind": client_kind,
-            "transport": transport,
+            "client_kind": session.client_kind.as_str(),
+            "transport": session.transport.as_str(),
             "cursor_visible": cua_driver_core::session::cursor_visible(&session.runtime_id),
             "recording_active": cua_driver_core::session::recording_active(&session.runtime_id),
             "started_seconds_ago": session.started_for.as_secs(),

@@ -11,9 +11,10 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use super::gesture_focus::GestureFocus;
 use super::impl_::{
-    bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key,
-    restore_foreground_polling_best_effort, screenshot_scale, winui3_background_gesture, ToolState,
+    bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key, screenshot_scale,
+    winui3_background_gesture, ToolState,
 };
 
 async fn track_overlay_drag(
@@ -107,7 +108,16 @@ impl Tool for DragTool {
             let steps = input.steps.unwrap_or(20) as usize;
             let button = input.button.unwrap_or(ClickButton::Left).as_str();
             let modifiers = input.modifier.unwrap_or_default();
-            let hwnd = match crate::input::mouse::foreground_window() {
+            // Issue #5783: resolve the window that actually owns the drag
+            // start point instead of the foreground window. A desktop-scope
+            // drag is coordinate-routed, so the pointer press lands on
+            // whatever sits under (from_x, from_y). For a `WS_EX_NOACTIVATE`
+            // overlay (Wails floating ball) the foreground window is never
+            // the ball at all, so a foreground-based target would always be
+            // a different window and the drag could never move it. Mirror
+            // the desktop click path, which resolves the root window under
+            // the point via WindowFromPoint.
+            let hwnd = match crate::input::mouse::window_root_at_point(from_x, from_y) {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
@@ -317,9 +327,7 @@ impl Tool for DragTool {
         if delivery == DeliveryMode::Foreground {
             let btn_fg = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
-            let prev_fg_addr = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-            };
+            let focus = GestureFocus::capture(hwnd, pid);
             let send_result = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::mouse::send_drag_synthesized_active(
@@ -342,7 +350,7 @@ impl Tool for DragTool {
                 steps,
             );
             let (send_result, ()) = tokio::join!(send_result, visual_drag);
-            tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+            focus.restore_after_gesture();
             let button_suffix = if button == "left" {
                 String::new()
             } else {

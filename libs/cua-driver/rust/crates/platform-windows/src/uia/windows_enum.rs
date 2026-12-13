@@ -12,11 +12,11 @@
 #![allow(non_upper_case_globals)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use cua_driver_core::single_flight::SingleFlight;
+use cua_driver_core::single_flight::{SingleFlight, SingleFlightPermit};
 
 use anyhow::{bail, Context};
 use windows::core::Interface;
@@ -83,15 +83,29 @@ where
         );
         return Err(UiaDeadlineError::Busy);
     };
+    run_uia_admitted(permit, stage, timeout, fallback, f)
+}
 
+/// Run `f` on a dedicated thread that holds `permit` until `f` returns.
+fn run_uia_admitted<T, F>(
+    permit: SingleFlightPermit,
+    stage: &'static str,
+    timeout: Duration,
+    fallback: &'static str,
+    f: F,
+) -> Result<T, UiaDeadlineError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
     let deadline = permit.deadline();
     let worker_cancelled = permit.timeout_flag();
     let spawn = thread::Builder::new()
         .name(format!("cua-uia-{stage}"))
         .spawn(crate::dpi::owned_thread(move || {
-            let _permit = permit;
             let result = f(worker_cancelled);
+            drop(permit);
             let _ = tx.send(result);
         }));
 
@@ -146,20 +160,147 @@ where
     run_uia_single_flight(uia_single_flight(), stage, timeout, fallback, f)
 }
 
-pub(crate) fn run_focused_document_uia<T, F>(f: F) -> Result<T, UiaDeadlineError>
+/// How a deadline-bounded pattern action on a cached element ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PatternActionWait<T> {
+    /// The worker returned before the deadline.
+    Finished(T),
+    /// The provider call started and has not returned. A synchronous pattern
+    /// such as `Invoke` runs the app's handler before it returns, so a handler
+    /// that opens a modal dialog keeps the call open until the dialog closes.
+    Started,
+    /// The provider did not reach the call before the deadline, and the call
+    /// was cancelled, so nothing was sent.
+    NotStarted,
+}
+
+const PATTERN_ACTION_PENDING: u8 = 0;
+const PATTERN_ACTION_STARTED: u8 = 1;
+const PATTERN_ACTION_CANCELLED: u8 = 2;
+
+/// Passed to the worker of [`run_pattern_action_with_deadline`]. The worker
+/// calls [`PatternActionStart::begin`] right before the provider call and
+/// skips the call when it returns `false`.
+pub(crate) struct PatternActionStart(Arc<std::sync::atomic::AtomicU8>);
+
+impl PatternActionStart {
+    /// Claim the provider call. `false` once the caller's deadline has passed.
+    pub(crate) fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(
+                PATTERN_ACTION_PENDING,
+                PATTERN_ACTION_STARTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+/// Run a pattern action on its own COM (MTA) thread and wait at most `timeout`
+/// for it.
+///
+/// This stays outside the process-wide UIA gate: a handler blocked on a modal
+/// dialog can hold its thread for as long as the dialog stays open, and the
+/// gate would refuse every other UIA call for that whole time. The stranded
+/// thread ends when the provider call returns.
+pub(crate) fn run_pattern_action_with_deadline<T, F>(
+    stage: &'static str,
+    timeout: Duration,
+    f: F,
+) -> PatternActionWait<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&PatternActionStart) -> T + Send + 'static,
+{
+    let state = Arc::new(std::sync::atomic::AtomicU8::new(PATTERN_ACTION_PENDING));
+    let start = PatternActionStart(state.clone());
+    let (tx, rx) = mpsc::channel();
+    let spawn = thread::Builder::new()
+        .name(format!("cua-uia-{stage}"))
+        .spawn(crate::dpi::owned_thread(move || {
+            // `f` releases every interface it holds before it returns, so
+            // they all drop before CoUninitialize.
+            let _com = ComInit::new();
+            let _ = tx.send(f(&start));
+        }));
+    if let Err(e) = spawn {
+        tracing::warn!(target: "uia_windows_enum", "failed to spawn UIA {stage} thread: {e}");
+        return PatternActionWait::NotStarted;
+    }
+    if let Ok(result) = rx.recv_timeout(timeout) {
+        return PatternActionWait::Finished(result);
+    }
+    let cancelled = state
+        .compare_exchange(
+            PATTERN_ACTION_PENDING,
+            PATTERN_ACTION_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok();
+    if cancelled {
+        tracing::warn!(
+            target: "uia_windows_enum",
+            "UIA {stage} provider did not answer within {}ms; nothing was sent",
+            timeout.as_millis()
+        );
+        PatternActionWait::NotStarted
+    } else {
+        tracing::info!(
+            target: "uia_windows_enum",
+            "UIA {stage} has not returned after {}ms; its handler is still running",
+            timeout.as_millis()
+        );
+        PatternActionWait::Started
+    }
+}
+
+/// Deadline for one pattern action on a cached element. Matches the budget of
+/// the coordinate Invoke route.
+pub(crate) const PATTERN_ACTION_TIMEOUT: Duration = SUBTREE_OP_TIMEOUT;
+
+/// Run a focused-document probe for `target`. The error carries whether the
+/// probe it concerns is for `target`: always for a timeout, and for `Busy`
+/// only when the probe still holding the gate was admitted for that window.
+pub(crate) fn run_focused_document_uia<T, F>(
+    target: u64,
+    f: F,
+) -> Result<T, (UiaDeadlineError, bool)>
 where
     T: Send + 'static,
     F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
 {
     static GATE: OnceLock<Arc<SingleFlight>> = OnceLock::new();
-    const FOCUSED_DOCUMENT_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
-    run_uia_single_flight(
-        GATE.get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO))),
+    // The window of the last admitted probe, written together with its
+    // admission, so it names the probe that holds the gate.
+    static ADMITTED_TARGET: Mutex<u64> = Mutex::new(0);
+    const FOCUSED_DOCUMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    let permit = {
+        let mut admitted = ADMITTED_TARGET
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(permit) = GATE
+            .get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO)))
+            .try_acquire()
+        else {
+            tracing::debug!(
+                target: "uia_windows_enum",
+                "UIA focused document typing skipped while another provider call is in flight"
+            );
+            return Err((UiaDeadlineError::Busy, *admitted == target));
+        };
+        *admitted = target;
+        permit
+    };
+    run_uia_admitted(
+        permit,
         "focused document typing",
         FOCUSED_DOCUMENT_PROBE_TIMEOUT,
-        "native typing if no write started; otherwise an unknown-effect result without retry",
+        "an error without typing if no write started; otherwise an unknown-effect result without retry",
         f,
     )
+    .map_err(|error| (error, true))
 }
 
 struct ComInit {
@@ -924,6 +1065,53 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn pattern_action_returns_while_its_handler_still_runs() {
+        let (release, wait) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let outcome = run_pattern_action_with_deadline(
+            "test modal handler",
+            Duration::from_secs(1),
+            move |start| {
+                assert!(start.begin());
+                let _ = wait.recv();
+            },
+        );
+        assert_eq!(outcome, PatternActionWait::Started);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn pattern_action_skips_a_call_its_provider_reached_too_late() {
+        let (release, wait) = mpsc::channel::<()>();
+        let (report, reported) = mpsc::channel::<bool>();
+        let outcome = run_pattern_action_with_deadline(
+            "test silent provider",
+            Duration::from_millis(50),
+            move |start| {
+                let _ = wait.recv();
+                let _ = report.send(start.begin());
+            },
+        );
+        assert_eq!(outcome, PatternActionWait::NotStarted);
+        release.send(()).unwrap();
+        assert_eq!(
+            reported.recv_timeout(Duration::from_secs(5)),
+            Ok(false),
+            "a cancelled action must not reach its provider call"
+        );
+    }
+
+    #[test]
+    fn pattern_action_reports_a_prompt_result() {
+        let outcome =
+            run_pattern_action_with_deadline("test prompt", Duration::from_secs(5), |start| {
+                start.begin()
+            });
+        assert_eq!(outcome, PatternActionWait::Finished(true));
+    }
+
+    #[test]
     fn point_invoke_preserves_worker_outcomes() {
         for outcome in [PointInvokeOutcome::Invoked, PointInvokeOutcome::Miss] {
             assert_eq!(PointInvokeOutcome::from_worker(Ok(outcome)), outcome);
@@ -961,6 +1149,34 @@ mod tests {
                 Err(PointInvokeOutcome::Unavailable),
             );
         }
+    }
+
+    #[test]
+    fn a_busy_focused_document_probe_names_the_window_it_was_admitted_for() {
+        const TARGET: u64 = 0x1234;
+        const OTHER: u64 = 0x5678;
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let first = thread::spawn(move || {
+            run_focused_document_uia(TARGET, move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                7
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        assert!(matches!(
+            run_focused_document_uia(TARGET, |_| 0),
+            Err((UiaDeadlineError::Busy, true))
+        ));
+        assert!(matches!(
+            run_focused_document_uia(OTHER, |_| 0),
+            Err((UiaDeadlineError::Busy, false))
+        ));
+
+        release_tx.send(()).unwrap();
+        let _ = first.join().unwrap();
     }
 
     #[test]

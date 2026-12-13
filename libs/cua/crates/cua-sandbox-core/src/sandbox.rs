@@ -322,6 +322,11 @@ pub struct CreateOptions {
     /// share its pages ([`Sandboxes::checkpoint`], [`Sandboxes::fork`]). It
     /// never claims a warm-pool member. Other kinds ignore it.
     pub forkable: bool,
+    /// A local gVisor container keeps its files across a stop and a start
+    /// (`Some(true)`, the default when `None`) or may lose them
+    /// (`Some(false)`; it then starts warm and can take memory checkpoints).
+    /// Other kinds keep their disk and ignore it.
+    pub keep_files: Option<bool>,
 }
 
 impl std::fmt::Debug for CreateOptions {
@@ -365,6 +370,7 @@ impl std::fmt::Debug for CreateOptions {
             .field("mounts", &self.mounts)
             .field("ephemeral_name", &self.ephemeral_name)
             .field("forkable", &self.forkable)
+            .field("keep_files", &self.keep_files)
             .finish()
     }
 }
@@ -408,6 +414,7 @@ impl CreateOptions {
             mounts: vec![],
             ephemeral_name: None,
             forkable: false,
+            keep_files: None,
         }
     }
 
@@ -1202,6 +1209,7 @@ impl Sandboxes {
             warm: (!o.mounts.is_empty() || o.forkable).then_some(false),
             mounts: o.mounts.clone(),
             forkable: o.forkable,
+            keep_files: o.keep_files,
             name: name.to_string(),
             image: o.image.clone(),
             os: o.os.clone(),

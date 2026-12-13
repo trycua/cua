@@ -321,6 +321,16 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["app_unresponsive"],
+        build: |c| {
+            RecoveryHint::new(
+                "The app did not answer in time, so nothing was sent. Wait until it responds, then \
+                 read the window again and retry.",
+            )
+            .call(c.read_window())
+        },
+    },
+    Rule {
         codes: &["target_changed", "stale_target", "stale_observation"],
         build: |c| {
             RecoveryHint::new(
@@ -383,6 +393,15 @@ static RULES: &[Rule] = &[
             "px_window_not_found",
         ],
         build: |c| {
+            if c.structured.get("stale_pid_alive") == Some(&Value::Bool(false)) {
+                return RecoveryHint::new(
+                    "The requested pid is gone. List windows without that pid and select the app's current pid and window_id.",
+                )
+                .call(Some(NextCall {
+                    tool: "list_windows",
+                    arguments: Map::new(),
+                }));
+            }
             RecoveryHint::new(
                 "No window matches that target now. List the app's windows and use a current window_id; \
                  launch or restore the app if it has none.",
@@ -433,7 +452,6 @@ static RULES: &[Rule] = &[
             "authorization_suspended",
             "authorization_revoked",
             "bounded_resource_outside_manifest",
-            "foreign_process_termination_denied",
             "unbounded_operation_requires_unrestricted",
             "pending_operator_approval",
         ],
@@ -441,6 +459,16 @@ static RULES: &[Rule] = &[
             RecoveryHint::new(
                 "This session's permission rules, or the user, refused the call. Do not retry it or work \
                  around it. Tell the user what was refused and ask them to allow it if the task needs it.",
+            )
+        },
+    },
+    Rule {
+        codes: &["foreign_process_termination_denied"],
+        build: |_| {
+            RecoveryHint::new(
+                "If you launched it, retry kill_app with the session label launch_app used (none if it \
+                 used none). Otherwise quit it cooperatively (invoke_menu Quit or its shortcut) or ask the \
+                 user; permissions cannot override this.",
             )
         },
     },
@@ -625,6 +653,16 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["user_busy"],
+        build: |_| {
+            RecoveryHint::new(
+                "Nothing was sent: the user was typing or dragging, and this action would flash a window \
+                 over theirs. Retry the same action in a few seconds; do other work meanwhile. Not a failure \
+                 of the target.",
+            )
+        },
+    },
+    Rule {
         codes: &["desktop_coordinate_scope_required"],
         build: |_| {
             RecoveryHint::new(
@@ -757,8 +795,9 @@ static RULES: &[Rule] = &[
         codes: &["browser_binding_stale"],
         build: |c| {
             RecoveryHint::new(
-                "The browser window or process changed since you bound it. Bind again with \
-                 get_browser_state (pid and window_id from list_windows) and use the new target_id and tab_id.",
+                "The binding is not live in this session: the driver may have restarted, or the \
+                 window may have changed. Bind again with get_browser_state (pid and window_id \
+                 from list_windows) and use the new target_id and tab_id.",
             )
             .call(c.bind_page())
         },
@@ -894,6 +933,17 @@ fn background_unavailable(c: &Ctx) -> RecoveryHint {
         (_, Some("electron_main_process_unavailable")) => RecoveryHint::new(format!(
             "This Electron window cannot take a background drag. Use the app's own controls (button, \
              menu item or keyboard route). {foreground}"
+        ))
+        .call(c.read_window()),
+        (_, Some("popup_menu_would_raise_window")) => RecoveryHint::new(format!(
+            "Nothing changed: this popup's menu would raise its window over the user's. Use \
+             set_value (it never opens the menu); if refused too, bring_to_front then \
+             set_value, {FOREGROUND_CONDITION}; else report blocked."
+        )),
+        (_, Some("context_menu_would_raise_window")) => RecoveryHint::new(format!(
+            "Nothing changed: this context menu would raise its window above the user's. Run the \
+             same command with invoke_menu or its keyboard shortcut. bring_to_front first \
+             {FOREGROUND_CONDITION}."
         ))
         .call(c.read_window()),
         (_, Some("pointer_reading_toolkit")) => RecoveryHint::new(format!(
@@ -1130,6 +1180,42 @@ pub fn recovery_for(
         let rule = RULES.iter().find(|rule| rule.codes.contains(&code))?;
         return Some((rule.build)(&ctx));
     }
+    // A launch can succeed before its first window appears. Read the returned
+    // process rather than retrying launch_app and creating another instance.
+    if tool == "launch_app" {
+        let launch = structured.get("launch_state");
+        let running = launch
+            .and_then(|state| state.get("process_running"))
+            .or_else(|| structured.get("running"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let pending = launch
+            .and_then(|state| state.get("window_ready"))
+            .and_then(Value::as_bool)
+            != Some(true);
+        if running
+            && pending
+            && structured
+                .get("windows")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            if let Some(pid) = structured
+                .get("pid")
+                .and_then(Value::as_i64)
+                .filter(|pid| *pid > 0)
+            {
+                let mut arguments = Map::new();
+                arguments.insert("pid".into(), json!(pid));
+                if let Some(session) = &seed.session {
+                    arguments.insert("session".into(), json!(session));
+                }
+                return Some(RecoveryHint::new(
+                    "Process running; no window ready. Call list_windows for its pid. After a few empty reads, check list_apps: the app may have no windows or use another pid. Do not relaunch or select another window automatically.",
+                ).call(Some(NextCall { tool: "list_windows", arguments })));
+            }
+        }
+    }
     match effect {
         Some(effect @ ("unverifiable" | "suspected_noop")) => effect_hint(&ctx, effect),
         _ => None,
@@ -1138,7 +1224,18 @@ pub fn recovery_for(
 
 /// The hint for an error with no structured payload, recognised from its
 /// message. Only unmistakable cases: everything else stays as it is.
-fn hint_for_plain_error(message: &str) -> Option<RecoveryHint> {
+fn hint_for_plain_error(tool: &str, message: &str) -> Option<RecoveryHint> {
+    if tool == "launch_app"
+        && matches!(
+            message,
+            crate::launch_guard::REMOTE_DEBUGGING_LAUNCH_REFUSAL
+                | crate::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL
+        )
+    {
+        return Some(RecoveryHint::new(
+            "Use browser_prepare: strategy.kind=existing_profile needs the approved browser pid and window_id; a new browser needs profile.mode=isolated_new and allow_launch=true. Obtain the required user approval before either route.",
+        ));
+    }
     let lowered = message.to_ascii_lowercase();
     if lowered.starts_with("missing required parameter") || lowered.contains(": missing required") {
         return Some(RecoveryHint::new(
@@ -1165,7 +1262,7 @@ pub fn annotate(tool: &str, seed: &Seed, result: &mut ToolResult) {
         Some(Value::Object(structured)) => recovery_for(tool, seed, is_error, structured),
         Some(_) => None,
         None if is_error => {
-            let hint = first_text(result).and_then(hint_for_plain_error);
+            let hint = first_text(result).and_then(|message| hint_for_plain_error(tool, message));
             if hint.is_some() {
                 // A plain error gains a code so the hint has a payload to ride on.
                 result.structured_content = Some(json!({ "code": "invalid_arguments" }));
@@ -1195,7 +1292,7 @@ pub fn annotate(tool: &str, seed: &Seed, result: &mut ToolResult) {
         .get("hint")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if let (true, Some(hint)) = (refused, hint) {
+    if let (true, Some(hint)) = (refused || tool == "launch_app", hint) {
         append_next_line(result, &hint);
     }
 }

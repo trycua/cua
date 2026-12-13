@@ -72,8 +72,8 @@ fn app_state_json_for_blocking(
     };
     let timeout = std::time::Duration::from_millis(budget.timeout_ms);
     let result = if crate::wayland::is_inject_mode() {
-        // Evidence capture runs inside the daemon call. One attempt only, so
-        // an unresponsive renderer cannot block input past the budget.
+        // One attempt per call: the shared recorder retries an empty walk with
+        // bounded backoff and a longer budget (see `capture_state_with_retry`).
         crate::atspi::walk_tree_for_recording(pid, window_id, timeout)
     } else {
         crate::atspi::walk_tree_bounded_within(pid, window_id, None, None, None, timeout)

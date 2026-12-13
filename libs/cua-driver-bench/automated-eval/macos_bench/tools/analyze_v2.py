@@ -5,6 +5,7 @@
 """Bench v2 report (Amendment 14, A14.7): per arm, overall and per category.
 
     tools/analyze_v2.py RUN_DIR [RUN_DIR ...] [--include-smoke] [--json OUT.json] [--md OUT.md]
+    tools/analyze_v2.py [RUN_DIR ...] --paired-base DIR [...] --paired-candidate DIR [...] [--paired-json OUT.json]
 
 Reads `results.jsonl` of each run (final rows of bench_version 2 only; infrastructure exclusions
 dropped). For every arm, overall and per category:
@@ -16,6 +17,9 @@ dropped). For every arm, overall and per category:
   witness; and the headline form "34/50 passed, 0 focus steals";
 * GUI-only (A14.2): violations, with each trial's evidence listed;
 * interruptions (A14.5, IR-* only): shown, exercised, handled and completed rates.
+
+With --paired-base and --paired-candidate, tools/paired_v2.py appends a paired base/candidate section after the
+registered report (or prints it alone when no RUN_DIR is given); the registered report is not changed.
 """
 
 from __future__ import annotations
@@ -351,14 +355,55 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("runs", nargs="+", type=Path)
+    p.add_argument("runs", nargs="*", type=Path)
     p.add_argument("--include-smoke", action="store_true")
     p.add_argument("--json", type=Path, default=None)
     p.add_argument("--md", type=Path, default=None)
+    p.add_argument(
+        "--a22-secondary",
+        action="store_true",
+        help="append the A22 secondary columns (regrouped criteria, dwell filter) as a labelled section after the "
+        "registered report; the registered numbers are not changed",
+    )
+    p.add_argument(
+        "--paired-base",
+        nargs="+",
+        type=Path,
+        default=None,
+        help="run dirs of the base revision; with --paired-candidate, append the paired comparison",
+    )
+    p.add_argument("--paired-candidate", nargs="+", type=Path, default=None)
+    p.add_argument("--paired-json", type=Path, default=None)
     args = p.parse_args(argv)
-    report = analyze(load_rows(args.runs, args.include_smoke))
-    text = markdown(report)
-    if args.json:
+    paired = args.paired_base or args.paired_candidate
+    if paired and not (args.paired_base and args.paired_candidate):
+        p.error("--paired-base and --paired-candidate go together")
+    if not args.runs and not paired:
+        p.error("the following arguments are required: runs")
+    report = analyze(load_rows(args.runs, args.include_smoke)) if args.runs else None
+    text = markdown(report) if report else ""
+    if args.a22_secondary:
+        import a22_secondary  # noqa: PLC0415 (additive tool next to this file)
+
+        results = [r / "results.jsonl" if r.is_dir() else r for r in args.runs]
+        text += "\n" + a22_secondary.markdown_section(a22_secondary.report_harness(results))
+    if paired:
+        import paired_v2  # noqa: PLC0415 (additive tool next to this file)
+
+        try:
+            rep = paired_v2.paired_report(
+                paired_v2.read_rows(args.paired_base, args.include_smoke),
+                paired_v2.read_rows(args.paired_candidate, args.include_smoke),
+            )
+        except paired_v2.PairingError as exc:
+            sys.stderr.write(
+                "paired comparison refused:\n" + "".join(f"  {x}\n" for x in exc.problems)
+            )
+            return 2
+        text += ("\n" if text else "") + paired_v2.markdown_section(rep)
+        if args.paired_json:
+            args.paired_json.write_text(json.dumps(rep, indent=2, default=str) + "\n", "utf-8")
+    if args.json and report:
         args.json.write_text(json.dumps(report, indent=2) + "\n", "utf-8")
     if args.md:
         args.md.write_text(text, "utf-8")

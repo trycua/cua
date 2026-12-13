@@ -65,9 +65,10 @@ fn command_help_prints_the_named_commands_reference() {
     // A word that is not a subcommand (here the <output-dir> value) stops the walk.
     let start = help(home.path(), &["recording", "start", "mydir", "--help"]);
     assert!(
-        start.contains("Usage: cua-driver recording start <output-dir>"),
+        start.contains("Usage: cua-driver recording start [OPTIONS] <output-dir>"),
         "{start}"
     );
+    assert!(start.contains("--video"), "{start}");
 
     // An unknown command keeps the top-level help.
     assert_eq!(help(home.path(), &["bogus", "--help"]), top);
@@ -78,4 +79,15 @@ fn command_help_prints_the_named_commands_reference() {
         serve.contains("Usage: cua-driver serve [OPTIONS]"),
         "{serve}"
     );
+}
+
+/// The top-level help states the cache lifetime `CACHE_REFRESH_SECONDS`
+/// implements, as the `check-update` reference does (#7902).
+#[test]
+fn top_level_help_states_the_one_hour_update_cache() {
+    let home = tempfile::tempdir().expect("temp home");
+    let top = help(home.path(), &["--help"]);
+
+    assert!(top.contains("Skip the 1-hour on-disk cache"), "{top}");
+    assert!(!top.contains("20h"), "{top}");
 }

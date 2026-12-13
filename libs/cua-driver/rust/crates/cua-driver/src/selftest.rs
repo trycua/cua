@@ -16,6 +16,10 @@ const EXAMPLE_PROMPT: &str = "Use Cua Driver to open Calculator and work out 17 
 
 /// What the steps need from the machine. The real one talks to the daemon.
 pub trait Backend {
+    /// True when the OS gates Cua Driver behind grants the user turns on
+    /// (macOS Accessibility and Screen Recording). Linux and Windows have none:
+    /// the screen read and pointer steps are the proof there.
+    fn asks_for_permission_grants(&self) -> bool;
     /// True when this machine can run the Mac text-editor check.
     fn runs_text_editor_check(&self) -> bool;
     /// True when the app (or a running daemon) is there to talk to.
@@ -159,9 +163,11 @@ pub fn run(backend: &mut dyn Backend) -> Report {
     let mut steps: Vec<Step> = Vec::new();
     let mut note = None;
 
+    let grants = backend.asks_for_permission_grants();
     let grant = "run `cua-driver permissions grant`";
+    let doctor = "Run `cua-driver doctor` and send us what it prints.";
 
-    // 1. Make sure Cua Driver is up, then ask what it may do.
+    // 1. Make sure Cua Driver is up, then, where the OS has grants, ask what it may do.
     if !backend.daemon_running() {
         if !backend.app_installed() {
             steps.push(fail(
@@ -172,42 +178,49 @@ pub fn run(backend: &mut dyn Backend) -> Report {
             return Report { steps, note };
         }
         if let Err(error) = backend.start_daemon() {
+            let fix = if grants {
+                format!("Start Cua Driver and turn on its access: {grant}")
+            } else {
+                doctor.to_owned()
+            };
             steps.push(fail(
                 "permissions",
                 &format!("Cua Driver would not start ({error})"),
-                &format!("Start Cua Driver and turn on its access: {grant}"),
+                &fix,
             ));
             return Report { steps, note };
         }
     }
-    let perms = backend.permissions();
-    let (ax, sr) = match &perms {
-        Ok(p) => (flag(p, "accessibility"), flag(p, "screen_recording")),
-        Err(_) => (false, false),
-    };
-    steps.push(if ax {
-        pass(
-            "accessibility",
-            "Cua Driver can use your mouse and keyboard",
-        )
-    } else {
-        fail(
-            "accessibility",
-            "Cua Driver can't use your mouse and keyboard yet",
-            &format!("Turn on Accessibility for Cua Driver: {grant}"),
-        )
-    });
-    steps.push(if sr {
-        pass("screen_recording", "Cua Driver can see your screen")
-    } else {
-        fail(
-            "screen_recording",
-            "Cua Driver can't see your screen yet",
-            &format!("Turn on Screen Recording for Cua Driver: {grant}"),
-        )
-    });
-    if !(ax && sr) {
-        return Report { steps, note };
+    if grants {
+        let perms = backend.permissions();
+        let (ax, sr) = match &perms {
+            Ok(p) => (flag(p, "accessibility"), flag(p, "screen_recording")),
+            Err(_) => (false, false),
+        };
+        steps.push(if ax {
+            pass(
+                "accessibility",
+                "Cua Driver can use your mouse and keyboard",
+            )
+        } else {
+            fail(
+                "accessibility",
+                "Cua Driver can't use your mouse and keyboard yet",
+                &format!("Turn on Accessibility for Cua Driver: {grant}"),
+            )
+        });
+        steps.push(if sr {
+            pass("screen_recording", "Cua Driver can see your screen")
+        } else {
+            fail(
+                "screen_recording",
+                "Cua Driver can't see your screen yet",
+                &format!("Turn on Screen Recording for Cua Driver: {grant}"),
+            )
+        });
+        if !(ax && sr) {
+            return Report { steps, note };
+        }
     }
 
     // 2. Read the screen.
@@ -223,7 +236,11 @@ pub fn run(backend: &mut dyn Backend) -> Report {
             steps.push(fail(
                 "screen_read",
                 "Cua Driver got a blank picture of your screen",
-                &format!("Check Screen Recording is on for Cua Driver, then run `cua-driver test` again: {grant}"),
+                &if grants {
+                    format!("Check Screen Recording is on for Cua Driver, then run `cua-driver test` again: {grant}")
+                } else {
+                    doctor.to_owned()
+                },
             ));
             return Report { steps, note };
         }
@@ -231,7 +248,11 @@ pub fn run(backend: &mut dyn Backend) -> Report {
             steps.push(fail(
                 "screen_read",
                 &format!("Cua Driver couldn't read your screen ({})", short(&error)),
-                &format!("Check Screen Recording is on for Cua Driver: {grant}"),
+                &if grants {
+                    format!("Check Screen Recording is on for Cua Driver: {grant}")
+                } else {
+                    doctor.to_owned()
+                },
             ));
             return Report { steps, note };
         }
@@ -247,7 +268,7 @@ pub fn run(backend: &mut dyn Backend) -> Report {
             steps.push(fail(
                 "pointer",
                 &format!("Cua Driver couldn't move its pointer ({})", short(&error)),
-                "Run `cua-driver doctor` and send us what it prints.",
+                doctor,
             ));
             return Report { steps, note };
         }
@@ -341,19 +362,18 @@ fn text_editor_run(backend: &mut dyn Backend, scratch: &str) -> Step {
     };
 
     let result = type_and_read_back(backend, pid);
-    // Always tidy up, whatever happened above.
-    let closed = close_without_saving(backend, pid);
-    // Quit the TextEdit this test started (best effort; only works for our own launch).
-    let _ = backend.call(
-        "kill_app",
-        json!({ "pid": pid, "session": backend.session() }),
-    );
+    // This is our fresh instance with a throwaway document, so discard it directly.
+    // Save-sheet labels vary by language and by whether the document already exists.
+    let closed = close_test_instance(backend, pid);
     match (result, closed) {
         (Ok(()), Ok(())) => pass(id, "Cua Driver typed in TextEdit and read it back"),
-        (Ok(()), Err(_)) => fail(
+        (Ok(()), Err(error)) => fail(
             id,
-            "Cua Driver typed in TextEdit, but couldn't close the test document",
-            "Close the empty TextEdit window that is left over and choose Delete.",
+            &format!(
+                "Cua Driver typed in TextEdit, but couldn't verify cleanup ({})",
+                short(&error)
+            ),
+            doctor,
         ),
         (Err(error), _) => fail(
             id,
@@ -450,49 +470,21 @@ fn type_and_read_back(backend: &mut dyn Backend, pid: i64) -> Result<(), String>
     }
 }
 
-/// Press the window's close button, then choose Delete on the save sheet.
-fn close_without_saving(backend: &mut dyn Backend, pid: i64) -> Result<(), String> {
-    let window_id = match visible_window(backend, pid)? {
-        Some(id) => id,
-        None => return Ok(()), // nothing left to close
-    };
-    let elements = read_elements(backend, pid, window_id)?;
-    // The close button is the left-most unlabeled button on the window's title bar.
-    let close = elements
-        .iter()
-        .filter(|e| {
-            e.get("role").and_then(Value::as_str) == Some("AXButton")
-                && e.get("parent_index").and_then(Value::as_i64) == Some(0)
-        })
-        .min_by(|a, b| {
-            let x = |e: &Value| e["frame"]["x"].as_f64().unwrap_or(f64::MAX);
-            x(a).total_cmp(&x(b))
-        })
-        .and_then(token)
-        .ok_or("no close button")?;
+/// Terminate only the instance launched for this test, then observe its window gone.
+fn close_test_instance(backend: &mut dyn Backend, pid: i64) -> Result<(), String> {
     backend.call(
-        "click",
-        json!({ "pid": pid, "window_id": window_id, "element_token": close, "session": backend.session() }),
+        "kill_app",
+        json!({ "pid": pid, "session": backend.session() }),
     )?;
-    // A saved file closes at once. If a save sheet shows up, choose Delete.
-    for _ in 0..10 {
-        backend.sleep_ms(300);
+    for attempt in 0..=10 {
+        if attempt > 0 {
+            backend.sleep_ms(300);
+        }
         if visible_window(backend, pid)?.is_none() {
             return Ok(());
         }
-        let elements = read_elements(backend, pid, window_id)?;
-        let sheet_delete = elements.iter().find(|e| {
-            e.get("role").and_then(Value::as_str) == Some("AXButton")
-                && e.get("label").and_then(Value::as_str) == Some("Delete")
-        });
-        if let Some(button) = sheet_delete.and_then(token) {
-            backend.call(
-                "click",
-                json!({ "pid": pid, "window_id": window_id, "element_token": button, "session": backend.session() }),
-            )?;
-        }
     }
-    Err("the window did not close".to_owned())
+    Err("the test window did not close".to_owned())
 }
 
 /// The real thing: talks to the installed Cua Driver.
@@ -509,6 +501,10 @@ impl DaemonBackend {
 }
 
 impl Backend for DaemonBackend {
+    fn asks_for_permission_grants(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
     fn runs_text_editor_check(&self) -> bool {
         cfg!(target_os = "macos")
     }
@@ -645,6 +641,7 @@ mod tests {
         running: bool,
         start_ok: bool,
         perms: Value,
+        grants: bool,
         text_editor: bool,
         calls: Vec<String>,
         closed: bool,
@@ -652,6 +649,9 @@ mod tests {
         typed: bool,
         screen_blank: bool,
         scratch_removed: bool,
+        discard_label: Option<&'static str>,
+        kill_fails: bool,
+        close_after_ms: Option<u64>,
     }
 
     impl Fake {
@@ -661,6 +661,7 @@ mod tests {
                 running: true,
                 start_ok: true,
                 perms: json!({ "accessibility": true, "screen_recording": true }),
+                grants: true,
                 text_editor: true,
                 calls: vec![],
                 closed: false,
@@ -668,6 +669,9 @@ mod tests {
                 typed: false,
                 screen_blank: false,
                 scratch_removed: false,
+                discard_label: None,
+                kill_fails: false,
+                close_after_ms: Some(0),
             }
         }
     }
@@ -678,6 +682,9 @@ mod tests {
     }
 
     impl Backend for Fake {
+        fn asks_for_permission_grants(&self) -> bool {
+            self.grants
+        }
         fn runs_text_editor_check(&self) -> bool {
             self.text_editor
         }
@@ -711,7 +718,19 @@ mod tests {
                     Ok(json!({ "content": [{ "type": "image", "data": data }] }))
                 }
                 "move_cursor" => Ok(json!({ "structuredContent": {} })),
-                "launch_app" => Ok(json!({ "structuredContent": { "pid": 42 } })),
+                "launch_app" => {
+                    assert_eq!(args["creates_new_application_instance"], true);
+                    assert_eq!(args["urls"], json!(["/tmp/scratch.txt"]));
+                    Ok(json!({ "structuredContent": { "pid": 42 } }))
+                }
+                "kill_app" => {
+                    assert_eq!(args["pid"], 42, "only terminate the test's own instance");
+                    if self.kill_fails {
+                        return Err("cleanup refused".into());
+                    }
+                    self.closed = self.close_after_ms == Some(0);
+                    Ok(json!({}))
+                }
                 "list_windows" => {
                     let windows = if self.closed {
                         json!([])
@@ -729,6 +748,14 @@ mod tests {
                         };
                         return Ok(json!({ "structuredContent": { "tree_markdown": tree } }));
                     }
+                    if let Some(label) = self.discard_label {
+                        if self.calls.iter().any(|call| call == "click") {
+                            return Ok(json!({ "structuredContent": { "elements": [
+                                element(50, "AXSheet", Some("save changes"), 0, 100.0),
+                                element(51, "AXButton", Some(label), 50, 100.0),
+                            ] } }));
+                        }
+                    }
                     let elements = vec![
                         element(1, "AXTextArea", None, 0, 300.0),
                         element(34, "AXButton", None, 0, 221.0),
@@ -742,7 +769,8 @@ mod tests {
                 }
                 "click" => {
                     match args["element_token"].as_str() {
-                        Some("s1:34") => self.closed = true,
+                        Some("s1:34") => self.closed = self.discard_label.is_none(),
+                        Some("s1:51") => self.closed = true,
                         _ => panic!("clicked the wrong thing: {args}"),
                     }
                     Ok(json!({ "structuredContent": {} }))
@@ -750,7 +778,14 @@ mod tests {
                 _ => Ok(json!({})),
             }
         }
-        fn sleep_ms(&mut self, _ms: u64) {}
+        fn sleep_ms(&mut self, ms: u64) {
+            if self.calls.iter().any(|call| call == "kill_app") {
+                if let Some(remaining) = &mut self.close_after_ms {
+                    *remaining = remaining.saturating_sub(ms);
+                    self.closed = *remaining == 0;
+                }
+            }
+        }
         fn session(&self) -> String {
             "t".into()
         }
@@ -777,6 +812,59 @@ mod tests {
         assert!(fake.calls.contains(&"kill_app".to_owned()));
         assert_eq!(report.to_json()["ok"], true);
         assert_eq!(report.to_json()["steps"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn text_editor_cleanup_does_not_depend_on_save_sheet_labels() {
+        for label in [
+            "Отменить изменения",
+            "Revert Changes",
+            "Delete",
+            "Nicht sichern",
+        ] {
+            let mut fake = Fake::good();
+            fake.discard_label = Some(label);
+            let report = run(&mut fake);
+            assert!(report.ok(), "{label}: {}", report.to_text());
+            assert!(fake.closed);
+            assert!(fake.scratch_removed);
+            assert_eq!(
+                fake.calls.iter().filter(|call| *call == "kill_app").count(),
+                1
+            );
+            assert!(!fake.calls.iter().any(|call| call == "click"));
+        }
+    }
+
+    #[test]
+    fn refused_text_editor_cleanup_still_fails_without_stale_delete_advice() {
+        let mut fake = Fake::good();
+        fake.kill_fails = true;
+        let report = run(&mut fake);
+        assert!(!report.ok());
+        assert!(report.to_text().contains("cleanup refused"));
+        assert!(!report.to_text().contains("choose Delete"));
+        assert!(!fake.closed);
+        assert!(fake.scratch_removed);
+    }
+
+    #[test]
+    fn text_editor_cleanup_checks_once_more_after_the_last_wait() {
+        let mut fake = Fake::good();
+        fake.close_after_ms = Some(3000);
+        assert!(run(&mut fake).ok());
+        assert!(fake.closed);
+    }
+
+    #[test]
+    fn text_editor_cleanup_requires_observed_window_disappearance() {
+        let mut fake = Fake::good();
+        fake.close_after_ms = None;
+        let report = run(&mut fake);
+        assert!(!report.ok());
+        assert!(report.to_text().contains("the test window did not close"));
+        assert!(!fake.closed);
+        assert!(fake.scratch_removed);
     }
 
     #[test]
@@ -870,6 +958,9 @@ mod tests {
     fn text_that_never_shows_up_fails_and_still_cleans_up() {
         struct NoText(Fake);
         impl Backend for NoText {
+            fn asks_for_permission_grants(&self) -> bool {
+                true
+            }
             fn runs_text_editor_check(&self) -> bool {
                 true
             }
@@ -912,15 +1003,65 @@ mod tests {
         );
     }
 
+    /// Linux and Windows: no grants to check, and no Mac text editor.
+    fn without_grants() -> Fake {
+        let mut fake = Fake::good();
+        fake.grants = false;
+        fake.text_editor = false;
+        // What Linux `check_permissions` answers: no macOS grant keys.
+        fake.perms = json!({ "atspi": true, "wayland": true, "x11": true, "xsend_event": true });
+        fake
+    }
+
     #[test]
     fn linux_skips_the_text_editor_and_says_so() {
-        let mut fake = Fake::good();
-        fake.text_editor = false;
+        let mut fake = without_grants();
         let report = run(&mut fake);
-        assert!(report.ok());
+        assert!(report.ok(), "{}", report.to_text());
         assert!(report.to_text().contains("only checked on a Mac"));
         assert!(!fake.calls.contains(&"launch_app".to_owned()));
-        assert_eq!(report.to_json()["steps"].as_array().unwrap().len(), 4);
+        let json = report.to_json();
+        let ids: Vec<&str> = json["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["screen_read", "pointer"]);
+    }
+
+    #[test]
+    fn without_grants_no_step_names_macos_settings() {
+        let mut fake = without_grants();
+        let text = run(&mut fake).to_text();
+        assert!(!text.contains("Accessibility"), "{text}");
+        assert!(!text.contains("Screen Recording"), "{text}");
+        assert!(!text.contains("mouse and keyboard"), "{text}");
+    }
+
+    #[test]
+    fn without_grants_a_blank_screen_read_points_to_doctor() {
+        let mut fake = without_grants();
+        fake.screen_blank = true;
+        let report = run(&mut fake);
+        assert_eq!(report.exit_code(), 1);
+        let text = report.to_text();
+        assert!(text.contains("blank picture"), "{text}");
+        assert!(text.contains("cua-driver doctor"), "{text}");
+        assert!(!text.contains("permissions grant"), "{text}");
+        assert!(!text.contains("Screen Recording"), "{text}");
+    }
+
+    #[test]
+    fn without_grants_a_start_that_fails_points_to_doctor() {
+        let mut fake = without_grants();
+        fake.running = false;
+        fake.start_ok = false;
+        let report = run(&mut fake);
+        assert_eq!(report.exit_code(), 1);
+        let text = report.to_text();
+        assert!(text.contains("cua-driver doctor"), "{text}");
+        assert!(!text.contains("permissions grant"), "{text}");
     }
 
     #[test]

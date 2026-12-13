@@ -26,7 +26,11 @@ def observed_progress_score(task_id: str, state: Mapping[str, Any]) -> int | Non
     """Return a value-free monotonic progress score when the app oracle exposes one."""
     if task_id.endswith("-counter"):
         counter = state.get("counter")
-        return counter if isinstance(counter, int) and not isinstance(counter, bool) and counter >= 0 else None
+        return (
+            counter
+            if isinstance(counter, int) and not isinstance(counter, bool) and counter >= 0
+            else None
+        )
     if task_id.endswith("-choose-size"):
         return int(state.get("size") == "large") + int(state.get("agreed") is True)
     if task_id == "canvas-cancel":

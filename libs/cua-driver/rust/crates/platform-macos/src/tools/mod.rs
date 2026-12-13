@@ -19,11 +19,12 @@ mod launch_app;
 mod list_apps;
 mod list_windows;
 mod menu_equivalent;
+mod menu_raise;
 mod press_key;
 mod right_click;
 mod scroll;
 mod set_value;
-mod set_window_frame;
+pub(crate) mod set_window_frame;
 mod type_text;
 // `screenshot` / `screenshot_compat` modules removed in PR #1692 —
 // `get_window_state` capture_mode:"vision" is the canonical screenshot
@@ -54,6 +55,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{ax::snapshot::Snapshots, cursor::state::CursorRegistry};
+
+/// Whether the kernel has `pid`. `EPERM` still proves the process exists.
+fn process_exists(pid: i32) -> bool {
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
 
 fn native_window_id(
     window_id: Option<u64>,
@@ -517,34 +525,55 @@ impl BackgroundMutationLease {
         element_ptr: Option<usize>,
         action: cua_driver_core::background_input::BackgroundAction,
     ) -> Result<(), cua_driver_core::protocol::ToolResult> {
-        decide_background_window_action(self.pid, window_id, element_ptr, action).await
+        decide_background_window_action(self.pid, window_id, element_ptr, action, false)
+            .await
+            .map(|_| ())
     }
 }
 
+/// Decides one background action; `Ok(true)` when it runs under a lock because
+/// the caller passed `locked_input`.
 async fn decide_background_window_action(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
+    locked_input: bool,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::background_input::{
-        BackgroundInputDecision, ElementAncestry, ExactWindowTarget,
+        decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
+        ExactWindowTarget,
     };
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
-    let (facts, menu_open) = match tokio::task::spawn_blocking(move || {
+    let target = ExactWindowTarget { pid, window_id };
+    let (facts, decision) = match tokio::task::spawn_blocking(move || {
         let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
-        let facts = crate::ax::exact_target::gather_background_facts(pid, window_id, element_ptr);
-        // An unproven item of a Catalyst-style menu: is a menu of the app
-        // still on screen (so a refusal does not leave it open silently)?
-        let menu_open = facts.element == ElementAncestry::Unproven
-            && element_ptr.is_some_and(|ptr| unsafe {
-                crate::ax::exact_target::in_parentless_menu(
-                    ptr as crate::ax::bindings::AXUIElementRef,
-                )
-            })
-            && crate::windows::menu_window_ids(pid).is_some_and(|ids| !ids.is_empty());
-        (facts, menu_open)
+        let mut source = LiveFactSource::new(pid, window_id, element_ptr);
+        let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
+            &mut source,
+            cua_driver_core::background_retry::RetryPolicy::DEFAULT,
+            |facts| {
+                if locked_input && facts.screen_locked {
+                    return decide_background_input_under_lock(target, facts, action);
+                }
+                // An unproven item of a Catalyst-style menu: is a menu of the
+                // app still on screen (so a refusal does not leave it open
+                // silently)?
+                // A blocked app answers none of these reads; each would wait out
+                // the messaging timeout, so skip them while it is blocked.
+                let menu_open = facts.element == ElementAncestry::Unproven
+                    && !facts.app_unresponsive
+                    && element_ptr.is_some_and(|ptr| unsafe {
+                        crate::ax::exact_target::in_parentless_menu(
+                            ptr as crate::ax::bindings::AXUIElementRef,
+                        )
+                    })
+                    && crate::windows::menu_window_ids(pid).is_some_and(|ids| !ids.is_empty());
+                decide_with_open_menu(target, facts, action, menu_open)
+            },
+        );
+        (facts, decision)
     })
     .await
     {
@@ -555,16 +584,46 @@ async fn decide_background_window_action(
             )));
         }
     };
-    match decide_with_open_menu(
-        ExactWindowTarget { pid, window_id },
-        &facts,
-        action,
-        menu_open,
-    ) {
-        BackgroundInputDecision::Execute { .. } => Ok(()),
+    let under_lock = locked_input && facts.screen_locked;
+    match decision {
+        BackgroundInputDecision::Execute { .. } => Ok(under_lock),
         BackgroundInputDecision::Refuse(refusal) => {
             Err(background_refusal_result(pid, window_id, &refusal))
         }
+    }
+}
+
+/// Live fact source for the shared bounded retry
+/// ([`cua_driver_core::background_retry`]): gathers from the real window
+/// server and accessibility tree, and waits on the real clock. Blocking; call
+/// it from a blocking context with the addressed element (if any) retained.
+pub(crate) struct LiveFactSource {
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    started: std::time::Instant,
+}
+
+impl LiveFactSource {
+    pub(crate) fn new(pid: i32, window_id: u32, element_ptr: Option<usize>) -> Self {
+        Self {
+            pid,
+            window_id,
+            element_ptr,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl cua_driver_core::background_retry::FactSource for LiveFactSource {
+    fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
+        crate::ax::exact_target::gather_background_facts(self.pid, self.window_id, self.element_ptr)
+    }
+    fn elapsed(&mut self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+    fn pause(&mut self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
     }
 }
 
@@ -653,12 +712,26 @@ pub(crate) async fn acquire_key_scope(
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || key_scope(pid, Some(wid))).await {
-        Ok(Ok(scope)) => Ok(scope),
-        Ok(Err(_)) if crate::input::skylight::windowserver_connection_invalid() => {
+    match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {
+        Ok(scope) => scope,
+        Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
+            "Could not prepare the key window for pid {pid}: {error}"
+        ))),
+    }
+}
+
+/// Blocking [`acquire_key_scope`] for a background window, for callers that
+/// already run off the runtime.
+pub(crate) fn key_scope_or_refusal(
+    pid: i32,
+    wid: u32,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    match key_scope(pid, Some(wid)) {
+        Ok(scope) => Ok(scope),
+        Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))
         }
-        Ok(Err(reason)) => Err(background_refusal_result(
+        Err(reason) => Err(background_refusal_result(
             pid,
             wid,
             &cua_driver_core::background_input::BackgroundRefusal {
@@ -667,9 +740,6 @@ pub(crate) async fn acquire_key_scope(
                 advice: Some("foreground"),
             },
         )),
-        Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "Could not prepare the key window for pid {pid}: {error}"
-        ))),
     }
 }
 
@@ -690,10 +760,13 @@ pub(crate) async fn refuse_point_under_own_popup(
     .await
     .ok()
     .flatten();
-    match cover {
-        Some(cover) => Err(own_popup_refusal(pid, window_id, x, y, &cover)),
-        None => Ok(()),
-    }
+    let Some(cover) = cover else {
+        return Ok(());
+    };
+    // The popup's own id may resolve to no AXWindow; name the window whose
+    // tree holds its items (#7672).
+    let host = crate::ax::popup_host::popup_host_window_bounded(pid, cover.window_id).await;
+    Err(own_popup_refusal(pid, window_id, x, y, &cover, host))
 }
 
 fn own_popup_refusal(
@@ -702,19 +775,17 @@ fn own_popup_refusal(
     x: f64,
     y: f64,
     cover: &crate::windows::WindowDescription,
+    cover_host_window: Option<u32>,
 ) -> cua_driver_core::protocol::ToolResult {
+    let snapshot_window = cover_host_window.unwrap_or(cover.window_id);
     let hint = format!(
         "A popup or menu of this app (window {}) covers that point, so a background click \
          would land on window {window_id} under it. Click its item by element_token from \
-         get_window_state, dismiss it, or use delivery_mode:\"foreground\".",
+         get_window_state with window_id {snapshot_window}, dismiss it, or use \
+         delivery_mode:\"foreground\".",
         cover.window_id
     );
-    cua_driver_core::protocol::ToolResult::error(format!(
-        "Background pointer press refused at screen ({x:.1}, {y:.1}): window {} of pid {pid} \
-         is drawn over window {window_id} there. {hint}",
-        cover.window_id
-    ))
-    .with_structured(serde_json::json!({
+    let mut structured = serde_json::json!({
         "code": "target_occluded",
         "effect": "refused",
         "pid": pid,
@@ -730,7 +801,74 @@ fn own_popup_refusal(
         },
         "screen_point": [x, y],
         "hint": hint,
-    }))
+    });
+    if let Some(host) = cover_host_window {
+        structured["covering_ax_host_window"] = serde_json::json!(host);
+    }
+    cua_driver_core::protocol::ToolResult::error(format!(
+        "Background pointer press refused at screen ({x:.1}, {y:.1}): window {} of pid {pid} \
+         is drawn over window {window_id} there. {hint}",
+        cover.window_id
+    ))
+    .with_structured(structured)
+}
+
+#[cfg(test)]
+mod own_popup_refusal_tests {
+    use super::own_popup_refusal;
+
+    fn menu() -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id: 501,
+            pid: 11,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 300.,
+                y: 200.,
+                width: 240.,
+                height: 400.,
+            },
+            layer: 101,
+            is_on_screen: true,
+            alpha: 1.0,
+        }
+    }
+
+    fn structured(result: &cua_driver_core::protocol::ToolResult) -> serde_json::Value {
+        result
+            .structured_content
+            .clone()
+            .expect("structured refusal")
+    }
+
+    /// #7672: the hint names the window whose tree holds the popup's items,
+    /// not the popup's own id, which resolves to an empty tree.
+    #[test]
+    fn the_hint_names_the_window_whose_tree_holds_the_popup() {
+        let result = own_popup_refusal(11, 77, 400., 300., &menu(), Some(77));
+        let structured = structured(&result);
+        assert_eq!(structured["code"], "target_occluded");
+        assert_eq!(structured["covering_window"], 501);
+        assert_eq!(structured["covering_ax_host_window"], 77);
+        let hint = structured["hint"].as_str().expect("hint");
+        assert!(
+            hint.contains("get_window_state with window_id 77,"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn without_a_host_the_hint_names_the_popup() {
+        let result = own_popup_refusal(11, 77, 400., 300., &menu(), None);
+        let structured = structured(&result);
+        assert!(structured.get("covering_ax_host_window").is_none());
+        let hint = structured["hint"].as_str().expect("hint");
+        assert!(
+            hint.contains("get_window_state with window_id 501,"),
+            "{hint}"
+        );
+    }
 }
 
 /// Refusal code when the addressed window cannot be confirmed as the app's
@@ -750,6 +888,68 @@ pub(crate) async fn gate_background_window_action(
     lease.gate_again(window_id, element_ptr, action).await?;
     Ok(lease)
 }
+
+/// [`gate_background_window_action`] for pid-routed keys. With `locked_input`
+/// a locked session lets them through; the returned flag says it was locked,
+/// so the caller skips the key-window records the lock leaves unconfirmable.
+pub(crate) async fn gate_background_keys(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+) -> Result<(BackgroundMutationLease, bool), cua_driver_core::protocol::ToolResult> {
+    let lease = acquire_background_mutation(pid).await;
+    let under_lock =
+        decide_background_window_action(pid, window_id, element_ptr, action, locked_input).await?;
+    Ok((lease, under_lock))
+}
+
+/// Schema of the `locked_input` argument of the keyboard tools.
+pub(crate) fn locked_input_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "boolean",
+        "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses."
+    })
+}
+
+/// Under `locked_input`: the session is still locked and `window_id` is still
+/// its pid's sole on-screen window, as the gate found it. Checked before every
+/// key goes out, since a window can open or the Mac unlock mid-call.
+pub(crate) fn locked_keys_may_send(pid: i32, window_id: u32) -> bool {
+    crate::session::screen_locked()
+        && crate::ax::exact_target::locked_on_screen_siblings(
+            window_id,
+            crate::windows::pid_on_screen_windows_any_layer(pid),
+        ) == Some(0)
+}
+
+/// Stops `locked_input` keys that [`locked_keys_may_send`] no longer allows.
+pub(crate) const LOCKED_KEYS_STOPPED: &str = "the screen unlocked, or another window of the app \
+     came on screen, so no more keys were sent. Check a window screenshot, then retry \
+     (without locked_input once unlocked)";
+
+/// Refuses an `x`,`y` target under `locked_input`: the focus click is pointer
+/// input, which the lock leaves blind.
+pub(crate) fn locked_pixel_refusal(
+    pid: i32,
+    window_id: u32,
+) -> cua_driver_core::protocol::ToolResult {
+    background_refusal_result(
+        pid,
+        window_id,
+        &cua_driver_core::background_input::BackgroundRefusal {
+            code: cua_driver_core::background_input::refusal_codes::SCREEN_LOCKED,
+            reason: "locked_input cannot focus by x,y: the focus click is pointer input, \
+                     which the lock leaves blind. Address the window alone"
+                .to_owned(),
+            advice: None,
+        },
+    )
+}
+
+/// Marks a keyboard result sent under a lock: unverified, nothing could be read.
+pub(crate) const UNDER_LOCK_NOTE: &str = " Sent while the screen is locked: the keys went to the app's key window as it was before the lock, and nothing could confirm them; check a window screenshot.";
 
 pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationLease {
     BackgroundMutationLease {
@@ -776,7 +976,7 @@ pub(crate) async fn finish_window_observation(
 /// type_text or Cmd+V. Otherwise prefer non-destructive AX focus; the
 /// foreground rung falls back to a real pixel click when needed.
 /// Reuses ClickTool's exact coordinate translation and delivery mode.
-/// `Ok(())` on success; `Err(ToolResult)` short-circuits the caller.
+/// `Ok(false)` when the point's element already held the focus, `Ok(true)` when a focus action ran; `Err(ToolResult)` short-circuits the caller.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn focus_by_pixel(
     state: &Arc<ToolState>,
@@ -788,14 +988,11 @@ pub(crate) async fn focus_by_pixel(
     session: Option<String>,
     session_id: Option<String>,
     from_zoom: bool,
+    native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::tool::Tool;
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "background",
-        "action": "focus",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "background", "focus", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
         if let Some(lease) = mutation_lease {
@@ -814,7 +1011,7 @@ pub(crate) async fn focus_by_pixel(
     // enclosing AXGroup that rejects AXFocused, so the fallback click moved
     // the caret and dropped the selection (#4125).
     if focused_element_holds_point(pid, window_id, x, y, true).await {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(ref s) = session {
         click_args["session"] = serde_json::json!(s);
@@ -842,7 +1039,7 @@ pub(crate) async fn focus_by_pixel(
         // success alone, which is exactly what the ladder forbids. Confirm the
         // focus actually moved before claiming this rung worked.
         if await_pixel_focus(pid, window_id, x, y).await || !foreground {
-            return Ok(());
+            return Ok(true);
         }
     } else if !foreground {
         return Err(cua_driver_core::protocol::ToolResult::error(format!(
@@ -852,11 +1049,7 @@ pub(crate) async fn focus_by_pixel(
 
     // Some renderer surfaces do not expose a usable AX focus action. The
     // explicit foreground rung retains its real-click fallback for them.
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "foreground",
-        "action": "press",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "foreground", "press", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
     }
@@ -879,7 +1072,30 @@ pub(crate) async fn focus_by_pixel(
     }
     // Let the renderer register focus before the keystrokes.
     await_pixel_focus(pid, window_id, x, y).await;
-    Ok(())
+    Ok(true)
+}
+
+/// The ClickTool arguments for one rung of [`focus_by_pixel`]. A point that is
+/// already in native window pixels (a web element's AX centre) is marked so
+/// ClickTool does not rescale it by the last screenshot's ratio (#9155);
+/// caller pixels stay in screenshot space.
+fn focus_click_args(
+    pid: i32,
+    x: f64,
+    y: f64,
+    delivery_mode: &str,
+    action: &str,
+    native_pixels: bool,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({
+        "pid": pid, "x": x, "y": y,
+        "delivery_mode": delivery_mode,
+        "action": action,
+    });
+    if native_pixels {
+        args[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
+    }
+    args
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
@@ -1331,6 +1547,10 @@ pub fn register_all(
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) {
+    // Bound every accessibility request this process makes, including ones
+    // from elements no caller sets a timeout on, so one blocked app cannot
+    // hold a tool for the system's longer default.
+    crate::ax::responsiveness::install_default_messaging_timeout();
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
         registry.guard_store(),
@@ -1586,6 +1806,8 @@ mod open_menu_refusal_tests {
             competing_keyboard_destinations: 0,
             element,
             screen_locked,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
         }
     }
 
@@ -1844,6 +2066,40 @@ mod cursor_overlay_facility_tests {
             .invoke(serde_json::json!({"x": 10, "y": 20, "session": "test"}))
             .await;
         assert_facility_unavailable(result);
+    }
+}
+
+#[cfg(test)]
+mod focus_click_args_tests {
+    use super::focus_click_args;
+    use crate::ax::snapshot::AxSnapshot;
+    use cua_driver_core::snapshot_store::{SnapshotStore, NATIVE_WINDOW_PIXELS_ARG};
+
+    #[test]
+    fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
+        // #9155: web_ax_focus_point returns native window pixels. Without the
+        // marker, ClickTool multiplied them by the last screenshot's downscale
+        // ratio (a miss), or refused when the latest read had no screenshot.
+        for (delivery, action) in [("background", "focus"), ("foreground", "press")] {
+            let store = SnapshotStore::new();
+            store.publish(1, 2, AxSnapshot::from_nodes(&[]));
+            let native = focus_click_args(1, 280.0, 510.0, delivery, action, true);
+            assert_eq!(native[NATIVE_WINDOW_PIXELS_ARG], serde_json::json!(true));
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            let caller = focus_click_args(1, 280.0, 510.0, delivery, action, false);
+            assert!(caller.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
+            let refusal = store.screenshot_scale(1, Some(2), &caller).unwrap_err();
+            assert_eq!(
+                refusal.structured_content.unwrap()["code"],
+                "screenshot_context_missing"
+            );
+
+            store
+                .publish_for_session(1, 2, AxSnapshot::from_nodes(&[]), None, Some(2.5))
+                .unwrap();
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            assert_eq!(store.screenshot_scale(1, Some(2), &caller).unwrap(), 2.5);
+        }
     }
 }
 

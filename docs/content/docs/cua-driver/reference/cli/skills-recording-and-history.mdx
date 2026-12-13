@@ -433,18 +433,25 @@ cua-driver recording
 Start trajectory recording to a directory.
 
 ```text output
-cua-driver recording start <output-dir>
+cua-driver recording start [OPTIONS] <output-dir>
 ```
 
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `<output-dir>` | path | required | Directory to write turn folders into. |
 
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-recording-start--video"></span>`--video` | boolean | `false` | Also record the screen to recording.mp4, which `recording render` reads. |
+
 **Examples**
 
 ```bash test="cli-shape" id="ref-cua-driver-recording-start"
 # Record turns into a directory
 cua-driver recording start ~/cua-trajectories/demo1
+
+# Also record recording.mp4 for `recording render`
+cua-driver recording start ~/cua-trajectories/demo1 --video
 ```
 
 ### `cua-driver recording stop`
@@ -496,6 +503,7 @@ cua-driver recording render [OPTIONS] <input-dir> <out-mp4>
 | --- | --- | --- | --- |
 | <span id="cua-driver-recording-render--scale"></span>`--scale` | number |  | Scale factor for rendered frames. |
 | <span id="cua-driver-recording-render--no-zoom"></span>`--no-zoom` | boolean | `false` | Disable cursor/action zoom effects in the rendered video. |
+| <span id="cua-driver-recording-render--fast-forward"></span>`--fast-forward` | boolean | `false` | Play each recorded action and the 1.5 s after it at real speed, and squeeze each idle stretch between actions into 0.6 s labelled with its real length. |
 
 **Examples**
 

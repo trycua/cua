@@ -64,6 +64,13 @@ class Routing(unittest.TestCase):
         self.assertNotIn("spaces-prettier", ids(["apps/cua-spaces-macos/README.md"]))
         self.assertNotIn("spaces-prettier", ids(["apps/cua-spaces-web/gone.ts"]))
 
+    def test_jev_use_source_change_runs_its_format_check(self):
+        self.assertIn("jev-use-format", ids(["libs/cua-driver/examples/jev-use/python/core.py"]))
+        self.assertIn("jev-use-format", ids(["libs/cua-driver/examples/jev-use/typescript/run.ts"]))
+        self.assertIn("jev-use-format", ids(["libs/cua-driver/examples/jev-use/pyproject.toml"]))
+        self.assertNotIn("jev-use-format", ids(["libs/cua-driver/examples/jev-use/README.md"]))
+        self.assertNotIn("jev-use-format", ids(["libs/cua-driver/examples/action-read-overlap/x.py"]))
+
     def test_nested_cargo_manifest_runs_the_cargo_lockfile_check(self):
         # PR 6358: a libs/cua crate's manifest changed and nested workspaces'
         # Cargo.lock files (examples/, tests/e2e/) drifted.

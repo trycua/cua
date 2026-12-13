@@ -22,8 +22,10 @@ pub mod hyprland;
 pub mod hyprland_capture;
 mod hyprland_compatibility;
 pub mod hyprland_input;
+pub mod keyboard_route;
 pub mod kwin_access;
 pub mod kwin_capture;
+pub(crate) mod kwin_gate;
 pub mod kwin_helper;
 #[cfg(feature = "portal-input")]
 mod kwin_keystate;
@@ -41,6 +43,7 @@ mod region_route;
 pub mod shell_helper;
 pub mod sway_ipc;
 mod text_keys;
+mod xkb;
 pub(crate) use text_keys::NOTHING_TYPED;
 mod virtual_keyboard;
 // RemoteDesktop/libei input is portable and ships in release binaries.
@@ -59,6 +62,8 @@ pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 use cua_driver_core::action_record::ActionTransport;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
+
+use keyboard_route::{note as note_route, KeyboardVia};
 
 use wayland_client::{
     event_created_child,
@@ -402,6 +407,9 @@ struct State {
     // button press at the output centre (over the just-activated window).
     vptr_manager: Option<ZwlrVirtualPointerManagerV1>,
     output: Option<WlOutput>,
+    /// Every advertised output and its wl_output v4 name, so a niri window
+    /// capture can copy the output the window is on instead of only the first.
+    outputs: Vec<(WlOutput, Option<String>)>,
     /// wl_output v4 name of `output`, the output screencopy copies.
     output_name: Option<String>,
     // Logical (post-transform) output size: virtual-pointer absolute motion
@@ -572,6 +580,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 ));
             } else if interface == WlOutput::interface().name {
                 let out = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
+                state.outputs.push((out.clone(), None));
                 if state.output.is_none() {
                     state.output = Some(out);
                 }
@@ -614,6 +623,13 @@ impl Dispatch<WlOutput, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_output::Event::Name { name } = &event {
+            if let Some(entry) = state
+                .outputs
+                .iter_mut()
+                .find(|(handle, _)| handle == output)
+            {
+                entry.1 = Some(name.clone());
+            }
             if state.output.as_ref() == Some(output) {
                 state.output_name = Some(name.clone());
             }
@@ -914,6 +930,11 @@ fn capture_via_screencopy() -> anyhow::Result<Vec<u8>> {
 /// [`capture_via_screencopy`], plus the wl_output v4 name of the copied
 /// output when the compositor reports one.
 fn screencopy_first_output() -> anyhow::Result<(Vec<u8>, Option<String>)> {
+    screencopy_output(None)
+}
+
+/// Copy one output, or the first advertised output when `wanted` is `None`.
+fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<String>)> {
     // The whole copy, connection included, waits at most this long.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     // On niri every round trip is bounded by it as well, so a stalled niri
@@ -937,10 +958,18 @@ fn screencopy_first_output() -> anyhow::Result<(Vec<u8>, Option<String>)> {
         .shm
         .clone()
         .ok_or_else(|| anyhow::anyhow!("compositor does not expose wl_shm"))?;
-    let output = state
-        .output
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor exposed no wl_output to capture"))?;
+    let output = match wanted {
+        Some(name) => state
+            .outputs
+            .iter()
+            .find(|(_, output_name)| output_name.as_deref() == Some(name))
+            .map(|(output, _)| output.clone())
+            .ok_or_else(|| anyhow::anyhow!("compositor exposed no wl_output named {name:?}"))?,
+        None => state
+            .output
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("compositor exposed no wl_output to capture"))?,
+    };
 
     let frame = manager.capture_output(0, &output, &qh, ());
     // Drain Buffer / Flags events; spin until Ready or Failed (or timeout).
@@ -1052,7 +1081,12 @@ fn screencopy_first_output() -> anyhow::Result<(Vec<u8>, Option<String>)> {
     );
     cleanup_mmap(mmap_ptr, mmap_len, fd);
 
-    result.map(|png| (png, state.output_name.take()))
+    let name = state
+        .outputs
+        .iter()
+        .find(|(handle, _)| handle == &output)
+        .and_then(|(_, name)| name.clone());
+    result.map(|png| (png, name))
 }
 
 /// Allocate an anonymous shared-memory file of `size` bytes and mmap it RW.
@@ -1347,11 +1381,11 @@ fn gnome_helper_too_old_reason(api: Option<u32>) -> String {
 /// the copied output's own transform. grim, ext-image-copy and the portal
 /// are not tied to the attested compositor or orient differently, so niri
 /// never falls back to them.
-fn niri_display_capture() -> anyhow::Result<niri::DisplayCapture> {
+fn niri_display_capture(wanted: Option<&str>) -> anyhow::Result<niri::DisplayCapture> {
     // Read the transforms on both sides of the copy: a change in between
     // would orient the buffer with a transform it was not taken in.
     let before = niri::output_transforms()?;
-    let (png, output) = screencopy_first_output()?;
+    let (png, output) = screencopy_output(wanted)?;
     let output = output.ok_or_else(|| {
         anyhow::anyhow!("niri capture needs the wl_output name (wl_output v4) of the copied output")
     })?;
@@ -1374,11 +1408,36 @@ fn niri_display_capture() -> anyhow::Result<niri::DisplayCapture> {
     })
 }
 
-/// niri has no per-toplevel capture protocol: crop a settled display capture
-/// to a placed, unoverlapped floating window and scale it to the window's
-/// logical size, the window-local coordinate frame input uses. A tiled
-/// window refuses: niri does not report where it is.
+/// Capture one niri output by name as its oriented PNG, for the multi-output
+/// composer.
+pub(crate) fn niri_capture_output_png(name: &str) -> anyhow::Result<Vec<u8>> {
+    niri_display_capture(Some(name)).map(|capture| capture.png)
+}
+
+/// Copy the window's own toplevel when niri offers that source. Otherwise
+/// crop a settled display capture to a placed, unoverlapped window and scale
+/// it to the window's logical size, the window-local coordinate frame input
+/// uses. A window niri reports no place for refuses.
 fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
+    // niri captures a toplevel directly once it ships
+    // ext_foreign_toplevel_image_capture_source_manager_v1 (niri #4599,
+    // merged for the release after 26.04). The toplevel identifier is the
+    // IPC window id, so this is exact: it needs no window position, works
+    // for tiled windows, and never changes focus.
+    let size = niri::toplevel_capture_size(xid, pid)
+        .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    match ext_screencopy::screenshot_niri_toplevel(&xid.to_string(), deadline) {
+        Ok(png) => {
+            tracing::debug!(
+                "niri: captured window {xid} through ext-image-copy-capture toplevel source"
+            );
+            return fit_niri_window_png(png, size);
+        }
+        Err(error) => {
+            tracing::debug!("niri toplevel capture unavailable; using geometry: {error:#}");
+        }
+    }
     let (png, plan) = niri::capture_window(xid, pid, niri_display_capture)
         .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
     let pixels = plan.pixels;
@@ -1399,6 +1458,23 @@ fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
         plan.height,
         image::imageops::FilterType::Triangle,
     );
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png)?;
+    Ok(out.into_inner())
+}
+
+/// niri's toplevel capture is the client content box; window bounds include
+/// the server-side border. Scale the capture to the reported window size so
+/// window-relative coordinates and the screenshot share one frame.
+fn fit_niri_window_png(png: Vec<u8>, size: Option<(u32, u32)>) -> anyhow::Result<Vec<u8>> {
+    let Some(size) = size else {
+        return Ok(png);
+    };
+    let image = image::load_from_memory(&png)?;
+    if (image.width(), image.height()) == size {
+        return Ok(png);
+    }
+    let image = image.resize_exact(size.0, size.1, image::imageops::FilterType::Triangle);
     let mut out = std::io::Cursor::new(Vec::new());
     image.write_to(&mut out, image::ImageFormat::Png)?;
     Ok(out.into_inner())
@@ -1441,7 +1517,7 @@ impl DisplayRoute {
                 if !niri::is_session() {
                     return Outcome::NotApplicable;
                 }
-                niri_display_capture().map(|capture| capture.png).into()
+                niri_display_capture(None).map(|capture| capture.png).into()
             }
             // The desktop action frame spans every powered output. The routes
             // after this copy only the first output, so a multi-monitor layout
@@ -1837,6 +1913,55 @@ impl DesktopInputSpace {
     }
 }
 
+#[cfg(test)]
+mod desktop_input_space_tests {
+    use super::*;
+
+    fn space() -> DesktopInputSpace {
+        DesktopInputSpace {
+            snapshot: Some(hyprland::DesktopSnapshot {
+                frame: hyprland::DesktopFrame {
+                    x: 100,
+                    y: 50,
+                    width: 250,
+                    height: 100,
+                    scale: 1.0,
+                    outputs: vec![
+                        hyprland::FrameOutput {
+                            name: "DP-1".into(),
+                            x: 100,
+                            y: 50,
+                            width: 100,
+                            height: 100,
+                        },
+                        hyprland::FrameOutput {
+                            name: "DP-2".into(),
+                            x: 250,
+                            y: 50,
+                            width: 100,
+                            height: 100,
+                        },
+                    ],
+                },
+                pointer: None,
+            }),
+            kwin_distorted: None,
+        }
+    }
+
+    #[test]
+    fn multi_output_frame_adds_the_frame_origin_and_refuses_a_gap() {
+        let space = space();
+        assert_eq!(space.to_layout(0, 0), (100, 50));
+        assert_eq!(space.input_layout(10, 10).unwrap(), (110, 60));
+        assert_eq!(space.input_layout(160, 10).unwrap(), (260, 60));
+        assert!(
+            space.input_layout(125, 10).is_err(),
+            "layout (225, 60) is between two outputs"
+        );
+    }
+}
+
 impl VptrSession {
     /// Puts the pointer at output pixel `(px, py)` so the compositor picks
     /// the surface under it. A `motion_absolute` to where the pointer already
@@ -1985,7 +2110,10 @@ fn open_vptr_session_in(
     // `with_libei_fallback` re-routes through libei/portal. Requiring
     // foreign-toplevel up front would mask the marker and leave the libei
     // fallback dead. See #1982.
-    let mgr = state.vptr_manager.clone().ok_or_else(|| {
+    // KWin's input gate sees only libei input, so the virtual pointer stands
+    // down while one is armed.
+    let vptr_manager = state.vptr_manager.clone().filter(|_| !kwin_gate::armed());
+    let mgr = vptr_manager.ok_or_else(|| {
         if PORTAL_INPUT_ENABLED {
             // The caller (via `with_libei_fallback`) recognises NO_VPTR_MARKER
             // and re-routes the op through the libei/portal backend, which DOES
@@ -2049,14 +2177,35 @@ fn open_vptr_session_in(
     })
 }
 
-/// KWin's portal/libei input goes to whatever holds focus when it lands, so
-/// activating a KWin handle first wouldn't bind the input to that window. The
-/// refusal is the one every compositor without such an adapter gives.
+/// KWin's portal/libei input goes to whatever holds focus when it lands, so a
+/// KWin handle takes input only through the KWin helper's input gate
+/// ([`kwin_gate`]). Refused up front when the gate is missing, before a libei
+/// fallback could ask for portal consent on a doomed call.
 pub(crate) fn refuse_kwin_input(window_id: u64) -> anyhow::Result<()> {
-    if kwin_capture::knows_window(window_id) {
-        return Err(no_input_activation(window_id));
+    if kwin_capture::knows_window(window_id) && !kwin_gate::ready(window_id) {
+        return Err(kwin_gate::unavailable(window_id));
     }
     Ok(())
+}
+
+/// Whether `window_id` is a KWin handle, which takes input only in the
+/// foreground and only through the input gate.
+pub(crate) fn is_kwin_window(window_id: u64) -> bool {
+    kwin_capture::knows_window(window_id)
+}
+
+/// Run `body`, the input for `window`, with KWin's input gate armed for it
+/// when it is a KWin handle: then the input reaches that window or nothing.
+fn kwin_bound<T>(
+    window: Option<u64>,
+    body: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match window {
+        Some(window_id) if kwin_capture::knows_window(window_id) => {
+            kwin_gate::gated(window_id, body)
+        }
+        _ => body(),
+    }
 }
 
 fn no_input_activation(window_id: u64) -> anyhow::Error {
@@ -2068,8 +2217,8 @@ fn no_input_activation(window_id: u64) -> anyhow::Error {
 }
 
 /// Bring one exact window forward for its own sake: `bring_to_front`, and a menu
-/// path fired through AT-SPI. No global input follows, so KWin's activation is
-/// safe here where [`activate_window_for_input_target`] refuses it.
+/// path fired through AT-SPI. No global input follows, so KWin's activation
+/// needs no input gate here, unlike [`activate_window_for_input_target`].
 pub fn activate_window(window_id: u64, target_pid: Option<u32>) -> anyhow::Result<()> {
     if kwin_capture::knows_window(window_id) {
         return kwin_capture::activate(window_id, target_pid);
@@ -2097,7 +2246,11 @@ pub fn activate_window_for_input_target(
     window_id: u64,
     target_pid: Option<u32>,
 ) -> anyhow::Result<()> {
-    refuse_kwin_input(window_id)?;
+    if kwin_capture::knows_window(window_id) {
+        // Only under the window's own input gate, which holds back whatever
+        // would reach another window if focus moves again.
+        return kwin_gate::activate_for_input(window_id, target_pid);
+    }
     if is_wayland() && hyprland::is_session() {
         // A full compositor address must never enter the generic protocol-id
         // or title-matching route. This observation-only adapter can attest an
@@ -2210,16 +2363,16 @@ fn event_time_ms() -> u32 {
 /// real coords. A short delay between iterations gives the compositor time
 /// to discriminate single vs. double clicks.
 pub fn click(window_id: u64, at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
-    // Before the fallback below can ask for portal consent on a doomed call.
-    refuse_kwin_input(window_id)?;
-    with_libei_fallback(
-        || click_vptr(Some(window_id), at, count, button, None),
-        || {
-            libei_wait_pointer_ready()?;
-            activate_window_for_input(window_id)?;
-            libei_click(at.point.0, at.point.1, count, button)
-        },
-    )
+    kwin_bound(Some(window_id), || {
+        with_libei_fallback(
+            || click_vptr(Some(window_id), at, count, button, None),
+            || {
+                libei_wait_pointer_ready()?;
+                activate_window_for_input(window_id)?;
+                libei_click(at.point.0, at.point.1, count, button)
+            },
+        )
+    })
 }
 
 /// Click through a foreground target already guarded by
@@ -2567,19 +2720,20 @@ pub fn scroll_at(
     direction: &str,
     amount: u32,
 ) -> anyhow::Result<()> {
-    refuse_kwin_input(window_id)?;
     let direction = direction.to_string();
-    with_libei_fallback(
-        || scroll_vptr(Some(window_id), point, &direction, amount, None),
-        || {
-            libei_wait_scroll_ready()?;
-            activate_window_for_input(window_id)?;
-            if let Some(AimedPoint { point: (x, y), .. }) = point {
-                libei_move_absolute(x, y)?;
-            }
-            libei_scroll(&direction, amount)
-        },
-    )
+    kwin_bound(Some(window_id), || {
+        with_libei_fallback(
+            || scroll_vptr(Some(window_id), point, &direction, amount, None),
+            || {
+                libei_wait_scroll_ready()?;
+                activate_window_for_input(window_id)?;
+                if let Some(AimedPoint { point: (x, y), .. }) = point {
+                    libei_move_absolute(x, y)?;
+                }
+                libei_scroll(&direction, amount)
+            },
+        )
+    })
 }
 
 /// wlroots virtual-pointer implementation of [`scroll`].
@@ -2769,16 +2923,17 @@ pub fn drag(
     duration_ms: u64,
     button: u8,
 ) -> anyhow::Result<()> {
-    refuse_kwin_input(window_id)?;
     let ((from_x, from_y), (to_x, to_y)) = (from.point, to.point);
-    with_libei_fallback(
-        || drag_vptr(Some(window_id), from, to, steps, button, None),
-        || {
-            libei_wait_pointer_ready()?;
-            activate_window_for_input(window_id)?;
-            libei_drag(from_x, from_y, to_x, to_y, steps, duration_ms, button)
-        },
-    )
+    kwin_bound(Some(window_id), || {
+        with_libei_fallback(
+            || drag_vptr(Some(window_id), from, to, steps, button, None),
+            || {
+                libei_wait_pointer_ready()?;
+                activate_window_for_input(window_id)?;
+                libei_drag(from_x, from_y, to_x, to_y, steps, duration_ms, button)
+            },
+        )
+    })
 }
 
 /// The most intermediate motions a drag sends: the `steps` maximum the drag
@@ -2949,7 +3104,19 @@ impl DesktopPointerRoute {
             ))
         };
         match self {
-            DesktopPointerRoute::Injected => Outcome::NotApplicable,
+            DesktopPointerRoute::Injected => {
+                if !is_inject_mode() {
+                    return Outcome::NotApplicable;
+                }
+                inject_drag_desktop(
+                    from,
+                    to,
+                    steps as u32,
+                    duration_ms,
+                    evdev_button(button as u32),
+                )
+                .into()
+            }
             DesktopPointerRoute::VirtualPointer => {
                 let (from, to) = match layout() {
                     Ok(points) => points,
@@ -3078,12 +3245,14 @@ fn stopped_after(done: usize, total: usize, error: &anyhow::Error) -> anyhow::Er
 
 /// [`type_text`] into `window`, activated first, or [`type_text_focused`].
 fn type_into(window: Option<u64>, text: &str) -> anyhow::Result<()> {
-    if text.is_empty() {
-        return Ok(());
-    }
-    let text = &*text_keys::typable_text(text)?;
-    window.map_or(Ok(()), activate_window_for_input)?;
-    crate::routes::routes().type_text(window, text)
+    kwin_bound(window, || {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let text = &*text_keys::typable_text(text)?;
+        window.map_or(Ok(()), activate_window_for_input)?;
+        crate::routes::routes().type_text(window, text)
+    })
 }
 
 /// Type text and press one key while an outer exact-container focus guard is
@@ -3095,7 +3264,8 @@ pub fn type_text_then_key_focused(text: &str, key: &str) -> anyhow::Result<()> {
     let keysym = key_to_keysym(key);
     if niri::is_session() {
         niri::keyboard::type_text(niri_expected_window(), text)?;
-        return niri::keyboard::press(niri_expected_window(), &[], &keysym);
+        return niri::keyboard::press(niri_expected_window(), &[], &keysym)
+            .inspect(|()| note_route(KeyboardVia::Niri));
     }
     let result = wtype_output(&[
         "-k",
@@ -3109,7 +3279,10 @@ pub fn type_text_then_key_focused(text: &str, key: &str) -> anyhow::Result<()> {
         keysym.as_str(),
     ]);
     match result {
-        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) if out.status.success() => {
+            note_route(KeyboardVia::VirtualKeyboard);
+            Ok(())
+        }
         other => with_wtype_libei_fallback(
             || {
                 libei_wait_keyboard_ready()?;
@@ -3133,8 +3306,10 @@ pub fn press_key_focused(key: &str) -> anyhow::Result<()> {
 
 /// [`press_key`] into `window`, activated first, or [`press_key_focused`].
 fn press_into(window: Option<u64>, key: &str) -> anyhow::Result<()> {
-    window.map_or(Ok(()), activate_window_for_input)?;
-    crate::routes::routes().press_key(window, key)
+    kwin_bound(window, || {
+        window.map_or(Ok(()), activate_window_for_input)?;
+        crate::routes::routes().press_key(window, key)
+    })
 }
 
 /// Press a key combination (modifiers + final key) via `wtype`. Each modifier
@@ -3153,20 +3328,35 @@ pub fn hotkey_focused(keys: &[String]) -> anyhow::Result<()> {
 
 /// [`hotkey`] into `window`, activated first, or [`hotkey_focused`].
 fn chord_into(window: Option<u64>, keys: &[String]) -> anyhow::Result<()> {
-    window.map_or(Ok(()), activate_window_for_input)?;
-    crate::routes::routes().hotkey(window, keys)
+    kwin_bound(window, || {
+        window.map_or(Ok(()), activate_window_for_input)?;
+        crate::routes::routes().hotkey(window, keys)
+    })
 }
 
 impl KeyboardRoute {
     /// Type `text` on this route.
     pub(crate) fn type_text(self, window: Option<u64>, text: &str) -> Outcome<()> {
         match self {
-            KeyboardRoute::Injected | KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
+            // cua-compositor has no virtual keyboard for `wtype`; window-less
+            // text goes to the verified foreground target, as keys do.
+            KeyboardRoute::Injected => {
+                if window.is_some() || !is_inject_mode() {
+                    return Outcome::NotApplicable;
+                }
+                inject_focused_target()
+                    .and_then(|(pid, window_id)| inject_type_text(pid, window_id, text))
+                    .inspect(|()| note_route(KeyboardVia::Compositor))
+                    .into()
+            }
+            KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
             KeyboardRoute::Niri => {
                 if !niri::is_session() {
                     return Outcome::NotApplicable;
                 }
-                niri::keyboard::type_text(window.or_else(niri_expected_window), text).into()
+                niri::keyboard::type_text(window.or_else(niri_expected_window), text)
+                    .inspect(|()| note_route(KeyboardVia::Niri))
+                    .into()
             }
             KeyboardRoute::Wtype => {
                 // Lead with a no-op Shift_L tap: on a freshly-focused window under a headless
@@ -3176,7 +3366,10 @@ impl KeyboardRoute {
                 // it's harmless where routing is already live (labwc).
                 let result = wtype_output(&["-k", "Shift_L", "--", text]);
                 match result {
-                    Ok(out) if out.status.success() => Outcome::Done(()),
+                    Ok(out) if out.status.success() => {
+                        note_route(KeyboardVia::VirtualKeyboard);
+                        Outcome::Done(())
+                    }
                     // `wtype` relies on `zwp_virtual_keyboard_v1`, which KWin/Plasma and
                     // Mutter/GNOME don't implement (and the binary may be missing wtype
                     // entirely). On a portal-input build, route typing through libei's
@@ -3204,6 +3397,7 @@ impl KeyboardRoute {
                 }
                 inject_focused_target()
                     .and_then(|(pid, window_id)| inject_press_key(pid, window_id, key))
+                    .inspect(|()| note_route(KeyboardVia::Compositor))
                     .into()
             }
             KeyboardRoute::Niri => {
@@ -3211,7 +3405,9 @@ impl KeyboardRoute {
                     return Outcome::NotApplicable;
                 }
                 let keysym = key_to_keysym(key);
-                niri::keyboard::press(window.or_else(niri_expected_window), &[], &keysym).into()
+                niri::keyboard::press(window.or_else(niri_expected_window), &[], &keysym)
+                    .inspect(|()| note_route(KeyboardVia::Niri))
+                    .into()
             }
             KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
             KeyboardRoute::Wtype => {
@@ -3221,7 +3417,10 @@ impl KeyboardRoute {
                 // causing headless seats to drop the requested key as their first event.
                 let result = wtype_output(&["-k", "Shift_L", "-k", keysym.as_str()]);
                 match result {
-                    Ok(out) if out.status.success() => Outcome::Done(()),
+                    Ok(out) if out.status.success() => {
+                        note_route(KeyboardVia::VirtualKeyboard);
+                        Outcome::Done(())
+                    }
                     other => with_wtype_libei_fallback(
                         || {
                             libei_wait_keyboard_ready()?;
@@ -3246,6 +3445,7 @@ impl KeyboardRoute {
                 }
                 inject_focused_target()
                     .and_then(|(pid, window_id)| inject_hotkey(pid, window_id, keys))
+                    .inspect(|()| note_route(KeyboardVia::Compositor))
                     .into()
             }
             route => match partition_modifiers(keys) {
@@ -3264,10 +3464,17 @@ impl KeyboardRoute {
                     return Outcome::NotApplicable;
                 }
                 let expected = window.or_else(niri_expected_window);
-                niri::keyboard::press(expected, mods, &chord_keysym(final_key)).into()
+                niri::keyboard::press(expected, mods, &chord_keysym(final_key))
+                    .inspect(|()| note_route(KeyboardVia::Niri))
+                    .into()
             }
+            // KWin's input gate sees only libei input.
+            KeyboardRoute::VirtualKeyboard if kwin_gate::armed() => Outcome::NotApplicable,
             KeyboardRoute::VirtualKeyboard => match virtual_keyboard::hotkey(mods, final_key) {
-                Ok(()) => Outcome::Done(()),
+                Ok(()) => {
+                    note_route(KeyboardVia::VirtualKeyboard);
+                    Outcome::Done(())
+                }
                 Err(_) => Outcome::NotApplicable,
             },
             KeyboardRoute::Wtype => {
@@ -3275,7 +3482,10 @@ impl KeyboardRoute {
                 let args = wtype_hotkey_args(mods, &keysym);
                 let result = wtype_output(&args);
                 match result {
-                    Ok(out) if out.status.success() => Outcome::Done(()),
+                    Ok(out) if out.status.success() => {
+                        note_route(KeyboardVia::VirtualKeyboard);
+                        Outcome::Done(())
+                    }
                     other => {
                         let stderr = other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned());
                         #[cfg(feature = "portal-input")]
@@ -3307,6 +3517,10 @@ impl KeyboardRoute {
 
 /// Run `wtype` with `args`.
 fn wtype_output<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::io::Result<std::process::Output> {
+    if kwin_gate::armed() {
+        // KWin's input gate sees only libei input.
+        return Err(std::io::Error::other("KWin input goes through libei"));
+    }
     std::process::Command::new("wtype").args(args).output()
 }
 
@@ -3639,14 +3853,14 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    libei::type_text(text)
+    libei::type_text(text).inspect(|()| note_route(KeyboardVia::Libei))
 }
 
 #[cfg(feature = "portal-input")]
 fn libei_press_key(key: &str) -> anyhow::Result<()> {
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    libei::press_key(keycode)
+    libei::press_key(keycode).inspect(|()| note_route(KeyboardVia::Libei))
 }
 
 #[cfg(feature = "portal-input")]
@@ -3670,7 +3884,7 @@ fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
     transitions.push(Press(keycode));
     transitions.push(Release(keycode));
     transitions.extend(modifier_codes.iter().rev().copied().map(Release));
-    libei::key_sequence(&transitions)
+    libei::key_sequence(&transitions).inspect(|()| note_route(KeyboardVia::Libei))
 }
 
 /// Map cua key names to Linux evdev keycodes for the libei `press_key` path
@@ -3882,6 +4096,55 @@ fn inject_scroll_desktop_lines(
 
 fn inject_scroll_desktop(x: i32, y: i32, direction: &str, amount: u32) -> anyhow::Result<()> {
     inject_send(&inject_scroll_desktop_lines(x, y, direction, amount)?)
+}
+
+/// Desktop drag lines for the nested compositor: move to `from`, press,
+/// `steps` motions toward `to` ending on it, release there. The compositor
+/// hit-tests the press like a desktop click and keeps the motions and the
+/// release on the pressed surface.
+fn inject_drag_desktop_lines(
+    from: (i32, i32),
+    to: (i32, i32),
+    steps: u32,
+    btn: u32,
+) -> Vec<String> {
+    let n = steps.clamp(1, MAX_DRAG_STEPS);
+    let mut lines = vec![
+        format!("n {} {}", from.0, from.1),
+        format!("p {} {} {btn} 1", from.0, from.1),
+    ];
+    lines.extend((1..=n).map(|s| {
+        let t = f64::from(s) / f64::from(n);
+        let x = f64::from(from.0) + (f64::from(to.0) - f64::from(from.0)) * t;
+        let y = f64::from(from.1) + (f64::from(to.1) - f64::from(from.1)) * t;
+        format!("n {} {}", x.round() as i64, y.round() as i64)
+    }));
+    lines.push(format!("p {} {} {btn} 0", to.0, to.1));
+    lines
+}
+
+/// Send [`inject_drag_desktop_lines`] spread over `duration_ms`. A failed
+/// line after the press still sends the release, so no button stays held.
+fn inject_drag_desktop(
+    from: (i32, i32),
+    to: (i32, i32),
+    steps: u32,
+    duration_ms: u64,
+    btn: u32,
+) -> anyhow::Result<()> {
+    let lines = inject_drag_desktop_lines(from, to, steps, btn);
+    let (release, lines) = lines.split_last().expect("a drag has a release line");
+    let gap = std::time::Duration::from_millis(duration_ms / (lines.len() as u64).max(1));
+    let mut result = Ok(());
+    for line in lines {
+        result = inject_send(std::slice::from_ref(line));
+        if result.is_err() {
+            break;
+        }
+        crate::interaction::pause(gap);
+    }
+    let released = inject_send(std::slice::from_ref(release));
+    result.and(released)
 }
 
 /// Reject any character the nested compositor cannot type before it reaches the
@@ -5905,6 +6168,27 @@ mod tests {
         assert_eq!(
             (window.x, window.y, window.width, window.height),
             (40, 50, 560, 757)
+        );
+    }
+
+    #[test]
+    fn desktop_drag_sends_press_motions_and_release_at_the_endpoints() {
+        assert_eq!(
+            inject_drag_desktop_lines((10, 20), (50, -20), 4, 272),
+            vec![
+                "n 10 20",
+                "p 10 20 272 1",
+                "n 20 10",
+                "n 30 0",
+                "n 40 -10",
+                "n 50 -20",
+                "p 50 -20 272 0",
+            ]
+        );
+        // Zero steps still reaches the endpoint before the release.
+        assert_eq!(
+            inject_drag_desktop_lines((1, 2), (3, 4), 0, 273),
+            vec!["n 1 2", "p 1 2 273 1", "n 3 4", "p 3 4 273 0"]
         );
     }
 

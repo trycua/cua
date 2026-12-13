@@ -336,6 +336,16 @@ Python exposes the same objects:
   macOS reads it. Some targets drop key events that arrive too close together,
   so read the field back before relying on a low value.
 
+- **Choose whether the driver may start `screencapture` (macOS).** When
+  ScreenCaptureKit cannot capture a window, the driver can fall back to
+  `/usr/sbin/screencapture`. That tool is a separate process whose privacy
+  checks macOS attributes to your host app, so it can raise prompts such as
+  Microphone. An embedded driver keeps it off by default; set
+  `CUA_DRIVER_DISABLE_SCREENCAPTURE=0` in the launch environment to allow it,
+  or `1` to keep a standalone driver from starting it. With it off, window
+  captures use only ScreenCaptureKit and the SkyLight route, and display
+  captures only ScreenCaptureKit. `EmbeddedCuaDriverHost` admits it.
+
 Without the SDK, the equivalent low-level launch is:
 
 ```sh test="cli-shape" id="cua-driver-serve"

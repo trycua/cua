@@ -10,7 +10,7 @@ use crate::protocol::ToolResult;
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 /// Reserved dispatch argument marking window-relative pixels as native
 /// window pixels. Dispatch strips every caller-supplied underscore argument,
@@ -155,7 +155,7 @@ fn screenshot_context_refusal(
         MissingFrame::WindowNeverRead => format!(
             "No screenshot of {window} in this session: it has not been read yet. Call {read} \
              and take x,y from that window's own screenshot; pixels read off another window's \
-             screenshot do not apply to it."
+             screenshot do not apply to it. {SESSION_SCOPED_SNAPSHOTS}"
         ),
         MissingFrame::NoScreenshot => format!(
             "No screenshot frame for {window}: its latest read had no screenshot and the window \
@@ -164,19 +164,26 @@ fn screenshot_context_refusal(
         ),
         MissingFrame::OtherSession => format!(
             "The current screenshot of {window} belongs to another session. Call {read} on \
-             this connection before using pixels."
+             this connection before using pixels. {SESSION_SCOPED_SNAPSHOTS}"
         ),
         MissingFrame::Ambiguous => format!(
             "Pass window_id: this process has several windows without one shared screenshot \
              frame. Then call {read} if that window has no screenshot yet."
         ),
     };
-    ToolResult::error(message).with_structured(serde_json::json!({
+    let mut structured = serde_json::json!({
         "code": "screenshot_context_missing",
         "reason": why.as_str(),
         "pid": pid,
         "window_id": window_id,
-    }))
+    });
+    if matches!(
+        why,
+        MissingFrame::WindowNeverRead | MissingFrame::OtherSession
+    ) {
+        structured["hint"] = serde_json::json!(SESSION_SCOPED_SNAPSHOTS);
+    }
+    ToolResult::error(message).with_structured(structured)
 }
 
 fn stale_token_refusal(pid: i32, current: &[CurrentSnapshot]) -> ToolResult {
@@ -379,6 +386,28 @@ fn invalid_token_refusal<S>(token: &str, lane: &[&Snapshot<S>]) -> ToolResult {
     )
 }
 
+fn non_string_token_refusal<S>(value: &serde_json::Value, lane: &[&Snapshot<S>]) -> ToolResult {
+    let kind = match value {
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::Array(_) => "an array",
+        _ => "an object",
+    };
+    let example = lane.last().map_or_else(
+        || "s0000002a:11".to_owned(),
+        |snapshot| token_for(snapshot.id, 11),
+    );
+    refusal(
+        "invalid_element_token",
+        format!(
+            "element_token must be a string, not {kind} ({value}): pass it exactly as \
+             get_window_state returned it, e.g. \"{example}\" for row [11] of the read whose \
+             snapshot_id is {}.",
+            example.split(':').next().unwrap_or_default()
+        ),
+    )
+}
+
 fn out_of_range_refusal<S: SnapshotPayload>(snapshot: &Snapshot<S>, row: usize) -> ToolResult {
     let snapshot_id = format_snapshot_id(snapshot.id);
     let rows = match snapshot.payload.len() {
@@ -507,14 +536,54 @@ impl<S> SnapshotState<S> {
 pub struct SnapshotStore<S: SnapshotPayload> {
     runtime_scope: String,
     inner: Mutex<SnapshotState<S>>,
+    window_owner: RwLock<Option<WindowOwnerResolver>>,
 }
+
+/// Maps a window id to the window that owns it (a dialog's owner, a sheet's
+/// parent), or `None` for a window nothing owns. The platform adapter
+/// supplies it; the core only walks the chain.
+pub type WindowOwnerResolver = Arc<dyn Fn(u64) -> Option<u64> + Send + Sync>;
+
+/// Longest owner chain followed when deciding whether a window is owned by a
+/// snapshot's window (dialog over dialog over main window).
+const MAX_OWNER_DEPTH: usize = 8;
 
 impl<S: SnapshotPayload> SnapshotStore<S> {
     pub fn new() -> Self {
         Self {
             runtime_scope: current_runtime_scope(),
             inner: Mutex::new(SnapshotState::new()),
+            window_owner: RwLock::new(None),
         }
+    }
+
+    /// Teach the store which windows are owned by which, so an element token
+    /// read from an owner window's snapshot also addresses the owner's dialogs
+    /// by their own `window_id`. Platforms whose dialogs are separate windows
+    /// but whose accessibility tree nests them under the owner (Windows UIA)
+    /// install this; without it every window_id mismatch is refused.
+    pub fn set_window_owner_resolver(&self, resolver: WindowOwnerResolver) {
+        *self.window_owner.write().unwrap() = Some(resolver);
+    }
+
+    /// Whether `window_id` is `owner` itself or a window `owner` (transitively) owns.
+    fn window_is_or_owned_by(&self, window_id: u64, owner: u64) -> bool {
+        if window_id == owner {
+            return true;
+        }
+        let guard = self.window_owner.read().unwrap();
+        let Some(resolve) = guard.as_ref() else {
+            return false;
+        };
+        let mut current = window_id;
+        for _ in 0..MAX_OWNER_DEPTH {
+            match resolve(current) {
+                Some(next) if next == owner => return true,
+                Some(next) if next != current => current = next,
+                _ => return false,
+            }
+        }
+        false
     }
 
     pub fn publish(&self, pid: i32, window_id: u64, payload: S) -> u32 {
@@ -969,11 +1038,9 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         pid: i32,
         args: &serde_json::Value,
     ) -> Result<ResolvedElement<S::Element>, ToolResult> {
-        let Some(token) = args
-            .get("element_token")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Ok(ResolvedElement::None);
+        let token_value = match args.get("element_token") {
+            None | Some(serde_json::Value::Null) => return Ok(ResolvedElement::None),
+            Some(value) => value,
         };
         let window_arg = args["window_id"].as_u64();
         let session = args.get("_session_id").and_then(serde_json::Value::as_str);
@@ -982,6 +1049,12 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         let lane = match inner.session_lane(pid, session) {
             own if own.is_empty() => inner.lane(pid).iter().collect(),
             own => own,
+        };
+        // A token that is not a string (the row sent as the number `39`, an
+        // object) is refused, not read as "no token": an untargeted fallback
+        // would then act on whatever holds focus and report success.
+        let Some(token) = token_value.as_str() else {
+            return Err(non_string_token_refusal(token_value, &lane));
         };
         let (snapshot, element_index) = match parse_token(token) {
             // A full token names its snapshot by id, whichever session read it.
@@ -1013,11 +1086,20 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                 Err(_) => return Err(invalid_token_refusal(token, &lane)),
             },
         };
-        if window_arg.is_some_and(|window_id| window_id != snapshot.window_id) {
-            return Err(refusal(
-                "conflicting_element_target",
-                "element_token conflicts with window_id".into(),
-            ));
+        // A token from a window's snapshot also names that window's own
+        // dialogs: the dialog's elements live in the owner's tree, so the
+        // owner stays the delivery window and the dialog's window_id is accepted.
+        if let Some(window_id) =
+            window_arg.filter(|id| !self.window_is_or_owned_by(*id, snapshot.window_id))
+        {
+            let owner = snapshot.window_id;
+            let message = format!(
+                "element_token {token} was read from window_id {owner} but this call names \
+                 window_id {window_id}, which is not that window or a dialog it owns. Retry \
+                 with window_id {owner} (or omit window_id), or call get_window_state with \
+                 window_id {window_id} and use the element_token it returns."
+            );
+            return Err(refusal("conflicting_element_target", message));
         }
         let element = snapshot
             .payload
@@ -1205,8 +1287,104 @@ mod tests {
         }
         args["window_id"] = serde_json::json!(99);
         let error = cache.resolve(7, &args).unwrap_err();
+        let refusal = &error.structured_content.unwrap()["refusal"];
+        assert_eq!(refusal["code"], "conflicting_element_target");
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains("window_id 42"), "{message}");
+        assert!(
+            message.contains("get_window_state with window_id 99"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn token_of_an_owner_window_addresses_its_owned_dialog() {
+        let cache = SnapshotStore::new();
+        // 42 is the main window; 99 is its dialog, 100 a dialog of that dialog,
+        // 7 an unrelated window.
+        let token = token_for(cache.publish(7, 42, Payload(vec![1, 2])), 1);
+        cache.set_window_owner_resolver(Arc::new(|window| match window {
+            99 => Some(42),
+            100 => Some(99),
+            _ => None,
+        }));
+        for dialog in [99, 100] {
+            let args = serde_json::json!({ "element_token": token, "window_id": dialog });
+            // The owner stays the delivery window.
+            assert!(matches!(
+                cache.resolve(7, &args).unwrap(),
+                ResolvedElement::Element {
+                    window_id: 42,
+                    element_index: 1,
+                    ..
+                }
+            ));
+        }
+        let unrelated = serde_json::json!({ "element_token": token, "window_id": 7 });
         assert_eq!(
-            error.structured_content.unwrap()["refusal"]["code"],
+            cache
+                .resolve(7, &unrelated)
+                .unwrap_err()
+                .structured_content
+                .unwrap()["refusal"]["code"],
+            "conflicting_element_target"
+        );
+    }
+
+    /// The IR-04 call sequence on Windows: the owner window is read (its UIA
+    /// tree nests the cookie dialog), list_windows then shows the dialog as its
+    /// own window, and the agent clicks the dialog's button with the dialog's
+    /// window_id. Without an owner resolver (the old behaviour) every attempt
+    /// is refused; with one, every attempt resolves.
+    #[test]
+    fn ir04_owned_dialog_click_sequence_repeats() {
+        const MAIN: u64 = 66158;
+        const DIALOG: u64 = 196632;
+        let (mut before_refused, mut after_resolved) = (0, 0);
+        for _ in 0..20 {
+            for with_owner in [false, true] {
+                let cache = SnapshotStore::new();
+                if with_owner {
+                    cache.set_window_owner_resolver(Arc::new(|w| (w == DIALOG).then_some(MAIN)));
+                }
+                let token = token_for(cache.publish(8132, MAIN, Payload(vec![1, 2])), 0);
+                let args = serde_json::json!({
+                    "pid": 8132, "window_id": DIALOG, "element_token": token
+                });
+                match cache.resolve(8132, &args) {
+                    Err(error) => {
+                        assert_eq!(
+                            error.structured_content.unwrap()["refusal"]["code"],
+                            "conflicting_element_target"
+                        );
+                        before_refused += 1;
+                    }
+                    Ok(ResolvedElement::Element {
+                        window_id: MAIN, ..
+                    }) => after_resolved += 1,
+                    Ok(_) => panic!("unexpected resolution"),
+                }
+            }
+        }
+        assert_eq!((before_refused, after_resolved), (20, 20));
+    }
+
+    #[test]
+    fn owner_cycles_terminate_and_are_refused() {
+        let cache = SnapshotStore::new();
+        let token = token_for(cache.publish(7, 42, Payload(vec![1])), 0);
+        cache.set_window_owner_resolver(Arc::new(|window| match window {
+            1 => Some(2),
+            2 => Some(1),
+            _ => None,
+        }));
+        let args = serde_json::json!({ "element_token": token, "window_id": 1 });
+        assert_eq!(
+            cache
+                .resolve(7, &args)
+                .unwrap_err()
+                .structured_content
+                .unwrap()["refusal"]["code"],
             "conflicting_element_target"
         );
     }
@@ -1266,6 +1444,43 @@ mod tests {
             token_refusal(&cache, 10, "garbage")["refusal"]["code"],
             "invalid_element_token"
         );
+    }
+
+    /// #9346: a row sent as the JSON number `39` (or any non-string) was read
+    /// as "no token", so `type_text` typed wherever focus was and reported
+    /// success. It is refused; only an absent or null token means "none".
+    #[test]
+    fn non_string_token_is_invalid_not_ignored() {
+        let cache = SnapshotStore::new();
+        let id = cache.publish(10, 1, Payload(vec![0, 1]));
+        for value in [
+            serde_json::json!(1),
+            serde_json::json!({ "element_token": token_for(id, 1) }),
+            serde_json::json!([token_for(id, 1)]),
+            serde_json::json!(true),
+        ] {
+            let refusal = cache
+                .resolve(10, &serde_json::json!({ "element_token": value }))
+                .unwrap_err()
+                .structured_content
+                .unwrap();
+            assert_eq!(
+                refusal["refusal"]["code"], "invalid_element_token",
+                "{value}"
+            );
+            let message = refusal["refusal"]["message"].as_str().unwrap();
+            assert!(message.contains("must be a string"), "{message}");
+            assert!(message.contains(&token_for(id, 11)), "{message}");
+        }
+        for absent in [
+            serde_json::json!({}),
+            serde_json::json!({ "element_token": null }),
+        ] {
+            assert!(matches!(
+                cache.resolve(10, &absent),
+                Ok(ResolvedElement::None)
+            ));
+        }
     }
 
     #[test]
@@ -1665,10 +1880,16 @@ mod tests {
                 .unwrap_err();
             let structured = refused.structured_content.clone().unwrap();
             assert_eq!(structured["code"], "screenshot_context_missing");
-            (
-                structured["reason"].as_str().unwrap().to_owned(),
-                crate::snapshot_test_support::text(&refused),
-            )
+            let reason = structured["reason"].as_str().unwrap().to_owned();
+            // Only the misses a session label can explain point at it.
+            let session_explained =
+                matches!(reason.as_str(), "window_never_read" | "other_session");
+            assert_eq!(
+                structured.get("hint").and_then(|hint| hint.as_str()),
+                session_explained.then_some(SESSION_SCOPED_SNAPSHOTS),
+                "{reason}"
+            );
+            (reason, crate::snapshot_test_support::text(&refused))
         };
         let (why, text) = reason(&cache, 20);
         assert_eq!(why, "window_never_read");

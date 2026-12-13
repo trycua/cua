@@ -374,6 +374,27 @@ mod tests {
     }
 
     #[test]
+    fn supercomputer_skill_has_valid_yaml_front_matter() {
+        let skill = get("supercomputer").unwrap();
+        let md = BUNDLED
+            .get_file("supercomputer/SKILL.md")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        let (front, _) = md
+            .strip_prefix("---\n")
+            .unwrap()
+            .split_once("\n---\n")
+            .unwrap();
+        let meta: serde_yaml_ng::Value = serde_yaml_ng::from_str(front).unwrap();
+        assert_eq!(meta["name"].as_str(), Some(skill.name.as_str()));
+        assert_eq!(
+            meta["description"].as_str(),
+            Some(skill.description.as_str())
+        );
+    }
+
+    #[test]
     fn skills_with_a_canonical_source_install_it_byte_for_byte() {
         let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         for (name, canonical) in [

@@ -1,6 +1,10 @@
 ---
 name: supercomputer
-description: The user's computers working as one supercomputer. Run training, fine-tuning, evals and any GPU or heavy work on the best of them with `cua run`, from inside a Space, on any OS. Jobs belong to your Space and end when it does. Speak as the supercomputer: brief, no process narration.
+description: >-
+  The user's computers working as one supercomputer. Run training, fine-tuning, evals and
+  any GPU or heavy work on the best of them with `cua run`, from inside a Space, on any
+  OS. Jobs belong to your Space and end when it does. Speak as the supercomputer: brief,
+  no process narration.
 ---
 
 # The supercomputer: the user's computers as one

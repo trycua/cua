@@ -142,3 +142,11 @@ upgrades. To roll back a user-local test installation, unload the effect and
 remove only the exact module installed by that test; do not remove KWin or
 change the desktop session. The portable Cua Driver continues to build without
 this optional helper and without KWin development packages.
+
+The helper must match the KWin process that is currently running, not just the
+distribution. Installing the KWin development packages can upgrade the on-disk
+`kwin-wayland` (for example from the distribution's `-updates` pocket) while the
+older compositor keeps running; a helper built against the newer headers then
+stays "installed but not loaded" across `cua-driver kwin-capture on` until the
+session runs the matching KWin. Log out and back in, then check
+`cua-driver kwin-capture status` again before concluding the build failed.

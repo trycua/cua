@@ -100,6 +100,9 @@ pub(super) struct FixtureState {
     semantic_full_dom_fails: bool,
     semantic_full_dom_times_out: bool,
     semantic_truncated_dom: bool,
+    /// Element nodes appended after the truncated branch of the depth-8
+    /// fallback document, to push the coverage scan past its node budget.
+    semantic_truncated_dom_padding: usize,
     screenshot_data: String,
     viewport_css_width: f64,
     viewport_css_height: f64,
@@ -211,6 +214,7 @@ impl Default for FixtureState {
             semantic_full_dom_fails: false,
             semantic_full_dom_times_out: false,
             semantic_truncated_dom: false,
+            semantic_truncated_dom_padding: 0,
             screenshot_data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZJrAAAAAASUVORK5CYII=".into(),
             viewport_css_width: 800.0,
             viewport_css_height: 600.0,
@@ -703,7 +707,17 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 } else if st.semantic_full_dom_fails && (depth == -1 || depth > 8) {
                     MockReply::err(-32000, "Object reference chain is too long")
                 } else if st.semantic_truncated_dom && depth == 8 {
-                    MockReply::ok(truncated_semantic_document())
+                    let mut document = truncated_semantic_document();
+                    let children = document["root"]["children"].as_array_mut().unwrap();
+                    children.extend((0..st.semantic_truncated_dom_padding).map(|id| {
+                        json!({
+                            "nodeType": 1,
+                            "nodeName": "SPAN",
+                            "backendNodeId": 100_000 + id as i64,
+                            "childNodeCount": 0,
+                        })
+                    }));
+                    MockReply::ok(document)
                 } else {
                     let mut document = if st.semantic_large_page {
                         large_semantic_document(&st.semantic_html_style)
@@ -3934,6 +3948,27 @@ async fn semantic_snapshot_hydrates_truncated_fallback_branches() {
     assert!(recorded_calls(&f, "DOM.describeNode")
         .iter()
         .any(|(_, params)| params["backendNodeId"] == 999));
+}
+
+#[tokio::test]
+async fn semantic_snapshot_skips_hydration_past_the_dom_scan_budget() {
+    // The truncated HTML branch is scanned first; the padding then carries
+    // the scan to 50,002 nodes, one past the 50,000-node budget.
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.semantic_full_dom_fails = true;
+        st.semantic_truncated_dom = true;
+        st.semantic_truncated_dom_padding = 50_000;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
+    assert_eq!(snap["status"], "ok", "{snap}");
+    assert_eq!(snap["snapshot"]["complete"], false, "{snap}");
+    assert!(recorded_calls(&f, "DOM.getDocument")
+        .iter()
+        .any(|(_, params)| params["depth"] == 8));
+    assert!(recorded_calls(&f, "DOM.describeNode").is_empty());
 }
 
 #[tokio::test]

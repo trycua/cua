@@ -12,6 +12,8 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::uia::snapshot::RetainedElement;
+
 use super::gesture_focus::GestureFocus;
 use super::impl_::{
     bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
@@ -102,6 +104,201 @@ fn finish_pixel_uia_attempt(
     ))
 }
 
+/// How one UIA pattern action on a clicked element ended.
+enum ElementPatternAction {
+    /// The element does not offer the pattern.
+    Unsupported,
+    Done,
+    Failed(String),
+    /// The call started and the app's handler has not returned yet.
+    HandlerRunning,
+    /// The provider did not answer in time; nothing was sent.
+    NoResponse,
+}
+
+/// Run one pattern action on `element` under the pattern-action deadline.
+fn element_pattern_action<P: windows::core::Interface + 'static>(
+    element: RetainedElement,
+    hwnd: u64,
+    pattern_id: windows::Win32::UI::Accessibility::UIA_PATTERN_ID,
+    act: fn(&P) -> windows::core::Result<()>,
+) -> ElementPatternAction {
+    use crate::uia::windows_enum::{
+        run_pattern_action_with_deadline, PatternActionWait, PATTERN_ACTION_TIMEOUT,
+    };
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::IUIAutomationElement;
+    let wait = run_pattern_action_with_deadline(
+        "element pattern action",
+        PATTERN_ACTION_TIMEOUT,
+        move |start| {
+            // `element` holds the reference; this view must not release it.
+            let view = std::mem::ManuallyDrop::new(unsafe {
+                IUIAutomationElement::from_raw(element.as_ptr() as *mut _)
+            });
+            let Some(pattern) = unsafe { view.GetCurrentPattern(pattern_id) }
+                .ok()
+                .and_then(|pattern| pattern.cast::<P>().ok())
+            else {
+                return ElementPatternAction::Unsupported;
+            };
+            if !start.begin() {
+                return ElementPatternAction::NoResponse;
+            }
+            match crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || act(&pattern)) {
+                Ok(()) => ElementPatternAction::Done,
+                Err(error) => ElementPatternAction::Failed(error.to_string()),
+            }
+        },
+    );
+    match wait {
+        PatternActionWait::Finished(outcome) => outcome,
+        PatternActionWait::Started => ElementPatternAction::HandlerRunning,
+        PatternActionWait::NotStarted => ElementPatternAction::NoResponse,
+    }
+}
+
+/// Read `element`'s control type under the pattern-action deadline. `None`
+/// when the provider did not answer in time.
+fn element_control_type(
+    element: RetainedElement,
+) -> Option<windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID> {
+    use crate::uia::windows_enum::{
+        run_pattern_action_with_deadline, PatternActionWait, PATTERN_ACTION_TIMEOUT,
+    };
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::IUIAutomationElement;
+    let wait = run_pattern_action_with_deadline(
+        "element control type",
+        PATTERN_ACTION_TIMEOUT,
+        move |_| {
+            // `element` holds the reference; this view must not release it.
+            let view = std::mem::ManuallyDrop::new(unsafe {
+                IUIAutomationElement::from_raw(element.as_ptr() as *mut _)
+            });
+            unsafe { view.CurrentControlType() }.unwrap_or_default()
+        },
+    );
+    match wait {
+        PatternActionWait::Finished(control_type) => Some(control_type),
+        PatternActionWait::Started | PatternActionWait::NotStarted => None,
+    }
+}
+
+/// Click an element through the first UIA pattern that succeeds, in
+/// `element_click_pattern_order` for its control type.
+///
+/// Each call is wrapped in the UWP foreground-steal bypass. PR #1699's WinUI3
+/// control parity tests surfaced these pattern-dispatch gaps: PostMessage does
+/// not reach WinUI3 CheckBox / RadioButton / ComboBox handlers (CoreInput
+/// dispatcher).
+///
+/// Each call runs on its own thread with a deadline. Invoke runs the app's
+/// handler before it returns, so a button that opens a modal dialog would
+/// otherwise hold the click until the dialog closed. Each worker holds its own
+/// retained reference, so the element outlives a call still running when the
+/// click returns. `None` means no pattern performed the click.
+fn click_element_patterns(
+    element: &RetainedElement,
+    hwnd: u64,
+    idx: usize,
+    (cx, cy): (i32, i32),
+    failed_calls: &mut Vec<ActionTransport>,
+) -> anyhow::Result<Option<BackgroundElementClick>> {
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, UIA_ExpandCollapsePatternId,
+        UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    };
+    type Attempt = fn(RetainedElement, u64) -> ElementPatternAction;
+    let attempts: [(&str, ActionTransport, Attempt); 4] = [
+        (
+            "Invoke",
+            ActionTransport::WindowsUiaInvoke,
+            |element, hwnd| {
+                element_pattern_action::<IUIAutomationInvokePattern>(
+                    element,
+                    hwnd,
+                    UIA_InvokePatternId,
+                    |p| unsafe { p.Invoke() },
+                )
+            },
+        ),
+        (
+            "Toggle",
+            ActionTransport::WindowsUiaToggle,
+            |element, hwnd| {
+                element_pattern_action::<IUIAutomationTogglePattern>(
+                    element,
+                    hwnd,
+                    UIA_TogglePatternId,
+                    |p| unsafe { p.Toggle() },
+                )
+            },
+        ),
+        (
+            "SelectionItem.Select",
+            ActionTransport::WindowsUiaSelection,
+            |element, hwnd| {
+                element_pattern_action::<IUIAutomationSelectionItemPattern>(
+                    element,
+                    hwnd,
+                    UIA_SelectionItemPatternId,
+                    |p| unsafe { p.Select() },
+                )
+            },
+        ),
+        (
+            "ExpandCollapse.Expand",
+            ActionTransport::WindowsUiaExpandCollapse,
+            |element, hwnd| {
+                element_pattern_action::<IUIAutomationExpandCollapsePattern>(
+                    element,
+                    hwnd,
+                    UIA_ExpandCollapsePatternId,
+                    |p| unsafe { p.Expand() },
+                )
+            },
+        ),
+    ];
+    let timeout_secs = crate::uia::windows_enum::PATTERN_ACTION_TIMEOUT.as_secs();
+    let Some(control_type) = element_control_type(element.clone()) else {
+        anyhow::bail!(
+            "UIA provider for [{idx}] did not report its control type within \
+             {timeout_secs}s; nothing was sent."
+        );
+    };
+    for pattern in element_click_pattern_order(control_type) {
+        let (name, transport, attempt) = attempts[pattern as usize];
+        let message = match attempt(element.clone(), hwnd) {
+            ElementPatternAction::Unsupported => continue,
+            ElementPatternAction::Failed(error) => {
+                tracing::debug!(target: "click", "UIA {name} on [{idx}]: {error}, trying the next pattern");
+                failed_calls.push(transport);
+                continue;
+            }
+            ElementPatternAction::NoResponse => anyhow::bail!(
+                "UIA provider for [{idx}] did not answer a {name} request within \
+                 {timeout_secs}s; nothing was sent."
+            ),
+            ElementPatternAction::Done => {
+                format!("✅ Performed UIA {name} on [{idx}] (screen ({cx},{cy})).")
+            }
+            ElementPatternAction::HandlerRunning => format!(
+                "✅ Performed UIA {name} on [{idx}] (screen ({cx},{cy})). The app's handler \
+                 had not returned after {timeout_secs}s, which usually means it opened a \
+                 modal dialog; call get_window_state to see it."
+            ),
+        };
+        return Ok(Some(BackgroundElementClick::Semantic {
+            message,
+            transport,
+            failed_calls: std::mem::take(failed_calls),
+        }));
+    }
+    Ok(None)
+}
+
 enum BackgroundElementClick {
     Semantic {
         message: String,
@@ -120,9 +317,10 @@ enum BackgroundElementClick {
     },
 }
 
+/// Discriminants index `click_element_patterns`' attempts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ElementClickPattern {
-    Invoke,
+    Invoke = 0,
     Toggle,
     SelectionItem,
     ExpandCollapse,
@@ -153,96 +351,6 @@ fn element_click_pattern_order(
     } else {
         [Invoke, Toggle, SelectionItem, ExpandCollapse]
     }
-}
-
-/// Performs a single element click through the first UIA pattern that
-/// succeeds, in `element_click_pattern_order`, each call inside the UWP
-/// foreground-steal bypass. PostMessage can't reach WinUI3 CheckBox,
-/// RadioButton or ComboBox handlers (#1699), hence the fallthrough. Returns the
-/// pattern's label and transport; every failed call is pushed to `failed_calls`.
-fn click_element_by_patterns(
-    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
-    hwnd: u64,
-    idx: usize,
-    failed_calls: &mut Vec<ActionTransport>,
-) -> Option<(&'static str, ActionTransport)> {
-    use crate::uia::fg_bypass::run_with_uwp_bypass;
-    use windows::Win32::UI::Accessibility::{
-        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-        IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, UIA_ExpandCollapsePatternId,
-        UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
-    };
-
-    let control_type = unsafe { elem.CurrentControlType() }.unwrap_or_default();
-    for step in element_click_pattern_order(control_type) {
-        let host = hwnd as isize;
-        let (outcome, transport, label) = match step {
-            ElementClickPattern::Invoke => {
-                let Some(p) = unsafe {
-                    elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                }
-                .ok() else {
-                    continue;
-                };
-                (
-                    run_with_uwp_bypass(host, || unsafe { p.Invoke() }),
-                    ActionTransport::WindowsUiaInvoke,
-                    "Invoke",
-                )
-            }
-            ElementClickPattern::Toggle => {
-                let Some(p) = unsafe {
-                    elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                }
-                .ok() else {
-                    continue;
-                };
-                (
-                    run_with_uwp_bypass(host, || unsafe { p.Toggle() }),
-                    ActionTransport::WindowsUiaToggle,
-                    "Toggle",
-                )
-            }
-            ElementClickPattern::SelectionItem => {
-                let Some(p) = unsafe {
-                    elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                        UIA_SelectionItemPatternId,
-                    )
-                }
-                .ok() else {
-                    continue;
-                };
-                (
-                    run_with_uwp_bypass(host, || unsafe { p.Select() }),
-                    ActionTransport::WindowsUiaSelection,
-                    "SelectionItem.Select",
-                )
-            }
-            ElementClickPattern::ExpandCollapse => {
-                let Some(p) = unsafe {
-                    elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
-                        UIA_ExpandCollapsePatternId,
-                    )
-                }
-                .ok() else {
-                    continue;
-                };
-                (
-                    run_with_uwp_bypass(host, || unsafe { p.Expand() }),
-                    ActionTransport::WindowsUiaExpandCollapse,
-                    "ExpandCollapse.Expand",
-                )
-            }
-        };
-        match outcome {
-            Ok(()) => return Some((label, transport)),
-            Err(error) => {
-                tracing::debug!(target: "click", "UIA {label} on [{idx}]: {error}, trying the next pattern")
-            }
-        }
-        failed_calls.push(transport);
-    }
-    None
 }
 
 fn background_element_click_result(
@@ -1003,29 +1111,15 @@ impl Tool for ClickTool {
                         });
                     }
                     if use_uia_invoke {
-                        // Retain the element out of the cache (AddRef under the
-                        // cache lock) so it can't be freed by a concurrent
-                        // get_window_state on the same (pid, hwnd) while this click
-                        // is mid-flight (use-after-free → daemon crash). The guard
-                        // lives to the end of this `if let` block, past every UIA
-                        // pattern dispatch below; its Release fires when it drops.
-                        if let Some(element_guard) = admitted.as_ref() {
-                            let ptr = element_guard.as_ptr();
-                            use windows::core::Interface;
-                            use windows::Win32::UI::Accessibility::IUIAutomationElement;
-                            let elem: IUIAutomationElement =
-                                unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
-                            let clicked =
-                                click_element_by_patterns(&elem, hwnd, idx, &mut failed_calls);
-                            std::mem::forget(elem);
-                            if let Some((label, transport)) = clicked {
-                                return Ok(BackgroundElementClick::Semantic {
-                                    message: format!(
-                                        "✅ Performed UIA {label} on [{idx}] (screen ({cx},{cy}))."
-                                    ),
-                                    transport,
-                                    failed_calls,
-                                });
+                        if let Some(element) = admitted.as_ref() {
+                            if let Some(done) = click_element_patterns(
+                                element,
+                                hwnd,
+                                idx,
+                                (cx, cy),
+                                &mut failed_calls,
+                            )? {
+                                return Ok(done);
                             }
                         }
                     }

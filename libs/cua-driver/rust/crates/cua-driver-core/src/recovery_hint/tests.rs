@@ -667,6 +667,29 @@ fn rebinding_a_browser_needs_the_native_window() {
 }
 
 #[test]
+fn a_stale_binding_names_a_driver_restart_as_well_as_a_changed_window() {
+    let hint = hint_for(
+        "browser_click",
+        &Seed::default(),
+        false,
+        json!({"status": "refused", "refusal": {
+            "code": "browser_binding_stale",
+            "message": "target bt-x is not a live binding in this session — re-run get_browser_state with pid + window_id",
+        }}),
+    );
+    assert!(
+        hint.hint.contains("driver may have restarted"),
+        "{}",
+        hint.hint
+    );
+    assert!(
+        hint.hint.contains("window may have changed"),
+        "{}",
+        hint.hint
+    );
+}
+
+#[test]
 fn trusted_input_refusals_name_the_alternative_route_the_producer_gave() {
     let hint = hint_for(
         "browser_click",

@@ -2845,6 +2845,194 @@ mod tests {
         assert!(status.get("attempts").is_none());
     }
 
+    /// The published `attempts` is derived from the retry history: present
+    /// only after a retry, equal to the walks made, with reasons in order.
+    #[test]
+    fn state_capture_attempts_follow_the_retry_history() {
+        fn retry_keys(state: &StateCapture) -> (Option<Value>, Option<Value>) {
+            let status = state_status(state, true);
+            (
+                status.get("attempts").cloned(),
+                status.get("retried_after").cloned(),
+            )
+        }
+        fn run(pid: i64, hook: &AxSnapshotFn, timeout_ms: u64, backoff_ms: u64) -> StateCapture {
+            capture_state_with_retry(
+                hook,
+                None,
+                Some(pid),
+                StateCaptureBudget { timeout_ms },
+                Duration::from_millis(backoff_ms),
+            )
+        }
+        /// Succeeds on walk `succeed_on` (1-based); 0 never succeeds.
+        fn scripted(succeed_on: usize, calls: Arc<AtomicUsize>) -> AxSnapshotFn {
+            Arc::new(move |_, _, _| {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                (n == succeed_on).then(|| b"{}".to_vec())
+            })
+        }
+        let none = (None, None);
+
+        // No walk ran: no hook, or a deliberate skip.
+        assert_eq!(retry_keys(&StateCapture::default()), none);
+        assert_eq!(
+            retry_keys(&StateCapture::skipped(STATE_SKIPPED_REFUSED)),
+            none
+        );
+
+        // Success on walk 1, 2, 3; then three empty walks.
+        for (pid, succeed_on, walks, reasons) in [
+            (990_211, 1, 1, 0),
+            (990_212, 2, 2, 1),
+            (990_213, 3, 3, 2),
+            (990_214, 0, 3, 2),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let capture = run(pid, &scripted(succeed_on, calls.clone()), 100, 1);
+            assert_eq!(calls.load(Ordering::SeqCst), walks);
+            assert_eq!(capture.retried_after.len(), reasons);
+            let expected = if reasons == 0 {
+                none.clone()
+            } else {
+                (
+                    Some(serde_json::json!(walks)),
+                    Some(serde_json::json!(vec!["capture_failed"; reasons])),
+                )
+            };
+            assert_eq!(retry_keys(&capture), expected, "succeed_on {succeed_on}");
+            assert_eq!(
+                state_status(&capture, true)["status"],
+                if succeed_on == 0 {
+                    "unavailable"
+                } else {
+                    "captured"
+                }
+            );
+        }
+
+        let one_retry = (
+            Some(serde_json::json!(2)),
+            Some(serde_json::json!(["capture_failed"])),
+        );
+
+        // A retry followed by a hung walk: two walks, one reason.
+        const TIMEOUT_PID: i64 = 990_215;
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = calls.clone();
+        let hangs_on_retry: AxSnapshotFn = Arc::new(move |_, _, _| {
+            if counting.fetch_add(1, Ordering::SeqCst) == 0 {
+                return None;
+            }
+            let _ = gate.lock().unwrap().recv();
+            Some(b"{}".to_vec())
+        });
+        let capture = run(TIMEOUT_PID, &hangs_on_retry, 10, 1);
+        assert_eq!(capture.classification, Some("state_capture_timeout"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(retry_keys(&capture), one_retry);
+        release.send(()).unwrap();
+
+        // A retry that finds another walk in flight: one walk, one reason.
+        const BUSY_PID: i64 = 990_216;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = calls.clone();
+        let contended: AxSnapshotFn = Arc::new(move |_, _, _| {
+            counting.fetch_add(1, Ordering::SeqCst);
+            // Another walk claims the pid during the backoff.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                state_capture_workers().insert(BUSY_PID, Worker::Running);
+            });
+            None
+        });
+        let capture = run(BUSY_PID, &contended, 100, 300);
+        assert_eq!(capture.classification, Some("state_capture_busy"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(retry_keys(&capture), one_retry);
+
+        // Immediate busy: no walk, no retry, no keys.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let capture = run(BUSY_PID, &scripted(1, calls.clone()), 100, 1);
+        assert_eq!(capture.classification, Some("state_capture_busy"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(retry_keys(&capture), none);
+        state_capture_workers().remove(&BUSY_PID);
+
+        // Immediate timeout: one hung walk, no keys.
+        const HUNG_PID: i64 = 990_217;
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let hung: AxSnapshotFn = Arc::new(move |_, _, _| {
+            let _ = gate.lock().unwrap().recv();
+            Some(b"{}".to_vec())
+        });
+        let capture = run(HUNG_PID, &hung, 10, 1);
+        assert_eq!(capture.classification, Some("state_capture_timeout"));
+        assert_eq!(retry_keys(&capture), none);
+        release.send(()).unwrap();
+    }
+
+    /// The manifest written through the turn writer carries the same keys.
+    #[test]
+    fn evidence_manifest_publishes_the_derived_retry_count() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = calls.clone();
+        let second_walk: AxSnapshotFn = Arc::new(move |_, _, _| {
+            (counting.fetch_add(1, Ordering::SeqCst) == 1).then(|| b"{}".to_vec())
+        });
+        let before = capture_state_with_retry(
+            &second_walk,
+            None,
+            Some(990_218),
+            StateCaptureBudget { timeout_ms: 100 },
+            Duration::from_millis(1),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let turn = PendingTurn {
+            generation: 0,
+            turn_dir: root.path().to_path_buf(),
+            tool_name: "get_window_state".into(),
+            args: serde_json::json!({"pid": 990_218, "window_id": 2}),
+            start_ms: 0,
+            session_start_ms: 0,
+            window_id: Some(2),
+            pid: Some(990_218),
+            click_point: None,
+            capture_visual_state: true,
+            state_budget: Some(StateCaptureBudget::default()),
+            predicted_refusal: None,
+            before: TurnCapture {
+                state: before,
+                ..Default::default()
+            },
+            dispatch_click: None,
+            redactions: Redactions::default(),
+        };
+        let after = TurnCapture {
+            state: StateCapture::captured(b"{}".to_vec()),
+            ..Default::default()
+        };
+        write_turn_with_after(turn, after, "ok", None, false).unwrap();
+        let evidence: Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("evidence.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            evidence["before"]["state"],
+            serde_json::json!({
+                "status": "captured",
+                "attempts": 2,
+                "retried_after": ["capture_failed"],
+            })
+        );
+        assert_eq!(
+            evidence["after"]["state"],
+            serde_json::json!({"status": "captured"})
+        );
+    }
+
     #[test]
     fn state_hook_admits_one_running_walk_per_pid() {
         const PID: i64 = 990_101;

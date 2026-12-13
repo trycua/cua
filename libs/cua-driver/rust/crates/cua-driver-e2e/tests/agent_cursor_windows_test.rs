@@ -264,11 +264,7 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         );
         assert_not_topmost(overlay);
 
-        assert_idle_popup_z_order(overlay, HWND(target.native_id as *mut _));
-        assert_eq!(
-            unsafe { GetForegroundWindow().0 as u64 },
-            foreground.native_id
-        );
+        assert_idle_z_order(&mut driver, overlay, target, foreground);
 
         let disabled = driver.call(
             "set_agent_cursor_enabled",
@@ -559,7 +555,12 @@ fn real_cursor_position() -> (i32, i32) {
     (point.x, point.y)
 }
 
-fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
+fn assert_idle_z_order(
+    driver: &mut McpDriver,
+    overlay: HWND,
+    wpf: TargetWindow,
+    foreground: TargetWindow,
+) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowThreadProcessId, IsWindowVisible, SendMessageTimeoutW, SetWindowPos, GW_OWNER,
@@ -568,6 +569,7 @@ fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
 
     const WM_CURSOR_POPUP: u32 = WM_APP + 42;
     const WM_CURSOR_TOPMOST: u32 = WM_APP + 43;
+    let target = HWND(wpf.native_id as *mut _);
     let request = |message, enabled: bool| {
         let mut result = 0;
         let sent = unsafe {
@@ -633,9 +635,25 @@ fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
         wait_until(timeout, "cursor restored after popup closes", restored);
     }
 
-    // Change Window.Topmost on the WPF dispatcher and observe the native
-    // band before attributing a placement failure to the idle cursor.
-    request(WM_CURSOR_TOPMOST, true);
+    assert_eq!(
+        unsafe { GetForegroundWindow().0 as u64 },
+        foreground.native_id,
+        "background popup handling stole focus"
+    );
+
+    // The hosted desktop kept the covered WPF window in the ordinary
+    // band. Give it the foreground before testing its own band changes.
+    bring_to_front(driver, wpf);
+    wait_until(
+        timeout,
+        "cursor directly above foreground WPF target",
+        restored,
+    );
+    assert_eq!(
+        request(WM_CURSOR_TOPMOST, true),
+        1,
+        "WPF did not accept Topmost"
+    );
     wait_until(timeout, "WPF target to enter the topmost band", || {
         topmost(target)
     });
@@ -649,6 +667,11 @@ fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
     wait_until(timeout, "cursor demoted with target", || {
         !topmost(target) && restored()
     });
+    assert_eq!(
+        unsafe { GetForegroundWindow() },
+        target,
+        "cursor stole focus during band changes"
+    );
 }
 
 fn assert_not_topmost(window: HWND) {

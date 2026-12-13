@@ -98,7 +98,7 @@ public partial class MainWindow : Window
         {
             handled = true;
             Topmost = wParam != IntPtr.Zero;
-            return IntPtr.Zero;
+            return Topmost ? new IntPtr(1) : IntPtr.Zero;
         }
         if (msg == WM_CURSOR_POPUP)
         {

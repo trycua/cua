@@ -312,13 +312,14 @@ AppKit cell in single-cell mode. See [the runner instructions](../tests/runners/
 This keeps native preflights and evidence checks but does not certify the full matrix.
 
 For focused foreground-restoration development (#9192), use a quiet disposable
-macOS desktop with Accessibility enabled for the test process:
+macOS desktop with Accessibility enabled for the test process.
 
-The pass-through activity tap uses the existing Accessibility grant and retains
-only an input generation and receipt time, not text or key codes. If observation
-cannot start, a warning explains that automatic foreground restoration is
-disabled until driver restart; the menu/key-focus protection remains installed.
-An observation gap disarms already-armed watches even if the tap recovers.
+The activity tap uses the existing Accessibility grant. It records an input
+counter and receipt time without storing text, key codes or coordinates.
+If the tap cannot start, the driver logs a warning and skips foreground and
+window-order restoration until restart. The separate menu guard can still
+release stolen key focus. A gap in observation cancels pending restores even
+if the tap recovers.
 
 ```sh
 cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --test focus_activity_native_test -- --ignored --exact native_watch_distinguishes_driver_input_and_retains_delayed_external_input --test-threads=1

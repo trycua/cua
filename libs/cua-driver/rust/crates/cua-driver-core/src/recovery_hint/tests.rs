@@ -1103,3 +1103,47 @@ fn a_busy_user_is_told_to_retry_not_to_go_foreground() {
     assert!(hint.hint.contains("Retry the same action"), "{}", hint.hint);
     assert!(!hint.hint.contains("foreground"), "{}", hint.hint);
 }
+
+#[test]
+fn a_side_tab_setup_refusal_names_the_layout_instead_of_a_binding_error() {
+    // Mirrors SetupUiHandle::abort, which nests the producer's detail under
+    // `cause` alongside the cleanup side effects.
+    let wrapped = json!({"status": "refused", "refusal": {
+        "code": "browser_wrong_target_refused",
+        "message": "vertical side tab strip",
+        "detail": {
+            "setup_side_effects": {"opened_setup_page": false, "closed_setup_page": false},
+            "cause": {"setup_tab_strip_layout": "side"}
+        }
+    }});
+    for value in [
+        wrapped,
+        json!({"status": "refused", "refusal": {
+            "code": "browser_wrong_target_refused",
+            "message": "vertical side tab strip",
+            "detail": {"setup_tab_strip_layout": "side"}
+        }}),
+        json!({"status": "refused", "refusal": {
+            "code": "browser_wrong_target_refused",
+            "message": "vertical side tab strip",
+            "detail": {"cause": {"cause": {"setup_tab_strip_layout": "side"}}}
+        }}),
+    ] {
+        let hint = hint_for("browser_prepare", &window_seed(), false, value);
+        assert!(hint.hint.contains("top tabs"), "{}", hint.hint);
+        assert!(!hint.hint.contains("helper"), "{}", hint.hint);
+        let call = call_value(&hint);
+        assert_eq!(call.get("tool"), Some(&json!("browser_prepare")));
+    }
+
+    let generic = hint_for(
+        "browser_prepare",
+        &window_seed(),
+        false,
+        json!({"status": "refused", "refusal": {
+            "code": "browser_wrong_target_refused",
+            "message": "m"
+        }}),
+    );
+    assert!(generic.hint.contains("helper"), "{}", generic.hint);
+}

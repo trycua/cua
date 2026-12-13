@@ -11,7 +11,7 @@ use std::{
 
 use cua_driver_core::browser::{
     BrowserRefusal, BrowserRefusalCode, BrowserSetupDescriptor,
-    EXISTING_PROFILE_SETUP_READY_TIMEOUT,
+    EXISTING_PROFILE_SETUP_READY_TIMEOUT, SETUP_TAB_STRIP_LAYOUT_KEY, SIDE_TAB_STRIP_LAYOUT,
 };
 use windows::core::{Interface, BSTR};
 use windows::Win32::UI::Accessibility::{
@@ -20,6 +20,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_TogglePatternId, UIA_ValuePatternId,
 };
 
+use crate::browser_tab_strip::{structural_new_tab_action, StructuralNewTab, TabStripNode};
 use crate::uia::UiaNode;
 
 // Native Chromium chrome is localized, so its accessible names are diagnostic
@@ -164,40 +165,34 @@ fn native_tab_count(nodes: &[UiaNode]) -> usize {
 }
 
 fn exact_native_new_tab_button(nodes: &[UiaNode]) -> Result<Option<usize>, BrowserRefusal> {
-    let Some(last_tab_index) = nodes.iter().rposition(|node| {
-        !node.in_web_content
-            && node.control_type == "TabItem"
-            && node
-                .rect
-                .is_some_and(|(left, top, right, bottom)| left < right && top < bottom)
-    }) else {
-        return Ok(None);
-    };
-    let last_tab = &nodes[last_tab_index];
-    let successor_index =
-        (last_tab_index + 1..nodes.len()).find(|index| nodes[*index].depth <= last_tab.depth);
-    let Some(successor) = successor_index.map(|index| &nodes[index]) else {
-        return Ok(None);
-    };
-    let vertically_overlaps_tab_row = match (last_tab.rect, successor.rect) {
-        (Some((_, tab_top, _, tab_bottom)), Some((_, button_top, _, button_bottom))) => {
-            tab_top < button_bottom && button_top < tab_bottom
-        }
-        _ => false,
-    };
-    if successor.in_web_content
-        || successor.control_type != "Button"
-        || successor.enabled == Some(false)
-        || successor.element_ptr == 0
-        || !successor.actions.iter().any(|action| action == "invoke")
-        || !vertically_overlaps_tab_row
-    {
-        return Err(BrowserRefusal::new(
+    let views = nodes
+        .iter()
+        .map(|node| TabStripNode {
+            control_type: &node.control_type,
+            in_web_content: node.in_web_content,
+            depth: node.depth,
+            rect: node.rect,
+            enabled: node.enabled,
+            invokes: node.actions.iter().any(|action| action == "invoke"),
+            element_ptr: node.element_ptr,
+        })
+        .collect::<Vec<_>>();
+    match structural_new_tab_action(&views) {
+        StructuralNewTab::Exact(element) => Ok(Some(element)),
+        StructuralNewTab::Missing => Ok(None),
+        StructuralNewTab::NotExact => Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             "the native tab strip did not expose one exact structural new-tab action",
-        ));
+        )),
+        StructuralNewTab::SideTabs => Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            "the approved Chromium window uses side tabs (a vertical tab strip), which native \
+             remote-debugging setup cannot drive; switch the window to top tabs and prepare it again",
+        )
+        .with_detail(serde_json::json!({
+            SETUP_TAB_STRIP_LAYOUT_KEY: SIDE_TAB_STRIP_LAYOUT
+        }))),
     }
-    Ok(Some(successor.element_ptr))
 }
 
 fn stable_native_tab_count(hwnd: u64, initial_count: usize) -> Result<usize, BrowserRefusal> {

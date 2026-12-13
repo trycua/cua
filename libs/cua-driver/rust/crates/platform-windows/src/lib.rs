@@ -95,6 +95,11 @@ pub mod browser_platform;
 #[cfg(any(target_os = "windows", test))]
 mod browser_isolated_selection;
 
+// Pure structural interpretation of the native tab strip; its unit tests run
+// on any host, unlike the Win32-backed setup flow.
+#[cfg(any(target_os = "windows", test))]
+mod browser_tab_strip;
+
 // Machine policy that forces extensions on an isolated browser; the key
 // choice and policy assembly are cfg-independent so their unit tests run on
 // any host.

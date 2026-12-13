@@ -185,10 +185,9 @@ struct StateCapture {
     not_applicable: bool,
     /// Shared walk fields copied from the payload for the evidence manifest.
     walk: Option<serde_json::Map<String, Value>>,
-    /// Hook attempts made. Zero when no walk ran (a skip, or no hook).
-    attempts: u32,
     /// Classification of each attempt that failed and was retried, in order,
-    /// so the evidence says a retry happened rather than hiding it.
+    /// so the evidence says a retry happened rather than hiding it. Each retry
+    /// adds exactly one entry, so the walks made are its length plus one.
     retried_after: Vec<&'static str>,
 }
 
@@ -363,7 +362,6 @@ fn capture_state_with_retry(
             run_state_hook(hook.clone(), window_id, pid, retry_budget(budget, attempt));
         let retryable = capture.bytes.is_none() && capture.classification == Some("capture_failed");
         if !retryable || attempt + 1 == STATE_CAPTURE_MAX_ATTEMPTS {
-            capture.attempts = attempt + 1;
             capture.retried_after = retried_after;
             return capture;
         }
@@ -1348,10 +1346,13 @@ fn state_status(state: &StateCapture, expected: bool) -> Value {
         // A partial tree is still captured evidence; say where it stopped.
         object.extend(walk.clone());
     }
-    if state.attempts > 1 {
+    if !state.retried_after.is_empty() {
         if let Some(object) = status.as_object_mut() {
             // Honest evidence: this state needed more than one walk.
-            object.insert("attempts".into(), serde_json::json!(state.attempts));
+            object.insert(
+                "attempts".into(),
+                serde_json::json!(state.retried_after.len() + 1),
+            );
             object.insert(
                 "retried_after".into(),
                 serde_json::json!(state.retried_after),

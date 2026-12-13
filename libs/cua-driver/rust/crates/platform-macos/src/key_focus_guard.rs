@@ -105,14 +105,17 @@ pub fn restore_order_now(target: i32, front: i32, watch: &UndoWatch) -> bool {
     }
     let raise_watch = watch.clone();
     crate::ax::bindings::raise_focused_window_of_pid_if(front, move || raise_watch.is_armed())
-        || (watch.is_armed() && activate_with_all_windows(front))
+        || activate_with_all_windows(front, watch)
 }
 
-fn activate_with_all_windows(front: i32) -> bool {
+fn activate_with_all_windows(front: i32, watch: &UndoWatch) -> bool {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
     unsafe {
         NSRunningApplication::runningApplicationWithProcessIdentifier(front).is_some_and(|app| {
-            app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
+            watch.is_armed()
+                && app.activateWithOptions(
+                    NSApplicationActivationOptions::NSApplicationActivateAllWindows,
+                )
         })
     }
 }
@@ -237,13 +240,16 @@ fn revert_self_activation(target: i32, front: i32, watch: &UndoWatch) -> bool {
     // daemon is only a request under cooperative activation and can be
     // ignored, so it is the fallback.
     let restored = skylight::key_window_of_pid(front)
-        .is_some_and(|wid| skylight::return_key_to(front, wid))
+        .is_some_and(|wid| skylight::return_key_to(front, wid, watch))
         && skylight::front_process_pid() == Some(front);
     if !restored {
         use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
         unsafe {
             if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(front)
             {
+                if !watch.is_armed() {
+                    return false;
+                }
                 app.activateWithOptions(NSApplicationActivationOptions(0));
             }
         }

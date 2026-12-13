@@ -93,6 +93,7 @@ fn native_watch_distinguishes_driver_input_and_retains_delayed_external_input() 
 #[ignore = "requires two disposable AppKit sentinel apps and Accessibility"]
 fn native_restoration_preserves_user_selected_app() {
     use platform_macos::focus_steal::FocusStealPreventer;
+    use platform_macos::input::skylight;
     let root = std::path::PathBuf::from(
         std::env::var_os("CUA_FOCUS_FIXTURE_ROOT").expect("start disposable AppKit fixture"),
     );
@@ -124,6 +125,7 @@ fn native_restoration_preserves_user_selected_app() {
     activate("A");
     wait_front(a);
     std::thread::sleep(Duration::from_millis(1200));
+    let a_window = skylight::key_window_of_pid(a).expect("A has a key window");
     let control = UndoWatch::arm();
     assert!(
         control.is_armed(),
@@ -149,6 +151,17 @@ fn native_restoration_preserves_user_selected_app() {
         }
         activate("B");
         wait_front(b);
+        // A pending window lookup or queued pixel action can finish after
+        // the switch. Even valid window IDs must not authorize stale input.
+        let b_window = skylight::key_window_of_pid(b).expect("B has a key window");
+        assert!(!skylight::return_key_to(a, a_window, &watch));
+        assert!(!skylight::restore_focus_after_without_raise(
+            a,
+            Some(a_window),
+            b,
+            b_window,
+            &watch
+        ));
         // Neither the immediate target guard nor the asynchronous activation
         // observer may put A back after external switch input.
         assert!(!platform_macos::key_focus_guard::revert_now(b, a, &watch));

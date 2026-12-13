@@ -413,8 +413,8 @@ fn watch_self_activation(
     let mut user_key_window = crate::input::skylight::key_window_of_pid(front);
     // A Chrome window the user had placed above their own stays there.
     let mut above_before = crate::key_focus_guard::target_window_above_front(pid, front);
-    let rekey = |front, window: Option<u32>| {
-        window.is_some_and(|wid| crate::input::skylight::return_key_to(front, wid))
+    let rekey = |front, window: Option<u32>, watch: &UndoWatch| {
+        window.is_some_and(|wid| crate::input::skylight::return_key_to(front, wid, watch))
     };
     let mut last_rekey = Instant::now();
     let mut last_order_check = Instant::now();
@@ -451,7 +451,7 @@ fn watch_self_activation(
                 // Not when the user switched to Chrome themselves.
                 if undo.decide() == Decision::Undo {
                     came_forward.store(true, Ordering::SeqCst);
-                    if !rekey(front, user_key_window) {
+                    if !rekey(front, user_key_window, &undo) {
                         crate::key_focus_guard::revert_now(pid, front, &undo);
                     }
                 }
@@ -468,7 +468,7 @@ fn watch_self_activation(
                     // Chrome orders its window front a few ms after it
                     // activates itself.
                     came_forward.store(true, Ordering::SeqCst);
-                    rekey(front, user_key_window);
+                    rekey(front, user_key_window, &undo);
                     if crate::key_focus_guard::target_window_above_front(pid, front) {
                         crate::key_focus_guard::restore_order_now(pid, front, &undo);
                     }
@@ -477,7 +477,7 @@ fn watch_self_activation(
                     && undo.is_armed()
                 {
                     // In front again, but key status stayed with Chrome.
-                    rekey(front, user_key_window);
+                    rekey(front, user_key_window, &undo);
                     last_rekey = Instant::now();
                 }
             }

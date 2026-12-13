@@ -69,7 +69,7 @@ use objc2_app_kit::{
 use objc2_foundation::NSOperationQueue;
 use uuid::Uuid;
 
-use crate::focus_arbiter::{Decision, UndoWatch};
+use crate::focus_arbiter::UndoWatch;
 
 /// Per-entry deadline. After this much wall-clock time the dispatcher's
 /// observer (and the janitor) treats the entry as leaked and prunes it
@@ -569,9 +569,7 @@ fn handle_activation(dispatcher: &Arc<Dispatcher>, note: &objc2_foundation::NSNo
 
     note_activation(activated_pid);
     for (pid, watch) in dispatcher.snapshot_watches(activated_pid) {
-        if watch.decide() == Decision::Undo {
-            restore_focus(pid);
-        }
+        restore_focus(pid, &watch);
     }
 }
 
@@ -585,10 +583,13 @@ pub fn restores() -> u64 {
     RESTORES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn restore_focus(pid: i32) {
-    RESTORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn restore_focus(pid: i32, watch: &UndoWatch) {
     unsafe {
         if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+            if !watch.is_armed() {
+                return;
+            }
+            RESTORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _ = app.activateWithOptions(NSApplicationActivationOptions(0));
         }
     }

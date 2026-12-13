@@ -19,6 +19,7 @@
 //! If anything fails to resolve the functions return `false` and callers
 //! fall back to the public `CGEvent::post_to_pid`.
 
+use crate::focus_arbiter::UndoWatch;
 use libc::pid_t;
 use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_int, c_uint};
@@ -1181,6 +1182,7 @@ pub fn restore_focus_after_without_raise(
     previous_key_wid: Option<u32>,
     target_pid: pid_t,
     target_wid: u32,
+    watch: &UndoWatch,
 ) -> bool {
     let Some(post_fn) = post_event_record_to_fn() else {
         return false;
@@ -1192,6 +1194,8 @@ pub fn restore_focus_after_without_raise(
     let mut target_psn = [0u8; 8];
     if !get_process_psn_for_window(previous_wid, previous_pid, &mut previous_psn)
         || !get_process_psn_for_window(target_wid, target_pid, &mut target_psn)
+        // The queued task and AX window lookup can outlive the user's switch.
+        || !watch.is_armed()
     {
         return false;
     }
@@ -1389,17 +1393,21 @@ fn make_key_window_record(window_id: u32, event_kind: u8) -> [u8; 0xF8] {
 /// raise the matching AX window. No other application window is addressed.
 pub fn make_exact_window_key(target_pid: libc::pid_t, target_wid: u32) -> bool {
     crate::focus_arbiter::note_intentional();
-    exact_window_key(target_pid, target_wid)
+    exact_window_key(target_pid, target_wid, || true)
 }
 
 /// Give the user's window `wid` of `pid` key and front back after a target
 /// took it, by the same sequence as [`make_exact_window_key`]. Not a driver
 /// activation: the watcher that undoes the target's change keeps running.
-pub fn return_key_to(pid: libc::pid_t, wid: u32) -> bool {
-    exact_window_key(pid, wid)
+pub fn return_key_to(pid: libc::pid_t, wid: u32, watch: &UndoWatch) -> bool {
+    exact_window_key(pid, wid, || watch.is_armed())
 }
 
-fn exact_window_key(target_pid: libc::pid_t, target_wid: u32) -> bool {
+fn exact_window_key(
+    target_pid: libc::pid_t,
+    target_wid: u32,
+    proceed: impl FnOnce() -> bool,
+) -> bool {
     let Some(set_front) = set_front_process_fn() else {
         return false;
     };
@@ -1407,7 +1415,7 @@ fn exact_window_key(target_pid: libc::pid_t, target_wid: u32) -> bool {
         return false;
     };
     let mut target_psn = [0u8; 8];
-    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
+    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) || !proceed() {
         return false;
     }
 

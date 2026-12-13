@@ -103,24 +103,21 @@ pub(crate) fn structural_new_tab_action(nodes: &[TabStripNode<'_>]) -> Structura
         return StructuralNewTab::Missing;
     };
     let last_tab = nodes[last_index];
-    let Some(last_rect) = last_tab.rect else {
-        return StructuralNewTab::Missing;
-    };
-    let successor = nodes[last_index + 1..]
+    let exact = nodes[last_index + 1..]
         .iter()
-        .find(|node| node.depth <= last_tab.depth);
-    let exact = successor.is_some_and(|node| {
-        !node.in_web_content
-            && node.control_type == "Button"
-            && node.enabled != Some(false)
-            && node.element_ptr != 0
-            && node.invokes
-            && node
-                .rect
-                .is_some_and(|rect| valid_rect(rect) && vertically_overlaps(last_rect, rect))
-    });
-    if exact {
-        return StructuralNewTab::Exact(successor.expect("exact successor").element_ptr);
+        .find(|node| node.depth <= last_tab.depth)
+        .filter(|node| {
+            !node.in_web_content
+                && node.control_type == "Button"
+                && node.enabled != Some(false)
+                && node.element_ptr != 0
+                && node.invokes
+                && last_tab.rect.zip(node.rect).is_some_and(|(tab, button)| {
+                    valid_rect(button) && vertically_overlaps(tab, button)
+                })
+        });
+    if let Some(button) = exact {
+        return StructuralNewTab::Exact(button.element_ptr);
     }
     if strip_layout(nodes) == TabStripLayout::Column {
         return StructuralNewTab::SideTabs;

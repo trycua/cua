@@ -2100,6 +2100,84 @@ mod tests {
         assert!(!point_in_image(b"invalid PNG", 0.0, 0.0));
     }
 
+    /// Pins each dispatch-click outcome to its exact files and evidence: an
+    /// unattempted capture keeps the pre-action point and image, a failed one
+    /// never falls back to them.
+    #[tokio::test]
+    async fn dispatch_click_outcomes_write_exact_evidence() {
+        setup_test_marker();
+        let source = crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
+        type Outcome = Option<Option<(Vec<u8>, f64, f64)>>;
+        let cases: [(&str, Outcome); 5] = [
+            ("unattempted", None),
+            ("captured", Some(Some((source.clone(), 1.0, 0.5)))),
+            ("missing", Some(None)),
+            ("invalid_png", Some(Some((b"not a png".to_vec(), 0.0, 0.0)))),
+            ("out_of_bounds", Some(Some((source.clone(), 2.0, 0.0)))),
+        ];
+        for (name, outcome) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut pending = dispatch_pending(root.path());
+            pending.click_point = Some((1.0, 1.0));
+            scope_dispatch_click_capture(Some(&pending), async {
+                if let Some(outcome) = outcome {
+                    capture_dispatch_click_target(902, 901, || outcome);
+                    capture_dispatch_click_target(902, 901, || panic!("{name}: second attempt"));
+                }
+            })
+            .await;
+            write_turn(pending, "clicked", None, false).unwrap();
+            let read = |file: &str| -> Value {
+                serde_json::from_slice(&std::fs::read(root.path().join(file)).unwrap()).unwrap()
+            };
+            let (action, evidence) = (read("action.json"), read("evidence.json"));
+            let mut files: Vec<String> = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            files.sort();
+            let observed = serde_json::json!({
+                "click_point": action.get("click_point"),
+                "click_point_image": action.get("click_point_image"),
+                "click": evidence["click"],
+                "click_source": evidence.get("click_source"),
+                "files": files,
+            });
+            let unavailable = |classification: &str| {
+                serde_json::json!({
+                    "click_point": null,
+                    "click_point_image": "click_source.png",
+                    "click": {
+                        "status": "unavailable",
+                        "classification": "capture_failed",
+                        "source_image": "click_source.png",
+                    },
+                    "click_source": {"status": "unavailable", "classification": classification},
+                    "files": ["action.json", "evidence.json"],
+                })
+            };
+            let expected = match name {
+                "unattempted" => serde_json::json!({
+                    "click_point": {"x": 1.0, "y": 1.0},
+                    "click_point_image": null,
+                    "click": {"status": "captured", "source_image": "before.png"},
+                    "click_source": null,
+                    "files": ["action.json", "click.png", "evidence.json"],
+                }),
+                "captured" => serde_json::json!({
+                    "click_point": {"x": 1.0, "y": 0.5},
+                    "click_point_image": "click_source.png",
+                    "click": {"status": "captured", "source_image": "click_source.png"},
+                    "click_source": {"status": "captured", "source_image": "click_source.png"},
+                    "files": ["action.json", "click.png", "click_source.png", "evidence.json"],
+                }),
+                "missing" => unavailable("capture_failed"),
+                _ => unavailable("invalid_capture"),
+            };
+            assert_eq!(observed, expected, "{name}");
+        }
+    }
+
     #[test]
     fn windows_semantic_exception_requires_matching_uia_attempt() {
         let mut action = semantic_click_fixture();

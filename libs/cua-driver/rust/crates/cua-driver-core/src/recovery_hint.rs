@@ -27,6 +27,7 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::browser::{SETUP_TAB_STRIP_LAYOUT_KEY, SIDE_TAB_STRIP_LAYOUT};
 use crate::protocol::{Content, ToolResult};
 
 /// Longest `hint`, in characters. Hints stay short so they cost few tokens and
@@ -146,6 +147,23 @@ impl<'a> Ctx<'a> {
         self.structured
             .get("refusal")
             .and_then(|refusal| refusal.get("detail"))
+    }
+
+    /// A layout marker from a refusal detail, including one wrapped by setup
+    /// cleanup as `detail.cause`. Cleanup and prepare wrappers can nest the
+    /// producer's detail, so reading only the top level would miss it.
+    fn setup_tab_strip_layout(&self) -> Option<&str> {
+        let mut detail = self.refusal_detail()?;
+        for _ in 0..4 {
+            if let Some(layout) = detail
+                .get(SETUP_TAB_STRIP_LAYOUT_KEY)
+                .and_then(Value::as_str)
+            {
+                return Some(layout);
+            }
+            detail = detail.get("cause")?;
+        }
+        None
     }
 
     /// The route the refusing producer itself recommends.
@@ -824,6 +842,14 @@ static RULES: &[Rule] = &[
     Rule {
         codes: &["browser_wrong_target_refused"],
         build: |c| {
+            let side_tabs = c.setup_tab_strip_layout() == Some(SIDE_TAB_STRIP_LAYOUT);
+            if side_tabs {
+                return RecoveryHint::new(
+                    "Side tabs cannot be used for native browser setup. Switch this same window \
+                     to top tabs, then prepare it again; rebinding it will not help.",
+                )
+                .call(c.attach_browser());
+            }
             RecoveryHint::new(
                 "The driver could not prove this page belongs to that window, so it did nothing. Bind \
                  again with get_browser_state, using the browser's main window and pid, not a helper.",

@@ -563,7 +563,8 @@ fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowThreadProcessId, IsWindowVisible, SendMessageTimeoutW, SetWindowPos, GW_OWNER,
-        SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_APP,
+        HWND_NOTOPMOST, HWND_TOPMOST, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WM_APP,
     };
 
     let show_popup = |open: bool| {
@@ -619,6 +620,27 @@ fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
         show_popup(false);
         wait_until(timeout, "cursor restored after popup closes", restored);
     }
+
+    let set_target_band = |band| unsafe {
+        SetWindowPos(
+            target,
+            Some(band),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )
+        .unwrap();
+    };
+    set_target_band(HWND_TOPMOST);
+    wait_until(timeout, "cursor above topmost target", || {
+        topmost(target) && topmost(overlay) && directly_above(target)
+    });
+    set_target_band(HWND_NOTOPMOST);
+    wait_until(timeout, "cursor demoted with target", || {
+        !topmost(target) && restored()
+    });
 }
 
 fn assert_not_topmost(window: HWND) {

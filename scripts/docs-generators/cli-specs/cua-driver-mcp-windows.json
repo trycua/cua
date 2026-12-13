@@ -297,7 +297,7 @@
     "additionalProperties": false,
     "properties": {
      "additional_arguments": {
-      "description": "Extra command-line arguments passed to the launched process (or activation arguments for packaged apps).",
+      "description": "Pass one argument per element without adding quotes. Windows quoting preserves spaces and literal quotes. Packaged apps receive the resulting command line as their activation string.",
       "items": {
        "type": "string"
       },

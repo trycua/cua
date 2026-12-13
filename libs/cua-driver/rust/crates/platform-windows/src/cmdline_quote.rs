@@ -1,58 +1,58 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Cross-platform: quote one argv element for a Windows command line.
-//!
-//! Lives outside the Windows-only `tools::launch_app` module so the unit tests
-//! run on any host. `launch_app` hands `ShellExecuteExW` a single
-//! `lpParameters` string, which the target process re-splits with the
-//! `CommandLineToArgvW` rules; each `additional_arguments` element therefore
-//! has to be quoted so it comes back as exactly one argv token.
+//! Windows argument quoting shared by browser launches and `launch_app`.
 
-/// Quote `arg` so `CommandLineToArgvW` parses it back as a single argument.
-///
-/// Elements without whitespace or quotes are returned unchanged, so existing
-/// flags such as `--disable-features=Foo` keep their current form.
-pub fn quote_windows_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
-        return arg.to_string();
+const BACKSLASH: u16 = b'\\' as u16;
+const QUOTE: u16 = b'"' as u16;
+
+pub(crate) fn append_quoted_argument(line: &mut Vec<u16>, arg: &[u16]) {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .iter()
+            .any(|&unit| matches!(unit, 0x20 | 0x09 | 0x0a | 0x0b) || unit == QUOTE);
+    if needs_quotes {
+        line.push(QUOTE);
     }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
     let mut backslashes = 0usize;
-    for c in arg.chars() {
-        match c {
-            '\\' => backslashes += 1,
-            '"' => {
-                // Backslashes before a quote are doubled, then the quote is escaped.
-                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                out.push('"');
-                backslashes = 0;
+    for &unit in arg {
+        if unit == BACKSLASH {
+            backslashes += 1;
+        } else {
+            if unit == QUOTE {
+                // Double the preceding backslashes and escape the quote.
+                line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
             }
-            _ => {
-                out.extend(std::iter::repeat_n('\\', backslashes));
-                out.push(c);
-                backslashes = 0;
-            }
+            backslashes = 0;
         }
+        line.push(unit);
     }
-    // Trailing backslashes precede the closing quote, so they must be doubled.
-    out.extend(std::iter::repeat_n('\\', backslashes * 2));
-    out.push('"');
-    out
+    if needs_quotes {
+        // Trailing backslashes before the closing quote must be doubled.
+        line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+        line.push(QUOTE);
+    }
 }
 
-/// Join `args` into one command-line tail, quoting each element.
-pub fn join_windows_args<S: AsRef<str>>(args: &[S]) -> String {
-    args.iter()
-        .map(|a| quote_windows_arg(a.as_ref()))
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Encode only the additional argv elements. A shortcut's existing tail is already quoted.
+pub(crate) fn join_windows_args<S: AsRef<str>>(args: &[S]) -> String {
+    let mut line = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        if index != 0 {
+            line.push(b' ' as u16);
+        }
+        append_quoted_argument(&mut line, &arg.as_ref().encode_utf16().collect::<Vec<_>>());
+    }
+    String::from_utf16(&line).expect("quoting inserts only ASCII into valid UTF-16")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{join_windows_args, quote_windows_arg};
+    use super::join_windows_args;
+
+    fn quote_windows_arg(arg: &str) -> String {
+        join_windows_args(&[arg])
+    }
 
     #[test]
     fn plain_args_are_unchanged() {
@@ -93,5 +93,40 @@ mod tests {
     #[test]
     fn empty_list_joins_to_empty_string() {
         assert_eq!(join_windows_args::<&str>(&[]), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_parses_each_additional_argument_as_one_token() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+        let args = [
+            "--profile-directory=Profile 17",
+            "https://example.com",
+            "",
+            "a\tb",
+            r#"x\"y z"#,
+            r"C:\My Dir\",
+            "東京",
+        ];
+        let line: Vec<u16> = format!("app.exe {}\0", join_windows_args(&args))
+            .encode_utf16()
+            .collect();
+        let mut count = 0;
+        // SAFETY: line is NUL-terminated. The parser returns count pointers in
+        // one allocation, which we free after copying the strings.
+        let parsed = unsafe {
+            let argv = CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut count);
+            assert!(!argv.is_null());
+            let parsed = std::slice::from_raw_parts(argv, count as usize)
+                .iter()
+                .map(|arg| arg.to_string().unwrap())
+                .collect::<Vec<_>>();
+            let _ = LocalFree(Some(HLOCAL(argv.cast())));
+            parsed
+        };
+        assert_eq!(&parsed[1..], args);
     }
 }

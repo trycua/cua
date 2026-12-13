@@ -229,7 +229,7 @@ Windows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via 
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="launch_app--windows--additional_arguments"></span>`additional_arguments` | `string[]` |  | Extra command-line arguments passed to the launched process (or activation arguments for packaged apps). |
+| <span id="launch_app--windows--additional_arguments"></span>`additional_arguments` | `string[]` |  | Pass one argument per element without adding quotes. Windows quoting preserves spaces and literal quotes. Packaged apps receive the resulting command line as their activation string. |
 | <span id="launch_app--windows--aumid"></span>`aumid` | `string` |  | Explicit AUMID for a packaged app. Cleaner alternative to overloading `bundle_id`. Takes precedence over `bundle_id` / `name` when present. |
 | <span id="launch_app--windows--bundle_id"></span>`bundle_id` | `string` |  | App User Model ID (AUMID) for a packaged app: pattern `{PackageFamilyName}!{ApplicationId}`, e.g. `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`. Falls back to a `name` alias if no `!` is present. Either bundle_id, name, aumid, path, or launch_path must be provided. |
 | <span id="launch_app--windows--creates_new_application_instance"></span>`creates_new_application_instance` | `boolean` |  | Accepted for parity; no-op on Windows (ShellExecuteEx always creates a new process). |

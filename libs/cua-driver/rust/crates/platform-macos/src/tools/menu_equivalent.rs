@@ -239,8 +239,8 @@ pub(super) fn format_chord_display(modifiers: &[String], key: &str) -> String {
     }
 }
 
-/// The screenshot-pixel centre of a snapshot element in web content, so the
-/// pixel focus click can move the page's focus to it. `None` for an element
+/// The native-window-pixel centre of a snapshot element in web content, so
+/// the pixel focus click can move the page's focus to it. `None` for an element
 /// outside a web area.
 pub(super) async fn web_ax_focus_point(
     pid: i32,
@@ -350,18 +350,20 @@ where
     // moving the page's focus), is focused with the pixel focus click (#5355).
     let element_ptr = target.element_guard.as_ref().map(|guard| guard.as_ptr());
     let focus_xy = match (target.px, target.py) {
-        (Some(x), Some(y)) => Some((x, y)),
+        (Some(x), Some(y)) => Some((x, y, false)),
         (None, None) => {
-            web_ax_focus_point(pid, wid, target.element_guard.clone(), target.element_index).await
+            web_ax_focus_point(pid, wid, target.element_guard.clone(), target.element_index)
+                .await
+                .map(|(x, y)| (x, y, true))
         }
         _ => None,
     };
     let mut focused = match (target.element_index, focus_xy) {
         (Some(index), _) => Some(format!("element [{index}]")),
-        (None, Some((x, y))) => Some(format!("the element at ({x:.0}, {y:.0})")),
+        (None, Some((x, y, _))) => Some(format!("the element at ({x:.0}, {y:.0})")),
         (None, None) => None,
     };
-    if let Some((x, y)) = focus_xy {
+    if let Some((x, y, native_pixels)) = focus_xy {
         let lease = match super::gate_background_window_action(
             pid,
             wid,
@@ -389,6 +391,7 @@ where
                 .get("from_zoom")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            native_pixels,
             Some(&lease),
         )
         .await

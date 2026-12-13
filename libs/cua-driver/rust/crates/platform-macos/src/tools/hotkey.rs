@@ -441,11 +441,11 @@ impl Tool for HotkeyTool {
         // the previous app before returning.
         let coordinate_focus = {
             let focus_xy = match ((px, py), web_ax_focus_xy) {
-                ((Some(cx), Some(cy)), _) => Some((cx, cy)),
-                ((None, None), Some(center)) => Some(center),
+                ((Some(cx), Some(cy)), _) => Some((cx, cy, false)),
+                ((None, None), Some((cx, cy))) => Some((cx, cy, true)),
                 _ => None,
             };
-            if let Some((cx, cy)) = focus_xy {
+            if let Some((cx, cy, native_pixels)) = focus_xy {
                 let from_zoom = args
                     .get("from_zoom")
                     .and_then(|v| v.as_bool())
@@ -460,6 +460,7 @@ impl Tool for HotkeyTool {
                     args.opt_str("session"),
                     args.opt_str("_session_id"),
                     from_zoom,
+                    native_pixels,
                     _mutation_lease.as_ref(),
                 )
                 .await

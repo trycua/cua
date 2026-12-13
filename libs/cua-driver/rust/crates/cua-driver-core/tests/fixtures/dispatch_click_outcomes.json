@@ -1,1 +1,732 @@
-{}
+{
+  "cancelled": {
+    "action": {
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "capture_failed",
+        "source_image": "click_source.png",
+        "status": "unavailable"
+      },
+      "click_source": {
+        "classification": "capture_failed",
+        "status": "unavailable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  },
+  "cancelled/semantic": {
+    "action": {
+      "action_truth": {
+        "actual_delivery": "background",
+        "attempts": [],
+        "delivered_count": null,
+        "detail": null,
+        "effect": "unverifiable",
+        "escalation": null,
+        "evidence": [],
+        "fallbacks": [],
+        "refusal": null,
+        "requested_delivery": "background",
+        "route": "accessibility",
+        "transport": "linux_at_spi_action"
+      },
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "capture_failed",
+        "source_image": "click_source.png",
+        "status": "unavailable"
+      },
+      "click_source": {
+        "classification": "capture_failed",
+        "status": "unavailable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  },
+  "good": {
+    "action": {
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point": {
+        "x": 1.0,
+        "y": 0.5
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "source_image": "click_source.png",
+        "status": "captured"
+      },
+      "click_source": {
+        "source_image": "click_source.png",
+        "status": "captured"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {
+      "click.png": "marker(source,1,0.5)",
+      "click_source.png": "source"
+    }
+  },
+  "good/semantic": {
+    "action": {
+      "action_truth": {
+        "actual_delivery": "background",
+        "attempts": [],
+        "delivered_count": null,
+        "detail": null,
+        "effect": "unverifiable",
+        "escalation": null,
+        "evidence": [],
+        "fallbacks": [],
+        "refusal": null,
+        "requested_delivery": "background",
+        "route": "accessibility",
+        "transport": "linux_at_spi_action"
+      },
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point": {
+        "x": 1.0,
+        "y": 0.5
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "source_image": "click_source.png",
+        "status": "captured"
+      },
+      "click_source": {
+        "source_image": "click_source.png",
+        "status": "captured"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {
+      "click.png": "marker(source,1,0.5)",
+      "click_source.png": "source"
+    }
+  },
+  "invalid_png": {
+    "action": {
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "capture_failed",
+        "source_image": "click_source.png",
+        "status": "unavailable"
+      },
+      "click_source": {
+        "classification": "invalid_capture",
+        "status": "unavailable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  },
+  "invalid_png/semantic": {
+    "action": {
+      "action_truth": {
+        "actual_delivery": "background",
+        "attempts": [],
+        "delivered_count": null,
+        "detail": null,
+        "effect": "unverifiable",
+        "escalation": null,
+        "evidence": [],
+        "fallbacks": [],
+        "refusal": null,
+        "requested_delivery": "background",
+        "route": "accessibility",
+        "transport": "linux_at_spi_action"
+      },
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "capture_failed",
+        "source_image": "click_source.png",
+        "status": "unavailable"
+      },
+      "click_source": {
+        "classification": "invalid_capture",
+        "status": "unavailable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  },
+  "masked": {
+    "action": {
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point": {
+        "x": 1.0,
+        "y": 1.0
+      },
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "source_image": "before.png",
+        "status": "captured"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {
+      "click.png": "marker(before,1,1)"
+    }
+  },
+  "masked/semantic": {
+    "action": {
+      "action_truth": {
+        "actual_delivery": "background",
+        "attempts": [],
+        "delivered_count": null,
+        "detail": null,
+        "effect": "unverifiable",
+        "escalation": null,
+        "evidence": [],
+        "fallbacks": [],
+        "refusal": null,
+        "requested_delivery": "background",
+        "route": "accessibility",
+        "transport": "linux_at_spi_action"
+      },
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "semantic_action_without_point",
+        "source_image": "before.png",
+        "status": "not_applicable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  },
+  "missing": {
+    "action": {
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "capture_failed",
+        "source_image": "click_source.png",
+        "status": "unavailable"
+      },
+      "click_source": {
+        "classification": "capture_failed",
+        "status": "unavailable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  },
+  "missing/semantic": {
+    "action": {
+      "action_truth": {
+        "actual_delivery": "background",
+        "attempts": [],
+        "delivered_count": null,
+        "detail": null,
+        "effect": "unverifiable",
+        "escalation": null,
+        "evidence": [],
+        "fallbacks": [],
+        "refusal": null,
+        "requested_delivery": "background",
+        "route": "accessibility",
+        "transport": "linux_at_spi_action"
+      },
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "capture_failed",
+        "source_image": "click_source.png",
+        "status": "unavailable"
+      },
+      "click_source": {
+        "classification": "capture_failed",
+        "status": "unavailable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  },
+  "out_of_bounds": {
+    "action": {
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "capture_failed",
+        "source_image": "click_source.png",
+        "status": "unavailable"
+      },
+      "click_source": {
+        "classification": "invalid_capture",
+        "status": "unavailable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  },
+  "out_of_bounds/semantic": {
+    "action": {
+      "action_truth": {
+        "actual_delivery": "background",
+        "attempts": [],
+        "delivered_count": null,
+        "detail": null,
+        "effect": "unverifiable",
+        "escalation": null,
+        "evidence": [],
+        "fallbacks": [],
+        "refusal": null,
+        "requested_delivery": "background",
+        "route": "accessibility",
+        "transport": "linux_at_spi_action"
+      },
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point_image": "click_source.png",
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "capture_failed",
+        "source_image": "click_source.png",
+        "status": "unavailable"
+      },
+      "click_source": {
+        "classification": "invalid_capture",
+        "status": "unavailable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  },
+  "unattempted": {
+    "action": {
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "click_point": {
+        "x": 1.0,
+        "y": 1.0
+      },
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "source_image": "before.png",
+        "status": "captured"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {
+      "click.png": "marker(before,1,1)"
+    }
+  },
+  "unattempted/semantic": {
+    "action": {
+      "action_truth": {
+        "actual_delivery": "background",
+        "attempts": [],
+        "delivered_count": null,
+        "detail": null,
+        "effect": "unverifiable",
+        "escalation": null,
+        "evidence": [],
+        "fallbacks": [],
+        "refusal": null,
+        "requested_delivery": "background",
+        "route": "accessibility",
+        "transport": "linux_at_spi_action"
+      },
+      "arguments": {
+        "element_token": "s00000001:3",
+        "pid": 901,
+        "window_id": 902
+      },
+      "result_error": false,
+      "result_summary": "clicked",
+      "t_start_ms_from_session_start": 0,
+      "tool": "click"
+    },
+    "evidence": {
+      "after": {
+        "screenshot": {
+          "classification": "capture_hook_unavailable",
+          "status": "unavailable"
+        },
+        "state": {
+          "classification": "capture_failed",
+          "status": "unavailable"
+        }
+      },
+      "before": {
+        "screenshot": {
+          "status": "captured"
+        },
+        "state": {
+          "status": "captured"
+        }
+      },
+      "click": {
+        "classification": "semantic_action_without_point",
+        "source_image": "before.png",
+        "status": "not_applicable"
+      },
+      "schema": "cua-turn-evidence/v1"
+    },
+    "files": {}
+  }
+}

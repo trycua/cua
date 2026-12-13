@@ -2807,7 +2807,7 @@ impl BrowserEngine {
         )
         .map_err(|error| route_err("semantic layout collection failed", error))?;
         let dom = build_dom_index(&root);
-        let layout = build_layout_index(&layout);
+        let layout = build_layout_index(&layout, &metrics);
         let viewport = parse_viewport(&metrics);
 
         let identities = tree.map(LocalFrameTree::identities).unwrap_or_default();

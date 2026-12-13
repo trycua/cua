@@ -751,6 +751,13 @@ downloads, file pickers, and authentication windows. Avoid `Ctrl+L`, tab
 switching shortcuts, `Start-Process`, and shell activation paths when the user
 expects background operation.
 
+UIA uses the `Document` control type for both browser pages and native text
+editors. Verification treats a document as renderer-owned unless the Windows
+provider positively identifies a native editor implementation (Win11 Notepad's
+RichEdit-backed “Text editor” is one). Thus `verify_state` can check Notepad's
+document `value` while browser and unidentified document content remains
+`unknown` with `untrusted_source`; use the browser tools for page state.
+
 WebView2 inside a non-browser host is not automatically equivalent to a
 standalone Edge target. Use typed browser mutation only when
 `get_browser_state` returns an exact binding and `mutation_allowed:true` for

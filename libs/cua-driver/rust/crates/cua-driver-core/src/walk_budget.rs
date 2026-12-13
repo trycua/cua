@@ -13,7 +13,7 @@ use crate::element_query::Query;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-/// How finely [`WalkBudget::cap_time`] divides `timeout_ms`: each sibling
+/// How finely [`WalkBudget::cap_time`] divides a pane’s budget: each sibling
 /// still to be walked holds back this fraction of the time left to its
 /// earlier siblings (1/64 per sibling, so a 16-child pane holds at most a
 /// quarter of the time at each level).
@@ -187,7 +187,7 @@ impl WalkBudget {
 
     /// Hold back time for `later_siblings` siblings not yet walked, before
     /// walking the current one: its subtree must finish early enough to leave
-    /// each later sibling 1/[`TIME_SLICES_PER_TIMEOUT`] of `timeout_ms`.
+    /// each later sibling a share of the enclosing time budget.
     /// Node shares ([`WalkBudget::reserve`]) do the same for `max_elements`,
     /// but a query read holds no nodes, and a slow application can spend the
     /// whole clock in an early list: an Open panel's file list ran out a
@@ -195,15 +195,14 @@ impl WalkBudget {
     /// Returns the cap to give back to [`WalkBudget::restore_cap`].
     pub fn cap_time(&mut self, later_siblings: usize) -> TimeCap {
         let saved = TimeCap(self.cap);
-        if let (true, Some(started), Ok(later)) = (
-            self.time_bounded,
-            self.started,
-            u32::try_from(later_siblings),
-        ) {
-            if later > 0 {
-                let limit = self.cap.unwrap_or(started + self.timeout);
-                let hold = self.timeout / TIME_SLICES_PER_TIMEOUT * later;
-                self.cap = Some(limit.checked_sub(hold).unwrap_or(started).max(started));
+        if self.time_bounded && later_siblings > 0 {
+            if let Some(started) = self.started {
+                let limit = self.cap.unwrap_or_else(|| started + self.timeout);
+                // Charging the full walk's slice at every depth could leave
+                // a nested pane no time before it even visits its first child.
+                let slice = (limit - started) / TIME_SLICES_PER_TIMEOUT;
+                let later = later_siblings.min(TIME_SLICES_PER_TIMEOUT as usize) as u32;
+                self.cap = Some(limit - slice * later);
             }
         }
         saved
@@ -447,13 +446,15 @@ mod tests {
     /// is cut short, and the walk goes on to list the later siblings.
     #[test]
     fn time_held_for_later_siblings_stops_only_the_early_subtree() {
-        // 64 ms: one slice is 1 ms, so 60 later siblings hold 60 ms.
-        let mut budget = WalkBudget::new(64, 1_000);
+        let mut budget = WalkBudget::new(64_000, 1_000);
         budget.count_matches("OKButton");
         assert!(budget.admit(), "pane");
-        let saved = budget.cap_time(60);
+        let saved = budget.cap_time(2);
+        let start = budget.started.unwrap();
+        assert_eq!(budget.cap, Some(start + Duration::from_secs(62)));
         assert!(budget.admit(), "first child, inside its cap");
-        std::thread::sleep(Duration::from_millis(10));
+        // Expire just the subtree without relying on the scheduler.
+        budget.cap = Some(start);
         assert!(!budget.admit(), "its subtree is past the held time");
         budget.restore_cap(saved);
         assert!(budget.admit(), "a later sibling still gets visited");
@@ -463,22 +464,18 @@ mod tests {
     }
 
     #[test]
-    fn caps_nest_inside_the_enclosing_cap_and_never_precede_the_start() {
-        let mut budget = WalkBudget::new(640, 1_000);
+    fn nested_panes_share_the_enclosing_budget() {
+        let mut budget = WalkBudget::new(64_000, 1_000);
+        budget.count_matches("OKButton");
         assert!(budget.admit());
-        let outer = budget.cap_time(1_000);
-        assert!(
-            !budget.admit(),
-            "holding more than the timeout caps at the start"
-        );
-        let inner = budget.cap_time(1);
-        assert!(
-            !budget.admit(),
-            "an inner cap is no later than the outer one"
-        );
+        let start = budget.started.unwrap();
+        let outer = budget.cap_time(8);
+        let inner = budget.cap_time(8);
+        assert_eq!(budget.cap, Some(start + Duration::from_secs(49)));
         budget.restore_cap(inner);
+        assert_eq!(budget.cap, Some(start + Duration::from_secs(56)));
         budget.restore_cap(outer);
-        assert!(budget.admit());
+        assert_eq!(budget.cap, None);
     }
 
     #[test]

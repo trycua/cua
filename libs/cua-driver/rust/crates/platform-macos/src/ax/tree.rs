@@ -1253,18 +1253,19 @@ struct SiblingShares {
     held: usize,
     children: usize,
     /// Whether later children also hold time ([`WalkBudget::cap_time`]):
-    /// the same small native panes that hold nodes, query read or not.
+    /// query reads of small native panes, where node shares do not apply.
     timed: bool,
 }
 
 impl SiblingShares {
     fn reserve(budget: &mut WalkBudget, in_web_content: bool, children: usize) -> Self {
-        let held = if in_web_content || children > MAX_RESERVED_SIBLINGS {
+        let pane = !in_web_content && children <= MAX_RESERVED_SIBLINGS;
+        let held = if !pane {
             0
         } else {
             budget.reserve(children * MAX_SHARE_PER_SIBLING)
         };
-        let timed = !in_web_content && children <= MAX_RESERVED_SIBLINGS;
+        let timed = pane && budget.counts_matches();
         Self {
             held,
             children,
@@ -1308,6 +1309,17 @@ fn is_web_content_role(role: &str) -> bool {
 mod sibling_reservation_tests {
     use super::{SiblingShares, MAX_RESERVED_SIBLINGS, MAX_SHARE_PER_SIBLING};
     use cua_driver_core::walk_budget::WalkBudget;
+
+    #[test]
+    fn only_native_query_panes_hold_time() {
+        let mut budget = WalkBudget::new(1_000, 250);
+        assert!(!SiblingShares::reserve(&mut budget, false, 5).timed);
+        budget.count_matches("OKButton");
+        assert!(SiblingShares::reserve(&mut budget, false, 5).timed);
+        assert!(!SiblingShares::reserve(&mut budget, true, 5).timed);
+        let list = SiblingShares::reserve(&mut budget, false, MAX_RESERVED_SIBLINGS + 1);
+        assert!(!list.timed);
+    }
 
     #[test]
     fn a_pane_holds_nodes_for_each_child_but_a_list_does_not() {

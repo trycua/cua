@@ -420,7 +420,7 @@ impl Tool for TypeTextTool {
         //    for WPF / WinForms / UWP / XAML and many web inputs, sets the value
         //    through the accessibility channel (no keystrokes), and the `_noact`
         //    guard blocks any self-foreground — so it never raises. Auto-falls-
-        //    back to the WM_CHAR path below if the element has no ValuePattern
+        //    back to the WM_CHAR path below if the element has no writable ValuePattern
         //    (most legacy Win32 EDITs consume WM_CHAR fine without focus steal).
         if let Some(idx) = elem_idx {
             let text_for_uia = text.clone();
@@ -440,9 +440,15 @@ impl Tool for TypeTextTool {
                     };
                     let elem: IUIAutomationElement =
                         unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
-                    let result = (|| -> anyhow::Result<(String, ValueInsertion)> {
-                        let pattern = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }?;
-                        let vp: IUIAutomationValuePattern = pattern.cast()?;
+                    let pattern = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }
+                        .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>())
+                        .ok()
+                        // Read-only controls can still handle WM_CHAR. Skip SetValue
+                        // before dispatch only when the provider confirms read-only.
+                        .filter(|vp| {
+                            !unsafe { vp.CurrentIsReadOnly() }.is_ok_and(|flag| flag.as_bool())
+                        });
+                    let result = attempt_value_write(pattern, |vp| {
                         // Shield the SetValue against host self-foreground. A
                         // Chromium/Electron (or XAML) ValuePattern.SetValue handler
                         // calls SetForegroundWindow(self), which WS_EX_NOACTIVATE
@@ -467,18 +473,26 @@ impl Tool for TypeTextTool {
                                     .map(|(p, sel, sfx)| (p.as_str(), sel.as_str(), sfx.as_str())),
                                 &text_for_uia,
                             );
-                            vp.SetValue(&BSTR::from(insertion.value.as_str()))?;
-                            Ok((current, insertion))
+                            let status = vp.SetValue(&BSTR::from(insertion.value.as_str()));
+                            (current, insertion, status)
                         })
-                    })()
-                    .ok();
+                    });
                     std::mem::forget(elem);
                     result
                 }
             })
-            .await
-            .unwrap_or(None);
-            if let Some((before, insertion)) = set_result {
+            .await;
+            let Ok(set_result) = set_result else {
+                return ToolResult::error(
+                    "UIA write task failed. The text may have been applied. Take a fresh snapshot before retrying.",
+                );
+            };
+            if let Some(ValueWrite {
+                before,
+                insertion,
+                provider_failed,
+            }) = set_result
+            {
                 let ValueInsertion {
                     value: expected,
                     insertion_known,
@@ -519,6 +533,12 @@ impl Tool for TypeTextTool {
                 let verified = verify == "confirmed" && !ax_echo_surface;
                 let (mark, note) = if verified {
                     ("✅ Wrote", String::new())
+                } else if provider_failed {
+                    (
+                        "📨 Attempted (unverified)",
+                        " — SetValue returned an error and may have applied the text. Take a fresh snapshot before retrying."
+                            .to_string(),
+                    )
                 } else if ax_echo_surface {
                     (
                         "📨 Sent (unverified)",
@@ -555,7 +575,7 @@ impl Tool for TypeTextTool {
                     // that we refuse to trust is "unverifiable". Only the echo
                     // recommends pixel escalation.
                     let mut s = value_write_structured_result(text_len, verify, verified);
-                    if ax_echo_surface {
+                    if ax_echo_surface && !provider_failed {
                         // Electron UIA echo → the element px action is the next rung,
                         // not foreground (it's a renderer-focus problem, not an
                         // activation one).
@@ -571,7 +591,7 @@ impl Tool for TypeTextTool {
                     s
                 });
             }
-            // ValuePattern unavailable → fall through to the WM_CHAR path.
+            // ValuePattern unavailable or read-only → fall through to the WM_CHAR path.
         }
 
         // 2. No element_index on a WPF target: WM_CHAR is dropped and there's no
@@ -1189,6 +1209,27 @@ mod post_message_readback_tests {
     }
 }
 
+struct ValueWrite {
+    before: String,
+    insertion: ValueInsertion,
+    provider_failed: bool,
+}
+
+// Only the absence of a writable pattern permits WM_CHAR fallback. A provider
+// can apply the write and then return a COM error, so every attempt needs a
+// fresh read-back.
+fn attempt_value_write<P, E>(
+    pattern: Option<P>,
+    dispatch: impl FnOnce(P) -> (String, ValueInsertion, Result<(), E>),
+) -> Option<ValueWrite> {
+    let (before, insertion, status) = dispatch(pattern?);
+    Some(ValueWrite {
+        before,
+        insertion,
+        provider_failed: status.is_err(),
+    })
+}
+
 /// The value a ValuePattern write sets so that `text` lands where typing
 /// would put it.
 #[derive(Debug, PartialEq, Eq)]
@@ -1284,7 +1325,7 @@ fn classify_value_write_readback(
             "insertion_point_unknown"
         }
         Some(value) if value == expected && value != before => "confirmed",
-        // SetValue returned success. Some providers publish their new Value only
+        // Even after a COM error, a provider may publish its new value only
         // after this tool call unwinds, so an old or unreadable synchronous value
         // is pending verification, not evidence that the write failed.
         _ => "pending",
@@ -1379,6 +1420,40 @@ mod value_write_readback_tests {
         classify_value_write_readback, plan_value_insertion, value_write_structured_result,
         ValueInsertion,
     };
+
+    #[test]
+    fn set_value_error_after_applying_text_still_requires_readback() {
+        let mut field = String::from("100");
+        let write = super::attempt_value_write(Some(&mut field), |field| {
+            let before = field.clone();
+            let insertion = plan_value_insertion(&before, Some(("100", "", "")), "Q");
+            field.clone_from(&insertion.value);
+            (before, insertion, Err("E_FAIL"))
+        })
+        .expect("an attempted SetValue must not fall through to WM_CHAR");
+        assert!(write.provider_failed);
+        assert_eq!(field, "100Q");
+        for (observed, expected) in [
+            (Some(field.as_str()), "confirmed"),
+            (Some("100"), "pending"),
+            (None, "pending"),
+        ] {
+            assert_eq!(
+                classify_value_write_readback(
+                    observed,
+                    &write.before,
+                    &write.insertion.value,
+                    write.insertion.insertion_known,
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn missing_value_pattern_allows_character_fallback() {
+        assert!(super::attempt_value_write::<(), ()>(None, |_| unreachable!()).is_none());
+    }
 
     // #7695: a Save dialog opens with the file name selected. Typing replaces
     // the selection; it must not be appended after the preselected name.

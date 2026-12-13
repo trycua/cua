@@ -39,8 +39,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cursor_overlay::{
-    CursorConfig, CursorKey, KeyedOverlayCommand, MotionConfig, MsgOutcome, OverlayCommand,
-    OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
+    capture_exclusion::OverlayPresence, CursorConfig, CursorKey, KeyedOverlayCommand, MotionConfig,
+    MsgOutcome, OverlayCommand, OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame,
+    SurfaceGeometry, ZOrderEnforcer,
 };
 
 // ── Arrival-signal channels (one waiter slot per cursor key) ──────────────
@@ -234,38 +235,23 @@ pub(crate) fn overlay_window_id() -> Option<u32> {
     OVERLAY_WINDOW_IDS.lock().unwrap().first().copied()
 }
 
-/// Whether the last composed frame could hold visible pixels, and when that
-/// was last true. The layer update reaches WindowServer asynchronously, so a
-/// frame that just cleared is still treated as visible for a short grace.
-static OVERLAY_FRAME_PAINTS: AtomicBool = AtomicBool::new(false);
-static OVERLAY_LAST_PAINT: Mutex<Option<Instant>> = Mutex::new(None);
-const OVERLAY_CLEAR_GRACE: Duration = Duration::from_millis(250);
+/// Whether the last composed frame could hold visible pixels, queued commands
+/// that have not been composed yet, and the short clear grace all live in the
+/// shared capture-exclusion state. The layer update reaches WindowServer
+/// asynchronously, so a frame that just cleared is still treated as visible
+/// for a short grace, and a command that just re-revealed a cursor is treated
+/// as visible until the render loop composes its frame.
+static OVERLAY_PRESENCE: OverlayPresence = OverlayPresence::new(Duration::from_millis(250));
 /// Cursor art and click effects fit within this many points of the anchor.
 const CURSOR_TILE_MARGIN: f64 = 64.0;
 /// The session badge's glow reaches this far past its pill.
 const BADGE_GLOW_PAD: f64 = cursor_overlay::session_badge_extents().above as f64;
 
-fn note_overlay_frame(paints: bool) {
-    OVERLAY_FRAME_PAINTS.store(paints, Ordering::Release);
-    if paints {
-        if let Ok(mut last) = OVERLAY_LAST_PAINT.lock() {
-            *last = Some(Instant::now());
-        }
-    }
-}
-
 /// Whether overlay pixels may be on screen right now: a cursor, its session
-/// pill, a fade, or a focus rect. Desktop captures only need to exclude the
-/// overlay window when this is true.
+/// pill, a fade, a focus rect, or a queued command that can re-reveal one.
+/// Desktop captures only need to exclude the overlay window when this is true.
 pub(crate) fn overlay_may_show_pixels() -> bool {
-    if OVERLAY_FRAME_PAINTS.load(Ordering::Acquire) {
-        return true;
-    }
-    OVERLAY_LAST_PAINT
-        .lock()
-        .ok()
-        .and_then(|last| *last)
-        .is_some_and(|last| last.elapsed() < OVERLAY_CLEAR_GRACE)
+    OVERLAY_PRESENCE.may_show_pixels()
 }
 
 /// Negative coordinates are ordinary display positions, never hidden sentinels.
@@ -623,7 +609,15 @@ pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
         return;
     }
     if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }));
+        if tx
+            .try_send(OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }))
+            .is_ok()
+        {
+            // A queued command can re-reveal an idle-faded cursor before the
+            // next frame reaches the screen. Captures must not claim the
+            // overlay is absent until that frame is composed.
+            OVERLAY_PRESENCE.note_command();
+        }
     }
 }
 
@@ -1331,7 +1325,7 @@ fn render_loop(
                 let Some(map) = guard.as_ref() else {
                     break;
                 };
-                note_overlay_frame(map.cursors.values().any(cursor_may_paint));
+                OVERLAY_PRESENCE.note_frame(map.cursors.values().any(cursor_may_paint));
                 surfaces
                     .iter()
                     .map(|surface| (surface.layer_ptr, paint_tile_for(map, surface.geometry)))

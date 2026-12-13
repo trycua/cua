@@ -563,32 +563,33 @@ fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowThreadProcessId, IsWindowVisible, SendMessageTimeoutW, SetWindowPos, GW_OWNER,
-        HWND_NOTOPMOST, HWND_TOPMOST, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, WM_APP,
+        SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_APP,
     };
 
-    let show_popup = |open: bool| {
+    const WM_CURSOR_POPUP: u32 = WM_APP + 42;
+    const WM_CURSOR_TOPMOST: u32 = WM_APP + 43;
+    let request = |message, enabled: bool| {
         let mut result = 0;
         let sent = unsafe {
             SendMessageTimeoutW(
                 target,
-                WM_APP + 42,
-                WPARAM(usize::from(open)),
+                message,
+                WPARAM(usize::from(enabled)),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
                 2000,
                 Some(&mut result),
             )
         };
-        assert_ne!(sent.0, 0, "WPF popup request failed");
-        HWND(result as *mut _)
+        assert_ne!(sent.0, 0, "WPF fixture request {message} failed");
+        result
     };
     let topmost = |h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 };
     let directly_above = |h| unsafe { GetWindow(h, GW_HWNDPREV).ok() == Some(overlay) };
     let restored = || !topmost(overlay) && directly_above(target);
     let timeout = Duration::from_secs(2);
     for move_away in [false, true] {
-        let popup = show_popup(true);
+        let popup = HWND(request(WM_CURSOR_POPUP, true) as *mut _);
         assert!(!popup.0.is_null());
         assert!(unsafe { GetWindow(popup, GW_OWNER) }.is_err());
         assert_eq!(unsafe { GetWindowThreadProcessId(popup, None) }, unsafe {
@@ -628,27 +629,23 @@ fn assert_idle_popup_z_order(overlay: HWND, target: HWND) {
             wait_until(timeout, "cursor below unrelated popup", restored);
             assert!(unsafe { IsWindowVisible(popup) }.as_bool() && topmost(popup));
         }
-        show_popup(false);
+        request(WM_CURSOR_POPUP, false);
         wait_until(timeout, "cursor restored after popup closes", restored);
     }
 
-    let set_target_band = |band| unsafe {
-        SetWindowPos(
-            target,
-            Some(band),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        )
-        .unwrap();
-    };
-    set_target_band(HWND_TOPMOST);
+    // Change Window.Topmost on the WPF dispatcher and observe the native
+    // band before attributing a placement failure to the idle cursor.
+    request(WM_CURSOR_TOPMOST, true);
+    wait_until(timeout, "WPF target to enter the topmost band", || {
+        topmost(target)
+    });
     wait_until(timeout, "cursor above topmost target", || {
         topmost(target) && topmost(overlay) && directly_above(target)
     });
-    set_target_band(HWND_NOTOPMOST);
+    request(WM_CURSOR_TOPMOST, false);
+    wait_until(timeout, "WPF target to leave the topmost band", || {
+        !topmost(target)
+    });
     wait_until(timeout, "cursor demoted with target", || {
         !topmost(target) && restored()
     });

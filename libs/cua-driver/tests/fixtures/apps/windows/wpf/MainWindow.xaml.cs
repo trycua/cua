@@ -77,6 +77,7 @@ public partial class MainWindow : Window
     // Let the cursor test open and dismiss a dropdown without moving the
     // pointer or sending the driver another action while it is idle.
     private const int WM_CURSOR_POPUP = 0x8000 + 42;
+    private const int WM_CURSOR_TOPMOST = 0x8000 + 43;
     private readonly Popup _cursorPopup = new()
     {
         Child = new Button { Content = "Popup item" },
@@ -93,6 +94,12 @@ public partial class MainWindow : Window
 
     private IntPtr OnWindowMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == WM_CURSOR_TOPMOST)
+        {
+            handled = true;
+            Topmost = wParam != IntPtr.Zero;
+            return IntPtr.Zero;
+        }
         if (msg == WM_CURSOR_POPUP)
         {
             handled = true;

@@ -107,24 +107,22 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
     // display and change the physical screen's mode and origin (#9185).
     let layout = SavedLayout::capture()?;
     let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let handle = unsafe { build(width, height, name, serial)? };
-    let display_id: u32 = unsafe { msg_send![&*handle.0, displayID] };
-    if display_id == 0 {
-        return Err("CGVirtualDisplay returned display id 0".into());
-    }
-    if let Err(error) = layout.extend(display_id) {
-        // Dropping the handle removes the failed display before restoring the
-        // previous layout. Never publish a mirrored or partially configured one.
-        drop(handle);
-        return match layout.apply(None) {
-            Ok(()) => Err(error),
-            Err(restore) => Err(format!(
-                "{error}; restoring display layout failed: {restore}"
-            )),
-        };
-    }
-    map.insert(display_id, handle);
-    Ok(bounds_of(display_id))
+    let create_extended = || -> Result<_, String> {
+        let handle = unsafe { build(width, height, name, serial)? };
+        let id: u32 = unsafe { msg_send![&*handle.0, displayID] };
+        if id == 0 {
+            return Err("CGVirtualDisplay returned display id 0".into());
+        }
+        let info = layout.extend(id)?;
+        Ok((handle, info))
+    };
+    // The failed handle must drop before WindowServer restores the saved layout.
+    let (handle, info) = create_extended().map_err(|error| match layout.restore() {
+        Ok(()) => error,
+        Err(restore) => format!("{error}; restoring display layout failed: {restore}"),
+    })?;
+    map.insert(info.display_id, handle);
+    Ok(info)
 }
 
 pub fn remove(display_id: u32) -> Result<(), String> {
@@ -215,21 +213,50 @@ impl SavedLayout {
         })
     }
 
-    fn extend(&self, id: u32) -> Result<(), String> {
+    fn check_saved_displays(&self) -> Result<(), String> {
+        if CGDisplay::main().id != self.main {
+            return Err("macOS changed the primary display".into());
+        }
+        for saved in &self.displays {
+            let id = saved.info.display_id;
+            let screen = CGDisplay::new(id);
+            if bounds_of(id) != saved.info
+                || screen.mirrors_display() != saved.mirror_of
+                || saved.mode.as_ref().is_some_and(|mode| {
+                    screen.display_mode().as_ref().map(mode_key) != Some(mode_key(mode))
+                })
+            {
+                return Err(format!("macOS changed the layout or mode of display {id}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        if self.check_saved_displays().is_err() {
+            self.apply(None)?;
+            self.check_saved_displays()?;
+        }
+        Ok(())
+    }
+
+    fn extend(&self, id: u32) -> Result<DisplayInfo, String> {
         wait_for_online(id)?;
         self.apply(Some(id))?;
+        self.check_saved_displays()?;
         let actual = bounds_of(id);
-        if CGDisplay::main().id != self.main
+        let (x, y) = extension_origin(self.displays.iter().map(|s| &s.info));
+        if !CGDisplay::new(id).is_online()
             || CGDisplay::new(id).is_in_mirror_set()
-            || self.displays.iter().any(|saved| {
-                bounds_of(saved.info.display_id) != saved.info
-                    || CGDisplay::new(saved.info.display_id).mirrors_display() != saved.mirror_of
-                    || overlaps(&actual, &saved.info)
-            })
+            || actual.width <= 0.0
+            || actual.height <= 0.0
+            || actual.x != f64::from(x)
+            || actual.y != f64::from(y)
+            || self.displays.iter().any(|s| overlaps(&actual, &s.info))
         {
             return Err("macOS did not preserve an extended agent display layout".into());
         }
-        Ok(())
+        Ok(actual)
     }
 
     fn apply(&self, new_id: Option<u32>) -> Result<(), String> {
@@ -516,7 +543,7 @@ mod tests {
             for id in self.owned.drain(..).rev() {
                 remove_fixture_display(id);
             }
-            if let Err(error) = self.layout.apply(None) {
+            if let Err(error) = self.layout.restore() {
                 eprintln!("native display fixture cleanup: {error}");
             }
         }
@@ -556,7 +583,9 @@ mod tests {
         for saved in &restore.layout.displays {
             assert_eq!(bounds_of(saved.info.display_id), saved.info);
             if let Some(mode) = &saved.mode {
-                let current = CGDisplay::new(saved.info.display_id).display_mode().unwrap();
+                let current = CGDisplay::new(saved.info.display_id)
+                    .display_mode()
+                    .unwrap();
                 assert_eq!(mode_key(&current), mode_key(mode));
             }
         }

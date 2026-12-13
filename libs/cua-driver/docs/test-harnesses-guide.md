@@ -323,13 +323,11 @@ cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --l
 
 The first fixture makes the temporary display primary and mirrors it on the
 original screen. It checks that repair restores the original primary, bounds
-and mode. The second checks two
-simultaneous displays and cancellation of an invalid configuration. Both restore
-the captured layout on exit. Check the physical display's primary status, bounds,
-and resolution independently after the test process exits. On the macOS 15.7
-validation host, running both fixtures in one process failed to register the third
-virtual display; separate processes passed. This is focused native evidence, not
-certification of the full desktop matrix or a reproduction on macOS 27.2.
+and mode. The second checks two simultaneous displays and cancellation of an
+invalid configuration. Both attempt to restore the captured layout on exit.
+Check the physical display's primary status, bounds and resolution independently
+after each process exits. Running both fixtures in one process can prevent
+registration of the third virtual display on macOS 15.7.
 
 Canonical Actions wrapper: manually dispatch
 `.github/workflows/e2e-rust-macos.yml` in `lume` mode at the exact source SHA. It runs the

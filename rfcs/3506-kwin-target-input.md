@@ -3,18 +3,64 @@ title: Target-addressable KWin input delivery for KDE/Wayland
 authors:
   - netbospl
 created: 2026-09-01
-last_updated: 2026-11-14
+last_updated: 2026-12-13
 status: review
 discussion: https://github.com/trycua/cua/issues/3506
 rfc_pr: https://github.com/trycua/cua/pull/3507
-implementation:
+implementation: https://github.com/trycua/cua/pull/9088
 supersedes:
 superseded_by:
 ---
 
 # RFC: Target-addressable KWin input delivery for KDE/Wayland
 
-## Summary
+## Summary — status after #9088 (2026-12-13)
+
+[PR #9088](https://github.com/trycua/cua/pull/9088) merged on 2026-12-02,
+incorporating astrovm's #7070 KWin input-gate implementation into upstream.
+This is a materially different foreground approach from the failed
+activation-plus-global-input prototype documented here. This RFC does not
+propose a competing implementation or claim authorship of the merged gate.
+It remains in `review` as a proposed safety and acceptance contract for the
+existing implementation and any future extensions.
+
+At upstream snapshot `2518b9956d736d3cf2c1fcb869d6841e35220413`, the optional
+KWin helper protocol 2 gates portal/libei events inside KWin for foreground
+window-scoped keyboard and pointer operations. Without the gate, the KWin
+raw-input route refuses; raw background input remains unsupported. The gate
+is an important step toward delivery-time binding. Neither its merge nor this
+RFC constitutes full target-safety or lifecycle certification.
+
+### Remaining acceptance work
+
+- Review final recipient binding, including held-key/button cleanup, popup
+  grabs, transients and XWayland interactions; compare the publicly recorded
+  open findings in [#8400](https://github.com/trycua/cua/pull/8400) with current
+  code and reproduce before claiming a defect or its resolution.
+- Verify gate ownership, helper lifecycle, queued input and acknowledgement
+  loss, and preservation of partial/unknown outcomes without replay (section 5).
+  In particular, distinguish EIS acknowledgement from application receipt.
+- Verify the no-global-fallback rule at Driver, SDK and Cua-controlled agent
+  boundaries (section 7). Explicit desktop intent is distinct from a refused
+  exact-window request. Preserve independently admitted X11/XWayland routes.
+- Run the existing helper container suite and focused negative regressions at
+  a pinned upstream SHA, then qualify representative live KWin versions and
+  applications. No new build or live test was performed for this update.
+
+[PR #7683](https://github.com/trycua/cua/pull/7683) is a small, independent
+metadata correction: `bring_to_front` activation does not bind a later
+independent input call. Protocol 2 does not make the two-call activation plus
+explicit desktop-input sequence target-bound. #7683 neither implements nor
+certifies this RFC; it need not wait for its disposition. The current decision
+record is [#3506](https://github.com/trycua/cua/issues/3506).
+
+The maintainer is asked to decide whether to retain this RFC as an acceptance
+contract or move the remaining requirements to focused follow-up issues.
+The historical proposal, experiments and acceptance cases below are retained
+for provenance; descriptions of the pre-protocol-2 baseline and deferred
+implementation are not assertions about current upstream behavior.
+
+## Historical summary — pre-#9088 feasibility and original proposal
 
 The [maintainer decision of 2026-09-29](https://github.com/trycua/cua/issues/3506#issuecomment-5896356295)
 conditionally permits a **foreground-only first increment**, subject to a live
@@ -115,8 +161,8 @@ drag, hotkey, or multi-frame typing support.
 
 ## Motivation
 
-Cua Driver already has partial KDE/KWin integration for window discovery and
-identity. The current in-process KWin effect exports a read-only Cua-owned D-Bus
+At the pre-protocol-2 baseline, Cua Driver already had partial KDE/KWin
+integration for window discovery and identity. The then-current in-process KWin effect exports a read-only Cua-owned D-Bus
 service. It reports helper-issued opaque tokens associated with live KWin
 windows, PID, geometry, active/minimized state, and stacking order. The Rust
 adapter verifies that the service owner is the running `kwin_wayland` process,
@@ -244,9 +290,12 @@ Re-resolving the same target does not create permission to replay an action.
 units such as frames or characters. Receipt of a request is not dispatch
 acknowledgement, and dispatched input is not proof of application effect.
 
-## Current state
+## Historical baseline — before #9088
 
-The repository contains `libs/cua-driver/kwin-target-helper`, an optional KWin 6
+This section records the protocol-1 baseline used to formulate the original
+proposal; see the current status above for the merged protocol-2 gate.
+
+The repository contained `libs/cua-driver/kwin-target-helper`, an optional KWin 6
 effect loaded in the `kwin_wayland` process, and the Rust adapter at
 `libs/cua-driver/rust/crates/platform-linux/src/wayland/kwin_helper.rs`.
 
@@ -278,7 +327,8 @@ therefore avoid describing such a bump as automatically additive.
 
 ## Proposal
 
-The numbered sections retain the deferred exact-target design. The conditional
+The numbered sections retain the original deferred exact-target design and
+serve as proposed acceptance requirements, not a mandate to replace #9088. The conditional
 foreground scope above and its linked proof procedure govern the first
 feasibility increment; no supported background primitive is presumed to exist.
 
@@ -790,7 +840,9 @@ refused raw input. Explicit user-authorized desktop-scoped input is distinct
 from an attempted fallback for a target-scoped operation. Preserve existing
 backend-specific limitations and truthful delivery/result metadata.
 
-The preferred rollout preserves the current wire-compatible discovery surface:
+The original preferred rollout below describes a proposed compatibility
+strategy, not the protocol-2 rollout actually merged in #9088. Compatibility
+of deployed driver/helper combinations remains an acceptance question.
 
 - old driver + new helper: `GetVersion() == 1` and `GetWindows()` continue to
   work; the old driver ignores optional capabilities/methods;
@@ -851,9 +903,10 @@ counters that cannot reconstruct user input.
 
 ## Implementation plan
 
-Production implementation begins only after this RFC is accepted according to
-the Cua RFC process. The requested foreground feasibility experiment may run
-during review; it does not enable production input.
+The following is the historical staged plan, retained for review. #9088 has
+already merged independently. Further changes should be focused on verified
+remaining gaps rather than reimplementing the existing input gate. This RFC
+itself changes no production input.
 
 ### First increment under review: foreground feasibility on Plasma 6.6
 
@@ -936,7 +989,7 @@ implementation PR must link this RFC and issue #3506.
 ## Test and acceptance plan
 
 The [foreground proof matrix](3506/plasma-6.6-proof.md#completed-isolated-664-run)
-is the immediate review gate. The tests below remain the stronger exact-target
+records the failed historical candidate. The tests below remain the stronger exact-target
 acceptance plan; common identity, admission, result, and no-replay requirements
 also apply to any accepted foreground implementation.
 
@@ -1088,14 +1141,15 @@ SHA.
 
 ## Related work
 
-- #7070 independently proposes a KWin-side per-event input gate; its
-  implementation and reported test results require separate review against
-  this RFC's target, ownership, lifecycle and truthful-result requirements.
-  This RFC neither incorporates nor certifies that PR.
+- #7070 is astrovm's original KWin-side per-event input gate contribution;
+  #9088 incorporated it into upstream on 2026-12-02. #8400 documents open
+  findings that should be checked against current code. This RFC neither
+  incorporates the implementation into its own diff nor certifies it.
 - #7683 separately corrects the `bring_to_front` tool description; it does not
   change input routing or the X11/XWayland compatibility backends.
 - #3336 provides the trusted KWin identity adapter used by the proof.
-- #3972 and #1982 are conditionally unblocked by an accepted foreground proof.
+- #7054 was closed as completed after #9088; #3972 and #1982 remain open at
+  the 2026-12-13 review. The historical proof did not resolve those reports.
 - #4034 tracks KDE recording separately; its release-build PipeWire dependency
   is not resolved by this RFC or a foreground input demonstration.
 - #2283 tracks exact existing-profile browser setup across Wayland compositors.
@@ -1158,13 +1212,12 @@ and exact background refusals stay as they are; target-addressable background
 input remains out of scope until a supported primitive exists. #4034 remains a
 separate decision.
 
-This revision supplies a live Plasma/KWin 6.6.4 experiment and version-specific
-source/API analysis, **not a supported target-bound primitive or an acceptance
-decision**. The observed wrong-window delivery fails the foreground candidate;
-production input remains disabled. The accepted shared-policy and trusted-local
-baseline
-from #3550/#3551 applies to this RFC unless maintainers record a KWin-specific
-exception. The decision summary in issue #3506 must record the chosen KWin
-primitive, mutation transport/ownership model, compatibility strategy,
-generation and operation/replay semantics, rejected alternatives, remaining
-risks, and final disposition before implementation begins.
+The historical experiment did not establish a safe focus-guarded global-input
+primitive. On 2026-12-02, #9088 independently merged protocol-2 gated foreground
+input, superseding the pre-merge production-disabled baseline, not the negative
+experimental result. This update records that change and the remaining review
+scope; it is not a new acceptance decision or runtime certification. The
+shared-policy and trusted-local baseline from #3550/#3551 continues to apply.
+The requested disposition in #3506 is now whether to retain this contract or
+track its remaining acceptance requirements in focused follow-ups, including
+ownership, lifecycle, replay and no-global-fallback behavior.

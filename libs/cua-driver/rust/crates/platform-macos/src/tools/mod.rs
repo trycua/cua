@@ -2072,6 +2072,7 @@ mod cursor_overlay_facility_tests {
 #[cfg(test)]
 mod focus_click_args_tests {
     use super::focus_click_args;
+    use crate::ax::snapshot::AxSnapshot;
     use cua_driver_core::snapshot_store::{SnapshotStore, NATIVE_WINDOW_PIXELS_ARG};
 
     #[test]
@@ -2079,14 +2080,25 @@ mod focus_click_args_tests {
         // #9155: web_ax_focus_point returns native window pixels. Without the
         // marker, ClickTool multiplied them by the last screenshot's downscale
         // ratio (a miss), or refused when the latest read had no screenshot.
-        let store = SnapshotStore::<crate::ax::snapshot::AxSnapshot>::new();
         for (delivery, action) in [("background", "focus"), ("foreground", "press")] {
+            let store = SnapshotStore::new();
+            store.publish(1, 2, AxSnapshot::from_nodes(&[]));
             let native = focus_click_args(1, 280.0, 510.0, delivery, action, true);
             assert_eq!(native[NATIVE_WINDOW_PIXELS_ARG], serde_json::json!(true));
             assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
             let caller = focus_click_args(1, 280.0, 510.0, delivery, action, false);
             assert!(caller.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
-            assert!(store.screenshot_scale(1, Some(2), &caller).is_err());
+            let refusal = store.screenshot_scale(1, Some(2), &caller).unwrap_err();
+            assert_eq!(
+                refusal.structured_content.unwrap()["code"],
+                "screenshot_context_missing"
+            );
+
+            store
+                .publish_for_session(1, 2, AxSnapshot::from_nodes(&[]), None, Some(2.5))
+                .unwrap();
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            assert_eq!(store.screenshot_scale(1, Some(2), &caller).unwrap(), 2.5);
         }
     }
 }

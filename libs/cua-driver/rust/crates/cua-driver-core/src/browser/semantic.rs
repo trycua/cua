@@ -174,7 +174,6 @@ pub(crate) struct OmissionCounts {
 pub(crate) struct SemanticPage {
     pub(crate) outline: String,
     pub(crate) selected: Vec<SemanticNode>,
-    pub(crate) selected_nodes: usize,
     pub(crate) total_nodes: usize,
     pub(crate) next_offset: Option<usize>,
     pub(crate) omissions: OmissionCounts,
@@ -271,7 +270,6 @@ impl SemanticDocument {
         SemanticPage {
             outline,
             selected: selected_nodes,
-            selected_nodes: page_slice.len(),
             total_nodes: candidates.len(),
             next_offset: (end < candidates.len()).then_some(end),
             omissions,
@@ -1301,7 +1299,7 @@ mod tests {
             "scoped container lost its same-process iframe content"
         );
         let queried = document.page(0, 300, Some("Inner button"), Some(&main_scope(101)));
-        assert_eq!(queried.selected_nodes, 1);
+        assert_eq!(queried.selected.len(), 1);
         assert_eq!(
             queried.outline,
             "- group \"Container\"\n  - iframe \"Embedded frame\"\n    - button \"Inner button\""
@@ -1440,7 +1438,7 @@ mod tests {
                 ]}),
             );
             let page = document.page(0, 300, None, None);
-            assert_eq!(page.selected_nodes, 2);
+            assert_eq!(page.selected.len(), 2);
             assert_eq!(page.outline, expected);
         }
     }

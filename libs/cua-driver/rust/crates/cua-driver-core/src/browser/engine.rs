@@ -2981,6 +2981,7 @@ impl BrowserEngine {
         let mut stored_refs = HashMap::new();
         let mut refs = Vec::new();
         let mut content_refs = Vec::new();
+        let selected_nodes = page.selected.len();
         for (position, node) in page.selected.iter().enumerate() {
             let Some(entry) = node.to_ref_entry() else {
                 continue;
@@ -3009,7 +3010,7 @@ impl BrowserEngine {
                 content_refs,
                 complete,
                 scope,
-                selected_nodes: page.selected_nodes,
+                selected_nodes,
                 total_nodes: page.total_nodes,
                 omissions: page.omissions,
                 continuation: page.next_offset.map(|_| format!("bc-{}", Uuid::new_v4())),

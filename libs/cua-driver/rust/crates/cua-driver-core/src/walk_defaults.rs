@@ -3,24 +3,27 @@
 
 //! Saved defaults for the `get_window_state` walk budget (#6345).
 //!
-//! `get_window_state.max_elements` and `get_window_state.max_depth` live in
+//! Node, depth and timeout defaults live in
 //! `~/.cua-driver/config.json` as `{"get_window_state": {"max_elements": N}}`.
 //! A plain read (no `query`, no `full_output`) that omits the argument uses the
 //! saved value in place of the built-in default; an argument passed on the call
 //! always wins. See [`crate::window_state_view::ViewOptions::max_elements`].
 //!
-//! A saved value may not exceed the platform walk cap, the budget a
+//! The timeout applies to every walk, including the first read, queries and full output.
+//! A saved node or depth limit may not exceed the platform walk cap, the budget a
 //! `full_output` read uses, so a default read is never larger than a full one.
 //! A per-call argument is not bounded by it.
 
+use crate::tool_schema::{TIMEOUT_MS_DEFAULT, TIMEOUT_MS_MAX, TIMEOUT_MS_MIN};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const MAX_ELEMENTS_KEY: &str = "get_window_state.max_elements";
 pub const MAX_DEPTH_KEY: &str = "get_window_state.max_depth";
+pub const TIMEOUT_KEY: &str = "get_window_state.timeout_ms";
 const SECTION: &str = "get_window_state";
-const KEYS: [&str; 2] = [MAX_ELEMENTS_KEY, MAX_DEPTH_KEY];
+const KEYS: [&str; 3] = [MAX_ELEMENTS_KEY, MAX_DEPTH_KEY, TIMEOUT_KEY];
 
 /// A platform walker's own caps: the budget a `full_output` read uses.
 /// `max_depth: None` means the walker has no depth cap (Linux).
@@ -34,6 +37,7 @@ pub struct WalkLimits {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalkDefaults {
     pub max_elements: Option<usize>,
+    pub timeout_ms: Option<usize>,
     pub max_depth: Option<usize>,
 }
 
@@ -41,19 +45,20 @@ fn field(key: &str) -> &str {
     key.trim_start_matches("get_window_state.")
 }
 
-fn cap(key: &str, limits: WalkLimits) -> Option<usize> {
-    if key == MAX_ELEMENTS_KEY {
-        Some(limits.max_elements)
-    } else {
-        limits.max_depth
+fn bounds(key: &str, limits: WalkLimits) -> (usize, Option<usize>) {
+    match key {
+        MAX_ELEMENTS_KEY => (1, Some(limits.max_elements)),
+        MAX_DEPTH_KEY => (1, limits.max_depth),
+        TIMEOUT_KEY => (TIMEOUT_MS_MIN as usize, Some(TIMEOUT_MS_MAX as usize)),
+        _ => unreachable!("unknown walk key"),
     }
 }
 
-/// Parse one value: a whole number from 1 to the platform cap, or `0`,
-/// `null` or `"default"` to clear the saved value.
+/// Accept a whole number within bounds or zero, null or "default" to clear.
 fn parse(key: &str, value: &Value, limits: WalkLimits) -> Result<Option<usize>, String> {
-    let range = match cap(key, limits) {
-        Some(max) => format!("a whole number from 1 to {max}"),
+    let (min, max) = bounds(key, limits);
+    let range = match max {
+        Some(max) => format!("a whole number from {min} to {max}"),
         None => "a whole number of at least 1".to_owned(),
     };
     let invalid = || format!("{key} must be {range}, or 0 or default to clear it; got {value}");
@@ -65,7 +70,7 @@ fn parse(key: &str, value: &Value, limits: WalkLimits) -> Result<Option<usize>, 
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(invalid)?;
-            if cap(key, limits).is_some_and(|max| n > max) {
+            if n != 0 && (n < min || max.is_some_and(|max| n > max)) {
                 return Err(invalid());
             }
             Ok(Some(n).filter(|&n| n > 0))
@@ -75,19 +80,24 @@ fn parse(key: &str, value: &Value, limits: WalkLimits) -> Result<Option<usize>, 
 }
 
 impl WalkDefaults {
-    fn get(&self, key: &str) -> Option<usize> {
-        if key == MAX_ELEMENTS_KEY {
-            self.max_elements
-        } else {
-            self.max_depth
+    /// A saved budget replaces both the normal and first-snapshot defaults.
+    pub fn resolve_timeout(self, value: Option<&Value>, first_read: Option<u64>) -> u64 {
+        if value.is_some() {
+            return crate::tool_schema::resolve_timeout_ms(value);
         }
+        self.timeout_ms
+            .map(|ms| ms as u64)
+            .or(first_read)
+            .unwrap_or(TIMEOUT_MS_DEFAULT)
+            .clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX)
     }
 
-    fn set(&mut self, key: &str, value: Option<usize>) {
-        if key == MAX_ELEMENTS_KEY {
-            self.max_elements = value;
-        } else {
-            self.max_depth = value;
+    fn slot(&mut self, key: &str) -> &mut Option<usize> {
+        match key {
+            MAX_ELEMENTS_KEY => &mut self.max_elements,
+            MAX_DEPTH_KEY => &mut self.max_depth,
+            TIMEOUT_KEY => &mut self.timeout_ms,
+            _ => unreachable!("unknown walk key"),
         }
     }
 }
@@ -103,7 +113,7 @@ pub fn load_from(path: &Path, limits: WalkLimits) -> WalkDefaults {
     for key in KEYS {
         if let Some(value) = section.as_ref().and_then(|s| s.get(field(key))) {
             match parse(key, value, limits) {
-                Ok(n) => defaults.set(key, n),
+                Ok(n) => *defaults.slot(key) = n,
                 Err(error) => tracing::warn!("ignoring saved {error}"),
             }
         }
@@ -163,6 +173,7 @@ pub fn set_at(
 // unset so unit tests never read the user's file; each platform loads them
 // when it builds its tool state and on every config write. 0 means unset.
 static MAX_ELEMENTS: AtomicUsize = AtomicUsize::new(0);
+static TIMEOUT_MS: AtomicUsize = AtomicUsize::new(0);
 static MAX_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
 /// The saved defaults `get_window_state` uses right now.
@@ -171,11 +182,13 @@ pub fn active() -> WalkDefaults {
     WalkDefaults {
         max_elements: read(&MAX_ELEMENTS),
         max_depth: read(&MAX_DEPTH),
+        timeout_ms: read(&TIMEOUT_MS),
     }
 }
 
 fn set_active(defaults: WalkDefaults) {
     MAX_ELEMENTS.store(defaults.max_elements.unwrap_or(0), Ordering::Relaxed);
+    TIMEOUT_MS.store(defaults.timeout_ms.unwrap_or(0), Ordering::Relaxed);
     MAX_DEPTH.store(defaults.max_depth.unwrap_or(0), Ordering::Relaxed);
 }
 
@@ -209,11 +222,11 @@ pub fn apply_config_args(args: &Value, limits: WalkLimits) -> Result<Vec<String>
     }
     let path =
         crate::config_file::default_config_path().ok_or_else(|| "$HOME is not set".to_string())?;
-    let (defaults, keys) = set_at(&path, args, limits)?;
+    let (mut defaults, keys) = set_at(&path, args, limits)?;
     set_active(defaults);
     Ok(keys
         .into_iter()
-        .map(|key| match defaults.get(key) {
+        .map(|key| match *defaults.slot(key) {
             Some(n) => format!("{key}={n}"),
             None => format!("{key}=default"),
         })
@@ -229,7 +242,9 @@ pub fn config_json(limits: WalkLimits) -> Value {
             crate::window_state_view::DEFAULT_MAX_ELEMENTS.min(limits.max_elements)
         ),
         "max_depth": saved.max_depth.or(limits.max_depth),
+        "timeout_ms": saved.resolve_timeout(None, None),
         "saved": {
+            "timeout_ms": saved.timeout_ms,
             "max_elements": saved.max_elements,
             "max_depth": saved.max_depth,
         },
@@ -277,6 +292,19 @@ pub fn config_schema_properties(limits: WalkLimits) -> Map<String, Value> {
         depth["maximum"] = json!(max);
     }
     properties.insert(MAX_DEPTH_KEY.to_owned(), depth);
+    properties.insert(
+        TIMEOUT_KEY.to_owned(),
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "maximum": TIMEOUT_MS_MAX,
+            "description": format!(
+                "Save the tree walk budget in milliseconds ({TIMEOUT_MS_MIN} to {TIMEOUT_MS_MAX}, or 0 to clear). \
+                 Applies immediately to every get_window_state read that omits timeout_ms, including \
+                 the first read, run_steps observe and run_script getState. An explicit timeout_ms wins."
+            ),
+        }),
+    );
     properties
 }
 
@@ -316,6 +344,7 @@ mod tests {
             WalkDefaults {
                 max_elements: Some(800),
                 max_depth: Some(12),
+                timeout_ms: None,
             }
         );
         let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -380,6 +409,14 @@ mod tests {
                 json!({MAX_ELEMENTS_KEY: "lots"}),
                 "get_window_state.max_elements must be a whole number from 1 to 2000, or 0 or default to clear it; got \"lots\"",
             ),
+            (
+                json!({TIMEOUT_KEY: 99}),
+                "get_window_state.timeout_ms must be a whole number from 100 to 120000, or 0 or default to clear it; got 99",
+            ),
+            (
+                json!({TIMEOUT_KEY: 120001}),
+                "get_window_state.timeout_ms must be a whole number from 100 to 120000, or 0 or default to clear it; got 120001",
+            ),
             // A valid key alongside an invalid one writes neither.
             (
                 json!({MAX_ELEMENTS_KEY: 900, MAX_DEPTH_KEY: 30}),
@@ -389,6 +426,24 @@ mod tests {
             assert_eq!(set_at(&path, &args, MAC).unwrap_err(), error);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn saved_timeout_replaces_both_budgets_until_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        for ms in [100, 120_000] {
+            set_at(&path, &json!({TIMEOUT_KEY: ms}), LINUX).unwrap();
+            let saved = load_from(&path, LINUX);
+            for first_read in [None, Some(2_000)] {
+                assert_eq!(saved.resolve_timeout(None, first_read), ms);
+                assert_eq!(saved.resolve_timeout(Some(&json!(750)), first_read), 750);
+            }
+        }
+        let (cleared, _) = set_at(&path, &json!({TIMEOUT_KEY: 0}), LINUX).unwrap();
+        assert_eq!(cleared.resolve_timeout(None, None), TIMEOUT_MS_DEFAULT);
+        assert_eq!(cleared.resolve_timeout(None, Some(2_000)), 2_000);
+        assert_eq!(cleared.resolve_timeout(Some(&json!(750)), Some(2_000)), 750);
     }
 
     #[test]

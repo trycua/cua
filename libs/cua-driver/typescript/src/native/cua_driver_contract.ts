@@ -6528,6 +6528,11 @@ export type WindowElement = {
     role: string,
     depth: number,
     elementToken?: string,
+    /**
+     * The platform's stable control id: UIA `AutomationId` on Windows,
+     * `AXIdentifier` on macOS. Linux omits this.
+     */
+    automationId?: string,
     label?: string,
     value?: string,
     valueDescription?: string,
@@ -6581,6 +6586,7 @@ const FfiConverterTypeWindowElement = (() => {
                 role: FfiConverterString.read(from),
                 depth: FfiConverterUInt32.read(from),
                 elementToken: FfiConverterOptionalString.read(from),
+                automationId: FfiConverterOptionalString.read(from),
                 label: FfiConverterOptionalString.read(from),
                 value: FfiConverterOptionalString.read(from),
                 valueDescription: FfiConverterOptionalString.read(from),
@@ -6602,6 +6608,7 @@ const FfiConverterTypeWindowElement = (() => {
             FfiConverterString.write(value.role, into);
             FfiConverterUInt32.write(value.depth, into);
             FfiConverterOptionalString.write(value.elementToken, into);
+            FfiConverterOptionalString.write(value.automationId, into);
             FfiConverterOptionalString.write(value.label, into);
             FfiConverterOptionalString.write(value.value, into);
             FfiConverterOptionalString.write(value.valueDescription, into);
@@ -6622,6 +6629,7 @@ const FfiConverterTypeWindowElement = (() => {
              FfiConverterString.allocationSize(value.role) +
              FfiConverterUInt32.allocationSize(value.depth) +
              FfiConverterOptionalString.allocationSize(value.elementToken) +
+             FfiConverterOptionalString.allocationSize(value.automationId) +
              FfiConverterOptionalString.allocationSize(value.label) +
              FfiConverterOptionalString.allocationSize(value.value) +
              FfiConverterOptionalString.allocationSize(value.valueDescription) +
@@ -6651,6 +6659,11 @@ const FfiConverterTypeWindowElement = (() => {
 export type WindowObservation = {
     role: string,
     depth: number,
+    /**
+     * The platform's stable control id: UIA `AutomationId` on Windows,
+     * `AXIdentifier` on macOS. Linux omits this.
+     */
+    automationId?: string,
     label?: string,
     value?: string,
     frame?: ElementFrame,
@@ -6681,6 +6694,7 @@ const FfiConverterTypeWindowObservation = (() => {
             return {
                 role: FfiConverterString.read(from),
                 depth: FfiConverterUInt32.read(from),
+                automationId: FfiConverterOptionalString.read(from),
                 label: FfiConverterOptionalString.read(from),
                 value: FfiConverterOptionalString.read(from),
                 frame: FfiConverterOptionalTypeElementFrame.read(from),
@@ -6691,6 +6705,7 @@ const FfiConverterTypeWindowObservation = (() => {
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.role, into);
             FfiConverterUInt32.write(value.depth, into);
+            FfiConverterOptionalString.write(value.automationId, into);
             FfiConverterOptionalString.write(value.label, into);
             FfiConverterOptionalString.write(value.value, into);
             FfiConverterOptionalTypeElementFrame.write(value.frame, into);
@@ -6700,6 +6715,7 @@ const FfiConverterTypeWindowObservation = (() => {
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.role) +
              FfiConverterUInt32.allocationSize(value.depth) +
+             FfiConverterOptionalString.allocationSize(value.automationId) +
              FfiConverterOptionalString.allocationSize(value.label) +
              FfiConverterOptionalString.allocationSize(value.value) +
              FfiConverterOptionalTypeElementFrame.allocationSize(value.frame) +

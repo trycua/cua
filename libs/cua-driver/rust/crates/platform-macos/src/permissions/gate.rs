@@ -638,7 +638,12 @@ fn wait_for_grants_with(
         if let Some(deadline) = opts.deadline {
             wait = wait.min(deadline.saturating_sub(start.elapsed()));
         }
-        std::thread::sleep(wait);
+        // The gate waits on the main thread, where AppKit acts only while
+        // the run loop turns: after "Not Now" the guide's `orderOut:` takes
+        // effect on the next turn, so a plain sleep left the dismissed guide
+        // on screen, frozen under a spinning cursor, until the gate ended.
+        // `pump_for` bounds the run-loop turns and sleeps off the main thread.
+        crate::ax::enablement::pump_for(wait.as_secs_f64());
 
         let new_missing = probe();
         let now = Instant::now();

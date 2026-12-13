@@ -311,7 +311,7 @@ fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "press_key".into(),
         description: "Press and release one key. `delivery_mode` as in click/type_text.\n\
-            - `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first. When the key and its modifiers are a menu item's key equivalent (cmd+a, cmd+s, ...) in a native app that is not in front, that menu item runs through accessibility instead, as in `hotkey` (a Save may ask for per-app Automation consent), and an item macOS keeps disabled in the background is refused with `background_unavailable`; no keys are sent.\n\
+            - `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first. A menu key equivalent (cmd+a, cmd+s) in a native background app runs that menu item or is refused, as in `hotkey`.\n\
             - `foreground`: fronts the exact window (needs `window_id`), sends a real HID key transition (Chromium content, inline editors, menu equivalents), then restores the prior app.\n\
             \n\
             An element target whose focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key dispatched.\n\

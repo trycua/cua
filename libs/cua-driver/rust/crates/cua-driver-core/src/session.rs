@@ -113,6 +113,18 @@ pub enum SessionClientKind {
     TypescriptSdk,
 }
 
+impl SessionClientKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Direct => "direct",
+            Self::Mcp => "mcp",
+            Self::PythonSdk => "python_sdk",
+            Self::TypescriptSdk => "typescript_sdk",
+        }
+    }
+}
+
 pub fn infer_transport_metadata(owner: &str) -> (SessionTransport, SessionClientKind) {
     if owner.contains(":http-") {
         (SessionTransport::McpHttp, SessionClientKind::Mcp)
@@ -2280,6 +2292,56 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn session_metadata_spellings_match_the_contract_serialization() {
+        use cua_driver_contract::{SessionClientKindOutput, SessionTransportOutput};
+        let transports = [
+            (SessionTransport::Cli, SessionTransportOutput::Cli, "cli"),
+            (
+                SessionTransport::Daemon,
+                SessionTransportOutput::Daemon,
+                "daemon",
+            ),
+            (
+                SessionTransport::McpStdio,
+                SessionTransportOutput::McpStdio,
+                "mcp_stdio",
+            ),
+            (
+                SessionTransport::McpHttp,
+                SessionTransportOutput::McpHttp,
+                "mcp_http",
+            ),
+        ];
+        for (transport, output, spelling) in transports {
+            assert_eq!(transport.as_str(), spelling);
+            assert_eq!(serde_json::to_value(output).unwrap(), spelling);
+        }
+        let client_kinds = [
+            (SessionClientKind::Cli, SessionClientKindOutput::Cli, "cli"),
+            (
+                SessionClientKind::Direct,
+                SessionClientKindOutput::Direct,
+                "direct",
+            ),
+            (SessionClientKind::Mcp, SessionClientKindOutput::Mcp, "mcp"),
+            (
+                SessionClientKind::PythonSdk,
+                SessionClientKindOutput::PythonSdk,
+                "python_sdk",
+            ),
+            (
+                SessionClientKind::TypescriptSdk,
+                SessionClientKindOutput::TypescriptSdk,
+                "typescript_sdk",
+            ),
+        ];
+        for (kind, output, spelling) in client_kinds {
+            assert_eq!(kind.as_str(), spelling);
+            assert_eq!(serde_json::to_value(output).unwrap(), spelling);
+        }
+    }
 
     /// A slow session-end hook (the browser hook turning remote debugging back
     /// off) must not stall the daemon's runtime: on a multi-thread runtime

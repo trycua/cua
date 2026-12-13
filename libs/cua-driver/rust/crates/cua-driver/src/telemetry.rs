@@ -710,7 +710,7 @@ impl AgentSessionState {
             ),
             (
                 "client_kind",
-                Value::String(session_client_kind(self.client_kind).into()),
+                Value::String(self.client_kind.as_str().into()),
             ),
             (
                 "capture_scope",
@@ -736,16 +736,6 @@ fn session_transport(transport: cua_driver_core::session::SessionTransport) -> T
         cua_driver_core::session::SessionTransport::Daemon => Transport::Daemon,
         cua_driver_core::session::SessionTransport::McpStdio => Transport::McpStdio,
         cua_driver_core::session::SessionTransport::McpHttp => Transport::McpHttp,
-    }
-}
-
-fn session_client_kind(kind: cua_driver_core::session::SessionClientKind) -> &'static str {
-    match kind {
-        cua_driver_core::session::SessionClientKind::Cli => "cli",
-        cua_driver_core::session::SessionClientKind::Direct => "direct",
-        cua_driver_core::session::SessionClientKind::Mcp => "mcp",
-        cua_driver_core::session::SessionClientKind::PythonSdk => "python_sdk",
-        cua_driver_core::session::SessionClientKind::TypescriptSdk => "typescript_sdk",
     }
 }
 
@@ -853,7 +843,7 @@ impl cua_driver_core::session::SessionObserver for TelemetryObserver {
                 ("entry_transport", Value::String(transport.as_str().into())),
                 (
                     "client_kind",
-                    Value::String(session_client_kind(observation.client_kind).into()),
+                    Value::String(observation.client_kind.as_str().into()),
                 ),
                 (
                     "capture_scope",

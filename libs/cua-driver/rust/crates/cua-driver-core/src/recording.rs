@@ -2874,8 +2874,10 @@ mod tests {
                         // Claim the pid once this walk's slot is released.
                         std::thread::spawn(move || loop {
                             let mut workers = state_capture_workers();
-                            if !workers.contains_key(&pid) {
-                                workers.insert(pid, Worker::Running);
+                            if let std::collections::hash_map::Entry::Vacant(slot) =
+                                workers.entry(pid)
+                            {
+                                slot.insert(Worker::Running);
                                 return;
                             }
                             drop(workers);

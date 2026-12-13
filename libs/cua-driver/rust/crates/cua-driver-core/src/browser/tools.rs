@@ -2365,9 +2365,15 @@ const FOCUS_EMULATION_READY_CHECK: &str = "function() { \
 // is not a shape we know how to select. Selection is the only clearing path
 // that keeps input semantics intact: assigning `value` directly would skip the
 // beforeinput/input events that frameworks bind their state to.
+// Email and number inputs support select(), but their selection offsets are
+// always null. Other input types must still prove that the selection succeeded.
 const SELECT_ALL_IN_ELEMENT: &str = "function() { \
     if (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA') { \
         const value = this.value || ''; \
+        if (this.tagName === 'INPUT' && (this.type === 'email' || this.type === 'number')) { \
+            try { this.select(); } catch (_) { return -1; } \
+            return Array.from(value).length; \
+        } \
         try { this.setSelectionRange(0, value.length); } catch (e) { \
             try { this.select(); } catch (_) { return -1; } \
         } \

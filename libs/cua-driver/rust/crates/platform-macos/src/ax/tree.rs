@@ -123,11 +123,12 @@ struct ControlState {
     url: Option<String>,
 }
 
-/// Roles whose `AXURL` names a navigation target worth surfacing. `AXWebArea`
-/// also carries `AXURL` (the document URL) but is not actionable, so it never
-/// reaches the structured `elements` array.
+/// Roles whose `AXURL` is worth surfacing: a link's navigation target, and a
+/// web area's document URL. A window's AX tree shows only its selected tab, so
+/// the document URL lets a caller holding a tab binding check that the tree it
+/// read is that tab's page.
 fn role_exposes_link_url(role: &str) -> bool {
-    role == "AXLink"
+    role == "AXLink" || role == "AXWebArea"
 }
 
 fn read_control_state_if_actionable<F>(is_actionable: bool, read: F) -> ControlState
@@ -1978,15 +1979,10 @@ mod tests {
     }
 
     #[test]
-    fn link_url_is_read_only_for_links() {
+    fn url_is_read_only_for_links_and_web_areas() {
         assert!(role_exposes_link_url("AXLink"));
-        for role in [
-            "AXWebArea",
-            "AXButton",
-            "AXStaticText",
-            "AXImage",
-            "AXTextField",
-        ] {
+        assert!(role_exposes_link_url("AXWebArea"));
+        for role in ["AXButton", "AXStaticText", "AXImage", "AXTextField"] {
             assert!(!role_exposes_link_url(role), "{role}");
         }
     }

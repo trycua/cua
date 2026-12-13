@@ -6369,7 +6369,12 @@ fn run_type_replace(spec: &BrowserSpec) {
         spec.name
     );
     execute_case(case(&spec.name, "browser_type_replace"), |evidence| {
-        let html = standalone_fixture_html().replace(
+        let base_html = standalone_fixture_html();
+        assert!(
+            base_html.contains("</body>"),
+            "standalone fixture body marker missing"
+        );
+        let html = base_html.replace(
             "</body>",
             r#"<input type="email" id="email-input" data-cua-id="email-input"
                       aria-label="email-input" value="old@example.com" />
@@ -6472,6 +6477,68 @@ fn run_type_replace(spec: &BrowserSpec) {
                         type_text(input_ref, text, Some(true), Some(mode));
                         wait_for_value(&fixture.server, id, text);
                     }
+                }
+            }
+
+            // A half-entered exponent is visible text even though value is
+            // empty. Check Chromium's badInput flag, not just the value oracle.
+            let page_ws = cdp_page_websocket_for_url(fixture.cdp_port, fixture.server.page_url());
+            for mode in ["insert_text", "keystrokes"] {
+                type_text(&number_input_ref, "", Some(true), Some(mode));
+                type_text(&number_input_ref, "1e", None, Some("keystrokes"));
+                let invalid_number = harness_cdp_call_at_url(
+                    &page_ws,
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": "(() => { const n = document.getElementById('number-input'); return {value:n.value,badInput:n.validity.badInput}; })()",
+                        "returnByValue": true,
+                    }),
+                );
+                assert_eq!(
+                    invalid_number["result"]["value"],
+                    serde_json::json!({"value":"","badInput":true})
+                );
+                type_text(&number_input_ref, "5", Some(true), Some(mode));
+                wait_for_value(&fixture.server, "number-input", "5");
+                type_text(&number_input_ref, "", Some(true), Some(mode));
+                type_text(&number_input_ref, "1e", None, Some("keystrokes"));
+                type_text(&number_input_ref, "", Some(true), Some(mode));
+                let cleared_number = harness_cdp_call_at_url(
+                    &page_ws,
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": "document.getElementById('number-input').validity.badInput",
+                        "returnByValue": true,
+                    }),
+                );
+                assert_eq!(
+                    cleared_number["result"]["value"], false,
+                    "hidden numeric buffer was not cleared: {cleared_number}"
+                );
+                type_text(&number_input_ref, "5", None, Some(mode));
+                wait_for_value(&fixture.server, "number-input", "5");
+            }
+
+            // Email sanitizes value while its editor retains whitespace.
+            // Clearing must delete that selection, including whitespace alone.
+            for mode in ["insert_text", "keystrokes"] {
+                for text in [" first@example.com ", "   "] {
+                    type_text(&email_input_ref, text, Some(true), Some(mode));
+                    wait_for_value(&fixture.server, "email-input", text.trim());
+                    type_text(&email_input_ref, "", Some(true), Some(mode));
+                    wait_for_value(&fixture.server, "email-input", "");
+                    let cleared_selection = harness_cdp_call_at_url(
+                        &page_ws,
+                        "Runtime.evaluate",
+                        serde_json::json!({
+                            "expression": "document.getSelection().toString()",
+                            "returnByValue": true,
+                        }),
+                    );
+                    assert_eq!(
+                        cleared_selection["result"]["value"], "",
+                        "email editor retained text: {cleared_selection}"
+                    );
                 }
             }
 

@@ -69,6 +69,10 @@ fn port() -> std::sync::MutexGuard<'static, usize> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+pub(super) fn observed() -> Stamp {
+    state().stamp()
+}
+
 pub(super) fn snapshot() -> Stamp {
     // Keep the native port alive while checking health, including a startup
     // timeout racing the observer thread's cleanup.

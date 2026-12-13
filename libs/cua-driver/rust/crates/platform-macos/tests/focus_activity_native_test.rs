@@ -133,8 +133,17 @@ fn native_restoration_preserves_user_selected_app() {
     );
     activate("B");
     wait_front(b);
+    let b_window = skylight::key_window_of_pid(b).expect("B has a key window");
     assert!(platform_macos::key_focus_guard::revert_now(b, a, &control));
     wait_front(a);
+    // Exercise the same window IDs and posting route while the watch is valid.
+    assert!(skylight::restore_focus_after_without_raise(
+        a,
+        Some(a_window),
+        b,
+        b_window,
+        &control
+    ));
     for delayed in [false, true] {
         std::thread::sleep(Duration::from_millis(1200));
         let watch = UndoWatch::arm();
@@ -153,7 +162,7 @@ fn native_restoration_preserves_user_selected_app() {
         wait_front(b);
         // A pending window lookup or queued pixel action can finish after
         // the switch. Even valid window IDs must not authorize stale input.
-        let b_window = skylight::key_window_of_pid(b).expect("B has a key window");
+        assert_eq!(skylight::key_window_of_pid(b), Some(b_window));
         assert!(!skylight::return_key_to(a, a_window, &watch));
         assert!(!skylight::restore_focus_after_without_raise(
             a,

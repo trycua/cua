@@ -425,7 +425,7 @@ fn watch_self_activation(
     let mut front = front;
     let mut quiet_until = Instant::now();
     while !stop.load(Ordering::SeqCst) {
-        if !undo.is_armed() {
+        if undo.needs_rearm() {
             if !rearm {
                 return;
             }

@@ -150,6 +150,14 @@ impl UndoWatch {
         self.0.armed
     }
 
+    /// Poll only in-memory state while waiting for the browser to activate.
+    /// A restore still needs the native health checks in `decide`.
+    pub(crate) fn needs_rearm(&self) -> bool {
+        self.decide_with(Epoch::now, || {
+            activity::observed().invalidates(self.0.input)
+        }) == Decision::Leave
+    }
+
     /// Recheck the same decision before every order/key-focus restoration.
     /// User activity and monitoring loss permanently disarm all action clones.
     pub fn is_armed(&self) -> bool {

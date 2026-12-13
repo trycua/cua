@@ -164,13 +164,6 @@ impl ExactWindowObservation {
         self.focused_window.map(|window| window.own)
     }
 
-    fn key_target_for(self, window_id: u32) -> u32 {
-        match self.focused_window {
-            Some(focused) if focused.is(window_id) => focused.own,
-            _ => window_id,
-        }
-    }
-
     fn matches_target_or_attached_sheet(self, candidate: Option<u32>, window_id: u32) -> bool {
         let Some(candidate) = candidate else {
             return false;
@@ -369,7 +362,7 @@ fn confirm_already_front(
     if !already_front(initial, pid, window_id) {
         return None;
     }
-    let request_accepted = request(initial.key_target_for(window_id));
+    let request_accepted = request(native_key_target(initial.focused_window, window_id));
     let confirmed = observe();
     already_front(confirmed, pid, window_id).then_some((request_accepted, confirmed))
 }
@@ -396,8 +389,11 @@ fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     }
 }
 
-fn resolve_key_target(pid: i32, window_id: u32) -> u32 {
-    crate::ax::bindings::focused_window_id_of_pid(pid)
+/// The window to make native-key for a request addressed to `window_id`: the
+/// focused sheet when one is modal over it, so the parent never takes key
+/// from its own sheet; otherwise `window_id` itself.
+fn native_key_target(focused: Option<AxWindowId>, window_id: u32) -> u32 {
+    focused
         .filter(|focused| focused.is(window_id))
         .map_or(window_id, |focused| focused.own)
 }
@@ -413,8 +409,8 @@ pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
     let Ok(app) = running_application(pid) else {
         return false;
     };
-    let key_target = resolve_key_target(pid, window_id);
-    crate::input::skylight::set_front_process_persistently(pid, key_target);
+    let key_target = native_key_target(crate::ax::bindings::focused_window_id_of_pid(pid), window_id);
+    crate::input::skylight::set_front_process_persistently(pid, window_id);
     crate::input::skylight::make_exact_window_key(pid, key_target);
     unsafe {
         app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
@@ -634,9 +630,10 @@ impl BringToFrontTool {
             // native-key. Pair both with public Cocoa activation and re-assert
             // only the exact AX window below; the three independent
             // postconditions remain authoritative over every request receipt.
-            let key_target = resolve_key_target(pid, window_id);
+            let key_target =
+                native_key_target(crate::ax::bindings::focused_window_id_of_pid(pid), window_id);
             let skylight_process_accepted =
-                crate::input::skylight::set_front_process_persistently(pid, key_target);
+                crate::input::skylight::set_front_process_persistently(pid, window_id);
             let skylight_exact_accepted =
                 crate::input::skylight::make_exact_window_key(pid, key_target);
             let cocoa_accepted = unsafe {

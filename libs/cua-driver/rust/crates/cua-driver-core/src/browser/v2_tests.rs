@@ -66,8 +66,9 @@ pub(super) struct FixtureState {
     fail_enter_char: bool,
     /// The single-line field probe errors instead of answering.
     single_line_probe_fails: bool,
-    /// What the post-typing readback returns (`null`: no readable value).
-    typed_text_present: Value,
+    /// What each typing readback returns, before typing and then after
+    /// (`null`, also once these run out: no readable value).
+    typed_text_reads: std::collections::VecDeque<Value>,
     /// A synthetic `this.click()` opens a confirm() dialog: the mock emits
     /// `Page.javascriptDialogOpening` and never answers the call.
     click_opens_dialog: bool,
@@ -200,7 +201,7 @@ impl Default for FixtureState {
             completed_key_pairs: 0,
             fail_enter_char: false,
             single_line_probe_fails: false,
-            typed_text_present: Value::Null,
+            typed_text_reads: Default::default(),
             click_opens_dialog: false,
             dialog_vanished: false,
             trusted_click_opens_dialog: None,
@@ -1053,9 +1054,10 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             "Runtime.callFunctionOn"
                 if call.params["functionDeclaration"]
                     .as_str()
-                    .is_some_and(|declaration| declaration.contains("value.includes(text)")) =>
+                    .is_some_and(|declaration| declaration.contains(TYPED_TEXT_READ)) =>
             {
-                MockReply::ok(json!({ "result": { "value": st.typed_text_present.clone() } }))
+                let value = st.typed_text_reads.pop_front().unwrap_or(Value::Null);
+                MockReply::ok(json!({ "result": { "value": value } }))
             }
             "Runtime.callFunctionOn"
                 if call.params["functionDeclaration"]
@@ -5327,26 +5329,37 @@ async fn typing_into_composed_shadow_input_uses_the_tab_session() {
     assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
 }
 
+/// Marks the typing readback among `Runtime.callFunctionOn` calls.
+const TYPED_TEXT_READ: &str = "plain(content).includes(plain(text))";
+
 #[tokio::test]
 async fn typing_reads_the_field_back_to_set_its_effect() {
-    for (present, effect) in [
-        (json!(true), "confirmed"),
-        (json!(false), "suspected_noop"),
-        (Value::Null, "unverifiable"),
-    ] {
+    // The text, the reads before and after typing, the effect, and how many
+    // reads ran.
+    let cases = [
+        ("hi", vec![json!(false), json!(true)], "confirmed", 2),
+        ("hi", vec![json!(false), json!(false)], "suspected_noop", 2),
+        ("hi", vec![json!(false), Value::Null], "unverifiable", 2),
+        // A field that already held the text proves nothing afterwards.
+        ("hi", vec![json!(true)], "unverifiable", 1),
+        ("hi", vec![Value::Null], "unverifiable", 1),
+        // After Enter the page may be submitting, so nothing is read.
+        ("hi\n", vec![json!(false), json!(true)], "unverifiable", 0),
+    ];
+    for (text, reads, effect, read_count) in cases {
         let f = fixture().await;
         let (target, tab) = bind(&f).await;
         let snap = snapshot(&f, &target, &tab).await;
         let input = ref_of(&snap, "main", "Shadow Input");
-        f.state.lock().unwrap().typed_text_present = present.clone();
+        f.state.lock().unwrap().typed_text_reads = reads.clone().into();
 
         let result = BrowserTypeTool::new(f.engine.clone())
             .invoke(json!({
                 "target_id": target, "tab_id": tab, "ref": input,
-                "text": "hi", "session": SESSION
+                "text": text, "session": SESSION
             }))
             .await;
-        assert_eq!(structured(&result)["status"], "ok");
+        assert_eq!(structured(&result)["status"], "ok", "{text:?}");
         let public = result
             .action_record
             .as_ref()
@@ -5354,17 +5367,22 @@ async fn typing_reads_the_field_back_to_set_its_effect() {
             .public_result()
             .expect("public typing result");
         let public = serde_json::to_value(public).expect("serialize public result");
-        assert_eq!(public["effect"], effect, "readback {present}: {public}");
+        assert_eq!(
+            public["effect"], effect,
+            "{text:?} reads {reads:?}: {public}"
+        );
         let readbacks = recorded_calls(&f, "Runtime.callFunctionOn")
             .into_iter()
             .filter(|(_, params)| {
                 params["functionDeclaration"]
                     .as_str()
-                    .is_some_and(|d| d.contains("value.includes(text)"))
+                    .is_some_and(|d| d.contains(TYPED_TEXT_READ))
             })
             .collect::<Vec<_>>();
-        assert_eq!(readbacks.len(), 1);
-        assert_eq!(readbacks[0].1["arguments"][0]["value"], "hi");
+        assert_eq!(readbacks.len(), read_count, "{text:?} reads {reads:?}");
+        assert!(readbacks
+            .iter()
+            .all(|(_, params)| params["arguments"][0]["value"] == "hi"));
     }
 }
 

@@ -143,17 +143,23 @@ fn bundle_root_of_executable(path: &str) -> Option<&str> {
     Some(&path[..at + ".app".len()])
 }
 
-/// Whether `pid` runs from an app bundle that carries
-/// `Electron Framework.framework`.
-pub fn bundles_electron(pid: i32) -> bool {
-    path_of_pid(pid).is_some_and(|path| executable_bundles_electron(&path))
+/// Frameworks that put a Chromium web view inside an app bundle. New
+/// Microsoft Teams ships WebView2 instead of Electron (#9352).
+const CHROMIUM_RUNTIME_FRAMEWORKS: [&str; 2] =
+    ["Electron Framework.framework", "MSWebView2.framework"];
+
+/// Whether `pid` runs from an app bundle that carries Electron or
+/// Microsoft's WebView2.
+pub fn bundles_chromium_runtime(pid: i32) -> bool {
+    path_of_pid(pid).is_some_and(|path| executable_bundles_chromium_runtime(&path))
 }
 
-fn executable_bundles_electron(path: &str) -> bool {
+fn executable_bundles_chromium_runtime(path: &str) -> bool {
     bundle_root_of_executable(path).is_some_and(|root| {
-        std::path::Path::new(root)
-            .join("Contents/Frameworks/Electron Framework.framework")
-            .exists()
+        let frameworks = std::path::Path::new(root).join("Contents/Frameworks");
+        CHROMIUM_RUNTIME_FRAMEWORKS
+            .iter()
+            .any(|framework| frameworks.join(framework).exists())
     })
 }
 
@@ -1448,8 +1454,9 @@ mod tests {
         assert_eq!(super::get_app_name_for_pid(pid), Some(expected));
     }
     use super::{
-        all_pids, bundle_root_of_executable, bundles_electron, executable_bundles_electron,
-        finder_folder_handoff, merge_app_lists, path_of_pid, running_apps_from_processes, AppInfo,
+        all_pids, bundle_root_of_executable, bundles_chromium_runtime,
+        executable_bundles_chromium_runtime, finder_folder_handoff, merge_app_lists, path_of_pid,
+        running_apps_from_processes, AppInfo,
     };
     use std::collections::HashSet;
 
@@ -1505,17 +1512,24 @@ mod tests {
     }
 
     #[test]
-    fn electron_is_recognised_by_the_framework_in_its_bundle() {
-        assert!(!bundles_electron(std::process::id() as i32));
-        let root = std::env::temp_dir().join(format!("cua-electron-shape-{}", std::process::id()));
-        let exe = root.join("Fake.app/Contents/MacOS/Fake");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        assert!(!executable_bundles_electron(exe.to_str().unwrap()));
-        std::fs::create_dir_all(
-            root.join("Fake.app/Contents/Frameworks/Electron Framework.framework"),
-        )
-        .unwrap();
-        assert!(executable_bundles_electron(exe.to_str().unwrap()));
+    fn chromium_runtimes_are_recognised_by_the_framework_in_their_bundle() {
+        assert!(!bundles_chromium_runtime(std::process::id() as i32));
+        let root =
+            std::env::temp_dir().join(format!("cua-chromium-runtime-shape-{}", std::process::id()));
+        for (i, framework) in ["Electron Framework.framework", "MSWebView2.framework"]
+            .into_iter()
+            .enumerate()
+        {
+            let app = root.join(format!("Fake{i}.app"));
+            let exe = app.join("Contents/MacOS/Fake");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            assert!(!executable_bundles_chromium_runtime(exe.to_str().unwrap()));
+            std::fs::create_dir_all(app.join("Contents/Frameworks").join(framework)).unwrap();
+            assert!(
+                executable_bundles_chromium_runtime(exe.to_str().unwrap()),
+                "{framework}"
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

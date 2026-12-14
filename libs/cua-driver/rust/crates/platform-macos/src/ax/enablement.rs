@@ -92,13 +92,13 @@ enum Attempt {
     },
 }
 
-/// Chromium or Electron: a Chromium-family name or bundle id, or an app bundle
-/// that carries `Electron Framework.framework`.
+/// Chromium, Electron or WebView2: a Chromium-family name or bundle id, or an
+/// app bundle that carries Electron or WebView2.
 fn is_chromium_family(pid: i32) -> bool {
     crate::browser::platform::is_chromium(
         &crate::apps::get_app_name_for_pid(pid).unwrap_or_default(),
         &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
-    ) || crate::apps::bundles_electron(pid)
+    ) || crate::apps::bundles_chromium_runtime(pid)
 }
 
 /// Kernel start time of a process: `(pbi_start_tvsec, pbi_start_tvusec)`.

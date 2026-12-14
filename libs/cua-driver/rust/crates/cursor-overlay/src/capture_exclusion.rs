@@ -217,12 +217,14 @@ impl OverlayPresence {
     }
 
     /// The render loop composed a frame. `paints` says whether it may hold
-    /// visible overlay pixels.
-    pub fn note_frame(&self, paints: bool) {
+    /// visible overlay pixels. `drained_at` is when the loop started draining
+    /// the command queue for this frame: a command noted after it may have
+    /// missed the drain, so it stays pending until a later frame.
+    pub fn note_frame(&self, paints: bool, drained_at: Instant) {
         let now = Instant::now();
         if let Ok(mut state) = self.state.lock() {
             state.frame_paints = paints;
-            state.last_frame = Some(now);
+            state.last_frame = Some(drained_at);
             if paints {
                 state.last_paint = Some(now);
             }
@@ -242,7 +244,7 @@ fn may_show_pixels_at(state: OverlayPresenceState, clear_grace: Duration, now: I
     // A command queued after the last composed frame may have re-revealed a
     // cursor; that frame has not reached the screen yet.
     match (state.last_command, state.last_frame) {
-        (Some(command), Some(frame)) if command > frame => return true,
+        (Some(command), Some(frame)) if command >= frame => return true,
         (Some(_), None) => return true,
         _ => {}
     }
@@ -577,9 +579,10 @@ mod tests {
         assert_eq!(report.status, AgentOverlayCaptureStatus::Excluded);
         assert!(report.is_clean());
 
-        // The render loop composes a cleared frame; a command older than that
-        // frame is no longer pending, so NotPresent is now honest.
-        presence.note_frame(false);
+        // The render loop drains the queue and composes a cleared frame; a
+        // command noted before that drain is no longer pending, so NotPresent
+        // is now honest.
+        presence.note_frame(false, Instant::now());
         let (_, report) = capture_excluding_overlays(&PresenceExcluder(&presence), |hidden| {
             assert!(hidden.is_none());
             Ok::<_, String>(((), ResidualCheck::Clean))
@@ -606,11 +609,27 @@ mod tests {
         assert!(!presence.may_show_pixels());
         presence.note_command();
         assert!(presence.may_show_pixels());
-        presence.note_frame(false);
+        presence.note_frame(false, Instant::now());
         assert!(!presence.may_show_pixels());
         presence.note_command();
         assert!(presence.may_show_pixels());
-        presence.note_frame(true);
+        presence.note_frame(true, Instant::now());
         assert!(presence.may_show_pixels());
+    }
+
+    #[test]
+    fn command_queued_after_the_drain_stays_pending_past_that_frame() {
+        let presence = OverlayPresence::new(Duration::ZERO);
+        // The render loop starts draining, a tool queues a command it misses,
+        // and only then does the loop compose the frame it drained for.
+        let drained_at = Instant::now();
+        presence.note_command();
+        presence.note_frame(false, drained_at);
+        assert!(
+            presence.may_show_pixels(),
+            "a command the drain missed is not shown by that frame"
+        );
+        presence.note_frame(false, Instant::now());
+        assert!(!presence.may_show_pixels());
     }
 }

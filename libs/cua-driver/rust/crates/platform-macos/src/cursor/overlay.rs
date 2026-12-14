@@ -1217,6 +1217,9 @@ fn render_loop(
         // `pinned_wid` follows the most-recently-updated cursor: a single
         // NSWindow can occupy only one z-band, so the last-active cursor's
         // target wins. `arrived` collects the keys whose path just ended.
+        // Every command noted before `drained_at` is already queued, so the
+        // drain below applies it and the frame it feeds covers it.
+        let drained_at = Instant::now();
         let (
             mut pinned_wid,
             mut raise_unpinned,
@@ -1325,7 +1328,7 @@ fn render_loop(
                 let Some(map) = guard.as_ref() else {
                     break;
                 };
-                OVERLAY_PRESENCE.note_frame(map.cursors.values().any(cursor_may_paint));
+                OVERLAY_PRESENCE.note_frame(map.cursors.values().any(cursor_may_paint), drained_at);
                 surfaces
                     .iter()
                     .map(|surface| (surface.layer_ptr, paint_tile_for(map, surface.geometry)))

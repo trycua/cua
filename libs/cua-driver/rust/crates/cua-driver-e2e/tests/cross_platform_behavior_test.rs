@@ -2162,7 +2162,7 @@ fn run_browser_tool_roundtrip(fixture: &mut Fixture) -> Observation {
     );
     assert_eq!(
         typed.action_effect(),
-        Some("unverifiable"),
+        Some("confirmed"),
         "browser type failed: {}",
         typed.raw
     );

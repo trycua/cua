@@ -1629,15 +1629,24 @@ impl ServiceManager for WindowsTask {
         .output();
         let (installed, text) = match out {
             Ok(o) if o.status.success() && self.task_is_ours() != Some(false) => {
-                (true, String::from_utf8_lossy(&o.stdout).to_string())
+                (true, console_text(&o.stdout))
             }
             _ => (false, String::new()),
         };
+        // `schtasks` prints the task's status in the display language
+        // (Japanese Windows does not print "Running"), so the status column
+        // cannot tell whether it runs. The task runs this home's own driver
+        // (`<host>/bin`): it runs when that driver does.
+        let pids = if installed {
+            windows_procs::pids_of(&self.home_driver())
+        } else {
+            vec![]
+        };
         ServiceState {
             installed,
-            running: text.contains("Running"),
+            running: !pids.is_empty(),
             kind: "windows-task".into(),
-            detail: text.trim().to_string(),
+            detail: format!("{}; pids {pids:?}", text.trim()),
         }
     }
     fn port_free(&self, addr: std::net::SocketAddr, transport: crate::ports::Transport) -> bool {

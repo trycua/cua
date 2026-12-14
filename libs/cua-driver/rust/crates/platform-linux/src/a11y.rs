@@ -25,6 +25,11 @@
 //! Other desktops retain the Chromium signal for compatibility, and a caller
 //! can choose either policy explicitly with `CUA_DRIVER_RS_A11Y_ADVERTISE_MODE`.
 //!
+//! The desktop comes from `XDG_CURRENT_DESKTOP` and its fallbacks. An MCP host
+//! that starts the driver with a reduced environment (Codex does) drops all of
+//! them, so without a name the session bus is asked which desktop shell owns
+//! its well-known name before any policy is chosen.
+//!
 //! Everything here is best-effort. A session without an accessibility bus (some
 //! headless or minimal setups) just yields an error we log and ignore; enabling
 //! accessibility must never be able to fail daemon startup.
@@ -61,24 +66,22 @@ enum AdvertiseMode {
 pub fn ensure_chromium_accessibility_enabled() {
     static ADVERTISED: Once = Once::new();
     ADVERTISED.call_once(|| {
-        let mode = advertise_mode_from(
-            std::env::var_os("CUA_DRIVER_RS_DISABLE_A11Y_ADVERTISE").is_some(),
-            std::env::var("CUA_DRIVER_RS_A11Y_ADVERTISE_MODE")
-                .ok()
-                .as_deref(),
-            std::env::var("XDG_CURRENT_DESKTOP")
-                .or_else(|_| std::env::var("XDG_SESSION_DESKTOP"))
-                .or_else(|_| std::env::var("DESKTOP_SESSION"))
-                .ok()
-                .as_deref(),
-        );
-        if mode == AdvertiseMode::None {
+        let disabled = std::env::var_os("CUA_DRIVER_RS_DISABLE_A11Y_ADVERTISE").is_some();
+        let configured = std::env::var("CUA_DRIVER_RS_A11Y_ADVERTISE_MODE").ok();
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+            .or_else(|_| std::env::var("XDG_SESSION_DESKTOP"))
+            .or_else(|_| std::env::var("DESKTOP_SESSION"))
+            .ok()
+            .filter(|desktop| !desktop.trim().is_empty());
+        // An explicit opt-out never needs the session bus. With no desktop
+        // name the default is never `None`, so this tests only the opt-outs.
+        if advertise_mode_from(disabled, configured.as_deref(), None) == AdvertiseMode::None {
             tracing::debug!(
                 "accessibility advertisement disabled; leaving session status untouched"
             );
             return;
         }
-        if let Err(error) = advertise_accessibility_to_session(mode) {
+        if let Err(error) = advertise_accessibility_to_session(disabled, configured, desktop) {
             tracing::debug!(
                 "skipped advertising accessibility to the session \
                  (Chromium/Electron trees may stay empty): {error:#}"
@@ -87,7 +90,11 @@ pub fn ensure_chromium_accessibility_enabled() {
     });
 }
 
-fn advertise_accessibility_to_session(mode: AdvertiseMode) -> anyhow::Result<()> {
+fn advertise_accessibility_to_session(
+    disabled: bool,
+    configured: Option<String>,
+    desktop: Option<String>,
+) -> anyhow::Result<()> {
     // The daemon's tokio runtime is already driving this thread when the tool
     // registry is built, and `block_on` panics if called from within a runtime.
     // Run the one-shot bus work on a dedicated OS thread that owns a small
@@ -98,15 +105,31 @@ fn advertise_accessibility_to_session(mode: AdvertiseMode) -> anyhow::Result<()>
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(advertise_accessibility(mode))
+            runtime.block_on(advertise_accessibility(disabled, configured, desktop))
         })
         .context("spawning the accessibility-advertise thread")?
         .join()
         .map_err(|_| anyhow!("accessibility-advertise thread panicked"))?
 }
 
-async fn advertise_accessibility(mode: AdvertiseMode) -> anyhow::Result<()> {
+async fn advertise_accessibility(
+    disabled: bool,
+    configured: Option<String>,
+    desktop: Option<String>,
+) -> anyhow::Result<()> {
     let session_bus = zbus::Connection::session().await?;
+    let desktop = match desktop {
+        Some(desktop) => Some(desktop),
+        None => desktop_from_session_bus(&session_bus).await,
+    };
+    let mode = advertise_mode_from(disabled, configured.as_deref(), desktop.as_deref());
+    if mode == AdvertiseMode::None {
+        tracing::debug!(
+            desktop = desktop.as_deref().unwrap_or("unknown"),
+            "accessibility advertisement disabled; leaving session status untouched"
+        );
+        return Ok(());
+    }
     let status = zbus::Proxy::new(
         &session_bus,
         ACCESSIBILITY_BUS_SERVICE,
@@ -181,6 +204,38 @@ fn desktop_default_mode(desktop: Option<&str>) -> AdvertiseMode {
     }
 }
 
+/// Session-bus names whose owner identifies the desktop shell, checked in
+/// order, paired with the desktop name [`desktop_default_mode`] understands.
+/// Cinnamon comes first so a session owning several takes its stricter policy.
+const DESKTOP_BUS_NAMES: [(&str, &str); 3] = [
+    ("org.Cinnamon", "X-Cinnamon"),
+    ("org.gnome.Shell", "GNOME"),
+    ("com.system76.CosmicSettingsDaemon", "COSMIC"),
+];
+
+/// Name the desktop from the shell that owns a well-known name on the
+/// session bus, for a daemon whose environment carries no desktop name.
+async fn desktop_from_session_bus(session_bus: &zbus::Connection) -> Option<String> {
+    let dbus = zbus::fdo::DBusProxy::new(session_bus).await.ok()?;
+    let mut owned = Vec::new();
+    for (name, _) in DESKTOP_BUS_NAMES {
+        let Ok(bus_name) = zbus::names::BusName::try_from(name) else {
+            continue;
+        };
+        if dbus.name_has_owner(bus_name).await.unwrap_or(false) {
+            owned.push(name);
+        }
+    }
+    desktop_from_owned_names(&owned).map(str::to_owned)
+}
+
+fn desktop_from_owned_names(owned: &[&str]) -> Option<&'static str> {
+    DESKTOP_BUS_NAMES
+        .iter()
+        .find(|(name, _)| owned.contains(name))
+        .map(|(_, desktop)| *desktop)
+}
+
 /// Read a boolean status property, treating an unreadable property as unset so
 /// the caller falls through to writing it.
 async fn is_flag_set(status: &zbus::Proxy<'_>, property: &str) -> bool {
@@ -189,7 +244,34 @@ async fn is_flag_set(status: &zbus::Proxy<'_>, property: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{advertise_mode_from, AdvertiseMode};
+    use super::{advertise_mode_from, desktop_from_owned_names, AdvertiseMode};
+
+    #[test]
+    fn gnome_without_desktop_env_does_not_claim_a_screen_reader() {
+        // Codex starts MCP servers without XDG_CURRENT_DESKTOP (#7600); the
+        // GNOME Shell bus name must still select the GNOME policy.
+        let desktop = desktop_from_owned_names(&["org.gnome.Shell"]);
+        assert_eq!(desktop, Some("GNOME"));
+        assert_eq!(
+            advertise_mode_from(false, None, desktop),
+            AdvertiseMode::IsEnabledOnly
+        );
+    }
+
+    #[test]
+    fn cinnamon_and_cosmic_bus_names_select_their_policies() {
+        let cinnamon = desktop_from_owned_names(&["org.gnome.Shell", "org.Cinnamon"]);
+        assert_eq!(
+            advertise_mode_from(false, None, cinnamon),
+            AdvertiseMode::None
+        );
+        let cosmic = desktop_from_owned_names(&["com.system76.CosmicSettingsDaemon"]);
+        assert_eq!(
+            advertise_mode_from(false, None, cosmic),
+            AdvertiseMode::IsEnabledOnly
+        );
+        assert_eq!(desktop_from_owned_names(&["org.kde.KWin"]), None);
+    }
 
     #[test]
     fn gnome_default_does_not_claim_a_screen_reader() {

@@ -230,11 +230,12 @@ impl Tool for LaunchAppTool {
             || creates_new_instance;
 
         // Move the launch closure inputs into spawn_blocking. The
-        // blocking task returns (pid, app_info, windows). Suppression
+        // blocking task returns (pid, app_info, windows, whether the app
+        // inherited the host environment). Suppression
         // upgrade happens AFTER the blocking call returns (back on the
         // async runtime), then we sleep holding the targeted lease.
         let launch_result = tokio::task::spawn_blocking(move || {
-            let pid = if let Some(ref bid) = bundle_id {
+            let outcome = if let Some(ref bid) = bundle_id {
                 if urls.is_empty()
                     && additional_arguments.is_empty()
                     && env.is_empty()
@@ -268,6 +269,7 @@ impl Tool for LaunchAppTool {
                     )?
                 }
             };
+            let pid = outcome.pid;
 
             // Retry loop: LaunchServices returns before WindowServer has
             // registered the new windows. Poll up to 5x100ms.
@@ -278,7 +280,7 @@ impl Tool for LaunchAppTool {
                 apps.into_iter().find(|a| a.pid == pid)
             };
 
-            Ok::<_, anyhow::Error>((pid, app_info, windows))
+            Ok::<_, anyhow::Error>((pid, app_info, windows, outcome.inherits_host_environment))
         })
         .await;
 
@@ -295,7 +297,7 @@ impl Tool for LaunchAppTool {
         // Surfaced in the structured response so callers can observe
         // whether focus-steal prevention actually held.
         let mut self_activation_suppressed: Option<bool> = None;
-        if let Ok(Ok((pid, _, _))) = &launch_result {
+        if let Ok(Ok((pid, _, _, _))) = &launch_result {
             if let Some(prior) = prior_frontmost {
                 if *pid != prior {
                     let targeted_lease =
@@ -466,57 +468,81 @@ impl Tool for LaunchAppTool {
         }
 
         match launch_result {
-            Ok(Ok((pid, app_info, windows))) => {
-                let (app_name, bid) = response_identity(
-                    app_info.as_ref(),
+            Ok(Ok((pid, app_info, windows, inherits_host_environment))) => {
+                build_launch_success_result(
+                    pid,
+                    app_info,
+                    windows,
                     response_bundle_id.as_deref(),
                     response_requested_name.as_deref(),
-                );
-
-                let mut summary =
-                    format!("Launched {app_name} (pid {pid}) in background.{port_summary}");
-
-                if !windows.is_empty() {
-                    summary.push_str("\n\nWindows:");
-                    for w in &windows {
-                        let title = if w.title.is_empty() {
-                            "(no title)".to_owned()
-                        } else {
-                            format!("\"{}\"", w.title)
-                        };
-                        summary.push_str(&format!("\n- {title} [window_id: {}]", w.window_id));
-                    }
-                    summary.push_str(&format!(
-                        "\n→ Call get_window_state(pid: {pid}, window_id) to inspect."
-                    ));
-                }
-
-                let windows_json: Vec<Value> = windows
-                    .iter()
-                    .map(super::list_windows::window_record_json)
-                    .collect();
-
-                let mut structured = serde_json::json!({
-                    "pid": pid,
-                    "bundle_id": bid,
-                    "name": app_name,
-                    "windows": windows_json,
-                    "launch_state": launch_state(true, true, !windows.is_empty()),
-                });
-                // Only emit `self_activation_suppressed` when the
-                // belt-and-braces demotion check actually ran. `None`
-                // means the launch didn't enter the focus-steal path
-                // (no prior frontmost, or pid == prior) — surfacing
-                // a stale `false` would be misleading.
-                if let Some(suppressed) = self_activation_suppressed {
-                    structured["self_activation_suppressed"] = serde_json::Value::Bool(suppressed);
-                }
-                ToolResult::text(summary).with_structured(structured)
+                    &port_summary,
+                    self_activation_suppressed,
+                    inherits_host_environment,
+                )
             }
             Ok(Err(e)) => structured_launch_failure(&e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_launch_success_result(
+    pid: i32,
+    app_info: Option<crate::apps::AppInfo>,
+    windows: Vec<crate::windows::WindowInfo>,
+    requested_bundle_id: Option<&str>,
+    requested_name: Option<&str>,
+    port_summary: &str,
+    self_activation_suppressed: Option<bool>,
+    inherits_host_environment: bool,
+) -> ToolResult {
+    let (app_name, bid) = response_identity(app_info.as_ref(), requested_bundle_id, requested_name);
+
+    let mut summary = format!("Launched {app_name} (pid {pid}) in background.{port_summary}");
+
+    if inherits_host_environment {
+        summary.push_str(
+            "\nNote: launched in-process because the host executable is not cua-driver; the app also inherits the host process's environment variables.",
+        );
+    }
+
+    if !windows.is_empty() {
+        summary.push_str("\n\nWindows:");
+        for w in &windows {
+            let title = if w.title.is_empty() {
+                "(no title)".to_owned()
+            } else {
+                format!("\"{}\"", w.title)
+            };
+            summary.push_str(&format!("\n- {title} [window_id: {}]", w.window_id));
+        }
+        summary.push_str(&format!(
+            "\n→ Call get_window_state(pid: {pid}, window_id) to inspect."
+        ));
+    }
+
+    let windows_json: Vec<Value> = windows
+        .iter()
+        .map(super::list_windows::window_record_json)
+        .collect();
+
+    let mut structured = serde_json::json!({
+        "pid": pid,
+        "bundle_id": bid,
+        "name": app_name,
+        "windows": windows_json,
+        "launch_state": launch_state(true, true, !windows.is_empty()),
+    });
+    // Only emit `self_activation_suppressed` when the belt-and-braces
+    // demotion check actually ran.
+    if let Some(suppressed) = self_activation_suppressed {
+        structured["self_activation_suppressed"] = serde_json::Value::Bool(suppressed);
+    }
+    if inherits_host_environment {
+        structured["inherits_host_environment"] = serde_json::Value::Bool(true);
+    }
+    ToolResult::text(summary).with_structured(structured)
 }
 
 fn is_cua_driver_bundle_id(bundle_id: &str) -> bool {
@@ -999,5 +1025,42 @@ mod tests {
             result.structured_content.unwrap()["error"],
             "PROTECTED_HOST_ENTRYPOINT"
         );
+    }
+
+    #[test]
+    fn in_process_launch_reports_inherited_host_environment() {
+        let in_proc = super::build_launch_success_result(
+            4321,
+            None,
+            vec![],
+            Some("com.example.App"),
+            None,
+            "",
+            None,
+            true,
+        );
+        let text = serde_json::to_string(&in_proc).unwrap();
+        assert!(text.contains("inherits the host process's environment"));
+        assert_eq!(
+            in_proc.structured_content.as_ref().unwrap()["inherits_host_environment"],
+            true
+        );
+
+        let helper = super::build_launch_success_result(
+            4322,
+            None,
+            vec![],
+            Some("com.example.App"),
+            None,
+            "",
+            None,
+            false,
+        );
+        assert!(helper
+            .structured_content
+            .as_ref()
+            .unwrap()
+            .get("inherits_host_environment")
+            .is_none());
     }
 }

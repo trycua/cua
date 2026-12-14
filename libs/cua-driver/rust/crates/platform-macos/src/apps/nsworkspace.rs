@@ -21,11 +21,14 @@
 //!     plus caller overrides (see `launch_env`)
 //!
 //! LaunchServices merges the configured environment over the environment
-//! of the process that makes the call; it cannot remove a variable. So the
-//! public entry points never make the call from the driver: they hand the
-//! request to a short-lived helper process whose own environment is exactly
-//! the launch environment (see `launch_helper`), and only the helper calls
-//! [`open_in_this_process`].
+//! of the process that makes the call; it cannot remove a variable. Inside the
+//! standalone `cua-driver` binary, public entry points hand the request to a
+//! short-lived helper process whose own environment is exactly the launch
+//! environment (see `launch_helper`), and the helper calls
+//! [`open_in_this_process`]. In embedded SDK hosts (`python3`, `node`, or Rust
+//! callers) where `current_exe()` is not `cua-driver`, `launch_helper` runs
+//! [`open_in_this_process`] directly and reports that the launched app also
+//! inherits the host process's environment.
 //!   * `appleEvent = oapp|rapp(<bundleId>)` — synthetic `aevt/oapp` or
 //!     `aevt/rapp` AppleEvent so LaunchServices reliably triggers window
 //!     creation on cold launch and reopens a running app's hidden window.
@@ -49,7 +52,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_foundation::{NSAppleEventDescriptor, NSArray, NSDictionary, NSError, NSString, NSURL};
 
-use super::launch_helper::LaunchRequest;
+use super::launch_helper::{LaunchOutcome, LaunchRequest};
 
 /// FourCharCode helper — packs a 4-byte ASCII tag into a `u32` the same way
 /// Apple's CoreServices headers do (`kCoreEventClass = 'aevt'` etc).
@@ -176,18 +179,23 @@ impl LaunchRequest {
 ///   * a filesystem path to an `.app` bundle (`/Applications/Foo.app`),
 ///   * a URL string with a scheme (`file:///...`, `http://...`).
 ///
-/// Returns the pid of the launched (or reopened) app. The LaunchServices
-/// call is made by the launch helper, so the app gets exactly the launch
-/// environment and none of the driver's own variables.
-pub fn open_application(app_url: &str, cfg: &OpenConfig) -> Result<i32, LaunchError> {
+/// Returns the pid of the launched (or reopened) app. In `cua-driver` the
+/// LaunchServices call is made by the launch helper, so the app gets exactly
+/// the launch environment and none of the driver's own variables; in an
+/// embedded host the outcome says the app also inherited the host's.
+pub(crate) fn open_application(
+    app_url: &str,
+    cfg: &OpenConfig,
+) -> Result<LaunchOutcome, LaunchError> {
     super::launch_helper::launch(&LaunchRequest::new(app_url, &[], cfg))
 }
 
 /// Make the LaunchServices call for `request` from this process.
 ///
 /// LaunchServices gives the app this process's environment merged with the
-/// request's, so only the launch helper, whose environment is the request's
-/// environment, may call this.
+/// request's. The `cua-driver` launch helper starts with only
+/// `request.environment`; an embedded SDK host, which has no helper, calls
+/// this directly.
 pub(crate) fn open_in_this_process(request: &LaunchRequest) -> Result<i32, LaunchError> {
     let cfg = OpenConfig {
         arguments: request.arguments.clone(),
@@ -267,13 +275,12 @@ fn unhide_without_activating(running: &NSRunningApplication) {
 ///                         configuration: cfg) { app, err in … }
 /// ```
 ///
-/// Returns the pid of the app. Like [`open_application`], the call is made
-/// by the launch helper.
-pub fn open_urls_with_application(
+/// Returns the pid of the app. The call is made like [`open_application`]'s.
+pub(crate) fn open_urls_with_application(
     urls: &[String],
     app_url: &str,
     cfg: &OpenConfig,
-) -> Result<i32, LaunchError> {
+) -> Result<LaunchOutcome, LaunchError> {
     super::launch_helper::launch(&LaunchRequest::new(app_url, urls, cfg))
 }
 

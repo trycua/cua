@@ -2351,18 +2351,23 @@ const EDITABLE_AND_FOCUSED_CHECK: &str = "function() { \
 /// the element inside it that took focus, contain the text? Null when its
 /// content is not the raw typed text: an input type whose value is sanitized
 /// (email trims, number drops a partial entry) or an element with no value.
+/// A contenteditable's innerText collapses runs of spaces and turns some into
+/// non-breaking spaces, so whitespace runs compare as one space there.
 /// Only the boolean leaves the page, never the content (it may be a password).
 const TYPED_TEXT_PRESENT_CHECK: &str = r#"function(text) {
   const root = this.getRootNode && this.getRootNode();
   const active = root && root.activeElement;
   const el = active && (active === this || (this.contains && this.contains(active))) ? active : this;
   let content = null;
+  let plain = (s) => s;
   if (el.tagName === 'TEXTAREA') content = el.value;
   else if (el.tagName === 'INPUT') {
     if (['text', 'search', 'tel', 'password'].includes(el.type)) content = el.value;
-  } else if (el.isContentEditable) content = el.innerText;
+  } else if (el.isContentEditable) {
+    content = el.innerText;
+    plain = (s) => s.replace(/[\s\u00a0]+/g, ' ');
+  }
   if (typeof content !== 'string') return null;
-  const plain = (s) => s.replace(/\u00a0/g, ' ');
   return plain(content).includes(plain(text));
 }"#;
 

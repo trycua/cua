@@ -6382,6 +6382,8 @@ fn run_type_replace(spec: &BrowserSpec) {
                       aria-label="date-input" value="2026-12-13" />
                 <input type="range" id="range-input" data-cua-id="range-input"
                       aria-label="range-input" value="42" />
+                <div id="rich-editor" data-cua-id="rich-editor"
+                      aria-label="rich-editor" contenteditable="true"></div>
                 </body>"#,
         );
         let mut fixture = launch_browser_with_html(spec, &scenario, html);
@@ -6395,6 +6397,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             let email_input_ref = ref_by_label(&snapshot, "id=email-input");
             let range_input_ref = ref_by_label(&snapshot, "id=range-input");
             let date_input_ref = ref_by_label(&snapshot, "id=date-input");
+            let rich_editor_ref = ref_by_label(&snapshot, "id=rich-editor");
 
             let txt_input_ref = input_ref.clone();
             let mut type_text =
@@ -6413,10 +6416,11 @@ fn run_type_replace(spec: &BrowserSpec) {
                         args["mode"] = serde_json::json!(mode);
                     }
                     let response = fixture.driver.call("browser_type", args);
-                    // Only a plain text field reads back its typed text: email
-                    // and number values are sanitized, and an empty text has
-                    // nothing to read back.
-                    let effect = if input_ref == txt_input_ref && !text.is_empty() {
+                    // Only a plain text field or a contenteditable reads back
+                    // its typed text: email and number values are sanitized,
+                    // and an empty text has nothing to read back.
+                    let reads_back = input_ref == txt_input_ref || input_ref == rich_editor_ref;
+                    let effect = if reads_back && !text.is_empty() {
                         "confirmed"
                     } else {
                         "unverifiable"
@@ -6545,6 +6549,10 @@ fn run_type_replace(spec: &BrowserSpec) {
                     );
                 }
             }
+
+            // A contenteditable's innerText collapses the run of spaces and
+            // keeps the trailing one as a non-breaking space; it still confirms.
+            type_text(&rich_editor_ref, "a  b ", None, None);
 
             // A date input reaches selection but cannot expose a verified
             // text selection. A slider is rejected by the earlier editability

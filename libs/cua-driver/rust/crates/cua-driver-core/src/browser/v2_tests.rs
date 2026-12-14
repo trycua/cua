@@ -5330,7 +5330,7 @@ async fn typing_into_composed_shadow_input_uses_the_tab_session() {
 }
 
 /// Marks the typing readback among `Runtime.callFunctionOn` calls.
-const TYPED_TEXT_READ: &str = "plain(content).includes(plain(text))";
+const TYPED_TEXT_READ: &str = "return plain(content).includes(plain(text));";
 
 #[tokio::test]
 async fn typing_reads_the_field_back_to_set_its_effect() {

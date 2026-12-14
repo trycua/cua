@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.27](https://github.com/trycua/cua/compare/cua-sdk-v0.31.26...cua-sdk-v0.31.27) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cua:** keep a stopped Space's network, and start a Space whose network was removed ([#9622](https://github.com/trycua/cua/issues/9622)) ([2f82b8f](https://github.com/trycua/cua/commit/2f82b8f2ff58fed019c5afc3db9de4006f0f5797)), closes [#9621](https://github.com/trycua/cua/issues/9621)
+
 ## [0.31.26](https://github.com/trycua/cua/compare/cua-sdk-v0.31.25...cua-sdk-v0.31.26) (2026-12-13)
 
 

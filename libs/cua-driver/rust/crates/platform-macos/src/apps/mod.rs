@@ -397,22 +397,30 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
 ///     without needing a separate `list_running_apps` lookup, so we
 ///     can't race a same-bundle-id helper that happens to be running.
 pub fn launch_app(bundle_id: &str) -> anyhow::Result<i32> {
+    launch_app_with_outcome(bundle_id).map(|outcome| outcome.pid)
+}
+
+pub(crate) fn launch_app_with_outcome(
+    bundle_id: &str,
+) -> anyhow::Result<nsworkspace::LaunchOutcome> {
     // Pass the bundle id straight through — `nsworkspace::resolve_application_url`
     // calls `URLForApplicationWithBundleIdentifier` and uses the resulting
     // NSURL verbatim. Going via a `path` string and back loses the
     // alias/cryptex metadata Safari (and other Cryptex-installed apps)
     // need to relaunch from `/System/Cryptexes/App/...`.
     let cfg = background_launch_config(Some(bundle_id.to_owned()));
-    nsworkspace::open_application(bundle_id, &cfg)
+    nsworkspace::open_application_with_outcome(bundle_id, &cfg)
         .with_context(|| format!("Failed to launch {bundle_id}"))
 }
 
 /// Launch the app a name resolved to via NSWorkspace. Background-only.
-/// Returns the pid on success.
-pub(crate) fn launch_located(located: AppLocator) -> anyhow::Result<i32> {
+/// Returns the launch outcome on success.
+pub(crate) fn launch_located_with_outcome(
+    located: AppLocator,
+) -> anyhow::Result<nsworkspace::LaunchOutcome> {
     let (app_ref, bid) = located.app_ref_and_bundle_id();
     let cfg = background_launch_config(bid);
-    nsworkspace::open_application(&app_ref, &cfg)
+    nsworkspace::open_application_with_outcome(&app_ref, &cfg)
         .with_context(|| format!("Failed to launch '{app_ref}'"))
 }
 
@@ -436,73 +444,94 @@ pub fn launch_with_urls_by_bundle(
     env: &std::collections::HashMap<String, String>,
     creates_new_instance: bool,
 ) -> anyhow::Result<i32> {
-    if additional_args.is_empty()
-        && env.is_empty()
-        && !creates_new_instance
-        && finder_folder_handoff(bundle_id, urls)
-    {
-        return open_finder_folders(urls);
-    }
-
-    // Pass the bundle id directly — see `launch_app` rationale above
-    // (Cryptex-installed apps).
-    //
-    // Only attach the `oapp` AppleEvent on the no-URL path. With URLs
-    // present, the URL-handoff path delivers its own `aevt/odoc` to
-    // the target and attaching `oapp` on top causes
-    // openURLs:withApplicationAtURL: to bail with "application not
-    // found" for Cryptex-installed apps (Safari). Verified empirically.
-    let cfg = nsworkspace::OpenConfig {
-        arguments: additional_args.to_vec(),
-        environment: env.clone(),
+    launch_with_urls_by_bundle_with_outcome(
+        bundle_id,
+        urls,
+        additional_args,
+        env,
         creates_new_instance,
-        apple_event_bundle_id: if urls.is_empty() {
-            Some(bundle_id.to_owned())
-        } else {
-            None
-        },
-    };
-    let launched = if urls.is_empty() {
-        nsworkspace::open_application(bundle_id, &cfg)
-    } else {
-        nsworkspace::open_urls_with_application(urls, bundle_id, &cfg)
-    };
-    launched.with_context(|| format!("Failed to launch {bundle_id}"))
+    )
+    .map(|outcome| outcome.pid)
+}
+
+pub(crate) fn launch_with_urls_by_bundle_with_outcome(
+    bundle_id: &str,
+    urls: &[String],
+    additional_args: &[String],
+    env: &std::collections::HashMap<String, String>,
+    creates_new_instance: bool,
+) -> anyhow::Result<nsworkspace::LaunchOutcome> {
+    launch_target_with_urls_with_outcome(
+        bundle_id,
+        Some(bundle_id.to_owned()),
+        format!("Failed to launch {bundle_id}"),
+        urls,
+        additional_args,
+        env,
+        creates_new_instance,
+    )
 }
 
 /// Launch the app a name resolved to, with URL handoff. Same contract as
 /// `launch_with_urls_by_bundle`.
-pub(crate) fn launch_with_urls_located(
+pub(crate) fn launch_with_urls_located_with_outcome(
     located: AppLocator,
     urls: &[String],
     additional_args: &[String],
     env: &std::collections::HashMap<String, String>,
     creates_new_instance: bool,
-) -> anyhow::Result<i32> {
+) -> anyhow::Result<nsworkspace::LaunchOutcome> {
     let (app_ref, bid) = located.app_ref_and_bundle_id();
+    let err_ctx = format!("Failed to launch '{app_ref}'");
+    launch_target_with_urls_with_outcome(
+        &app_ref,
+        bid,
+        err_ctx,
+        urls,
+        additional_args,
+        env,
+        creates_new_instance,
+    )
+}
+
+fn launch_target_with_urls_with_outcome(
+    app_ref: &str,
+    bundle_id: Option<String>,
+    err_ctx: String,
+    urls: &[String],
+    additional_args: &[String],
+    env: &std::collections::HashMap<String, String>,
+    creates_new_instance: bool,
+) -> anyhow::Result<nsworkspace::LaunchOutcome> {
     if additional_args.is_empty()
         && env.is_empty()
         && !creates_new_instance
-        && bid
+        && bundle_id
             .as_deref()
-            .is_some_and(|bundle_id| finder_folder_handoff(bundle_id, urls))
+            .is_some_and(|bid| finder_folder_handoff(bid, urls))
     {
-        return open_finder_folders(urls);
+        return open_finder_folders(urls).map(|pid| nsworkspace::LaunchOutcome {
+            pid,
+            environment_isolation: launch_helper::EnvironmentIsolation::IsolatedByHelper,
+        });
     }
-    // See `launch_with_urls_by_bundle` — skip `oapp` AppleEvent on
-    // the URL-handoff path.
+
+    // Pass the bundle id / resolved locator directly — see `launch_app`
+    // rationale above (Cryptex-installed apps). Only attach `oapp` on the
+    // no-URL path; with URLs present, `openURLs:withApplicationAtURL:` bails
+    // for Cryptex-installed apps if `oapp` is also attached.
     let cfg = nsworkspace::OpenConfig {
         arguments: additional_args.to_vec(),
         environment: env.clone(),
         creates_new_instance,
-        apple_event_bundle_id: if urls.is_empty() { bid } else { None },
+        apple_event_bundle_id: if urls.is_empty() { bundle_id } else { None },
     };
     let launched = if urls.is_empty() {
-        nsworkspace::open_application(&app_ref, &cfg)
+        nsworkspace::open_application_with_outcome(app_ref, &cfg)
     } else {
-        nsworkspace::open_urls_with_application(urls, &app_ref, &cfg)
+        nsworkspace::open_urls_with_application_with_outcome(urls, app_ref, &cfg)
     };
-    launched.with_context(|| format!("Failed to launch '{app_ref}'"))
+    launched.with_context(|| err_ctx)
 }
 
 pub(crate) fn finder_folder_handoff(bundle_id: &str, urls: &[String]) -> bool {

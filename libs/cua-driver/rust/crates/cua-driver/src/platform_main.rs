@@ -54,6 +54,7 @@ impl PlatformMainHooks for Platform {
         if let Some(code) = platform_macos::apps::launch_helper::run_launch_helper_if_requested() {
             return Some(code);
         }
+        platform_macos::apps::launch_helper::mark_current_exe_is_launch_helper();
         if let Some(code) = platform_macos::permissions::gate::run_permission_probe_if_requested() {
             return Some(code);
         }

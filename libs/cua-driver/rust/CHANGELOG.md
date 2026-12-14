@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.76.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.0...cua-driver-rs-v0.76.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cua-driver:** launch_app starts apps from an SDK host that is not the cua-driver executable ([#9623](https://github.com/trycua/cua/issues/9623)) ([305f977](https://github.com/trycua/cua/commit/305f97741bd91ecf21deb7b3a9986710bf42c5f4)), closes [#9614](https://github.com/trycua/cua/issues/9614)
+* **cua-driver:** set IsEnabled on Linux even when the status has no ScreenReaderEnabled property ([#9624](https://github.com/trycua/cua/issues/9624)) ([bac0d71](https://github.com/trycua/cua/commit/bac0d71efae44f92a06211c9e1b9dc19f9d7df6c)), closes [#9617](https://github.com/trycua/cua/issues/9617)
+* **cua-driver:** the KWin harness passes keep-groups only to Podman ([#9626](https://github.com/trycua/cua/issues/9626)) ([7f0bde4](https://github.com/trycua/cua/commit/7f0bde49b3bcacd9a46021dce5c9975e2c443f84)), closes [#9555](https://github.com/trycua/cua/issues/9555)
+
 ## [0.76.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.4...cua-driver-rs-v0.76.0) (2026-12-14)
 
 

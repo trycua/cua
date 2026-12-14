@@ -63,6 +63,19 @@ const K_AE_REOPEN_APPLICATION: u32 = fourcc(b"rapp"); // kAEReopenApplication
 const K_AUTO_GENERATE_RETURN_ID: i16 = -1; // kAutoGenerateReturnID
 const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LaunchVisibility {
+    #[default]
+    Ordinary,
+    AgentDisplay,
+}
+
+impl LaunchVisibility {
+    fn should_unhide(self, event: ApplicationEvent) -> bool {
+        self == Self::Ordinary && event == ApplicationEvent::Reopen
+    }
+}
+
 /// Caller-friendly launch options. Mirrors the subset of
 /// `NSWorkspaceOpenConfiguration` properties Swift `AppLauncher` sets.
 ///
@@ -82,6 +95,7 @@ pub struct OpenConfig {
     pub environment: std::collections::HashMap<String, String>,
     /// Force a fresh application instance even if one is already running.
     pub creates_new_instance: bool,
+    pub visibility: LaunchVisibility,
     /// Attach a synthetic `aevt/oapp` or `aevt/rapp` AppleEvent addressed to
     /// this bundle id. The event is selected from the target's running state
     /// by `open_application`.
@@ -151,6 +165,7 @@ impl LaunchRequest {
             arguments: cfg.arguments.clone(),
             environment,
             creates_new_instance: cfg.creates_new_instance,
+            visibility: cfg.visibility,
             apple_event_bundle_id: cfg.apple_event_bundle_id.clone(),
         }
     }
@@ -180,7 +195,7 @@ impl LaunchRequest {
 /// call is made by the launch helper, so the app gets exactly the launch
 /// environment and none of the driver's own variables.
 pub fn open_application(app_url: &str, cfg: &OpenConfig) -> Result<i32, LaunchError> {
-    super::launch_helper::launch(&LaunchRequest::new(app_url, &[], cfg))
+    launch_with_visibility(app_url, &[], cfg).map(|app| app.pid)
 }
 
 /// Make the LaunchServices call for `request` from this process.
@@ -188,40 +203,63 @@ pub fn open_application(app_url: &str, cfg: &OpenConfig) -> Result<i32, LaunchEr
 /// LaunchServices gives the app this process's environment merged with the
 /// request's, so only the launch helper, whose environment is the request's
 /// environment, may call this.
-pub(crate) fn open_in_this_process(request: &LaunchRequest) -> Result<i32, LaunchError> {
-    let cfg = OpenConfig {
+pub(crate) fn open_in_this_process(
+    request: &LaunchRequest,
+) -> Result<super::launch_helper::LaunchedApp, LaunchError> {
+    let mut cfg = OpenConfig {
         arguments: request.arguments.clone(),
         environment: Default::default(),
         creates_new_instance: request.creates_new_instance,
+        visibility: request.visibility,
         apple_event_bundle_id: request.apple_event_bundle_id.clone(),
     };
+    // Make one decision in the helper for both NSWorkspace and placement.
+    // The application may have started since the daemon took its snapshot.
+    let mut reconciliation = Reconciliation::new(&cfg);
+    let hidden_launch = reconciliation.hidden_launch(cfg.visibility);
     let running = if request.urls.is_empty() {
-        open_application_in_this_process(&request.app, &cfg, &request.environment)?
+        open_application_in_this_process(
+            &request.app,
+            &cfg,
+            &request.environment,
+            &reconciliation,
+            hidden_launch,
+        )?
     } else {
+        // URL handoff supplies its own AppleEvent.
+        cfg.apple_event_bundle_id = None;
+        reconciliation.require_url_callback();
         open_urls_with_application_in_this_process(
             &request.urls,
             &request.app,
             &cfg,
             &request.environment,
+            &reconciliation,
+            hidden_launch,
         )?
     };
-    Ok(unsafe { running.processIdentifier() })
+    let pid = unsafe { running.processIdentifier() };
+    Ok(super::launch_helper::LaunchedApp {
+        pid,
+        // Some single-instance apps hand off even when asked for a new instance.
+        hidden_launch: hidden_launch && !reconciliation.pids_before_request.contains(&pid),
+    })
 }
 
 fn open_application_in_this_process(
     app_url: &str,
     cfg: &OpenConfig,
     environment: &BTreeMap<String, String>,
+    reconciliation: &Reconciliation,
+    hidden_launch: bool,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
-    let reconciliation = Reconciliation::new(cfg);
     let event = application_event(
         reconciliation.target_already_running(),
         cfg.creates_new_instance,
     );
-    let reopening = event == ApplicationEvent::Reopen;
-    let config = build_configuration(cfg, event, environment);
+    let config = build_configuration(cfg, event, environment, hidden_launch);
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
     // NSWorkspace may invoke its completion on another thread; retain atomic
@@ -239,7 +277,7 @@ fn open_application_in_this_process(
     }
 
     let running = wait_for_completion(rx, reconciliation)?;
-    if reopening {
+    if cfg.visibility.should_unhide(event) {
         unhide_without_activating(&running);
     }
     Ok(running)
@@ -274,6 +312,14 @@ pub fn open_urls_with_application(
     app_url: &str,
     cfg: &OpenConfig,
 ) -> Result<i32, LaunchError> {
+    launch_with_visibility(app_url, urls, cfg).map(|app| app.pid)
+}
+
+pub(super) fn launch_with_visibility(
+    app_url: &str,
+    urls: &[String],
+    cfg: &OpenConfig,
+) -> Result<super::launch_helper::LaunchedApp, LaunchError> {
     super::launch_helper::launch(&LaunchRequest::new(app_url, urls, cfg))
 }
 
@@ -282,11 +328,12 @@ fn open_urls_with_application_in_this_process(
     app_url: &str,
     cfg: &OpenConfig,
     environment: &BTreeMap<String, String>,
+    reconciliation: &Reconciliation,
+    hidden_launch: bool,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
-    let config = build_configuration(cfg, ApplicationEvent::Open, environment);
-    let reconciliation = Reconciliation::new(cfg);
+    let config = build_configuration(cfg, ApplicationEvent::Open, environment, hidden_launch);
 
     let ns_urls: Vec<Retained<NSURL>> = urls
         .iter()
@@ -328,10 +375,14 @@ fn build_configuration(
     cfg: &OpenConfig,
     application_event: ApplicationEvent,
     environment: &BTreeMap<String, String>,
+    hidden_launch: bool,
 ) -> Retained<NSWorkspaceOpenConfiguration> {
     let config = unsafe { NSWorkspaceOpenConfiguration::configuration() };
     unsafe {
         config.setActivates(false);
+        if hidden_launch {
+            config.setHides(true);
+        }
         config.setAddsToRecentItems(false);
         config.setCreatesNewApplicationInstance(cfg.creates_new_instance);
 
@@ -448,9 +499,22 @@ impl Reconciliation {
         }
     }
 
+    /// A bundle match does not identify which instance received a document.
+    /// Retain the PID snapshot for visibility checks, but never use it to
+    /// supersede the URL callback, even if LaunchServices is slow.
+    fn require_url_callback(&mut self) {
+        self.bundle_id = None;
+    }
+
     fn running_application(&self) -> Option<Retained<NSRunningApplication>> {
         let bundle_id = self.bundle_id.as_deref()?;
         running_application_for_bundle(bundle_id, &self.pids_before_request, self.require_new_pid)
+    }
+
+    fn hidden_launch(&self, visibility: LaunchVisibility) -> bool {
+        visibility == LaunchVisibility::AgentDisplay
+            && (self.require_new_pid
+                || (self.bundle_id.is_some() && !self.target_already_running()))
     }
 
     fn target_already_running(&self) -> bool {
@@ -540,7 +604,7 @@ fn make_completion_block(
 /// while retaining the callback as the preferred source of Cocoa errors.
 fn wait_for_completion(
     rx: std::sync::mpsc::Receiver<CompletionResult>,
-    reconciliation: Reconciliation,
+    reconciliation: &Reconciliation,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
     wait_for_launch_signal(rx, COMPLETION_TIMEOUT, COMPLETION_POLL_INTERVAL, || {
         reconciliation.running_application()
@@ -601,6 +665,51 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn only_an_ordinary_reopen_explicitly_unhides_existing_windows() {
+        use super::LaunchVisibility::*;
+        assert!(Ordinary.should_unhide(ApplicationEvent::Reopen));
+        assert!(!AgentDisplay.should_unhide(ApplicationEvent::Reopen));
+        assert!(!Ordinary.should_unhide(ApplicationEvent::Open));
+    }
+
+    #[test]
+    fn helper_reopen_prevents_hidden_launch_even_if_daemon_saw_no_app() {
+        use super::LaunchVisibility::AgentDisplay;
+        let mut state = super::Reconciliation {
+            bundle_id: Some("com.example.probe".into()),
+            pids_before_request: HashSet::new(),
+            require_new_pid: false,
+        };
+        assert!(state.hidden_launch(AgentDisplay));
+        state.pids_before_request.insert(42);
+        assert!(!state.hidden_launch(AgentDisplay));
+    }
+
+    #[test]
+    fn url_handoff_waits_for_the_receiving_instance() {
+        let mut state = super::Reconciliation {
+            bundle_id: Some("com.example.probe".into()),
+            pids_before_request: HashSet::from([101, 202]),
+            require_new_pid: false,
+        };
+        state.require_url_callback();
+        assert!(state.bundle_id.is_none());
+        let (tx, rx) = mpsc::sync_channel(1);
+        let received = wait_for_launch_signal(
+            rx,
+            Duration::from_millis(100),
+            Duration::from_millis(1),
+            || {
+                // The callback arrives after the first empty receive.
+                tx.send(Ok(101)).unwrap();
+                state.bundle_id.as_ref().map(|_| 202)
+            },
+        );
+        assert_eq!(received.unwrap(), 101);
+        assert!(state.pids_before_request.contains(&101));
+    }
 
     #[test]
     fn missing_callback_reconciles_registered_process() {

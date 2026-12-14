@@ -5,6 +5,26 @@ Background computer-use driver for any agents. Speaks MCP over stdio; drives nat
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
 stdio profile, legacy compatibility, bundled skill resources, and HTTP limits.
 
+## Launch on an agent display on macOS
+
+In the same daemon session, call `agent_display({"action":"create"})`, then
+pass the returned ID to `launch_app`, for example
+`launch_app({"bundle_id":"com.apple.TextEdit","display_id":123})`.
+This requires Accessibility access. Only online displays created by that
+daemon qualify. Omit `display_id` for ordinary launch behavior.
+
+The driver requests a hidden cold launch, moves new windows of the returned
+process and checks their bounds before showing the app. It leaves existing
+windows in place. macOS and apps can show a window before placement,
+especially when reopening an app or using Stage Manager. Windows created
+after launch are outside this operation. This is unsuitable for content
+that must never appear on the user's screen.
+
+On success, `windows` contains the new windows and their final bounds.
+If no new window appears or placement fails, `WINDOW_PLACEMENT_FAILED`
+includes the PID. The process may be running and hidden. Inspect it before
+retrying. Remove the display with `agent_display` when finished.
+
 ## Optional visual perception (frozen: no new work)
 
 The default MIT-licensed Driver works without model artifacts. An explicitly

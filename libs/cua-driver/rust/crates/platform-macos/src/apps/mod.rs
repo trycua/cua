@@ -456,6 +456,7 @@ pub fn launch_with_urls_by_bundle(
         arguments: additional_args.to_vec(),
         environment: env.clone(),
         creates_new_instance,
+        visibility: nsworkspace::LaunchVisibility::Ordinary,
         apple_event_bundle_id: if urls.is_empty() {
             Some(bundle_id.to_owned())
         } else {
@@ -478,7 +479,8 @@ pub(crate) fn launch_with_urls_located(
     additional_args: &[String],
     env: &std::collections::HashMap<String, String>,
     creates_new_instance: bool,
-) -> anyhow::Result<i32> {
+    visibility: nsworkspace::LaunchVisibility,
+) -> anyhow::Result<launch_helper::LaunchedApp> {
     let (app_ref, bid) = located.app_ref_and_bundle_id();
     if additional_args.is_empty()
         && env.is_empty()
@@ -487,21 +489,27 @@ pub(crate) fn launch_with_urls_located(
             .as_deref()
             .is_some_and(|bundle_id| finder_folder_handoff(bundle_id, urls))
     {
-        return open_finder_folders(urls);
+        return open_finder_folders(urls).map(|pid| launch_helper::LaunchedApp {
+            pid,
+            hidden_launch: false,
+        });
     }
-    // See `launch_with_urls_by_bundle` — skip `oapp` AppleEvent on
-    // the URL-handoff path.
+    // Targeted URL launches need the bundle identity to detect a reopen.
+    // The helper clears the AppleEvent before handing off URLs.
     let cfg = nsworkspace::OpenConfig {
         arguments: additional_args.to_vec(),
         environment: env.clone(),
         creates_new_instance,
-        apple_event_bundle_id: if urls.is_empty() { bid } else { None },
+        visibility,
+        apple_event_bundle_id: if urls.is_empty()
+            || visibility == nsworkspace::LaunchVisibility::AgentDisplay
+        {
+            bid
+        } else {
+            None
+        },
     };
-    let launched = if urls.is_empty() {
-        nsworkspace::open_application(&app_ref, &cfg)
-    } else {
-        nsworkspace::open_urls_with_application(urls, &app_ref, &cfg)
-    };
+    let launched = nsworkspace::launch_with_visibility(&app_ref, urls, &cfg);
     launched.with_context(|| format!("Failed to launch '{app_ref}'"))
 }
 

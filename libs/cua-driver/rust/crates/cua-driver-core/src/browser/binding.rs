@@ -13,10 +13,12 @@
 //!    within `tolerance` device pixels.
 //! 3. Exactly one bounds match → **Exact** binding.
 //! 4. Multiple distinct CDP windows can share maximized bounds. One unique
-//!    active-tab title match disambiguates them; duplicate or absent title
-//!    matches remain ambiguous. A complete native-window snapshot can
-//!    additionally resolve them when every one-to-one window assignment
-//!    maps the requested native window to the same CDP window.
+//!    active-tab title match disambiguates them. When several tabs match an
+//!    elided native title ("head…tail"), the one tab whose title it elides
+//!    wins; duplicate or absent title matches remain ambiguous. A complete
+//!    native-window snapshot can additionally resolve them when every
+//!    one-to-one window assignment maps the requested native window to the
+//!    same CDP window.
 //! 5. No bounds match → a unique title match degrades to **Heuristic**
 //!    (read-only); otherwise **None**.
 
@@ -101,6 +103,10 @@ fn title_matches(native_title: &str, candidate_title: &str) -> bool {
 /// containment, so a few characters on either side are not enough.
 const MIN_ELIDED_PART_CHARS: usize = 8;
 
+/// Whether this tab is the one an elided native title shows. An elided
+/// title ("head…tail") comes only from a title too long to show whole, so a
+/// tab that merely appears inside it ("Hacker News") cannot be the selected
+/// one. Titles without an ellipsis never match here.
 fn elided_title_matches(native_title: &str, candidate_title: &str) -> bool {
     let mut parts = native_title.split('\u{2026}');
     let (Some(head), Some(tail), None) = (parts.next(), parts.next(), parts.next()) else {
@@ -111,14 +117,6 @@ fn elided_title_matches(native_title: &str, candidate_title: &str) -> bool {
         && candidate_title.len() > head.len() + tail.len()
         && candidate_title.starts_with(head)
         && candidate_title.ends_with(tail)
-}
-
-/// Whether this tab is the one an elided native title shows. An elided
-/// title ("head…tail") comes only from a title too long to show whole, so a
-/// tab that merely appears inside it ("Hacker News") cannot be the selected
-/// one. Titles without an ellipsis keep plain unique-or-refuse matching.
-fn title_explains(native_title: &str, candidate_title: &str) -> bool {
-    elided_title_matches(native_title, candidate_title)
 }
 
 /// One title match among several: the only one that the elided native title
@@ -133,7 +131,7 @@ fn unique_title_hit<'a, T>(
         _ => {
             let mut full = hits
                 .iter()
-                .filter(|hit| title_explains(native_title, title(hit)));
+                .filter(|hit| elided_title_matches(native_title, title(hit)));
             match (full.next(), full.next()) {
                 (Some(hit), None) => Some(*hit),
                 _ => None,
@@ -194,8 +192,8 @@ fn window_representatives(
             Some(existing)
                 if (!title_matches(native_title, &existing.title)
                     && title_matches(native_title, &candidate.title))
-                    || (!title_explains(native_title, &existing.title)
-                        && title_explains(native_title, &candidate.title)) =>
+                    || (!elided_title_matches(native_title, &existing.title)
+                        && elided_title_matches(native_title, &candidate.title)) =>
             {
                 *existing = candidate.clone();
             }
@@ -626,10 +624,10 @@ mod tests {
         ));
         // Part of the title still matches by containment, but does not account for all of it.
         assert!(title_matches(ELIDED, "Hacker News"));
-        assert!(!title_explains(ELIDED, "Hacker News"));
-        assert!(title_explains(ELIDED, LONG));
+        assert!(!elided_title_matches(ELIDED, "Hacker News"));
+        assert!(elided_title_matches(ELIDED, LONG));
         // Without an ellipsis nothing is preferred: plain matching is unchanged.
-        assert!(!title_explains("Mail Inbox - Chrome", "Mail Inbox"));
+        assert!(!elided_title_matches("Mail Inbox - Chrome", "Mail Inbox"));
         // Too little kept on one side is not evidence.
         assert!(!title_matches(
             "Linux\u{2026}ty Linux Release | Hacker News",

@@ -4111,6 +4111,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn share_edges_go_into_the_policy_with_owner_only_token_files() {
         use std::os::unix::fs::PermissionsExt as _;

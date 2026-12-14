@@ -277,6 +277,30 @@ pub fn send_virtual_pointer_hover(
     result
 }
 
+/// Move the real pointer to (`x`, `y`) with an XTest fake motion sent over the X protocol (x11rb), not through libXtst,
+/// so the binary loads on a minimal image that has no `libXtst.so.6` (#9554). Waits for the server to apply it.
+fn warp_real_pointer(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    x: i32,
+    y: i32,
+) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    admitted(|| {
+        conn.xtest_fake_input(
+            MOTION_NOTIFY_EVENT,
+            0,
+            0,
+            root,
+            x.clamp(i16::MIN.into(), i16::MAX.into()) as i16,
+            y.clamp(i16::MIN.into(), i16::MAX.into()) as i16,
+            0,
+        )
+    })?
+    .check()?;
+    Ok(())
+}
+
 /// Foreground hover: warp the user's REAL pointer (XTEST) to the point, then
 /// dwell and observe. This moves the pointer the user is using; it is the
 /// explicit `delivery_mode:"foreground"` escalation, never a fallback.
@@ -296,12 +320,10 @@ pub fn send_real_pointer_hover(hover: &VirtualPointerHover) -> Result<HoverObser
             hover.x + if hover.x > 3 { -3 } else { 3 },
             hover.y + if hover.y > 3 { -3 } else { 3 },
         );
+        let (conn, screen_num) = connect_x11_for_input()?;
+        let root = conn.setup().roots[screen_num].root;
         for (px, py) in [(nx, ny), (hover.x, hover.y)] {
-            let rc = unsafe { x11::xtest::XTestFakeMotionEvent(display, -1, px, py, 0) };
-            unsafe { x11::xlib::XSync(display, 0) };
-            if rc == 0 {
-                bail!("XTestFakeMotionEvent failed");
-            }
+            warp_real_pointer(&conn, root, px, py)?;
             sleep(Duration::from_millis(50));
         }
         let (effect, popups, dwelled_ms) = dwell_and_observe(
@@ -374,5 +396,26 @@ mod tests {
     fn hover_pair_has_its_own_key() {
         assert_ne!(hover_key("default"), "default");
         assert!(hover_key("default").starts_with("default"));
+    }
+}
+
+#[cfg(test)]
+mod xtest_warp_tests {
+    use super::*;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    /// Needs an X server (run it under `xvfb-run`); moves that server's pointer.
+    #[test]
+    #[ignore = "needs an X server; moves its pointer"]
+    fn a_real_pointer_warp_over_the_x_protocol_moves_the_pointer() {
+        let (conn, screen_num) =
+            x11rb::rust_connection::RustConnection::connect(None).expect("an X server on DISPLAY");
+        let root = conn.setup().roots[screen_num].root;
+        for (x, y) in [(120, 80), (300, 200), (10, 10)] {
+            warp_real_pointer(&conn, root, x, y).expect("warp");
+            let at = conn.query_pointer(root).unwrap().reply().unwrap();
+            assert_eq!((at.root_x as i32, at.root_y as i32), (x, y));
+        }
     }
 }

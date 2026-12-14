@@ -2236,7 +2236,7 @@ fn run_roundtrip(spec: &BrowserSpec) {
                     "session": session,
                 }),
             );
-            assert_eq!(typed.action_effect(), Some("unverifiable"), "{}", typed.raw);
+            assert_eq!(typed.action_effect(), Some("confirmed"), "{}", typed.raw);
             wait_for_value(&fixture.server, "txt-input", "standalone-browser");
 
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
@@ -2429,7 +2429,7 @@ fn run_semantic_state(spec: &BrowserSpec) {
                     "session": session,
                 }),
             );
-            assert_eq!(typed.action_effect(), Some("unverifiable"), "{}", typed.raw);
+            assert_eq!(typed.action_effect(), Some("confirmed"), "{}", typed.raw);
             wait_for_value(&fixture.server, "txt-input", "semantic-browser");
 
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
@@ -2461,7 +2461,7 @@ fn run_background_type(spec: &BrowserSpec) {
                     "session": session,
                 }),
             );
-            assert_eq!(typed.action_effect(), Some("unverifiable"), "{}", typed.raw);
+            assert_eq!(typed.action_effect(), Some("confirmed"), "{}", typed.raw);
             wait_for_value(&fixture.server, "txt-input", "standalone-browser");
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         })
@@ -4377,7 +4377,7 @@ fn run_frame_roundtrip(spec: &BrowserSpec) {
                         "session": session,
                     }),
                 );
-                assert_eq!(typed.action_effect(), Some("unverifiable"), "{}", typed.raw);
+                assert_eq!(typed.action_effect(), Some("confirmed"), "{}", typed.raw);
             }
             wait_for_text(
                 &fixture.server,
@@ -4722,7 +4722,7 @@ fn run_multi_tab(spec: &BrowserSpec) {
                     "session": session,
                 }),
             );
-            assert_eq!(typed.action_effect(), Some("unverifiable"), "{}", typed.raw);
+            assert_eq!(typed.action_effect(), Some("confirmed"), "{}", typed.raw);
 
             let snapshot = fixture.driver.call(
                 "get_browser_state",
@@ -4746,7 +4746,7 @@ fn run_multi_tab(spec: &BrowserSpec) {
                     "session": session,
                 }),
             );
-            assert_eq!(keyed.action_effect(), Some("unverifiable"), "{}", keyed.raw);
+            assert_eq!(keyed.action_effect(), Some("confirmed"), "{}", keyed.raw);
 
             wait_for_text(
                 &second_server,
@@ -6396,6 +6396,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             let range_input_ref = ref_by_label(&snapshot, "id=range-input");
             let date_input_ref = ref_by_label(&snapshot, "id=date-input");
 
+            let txt_input_ref = input_ref.clone();
             let mut type_text =
                 |input_ref: &str, text: &str, replace: Option<bool>, mode: Option<&str>| {
                     let mut args = serde_json::json!({
@@ -6412,12 +6413,15 @@ fn run_type_replace(spec: &BrowserSpec) {
                         args["mode"] = serde_json::json!(mode);
                     }
                     let response = fixture.driver.call("browser_type", args);
-                    assert_eq!(
-                        response.action_effect(),
-                        Some("unverifiable"),
-                        "{}",
-                        response.raw
-                    );
+                    // Only a plain text field reads back its typed text: email
+                    // and number values are sanitized, and an empty text has
+                    // nothing to read back.
+                    let effect = if input_ref == txt_input_ref && !text.is_empty() {
+                        "confirmed"
+                    } else {
+                        "unverifiable"
+                    };
+                    assert_eq!(response.action_effect(), Some(effect), "{}", response.raw);
                     response
                 };
 
@@ -6435,7 +6439,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             wait_for_value(&fixture.server, "txt-input", "third🙂");
             assert_eq!(
                 replaced.action_effect(),
-                Some("unverifiable"),
+                Some("confirmed"),
                 "{}",
                 replaced.raw
             );
@@ -6446,7 +6450,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             wait_for_value(&fixture.server, "txt-input", "fourth");
             assert_eq!(
                 replaced_unicode.action_effect(),
-                Some("unverifiable"),
+                Some("confirmed"),
                 "{}",
                 replaced_unicode.raw
             );

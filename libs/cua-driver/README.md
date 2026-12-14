@@ -276,6 +276,13 @@ cross-platform ClawHub skill at `@cua/driver`; the bundle includes the
 macOS, Windows, and Linux documents. Direct installs through `cua-driver skills
 install` still keep only the host OS document unless `--all-platforms` is used.
 
+The canonical `SKILL.md` follows the Agent Skills specification, so its
+`metadata` holds only string values. OpenClaw reads its manifest from a
+`metadata.openclaw` mapping, so the workflow publishes a copy staged by
+`.github/scripts/package_openclaw_skill.py`, which adds that mapping (the
+`cua-driver` binary requirement, environment variables and homepage) and
+changes nothing else.
+
 ClawHub releases have their own explicit license boundary. The repository stays
 under MIT, while every skill copy published through ClawHub is distributed
 under MIT-0. Before a release, retain an internal record that Cua AI has the

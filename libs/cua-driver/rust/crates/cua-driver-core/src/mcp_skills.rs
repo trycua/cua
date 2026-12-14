@@ -314,11 +314,10 @@ mod tests {
         let yaml = source.split("---").nth(1).unwrap();
         let expected: Value = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(pack().entry["frontmatter"], expected);
-        assert!(expected["metadata"]["version"].is_string());
-        assert_eq!(
-            expected["metadata"]["openclaw"]["envVars"][0]["required"],
-            false
-        );
+        // Agent Skills metadata maps strings to strings.
+        let metadata = expected["metadata"].as_object().unwrap();
+        assert!(metadata["version"].is_string());
+        assert!(metadata.values().all(Value::is_string));
         let extended = "---\nname: cua-driver\ndescription: |\n  A multiline\n  description.\nversion: '1.2.3'\nfuture: {enabled: true, count: 7, values: [null, 1.5, text]}\n---\nbody";
         let parsed = parse_frontmatter(extended).unwrap();
         assert_eq!(parsed["description"], "A multiline\ndescription.\n");

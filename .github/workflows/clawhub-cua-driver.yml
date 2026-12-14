@@ -7,6 +7,7 @@ on:
       - "libs/cua-driver/rust/Cargo.toml"
       - "libs/cua-driver/rust/Skills/cua-driver/**"
       - "libs/cua-driver/rust/crates/cua-driver/src/skills.rs"
+      - ".github/scripts/package_openclaw_skill.py"
   workflow_dispatch:
     inputs:
       version:
@@ -70,7 +71,10 @@ jobs:
           print(match.group(1))
           PY
           )"
-          npx --yes "clawhub@${CLAWHUB_CLI_VERSION}" skill publish "${SKILL_PATH}" \
+          python3 .github/scripts/package_openclaw_skill.py \
+            --source "${SKILL_PATH}" \
+            --destination "${RUNNER_TEMP}/openclaw-skill/cua-driver"
+          npx --yes "clawhub@${CLAWHUB_CLI_VERSION}" skill publish "${RUNNER_TEMP}/openclaw-skill/cua-driver" \
             --slug "${CLAWHUB_SKILL_SLUG}" \
             --name "Cua Driver" \
             --owner cua \
@@ -158,7 +162,10 @@ jobs:
           OWNER: ${{ inputs.owner }}
           VERSION: ${{ inputs.version }}
         run: |
-          npx --yes "clawhub@${CLAWHUB_CLI_VERSION}" skill publish "${SKILL_PATH}" \
+          python3 .github/scripts/package_openclaw_skill.py \
+            --source "${SKILL_PATH}" \
+            --destination "${RUNNER_TEMP}/openclaw-skill/cua-driver"
+          npx --yes "clawhub@${CLAWHUB_CLI_VERSION}" skill publish "${RUNNER_TEMP}/openclaw-skill/cua-driver" \
             --slug "${CLAWHUB_SKILL_SLUG}" \
             --name "Cua Driver" \
             --owner "${OWNER}" \

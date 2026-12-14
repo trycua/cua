@@ -3,30 +3,6 @@ name: cua-driver
 description: Drive a native GUI app (macOS, Windows, Linux) via the cua-driver CLI (default) or MCP server; snapshot its accessibility tree, act through snapshot-bound element tokens, native menu paths, exact window geometry, or pixel coordinates, and verify from fresh state. Use when the user asks you to operate, drive, automate, or perform a GUI task in a real application on the host.
 metadata:
   version: 0.75.4 # x-release-please-version
-  openclaw:
-    requires:
-      bins:
-        - cua-driver
-    envVars:
-      - name: CUA_DRIVER_EMBEDDED
-        required: false
-        description: Set to 1 when a macOS host app launches the driver in embedded mode.
-      - name: CUA_DRIVER_HOST_BUNDLE_ID
-        required: false
-        description: Bundle identifier of the macOS host app in embedded mode.
-      - name: CUA_DRIVER_PATH
-        required: false
-        description: Optional path to a cua-driver binary used by an embedding host.
-      - name: CUA_DRIVER_RS_ENABLE_WAYLAND
-        required: false
-        description: Set to 1 to enable the native Wayland backend.
-      - name: CUA_DRIVER_RS_MCP_HTTP_PORT
-        required: false
-        description: Optional port for the local MCP HTTP endpoint.
-      - name: CUA_DRIVER_RS_MCP_HTTP_TOKEN
-        required: false
-        description: Required host-generated bearer token when the local MCP HTTP endpoint is enabled.
-    homepage: https://cua.ai/docs/cua-driver
 ---
 
 # cua-driver

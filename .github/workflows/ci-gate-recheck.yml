@@ -89,6 +89,7 @@ on:
       - "CI: Rust Windows unit"
       - "CI: macOS Swift linker"
       - "CI: Lume"
+      - "CI: setup-protoc action"
       - "CI: Test Python"
       - "CI: Test Scripts"
       - "CI: @trycua/cursor-motion"

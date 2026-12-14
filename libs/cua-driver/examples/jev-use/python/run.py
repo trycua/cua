@@ -461,6 +461,7 @@ async def run(args: argparse.Namespace) -> str:
                 guarded_record: dict[str, Any] = {}
                 provider_decision_ms = 0.0
                 if args.guarded_completion and pending_completion is not None:
+                    settle_ms = getattr(args, "guarded_settle_ms", 0)
                     resolution = resolve_guarded_completion(
                         pending_completion,
                         task,
@@ -468,6 +469,62 @@ async def run(args: argparse.Namespace) -> str:
                         candidates,
                         session=label,
                     )
+                    if resolution.candidate is not None and settle_ms > 0:
+                        await asyncio.sleep(settle_ms / 1000.0)
+                        settle_phase_started = time.perf_counter()
+                        settled_snapshot = await driver.call(
+                            "get_browser_state",
+                            {
+                                "target_id": target_id,
+                                "tab_id": tab_id,
+                                "snapshot_format": "semantic_v2",
+                            },
+                        )
+                        semantic_observe_ms = round(
+                            semantic_observe_ms
+                            + (time.perf_counter() - settle_phase_started) * 1000,
+                            2,
+                        )
+                        (
+                            settled_candidates,
+                            settled_sources,
+                            settled_visual_record,
+                        ) = await task_candidates_for_step(
+                            driver,
+                            task,
+                            settled_snapshot,
+                            pid,
+                            int(window["window_id"]),
+                            available_tools,
+                            capture_bound_click,
+                            visual_mode=args.visual_observation,
+                            visual_delivery=visual_delivery,
+                            phase_timings=candidate_phase,
+                        )
+                        resolution = resolve_guarded_completion(
+                            pending_completion,
+                            task,
+                            sources,
+                            candidates,
+                            session=label,
+                            settle_ms=settle_ms,
+                            settled_sources=settled_sources,
+                            settled_candidates=settled_candidates,
+                        )
+                        # Always carry the freshest settled observation into any fallback chooser.
+                        sources = settled_sources
+                        candidates = settled_candidates
+                        visual_record = settled_visual_record
+                        visual = sources.visual.observation if sources.visual is not None else None
+                    elif settle_ms < 0:
+                        resolution = resolve_guarded_completion(
+                            pending_completion,
+                            task,
+                            sources,
+                            candidates,
+                            session=label,
+                            settle_ms=settle_ms,
+                        )
                     guarded_candidate = resolution.candidate
                     guarded_record = {"guarded_completion": resolution.telemetry}
                     # A failed proof never keeps authority alive. The ordinary
@@ -711,6 +768,15 @@ def parse_args() -> argparse.Namespace:
             "after a provider-selected fixture mutation, skip one later provider "
             "decision only when a fresh semantic snapshot uniquely re-proves the "
             "session-bound completion target"
+        ),
+    )
+    parser.add_argument(
+        "--guarded-settle-ms",
+        type=int,
+        default=0,
+        help=(
+            "optional settle interval in milliseconds before confirming a guarded "
+            "completion on a second fresh semantic snapshot (0 disables)"
         ),
     )
     parser.add_argument("--log", help="optional JSONL output path")

@@ -254,6 +254,19 @@ fn recently_made(name: &str) -> bool {
     })
 }
 
+/// Whether a tree network may be removed: no endpoint is on it and no container, running or stopped, is attached to it.
+/// A stopped container has no endpoint but still names the network by id, so removing it makes the container's next
+/// start fail with "network not found" (#9621).
+pub(crate) fn network_unused(endpoints: usize, attached_containers: usize) -> bool {
+    endpoints == 0 && attached_containers == 0
+}
+
+/// Whether an engine error says the network a container was created on is gone.
+pub(crate) fn is_missing_network(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("network") && e.contains("not found")
+}
+
 /// The Docker network of tree `tree` for the cua home tagged `home_tag`:
 /// `cua-t-<12 hex>`.
 pub fn tree_network(home_tag: &str, tree: &str) -> String {
@@ -680,7 +693,16 @@ impl ContainerRuntime {
                 continue;
             };
             // A network this process just made for a start in flight has no container yet: leave it.
-            if recently_made(&name) || n.containers.as_ref().is_some_and(|c| !c.is_empty()) {
+            if recently_made(&name) {
+                continue;
+            }
+            // Unknown (the engine did not answer) counts as in use: a kept network costs an address pool, a removed one
+            // costs a Space its start.
+            let endpoints = n.containers.as_ref().map_or(0, |c| c.len());
+            let Some(attached) = self.containers_attached(&name, n.id.as_deref()).await else {
+                continue;
+            };
+            if !network_unused(endpoints, attached) {
                 continue;
             }
             if self.docker.remove_network(&name).await.is_ok() {
@@ -697,11 +719,91 @@ impl ContainerRuntime {
         let Ok(n) = self.docker.inspect_network(&net, None).await else {
             return;
         };
-        if n.containers.as_ref().is_none_or(|c| c.is_empty())
+        let endpoints = n.containers.as_ref().map_or(0, |c| c.len());
+        let Some(attached) = self.containers_attached(&net, n.id.as_deref()).await else {
+            return;
+        };
+        if network_unused(endpoints, attached)
             && let Err(e) = self.docker.remove_network(&net).await
         {
             tracing::debug!(network = %net, error = %e, "could not remove an empty tree network");
         }
+    }
+
+    /// How many containers, stopped ones included, are attached to network `net`; `None` when the engine does not answer.
+    /// The network's own endpoint list is empty for a stopped container, so it cannot answer this.
+    async fn containers_attached(&self, net: &str, id: Option<&str>) -> Option<usize> {
+        let filters = [("network".to_string(), vec![id.unwrap_or(net).to_string()])]
+            .into_iter()
+            .collect();
+        self.docker
+            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                all: true,
+                filters: Some(filters),
+                ..Default::default()
+            }))
+            .await
+            .ok()
+            .map(|rows| rows.len())
+    }
+
+    /// Reattaches stopped container `name` when a tree network it was on no longer exists. Best effort: a container that
+    /// cannot be repaired here still gets the error its start gives.
+    async fn repair_missing_tree_network(&self, name: &str) {
+        let Ok(Some(i)) = self.inspect(name).await else {
+            return;
+        };
+        if Self::status_from(&i) == crate::Status::Running {
+            return;
+        }
+        let on_missing = futures::future::join_all(
+            i.network_settings
+                .and_then(|n| n.networks)
+                .unwrap_or_default()
+                .into_keys()
+                .filter(|n| n.starts_with(TREE_NETWORK_PREFIX))
+                .map(|n| async move { self.docker.inspect_network(&n, None).await.is_err() }),
+        )
+        .await
+        .into_iter()
+        .any(|gone| gone);
+        if on_missing && let Err(e) = self.reattach_tree_network(name).await {
+            tracing::warn!(container = name, error = %e, "could not put a Space back on its tree network");
+        }
+    }
+
+    /// Puts stopped container `name` back on its tree's network after that network was removed under it: makes the
+    /// network when missing, clears the container's stale endpoint, and attaches it again with its own MAC and alias.
+    async fn reattach_tree_network(&self, name: &str) -> Result<()> {
+        let (cfg, _mac) = self
+            .mac_config(name)
+            .await?
+            .ok_or_else(|| VmmError::Engine(format!("{name} has no network to return to")))?;
+        let (net, endpoint) = cfg
+            .endpoints_config
+            .and_then(|m| m.into_iter().next())
+            .ok_or_else(|| VmmError::Engine(format!("{name} has no network to return to")))?;
+        // Force: the container still names the old network by id, which the engine no longer has.
+        let _ = self
+            .docker
+            .disconnect_network(
+                &net,
+                bollard::models::NetworkDisconnectRequest {
+                    container: name.to_string(),
+                    force: Some(true),
+                },
+            )
+            .await;
+        self.docker
+            .connect_network(
+                &net,
+                bollard::models::NetworkConnectRequest {
+                    container: name.to_string(),
+                    endpoint_config: Some(endpoint),
+                },
+            )
+            .await
+            .map_err(engine_err)
     }
 
     /// The `NetworkingConfig` that gives a new container `name` its own MAC
@@ -1166,6 +1268,10 @@ impl ContainerRuntime {
     /// port once it runs. A container whose rules cannot be written does
     /// not start, and one whose port cannot be bound is killed.
     pub(crate) async fn start_policed(&self, name: &str) -> Result<()> {
+        // A Space stopped while its tree network was removed (#9621) must get one back before anything looks at it.
+        if secure() {
+            self.repair_missing_tree_network(name).await;
+        }
         // Under the secure default every container is policed.
         let policy = kept(name)
             .map(|k| k.policy)
@@ -1174,10 +1280,22 @@ impl ContainerRuntime {
         if let Some(p) = &policy {
             self.police(name, p).await?;
         }
-        self.docker
-            .start_container(name, None)
-            .await
-            .map_err(engine_err)?;
+        if let Err(e) = self.docker.start_container(name, None).await {
+            // A Space stopped while its network was removed (#9621): put it back on a network and start it again,
+            // rather than leaving it unstartable.
+            if !is_missing_network(&e.to_string()) {
+                return Err(engine_err(e));
+            }
+            tracing::warn!(
+                container = name,
+                "its network is gone; attaching it to a new one"
+            );
+            self.reattach_tree_network(name).await?;
+            self.docker
+                .start_container(name, None)
+                .await
+                .map_err(engine_err)?;
+        }
         if let Some(p) = &policy
             && let Err(e) = self.police(name, p).await
         {
@@ -1593,6 +1711,27 @@ mod tests {
         // Nothing of the caller's is pasted into the scripts.
         assert!(WRITE_RESOLV.contains(r#""$1""#) && WRITE_RESOLV.contains(r#"$2.conf"#));
         assert!(REMOVE_RESOLV.contains(r#"$1.conf"#));
+    }
+
+    #[test]
+    fn a_network_with_a_stopped_container_is_not_unused() {
+        // Zero endpoints, one stopped container attached: the shape of #9621.
+        assert!(!network_unused(0, 1));
+        assert!(!network_unused(1, 1));
+        assert!(!network_unused(1, 0));
+        assert!(network_unused(0, 0));
+    }
+
+    #[test]
+    fn a_missing_network_error_is_recognised() {
+        assert!(is_missing_network(
+            "404: network cua-t-0123456789ab not found"
+        ));
+        assert!(is_missing_network(
+            "Docker responded with status code 404: network 6f2c not found"
+        ));
+        assert!(!is_missing_network("404: No such container: x"));
+        assert!(!is_missing_network("500: network is unreachable"));
     }
 
     #[test]

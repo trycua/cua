@@ -293,22 +293,16 @@ fn should_route_background_menu_equivalent(
     !foreground && !locked_input && window_id.is_some()
 }
 
+/// A background key for a sheet the Open and Save Panel Service draws goes to
+/// that service, as on the foreground path; any other window takes it itself.
 fn press_background_key(pid: i32, wid: u32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
-    let panel = || {
-        let focused = crate::ax::bindings::focused_window_id_of_pid(pid)?;
-        if focused.own == focused.root || !focused.is(wid) {
-            return None;
-        }
-        let service = crate::windows::background_panel_key_recipient(pid, focused.own)?;
-        Some((focused, service))
-    };
-    let Some((sheet, service)) = panel() else {
+    let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) else {
         return crate::input::keyboard::press_key(pid, key, modifiers);
     };
-    if !crate::input::keyboard::press_key_while(service, key, modifiers, || {
-        panel() == Some((sheet, service))
+    if !crate::input::keyboard::press_key_while(route.recipient, key, modifiers, || {
+        route.holds(pid, Some(wid))
     })? {
-        anyhow::bail!("Open or Save panel changed before key delivery");
+        anyhow::bail!("the panel closed before the key was sent, so nothing was sent");
     }
     Ok(())
 }
@@ -670,6 +664,27 @@ impl Tool for PressKeyTool {
                                 "delivery_mode=foreground requires window_id for press_key"
                             )
                         })?;
+                        // A sheet the Open and Save Panel Service draws takes its
+                        // keys in that process; the HID queue only reaches the
+                        // app that owns the frame.
+                        if let Some(route) =
+                            crate::windows::PanelRoute::find(pid, Some(wid), true)
+                        {
+                            return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
+                                if crate::input::keyboard::press_key_while(
+                                    route.recipient,
+                                    &key,
+                                    &m,
+                                    || route.holds(pid, Some(wid)),
+                                )? {
+                                    Ok(())
+                                } else {
+                                    anyhow::bail!(
+                                        "the panel closed before the key was sent, so nothing was sent"
+                                    )
+                                }
+                            });
+                        }
                         return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
                             crate::input::skylight::with_foreground_hid_activation(
                                 pid as libc::pid_t,

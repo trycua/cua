@@ -650,6 +650,27 @@ impl Tool for PressKeyTool {
                                 "delivery_mode=foreground requires window_id for press_key"
                             )
                         })?;
+                        // A sheet the Open and Save Panel Service draws takes its
+                        // keys in that process; the HID queue only reaches the
+                        // app that owns the frame.
+                        if let Some(route) =
+                            crate::windows::PanelRoute::find(pid, Some(wid), true)
+                        {
+                            return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
+                                if crate::input::keyboard::press_key_while(
+                                    route.recipient,
+                                    &key,
+                                    &m,
+                                    || route.holds(pid, Some(wid)),
+                                )? {
+                                    Ok(())
+                                } else {
+                                    anyhow::bail!(
+                                        "the panel closed before the key was sent, so nothing was sent"
+                                    )
+                                }
+                            });
+                        }
                         return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
                             crate::input::skylight::with_foreground_hid_activation(
                                 pid as libc::pid_t,

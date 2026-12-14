@@ -130,8 +130,12 @@ DISTRO=debian13 tests/run.sh ...    # KWin 6.3 instead of Ubuntu 26.04's 6.6
 DISTRO=fedora45 tests/run.sh ...    # KWin 6.8, which offers ei_text
 ```
 
-The driver suite needs a `--features portal-input` build whose glibc the image
-has; one built on Debian 13 runs on all three. It checks that typing, a pixel click and a key press reach the named
+The driver suite needs a `--features portal-input` build compatible with the
+image's glibc. A build from Debian 13 runs on all three. The driver loads
+`libXtst.so.6` at startup even on Wayland, so the images install `libxtst6`
+on Ubuntu and Debian and `libXtst` on Fedora.
+
+The suite checks that typing, a pixel click and a key press reach the named
 window while another window is active (typing and a click also for the Xwayland
 window), that stealing focus mid-typing fails the
 call with `input_interrupted` while the other window receives nothing, that

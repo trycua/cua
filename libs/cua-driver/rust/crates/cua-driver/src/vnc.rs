@@ -1109,21 +1109,14 @@ mod tests {
                     [0, 255, 0, 0],
                 )]))
                 .unwrap();
-            // Keep the connection open while the client reads the two updates.
-            std::thread::sleep(Duration::from_secs(1));
+            // Close the connection: a client still waiting for row 2 reads
+            // end of stream instead of returning a frame.
         });
-        let mut client = RfbClient::connect(
-            &address,
-            &credentials(None, None),
-            Duration::from_millis(300),
-        )
-        .unwrap();
-        let error = client.screenshot().err().unwrap();
-        assert!(
-            matches!(&error, RfbError::Io(message)
-                if message.contains("Resource temporarily unavailable")
-                    || message.contains("timed out")),
-            "unexpected error: {error:?}"
+        let mut client =
+            RfbClient::connect(&address, &credentials(None, None), Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            client.screenshot().err().unwrap(),
+            RfbError::Io("VNC connection failed: failed to fill whole buffer".into())
         );
         server.join().unwrap();
     }

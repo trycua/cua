@@ -930,8 +930,12 @@ unsafe extern "C" {
 
 /// Chrome can own the frame while AppKit's Open and Save Panel Service
 /// draws the field and receives its keys. Match the focused frame only.
+///
+/// The service's windows are read from the full window list: WindowServer
+/// does not report them as on screen even while the panel is showing (seen on
+/// a macOS 26.5 guest), so an on-screen-only list never finds them.
 pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
-    panel_key_recipient_in(&on_screen_windows_any_layer(), pid, window, |candidate| {
+    panel_key_recipient_in(&all_windows_without_spaces(), pid, window, |candidate| {
         if unsafe { responsibility_get_pid_responsible_for_pid(candidate) } != pid {
             return false;
         }
@@ -940,6 +944,45 @@ pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
                 && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
         })
     })
+}
+
+/// Where the keys for a sheet of `pid` really go: the Open and Save Panel
+/// Service drawing it over the app's own frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelRoute {
+    pub(crate) recipient: i32,
+    sheet: u32,
+}
+
+/// The sheet whose service may take the keys: the app's focused window, when
+/// it is the addressed `window` (or none was addressed), and, with
+/// `sheet_only`, when it is a sheet of another window. The last check keeps an
+/// ordinary window from paying for a window-list read on every key.
+fn panel_sheet(
+    focused: crate::ax::exact_target::AxWindowId,
+    window: Option<u32>,
+    sheet_only: bool,
+) -> Option<u32> {
+    if window.is_some_and(|w| !focused.is(w)) || (sheet_only && focused.own == focused.root) {
+        return None;
+    }
+    Some(focused.own)
+}
+
+impl PanelRoute {
+    pub(crate) fn find(pid: i32, window: Option<u32>, sheet_only: bool) -> Option<Self> {
+        let focused = crate::ax::bindings::focused_window_id_of_pid(pid)?;
+        let sheet = panel_sheet(focused, window, sheet_only)?;
+        panel_key_recipient(pid, sheet).map(|recipient| Self { recipient, sheet })
+    }
+
+    /// The same sheet is still the app's focused window. Checked before each
+    /// key, so a panel that closed mid-send stops the send.
+    pub(crate) fn holds(&self, pid: i32, window: Option<u32>) -> bool {
+        crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|focused| {
+            focused.own == self.sheet && window.is_none_or(|w| focused.is(w))
+        })
+    }
 }
 
 fn panel_key_recipient_in(
@@ -1702,5 +1745,37 @@ mod tests {
         other.window_id = 20686;
         windows.push(other);
         assert_eq!(panel_key_recipient_in(&windows, 800, 20684, |_| true), None);
+    }
+
+    #[test]
+    fn panel_sheet_is_the_focused_sheet_of_the_addressed_window() {
+        use crate::ax::exact_target::AxWindowId;
+        let plain = AxWindowId::window(50);
+        let sheet = AxWindowId::sheet(60, 50);
+        // A sheet answers to its parent, so keys addressed to the parent
+        // while the sheet is focused belong to the sheet.
+        assert_eq!(panel_sheet(sheet, Some(50), true), Some(60));
+        assert_eq!(panel_sheet(sheet, None, true), Some(60));
+        // Another window addressed: its keys are not the sheet's.
+        assert_eq!(panel_sheet(sheet, Some(51), true), None);
+        // An ordinary window skips the window-list read when sheet_only.
+        assert_eq!(panel_sheet(plain, Some(50), true), None);
+        assert_eq!(panel_sheet(plain, Some(50), false), Some(50));
+    }
+
+    #[test]
+    fn panel_service_windows_are_found_even_when_not_on_screen() {
+        // WindowServer lists the service's windows as off screen while its
+        // panel is showing, so the lookup must not require is_on_screen.
+        let mut frame = window(1253, 800, "Google Chrome");
+        frame.is_on_screen = true;
+        let mut service = frame.clone();
+        service.window_id = 1251;
+        service.pid = 900;
+        service.is_on_screen = false;
+        assert_eq!(
+            panel_key_recipient_in(&[frame, service], 800, 1253, |pid| pid == 900),
+            Some(900)
+        );
     }
 }

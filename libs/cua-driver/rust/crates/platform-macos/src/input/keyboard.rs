@@ -84,6 +84,10 @@ pub fn press_key_while(
     modifiers: &[&str],
     may_send: impl FnOnce() -> bool,
 ) -> anyhow::Result<bool> {
+    // A sheet that the Open and Save Panel Service draws takes its keys in
+    // that process, not in the app that owns the frame.
+    let pid =
+        crate::windows::PanelRoute::find(pid, None, true).map_or(pid, |route| route.recipient);
     // Handle "+" / "plus" → Shift+= (US keyboard layout).
     let (key_code, flags) = if key == "+" || key.to_lowercase() == "plus" {
         (

@@ -1486,28 +1486,33 @@ fn cgevent_type_verified(
         &bundle_id_of(pid),
         text.chars().count(),
     );
-    let send = |text: &str, delay_ms: u64| match exact_keys_window {
-        Some(wid) => {
-            // AX focus and read-back stay with the host even when AppKit
-            // receives the keys. Stop if the particular sheet goes away.
-            let panel = crate::ax::bindings::focused_window_id_of_pid(pid)
-                .filter(|focused| focused.is(wid))
-                .and_then(|focused| {
-                    crate::windows::panel_key_recipient(pid, focused.own)
-                        .map(|recipient| (recipient, focused.own))
-                });
-            let recipient = panel.map_or(pid, |(recipient, _)| recipient);
-            crate::input::keyboard::type_text_while(recipient, text, delay_ms, || match panel {
-                Some((_, sheet)) => crate::ax::bindings::focused_window_id_of_pid(pid)
-                    .is_some_and(|focused| focused.own == sheet && focused.is(wid)),
-                None => !crate::input::skylight::sibling_window_focused(pid, wid),
-            })
+    let send = |text: &str, delay_ms: u64| {
+        // AX focus and read-back stay with the host even when AppKit receives
+        // the keys. A sheet the Open and Save Panel Service draws takes them
+        // in that process; stop if the particular sheet goes away.
+        let window = exact_keys_window.or(window_id);
+        let panel = crate::windows::PanelRoute::find(
+            pid,
+            window,
+            /*sheet_only=*/ exact_keys_window.is_none(),
+        );
+        match (panel, exact_keys_window) {
+            (Some(route), _) => {
+                crate::input::keyboard::type_text_while(route.recipient, text, delay_ms, || {
+                    route.holds(pid, window)
+                })
+            }
+            (None, Some(wid)) => {
+                crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
+                    !crate::input::skylight::sibling_window_focused(pid, wid)
+                })
+            }
+            (None, None) if real_keys => {
+                crate::input::keyboard::type_text_while_keys(pid, text, delay_ms, || true)
+            }
+            (None, None) => crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)
+                .map(|()| text.chars().count()),
         }
-        None if real_keys => {
-            crate::input::keyboard::type_text_while_keys(pid, text, delay_ms, || true)
-        }
-        None => crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)
-            .map(|()| text.chars().count()),
     };
     // Focus the target element so the keystrokes land in IT. Critical in
     // foreground mode: a freshly-fronted window's keyboard focus may be on the
@@ -2120,29 +2125,47 @@ fn type_text_in_key_window(
     // selection to another file, and the next Return renamed the wrong
     // item). Refuse before anything is sent.
     if !explicit_target && window_id.is_some() {
-        let accepts_text = match ax_target {
-            Some((element, owns, _)) => unsafe {
-                let role = copy_string_attr(element, "AXRole").unwrap_or_default();
-                if focused_accepts_text(element, &role) {
-                    true
-                } else if owns
-                    && role == "AXWindow"
-                    && canvas_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid), element)
-                {
-                    // The canvas has no AX insertion target. Keep the caret and
-                    // take the same key route as a window with absent focus.
-                    CFRelease(element as _);
-                    ax_target = None;
-                    true
-                } else {
-                    (is_editor_surface_role(&role)
-                        && editor_surface_accepts_keys(&role, &bundle_id_of(pid)))
-                        || target_in_web_area(pid, Some((element as usize, None)), window_id)
-                }
-            },
-            // No focused element, but the window is the confirmed key window:
-            // post the keys to it, as press_key does.
-            None => unfocused_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid)),
+        // A sheet the Open and Save Panel Service draws has its field in that
+        // process, so the app's own focus is no evidence about where the keys
+        // go. They go to the service; the service's focus is what counts.
+        let panel_takes_keys = crate::windows::PanelRoute::find(pid, window_id, true)
+            .is_some_and(|route| panel_focus_may_take_text(route.recipient));
+        if panel_takes_keys {
+            if let Some((element, true, _)) = ax_target.take() {
+                unsafe { CFRelease(element as _) };
+            }
+        }
+        let accepts_text = if panel_takes_keys {
+            true
+        } else {
+            match ax_target {
+                Some((element, owns, _)) => unsafe {
+                    let role = copy_string_attr(element, "AXRole").unwrap_or_default();
+                    if focused_accepts_text(element, &role) {
+                        true
+                    } else if owns
+                        && role == "AXWindow"
+                        && canvas_window_accepts_keys(
+                            key_window_confirmed,
+                            &bundle_id_of(pid),
+                            element,
+                        )
+                    {
+                        // The canvas has no AX insertion target. Keep the caret and
+                        // take the same key route as a window with absent focus.
+                        CFRelease(element as _);
+                        ax_target = None;
+                        true
+                    } else {
+                        (is_editor_surface_role(&role)
+                            && editor_surface_accepts_keys(&role, &bundle_id_of(pid)))
+                            || target_in_web_area(pid, Some((element as usize, None)), window_id)
+                    }
+                },
+                // No focused element, but the window is the confirmed key window:
+                // post the keys to it, as press_key does.
+                None => unfocused_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid)),
+            }
         };
         if !accepts_text {
             if let Some((element, true, _)) = ax_target {
@@ -2757,6 +2780,23 @@ fn is_item_browser_app(bundle_id: &str) -> bool {
 
 fn editor_surface_accepts_keys(role: &str, bundle_id: &str) -> bool {
     is_editor_surface_role(role) && !is_item_browser_app(bundle_id)
+}
+
+/// Whether the keys for a panel service may type: its focused field takes
+/// text, or it reports no focus to judge by. Only a focus that is known not to
+/// take text (a file list, where keys would select by name) refuses.
+fn panel_focus_may_take_text(recipient: i32) -> bool {
+    unsafe {
+        match focused_element_of_pid(recipient) {
+            Some(element) => {
+                let role = copy_string_attr(element, "AXRole").unwrap_or_default();
+                let takes = focused_accepts_text(element, &role);
+                CFRelease(element as _);
+                takes
+            }
+            None => true,
+        }
+    }
 }
 
 const NO_FOCUSED_TEXT_INPUT: &str = "no_focused_text_input";

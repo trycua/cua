@@ -713,14 +713,6 @@ pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
         max_depth: None,
     };
 
-fn linux_snapshot_timeout_ms(timeout: Option<&Value>, has_prior_snapshot: bool) -> u64 {
-    cua_driver_core::tool_schema::resolve_timeout_ms_with_first_snapshot_grace(
-        timeout,
-        has_prior_snapshot,
-        COLD_START_WALK_TIMEOUT_MS,
-    )
-}
-
 static GWS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 #[async_trait]
@@ -776,8 +768,8 @@ impl Tool for GetWindowStateTool {
                 (Electron / large web apps produce 10k+ element trees). Markdown and \
                 structured elements are truncated identically. Default: `max_elements` 250, \
                 or the saved `get_window_state.max_elements` / `get_window_state.max_depth`.\n\n\
-                TIME BUDGET: `timeout_ms` (default 1000) bounds the whole AT-SPI \
-                walk. When omitted, a window's first snapshot gets a 2000 ms \
+                TIME BUDGET: `timeout_ms` bounds the whole AT-SPI \
+                walk. Without an explicit or saved timeout, a window's first snapshot gets a 2000 ms \
                 cold-start budget so Chromium/Electron can finish publishing its \
                 initial tree. Explicit values are always honored. Large apps \
                 (LibreOffice, GIMP, file managers) can exceed the budget; \
@@ -952,11 +944,13 @@ impl Tool for GetWindowStateTool {
         let walk_defaults = cua_driver_core::walk_defaults::active();
         let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
         let max_depth = view.max_depth(&args, WALK_LIMITS, walk_defaults, observation_only);
-        let timeout_ms = linux_snapshot_timeout_ms(
+        let timeout_ms = walk_defaults.resolve_timeout(
             args.get("timeout_ms"),
-            self.state
+            (!self
+                .state
                 .snapshots
-                .contains_semantic_window(pid as i32, xid),
+                .contains_semantic_window(pid as i32, xid))
+            .then_some(COLD_START_WALK_TIMEOUT_MS),
         );
         let walk_timeout = std::time::Duration::from_millis(timeout_ms);
 

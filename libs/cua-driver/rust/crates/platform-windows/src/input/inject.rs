@@ -36,7 +36,7 @@ use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
@@ -55,9 +55,9 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsWindow, LockSetForegroundWindow, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW,
-    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, LSFW_LOCK, LSFW_UNLOCK, PT_PEN, PT_TOUCH,
-    WS_EX_NOACTIVATE,
+    IsWindow, LockSetForegroundWindow, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
+    SetWindowLongPtrW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, LSFW_LOCK, LSFW_UNLOCK, PT_PEN,
+    PT_TOUCH, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL, WS_EX_NOACTIVATE,
 };
 
 #[derive(Default)]
@@ -137,6 +137,21 @@ pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
         let _ = AttachThreadInput(my_tid, cur_tid, false);
     }
     GetForegroundWindow() == target
+}
+
+pub(crate) fn answers_within(window: HWND, timeout_ms: u32) -> bool {
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            timeout_ms,
+            None,
+        )
+    };
+    sent.0 != 0
 }
 
 /// Retry an explicit visible foreground transition after a reserved no-name

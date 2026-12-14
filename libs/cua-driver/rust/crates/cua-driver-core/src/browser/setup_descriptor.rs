@@ -142,6 +142,7 @@ mod tests {
         );
         assert!(brave.tab_close_labels.contains(&"Close"));
         for product in [
+            BrowserProduct::Helium,
             BrowserProduct::Firefox,
             BrowserProduct::Safari,
             BrowserProduct::Electron,

@@ -21,8 +21,8 @@ use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TOPMOST,
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TOPMOST,
 };
 
 #[test]
@@ -90,6 +90,11 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         std::thread::sleep(Duration::from_millis(350));
 
         let overlay = wait_for_overlay();
+        assert_eq!(
+            unsafe { GetPropW(overlay, windows::core::w!("NonRudeHWND")) }.0 as usize,
+            1,
+            "cursor overlay must opt out of Explorer full-screen detection"
+        );
         assert_eq!(
             unsafe { GetForegroundWindow() },
             foreground_before,

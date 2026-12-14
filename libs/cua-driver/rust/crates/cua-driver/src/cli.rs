@@ -644,7 +644,7 @@ pub fn parse_command() -> Command {
         println!("                                  Default output is human-friendly text.");
         println!("    --json                        Emit a machine-readable JSON payload (same shape as the");
         println!("                                  check_for_update MCP tool). Hermes branches on update_available.");
-        println!("    --no-cache                    Skip the 20h on-disk cache and force a fresh GitHub round-trip.");
+        println!("    --no-cache                    Skip the 1-hour on-disk cache and force a fresh GitHub round-trip.");
         println!("  cua-driver update               Same check as above, then suggest --apply if outdated.");
         println!("    --apply                       Download + install the latest release via the canonical installer.");
         println!("    --json                        Emit the structured check payload (does not change --apply behaviour).");
@@ -2082,13 +2082,23 @@ pub fn run_mcp_via_daemon_proxy<F>(
 where
     F: FnOnce(McpDaemonStartup, bool, &'static str),
 {
-    let mut on_startup = Some(on_startup);
     // The UIAccess helper is a daemon-internal privilege boundary. Public MCP
     // clients always enter through the canonical service authorization path;
     // they must never select the helper merely because its pipe exists.
     let socket_path = socket.unwrap_or_else(crate::serve::default_socket_path);
 
-    let already_running = crate::serve::is_daemon_listening(&socket_path);
+    ensure_mcp_daemon(&socket_path, grants, on_startup)?;
+    run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only, grants))
+}
+
+/// Use the same endpoint, grant and embedded-host rules on startup and recovery.
+pub(crate) fn ensure_mcp_daemon(
+    socket_path: &str,
+    grants: &[String],
+    on_startup: impl FnOnce(McpDaemonStartup, bool, &'static str),
+) -> anyhow::Result<()> {
+    let mut on_startup = Some(on_startup);
+    let already_running = crate::serve::is_daemon_listening(socket_path);
     if already_running && !grants.is_empty() {
         if let Some(on_startup) = on_startup.take() {
             on_startup(McpDaemonStartup::AlreadyRunning, false, "none");
@@ -2138,7 +2148,7 @@ where
             }
             true
         };
-        if let Err(error) = launch_daemon_and_wait(&socket_path, 10, grants, experimental_history) {
+        if let Err(error) = launch_daemon_and_wait(socket_path, 10, grants, experimental_history) {
             if let Some(on_startup) = on_startup.take() {
                 on_startup(
                     if error.kind == LaunchDaemonErrorKind::Timeout {
@@ -2159,7 +2169,7 @@ where
         on_startup(daemon, true, "none");
     }
 
-    run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only))
+    Ok(())
 }
 
 pub(crate) fn run_mcp_runtime<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -2168,10 +2178,7 @@ pub(crate) fn run_mcp_runtime<T>(future: impl std::future::Future<Output = T>) -
         .build()
         .expect("tokio runtime");
     let result = rt.block_on(future);
-    // Tokio stdin uses an uncancellable blocking read. After control loss the
-    // MCP client can still hold stdin open; waiting for that read during Drop
-    // would keep the failed proxy process alive and prevent client recovery.
-    // run_proxy has already dropped its scoped daemon control connection.
+    // Tokio stdin can leave an uncancellable blocking read on shutdown.
     rt.shutdown_background();
     result
 }
@@ -2919,7 +2926,8 @@ pub fn run_call(
     let socket_path = socket_override.unwrap_or_else(crate::serve::default_socket_path);
     if !crate::serve::is_daemon_listening(&socket_path) {
         eprintln!(
-            "Cua Driver daemon is not running on {socket_path}.\n{}",
+            "Cua Driver daemon is not running on {socket_path}. \
+             `call` does not start it automatically.\n{}",
             daemon_start_hint(&socket_path)
         );
         process::exit(1);
@@ -3989,12 +3997,14 @@ pub fn run_update_cmd(apply: bool, json: bool) {
                         println!("Installed cua-driver {v}.");
                     }
                     if daemon_was_running {
-                        // The atomic swap (symlink retarget / junction flip)
-                        // means the running daemon kept executing the old
-                        // binary — restart picks up the new one.
-                        println!();
-                        println!("A daemon was running before the install. Restart it to pick up the new binary:");
-                        println!("  cua-driver stop && cua-driver serve");
+                        #[cfg(target_os = "macos")]
+                        println!("The installer reloads an active Cua Driver LaunchAgent. If you started serve manually, restart it with your original flags and environment.");
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            println!();
+                            println!("A daemon was running before the install. Restart it to pick up the new binary:");
+                            println!("  cua-driver stop && cua-driver serve");
+                        }
                     }
                 }
                 Ok(s) => {
@@ -4086,8 +4096,8 @@ fn run_permissions_status(json: bool) {
             return;
         }
         result
-            .and_then(|res| res.get("structuredContent").cloned())
-            .filter(|status| status.get("accessibility").is_some())
+            .as_ref()
+            .and_then(|result| daemon_permission_status(result, json))
     } else {
         None
     };
@@ -4098,7 +4108,7 @@ fn run_permissions_status(json: bool) {
     let Some(mut structured) = daemon_status else {
         // No reliable answer. Emit NO accessibility/screen_recording booleans —
         // nothing downstream can misread a false "on".
-        let (reason, next_step) = permission_status_unavailable(cli_name);
+        let (reason, next_step) = permission_status_unavailable(cli_name, is_listening);
         if json {
             let payload = serde_json::json!({
                 "daemon_running": is_listening,
@@ -4132,6 +4142,15 @@ fn run_permissions_status(json: bool) {
     print!("{}", permission_status_text(&structured, cli_name));
 }
 
+fn daemon_permission_status(result: &serde_json::Value, json: bool) -> Option<serde_json::Value> {
+    let status = result.get("structuredContent")?;
+    // Only macOS uses the grant formatter. Windows and Linux supply their
+    // own human-readable text and report capabilities in structuredContent.
+    let native = (status["uia"].is_boolean() && status["post_message"].is_boolean())
+        || (status["x11"].is_boolean() && status["wayland"].is_boolean());
+    (status.get("accessibility").is_some() || (json && native)).then(|| status.clone())
+}
+
 /// Trust the booleans only when they belong to the Cua Driver app itself
 /// (`driver-daemon`): otherwise they are the launching app's grants. A
 /// missing `source` (non-macOS, no per-app permissions) is trusted as-is.
@@ -4157,9 +4176,10 @@ fn read_permissions_via_launchservices() -> Option<serde_json::Value> {
 }
 
 /// Why no reliable status is available, and the one thing to do next.
-fn permission_status_unavailable(cli_name: &str) -> (String, String) {
+fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String, String) {
     #[cfg(target_os = "macos")]
     {
+        let _ = is_listening;
         let app_path = crate::bundle::app_bundle_path();
         if !std::path::Path::new(&app_path).exists() {
             return (
@@ -4177,6 +4197,12 @@ fn permission_status_unavailable(cli_name: &str) -> (String, String) {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        if is_listening {
+            return (
+                "Cua Driver is running but didn't report its permissions.".to_owned(),
+                format!("run `{cli_name} doctor` to check the connection."),
+            );
+        }
         (
             "Couldn't read Cua Driver's permissions: Cua Driver isn't running.".to_owned(),
             format!("start it with `{cli_name} serve`, then run this again."),
@@ -5334,7 +5360,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": [
                     {"name":"show","abstract":"Print the full config.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
                     {"name":"get","abstract":"Print one config key.","discussion":"","arguments":[{"name":"key","help":"Config key to read.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"set","abstract":"Set one config key.","discussion":"Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor_motion call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
+                    {"name":"set","abstract":"Set one config key.","discussion":"Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor_motion call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
                     {"name":"reset","abstract":"Reset config to defaults.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
                 ]
             },
@@ -5409,8 +5435,8 @@ fn cli_docs_literal() -> serde_json::Value {
             },
             {
                 "name": "diagnose",
-                "abstract": "Print a pasteable install-layout and permission-attribution report.",
-                "discussion": "",
+                "abstract": "Print a diagnostic report to paste into an issue.",
+                "discussion": "On macOS it reports the running build and its code signature, Accessibility and Screen Recording status, the install layout, TCC database rows, and config and state paths. On Windows it reports the running build, whether the daemon's named pipe answers, and the doctor probes.",
                 "arguments": no_args,
                 "options": no_options,
                 "flags": no_flags,
@@ -5641,7 +5667,7 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver test", "Check that Cua Driver works on this computer"),
         ("cua-driver test --json", "Emit the result as JSON"),
     ]),
-    ("diagnose", &[("cua-driver diagnose", "Print an install and permission report to paste into an issue")]),
+    ("diagnose", &[("cua-driver diagnose", "Print a diagnostic report to paste into an issue")]),
     ("autostart", &[("cua-driver autostart status", "Check the autostart entry")]),
     ("autostart enable", &[("cua-driver autostart enable", "Start the daemon at every logon")]),
     ("autostart disable", &[("cua-driver autostart disable", "Remove the autostart entry")]),
@@ -6147,7 +6173,7 @@ pub fn run_config_cmd(
                 Some(k) => k,
                 None => {
                     eprintln!("Usage: cua-driver config get <key>");
-                    eprintln!("Keys: capture_mode, max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                    eprintln!("Keys: capture_mode, max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
                     process::exit(64);
                 }
             };
@@ -6176,7 +6202,7 @@ pub fn run_config_cmd(
                 );
             } else {
                 eprintln!("Unknown config key: {key}");
-                eprintln!("Available keys: capture_mode, max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                eprintln!("Available keys: capture_mode, max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
                 process::exit(64);
             }
         }
@@ -6237,6 +6263,7 @@ pub fn run_config_cmd(
                     "cursor.rotate": "default",
                     "get_window_state.max_elements": "default",
                     "get_window_state.max_depth": "default",
+                    "get_window_state.timeout_ms": "default",
                 }),
             ));
             println!("Config reset to defaults.");
@@ -7478,6 +7505,44 @@ mod tests {
     }
 
     #[test]
+    fn permission_status_preserves_native_fields_without_macos_grants() {
+        use serde_json::json;
+
+        for status in [
+            json!({
+                "uia": true, "post_message": true, "elevated": true,
+                "integrity_level": "High", "integrity_level_rid": 12288,
+            }),
+            json!({
+                "uia": true, "post_message": true, "elevated": false,
+                "integrity_level": "Unavailable", "integrity_level_rid": null,
+            }),
+            json!({"x11": false, "wayland": true, "atspi": false, "xsend_event": false}),
+        ] {
+            let result = json!({"structuredContent": status});
+            assert_eq!(daemon_permission_status(&result, true), Some(status));
+        }
+        assert_eq!(
+            daemon_permission_status(&json!({"structuredContent": {}}), true),
+            None
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn permission_status_distinguishes_a_missing_reply_from_a_stopped_driver() {
+        let (reason, next) = permission_status_unavailable("cua-driver", true);
+        assert_eq!(
+            reason,
+            "Cua Driver is running but didn't report its permissions."
+        );
+        assert!(next.contains("cua-driver doctor"));
+        let (reason, next) = permission_status_unavailable("cua-driver", false);
+        assert!(reason.contains("isn't running"));
+        assert!(next.contains("cua-driver serve"));
+    }
+
+    #[test]
     fn permission_status_trusts_only_cua_drivers_own_answer() {
         let own = serde_json::json!({"source": {"attribution": "driver-daemon"}});
         let terminal = serde_json::json!({"source": {"attribution": "caller"}});
@@ -7567,8 +7632,8 @@ mod tests {
         for text in [
             permission_status_text(&off, "cua-driver"),
             permission_status_text(&on, "cua-driver"),
-            permission_status_unavailable("cua-driver").0,
-            permission_status_unavailable("cua-driver").1,
+            permission_status_unavailable("cua-driver", false).0,
+            permission_status_unavailable("cua-driver", false).1,
         ] {
             for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");

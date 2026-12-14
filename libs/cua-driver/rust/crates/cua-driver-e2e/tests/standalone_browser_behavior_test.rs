@@ -182,6 +182,10 @@ fn standalone_web_popup_html() -> String {
   .popup-column { visibility: visible !important; position: fixed; top: 40%; bottom: 0;
                   width: 33vw; margin: 0; padding: 0; list-style: none; }
   .popup-fill { display: block; width: 100%; height: 100%; margin: 0; border: 0; }
+  /* Keep the single grid cell as large as the calendar column. A block
+     table leaves the row at its intrinsic size and the click hits AXTable. */
+  #popup-calendar table { display: table; table-layout: fixed; border-spacing: 0; }
+  #popup-calendar td { padding: 0; height: 100%; }
 </style>
 <div id="popup-results" class="popup-column" style="left:0" role="listbox"
      aria-label="Search results">
@@ -442,7 +446,7 @@ struct BrowserSpec {
     executable: PathBuf,
 }
 
-const SUPPORTED_BROWSER_PRODUCTS: &[&str] = &["chrome", "chromium", "edge", "brave"];
+const SUPPORTED_BROWSER_PRODUCTS: &[&str] = &["chrome", "chromium", "edge", "brave", "helium"];
 
 fn parse_browser_products(raw: &str) -> Result<Vec<String>, String> {
     let mut products = Vec::new();
@@ -495,6 +499,7 @@ fn browser_product_selection_is_ordered_and_strict() {
         parse_browser_products("Edge, chrome,chromium").unwrap(),
         ["edge", "chrome", "chromium"]
     );
+    assert_eq!(parse_browser_products("helium").unwrap(), ["helium"]);
     assert!(parse_browser_products("").is_err());
     assert!(parse_browser_products("chrome,chrome").is_err());
     assert!(parse_browser_products("firefox").is_err());
@@ -540,10 +545,13 @@ fn select_browser_products(
                 .position(|product| product == &spec.name)
                 .unwrap_or(usize::MAX)
         });
-    } else if prefer_chrome_over_chromium && browsers.iter().any(|spec| spec.name == "chrome") {
-        // Preserve the historical default lane: Chromium is the fallback when
-        // Chrome is absent. Certification runs opt into each product.
-        browsers.retain(|spec| spec.name != "chromium");
+    } else {
+        // Helium is an explicit compatibility lane until its complete matrix
+        // is certified. Keep default Chrome/Edge selection stable.
+        browsers.retain(|spec| spec.name != "helium");
+        if prefer_chrome_over_chromium && browsers.iter().any(|spec| spec.name == "chrome") {
+            browsers.retain(|spec| spec.name != "chromium");
+        }
     }
     // A distro may expose one browser installation through several wrappers
     // (for example /usr/bin/chromium-browser and /snap/bin/chromium). The
@@ -584,6 +592,14 @@ fn browser_specs() -> Vec<BrowserSpec> {
         select_browser_products(
             [
                 (
+                    "helium",
+                    PathBuf::from("/Applications/Helium.app/Contents/MacOS/Helium"),
+                ),
+                (
+                    "helium",
+                    home.join("Applications/Helium.app/Contents/MacOS/Helium"),
+                ),
+                (
                     "chrome",
                     PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
                 ),
@@ -621,6 +637,10 @@ fn browser_specs() -> Vec<BrowserSpec> {
     #[cfg(target_os = "linux")]
     {
         let mut candidates = vec![
+            ("helium", PathBuf::from("/usr/bin/helium")),
+            ("helium", PathBuf::from("/usr/bin/helium-browser")),
+            ("helium", PathBuf::from("/opt/helium/helium")),
+            ("helium", PathBuf::from("/opt/helium-browser-bin/helium")),
             ("chrome", PathBuf::from("/usr/bin/google-chrome")),
             ("chromium", PathBuf::from("/usr/bin/chromium")),
             ("chromium", PathBuf::from("/usr/bin/chromium-browser")),
@@ -631,6 +651,8 @@ fn browser_specs() -> Vec<BrowserSpec> {
         ];
         if let Some(path) = std::env::var_os("PATH") {
             for (name, executable_name) in [
+                ("helium", "helium"),
+                ("helium", "helium-browser"),
                 ("chrome", "google-chrome"),
                 ("chromium", "chromium"),
                 ("chromium", "chromium-browser"),
@@ -1311,6 +1333,7 @@ fn browser_app_name_matches(spec: &BrowserSpec, app_name: &str) -> bool {
         "chromium" => app_name.contains("chromium"),
         "edge" => app_name.contains("edge"),
         "brave" => app_name.contains("brave"),
+        "helium" => app_name.contains("helium"),
         _ => false,
     }
 }
@@ -1518,16 +1541,21 @@ fn launch_browser_with_driver(
 ) -> BrowserFixture {
     let server = BrowserFixtureServer::start(&html);
     let profile = tempfile::Builder::new()
-        .prefix("cua-e2e-browser-")
+        .prefix("cua-e2e browser-")
         .tempdir()
         .expect("create isolated browser profile");
-    let cdp_port = allocate_loopback_port();
+    // Helium attachment requires the browser-written exact endpoint file.
+    let launch_port = if spec.name == "helium" {
+        0
+    } else {
+        allocate_loopback_port()
+    };
     let before = window_ids(&mut driver);
     spawn_browser_command(
         &mut driver,
         spec,
         profile.path(),
-        cdp_port,
+        launch_port,
         "about:blank",
         TEST_BROWSER_INITIAL_POSITION,
         BrowserLaunchFlags {
@@ -1536,6 +1564,21 @@ fn launch_browser_with_driver(
             force_renderer_accessibility: label.contains("background-web-click-noop"),
         },
     );
+    let cdp_port = if launch_port == 0 {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(port) = devtools_active_port(profile.path()) {
+                break port;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Helium did not publish DevToolsActivePort"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    } else {
+        launch_port
+    };
     navigate_initial_page(cdp_port, &server);
     record_browser_provenance(spec, cdp_port);
     let window = wait_for_fixture_window(&mut driver, &before, &server);
@@ -3208,6 +3251,16 @@ fn run_trusted_click_covered_ref(spec: &BrowserSpec) {
     );
 }
 
+fn start_prepare_recording(driver: &mut McpDriver, spec: &BrowserSpec) {
+    // These cases record a newly launched Helium window before the background
+    // sentinel takes focus. Allow its first macOS AX walk to finish so the
+    // recorder can also capture the after state on the same worker.
+    if cfg!(target_os = "macos") && spec.name == "helium" {
+        driver.set_behavior_recording_state_timeout_ms(5_000);
+    }
+    driver.start_behavior_recording();
+}
+
 fn run_prepare_isolated_launch(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-prepare-isolated",
@@ -3215,6 +3268,10 @@ fn run_prepare_isolated_launch(spec: &BrowserSpec) {
         spec.name
     );
     execute_case(prepare_isolated_case(&spec.name), |evidence| {
+        // Pid-free launch selects the system Chrome/Edge installation. Use
+        // Helium's existing PID to prove isolated launch of this exact product.
+        let seed = (spec.name == "helium")
+            .then(|| launch_unprepared_browser(spec, &format!("{scenario}-seed")));
         let target_server = BrowserFixtureServer::start(&standalone_fixture_html());
         let driver_profiles = driver_profile_root();
         let profiles_before = profile_entries(&driver_profiles);
@@ -3224,16 +3281,17 @@ fn run_prepare_isolated_launch(spec: &BrowserSpec) {
         let session = format!("standalone-prepare-{}", spec.name);
         let started = driver.call("start_session", serde_json::json!({ "session": session }));
         assert!(!started.is_error(), "start_session failed: {}", started.raw);
-        driver.start_behavior_recording();
+        start_prepare_recording(&mut driver, spec);
 
-        let prepared = driver.call(
-            "browser_prepare",
-            serde_json::json!({
-                "session": session,
-                "allow_launch": true,
-                "profile": {"mode": "isolated_new"},
-            }),
-        );
+        let mut request = serde_json::json!({
+            "session": session,
+            "allow_launch": true,
+            "profile": {"mode": "isolated_new"},
+        });
+        if let Some(fixture) = seed.as_ref() {
+            request["pid"] = serde_json::json!(fixture.pid as i64);
+        }
+        let prepared = driver.call("browser_prepare", request);
         assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
         assert_eq!(
             prepared.structured()["action"],
@@ -3739,7 +3797,162 @@ fn run_existing_profile_attach(spec: &BrowserSpec) {
     );
 }
 
+/// Helium has no setup descriptor, so an existing-profile attach without an
+/// endpoint refuses with `browser_route_unavailable` and no setup side effects.
+fn assert_helium_route_refusal(refused: &ToolResponse) {
+    assert_eq!(
+        refused.structured()["refusal"]["code"],
+        "browser_route_unavailable",
+        "{}",
+        refused.raw
+    );
+    assert!(
+        refused.structured()["refusal"]["detail"]["setup_side_effects"].is_null(),
+        "{}",
+        refused.raw
+    );
+}
+
+/// On macOS an existing-profile attach on the user's Space runs only while the
+/// browser is in front, so prove the route refusal there before the
+/// background oracles start (see `prepare_same_space_attachment`).
+fn helium_refusal_in_front(
+    fixture: &mut BrowserFixture,
+    request: &serde_json::Value,
+) -> Option<ToolResponse> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let raised = fixture.driver.call(
+        "bring_to_front",
+        serde_json::json!({ "pid": fixture.pid, "window_id": fixture.window_id }),
+    );
+    assert!(!raised.is_error(), "bring_to_front failed: {}", raised.raw);
+    let refused = fixture.driver.call("browser_prepare", request.clone());
+    assert_helium_route_refusal(&refused);
+    Some(refused)
+}
+
+/// The background attempt under the oracles. On macOS it meets the same-Space
+/// guard and the route refusal proven in front is the observation; elsewhere
+/// the background attempt itself is the route refusal.
+fn helium_background_refusal(
+    fixture: &mut BrowserFixture,
+    request: &serde_json::Value,
+    foreground_refusal: Option<ToolResponse>,
+) -> ToolResponse {
+    let refused = fixture.driver.call("browser_prepare", request.clone());
+    match foreground_refusal {
+        Some(foreground) => {
+            assert_same_space_background_refusal(&refused);
+            foreground
+        }
+        None => {
+            assert_helium_route_refusal(&refused);
+            refused
+        }
+    }
+}
+
+fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
+    let scenario = format!(
+        "{}-helium-standalone-missing-active-port",
+        std::env::consts::OS
+    );
+    execute_case(
+        refusal_case(
+            &spec.name,
+            "browser_prepare_missing_active_port",
+            RefusalCode::BrowserRouteUnavailable,
+        ),
+        |evidence| {
+            let mut fixture = launch_browser(spec, &scenario);
+            // Keep the real browser-owned listener alive. Only remove the
+            // exact endpoint file from this disposable test profile.
+            std::fs::rename(
+                fixture._profile.path().join("DevToolsActivePort"),
+                fixture._profile.path().join("DevToolsActivePort.hidden"),
+            )
+            .expect("hide fixture endpoint file");
+            *evidence = recording_evidence(fixture.driver.recording_dir());
+            start_prepare_recording(&mut fixture.driver, spec);
+            let session = format!("helium-missing-active-port-{}", fixture.pid);
+            let started = fixture
+                .driver
+                .call("start_session", serde_json::json!({"session": session}));
+            assert!(!started.is_error(), "{}", started.raw);
+            let request = serde_json::json!({
+                "pid": fixture.pid as i64, "window_id": fixture.window_id,
+                "session": session, "strategy": {"kind": "existing_profile"}
+            });
+            let foreground_refusal = helium_refusal_in_front(&mut fixture, &request);
+            run_with_background_oracles(&mut fixture, |fixture| {
+                let refused = helium_background_refusal(fixture, &request, foreground_refusal);
+                wait_for_text(&fixture.server, "lbl-counter", "counter=0");
+                Observation::refused(
+                    RefusalCode::BrowserRouteUnavailable,
+                    vec![OracleKind::FixtureState],
+                    refused.text(),
+                    Evidence::default(),
+                )
+            })
+        },
+    );
+}
+
+fn run_helium_setup_refusal(spec: &BrowserSpec) {
+    let scenario = format!("{}-helium-standalone-setup-refusal", std::env::consts::OS);
+    execute_case(
+        refusal_case(
+            &spec.name,
+            "browser_prepare_existing_profile_setup",
+            RefusalCode::BrowserRouteUnavailable,
+        ),
+        |evidence| {
+            let mut fixture = launch_unprepared_browser(spec, &scenario);
+            *evidence = recording_evidence(fixture.driver.recording_dir());
+            start_prepare_recording(&mut fixture.driver, spec);
+            let session = format!("helium-setup-refusal-{}", fixture.pid);
+            let started = fixture
+                .driver
+                .call("start_session", serde_json::json!({"session": session}));
+            assert!(!started.is_error(), "{}", started.raw);
+            let request = serde_json::json!({
+                "pid": fixture.pid as i64, "window_id": fixture.window_id,
+                "session": session, "strategy": {"kind": "existing_profile"}
+            });
+            let foreground_refusal = helium_refusal_in_front(&mut fixture, &request);
+            run_with_background_oracles(&mut fixture, |fixture| {
+                let refused = helium_background_refusal(fixture, &request, foreground_refusal);
+                assert!(devtools_active_port(fixture._profile.path()).is_none());
+                let windows = fixture
+                    .driver
+                    .call("list_windows", serde_json::json!({"pid": fixture.pid}));
+                assert!(
+                    windows.structured()["windows"]
+                        .as_array()
+                        .is_some_and(|windows| windows
+                            .iter()
+                            .any(|window| window["window_id"].as_u64() == Some(fixture.window_id))),
+                    "{}",
+                    windows.raw
+                );
+                Observation::refused(
+                    RefusalCode::BrowserRouteUnavailable,
+                    vec![OracleKind::FixtureState],
+                    refused.text(),
+                    Evidence::default(),
+                )
+            })
+        },
+    );
+}
+
 fn run_existing_profile_setup(spec: &BrowserSpec) {
+    if spec.name == "helium" {
+        run_helium_missing_active_port_refusal(spec);
+        return run_helium_setup_refusal(spec);
+    }
     let scenario = format!(
         "{}-{}-standalone-existing-profile-setup",
         std::env::consts::OS,
@@ -6156,7 +6369,22 @@ fn run_type_replace(spec: &BrowserSpec) {
         spec.name
     );
     execute_case(case(&spec.name, "browser_type_replace"), |evidence| {
-        let mut fixture = launch_browser(spec, &scenario);
+        let base_html = standalone_fixture_html();
+        assert!(
+            base_html.contains("</body>"),
+            "standalone fixture body marker missing"
+        );
+        let html = base_html.replace(
+            "</body>",
+            r#"<input type="email" id="email-input" data-cua-id="email-input"
+                      aria-label="email-input" value="old@example.com" />
+                <input type="date" id="date-input" data-cua-id="date-input"
+                      aria-label="date-input" value="2026-12-13" />
+                <input type="range" id="range-input" data-cua-id="range-input"
+                      aria-label="range-input" value="42" />
+                </body>"#,
+        );
+        let mut fixture = launch_browser_with_html(spec, &scenario, html);
         *evidence = recording_evidence(fixture.driver.recording_dir());
         let session = format!("standalone-type-replace-{}", fixture.pid);
         prepare_same_space_attachment(&mut fixture, &session);
@@ -6164,42 +6392,46 @@ fn run_type_replace(spec: &BrowserSpec) {
             let (target, tab, snapshot) = bind(fixture, &session);
             let input_ref = ref_by_label(&snapshot, "id=txt-input");
             let number_input_ref = ref_by_label(&snapshot, "id=number-input");
+            let email_input_ref = ref_by_label(&snapshot, "id=email-input");
+            let range_input_ref = ref_by_label(&snapshot, "id=range-input");
+            let date_input_ref = ref_by_label(&snapshot, "id=date-input");
 
-            let mut type_text = |text: &str, replace: Option<bool>, mode: Option<&str>| {
-                let mut args = serde_json::json!({
-                    "target_id": target,
-                    "tab_id": tab,
-                    "ref": input_ref,
-                    "text": text,
-                    "session": session,
-                });
-                if let Some(replace) = replace {
-                    args["replace"] = serde_json::json!(replace);
-                }
-                if let Some(mode) = mode {
-                    args["mode"] = serde_json::json!(mode);
-                }
-                let response = fixture.driver.call("browser_type", args);
-                assert_eq!(
-                    response.action_effect(),
-                    Some("unverifiable"),
-                    "{}",
-                    response.raw
-                );
-                response
-            };
+            let mut type_text =
+                |input_ref: &str, text: &str, replace: Option<bool>, mode: Option<&str>| {
+                    let mut args = serde_json::json!({
+                        "target_id": target,
+                        "tab_id": tab,
+                        "ref": input_ref,
+                        "text": text,
+                        "session": session,
+                    });
+                    if let Some(replace) = replace {
+                        args["replace"] = serde_json::json!(replace);
+                    }
+                    if let Some(mode) = mode {
+                        args["mode"] = serde_json::json!(mode);
+                    }
+                    let response = fixture.driver.call("browser_type", args);
+                    assert_eq!(
+                        response.action_effect(),
+                        Some("unverifiable"),
+                        "{}",
+                        response.raw
+                    );
+                    response
+                };
 
             // The default must keep appending. This is the control: without it
             // a passing replace case could simply mean the tool always sets.
-            type_text("first", None, None);
+            type_text(&input_ref, "first", None, None);
             wait_for_value(&fixture.server, "txt-input", "first");
-            type_text("second", None, None);
+            type_text(&input_ref, "second", None, None);
             wait_for_value(&fixture.server, "txt-input", "firstsecond");
 
             // replace=true sets the field instead of extending it. The narrow
             // action result does not duplicate page state; the fixture is the
             // independent postcondition oracle.
-            let replaced = type_text("third🙂", Some(true), None);
+            let replaced = type_text(&input_ref, "third🙂", Some(true), None);
             wait_for_value(&fixture.server, "txt-input", "third🙂");
             assert_eq!(
                 replaced.action_effect(),
@@ -6210,7 +6442,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             assert!(replaced.structured().get("replaced_chars").is_none());
 
             // The trusted keystroke path replaces through the same selection.
-            let replaced_unicode = type_text("fourth", Some(true), Some("keystrokes"));
+            let replaced_unicode = type_text(&input_ref, "fourth", Some(true), Some("keystrokes"));
             wait_for_value(&fixture.server, "txt-input", "fourth");
             assert_eq!(
                 replaced_unicode.action_effect(),
@@ -6220,7 +6452,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             );
 
             // Empty text with replace=true is the only way to clear a field.
-            let cleared = type_text("", Some(true), None);
+            let cleared = type_text(&input_ref, "", Some(true), None);
             wait_for_value(&fixture.server, "txt-input", "");
             assert_eq!(
                 cleared.action_effect(),
@@ -6229,32 +6461,129 @@ fn run_type_replace(spec: &BrowserSpec) {
                 cleared.raw
             );
 
-            // Input types without a real selection API must fail closed. If
-            // this silently proceeded, Input.insertText would append and turn
-            // 42 into 427 while reporting a successful replacement.
-            let unsupported = fixture.driver.call(
-                "browser_type",
-                serde_json::json!({
-                    "target_id": target,
-                    "tab_id": tab,
-                    "ref": number_input_ref,
-                    "text": "7",
-                    "replace": true,
-                    "session": session,
-                }),
-            );
-            assert_eq!(
-                unsupported.action_effect(),
-                Some("refused"),
-                "{}",
-                unsupported.raw
-            );
-            assert!(
-                unsupported.text().contains("browser_action_unavailable"),
-                "{}",
-                unsupported.raw
-            );
-            wait_for_value(&fixture.server, "number-input", "42");
+            // Email and number inputs support select(), but expose no selection
+            // offsets. Both input paths must replace, clear, and refill them.
+            for (id, input_ref, first, second) in [
+                (
+                    "email-input",
+                    &email_input_ref,
+                    "first@example.com",
+                    "next@example.com",
+                ),
+                ("number-input", &number_input_ref, "123", "456"),
+            ] {
+                for mode in ["insert_text", "keystrokes"] {
+                    for text in [first, second, "", first, "", ""] {
+                        type_text(input_ref, text, Some(true), Some(mode));
+                        wait_for_value(&fixture.server, id, text);
+                    }
+                }
+            }
+
+            // A half-entered exponent is visible text even though value is
+            // empty. Check Chromium's badInput flag, not just the value oracle.
+            let page_ws = cdp_page_websocket_for_url(fixture.cdp_port, fixture.server.page_url());
+            for mode in ["insert_text", "keystrokes"] {
+                type_text(&number_input_ref, "", Some(true), Some(mode));
+                type_text(&number_input_ref, "1e", None, Some("keystrokes"));
+                let invalid_number = harness_cdp_call_at_url(
+                    &page_ws,
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": "(() => { const n = document.getElementById('number-input'); return {value:n.value,badInput:n.validity.badInput}; })()",
+                        "returnByValue": true,
+                    }),
+                );
+                assert_eq!(
+                    invalid_number["result"]["value"],
+                    serde_json::json!({"value":"","badInput":true})
+                );
+                type_text(&number_input_ref, "5", Some(true), Some(mode));
+                wait_for_value(&fixture.server, "number-input", "5");
+                type_text(&number_input_ref, "", Some(true), Some(mode));
+                type_text(&number_input_ref, "1e", None, Some("keystrokes"));
+                type_text(&number_input_ref, "", Some(true), Some(mode));
+                let cleared_number = harness_cdp_call_at_url(
+                    &page_ws,
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": "document.getElementById('number-input').validity.badInput",
+                        "returnByValue": true,
+                    }),
+                );
+                assert_eq!(
+                    cleared_number["result"]["value"], false,
+                    "hidden numeric buffer was not cleared: {cleared_number}"
+                );
+                type_text(&number_input_ref, "5", None, Some(mode));
+                wait_for_value(&fixture.server, "number-input", "5");
+            }
+
+            // Email sanitizes value while its editor retains whitespace.
+            // Clearing must delete that selection, including whitespace alone.
+            for mode in ["insert_text", "keystrokes"] {
+                for text in [" first@example.com ", "   "] {
+                    type_text(&email_input_ref, text, Some(true), Some(mode));
+                    wait_for_value(&fixture.server, "email-input", text.trim());
+                    type_text(&email_input_ref, "", Some(true), Some(mode));
+                    wait_for_value(&fixture.server, "email-input", "");
+                    let cleared_selection = harness_cdp_call_at_url(
+                        &page_ws,
+                        "Runtime.evaluate",
+                        serde_json::json!({
+                            "expression": "document.getSelection().toString()",
+                            "returnByValue": true,
+                        }),
+                    );
+                    assert_eq!(
+                        cleared_selection["result"]["value"], "",
+                        "email editor retained text: {cleared_selection}"
+                    );
+                }
+            }
+
+            // A date input reaches selection but cannot expose a verified
+            // text selection. A slider is rejected by the earlier editability
+            // check. Neither may be admitted just because offsets are null.
+            for (input_ref, id, value, code) in [
+                (
+                    &date_input_ref,
+                    "date-input",
+                    "2026-12-13",
+                    "browser_action_unavailable",
+                ),
+                (
+                    &range_input_ref,
+                    "range-input",
+                    "42",
+                    "browser_input_trust_unavailable",
+                ),
+            ] {
+                let unsupported = fixture.driver.call(
+                    "browser_type",
+                    serde_json::json!({
+                        "target_id": target,
+                        "tab_id": tab,
+                        "ref": input_ref,
+                        "text": "7",
+                        "replace": true,
+                        "session": session,
+                    }),
+                );
+                assert_eq!(
+                    unsupported.action_effect(),
+                    Some("refused"),
+                    "{}",
+                    unsupported.raw
+                );
+                assert_eq!(
+                    unsupported.structured()["error"]["code"],
+                    code,
+                    "{}",
+                    unsupported.raw
+                );
+                wait_for_value(&fixture.server, id, value);
+            }
 
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         })

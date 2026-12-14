@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -113,13 +114,91 @@ impl LaunchReply {
     }
 }
 
-/// Run the launch from a clean copy of the driver executable and return the
-/// launched app's pid.
-pub(crate) fn launch(request: &LaunchRequest) -> Result<i32, LaunchError> {
-    let helper = std::env::current_exe().map_err(|error| {
-        LaunchError::Helper(format!("cannot locate the driver executable: {error}"))
-    })?;
-    launch_with_helper(&helper, &[LAUNCH_HELPER_ARG], request)
+static SELF_IS_LAUNCH_HELPER: AtomicBool = AtomicBool::new(false);
+
+/// Record that this process's executable answers [`LAUNCH_HELPER_ARG`] at startup.
+///
+/// Only the standalone `cua-driver` binary calls this. In an embedded SDK host
+/// (`python3`, `node`, or a Rust caller), `std::env::current_exe()` points to the
+/// host executable instead, so [`launch_with_outcome`] must not spawn it with
+/// `--cua-internal-launch-app`.
+pub fn mark_current_exe_is_launch_helper() {
+    SELF_IS_LAUNCH_HELPER.store(true, Ordering::Release);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnvironmentIsolation {
+    IsolatedByHelper,
+    InheritsHostProcess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaunchOutcome {
+    pub pid: i32,
+    pub environment_isolation: EnvironmentIsolation,
+}
+
+impl LaunchOutcome {
+    pub(crate) const fn inherits_host_environment(self) -> bool {
+        matches!(
+            self.environment_isolation,
+            EnvironmentIsolation::InheritsHostProcess
+        )
+    }
+}
+
+/// Run the launch from a clean copy of the driver executable when running
+/// inside `cua-driver`, or in-process with the explicit launch environment when
+/// the current executable is an embedded SDK host.
+pub(crate) fn launch_with_outcome(request: &LaunchRequest) -> Result<LaunchOutcome, LaunchError> {
+    launch_for_executable_mode(request, SELF_IS_LAUNCH_HELPER.load(Ordering::Acquire))
+}
+
+fn launch_for_executable_mode(
+    request: &LaunchRequest,
+    current_exe_is_helper: bool,
+) -> Result<LaunchOutcome, LaunchError> {
+    launch_for_executable_mode_with(
+        request,
+        current_exe_is_helper,
+        || {
+            let helper = std::env::current_exe().map_err(|error| {
+                LaunchError::Helper(format!("cannot locate the driver executable: {error}"))
+            })?;
+            launch_with_helper(&helper, &[LAUNCH_HELPER_ARG], request)
+        },
+        super::nsworkspace::open_in_this_process,
+    )
+}
+
+fn launch_for_executable_mode_with<H, I>(
+    request: &LaunchRequest,
+    current_exe_is_helper: bool,
+    run_helper: H,
+    run_in_process: I,
+) -> Result<LaunchOutcome, LaunchError>
+where
+    H: FnOnce() -> Result<i32, LaunchError>,
+    I: FnOnce(&LaunchRequest) -> Result<i32, LaunchError>,
+{
+    if current_exe_is_helper {
+        let pid = run_helper()?;
+        return Ok(LaunchOutcome {
+            pid,
+            environment_isolation: EnvironmentIsolation::IsolatedByHelper,
+        });
+    }
+
+    tracing::debug!(
+        target: "platform_macos::apps::launch_helper",
+        app = %request.app,
+        "host executable is not cua-driver; launching in-process with explicit environment (app also inherits host process environment)"
+    );
+    let pid = run_in_process(request)?;
+    Ok(LaunchOutcome {
+        pid,
+        environment_isolation: EnvironmentIsolation::InheritsHostProcess,
+    })
 }
 
 /// The command that starts the helper: `helper args...` with the driver's
@@ -693,5 +772,54 @@ mod tests {
     #[test]
     fn helper_flag_is_not_requested_in_a_normal_process() {
         assert_eq!(run_launch_helper_if_requested(), None);
+    }
+
+    #[test]
+    fn non_driver_host_runs_in_process_and_reports_inherited_host_env() {
+        let mut request =
+            request_with_env(BTreeMap::from([("CALLER_VAR".to_owned(), "1".to_owned())]));
+        request.arguments = vec!["--flag".to_owned()];
+
+        let outcome = launch_for_executable_mode_with(
+            &request,
+            false,
+            || panic!("helper path must not be invoked when current_exe is not cua-driver"),
+            |seen| {
+                assert_eq!(seen, &request);
+                Ok(4242)
+            },
+        )
+        .expect("in-process launch");
+
+        assert_eq!(outcome.pid, 4242);
+        assert!(outcome.inherits_host_environment());
+        assert_eq!(
+            outcome.environment_isolation,
+            EnvironmentIsolation::InheritsHostProcess
+        );
+    }
+
+    #[test]
+    fn driver_binary_uses_helper_and_never_falls_back_in_process() {
+        let request = request_with_env(BTreeMap::new());
+
+        let ok_outcome = launch_for_executable_mode_with(
+            &request,
+            true,
+            || Ok(31337),
+            |_| panic!("in-process fallback must never run inside cua-driver binary"),
+        )
+        .expect("helper launch");
+        assert_eq!(ok_outcome.pid, 31337);
+        assert!(!ok_outcome.inherits_host_environment());
+
+        let err = launch_for_executable_mode_with(
+            &request,
+            true,
+            || Err(LaunchError::Helper("helper exited".to_owned())),
+            |_| panic!("helper failure must not fall back in-process"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, LaunchError::Helper(_)), "{err:?}");
     }
 }

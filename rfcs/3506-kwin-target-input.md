@@ -3,7 +3,7 @@ title: Target-addressable KWin input delivery for KDE/Wayland
 authors:
   - netbospl
 created: 2026-09-01
-last_updated: 2026-12-13
+last_updated: 2026-12-14
 status: review
 discussion: https://github.com/trycua/cua/issues/3506
 rfc_pr: https://github.com/trycua/cua/pull/3507
@@ -14,7 +14,34 @@ superseded_by:
 
 # RFC: Target-addressable KWin input delivery for KDE/Wayland
 
-## Summary — status after #9088 (2026-12-13)
+## Summary — status after #9088 (2026-12-14)
+
+### Verified investigation checkpoint
+
+The [consolidated report and compliance matrix](3506/validation-2026-12-14/README.md)
+select reproducible, sanitized evidence with original/published hash mapping.
+At current upstream main `35a52b1cc816f6b4f227ada223587ea7f91a4c53`, five
+independent KWin 6.6.7 container sessions delivered 10/10 paired releases to B
+after press on A, while 5/5 same-focus controls released on A. No release-induced
+text mutation or stuck Shift was observed. This is a direct libei/source-helper
+boundary experiment, **not Driver-generated paired-release delivery**.
+
+Twelve actual pinned Hermes generic-backend/MCP/published-Driver/KWin/GTK fault
+trials and six matched controls establish bounded timeout-unknown/no-automatic-
+replay behavior. Terminated transport instead exposed MCP 2.3.0 `Connection
+closed` exceptions and required explicit caller restart; manual resubmission
+produced `aa` or `wxywxy`. Full agent-loop behavior, partial-prefix interruption,
+persistent native deduplication and comprehensive reconnect/restart guarantees
+remain unverified. Gate counters are not receiver-confirmed text progress.
+
+These observations qualify the remaining contract; they do not certify it.
+Preserve intentional compositor modifier cleanup while requiring that cleanup
+not dispatch transitions to an unrelated application. Native Wayland,
+independently admitted XWayland and X11 routes remain in scope; no weaker global
+fallback is authorized. The historical pre-gate failures below do not describe
+the merged implementation. The new matrix distinguishes verified implementation,
+source observations, limitations, unsupported capabilities and outstanding tests.
+
 
 [PR #9088](https://github.com/trycua/cua/pull/9088) merged on 2026-12-02,
 incorporating astrovm's #7070 KWin input-gate implementation into upstream.
@@ -24,7 +51,7 @@ propose a competing implementation or claim authorship of the merged gate.
 It remains in `review` as a proposed safety and acceptance contract for the
 existing implementation and any future extensions.
 
-At upstream snapshot `2518b9956d736d3cf2c1fcb869d6841e35220413`, the optional
+At upstream snapshot `35a52b1cc816f6b4f227ada223587ea7f91a4c53`, the optional
 KWin helper protocol 2 gates portal/libei events inside KWin for foreground
 window-scoped keyboard and pointer operations. Without the gate, the KWin
 raw-input route refuses; raw background input remains unsupported. The gate
@@ -45,7 +72,8 @@ RFC constitutes full target-safety or lifecycle certification.
   exact-window request. Preserve independently admitted X11/XWayland routes.
 - Run the existing helper container suite and focused negative regressions at
   a pinned upstream SHA, then qualify representative live KWin versions and
-  applications. No new build or live test was performed for this update.
+  applications. The linked 2026-12-14 investigation supplies bounded container
+  evidence; canonical real-Plasma qualification remains outstanding.
 
 [PR #7683](https://github.com/trycua/cua/pull/7683) is a small, independent
 metadata correction: `bring_to_front` activation does not bind a later

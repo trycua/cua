@@ -103,8 +103,9 @@ pub struct AXNode {
     pub enabled: Option<bool>,
     /// AXSelected. `None` when the app doesn't report the attribute.
     pub selected: Option<bool>,
-    /// AXURL of a link — the target a press would navigate to. Read only for
-    /// actionable `AXLink` nodes; `None` everywhere else.
+    /// AXURL: a link's navigation target, or a web area's document URL. Read
+    /// only for actionable `AXLink` and `AXWebArea` nodes; `None` everywhere
+    /// else.
     pub url: Option<String>,
     /// True when this node is an AX web-document root or descends from one.
     /// This trust marker is independent of actionable ancestry because

@@ -1503,9 +1503,9 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
     if node.in_web_content {
         entry["in_web_content"] = serde_json::Value::Bool(true);
     }
-    // A link's navigation target (AXURL). Without it a caller reading
-    // web content could see a link's text but not where it leads, and
-    // would have to press it to find out.
+    // AXURL: a link's navigation target, so a caller sees where it leads
+    // without pressing it, or a web area's document URL, so a caller can
+    // tell which tab's page the tree shows.
     if let Some(url) = node.url.clone() {
         entry["url"] = serde_json::Value::String(url);
     }

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.76.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.1...cua-driver-rs-v0.76.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cua-driver:** send keys for an Open or Save sheet to the service that draws it ([#9631](https://github.com/trycua/cua/issues/9631)) ([659d68a](https://github.com/trycua/cua/commit/659d68a99da4788c714a5e532cc0f2b91fa03f2f))
+
 ## [0.76.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.0...cua-driver-rs-v0.76.1) (2026-12-14)
 
 

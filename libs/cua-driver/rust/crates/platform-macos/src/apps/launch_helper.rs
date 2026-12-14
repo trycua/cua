@@ -114,53 +114,34 @@ impl LaunchReply {
     }
 }
 
-static SELF_IS_LAUNCH_HELPER: AtomicBool = AtomicBool::new(false);
+static CURRENT_EXE_IS_LAUNCH_HELPER: AtomicBool = AtomicBool::new(false);
 
-/// Record that this process's executable answers [`LAUNCH_HELPER_ARG`] at startup.
+/// Record that this process's executable answers [`LAUNCH_HELPER_ARG`] at
+/// startup.
 ///
-/// Only the standalone `cua-driver` binary calls this. In an embedded SDK host
-/// (`python3`, `node`, or a Rust caller), `std::env::current_exe()` points to the
-/// host executable instead, so [`launch_with_outcome`] must not spawn it with
-/// `--cua-internal-launch-app`.
+/// Only the `cua-driver` binary calls this. In an embedded SDK host
+/// (`python3`, `node`, or a Rust caller) `std::env::current_exe()` is the
+/// host, which does not answer the argument, so [`launch`] makes the call in
+/// this process instead.
 pub fn mark_current_exe_is_launch_helper() {
-    SELF_IS_LAUNCH_HELPER.store(true, Ordering::Release);
+    CURRENT_EXE_IS_LAUNCH_HELPER.store(true, Ordering::Release);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EnvironmentIsolation {
-    IsolatedByHelper,
-    InheritsHostProcess,
-}
-
+/// A launched app's pid, and whether it also got the caller's environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LaunchOutcome {
     pub pid: i32,
-    pub environment_isolation: EnvironmentIsolation,
+    /// The LaunchServices call was made in this process, so the app got this
+    /// process's environment under the launch environment.
+    pub inherits_host_environment: bool,
 }
 
-impl LaunchOutcome {
-    pub(crate) const fn inherits_host_environment(self) -> bool {
-        matches!(
-            self.environment_isolation,
-            EnvironmentIsolation::InheritsHostProcess
-        )
-    }
-}
-
-/// Run the launch from a clean copy of the driver executable when running
-/// inside `cua-driver`, or in-process with the explicit launch environment when
-/// the current executable is an embedded SDK host.
-pub(crate) fn launch_with_outcome(request: &LaunchRequest) -> Result<LaunchOutcome, LaunchError> {
-    launch_for_executable_mode(request, SELF_IS_LAUNCH_HELPER.load(Ordering::Acquire))
-}
-
-fn launch_for_executable_mode(
-    request: &LaunchRequest,
-    current_exe_is_helper: bool,
-) -> Result<LaunchOutcome, LaunchError> {
-    launch_for_executable_mode_with(
+/// Run the launch from a clean copy of the driver executable, or, when this
+/// executable is not the driver, make the call in this process.
+pub(crate) fn launch(request: &LaunchRequest) -> Result<LaunchOutcome, LaunchError> {
+    launch_with(
         request,
-        current_exe_is_helper,
+        CURRENT_EXE_IS_LAUNCH_HELPER.load(Ordering::Acquire),
         || {
             let helper = std::env::current_exe().map_err(|error| {
                 LaunchError::Helper(format!("cannot locate the driver executable: {error}"))
@@ -171,33 +152,26 @@ fn launch_for_executable_mode(
     )
 }
 
-fn launch_for_executable_mode_with<H, I>(
+fn launch_with(
     request: &LaunchRequest,
     current_exe_is_helper: bool,
-    run_helper: H,
-    run_in_process: I,
-) -> Result<LaunchOutcome, LaunchError>
-where
-    H: FnOnce() -> Result<i32, LaunchError>,
-    I: FnOnce(&LaunchRequest) -> Result<i32, LaunchError>,
-{
+    run_helper: impl FnOnce() -> Result<i32, LaunchError>,
+    run_in_process: impl FnOnce(&LaunchRequest) -> Result<i32, LaunchError>,
+) -> Result<LaunchOutcome, LaunchError> {
     if current_exe_is_helper {
-        let pid = run_helper()?;
         return Ok(LaunchOutcome {
-            pid,
-            environment_isolation: EnvironmentIsolation::IsolatedByHelper,
+            pid: run_helper()?,
+            inherits_host_environment: false,
         });
     }
-
     tracing::debug!(
         target: "platform_macos::apps::launch_helper",
         app = %request.app,
-        "host executable is not cua-driver; launching in-process with explicit environment (app also inherits host process environment)"
+        "host executable is not cua-driver; launching in this process"
     );
-    let pid = run_in_process(request)?;
     Ok(LaunchOutcome {
-        pid,
-        environment_isolation: EnvironmentIsolation::InheritsHostProcess,
+        pid: run_in_process(request)?,
+        inherits_host_environment: true,
     })
 }
 
@@ -780,7 +754,7 @@ mod tests {
             request_with_env(BTreeMap::from([("CALLER_VAR".to_owned(), "1".to_owned())]));
         request.arguments = vec!["--flag".to_owned()];
 
-        let outcome = launch_for_executable_mode_with(
+        let outcome = launch_with(
             &request,
             false,
             || panic!("helper path must not be invoked when current_exe is not cua-driver"),
@@ -791,11 +765,12 @@ mod tests {
         )
         .expect("in-process launch");
 
-        assert_eq!(outcome.pid, 4242);
-        assert!(outcome.inherits_host_environment());
         assert_eq!(
-            outcome.environment_isolation,
-            EnvironmentIsolation::InheritsHostProcess
+            outcome,
+            LaunchOutcome {
+                pid: 4242,
+                inherits_host_environment: true
+            }
         );
     }
 
@@ -803,17 +778,22 @@ mod tests {
     fn driver_binary_uses_helper_and_never_falls_back_in_process() {
         let request = request_with_env(BTreeMap::new());
 
-        let ok_outcome = launch_for_executable_mode_with(
+        let ok_outcome = launch_with(
             &request,
             true,
             || Ok(31337),
             |_| panic!("in-process fallback must never run inside cua-driver binary"),
         )
         .expect("helper launch");
-        assert_eq!(ok_outcome.pid, 31337);
-        assert!(!ok_outcome.inherits_host_environment());
+        assert_eq!(
+            ok_outcome,
+            LaunchOutcome {
+                pid: 31337,
+                inherits_host_environment: false
+            }
+        );
 
-        let err = launch_for_executable_mode_with(
+        let err = launch_with(
             &request,
             true,
             || Err(LaunchError::Helper("helper exited".to_owned())),

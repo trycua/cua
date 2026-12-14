@@ -230,7 +230,8 @@ impl Tool for LaunchAppTool {
             || creates_new_instance;
 
         // Move the launch closure inputs into spawn_blocking. The
-        // blocking task returns (pid, app_info, windows). Suppression
+        // blocking task returns (pid, app_info, windows, whether the app
+        // inherited the host environment). Suppression
         // upgrade happens AFTER the blocking call returns (back on the
         // async runtime), then we sleep holding the targeted lease.
         let launch_result = tokio::task::spawn_blocking(move || {
@@ -240,9 +241,9 @@ impl Tool for LaunchAppTool {
                     && env.is_empty()
                     && !creates_new_instance
                 {
-                    crate::apps::launch_app_with_outcome(bid)?
+                    crate::apps::launch_app(bid)?
                 } else {
-                    crate::apps::launch_with_urls_by_bundle_with_outcome(
+                    crate::apps::launch_with_urls_by_bundle(
                         bid,
                         &urls,
                         &additional_arguments,
@@ -257,9 +258,9 @@ impl Tool for LaunchAppTool {
                     && env.is_empty()
                     && !creates_new_instance
                 {
-                    crate::apps::launch_located_with_outcome(located)?
+                    crate::apps::launch_located(located)?
                 } else {
-                    crate::apps::launch_with_urls_located_with_outcome(
+                    crate::apps::launch_with_urls_located(
                         located,
                         &urls,
                         &additional_arguments,
@@ -279,7 +280,7 @@ impl Tool for LaunchAppTool {
                 apps.into_iter().find(|a| a.pid == pid)
             };
 
-            Ok::<_, anyhow::Error>((pid, app_info, windows, outcome.inherits_host_environment()))
+            Ok::<_, anyhow::Error>((pid, app_info, windows, outcome.inherits_host_environment))
         })
         .await;
 

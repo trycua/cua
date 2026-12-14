@@ -52,8 +52,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_foundation::{NSAppleEventDescriptor, NSArray, NSDictionary, NSError, NSString, NSURL};
 
-pub(crate) use super::launch_helper::LaunchOutcome;
-use super::launch_helper::LaunchRequest;
+use super::launch_helper::{LaunchOutcome, LaunchRequest};
 
 /// FourCharCode helper — packs a 4-byte ASCII tag into a `u32` the same way
 /// Apple's CoreServices headers do (`kCoreEventClass = 'aevt'` etc).
@@ -180,32 +179,24 @@ impl LaunchRequest {
 ///   * a filesystem path to an `.app` bundle (`/Applications/Foo.app`),
 ///   * a URL string with a scheme (`file:///...`, `http://...`).
 ///
-/// Returns the pid of the launched (or reopened) app. The LaunchServices
-/// call is made by the launch helper, so the app gets exactly the launch
-/// environment and none of the driver's own variables.
-pub fn open_application(app_url: &str, cfg: &OpenConfig) -> Result<i32, LaunchError> {
-    open_application_with_outcome(app_url, cfg).map(|outcome| outcome.pid)
-}
-
-pub(crate) fn open_application_with_outcome(
+/// Returns the pid of the launched (or reopened) app. In `cua-driver` the
+/// LaunchServices call is made by the launch helper, so the app gets exactly
+/// the launch environment and none of the driver's own variables; in an
+/// embedded host the outcome says the app also inherited the host's.
+pub(crate) fn open_application(
     app_url: &str,
     cfg: &OpenConfig,
 ) -> Result<LaunchOutcome, LaunchError> {
-    super::launch_helper::launch_with_outcome(&super::launch_helper::LaunchRequest::new(
-        app_url,
-        &[],
-        cfg,
-    ))
+    super::launch_helper::launch(&LaunchRequest::new(app_url, &[], cfg))
 }
 
 /// Make the LaunchServices call for `request` from this process.
 ///
 /// LaunchServices gives the app this process's environment merged with the
-/// request's. The `cua-driver` helper starts with only `request.environment`;
-/// embedded SDK hosts call this directly when no driver helper binary exists.
-pub(crate) fn open_in_this_process(
-    request: &super::launch_helper::LaunchRequest,
-) -> Result<i32, LaunchError> {
+/// request's. The `cua-driver` launch helper starts with only
+/// `request.environment`; an embedded SDK host, which has no helper, calls
+/// this directly.
+pub(crate) fn open_in_this_process(request: &LaunchRequest) -> Result<i32, LaunchError> {
     let cfg = OpenConfig {
         arguments: request.arguments.clone(),
         environment: Default::default(),
@@ -284,24 +275,13 @@ fn unhide_without_activating(running: &NSRunningApplication) {
 ///                         configuration: cfg) { app, err in … }
 /// ```
 ///
-/// Returns the pid of the app. Like [`open_application`], the call is made
-/// by the launch helper.
-pub fn open_urls_with_application(
-    urls: &[String],
-    app_url: &str,
-    cfg: &OpenConfig,
-) -> Result<i32, LaunchError> {
-    open_urls_with_application_with_outcome(urls, app_url, cfg).map(|outcome| outcome.pid)
-}
-
-pub(crate) fn open_urls_with_application_with_outcome(
+/// Returns the pid of the app. The call is made like [`open_application`]'s.
+pub(crate) fn open_urls_with_application(
     urls: &[String],
     app_url: &str,
     cfg: &OpenConfig,
 ) -> Result<LaunchOutcome, LaunchError> {
-    super::launch_helper::launch_with_outcome(&super::launch_helper::LaunchRequest::new(
-        app_url, urls, cfg,
-    ))
+    super::launch_helper::launch(&LaunchRequest::new(app_url, urls, cfg))
 }
 
 fn open_urls_with_application_in_this_process(

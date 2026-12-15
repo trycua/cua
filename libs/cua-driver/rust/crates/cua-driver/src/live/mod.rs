@@ -202,6 +202,22 @@ fn dispatched(desktop_hover: bool, data: &Value) -> bool {
 }
 
 impl Live {
+    fn delivery_notice(&self) -> String {
+        let mut notice = String::from(if self.foreground {
+            "Foreground delivery can change focus and move the pointer."
+        } else {
+            "Background delivery targets this app without switching to foreground input. Named controls can work behind other windows. The app can still open dialogs."
+        });
+        if self.desktop_hover {
+            notice.push_str(" Hover moves the desktop pointer and may show other apps.");
+        }
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        if self.private_pointer.is_some() {
+            notice.push_str(" Drags use a separate pointer on this private display.");
+        }
+        notice
+    }
+
     async fn windows(&self) -> Result<Windows> {
         let r = call(
             &self.driver,
@@ -510,8 +526,9 @@ impl Live {
             )
             .await;
             log.push(format!(
-                "Watching via {}. Use only the current image for input.",
-                camera.backend
+                "Watching via {}. {} Use only the current image for input.",
+                camera.backend,
+                self.delivery_notice()
             ));
             self.camera = Some(camera);
         }
@@ -525,7 +542,7 @@ impl Live {
             {
                 if !rects.is_empty() {
                     log.push(format!(
-                        "Avoid these covered areas during drag [left,top,right,bottom]: {}. Use uncovered parts of both items, including along the entire path.",
+                        "Drag paths must avoid covered areas [left,top,right,bottom]: {}. This restriction applies to drags only. Use uncovered parts of both items.",
                         json!(rects)
                     ));
                 }
@@ -594,7 +611,6 @@ async fn session(
         stopped: false,
     };
     let result = transport::serve(&mut live, viewer).await;
-    live.stop().await;
     live.driver.shutdown().await?;
     result
 }

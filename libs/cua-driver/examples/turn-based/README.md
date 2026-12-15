@@ -78,6 +78,8 @@ A tool caller can supply a string or integer `_meta.progressToken` for per-step 
 
 A second concurrent plan returns `-32000`. An explicit stop while a plan is running ends the session, returns `-32800` to the interrupted call and puts the partial result in `error.data`. MCP cancellation of the running request or disconnect also ends the session. Actions already dispatched to the OS cannot be recalled. Check for their effects before retrying.
 
+Keep reading the stdio connection even when the viewer is paused. A separate writer lets the actor receive Stop while a large preview is in flight. At 8 MiB of pending output, only replies up to 64 KiB can still queue. Exceeding that limit or filling the 16-slot queue ends the session and can drop pending receipts. Driver revokes input and capture before waiting up to two seconds for final replies to drain.
+
 ## Capture and permissions
 
 The display-only worker reads through the SDK without walking the accessibility tree. Native repaint events coalesce, with at most one ordinary read per 80 ms and a three-second heartbeat. Pixel guards can request a fresh read immediately. A sampled fallback reads every 160 ms. A bounded ring retains four distinct consecutive frames of up to 3 MiB encoded each in memory. Capture ends on stop, capture failure or 45 seconds without a new actor view. An expired view cannot send input. Sampling can miss transients. There is no audio, microphone, persistent recording or WebRTC service.
@@ -91,7 +93,7 @@ The display-only worker reads through the SDK without walking the accessibility 
 
 On macOS and Windows, if the native subscription cannot supply a first frame, Driver reports `sampled` and continues only if the SDK can still capture the window. On X11 a separate popup does not appear in the parent image. Select a listed dialog by its window ID. PID selection narrows the tool surface. It cannot sandbox effects of the app or protect against OS identifier reuse. Visual equality cannot rule out a race between checking and input.
 
-Delivery defaults to background. The host can choose `--foreground`, which may change focus and move the pointer. Driver never upgrades delivery automatically. Two additional grants are specific to private Linux X11 desktops.
+Delivery defaults to background. The tool description and the first view report the host's choice. The host can choose `--foreground`, which may change focus and move the pointer. Driver never upgrades delivery automatically. Two additional grants are specific to private Linux X11 desktops.
 
 - `--desktop-hover` permits real pointer motion and desktop popup observation on hover. This can include other apps. Use an isolated foreground session. It requires a 1:1 window screenshot and never enables desktop clicks.
 - `--private-xvfb` permits an independent non-core XI2 pointer for unmodified left-button background drags on a local, same-user Xvfb server. Use a disposable display. The pointer is parked and reused until that server exits. Avoid the reported covered areas along the entire path. The driver rechecks the path during motion. Some toolkits ignore this pointer. Do not combine this grant with either foreground option.

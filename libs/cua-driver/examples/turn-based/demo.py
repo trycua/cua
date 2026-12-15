@@ -52,12 +52,14 @@ async def exercise(client, fixture, updates):
         return image.blob
 
     await client.initialize()
-    assert [tool.name for tool in (await client.list_tools()).tools] == ["computer"]
+    (computer,) = (await client.list_tools()).tools
+    assert computer.name == "computer" and "Background delivery" in computer.description
     assert [r.uri for r in (await client.list_resources()).resources] == [PREVIEW]
     await client.subscribe_resource(PREVIEW)
     await no_preview()
     assert await command("0 Continue") == "armed"
-    assert "Current view 1" in await turn()
+    initial = await turn()
+    assert "Current view 1" in initial and "Background delivery" in initial
     parent = latest["window"]
     first = await preview()
     # Simulate inference while the app changes independently of the client.
@@ -160,9 +162,16 @@ async def interrupt(client, fixture, supervised):
         denied = await client.call_tool("computer", plan)
         assert denied.isError and "No input queued" in denied.content[0].text
     counts = data["_meta"]["ai.cua/live"]
-    assert counts["completed"] == 1 and counts["unattempted"] >= 1
-    assert counts["missing_receipt"] == (counts["attempted"] == 2)
+    assert counts["completed"] == 1 and counts["attempted"] in (1, 2)
+    assert counts["unattempted"] == 3 - counts["attempted"]
     assert counts["view"] is None and all(c["type"] == "text" for c in data["content"])
+    messages = [c["text"] for c in data["content"]]
+    assert messages[-1] == "Stopped. Check earlier actions before retrying."
+    # Stop can race the failed expectation's receipt, including during capture.
+    steps = [message for message in messages if message.startswith("Action ")]
+    assert 1 <= len(steps) <= counts["attempted"]
+    assert all(line.startswith(f"Action {i}: ") for i, line in enumerate(steps, 1))
+    assert counts["missing_receipt"] == (len(steps) < counts["attempted"])
     fixture.stdin.write(b"log\n")
     assert (await fixture.stdout.readline()).decode().strip() == "Continue Completed Review Changed"
     print("Stopped a running plan after the first receipt. No later click reached the app.")

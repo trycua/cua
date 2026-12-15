@@ -133,7 +133,7 @@ dirs = "5"
 [features]
 default = []
 linux-example = []
-experimental-live = ["x11rb/damage"]
+experimental-live = ["x11rb/damage", "cua-driver-core/experimental-live"]
 # GNOME/KDE input is pure Rust plus libxkbcommon, which is available in the
 # Debian 11 release container. Ashpd's RemoteDesktop API exposes ScreenCast
 # stream metadata, so its lightweight screencast module is required here too.

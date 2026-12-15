@@ -1161,6 +1161,8 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         if !browser_origins.is_empty() {
             const ORIGIN_BYPASS_TOOLS: &[&str] = &[
                 "page",
+                #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+                "live_tree",
                 "click",
                 "double_click",
                 "right_click",

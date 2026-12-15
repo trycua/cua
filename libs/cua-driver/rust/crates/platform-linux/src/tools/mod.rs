@@ -47,6 +47,8 @@ mod launch_app;
 mod list_apps;
 #[cfg(target_os = "linux")]
 mod list_windows;
+#[cfg(all(target_os = "linux", feature = "experimental-live"))]
+mod live_tree;
 #[cfg(target_os = "linux")]
 mod mouse_button_down;
 #[cfg(target_os = "linux")]

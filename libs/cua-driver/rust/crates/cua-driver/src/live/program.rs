@@ -74,6 +74,11 @@ impl Turn {
             "pid":pid, "window_id":id, "session":"live-actor", "include_screenshot":true,
             "max_image_dimension":1024, "max_elements":120
         });
+        if !self.image_only {
+            // Build the navigation summary from trusted row identities.
+            // The default Markdown view discards structured elements.
+            args["tree_format"] = json!("both");
+        }
         if let Some(query) = &self.query {
             args["query"] = json!(query);
         } else if self.image_only {
@@ -100,6 +105,7 @@ pub enum Action {
     Key(String),
     Shortcut(String),
     Menu(Vec<String>),
+    Tree(Tree),
     Insert(String),
     Scroll(#[serde(deserialize_with = "scroll")] (u32, u32, String, u32)),
     Set((Control, String)),
@@ -107,6 +113,21 @@ pub enum Action {
     Hover([u32; 2]),
     Drag([u32; 4]),
     Expect(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tree {
+    row: u32,
+    action: Branch,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Branch {
+    Expand,
+    Collapse,
+    Open,
 }
 
 // Some tool clients serialize a mixed array as strings. Only these
@@ -138,6 +159,36 @@ pub enum Control {
 }
 
 impl Action {
+    // X11 normally waits for a new window after *every* native foreground
+    // transaction, even the focus click and keystrokes of one edit. The
+    // live host follows a final action with a fresh window list and view.
+    // Between steps, retain the longer watch for activations and any key
+    // that could open a menu or dialog. Plain edits already arm the host's
+    // delayed-dialog guard before the next activation.
+    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+    pub fn observed_by_host(&self, last: bool) -> bool {
+        last || match self {
+            Self::Set(_) | Self::Type(_) | Self::Insert(_) => !self.is_text_block(),
+            Self::Shortcut(name) => name == "select_all",
+            Self::Scroll(_) => true,
+            _ => false,
+        }
+    }
+
+    // A control key, large insertion, activation or shortcut ends the
+    // sequence. Never hand an open focus guard across a layout decision.
+    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+    pub fn typing(&self) -> bool {
+        match self {
+            Self::Insert(text) => !self.is_text_block() && !text.chars().any(char::is_control),
+            Self::Key(key) => matches!(
+                key.as_str(),
+                "tab" | "left" | "right" | "up" | "down" | "home" | "end"
+            ),
+            _ => false,
+        }
+    }
+
     pub fn is_text_block(&self) -> bool {
         match self {
             Self::Insert(text) | Self::Type((_, text)) | Self::Set((_, text)) => {
@@ -162,6 +213,7 @@ impl Action {
             | Self::DoubleClick(_)
             | Self::RightClick(_)
             | Self::Menu(_)
+            | Self::Tree(_)
             | Self::Drag(_) => true,
             Self::Key(key) => key == "enter" || key == "space",
             Self::Shortcut(key) => key == "save",
@@ -196,6 +248,7 @@ impl Action {
             Self::Key(_) => "key",
             Self::Shortcut(_) => "shortcut",
             Self::Menu(_) => "menu",
+            Self::Tree(_) => "tree",
             Self::Insert(_) => "insert",
             Self::Scroll(_) => "scroll",
             Self::Set(_) => "set",
@@ -225,6 +278,64 @@ pub struct View {
     pub window: u64,
     pub snapshot: Option<String>,
     pub pixels: Option<(u64, u64)>,
+    pub sheet: Option<Sheet>,
+}
+
+// A managed spreadsheet grid does not enumerate a million rows in the
+// tree. The native Table can resolve a cell directly. Only offer this on
+// a single grid with an independent readout of its current address.
+pub struct Sheet {
+    grid: u32,
+    readout: u32,
+    pub address: String,
+}
+
+fn cell(name: &str) -> Option<(u32, u32)> {
+    let i = name.bytes().position(|b| b.is_ascii_digit())?;
+    let (letters, digits) = name.split_at(i);
+    if !(1..=3).contains(&i)
+        || !letters.bytes().all(|b| b.is_ascii_uppercase())
+        || digits.len() > 7
+        || digits.starts_with('0')
+    {
+        return None;
+    }
+    let column = letters
+        .bytes()
+        .fold(0, |n, b| n * 26 + u32::from(b - b'A' + 1));
+    let row = digits.parse::<u32>().ok()?;
+    (column <= 16_384 && row <= 1_048_576).then_some((row - 1, column - 1))
+}
+
+impl Sheet {
+    #[cfg(any(test, all(target_os = "linux", feature = "experimental-live")))]
+    pub fn from_elements(elements: &Value) -> Option<Self> {
+        let rows = elements.as_array()?;
+        let mut grids = rows.iter().filter(|r| r["role"] == "table");
+        let grid = grids.next()?["element_index"].as_u64()?.try_into().ok()?;
+        let mut fields = rows.iter().filter(|r| {
+            r["role"] == "text"
+                && r["is_password"] != true
+                && r["value"].as_str().and_then(cell).is_some()
+        });
+        let field = fields.next()?;
+        if grids.next().is_some() || fields.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            grid,
+            readout: field["element_index"].as_u64()?.try_into().ok()?,
+            address: field["value"].as_str()?.to_owned(),
+        })
+    }
+
+    fn is_readout(&self, target: &Control) -> bool {
+        match target {
+            Control::Indexed { row } | Control::Row(row) => *row == self.readout,
+            Control::Named { name } | Control::Name(name) => name == &self.address,
+            Control::Pixel(_) => false,
+        }
+    }
 }
 
 impl View {
@@ -276,6 +387,32 @@ impl View {
         ensure!(turn.actions.len() <= 12, "at most 12 actions");
         let mut steps = Vec::new();
         for action in &turn.actions {
+            if let Some(sheet) = &self.sheet {
+                match action {
+                    Action::Click(Control::Name(name)) => {
+                        if let Some(at) = cell(name) {
+                            let mut args = self.target(&Control::Row(sheet.grid))?;
+                            args["action"] = json!("select");
+                            args["name"] = json!(name);
+                            args["position"] = json!(at);
+                            args["readout"] =
+                                self.target(&Control::Row(sheet.readout))?["element_token"].clone();
+                            steps.push(json!({"live_tree":args}));
+                            continue;
+                        }
+                    }
+                    Action::Set((target, _))
+                    | Action::Type((target, _))
+                    | Action::Click(target)
+                    | Action::DoubleClick(target)
+                    | Action::RightClick(target)
+                        if sheet.is_readout(target) =>
+                    {
+                        anyhow::bail!("Address box can take foreground focus. Click a single cell by name instead, then insert without pressing Enter first.")
+                    }
+                    _ => {}
+                }
+            }
             let step = match action {
                 Action::Expect(text) => {
                     ensure!(!text.trim().is_empty(), "empty expectation");
@@ -284,6 +421,15 @@ impl View {
                 Action::Click(c) => json!({"click":self.target(c)?}),
                 Action::DoubleClick(c) => json!({"double_click":self.target(c)?}),
                 Action::RightClick(c) => json!({"right_click":self.target(c)?}),
+                Action::Tree(tree) => {
+                    ensure!(
+                        cfg!(target_os = "linux") && menus,
+                        "native tree actions require X11"
+                    );
+                    let mut args = self.target(&Control::Row(tree.row))?;
+                    args["action"] = json!(tree.action);
+                    json!({"live_tree":args})
+                }
                 Action::Menu(path) => {
                     ensure!(menus, "native menu delivery unavailable in this session");
                     ensure!(
@@ -362,14 +508,21 @@ pub fn inventory(delivery: &str, menus: bool) -> Value {
             "description":"Exact native menu path such as [\"File\",\"Save\"]. Useful when shortcuts are unavailable."
         });
     }
+    if cfg!(target_os = "linux") && menus {
+        actions["tree"] = json!({
+            "type":"object","required":["row","action"],"additionalProperties":false,
+            "properties":{"row":{"type":"integer","minimum":0},"action":{"enum":["expand","collapse","open"]}},
+            "description":"GTK tree table. Expand or collapse a group by its numbered cell. Open a leaf row. Works under cover. Read new row numbers after expanding."
+        });
+    }
     json!({"tools":[{
         "name":"computer",
         "description":format!("Live control of the host-selected app. {delivery} {}", concat!(
             "Start with {} for a screenshot and numbered controls. ",
-            "Send all known actions together with the latest view number. Each reply already includes the new view. ",
-            "Prefer full control names. For row [3] use 3 or {\"row\":3}. For a numeric label use {\"name\":\"3\"}. ",
+            "Group up to 12 known actions per call with the latest view number. Each reply includes a new view. ",
+            "Prefer numbered controls in the current view. Use 3 or {\"row\":3} for [3]. A full name does a new search. For a numeric label use {\"name\":\"3\"}. ",
             "Use [x,y] in the current image for visual targets. After a layout change get the next view before using more coordinates. ",
-            "Example: {\"view\":1,\"actions\":[{\"set\":[\"Name\",\"Ada\"]},{\"click\":\"Save\"},{\"expect\":\"Saved\"}]}. ",
+            "Example: {\"view\":1,\"actions\":[{\"set\":[{\"row\":3},\"Ada\"]},{\"click\":7},{\"expect\":\"Saved\"}]}. ",
             "set replaces a field or selects a combo box option. type targets a field. insert types at the current focus. ",
             "hover:[x,y] reveals controls. drag:[x1,y1,x2,y2] moves an item. ",
             "Use one drag per turn when items move. Use wait_for:window to catch a delayed dialog in the same reply. ",
@@ -399,9 +552,34 @@ mod tests {
         View {
             id: 7,
             window: 9,
+            sheet: None,
             snapshot: Some("s00000003".into()),
             pixels: Some((100, 60)),
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+    #[test]
+    fn only_followed_edits_and_navigation_hand_off_the_intermediate_window_report() {
+        let plan: Turn = serde_json::from_value(json!({
+            "view": 1,
+            "actions": [
+                {"click":1}, {"shortcut":"select_all"}, {"insert":"Ada"},
+                {"set":["Address","A"]}, {"insert":"A\tB"}, {"key":"enter"},
+                {"shortcut":"save"}, {"shortcut":"find"}, {"scroll":[30,30,"down",1]}
+            ]
+        }))
+        .unwrap();
+        let observed: Vec<_> = plan
+            .actions
+            .iter()
+            .map(|a| a.observed_by_host(false))
+            .collect();
+        assert_eq!(
+            observed,
+            [false, true, true, true, false, false, false, false, true]
+        );
+        assert!(plan.actions.iter().all(|a| a.observed_by_host(true)));
     }
 
     #[test]
@@ -513,6 +691,68 @@ mod tests {
     }
 
     #[test]
+    fn grid_navigation_needs_two_unambiguous_objects_in_the_same_view() {
+        let rows = json!([
+            {"role":"table","element_index":9},
+            {"role":"text","value":"F3","element_index":25},
+            {"role":"text","value":"H2","element_index":12,"is_password":true}
+        ]);
+        let mut v = view();
+        let turn = |action| serde_json::from_value(json!({"view":7,"actions":[action]})).unwrap();
+        let click = turn(json!({"click":"BB41"}));
+        assert_eq!(
+            v.compile(&click, true).unwrap(),
+            [json!({"click":{"name":"BB41"}})]
+        );
+        v.sheet = Sheet::from_elements(&rows);
+        assert_eq!(
+            v.compile(&click, true).unwrap(),
+            [json!({"live_tree":{
+                "action":"select","name":"BB41","position":[40,53],
+                "element_token":"s00000003:9","readout":"s00000003:25"
+            }})]
+        );
+        for target in [json!(25), json!({"row":25}), json!("F3")] {
+            assert_eq!(v.compile(&turn(json!({"set":[target,"BB41"]})),true).unwrap_err().to_string(),
+                "Address box can take foreground focus. Click a single cell by name instead, then insert without pressing Enter first.");
+        }
+        let mut ambiguous = rows;
+        ambiguous[2]["is_password"] = json!(false);
+        assert!(Sheet::from_elements(&ambiguous).is_none());
+        assert_eq!(cell("XFD1048576"), Some((1_048_575, 16_383)));
+        for label in ["A0", "a1", "A01", "XFE1", "A1048577", "B3:G4", "é1", "A1\n"] {
+            assert_eq!(cell(label), None);
+        }
+    }
+
+    #[test]
+    fn tree_operations_require_the_native_route_and_the_actor_snapshot() {
+        let t: Turn = serde_json::from_value(json!({
+            "view":7, "actions":[{"tree":{"row":4,"action":"expand"}}]
+        }))
+        .unwrap();
+        for available in [false, true] {
+            let tool = inventory("", available);
+            let actions =
+                &tool["tools"][0]["inputSchema"]["properties"]["actions"]["items"]["properties"];
+            let supported = available && cfg!(target_os = "linux");
+            assert_eq!(actions["tree"].is_object(), supported);
+            let plan = view().compile(&t, available);
+            if supported {
+                assert_eq!(
+                    plan.unwrap(),
+                    vec![json!({"live_tree":{"element_token":"s00000003:4","action":"expand"}})]
+                );
+            } else {
+                assert_eq!(
+                    plan.unwrap_err().to_string(),
+                    "native tree actions require X11"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn native_menus_are_advertised_and_accepted_only_on_eligible_routes() {
         let t: Turn = serde_json::from_value(json!({
             "view":7, "actions":[{"click":"Edit"},{"menu":["File","Save"]}]
@@ -598,6 +838,7 @@ mod tests {
         let turn: Turn = serde_json::from_value(json!({"query":"Name|address"})).unwrap();
         turn.validate_observation().unwrap();
         let mut expected = Turn::default().observation(78, 4);
+        assert_eq!(expected["tree_format"], "both");
         expected["query"] = json!("Name|address");
         assert_eq!(turn.observation(78, 4), expected);
         let image = Turn {
@@ -606,6 +847,7 @@ mod tests {
         };
         let args = image.observation(78, 4);
         assert_eq!(args["include_accessibility_tree"], false);
+        assert!(args.get("tree_format").is_none());
         assert_eq!(args["session"], "live-actor");
         for (args, message) in [
             (

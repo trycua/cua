@@ -314,6 +314,48 @@ fn element_click_prefers_ax(
     !has_modifiers && (!hyprland_foreground || (button == 1 && count == 1))
 }
 
+/// Try a native activation on the observed object. Only a clean miss
+/// before dispatch may fall through to its ordinary AT-SPI action.
+#[cfg(feature = "experimental-live")]
+fn private_activation(
+    pid: u32,
+    idx: usize,
+    xid: Option<u64>,
+    element: &crate::atspi::snapshot::CachedElement,
+) -> anyhow::Result<Option<ToolResult>> {
+    use crate::{atspi::native::tree, input::private_xvfb};
+    let (Some(xid), Some(object)) = (xid, &element.object_ref) else {
+        return Ok(None);
+    };
+    if element.in_web_content || !private_xvfb::enabled(pid) {
+        return Ok(None);
+    }
+    let route = match element.role.as_str() {
+        "page tab" if tree::select_tab(object)? => {
+            json!({"path":"ax", "verified":false, "effect":"unverifiable"})
+        }
+        "button" | "push button" => {
+            let Some(at) = tree::button_point(object, &element.identity)? else {
+                return Ok(None);
+            };
+            if !private_xvfb::click_if_exposed(pid, xid, at)? {
+                return Ok(None);
+            }
+            json!({
+                "path":"xtest", "device":"private_xi2", "verified":false,
+                "effect":"unverifiable", "delivery_mode":"background"
+            })
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(
+        ToolResult::text(format!(
+            "Clicked element [{idx}] (pid {pid}). Check the new view."
+        ))
+        .with_structured(route),
+    ))
+}
+
 /// The token click's AT-SPI action did not finish within [`ELEMENT_AX_BUDGET`].
 /// It may still land, so the result carries no escalation: `run_steps` must
 /// not send it again before the caller has looked.
@@ -1348,7 +1390,7 @@ impl Tool for ClickTool {
                 #[cfg(feature = "experimental-live")]
                 if guard_pid.is_some() && !crate::wayland::is_wayland() {
                     if let Err(reason) =
-                        crate::input::focus_guard::live::before_ax_click(pid, xid_hint).await
+                        crate::input::focus_guard::live::before_direct_input(pid, xid_hint).await
                     {
                         let message = format!("No click sent: {reason}. Check the new view.");
                         return ToolResult::error(message.clone()).with_structured(json!({
@@ -1363,12 +1405,34 @@ impl Tool for ClickTool {
                         // Background: an AT-SPI action can open a menu (GTK/VCL
                         // grab the keyboard and activate the toplevel) or map a
                         // dialog mutter then focuses. Snapshot, act, restore.
+                        let activate = || {
+                            #[cfg(feature = "experimental-live")]
+                            if button == 1 && count == 1 && guard_pid.is_some() {
+                                if let Some(result) = private_activation(pid, idx, xid_hint, &observed_for_ax)? {
+                                    return Ok(result);
+                                }
+                            }
+                            let (_, suspected_noop, unacknowledged) =
+                                crate::atspi::perform_action_observed(&observed_for_ax)?;
+                            let mut structured = json!({
+                                "path": "ax",
+                                "verified": false,
+                                "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
+                            });
+                            if suspected_noop {
+                                structured["escalation"] = non_ax_escalation();
+                            } else if unacknowledged {
+                                structured["note"] = json!(
+                                    "no acknowledgement received for the doAction call within the \
+                                     AT-SPI timeout; its effect is unknown"
+                                );
+                            }
+                            Ok(ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
+                                .with_structured(structured))
+                        };
                         match guard_pid {
-                            Some(pid) => crate::input::focus_guard::guarded(Some(pid), || {
-                                crate::atspi::perform_action_observed(&observed_for_ax)
-                            }),
-                            None => crate::atspi::perform_action_observed(&observed_for_ax)
-                                .map(|value| (value, None)),
+                            Some(pid) => crate::input::focus_guard::guarded(Some(pid), activate),
+                            None => activate().map(|value| (value, None)),
                         }
                     }),
                 )
@@ -1377,25 +1441,8 @@ impl Tool for ClickTool {
                     Ok(joined) => joined,
                     Err(_elapsed) => return element_ax_timeout(idx),
                 };
-                if let Ok(Ok(((_action, suspected_noop, unacknowledged), guard))) = ax_result {
-                    let mut structured = json!({
-                        "path": "ax",
-                        "verified": false,
-                        "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
-                    });
-                    if suspected_noop {
-                        structured["escalation"] = non_ax_escalation();
-                    } else if unacknowledged {
-                        structured["note"] = json!(
-                            "no acknowledgement received for the doAction call within the \
-                             AT-SPI timeout; its effect is unknown"
-                        );
-                    }
-                    return attach_focus_guard(
-                        ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
-                            .with_structured(structured),
-                        guard.as_ref(),
-                    );
+                if let Ok(Ok((reply, guard))) = ax_result {
+                    return attach_focus_guard(reply, guard.as_ref());
                 }
                 // The observed object is gone: the snapshot is stale. Refuse
                 // rather than retarget whatever now lives at that index.
@@ -1617,6 +1664,9 @@ impl Tool for ClickTool {
         // action of the control under a plain left click still lands: that
         // route tries it first and refuses only on a miss.
         let plain_left = button == 1 && count == 1 && modifiers.is_empty();
+        #[cfg(feature = "experimental-live")]
+        let private_click =
+            plain_left && !delivery.is_foreground() && crate::input::private_xvfb::enabled(pid);
         let chromium_atspi_only = match (!isolated_background)
             .then(|| unavailable_chromium_background(pid, delivery))
             .flatten()
@@ -1758,6 +1808,14 @@ impl Tool for ClickTool {
         }
 
         let (xi, yi) = (x as i32, y as i32);
+        #[cfg(feature = "experimental-live")]
+        if private_click {
+            if let Err(error) =
+                crate::input::focus_guard::live::before_direct_input(pid, Some(xid)).await
+            {
+                return input_error_result(error.context("private click target unavailable"));
+            }
+        }
         let pixel_screen_point =
             glide_target.map(|(sx, sy)| (sx.round() as i32, sy.round() as i32));
         let aimed = wayland_output_point.unwrap_or_else(|| (xi, yi).into());
@@ -1875,13 +1933,25 @@ impl Tool for ClickTool {
                 return Ok(("wayland_activate", None, None, None));
             }
             // X11 injection. Tiered no-focus-steal delivery (background):
-            //   1. Plain left single-click → AT-SPI doAction at that point.
+            //   1. Plain left single-click → private pointer for an explicit
+            //      pixel on private Xvfb, otherwise AT-SPI at that point.
             //   2. Right / middle / double click → real MPX uinput pointer + XI2
             //      shield grab (real Xorg only; skipped on Xvfb/Wayland).
             //   3. Fallback → synthetic XSendEvent.
             // Foreground skips the AT-SPI shortcut and does a real activated pixel
             // click (the agent's escalation when background didn't land).
             let inject = |fg: bool| -> anyhow::Result<(&'static str, Option<PointerRoute>, Option<crate::input::FocusGuardReport>)> {
+                // A GTK button's accessible action can block the accessibility
+                // bus for the lifetime of the dialog it opens. A pixel click
+                // should take the real pointer route when the host granted it.
+                // Covered pixels are refused. Never send a second click.
+                #[cfg(feature = "experimental-live")]
+                if !fg && private_click {
+                    let ((), guard) = crate::input::focus_guard::guarded(Some(pid), || {
+                        crate::input::private_xvfb::click(pid, xid, (xi, yi))
+                    })?;
+                    return Ok(("xtest", None, guard));
+                }
                 if !fg && button == 1 && count == 1 && modifiers_for_task.is_empty() {
                     // The accessible action under the point may open a menu or
                     // a dialog that takes the focus: guard and restore. With a
@@ -2059,6 +2129,10 @@ impl Tool for ClickTool {
                         "delivery_mode": mode_label,
                     }),
                 };
+                #[cfg(feature = "experimental-live")]
+                if private_click && path == "xtest" {
+                    structured["device"] = json!("private_xi2");
+                }
                 if let Some(report) = &report {
                     apply_foreground_report(&mut structured, report);
                 }

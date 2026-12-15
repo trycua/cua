@@ -640,9 +640,9 @@ pub fn set_value(pid: u32, idx: usize, value: &str) -> Result<()> {
 /// A combo box or list without an editable value: pick the option `value`
 /// names through the element's `Selection`. `None` when it lists no
 /// selectable options (the caller keeps its no-value-route error).
-fn select_option(object_ref: &native::ObjectRef, value: &str) -> Option<Result<()>> {
+fn select_option(object_ref: &native::ObjectRef, value: &str) -> Option<Result<String>> {
     match native::select_option_ref(object_ref, value) {
-        Ok(native::OptionPick::Picked { .. }) => Some(Ok(())),
+        Ok(native::OptionPick::Picked { name }) => Some(Ok(name)),
         Ok(native::OptionPick::NoMatch { options }) => Some(Err(no_such_option(value, &options))),
         Ok(native::OptionPick::NoOptions | native::OptionPick::Unavailable) => None,
         Err(error) => Some(Err(error)),
@@ -808,33 +808,44 @@ pub fn focus_token(pid: u32, token: &TokenElement) -> Result<bool> {
 
 /// Type into the token's editable.
 pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()> {
-    #[cfg(feature = "experimental-live")]
-    crate::input::focus_guard::live::before_edit(pid);
-    token.act(
-        |object| native::type_into_editable_ref(object, text),
-        |idx| native::type_into_editable_at(pid, idx, text),
-    )
+    crate::input::focus_guard::edit(pid, || {
+        token.act(
+            |object| native::type_into_editable_ref(object, text),
+            |idx| native::type_into_editable_at(pid, idx, text),
+        )
+    })
 }
 
 /// [`set_value`] on the token's element. `Err` messages starting with
 /// [`native::NO_VALUE_ROUTE`] mean the element has no accessibility write
 /// route at all.
 pub fn set_value_token(pid: u32, token: &TokenElement, value: &str) -> Result<()> {
-    #[cfg(feature = "experimental-live")]
-    crate::input::focus_guard::live::before_edit(pid);
-    token
-        .act(
-            |object| match native::set_value_ref(object, value) {
-                // A missing value route is the element's own answer, not a
-                // failure to reach it, so it is never re-resolved.
-                Err(error) if native::is_no_value_route(&error) => {
-                    Ok(select_option(object, value).unwrap_or(Err(error)))
-                }
-                done => done.map(Ok),
-            },
-            |idx| Ok(native::set_value(pid, idx, value)),
-        )
-        .and_then(|done| done)
+    write_token_value(pid, token, value).map(drop)
+}
+
+/// Return the exact option label when a selection was made. The match
+/// can ignore case and surrounding space, but its readback must compare
+/// against the option that was actually chosen. Plain edits stay exact.
+pub(crate) fn write_token_value(
+    pid: u32,
+    token: &TokenElement,
+    value: &str,
+) -> Result<Option<String>> {
+    crate::input::focus_guard::edit(pid, || {
+        token
+            .act(
+                |object| match native::set_value_ref(object, value) {
+                    // A missing value route is the element's own answer, not a
+                    // failure to reach it, so it is never re-resolved.
+                    Err(error) if native::is_no_value_route(&error) => {
+                        Ok(select_option(object, value).unwrap_or(Err(error)).map(Some))
+                    }
+                    done => done.map(|()| Ok(None)),
+                },
+                |idx| Ok(native::set_value(pid, idx, value).map(|()| None)),
+            )
+            .and_then(|done| done)
+    })
 }
 
 /// The open popup of the token's combo box: activate the option `value`

@@ -511,6 +511,15 @@ impl Tool for TypeTextTool {
                 Err(error) => isolated_hyprland_task_error(error, false),
             };
         }
+        #[cfg(feature = "experimental-live")]
+        if super::impl_::private_keyboard(&args, pid, xid, resolved_elem_idx.is_some()) {
+            return super::impl_::send_private_keys(
+                pid,
+                xid,
+                crate::input::private_xvfb::Keys::Text(text),
+            )
+            .await;
+        }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;
         }

@@ -8,7 +8,7 @@
 use super::{FocusSnapshot, X};
 use anyhow::{bail, ensure, Context, Result};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, watch};
@@ -33,7 +33,65 @@ static DELIVERIES: LazyLock<broadcast::Sender<Delivery>> =
 // active across that handoff, including while the agent cursor glides.
 struct Scope {
     pid: u32,
-    action: Mutex<Option<u64>>,
+    action: Mutex<Option<Dispatch>>,
+}
+
+#[derive(Clone)]
+struct Dispatch {
+    window: u64,
+    observed: bool,
+    keys: Option<(KeyRun, bool)>,
+}
+
+// A sequence of navigation keys is one edit. Preserve the original focus
+// across SDK calls, but still check each boundary and every stroke. The
+// final key pays the settle watch. A broken plan owes the same cleanup.
+#[derive(Clone, Default)]
+pub struct KeyRun(Arc<Mutex<Pending>>);
+
+#[derive(Default)]
+struct Pending(Option<(u32, FocusSnapshot)>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some((pid, before)) = self.0.take() {
+            let _ = before.restore_if_changed(Some(pid));
+        }
+    }
+}
+
+pub(super) fn private_edit<T>(pid: u32, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    let (keys, more) = LIVE
+        .get()
+        .filter(|s| s.pid == pid)
+        .and_then(|s| {
+            s.action
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()?
+                .keys
+                .clone()
+        })
+        .unwrap_or_default();
+    let mut pending = keys.0.lock().unwrap_or_else(|e| e.into_inner());
+    let before = FocusSnapshot::capture().context("cannot guard private edit")?;
+    if let Some((_, previous)) = &pending.0 {
+        ensure!(previous == &before, "desktop changed between keys");
+    }
+    background_delivery(pid, &before);
+    let result = body();
+    // An unavailable AT-SPI route issued no input. Leave settling to
+    // the fallback. The original guard remains armed across that handoff.
+    let sent = !matches!(&result, Err(e) if crate::atspi::native::is_no_value_route(e));
+    let settle = sent && (!more || result.is_err());
+    let report = before.restore_if_changed_opts(Some(pid), settle);
+    if settle || report.changed {
+        pending.0 = None;
+    } else if sent {
+        pending.0 = Some((pid, before));
+    }
+    ensure!(!report.changed, "Desktop changed during private input (focus_outcome={}). Input may have landed. Inspect the new view before continuing.", report.outcome().unwrap_or("unknown"));
+    result
 }
 
 static LIVE: OnceLock<Scope> = OnceLock::new();
@@ -60,13 +118,43 @@ pub(crate) fn window_only() -> bool {
 #[must_use = "the live grant must outlive the SDK call"]
 pub struct ActionWindow(&'static Scope);
 
-pub fn for_window(pid: u32, window: u64) -> Result<ActionWindow> {
+pub fn for_window(
+    pid: u32,
+    window: u64,
+    observed: bool,
+    keys: Option<(&KeyRun, bool)>,
+) -> Result<ActionWindow> {
     let scope = LIVE.get().context("missing live target")?;
     ensure!(scope.pid == pid, "live target changed");
     let mut active = scope.action.lock().unwrap_or_else(|e| e.into_inner());
     ensure!(active.is_none(), "another live dispatch is in progress");
-    *active = Some(window);
+    *active = Some(Dispatch {
+        window,
+        observed,
+        keys: keys.map(|(run, more)| (run.clone(), more)),
+    });
     Ok(ActionWindow(scope))
+}
+
+/// Only the exact transaction the live host is following may hand off
+/// post-action observation. An app's other windows keep the full watch.
+pub(crate) fn observing(pid: Option<u32>, window: Window) -> bool {
+    pid.and_then(|pid| dispatch(pid, u64::from(window)))
+        .is_some_and(|d| d.observed)
+}
+
+fn dispatch(pid: u32, window: u64) -> Option<Dispatch> {
+    let scope = LIVE.get().filter(|s| s.pid == pid)?;
+    let current = scope
+        .action
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    current.filter(|d| d.window == window)
+}
+
+pub(crate) fn active(pid: u32, window: u64) -> bool {
+    dispatch(pid, window).is_some()
 }
 
 impl Drop for ActionWindow {
@@ -76,22 +164,21 @@ impl Drop for ActionWindow {
     }
 }
 
-/// AT-SPI can activate a button behind a modal even when a pointer could
-/// not. Recheck after the cursor glide and before AX delivery. A transient
-/// may belong to a portal or a different process, so follow its parent.
-pub(crate) async fn before_ax_click(pid: u32, window: Option<u64>) -> Result<()> {
-    let Some(scope) = LIVE.get() else {
+/// AT-SPI and independent devices may address a window behind a modal.
+/// Recheck after cursor motion and before direct delivery. A transient
+/// may belong to a portal or another process, so follow its parent.
+pub(crate) async fn before_direct_input(pid: u32, window: Option<u64>) -> Result<()> {
+    if !window_only() {
         return Ok(());
-    };
-    let window = window.context("missing live click window")?;
-    let active = *scope.action.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    let window = window.context("missing live input window")?;
     ensure!(
-        scope.pid == pid && active == Some(window),
-        "live click target changed or dispatch ended"
+        active(pid, window),
+        "live input target changed or dispatch ended"
     );
     let target = Window::try_from(window)?;
     crate::input::action::spawn_blocking_bounded(
-        "live click check",
+        "live input check",
         Duration::from_secs(1),
         move || {
             let x = X::open()?;
@@ -100,14 +187,14 @@ pub(crate) async fn before_ax_click(pid: u32, window: Option<u64>) -> Result<()>
                 clients.contains(&target)
                     && x.window_pid(target) == Some(pid)
                     && x.window_viewable(target),
-                "cannot verify live click window"
+                "cannot verify live input window"
             );
             ensure!(
                 !clients.into_iter().any(|id| id != target
                     && x.transient_of(id, target)
                     && x.window_viewable(id)
                     && crate::x11::window_is_modal(id.into())),
-                "a modal dialog blocks the live click window"
+                "a modal dialog blocks the live input window"
             );
             Ok(())
         },

@@ -5,6 +5,11 @@
 //! but a new XI2 master already has its own XTEST slave. Select it as the
 //! client pointer of one private connection. Core delivery must be disabled
 //! on that master or the WM sees the press as a request to focus the app.
+//! The matching keyboard follows its pointer. Never focus the window with
+//! XISetFocus, which can also change the WM's active window.
+
+mod keyboard;
+pub(crate) use keyboard::Keys;
 
 use super::{
     action, claim_from_pool, free_master_pair, master_pointer_name, open_display, MPX_OP_LOCK,
@@ -55,7 +60,7 @@ pub(crate) fn enabled(pid: u32) -> bool {
     pid != 0 && AUTHORIZED.load(Ordering::Acquire) == pid
 }
 
-/// The screenshot can see behind a covering window. An independent drag
+/// The screenshot can see behind a covering window. A private pointer
 /// cannot. Expose just the intersections in screenshot coordinates, never
 /// another client's ID, pixels, PID or title. Allow a margin for decorations.
 /// Override-redirect popups are absent. Hit testing is still mandatory.
@@ -175,11 +180,22 @@ impl Drop for Pair<'_> {
 struct Pointer<'a> {
     conn: &'a RustConnection,
     device: u16,
+    keyboard: u16,
     root: Window,
     target: Window,
     pid: u32,
     origin: (i16, i16),
     size: (u16, u16),
+}
+
+// Pair::drop parks the pointer using a second connection. Release the
+// server even during unwinding, before parking can block on the grab.
+struct ServerGrab<'a>(&'a RustConnection);
+impl Drop for ServerGrab<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.ungrab_server();
+        let _ = self.0.flush();
+    }
 }
 
 impl Pointer<'_> {
@@ -241,6 +257,11 @@ impl Pointer<'_> {
     }
 
     fn check(&self, x: i32, y: i32, held: bool) -> Result<()> {
+        ensure!(self.exposed(x, y, held)?, "private input target is covered");
+        Ok(())
+    }
+
+    fn exposed(&self, x: i32, y: i32, held: bool) -> Result<bool> {
         ensure!(enabled(self.pid), "private pointer revoked");
         let c = self.conn;
         let g = c.get_geometry(self.target)?.reply()?;
@@ -253,11 +274,11 @@ impl Pointer<'_> {
                 && self.size == (g.width, g.height)
                 && crate::x11::get_window_pid(c, self.target)? == Some(self.pid)
                 && c.get_window_attributes(self.target)?.reply()?.map_state == MapState::VIEWABLE,
-            "private drag target changed"
+            "private input target changed"
         );
         ensure!(
             x >= 0 && y >= 0 && x < i32::from(g.width) && y < i32::from(g.height),
-            "private drag point outside target"
+            "private input point outside target"
         );
         let sx = i16::try_from(i32::from(pos.dst_x) + x)?;
         let sy = i16::try_from(i32::from(pos.dst_y) + y)?;
@@ -273,14 +294,14 @@ impl Pointer<'_> {
                 next = self.below_icon(next, sx, sy)?;
             }
             if next == self.target {
-                return Ok(());
+                return Ok(true);
             }
             if next == 0 || next == w {
                 break;
             }
             w = next;
         }
-        anyhow::bail!("private drag target is covered")
+        Ok(false)
     }
 
     fn move_to(&self, x: i32, y: i32, held: bool) -> Result<()> {
@@ -322,9 +343,32 @@ impl Pointer<'_> {
         Ok(())
     }
 
-    fn press(&self) -> Result<Held<'_>> {
+    /// Recheck ownership and coverage without allowing another X client
+    /// to move the window between the check and the press. Never sleep or
+    /// use another X connection inside this scope.
+    fn at(&self, (x, y): (i32, i32)) -> Result<ServerGrab<'_>> {
+        let c = self.conn;
+        let request = c.grab_server()?;
+        let guard = ServerGrab(c);
+        request.check()?;
         self.selected()?;
-        ensure!(enabled(self.pid), "private pointer revoked");
+        self.check(x, y, false)?;
+        let pos = c
+            .xinput_xi_query_pointer(self.target, self.device)?
+            .reply()?;
+        ensure!(
+            pos.same_screen && pos.win_x == x << 16 && pos.win_y == y << 16,
+            "private pointer moved"
+        );
+        ensure!(
+            super::focus_guard::live::active(self.pid, self.target.into()),
+            "private input revoked"
+        );
+        Ok(guard)
+    }
+
+    fn press(&self, at: (i32, i32)) -> Result<Held<'_>> {
+        let _guard = self.at(at)?;
         let pending = action::admit(|| {
             self.conn
                 .xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, self.root, 0, 0, 0)
@@ -344,18 +388,8 @@ impl Drop for Held<'_> {
     }
 }
 
-pub(crate) fn drag(
-    pid: u32,
-    xid: u64,
-    from: (i32, i32),
-    to: (i32, i32),
-    steps: usize,
-    ms: u64,
-) -> Result<()> {
-    ensure!(
-        enabled(pid) && (1..=200).contains(&steps) && ms <= 10_000,
-        "invalid private drag request"
-    );
+fn with_pointer<T>(pid: u32, xid: u64, send: impl FnOnce(&Pointer<'_>) -> Result<T>) -> Result<T> {
+    ensure!(enabled(pid), "private input disabled");
     let _lock = MPX_OP_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -377,7 +411,7 @@ pub(crate) fn drag(
         )
     };
     ensure!(rc == 0 && xvfb(fd)? == server, "unverified Xvfb connection");
-    let base = format!("{PREFIX}{}", master_pointer_name("drag"));
+    let base = format!("{PREFIX}{}", master_pointer_name("input"));
     let claim = claim_from_pool(display.0, &base, PREFIX, false)?;
     let pair = Pair {
         display: &display,
@@ -390,6 +424,7 @@ pub(crate) fn drag(
     let pointer = Pointer {
         conn: &conn,
         device,
+        keyboard: u16::try_from(claim.keyboard_id)?,
         root,
         target,
         pid,
@@ -397,6 +432,72 @@ pub(crate) fn drag(
         size: (g.width, g.height),
     };
     pointer.selected()?;
+    send(&pointer)
+}
+
+pub(crate) fn click(pid: u32, xid: u64, point: (i32, i32)) -> Result<()> {
+    with_pointer(pid, xid, |p| gesture(p, point, point, 0, 0))
+}
+
+/// A covered button can still take an accessible action. Once a gesture
+/// starts never try that second route, even if an acknowledgement is lost.
+pub(crate) fn click_if_exposed(pid: u32, xid: u64, point: (i32, i32)) -> Result<bool> {
+    with_pointer(pid, xid, |p| {
+        if !p.exposed(point.0, point.1, false)? {
+            return Ok(false);
+        }
+        gesture(p, point, point, 0, 0)
+            .map_err(|e| crate::atspi::InputMayHaveLanded(e.to_string()))?;
+        Ok(true)
+    })
+}
+
+/// X11 represents a wheel detent as a button pair. Revalidate each
+/// pair separately without ever holding the server across a delay.
+pub(crate) fn scroll(pid: u32, xid: u64, at: (i32, i32), button: u8, count: usize) -> Result<()> {
+    ensure!(
+        (4..=7).contains(&button) && (1..=50).contains(&count),
+        "invalid wheel request"
+    );
+    with_pointer(pid, xid, |p| {
+        p.move_to(at.0, at.1, false)?;
+        for _ in 0..count {
+            let _guard = p.at(at)?;
+            let events = action::admit(|| {
+                [BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT]
+                    .map(|event| p.conn.xtest_fake_input(event, button, 0, p.root, 0, 0, 0))
+            })?;
+            p.conn.flush()?;
+            for event in events {
+                event?.check()?;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn drag(
+    pid: u32,
+    xid: u64,
+    from: (i32, i32),
+    to: (i32, i32),
+    steps: usize,
+    ms: u64,
+) -> Result<()> {
+    ensure!(
+        enabled(pid) && (1..=200).contains(&steps) && ms <= 10_000,
+        "invalid private drag request"
+    );
+    with_pointer(pid, xid, |p| gesture(p, from, to, steps, ms))
+}
+
+fn gesture(
+    pointer: &Pointer<'_>,
+    from: (i32, i32),
+    to: (i32, i32),
+    steps: usize,
+    ms: u64,
+) -> Result<()> {
     let point = |i: usize| {
         let lerp = |a: i32, b: i32| a + (b - a) * i as i32 / steps as i32;
         (lerp(from.0, to.0), lerp(from.1, to.1))
@@ -411,8 +512,7 @@ pub(crate) fn drag(
     }
     pointer.move_to(from.0, from.1, false)?;
     crate::interaction::pause(Duration::from_millis(40));
-    pointer.check(from.0, from.1, false)?;
-    let mut held = pointer.press()?;
+    let mut held = pointer.press(from)?;
     crate::interaction::pause(Duration::from_millis(40));
     for i in 1..=steps {
         let (x, y) = point(i);

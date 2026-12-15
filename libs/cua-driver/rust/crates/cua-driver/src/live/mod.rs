@@ -79,7 +79,7 @@ fn text(s: impl AsRef<str>) -> Value {
 struct Live {
     preview: preview::Publisher,
     #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-    private_pointer: Option<platform_linux::input::private_xvfb::Grant>,
+    private_input: Option<platform_linux::input::private_xvfb::Grant>,
     driver: Driver,
     foreground: bool,
     desktop_hover: bool,
@@ -187,8 +187,8 @@ impl Live {
             notice.push_str(" Hover moves the desktop pointer and may show other apps.");
         }
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        if self.private_pointer.is_some() {
-            notice.push_str(" Drags use a separate pointer on this private display.");
+        if self.private_input.is_some() {
+            notice.push_str(" Private Xvfb has a separate pointer and keyboard. Prefer set for fields and dropdowns even under cover. To navigate, click an exposed point or use tab and arrow keys. Verify the caret before using select_all and insert.");
         }
         notice
     }
@@ -234,13 +234,18 @@ impl Live {
             // invoke_menu is a direct SDK action, outside run_steps.
             args["path"] = menu["path"].clone();
             "invoke_menu"
+        } else if let Some(tree) = step.get("live_tree") {
+            args["session"] = json!("live-actor");
+            for key in ["element_token", "action", "readout", "position", "name"] {
+                if let Some(value) = tree.get(key) {
+                    args[key] = value.clone();
+                }
+            }
+            "live_tree"
         } else {
             args["steps"] = json!([step]);
             "run_steps"
         };
-        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        let _target =
-            platform_linux::input::focus_guard::live::for_window(self.driver.target.pid, window)?;
         call(&self.driver, tool, args).await
     }
 
@@ -253,7 +258,7 @@ impl Live {
     async fn stop(&mut self) {
         self.stopped = true;
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        self.private_pointer.take();
+        self.private_input.take();
         self.view = None;
         self.windows.clear();
         self.stop_camera().await;
@@ -306,7 +311,7 @@ impl Live {
             match view.compile(&turn, self.menus()) {
                 // A bad program consumes the view but doesn't end observation.
                 // Never honor a window selector smuggled into an action turn.
-                Err(err) => log.fail(format!("{err}. No actions sent.")),
+                Err(err) => log.fail(err.to_string()),
                 Ok(_) if now != self.windows => {
                     let opened = now
                         .keys()
@@ -461,6 +466,8 @@ impl Live {
     ) -> Result<()> {
         let mut watch_until = Instant::now();
         let deadline = watch_until + Duration::from_secs(10);
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        let keys = platform_linux::input::focus_guard::live::KeyRun::default();
         for (i, (action, mut step)) in actions.iter().zip(steps).enumerate() {
             // A dialog must never inherit the rest of its parent's plan.
             let n = i + 1;
@@ -487,13 +494,18 @@ impl Live {
                     break;
                 }
             }
-            if ((i > 0 || action.uses_pixels()) && self.windows(log).await? != self.windows)
-                || Instant::now() >= deadline
-                || self.camera.as_ref().is_none_or(Camera::ended)
-            {
-                log.fail(format!(
-                    "Stopped before action {n}: window change or deadline."
-                ));
+            let refusal =
+                if (i > 0 || action.uses_pixels()) && self.windows(log).await? != self.windows {
+                    Some("window changed")
+                } else if Instant::now() >= deadline {
+                    Some("10-second plan deadline reached")
+                } else if self.camera.as_ref().is_none_or(Camera::ended) {
+                    Some("window stream ended")
+                } else {
+                    None
+                };
+            if let Some(reason) = refusal {
+                log.fail(format!("Stopped before action {n}: {reason}."));
                 break;
             }
             let desktop = match action {
@@ -510,16 +522,27 @@ impl Live {
                 _ => None,
             };
             let started = Instant::now();
-            log.begin(action);
-            let reply = self
-                .dispatch(view.window, action.session(), &step, desktop)
-                .await?;
+            let reply = {
+                #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+                let _target = platform_linux::input::focus_guard::live::for_window(
+                    self.driver.target.pid,
+                    view.window,
+                    action.observed_by_host(n == actions.len()),
+                    (self.private_input.is_some() && action.typing())
+                        .then(|| (&keys, actions.get(n).is_some_and(program::Action::typing))),
+                )?;
+                log.begin(action);
+                self.dispatch(view.window, action.session(), &step, desktop)
+                    .await?
+            };
             let data = if reply.is_error {
                 structured(&reply).unwrap_or_default()
             } else {
                 structured(&reply)?
             };
-            let direct = desktop.is_some() || matches!(action, program::Action::Menu(_));
+            let direct = desktop.is_some()
+                || step.get("live_tree").is_some()
+                || matches!(action, program::Action::Menu(_));
             let ok = !reply.is_error && dispatched(direct, &data);
             if !ok
                 && (reply.error_code.as_deref() == Some("background_unavailable")
@@ -527,6 +550,12 @@ impl Live {
             {
                 // The SDK can recommend explicit foreground escalation. A
                 // live actor has no authority to change the host's grant.
+                #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+                if self.private_input.is_some() {
+                    log.push(format!("Action {n}: background_unavailable for this route. Try set for a field, a single left click at an exposed point, or use tab and arrow keys within the app. Check focus before inserting text."));
+                    log.receipt(false);
+                    break;
+                }
                 let alternative = if self.menus() {
                     " or an exact native menu path"
                 } else {
@@ -534,9 +563,13 @@ impl Live {
                 };
                 log.push(format!("Action {n}: background_unavailable. This input cannot run in the background. Try a named control{alternative}. Only the host can grant foreground input."));
             } else {
+                let receipt = reply
+                    .text
+                    .strip_prefix("run_steps: 1/1 steps ok\n1. ")
+                    .unwrap_or(&reply.text);
                 log.push(format!(
                     "Action {n}: {}",
-                    reply.text.chars().take(1100).collect::<String>()
+                    receipt.chars().take(1100).collect::<String>()
                 ));
             }
             log.receipt(ok);
@@ -599,6 +632,7 @@ impl Live {
                 data["snapshot_id"].as_str().map(str::to_owned)
             },
             pixels,
+            sheet: None,
         });
         let (tree, partial) = if image_only {
             (
@@ -610,7 +644,7 @@ impl Live {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&r.text);
-            let (text, truncated) = context::compact(raw);
+            let (text, truncated) = context::compact(raw, &data["elements"]);
             (
                 text,
                 truncated || data["degraded"] == true || data["truncated"] == true,
@@ -628,6 +662,17 @@ impl Live {
         ));
         if partial {
             log.push("Partial accessibility context. Missing controls may still be present. Use query to focus on specific text.");
+        }
+        if cfg!(target_os = "linux")
+            && self.menus()
+            && data["elements"].as_array().into_iter().flatten().any(|el| {
+                el["role"] == "table cell"
+                    && el["actions"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|name| name == "expand or contract"))
+            })
+        {
+            log.push(r#"Tree rows support {"tree":{"row":3,"action":"expand"}}. Use the numbered cell with the group name. Read the new rows, then use action "open" on a leaf. This also works behind other windows."#);
         }
         if pixels.is_none() {
             log.push("Image for observation only. Coordinate input unavailable.");
@@ -650,7 +695,21 @@ impl Live {
             self.camera = Some(camera);
         }
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        if let (Some(_), Some(size)) = (&self.private_pointer, pixels) {
+        if let (Some(_), Some(size)) = (&self.private_input, pixels) {
+            if tree
+                .lines()
+                .any(|line| line.trim_start().starts_with("- document spreadsheet = "))
+            {
+                if let Some(sheet) = program::Sheet::from_elements(&data["elements"]) {
+                    log.push(format!(
+                        r#"Spreadsheet. Current cell {}. Use {{"click":"B2"}} even under cover. Driver checks the address. Use insert to replace, then Enter to commit (up to 4 such edits per call). Avoid the address box and Backspace, which can activate the app or open dialogs. Switch sheets with the numbered tab in a separate call."#,
+                        sheet.address
+                    ));
+                    self.view.as_mut().context("no current view")?.sheet = Some(sheet);
+                } else {
+                    log.push("Spreadsheet. Use an exposed cell or arrow keys and check the address before inserting. Avoid the name box and Backspace, which can activate the app or open dialogs.");
+                }
+            }
             let pid = self.driver.target.pid;
             if let Ok(Ok(rects)) = tokio::task::spawn_blocking(move || {
                 platform_linux::input::private_xvfb::drag_obstructions(pid, id, size)
@@ -659,7 +718,7 @@ impl Live {
             {
                 if !rects.is_empty() {
                     log.push(format!(
-                        "Drag paths must avoid covered areas [left,top,right,bottom]: {}. This restriction applies to drags only. Use uncovered parts of both items.",
+                        "Drag paths must avoid covered areas [left,top,right,bottom]: {}. Use uncovered points for clicks that set the caret. Named controls can work under cover.",
                         json!(rects)
                     ));
                 }
@@ -711,7 +770,7 @@ async fn session(
     let mut live = Live {
         preview,
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        private_pointer: _private_xvfb
+        private_input: _private_xvfb
             .then(|| platform_linux::input::private_xvfb::authorize(driver.target.pid))
             .transpose()?,
         driver,
@@ -762,6 +821,7 @@ mod tests {
             id: 1,
             window: 10,
             snapshot: None,
+            sheet: None,
             pixels: Some((120, 80)),
         };
         let bounds = json!({"x":-130,"y":40,"width":120,"height":80});

@@ -861,7 +861,26 @@ impl FocusSnapshot {
         let mut stable = 0;
         let mut resent = 0;
         let deadline = Instant::now() + crate::interaction::CLEANUP_CAP;
-        let mut reasserted = self.reassert(&x, wm_only);
+        let restore = || {
+            // The private Xvfb keyboard can type while someone is switching
+            // apps. Only repair a transfer to the target, never a switch to
+            // an unrelated window. Recheck even before a second request.
+            #[cfg(feature = "experimental-live")]
+            if let Some(pid) = target_pid.filter(|&p| super::private_xvfb::enabled(p)) {
+                let (focus, _) = x.core_focus();
+                let belongs = |before, now: Option<Window>| {
+                    before == now || now.and_then(|w| x.owner_pid(w)) == Some(pid)
+                };
+                if !belongs(self.active, x.active_window())
+                    || !belongs(self.stacking_top, x.stacking_top())
+                    || (focus > 1 && !belongs(Some(self.core_focus), Some(focus)))
+                {
+                    return false;
+                }
+            }
+            self.reassert(&x, wm_only)
+        };
+        let mut reasserted = restore();
         while reasserted && Instant::now() < deadline {
             std::thread::sleep(
                 RESTORE_POLL.min(deadline.saturating_duration_since(Instant::now())),
@@ -879,7 +898,7 @@ impl FocusSnapshot {
             stable = 0;
             if resent < 2 {
                 resent += 1;
-                reasserted = self.reassert(&x, wm_only);
+                reasserted = restore();
             }
         }
         if !report.restored {
@@ -950,6 +969,20 @@ impl FocusSnapshot {
         }
         true
     }
+}
+
+/// A direct edit usually stays entirely inside a single widget. With
+/// independent input, toolkits can still activate the toplevel on commit.
+/// Keep the guard around the whole edit, including a failed partial one.
+pub(crate) fn edit<T>(_pid: u32, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    #[cfg(feature = "experimental-live")]
+    {
+        if super::private_xvfb::enabled(_pid) {
+            return live::private_edit(_pid, body);
+        }
+        live::before_edit(_pid);
+    }
+    body()
 }
 
 /// Run `body` (a background delivery) between a snapshot and a restore.

@@ -269,6 +269,8 @@ const COMPUTER_HISTORY_SCOPE_KEYS: &[&str] = &[
 ];
 
 const DESKTOP_INPUT_OPERATIONS: &[&str] = &[
+    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+    "live_tree",
     "click",
     "double_click",
     "right_click",
@@ -384,6 +386,8 @@ const OS_PERMISSION_PROMPT_OPERATIONS: &[&str] = &["check_permissions[prompt=tru
 /// Input tools whose events could answer an operating-system security or
 /// consent prompt. Pointer moves and window placement answer nothing.
 const OS_SECURITY_PROMPT_OPERATIONS: &[&str] = &[
+    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+    "live_tree",
     "click",
     "double_click",
     "right_click",
@@ -920,6 +924,10 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "probe" => RiskClass::R0,
 
         // Local reversible control and lifecycle operations.
+        // Expanding or activating a native tree cell has the same authority
+        // as a window-bound double click, including the prompt-owner check.
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        "live_tree" => RiskClass::R1,
         "click"
         | "double_click"
         | "right_click"
@@ -1258,6 +1266,7 @@ fn enforce_hard_invariants(
     let process_targeting_tool = matches!(
         tool,
         "click"
+            | "live_tree"
             | "double_click"
             | "right_click"
             | "drag"
@@ -1793,12 +1802,18 @@ mod tests {
 
     #[test]
     fn process_targeted_tools_cannot_target_the_authorization_daemon() {
-        let error = authorize_tool_call(
+        for tool in [
             "click",
-            &serde_json::json!({"pid": std::process::id(), "x": 1, "y": 1}),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("authorization process"));
+            #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+            "live_tree",
+        ] {
+            let error = authorize_tool_call(
+                tool,
+                &serde_json::json!({"pid": std::process::id(), "x": 1, "y": 1}),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("authorization process"));
+        }
     }
 
     #[test]
@@ -1957,6 +1972,13 @@ mod tests {
             );
         }
         assert_eq!(ids("invoke_menu"), vec!["os_security_prompt"]);
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        {
+            assert_eq!(ids("live_tree"), ids("double_click"));
+            let risk = advertised_risk_for("live_tree");
+            assert_eq!(risk.class, RiskClass::R1);
+            assert_eq!(risk.enforcement, RiskEnforcement::Active);
+        }
         for tool in [
             "move_cursor",
             "bring_to_front",

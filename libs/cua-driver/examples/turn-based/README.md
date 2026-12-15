@@ -68,6 +68,8 @@ Use Python 3.11+ with Tk, Pillow and the Python MCP SDK 1.x. Install `mcp>=1.30,
 }
 ```
 
+The footer shows per-step receipts, skipped actions, changes of window and elapsed time. **Hide preview** discards the console image and pauses local image reads. The model can still observe and act. **Show preview** requests the latest frame.
+
 Press **Stop**, press **Esc** while the console has focus, or close its window. This ends the session. Any input already dispatched may still take effect. An interrupted program returns a tool error with the partial receipt. Reconnect to authorize a new session.
 
 The console runs the driver as a child, coalesces preview updates, and exposes only `computer` to the model. It requires no extra socket or recording. Keep it clear of the target if using `--foreground`. The console can take focus like any other window. Benchmark runs use the direct driver.

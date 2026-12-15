@@ -45,11 +45,27 @@ def describe(actions, completed):
     return f"{label}   ·   {completed + 1} of {len(actions)}"
 
 
+def summary(info):
+    """Only status and timing. A receipt cannot prove the app's final state."""
+    trace = info["timeline"]
+    parts = [f"{info['completed']}/{info['requested']} steps OK"]
+    if info["missing_receipt"]:
+        parts.append("1 unknown")
+    if info["unattempted"]:
+        parts.append(f"{info['unattempted']} skipped")
+    if trace["window_change_ms"] is not None:
+        parts.append("Window changed")
+    parts.append(f"{trace['duration_ms'] / 1000:.1f}s")
+    return "   ·   ".join(parts)
+
+
 class Panel:
     """Tk runs on the main thread. Only one decoded preview is retained."""
 
     def __init__(self, pid, foreground):
         self.stopping = asyncio.Event()
+        self.refresh = asyncio.Event()
+        self.hidden = False
         self.image = None
         self.started = None
         self.status = "Waiting for the model"
@@ -59,8 +75,8 @@ class Panel:
         root = self.root = tk.Tk()
         root.title("Cua Driver Live")
         root.configure(bg="#172128")
-        root.geometry("540x400-24+48")
-        root.minsize(406, 300)
+        root.geometry("560x430-24+48")
+        root.minsize(440, 300)
         root.bind("<Escape>", self.stop)
         root.protocol("WM_DELETE_WINDOW", self.stop)
         bar = tk.Frame(root, bg="#172128")
@@ -86,7 +102,26 @@ class Panel:
         self.label(bar, f"Process {pid}   /   {mode}", "#c1c9d0", 12)
         footer = tk.Frame(root, bg="#172128")
         footer.pack(side="bottom", fill="x", padx=16, pady=12)
+        self.visibility = tk.Button(
+            footer,
+            text="Hide preview",
+            command=self.toggle_preview,
+            font=("Helvetica", -12),
+            foreground="#ebf1f5",
+            background="#34434c",
+            activebackground="#485c69",
+            activeforeground="white",
+            relief="flat",
+            padx=12,
+            pady=6,
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self.visibility.pack(side="right", padx=(10, 0))
+        self.receipt = self.label(footer, "No actions yet", "#ebf1f5", 13, "bold")
         self.detail = self.label(footer, "", "#c1c9d0", 12)
+        for line in (self.receipt, self.detail):
+            line.bind("<Configure>", lambda event: event.widget.configure(wraplength=event.width))
         self.track = tk.Canvas(footer, height=3, highlightthickness=0, bg="#34434c")
         self.track.pack(fill="x", pady=(7, 0))
         self.canvas = tk.Canvas(root, bg="#0b1115", highlightthickness=0)
@@ -100,6 +135,7 @@ class Panel:
             parent,
             text=text,
             anchor="w",
+            justify="left",
             padx=0,
             pady=1,
             fg=color,
@@ -119,8 +155,14 @@ class Panel:
         self.started = self.image = None
         self.draw()
 
+    def toggle_preview(self):
+        self.hidden = not self.hidden
+        self.visibility.configure(text="Show preview" if self.hidden else "Hide preview")
+        self.clear()
+        self.refresh.set()
+
     def show(self, resource):
-        if self.stopping.is_set():
+        if self.hidden or self.stopping.is_set():
             return
         meta = resource.meta
         if resource.uri != PREVIEW or not meta["display_only"]:
@@ -139,7 +181,12 @@ class Panel:
             self.canvas.create_text(
                 width / 2,
                 height / 2,
-                text="No active preview",
+                text=(
+                    "Hidden in this console only\nThe model can still see the app."
+                    if self.hidden
+                    else "No active preview"
+                ),
+                justify="center",
                 fill="#99a8b2",
                 font=("Helvetica", -14),
             )
@@ -150,8 +197,9 @@ class Panel:
         self.canvas.create_image(width / 2, height / 2, image=self.photo)
 
     def repaint(self):
-        self.heading.configure(text=self.status)
-        detail = "Only the selected process is in scope"
+        status = "Connected" if self.hidden and self.status == "Watching" else self.status
+        self.heading.configure(text=status)
+        detail = "Local preview hidden" if self.hidden else "Only the selected process is in scope"
         if self.started is not None:
             age = time.monotonic() - self.started
             detail = f"{self.source}   /   {self.frame}   /   {age:.1f}s since change"
@@ -174,6 +222,7 @@ class Panel:
             self.root.update()
             state = (
                 self.status,
+                self.hidden,
                 self.progress,
                 self.frame,
                 self.track.winfo_width(),
@@ -185,7 +234,7 @@ class Panel:
             await asyncio.sleep(0.03)
 
 
-async def relay(panel, client, changes):
+async def relay(panel, client):
     # The upstream client only receives the computer tool. The monitor uses
     # the read-only resource itself. No second session, port or recording.
     init = await client.initialize()
@@ -194,14 +243,16 @@ async def relay(panel, client, changes):
     if [tool.name for tool in tools] != ["computer"]:
         raise RuntimeError("expected the experimental live host")
     await client.subscribe_resource(PREVIEW)
-    changes.set()
+    panel.refresh.set()
     busy = False
     stopped = asyncio.get_running_loop().create_future()
 
     async def observe():
         while not panel.stopping.is_set():
-            await changes.wait()
-            changes.clear()
+            await panel.refresh.wait()
+            panel.refresh.clear()
+            if panel.hidden:
+                continue
             try:
                 (frame,) = (await client.read_resource(PREVIEW)).contents
             except McpError as exc:
@@ -242,10 +293,13 @@ async def relay(panel, client, changes):
         total = len(actions)
         panel.progress = (0, total)
         panel.status = describe(actions, 0)
+        if total:
+            panel.receipt.configure(text="Waiting for receipts", fg="#ebf1f5")
         context = server.request_context
 
         async def progress(step, count, message):
             panel.progress = (step, count)
+            panel.receipt.configure(text=f"{int(step)}/{int(count)} receipts")
             panel.status = (
                 describe(actions, int(step)) if message == "Step returned OK" else "Step failed"
             )
@@ -260,12 +314,17 @@ async def relay(panel, client, changes):
             info = result.meta["ai.cua/live"]
             panel.source = info["source"] or ""
             panel.progress = (info["completed"], info["requested"])
+            if info["requested"]:
+                panel.receipt.configure(
+                    text=summary(info), fg="#ffd091" if result.isError else "#92e5c6"
+                )
             panel.status = "Watching" if info["source"] else "Waiting for a window"
             if result.isError:
                 panel.status = "Check the last step"
             return result
         except McpError as exc:
             panel.status = "Check the last step"
+            panel.receipt.configure(text="Check the driver response", fg="#ffd091")
             if exc.error.code == -32800 and exc.error.data:
                 return types.CallToolResult.model_validate(exc.error.data)
             raise
@@ -288,12 +347,11 @@ async def relay(panel, client, changes):
 
 async def serve(binary, pid, foreground):
     panel = Panel(pid, foreground)
-    changes = asyncio.Event()
 
     async def update(message):
         note = getattr(message, "root", None)
         if getattr(note, "method", "") == "notifications/resources/updated":
-            changes.set()
+            panel.refresh.set()
 
     args = ["live", "--pid", str(pid)]
     if foreground:
@@ -304,7 +362,7 @@ async def serve(binary, pid, foreground):
     try:
         async with stdio_client(params) as pipes:
             async with ClientSession(*pipes, message_handler=update) as session:
-                await relay(panel, session, changes)
+                await relay(panel, session)
     finally:
         panel.root.destroy()
 

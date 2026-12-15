@@ -88,6 +88,28 @@ pub enum Control {
 }
 
 impl Action {
+    pub fn edits(&self) -> bool {
+        match self {
+            Self::Set(_) | Self::Type(_) | Self::Insert(_) => true,
+            Self::Key(key) => key == "backspace" || key == "delete",
+            Self::Shortcut(key) => key == "undo",
+            _ => false,
+        }
+    }
+
+    pub fn activates(&self) -> bool {
+        match self {
+            Self::Click(_)
+            | Self::DoubleClick(_)
+            | Self::RightClick(_)
+            | Self::Menu(_)
+            | Self::Drag(_) => true,
+            Self::Key(key) => key == "enter" || key == "space",
+            Self::Shortcut(key) => key == "save",
+            _ => false,
+        }
+    }
+
     // Locator and expectation reads create fresh element snapshots. Keep
     // them out of the session that owns the view's numbered rows. Never
     // rebind a row to the same index in a newer, potentially reordered tree.

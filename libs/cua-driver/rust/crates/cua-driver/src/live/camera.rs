@@ -243,7 +243,7 @@ impl Camera {
     /// Give a gesture's release and final repaint a chance to arrive before
     /// issuing a new action frame. Never stall on a looping animation.
     pub async fn settle(&mut self) {
-        let end = Instant::now() + Duration::from_millis(350);
+        let end = Instant::now() + super::REACTION;
         loop {
             let seq = self.film.borrow().sequence;
             let until = (Instant::now() + MIN_PERIOD).min(end);

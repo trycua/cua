@@ -19,16 +19,30 @@ window.add(box)
 box.add(button)
 for i in range(int(sys.argv[1])):
     box.add(Gtk.Button(label=f"Other {i}"))
+notes = Gtk.Entry()
+notes.get_accessible().set_name("Notes")
+notes.set_placeholder_text("Notes")
+box.add(notes)
 clicks = []
+
+
+def confirm():
+    dialog = Gtk.Dialog(title="Confirm review", transient_for=window, modal=True)
+    dialog.add_button("Dismiss", Gtk.ResponseType.CANCEL)
+    dialog.connect("response", lambda child, _: child.destroy())
+    dialog.show_all()
+    return False
+
+
+def edited(entry):
+    if entry.get_text():
+        GLib.timeout_add(200, confirm)
 
 
 def clicked(widget):
     clicks.append(widget.get_label())
     if widget.get_label() == "Review":
-        dialog = Gtk.Dialog(title="Confirm review", transient_for=window, modal=True)
-        dialog.add_button("Dismiss", Gtk.ResponseType.CANCEL)
-        dialog.connect("response", lambda child, _: child.destroy())
-        dialog.show_all()
+        confirm()
         return
     widget.set_label(
         {"Continue": "Completed", "Completed": "Finished"}.get(widget.get_label(), "Unexpected")
@@ -36,6 +50,7 @@ def clicked(widget):
 
 
 button.connect("clicked", clicked)
+notes.connect("changed", edited)
 window.show_all()
 print(GdkX11.X11Window.get_xid(window.get_window()), flush=True)
 

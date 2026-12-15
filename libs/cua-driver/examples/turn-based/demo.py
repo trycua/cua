@@ -145,6 +145,18 @@ async def exercise(client, fixture, updates):
     await turn(window=dialog)
     report = await turn(view=latest["view"], actions=[{"click": "Dismiss"}], wait_for="window")
     assert latest["window"] == parent and "Turn fixture" in report
+    # A field edit returns before the app presents a delayed confirmation.
+    # The next click must never enter the SDK, even on a fast desktop.
+    await turn(
+        "Stopped before action 2: window changed after editing.",
+        completed=1,
+        view=latest["view"],
+        actions=[{"set": ["Notes", "draft"]}, {"click": "Review"}],
+    )
+    assert latest["attempted"] == 1 and latest["unattempted"] == 1
+    assert latest["window"] != parent and await command("log") == "Continue Completed Review"
+    await turn(view=latest["view"], actions=[{"click": "Dismiss"}], wait_for="window")
+    assert latest["window"] == parent
     # A local viewer can read during a pending turn. A second actor cannot queue input.
     watching = asyncio.create_task(turn(wait_for="window", wait_ms=1800))
     await asyncio.sleep(0.15)

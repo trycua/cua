@@ -54,6 +54,8 @@ Programs have at most 12 actions. Driver checks the 10-second deadline between a
 
 ## Follow a change
 
+After a field edit, Driver watches for delayed dialogs before a click, drag, menu command, Enter, Space or Save in the same plan. Consecutive edits run together. The watch ends 350 ms after the last successful edit or as soon as a window change interrupts the plan. A later prompt is still possible. For a consequential decision, end the plan and inspect the new view.
+
 - Use `{"view":2,"actions":[{"click":"Review"}],"wait_for":"window"}` to catch a delayed dialog in the same reply. A window change need not repaint its parent.
 - `{"wait_for":"change"}` also accepts visual changes since the last view, including a sampled transition that has already reverted. Both waits default to 1,500 ms. Override with `wait_ms` up to 3,000 ms. A timeout returns a new observation. Use an explicit check for a required outcome.
 - `{"replay":true}` adds recently observed frames before the current screenshot. Each has a sequence number and age. The report counts new frames and overwrites. Only the final action frame grounds input.

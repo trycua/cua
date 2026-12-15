@@ -29,6 +29,11 @@ struct Driver {
 }
 type Windows = BTreeMap<u64, Value>;
 
+// A native edit receipt can precede an app's asynchronous validation,
+// sheet or confirmation prompt. Share the same short reaction budget with
+// drag settling. This cannot rule out a later transition.
+const REACTION: Duration = Duration::from_millis(350);
+
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
     driver.target.verify()?;
     let result = driver.sdk.call_tool(name.into(), args.to_string()).await;
@@ -316,7 +321,11 @@ impl Live {
         };
         if !log.failed && ms != 0 && self.windows == now && next == current && current.is_some() {
             now = self
-                .wait(turn.wait_for.unwrap_or_default(), ms, log)
+                .wait(
+                    turn.wait_for.unwrap_or_default(),
+                    Instant::now() + Duration::from_millis(ms),
+                    log,
+                )
                 .await?;
             next = select(&self.windows, &now, current);
         }
@@ -396,12 +405,11 @@ impl Live {
     async fn wait(
         &mut self,
         until: program::WaitFor,
-        ms: u64,
+        end: Instant,
         log: &mut Journal,
     ) -> Result<Windows> {
-        let end = Instant::now() + Duration::from_millis(ms);
         // A new modal need not damage its parent. Check the authorized
-        // window list during an explicit wait without walking the AX tree.
+        // window list while waiting without walking the AX tree.
         loop {
             let Some(camera) = &mut self.camera else {
                 return self.windows(log).await;
@@ -430,10 +438,27 @@ impl Live {
         steps: Vec<Value>,
         log: &mut Journal,
     ) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut watch_until = Instant::now();
+        let deadline = watch_until + Duration::from_secs(10);
         for (i, (action, mut step)) in actions.iter().zip(steps).enumerate() {
             // A dialog must never inherit the rest of its parent's plan.
             let n = i + 1;
+            // Let consecutive field edits run together. Before an activation,
+            // watch for a delayed dialog for the balance of the last edit's
+            // budget. Always revalidate coordinates *after* this wait.
+            if action.activates()
+                && Instant::now() < watch_until
+                && (self.windows(log).await? != self.windows
+                    || self
+                        .wait(program::WaitFor::Window, watch_until, log)
+                        .await?
+                        != self.windows)
+            {
+                log.fail(format!(
+                    "Stopped before action {n}: window changed after editing."
+                ));
+                break;
+            }
             if action.uses_pixels() {
                 let camera = self.camera.as_mut().context("preview stopped")?;
                 if !camera.still_current().await {
@@ -495,6 +520,9 @@ impl Live {
             log.receipt(ok);
             if !ok {
                 break;
+            }
+            if action.edits() {
+                watch_until = (Instant::now() + REACTION).min(deadline);
             }
             if desktop.is_some() && !reply.images.is_empty() {
                 log.push("Hover popup (observation only):");

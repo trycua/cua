@@ -242,6 +242,13 @@ pub fn walk_tree_bounded(
     )
 }
 
+/// A window can expose just one button, or only static text. The indexed
+/// node count excludes display rows, including the window itself. Any row
+/// below a top-level window proves the bridge has already published children.
+fn root_only(tree: &native::WalkedTree) -> bool {
+    tree.nodes.len() <= 1 && tree.rows.iter().all(|(depth, _)| *depth == 0)
+}
+
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
 /// operation: the cold-registry retry loop, the tree walk and the bounds
 /// phase all share `timeout`. A walk that runs out of budget returns the
@@ -281,16 +288,12 @@ pub fn walk_tree_bounded_within(
             remaining,
         ) {
             Ok(Some(walked)) => {
-                // `nodes.len() <= 1` == only the root window resolved: the
-                // cold-registry symptom. Accept any real tree immediately; only
-                // keep waiting on the degenerate case, and accept it anyway on the
-                // final attempt rather than discarding a (minimal) valid result.
-                // A truncated walk is never the cold-registry symptom — retrying
-                // it would only burn the budget again.
+                // Only retry a possible cold bridge. Keep partial results
+                // and honor the original budget even for a root-only walk.
                 let is_last = attempt == MAX_ATTEMPTS - 1
                     || timeout.saturating_sub(started.elapsed()) <= RETRY_BACKOFF;
                 if !walked.markdown.is_empty()
-                    && (walked.nodes.len() > 1 || walked.truncation.is_some() || is_last)
+                    && (!root_only(&walked) || walked.truncation.is_some() || is_last)
                 {
                     return AtspiTreeResult::from_walked(walked, query, max_elements);
                 }
@@ -1076,6 +1079,17 @@ mod budget_tests {
             bounds_suppressed: None,
             elapsed: std::time::Duration::from_millis(1234),
         }
+    }
+
+    #[test]
+    fn cold_bridge_retry_uses_rendered_depth_including_display_only_rows() {
+        let mut tree = walked(None);
+        tree.nodes.remove(0); // The window is a display row, not an action.
+        assert!(!root_only(&tree));
+        tree.nodes.clear();
+        assert!(!root_only(&tree));
+        tree.rows.truncate(1);
+        assert!(root_only(&tree));
     }
 
     #[test]

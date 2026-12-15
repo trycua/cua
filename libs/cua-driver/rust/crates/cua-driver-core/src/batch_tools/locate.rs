@@ -58,6 +58,16 @@ const CANDIDATES_SHOWN: usize = 5;
 /// Most windows of one app a lookup reads per poll.
 const MAX_WINDOWS_SEARCHED: usize = 4;
 
+/// Spend the first ordinary polling interval on three shorter waits. This
+/// catches next-frame and short animation changes at the cost of at most
+/// two extra reads over a long wait. Only retry misses, never actions.
+fn retry_delays() -> impl Iterator<Item = Duration> {
+    let frame = POLL_INTERVAL / 6;
+    [frame, POLL_INTERVAL / 2 - frame, POLL_INTERVAL / 2]
+        .into_iter()
+        .chain(std::iter::repeat(POLL_INTERVAL))
+}
+
 /// Which window a step or check addresses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WindowSpec {
@@ -712,7 +722,7 @@ impl<'a> Locator<'a> {
                     .await;
             }
         }
-        let state = self
+        let mut state = self
             .call(
                 "get_window_state",
                 json!({
@@ -724,16 +734,16 @@ impl<'a> Locator<'a> {
             )
             .await
             .map_err(|error| Miss::new("read_failed", error).in_window(window))?;
-        let elements = state
-            .get("elements")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let markdown = state
-            .get("tree_markdown")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        // Full trees can contain thousands of rows. Move the two fields
+        // the locator consumes instead of cloning the entire projection.
+        let elements = match state.get_mut("elements").map(Value::take) {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        };
+        let markdown = match state.get_mut("tree_markdown").map(Value::take) {
+            Some(Value::String(text)) => text,
+            _ => String::new(),
+        };
         Ok(Read {
             window: window.clone(),
             elements,
@@ -750,13 +760,15 @@ impl<'a> Locator<'a> {
     ) -> Result<Found, Miss> {
         let started = Instant::now();
         let deadline = (started + timeout).min(self.deadline);
+        let mut delays = retry_delays();
         loop {
             let attempt = self.find_once(window, element).await;
             match attempt {
                 Ok(found) => return Ok(found),
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
                 Err(miss) => {
-                    if Instant::now() + POLL_INTERVAL > deadline {
+                    let delay = delays.next().expect("infinite retry schedule");
+                    if Instant::now() + delay > deadline {
                         let waited = started.elapsed().as_millis();
                         let mut miss = miss;
                         if waited > 0 {
@@ -764,7 +776,7 @@ impl<'a> Locator<'a> {
                         }
                         return Err(miss);
                     }
-                    tokio::time::sleep(POLL_INTERVAL).await;
+                    tokio::time::sleep(delay).await;
                 }
             }
         }
@@ -878,13 +890,15 @@ impl<'a> Locator<'a> {
         };
         let started = Instant::now();
         let deadline = (started + check.timeout).min(self.deadline);
+        let mut delays = retry_delays();
         loop {
             let outcome = self.check_once(check, &window_spec, started).await;
             match outcome {
                 Ok(checked) => return Ok(checked),
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
                 Err(miss) => {
-                    if Instant::now() + POLL_INTERVAL > deadline {
+                    let delay = delays.next().expect("infinite retry schedule");
+                    if Instant::now() + delay > deadline {
                         let mut miss = miss;
                         miss.message = format!(
                             "{} (checked for {} ms)",
@@ -893,7 +907,7 @@ impl<'a> Locator<'a> {
                         );
                         return Err(miss);
                     }
-                    tokio::time::sleep(POLL_INTERVAL).await;
+                    tokio::time::sleep(delay).await;
                 }
             }
         }

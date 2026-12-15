@@ -1,19 +1,67 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Cua AI, Inc.
 
-"""Run a bounded visual-first loop against an owned X11 fixture."""
+"""Opt-in live MCP exercise. Run only on an isolated X11 desktop."""
 
 import argparse
 import asyncio
-import json
-import statistics
+import os
+import re
 import tempfile
-import time
-from contextlib import AsyncExitStack
 from pathlib import Path
 
-from bench import connect
-from live import observe
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+async def exercise(client, fixture):
+    async def command(line):
+        fixture.stdin.write(f"{line}\n".encode())
+        return (await fixture.stdout.readline()).decode().strip()
+
+    async def turn(error=None, **args):
+        reply = await client.call_tool("computer", args)
+        message = "\n".join(item.text for item in reply.content if item.type == "text")
+        if bool(reply.isError) != bool(error) or (error and error not in message):
+            raise RuntimeError(message)
+        return message
+
+    await client.initialize()
+    assert [tool.name for tool in (await client.list_tools()).tools] == ["computer"]
+    assert await command("0 Continue") == "armed"
+    assert "Current view 1" in await turn()
+    # Simulate inference while the app changes independently of the client.
+    assert await command("50 Cancel") == "armed"
+    await asyncio.sleep(0.5)
+    report = await turn("pixels changed", view=1, actions=[{"click": [100, 15]}])
+    assert 'button "Cancel"' in report and await command("log") == ""
+    assert await command("0 Continue") == "armed"
+    assert "Current view 3" in await turn()
+    await asyncio.sleep(0.45)
+    report = await turn(
+        view=3,
+        actions=[
+            {"click": "Continue"},
+            {"expect": "Completed"},
+            {"click": "Completed"},
+            {"expect": "Finished"},
+        ],
+        replay=True,
+    )
+    assert 'button "Finished"' in report and "Historical preview" in report
+    print(re.search(r"Live: .*", report).group())
+    await turn("stale or missing view", view=3, actions=[{"click": 0}])
+    assert await command("log") == "Continue Completed"
+    assert await command("0 Review") == "armed"
+    assert "Current view 5" in await turn()
+    report = await turn(
+        "Stopped before action 2", view=5, actions=[{"click": "Review"}, {"click": 0}]
+    )
+    assert "Confirm review" in report and "Dismiss" in report
+    assert await command("log") == "Continue Completed Review"
+    await turn(stop=True)
+    await turn("session ended")
+    print("Stale input refused, transitions verified, dialog interrupted plan, stop held.")
 
 
 async def main(binary):
@@ -25,73 +73,27 @@ async def main(binary):
         stdout=asyncio.subprocess.PIPE,
     )
     try:
-        target = dict(pid=fixture.pid, window_id=int(await fixture.stdout.readline()))
-        async with AsyncExitStack() as stack:
-            reader, actor = [
-                await connect(stack, binary, stack.enter_context(tempfile.TemporaryDirectory()))
-                for _ in range(2)
-            ]
-            timing = {"combined": [], "visual": []}
-            for i in range(11):
-                for key in ["combined", "visual"] if i % 2 else ["visual", "combined"]:
-                    start = time.monotonic()
-                    result = await reader.call_tool(
-                        "get_window_state",
-                        dict(
-                            **target,
-                            session="preview",
-                            include_screenshot=True,
-                            include_accessibility_tree=key == "combined",
-                            display_only=key == "visual",
-                            max_image_dimension=960,
-                        ),
-                    )
-                    if result.isError or not any(item.type == "image" for item in result.content):
-                        raise RuntimeError(str(result.content)[:200])
-                    if key == "combined" and "Waiting" not in str(result.structuredContent):
-                        raise RuntimeError("missing context")
-                    if i:
-                        timing[key].append((time.monotonic() - start) * 1000)
-            print(json.dumps({key: statistics.median(values) for key, values in timing.items()}))
-            async with observe(reader, actor, **target) as window:
-                first = await window.after()
-                fixture.stdin.write(b"15 Continue\n")
-                if await fixture.stdout.readline() != b"armed\n":
-                    raise RuntimeError("fixture failed")
-                changed = await window.after(first.sequence)
-
-                async def plan():
-                    yield "Continue", "Completed", time.monotonic() + 2
-                    yield "Completed", "Finished", time.monotonic() + 2
-
-                async def approved(button, expected):
-                    return (button, expected) in {
-                        ("Continue", "Completed"),
-                        ("Completed", "Finished"),
-                    }
-
-                receipts = [r async for r in window.execute(plan(), approved)]
-                if len(receipts) != 2 or any(r.isError for r in receipts):
-                    raise RuntimeError(str(receipts)[:1200])
-                final = await window.context()
-                if final.isError or "Finished" not in str(final.structuredContent):
-                    raise RuntimeError("missing final state")
-                fixture.stdin.write(b"log\n")
-                if await fixture.stdout.readline() != b"Continue Completed\n":
-                    raise RuntimeError("unexpected native input")
-                print(
-                    "Two verified clicks, visual transition",
-                    changed.sequence,
-                    "retained frames",
-                    len(window.history),
-                )
+        await fixture.stdout.readline()
+        with tempfile.TemporaryDirectory() as home:
+            server = StdioServerParameters(
+                command=str(binary.resolve()),
+                args=["live", "--pid", str(fixture.pid)],
+                env=dict(
+                    os.environ,
+                    HOME=home,
+                    CUA_HOME=home,
+                    CUA_DRIVER_RS_HOME=home,
+                    DO_NOT_TRACK="1",
+                ),
+            )
+            async with stdio_client(server) as streams, ClientSession(*streams) as client:
+                await exercise(client, fixture)
     finally:
-        if fixture.returncode is None:
-            fixture.terminate()
+        fixture.terminate()
         await fixture.wait()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary")
-    asyncio.run(asyncio.wait_for(main(parser.parse_args().binary), 60))
+    parser.add_argument("driver", type=Path)
+    asyncio.run(main(parser.parse_args().driver))

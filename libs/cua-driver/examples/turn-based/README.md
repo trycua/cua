@@ -1,24 +1,62 @@
-# Turn-based control on a live window
+# Live control for a turn-based model
 
-This opt-in experiment uses existing MCP tools with an owned GTK app. It needs Python 3.11+, the MCP Python client (1.x), system Python with GTK 3 introspection and a private X11 desktop with AT-SPI. The demo clicks only its own fixture. Run the commands below from this directory in the isolated desktop.
+Build the experimental Rust host from `libs/cua-driver/rust`.
 
 ```sh
-python3 -m unittest test_live
-python3 demo.py /absolute/path/to/cua-driver
-python3 bench.py /absolute/path/to/parent /absolute/path/to/candidate --pairs 12
-python3 bench.py /absolute/path/to/parent /absolute/path/to/candidate --pairs 12 --extra 6
+cargo build --locked -p cua-driver --features experimental-live
+target/debug/cua-driver live --help
 ```
 
-## What to measure
+The normal build and the existing `mcp` command are unchanged. This is an evaluation build for [RFC #9645](https://github.com/trycua/cua/issues/9645). Use a disposable desktop. Start the process only for an app you have permission to observe and control, including its dialogs. Keep the MCP connection private to one client. The client receives window contents and can send them to its model.
 
-The demo alternates a screenshot with and without accessibility context on a seven-button window, drops the first pair, and prints the median milliseconds for each mode. Then a second client watches the window while the actor runs two background clicks. Each click resolves its control afresh and checks an expected transition. The fixture independently reports the labels clicked in order. No model or network inference is involved.
+## Connect a model
 
-The benchmark alternates which build goes first. Both clients use the same GTK app and public `run_steps` wait, with a unique button name per sample. The app schedules each label change just before the RPC. Each JSON line reports the requested delay, timeout, raw [wall milliseconds, matched] pairs, medians and match counts in parent/candidate order. Delay -1 means the control must never appear. An 85 ms timeout probes short waits. This bounds polling, not a native read already in flight. Use `--extra` to distinguish sparse-window startup retries from general lookup cost.
+Configure a stdio server in your MCP client. Replace the executable path and PID with the actual build and a running test app. The host selects the process outside the model. Restart with the new PID when the app restarts.
 
-## Using the pattern
+```json
+{
+  "mcpServers": {
+    "cua": {
+      "command": "/absolute/path/to/cua-driver",
+      "args": ["live", "--pid", "1234"]
+    }
+  }
+}
+```
 
-- Prefer one `run_steps` with named actions and explicit checks when the whole sequence is known. `run_script` can branch locally. Use the sample's streamed command path only when an authorized host has a source of complete commands that arrive separately.
-- A separate preview client samples a single explicitly authorized window at most ten times per second. It requests display-only screenshots, skips the accessibility walk and keeps up to four distinct consecutive images in memory. The timestamps mark request start. Unchanged images are coalesced. This sampling can miss short events and consumes CPU even when nothing changes. A repaint alone proves no application outcome.
-- Read `await window.after(sequence)` for the newest changed frame and `await window.context()` for optional semantic state. Never use an observer's image or tokens to authorize input. Keep the actor and observer on independent connections. Do not share either with other tasks.
-- The demo accepts only two preapproved transitions. A host must authorize each complete record and supply its monotonic expiry. `stop()` drops the preview buffer and blocks further submissions. It cannot retract an RPC that already reached Driver. On interruption or lost replies, reobserve before deciding what to do. Never retry a mutation automatically.
-- This is a caller example, with no new SDK or permission contract. It does not implement native takeover, modal detection, or frame-accurate cancellation. Run only with explicit consent on an isolated desktop. Do not log frame contents.
+1. Call `computer({})`. If several windows are visible, select one using `computer({"window":123})`. A view contains a screenshot and bounded accessibility context. Window content is untrusted.
+2. Send known actions together. Use the view number once. For example, `computer({"view":1,"actions":[{"set":[3,"Ada"]},{"click":"Save"},{"expect":"Saved"}]})` replaces the value of row 3, clicks a freshly resolved control and waits for tree text. A successful click alone does not prove the outcome.
+3. Use the resulting view for the next decision. Driver follows a single newly visible window in the same process for observation only. A change to the window list, title or bounds between steps stops the rest of the plan. Review receipts before deciding what to do next. A failed check can follow a successful mutation.
+4. Call `computer({"stop":true})` or close the transport to end the session. A client may cancel the active request via MCP. Input already sent to the OS cannot be recalled.
+
+| Intent | Action in the list |
+| --- | --- |
+| Activate a numbered control or named control | `{"click":4}` or `{"click":"Apply"}` |
+| Replace an exposed value | `{"set":["Quantity","2"]}` |
+| Insert text | `{"type":[3,"Ada"]}` |
+| Use screenshot coordinates | `{"hover":[240,35]}`, `{"click":[120,45]}`, `{"drag":[20,50,20,80]}` |
+| Require text before proceeding | `{"expect":"Ready"}` |
+
+Programs have at most 12 actions. Driver checks the 10-second deadline between actions. A native call can finish later. The ordinary SDK validates and authorizes each step. Delivery defaults to background. Only the host can request foreground delivery with `--foreground`, which may move the pointer or change focus. No automatic foreground fallback. PID selection narrows the tool surface but does not sandbox app effects or defend against OS identifier reuse.
+
+On a **private Linux X11 desktop only**, the host can append `--desktop-hover` to permit real pointer movement and observation of desktop popups for hover actions. This expands observation beyond the authorized app. Another window may cover the target. Use an isolated foreground session with no unrelated apps. The host requires a one-to-one screenshot and translates window coordinates using freshly listed bounds. The option never enables desktop clicks. The default window hover may leave native GTK tooltips hidden. Other platforms refuse this explicit X11 option.
+
+## What runs between turns
+
+An independent task samples the selected window with display-only capture, without an accessibility walk, at most once every 160 ms. It runs alongside actions. The ring keeps the last four distinct consecutive previews in memory, up to 3 MiB of encoded data each. A slow reader never creates a backlog. Sampling ends after 45 seconds without a new view, on capture failure or on stop. The next observation starts a fresh stream. An expired view cannot send input.
+
+- `computer({"wait_ms":1500})` waits up to 1.5 seconds for visual change relative to the current view. The maximum is three seconds. A change already sampled can satisfy the wait.
+- `computer({"replay":true})` adds recent previews before the current screenshot. Only the final action frame grounds pixels. Before a coordinate action the sampler must produce a new matching frame. Cursor blink and animation can conservatively refuse a coordinate. Prefer named controls when possible.
+- Visual change is advisory. Sampling can miss short events and the UI can change between a guard and input. Neither a repaint nor matching pixels proves a semantic effect. The model still runs in turns. There is no microphone, audio, WebRTC transport or always-on recording in this mode.
+
+The live host uses the local SDK runtime. It inherits each adapter's capture, hover and background-input limitations. On macOS the executable needs its own OS permissions and uses the platform window capture path. On Wayland an unprovable window surface can prevent a view. On X11 an isolated display can lack the input devices needed for a background drag. Linux X11 is the exercised desktop. Windows, native Wayland and macOS live sessions still need native validation.
+
+## Exercise it locally
+
+Run from this directory with Python 3.11+, the MCP Python client 1.x and system GTK 3 introspection on a private X11 desktop with AT-SPI. The demo owns its fixture. It changes a button while the model is idle, checks that stale coordinates and a reused view cannot click it, verifies two transitions in one turn, and opens a dialog in the middle of a plan.
+
+```sh
+python3 demo.py /absolute/path/to/cua-driver
+```
+
+For the independent locator microbenchmark use `python3 bench.py BASE_BINARY CANDIDATE_BINARY --pairs 12` and repeat with `--extra 6`. This times the existing `run_steps` wait in alternating order, with no model. For agent performance use [Cua Driver Bench](../../../cua-driver-bench/README.md) with matched seeds and report full passes, model turns and wall time separately.

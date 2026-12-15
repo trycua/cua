@@ -34,6 +34,8 @@ mod duplicate_copies;
 mod env_vars;
 mod extension_manager;
 mod history_runtime;
+#[cfg(any(feature = "experimental-live", test))]
+mod live;
 mod mcp_envelope;
 mod mcp_http;
 mod perception_cli;
@@ -379,7 +381,7 @@ fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
+fn direct_driver() -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
     // Validate immutable process policy before platform initialization. The
     // adapter repeats this check before reading stdin as defense in depth.
     cua_driver_core::authorization::validate_startup_authorization()?;
@@ -396,7 +398,11 @@ fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
         cursor.enabled = false;
         cursor
     };
-    let driver = build_driver(cursor, true)?;
+    Ok(build_driver(cursor, true)?)
+}
+
+fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
+    let driver = direct_driver()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -784,6 +790,17 @@ fn dispatch() -> i32 {
                 value.as_deref(),
                 socket.as_deref(),
             );
+        }
+        #[cfg(any(feature = "experimental-live", test))]
+        cli::Command::Live {
+            pid,
+            foreground,
+            desktop_hover,
+        } => {
+            if let Err(error) = live::run(pid, foreground, desktop_hover) {
+                eprintln!("cua-driver live: {error}");
+                return 1;
+            }
         }
         cli::Command::Mcp {
             socket,

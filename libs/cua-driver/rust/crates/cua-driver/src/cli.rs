@@ -20,6 +20,12 @@ use std::process;
 
 /// Which CLI command was requested.
 pub enum Command {
+    #[cfg(any(feature = "experimental-live", test))]
+    Live {
+        pid: u32,
+        desktop_hover: bool,
+        foreground: bool,
+    },
     Mcp {
         /// Select an explicit daemon socket/pipe path. Without one, Windows
         /// and Linux own a direct runtime while macOS uses the default app
@@ -374,6 +380,10 @@ pub fn is_long_lived_transport_command(args: &[String]) -> bool {
     {
         return false;
     }
+    #[cfg(any(feature = "experimental-live", test))]
+    if args.first().is_some_and(|arg| arg == "live") {
+        return true;
+    }
     matches!(
         positional_args(args).first().copied(),
         None | Some("mcp" | "serve")
@@ -417,6 +427,8 @@ fn finite_command_name_from_args(args: &[String]) -> Option<&'static str> {
         Some("perception") => Some("perception"),
         Some("cursor-theme") => Some("cursor_theme"),
         Some("cursor") => Some("call"),
+        #[cfg(any(feature = "experimental-live", test))]
+        Some("live") => None,
         Some("config") => Some("config"),
         Some(_) => Some("call"),
     }
@@ -600,6 +612,37 @@ fn finite_tool_name_from_args(args: &[String]) -> Option<String> {
 pub fn parse_command() -> Command {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    #[cfg(any(feature = "experimental-live", test))]
+    if args.first().is_some_and(|arg| arg == "live") {
+        const USAGE: &str = "Usage: cua-driver live --pid PID [--foreground] [--desktop-hover]\nExperimental live MCP. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --desktop-hover explicitly permits moving the real pointer and reading desktop popups on private Linux X11 desktops.";
+        if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
+            println!("{USAGE}");
+            process::exit(0);
+        }
+        if let ["live", "--pid", value, flags @ ..] = args
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            if let Ok(pid @ 1..=i32::MAX) = value.parse::<i32>() {
+                if matches!(
+                    flags,
+                    [] | ["--foreground"]
+                        | ["--desktop-hover"]
+                        | ["--foreground", "--desktop-hover"]
+                ) {
+                    return Command::Live {
+                        pid: pid as u32,
+                        foreground: flags.contains(&"--foreground"),
+                        desktop_hover: flags.contains(&"--desktop-hover"),
+                    };
+                }
+            }
+        }
+        eprintln!("{USAGE}");
+        process::exit(64);
+    }
     if let Some(error) = removed_option_error(&args) {
         eprintln!("{error}");
         process::exit(64);

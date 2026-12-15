@@ -24,6 +24,12 @@ clicks = []
 
 def clicked(widget):
     clicks.append(widget.get_label())
+    if widget.get_label() == "Review":
+        dialog = Gtk.Dialog(title="Confirm review", transient_for=window, modal=True)
+        dialog.add_button("Dismiss", Gtk.ResponseType.CANCEL)
+        dialog.connect("response", lambda child, _: child.destroy())
+        dialog.show_all()
+        return
     widget.set_label(
         {"Continue": "Completed", "Completed": "Finished"}.get(widget.get_label(), "Unexpected")
     )

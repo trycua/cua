@@ -1,0 +1,168 @@
+---
+title: Live window observation for turn-based Cua Driver clients
+authors:
+  - injaneity
+created: 2026-12-15
+last_updated: 2026-12-15
+status: review
+discussion: https://github.com/trycua/cua/issues/9645
+rfc_pr: https://github.com/trycua/cua/pull/9647
+implementation:
+  - https://github.com/trycua/cua/issues/9646
+  - https://github.com/trycua/cua/pull/9647
+supersedes:
+superseded_by:
+---
+
+# Live window observation for turn-based Cua Driver clients
+
+## Decision requested
+
+Should Driver keep watching an authorized window between model calls, and what
+authority should a client have when the app opens a dialog? The
+[prototype](../../libs/cua-driver/examples/turn-based/README.md) tests this as a
+feature-gated stdio command. An SDK session and default distribution remain open
+decisions.
+
+## Motivation
+
+A user asks an agent to fill a form. The app opens a consent dialog while the
+agent is working. A screenshot taken at the start of the turn cannot show it.
+A second screenshot after the turn can miss a notification that came and went.
+A user watching the task needs to see progress and be able to stop the next
+action even while the model is waiting for its first result.
+
+Driver already supports ordered steps, checks, and
+[session-specific snapshots](4722-session-scoped-snapshots.md). The missing
+pieces are bounded observation across calls and a way to distinguish what was
+sent, what returned, and what the app showed.
+
+## Goals and limits
+
+- Reduce model calls per successful task while keeping background work
+  undisturbed. Measure the whole interaction, including target selection.
+- Let a viewer follow changes without consuming the actor's view or keeping
+  capture alive. Allow interruption during a program.
+- Work with a model that accepts ordinary text and image results. Model hosting,
+  microphone and desktop audio, network transport, persistent recording and
+  autonomous retries are outside this proposal.
+
+## Proposed contract
+
+**The host selects the process.** One private connection serves one actor.
+An explicit PID grant covers the app's visible windows, including future
+dialogs. At most one window is observed at a time. A unique new window can
+become the next observation. When several are possible, the actor must choose
+from the list. A window selector cannot accompany actions. A second app needs
+a separate grant. An OS PID can be reused and an application can cause effects
+outside its own windows. A PID grant does not provide process isolation.
+
+**The viewer follows pixels.** A successful actor read starts a short capture
+lease. A separate SDK session reads display-only images without walking the
+accessibility tree. Native events are wakeups. A resource subscriber receives
+coalesced notifications and reads the latest image on demand. The preview has
+a sequence and age, never an input token. Only another actor view renews the
+lease. The prototype retains four distinct consecutive frames in memory,
+reports overwrites and limits each encoded frame to 3 MiB. A slow reader
+cannot accumulate an unbounded queue. Capture stops on expiry or source loss.
+
+**The actor gets a single-use view.** The `computer` tool returns current
+pixels and numbered accessibility context. A program names its view and up
+to 12 actions or checks. Driver validates the program before starting,
+routes each step through SDK authorization and delivery checks, and compares
+the current window list, titles and bounds against the view. Coordinate
+actions additionally require a fresh matching image. A stale target, failed
+check or detected window change stops the remaining program. The next reply
+can already contain the dialog, but the dialog never inherits the click
+intended for its parent.
+
+**The client can account for effects.** The result includes ordered step
+receipts and a monotonic timeline. A capture begun before the call has a
+negative offset. The first detected window change bounds when Driver noticed
+it. Temporal proximity cannot prove causation. A successful dispatch can
+leave the application unchanged. Use a check or independent app evidence to
+verify the intended effect.
+
+**Stop takes priority.** A second plan cannot queue behind the first.
+An explicit stop during execution revokes the view and camera before sending
+the partial receipt. The receipt distinguishes an unanswered dispatch from
+steps never attempted. A cancellation or disconnect ends the session.
+Output uses a bounded queue and a separate writer. A stalled client can
+lose the receipt. A native operation already handed to the OS can finish
+after cancellation. The caller must inspect the result before retrying.
+
+## Platform and permission boundaries
+
+The prototype defaults to background input. Foreground delivery requires an
+explicit host choice. The model cannot change it. Use the signed application
+identity and the existing recording, capture consent and input checks on macOS.
+Run Windows capture and input in the interactive user session. Test on a
+disposable desktop with a visible way for the user to end the session.
+
+| Platform | Repaint source | Limitation |
+| --- | --- | --- |
+| macOS | Window-scoped ScreenCaptureKit | A usable image is required before announcing a stream. System sharing indicators cannot become targets. |
+| Windows | Windows Graphics Capture | A screen-region fallback cannot supply an isolated window view. |
+| X11 | XDamage with automatic XComposite redirection | Refuse an incompletely painted backing store. A window manager can briefly raise a dialog before a stacking correction. |
+| Wayland | Sampled SDK reads | Window identification, capture and input depend on the compositor. Report unavailable capabilities. |
+
+macOS and Windows can fall back to explicitly reported sampling when authorized
+window capture remains available. Sampling and bounded history can miss
+transient states. Animated content can make a pixel guard reject valid input.
+No observer can rule out a race between checking a target and delivering input.
+
+Two Linux lab options require a separate decision before wider use. On X11,
+desktop hover can move the desktop pointer and reveal content from other apps.
+A separate Xvfb-only option uses an independent pointer for background drags on
+a private display. Neither option is necessary for the basic session.
+
+## Alternatives and rollout
+
+Existing `run_steps` calls remain appropriate for a predictable transition.
+Polling between turns moves timing and resource management into every client.
+Continuous video inference would require a suitable service and a different
+privacy and bandwidth budget. A strictly window-only grant would require a
+new authorization for a child dialog. This is a narrower alternative worth
+testing against the process grant.
+
+Keep the experiment behind `experimental-live`. The ordinary MCP command,
+generated bindings and service protocol need no change to opt out. Disable the
+feature at build time to roll back. Consider a shared SDK interface only
+after target identity, revocation, capture cost and consent are settled.
+
+## Privacy and telemetry
+
+An image can reveal personal information even inside a single window.
+Observer access is sensitive. Treat all app content as untrusted. Do not
+persist media or include app contents in telemetry. The local console can
+discard its displayed image while supervision continues. Clients and model
+services may retain images and text sent to them. End the session to revoke
+further access.
+
+## Acceptance evidence
+
+1. Pair the existing MCP surface and live control in Cua Driver Bench using
+   matching builds, tasks, seeds, model settings, prompts and display geometry.
+   Report task success, full background passes under all eight A22 criteria,
+   model turns or tool calls, and time on jointly successful pairs. Disclose
+   the host's target selection advantage. Keep the experimental results
+   separate from published arms.
+2. Verify transient changes, overwritten frames, stale input, ambiguous
+   controls, delayed dialogs, interruption and backpressure. Check app state
+   independently of the tool result. Measure idle and active capture cost.
+3. Prove native repaints on each advertised stream and test sampled behavior
+   separately. Run the repository's canonical desktop matrix on the final
+   candidate before promotion. Link evidence and remaining gaps from the PR.
+
+## Open questions
+
+- Should a host grant a single window, an app, or separately approve new
+  windows? How should a restarted app be distinguished from a reused PID?
+- What visible consent and local stop control should be required for a
+  distributed build? Which native operations can still complete after Stop?
+- What memory and capture budgets are appropriate for real workloads, and
+  should any lab-only input grants graduate to the SDK?
+
+## Decision record
+
+Awaiting a maintainer decision in [#9645](https://github.com/trycua/cua/issues/9645).

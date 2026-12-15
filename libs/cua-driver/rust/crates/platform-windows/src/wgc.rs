@@ -21,13 +21,16 @@
 //!   device — could be optimized later, but a single-shot screenshot
 //!   tool isn't the place to fight that.
 
+#[cfg(feature = "experimental-live")]
+pub mod live;
+
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
 
 use windows::{
     core::Interface,
     Graphics::{
-        Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem},
+        Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
@@ -65,10 +68,25 @@ pub fn screenshot_window_via_wgc_software(hwnd: u64) -> Result<(Vec<u8>, u32, u3
     unsafe { wgc_capture_impl(HWND(hwnd as *mut _), D3D_DRIVER_TYPE_WARP) }
 }
 
-unsafe fn wgc_capture_impl(
+struct WindowCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+}
+
+impl Drop for WindowCapture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+unsafe fn create_capture(
     hwnd: HWND,
     driver_type: D3D_DRIVER_TYPE,
-) -> Result<(Vec<u8>, u32, u32)> {
+    continuous: bool,
+) -> Result<WindowCapture> {
     if IsIconic(hwnd).as_bool() {
         bail!(
             "WGC cannot capture a minimized window (no rendered content). \
@@ -128,6 +146,10 @@ unsafe fn wgc_capture_impl(
         );
     }
 
+    if continuous && i64::from(item_size.Width) * i64::from(item_size.Height) > 4096 * 2160 {
+        bail!("window exceeds live frame pool budget");
+    }
+
     // 4. Frame pool + capture session.
     //    `CreateFreeThreaded` (not `Create`) — `Create` requires the
     //    calling thread to have a CoreDispatcher/event loop running
@@ -155,9 +177,27 @@ unsafe fn wgc_capture_impl(
     // 5. Hide the WGC capture indicator (yellow border) if the build
     //    supports it. Available since Win11 (IsBorderRequired property).
     //    Best-effort — older Win10 won't have the setter; ignore failure.
-    let _ = session.SetIsBorderRequired(false);
+    if !continuous {
+        let _ = session.SetIsBorderRequired(false);
+    }
     let _ = session.SetIsCursorCaptureEnabled(false);
 
+    Ok(WindowCapture {
+        device: d3d_device,
+        context: d3d_context,
+        session,
+        pool,
+    })
+}
+
+unsafe fn wgc_capture_impl(
+    hwnd: HWND,
+    driver_type: D3D_DRIVER_TYPE,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let capture = create_capture(hwnd, driver_type, false)?;
+    let d3d_device = &capture.device;
+    let d3d_context = &capture.context;
+    let pool = &capture.pool;
     // 6. Start capture, then poll TryGetNextFrame until a frame is
     //    available or we time out. We tried FrameArrived events first
     //    (both `Create` and `CreateFreeThreaded` pool variants) but
@@ -168,7 +208,8 @@ unsafe fn wgc_capture_impl(
     //    NULL until one's available. 50 ms polling interval keeps the
     //    "frame finally arrived" detection latency low without burning
     //    CPU on a tight spin.
-    session
+    capture
+        .session
         .StartCapture()
         .context("GraphicsCaptureSession::StartCapture")?;
 
@@ -238,12 +279,6 @@ unsafe fn wgc_capture_impl(
         );
     }
     d3d_context.Unmap(&staging, 0);
-
-    // 11. Cleanup: close the session and pool explicitly. RAII would
-    //     handle this but being explicit makes the lifetimes easier to
-    //     audit. (No FrameArrived to unhook — we polled instead.)
-    let _ = session.Close();
-    let _ = pool.Close();
 
     Ok((bgra, desc.Width, desc.Height))
 }

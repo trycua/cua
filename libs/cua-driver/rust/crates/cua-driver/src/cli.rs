@@ -24,6 +24,7 @@ pub enum Command {
     Live {
         pid: u32,
         desktop_hover: bool,
+        private_xvfb: bool,
         foreground: bool,
     },
     Mcp {
@@ -614,7 +615,7 @@ pub fn parse_command() -> Command {
 
     #[cfg(any(feature = "experimental-live", test))]
     if args.first().is_some_and(|arg| arg == "live") {
-        const USAGE: &str = "Usage: cua-driver live --pid PID [--foreground] [--desktop-hover]\nExperimental live MCP. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --desktop-hover explicitly permits moving the real pointer and reading desktop popups on private Linux X11 desktops.";
+        const USAGE: &str = "Usage: cua-driver live --pid PID [--foreground] [--desktop-hover] [--private-xvfb]\nExperimental live MCP. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --desktop-hover explicitly permits moving the real pointer and reading desktop popups on private Linux X11 desktops. --private-xvfb permits creating an independent XI2 pointer for background drag on a disposable local Xvfb server.";
         if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
             println!("{USAGE}");
             process::exit(0);
@@ -631,11 +632,13 @@ pub fn parse_command() -> Command {
                     [] | ["--foreground"]
                         | ["--desktop-hover"]
                         | ["--foreground", "--desktop-hover"]
+                        | ["--private-xvfb"]
                 ) {
                     return Command::Live {
                         pid: pid as u32,
                         foreground: flags.contains(&"--foreground"),
                         desktop_hover: flags.contains(&"--desktop-hover"),
+                        private_xvfb: flags.contains(&"--private-xvfb"),
                     };
                 }
             }

@@ -26,6 +26,9 @@
 //! hidden: a toolkit keyboard grab held by an open menu cannot be undone
 //! without closing the menu, so it is surfaced as `grab_held_by`.
 
+#[cfg(feature = "experimental-live")]
+pub mod live;
+
 use crate::interaction::policy::{guard_restore, GuardRestore};
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
@@ -958,9 +961,12 @@ pub fn guarded<T>(
     target_pid: Option<u32>,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<FocusGuardReport>)> {
-    restore_after(FocusSnapshot::capture(), body, |s| {
-        s.restore_if_changed(target_pid)
-    })
+    let snapshot = FocusSnapshot::capture();
+    #[cfg(feature = "experimental-live")]
+    if let (Some(pid), Some(before)) = (target_pid, &snapshot) {
+        live::background_delivery(pid, before);
+    }
+    restore_after(snapshot, body, |s| s.restore_if_changed(target_pid))
 }
 
 /// [`guarded`] for a body that has already let the desktop settle (the MPX

@@ -808,6 +808,8 @@ pub fn focus_token(pid: u32, token: &TokenElement) -> Result<bool> {
 
 /// Type into the token's editable.
 pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()> {
+    #[cfg(feature = "experimental-live")]
+    crate::input::focus_guard::live::before_edit(pid);
     token.act(
         |object| native::type_into_editable_ref(object, text),
         |idx| native::type_into_editable_at(pid, idx, text),
@@ -818,6 +820,8 @@ pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()>
 /// [`native::NO_VALUE_ROUTE`] mean the element has no accessibility write
 /// route at all.
 pub fn set_value_token(pid: u32, token: &TokenElement, value: &str) -> Result<()> {
+    #[cfg(feature = "experimental-live")]
+    crate::input::focus_guard::live::before_edit(pid);
     token
         .act(
             |object| match native::set_value_ref(object, value) {

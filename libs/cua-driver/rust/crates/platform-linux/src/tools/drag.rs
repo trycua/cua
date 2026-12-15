@@ -303,6 +303,13 @@ impl Tool for DragTool {
         };
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         let isolated_background = isolated_hyprland_background(delivery);
+        #[cfg(feature = "experimental-live")]
+        let private_drag = !delivery.is_foreground()
+            && modifiers.is_empty()
+            && args.str_or("button", "left") == "left"
+            && crate::input::private_xvfb::enabled(pid);
+        #[cfg(not(feature = "experimental-live"))]
+        let private_drag = false;
         let native_refusal = if !isolated_background {
             if crate::wayland::is_wayland() && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
@@ -313,8 +320,10 @@ impl Tool for DragTool {
             if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
                 return refusal;
             }
-            if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
-                return refusal;
+            if !private_drag {
+                if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
+                    return refusal;
+                }
             }
             unavailable_wayland_focused_input_background(delivery, true)
         } else {
@@ -726,6 +735,22 @@ impl Tool for DragTool {
                 })),
                 Ok(Err(e)) => input_error_result(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
+            };
+        }
+
+        #[cfg(feature = "experimental-live")]
+        if private_drag {
+            let from = (from_x.round() as i32, from_y.round() as i32);
+            let to = (to_x.round() as i32, to_y.round() as i32);
+            let budget = foreground_budget(steps)
+                + std::time::Duration::from_millis(duration_ms.min(10_000));
+            return match spawn_blocking_bounded("private Xvfb drag",budget,move || {
+                crate::input::private_xvfb::drag(pid,xid,from,to,steps,duration_ms)
+            }).await {
+                Ok(Ok(())) => ToolResult::text("Delivered a background drag with an independent XI2 pointer. Verify the result in the new view.")
+                    .with_structured(json!({"path":"xtest","device":"private_xi2","delivery_mode":"background","effect":"unverifiable"})),
+                Ok(Err(e))=>input_error_result(e),
+                Err(e)=>ToolResult::error(format!("Task error: {e}")),
             };
         }
 

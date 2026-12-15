@@ -5,7 +5,9 @@
 //! All desktop operations go through the native Rust SDK and its tool checks.
 
 mod camera;
+mod preview;
 mod program;
+mod source;
 mod transport;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -13,6 +15,7 @@ use camera::Camera;
 use cua_driver_sdk::{CuaDriver, ToolResult};
 use program::{Turn, View};
 use serde_json::{json, Value};
+use source::Source;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -47,7 +50,78 @@ fn text(s: impl AsRef<str>) -> Value {
     json!({"type":"text","text":s.as_ref()})
 }
 
+/// Keep receipts even if window discovery, capture or another SDK call
+/// fails after a mutation. A completed step is never proof of app success.
+struct Journal {
+    content: Vec<Value>,
+    requested: usize,
+    progress: Option<tokio::sync::mpsc::Sender<(usize, bool)>>,
+    attempted: usize,
+    answered: usize,
+    completed: usize,
+    failed: bool,
+}
+
+impl Journal {
+    fn new(requested: usize) -> Self {
+        Self {
+            requested,
+            progress: None,
+            content: vec![],
+            attempted: 0,
+            answered: 0,
+            completed: 0,
+            failed: false,
+        }
+    }
+
+    fn push(&mut self, message: impl AsRef<str>) {
+        self.content.push(text(message));
+    }
+
+    fn fail(&mut self, message: impl AsRef<str>) {
+        self.failed = true;
+        self.push(message);
+    }
+
+    fn finish(mut self, view: Option<&View>, camera: Option<&Camera>) -> Value {
+        let unattempted = self.requested - self.attempted;
+        if self.failed && self.requested > 0 {
+            let status = if self.answered < self.attempted {
+                "Last dispatch has no reliable receipt and may have run."
+            } else if self.completed < self.attempted {
+                "The failed step may have had an effect."
+            } else if self.completed == 0 {
+                "No actions sent."
+            } else {
+                "Check earlier effects before retrying."
+            };
+            self.content.insert(
+                0,
+                text(format!(
+                    "{} of {} steps returned OK, {} unattempted. {status}",
+                    self.completed, self.requested, unattempted
+                )),
+            );
+        }
+        // Some clients replace all text blocks with structuredContent.
+        // Keep the receipts, control indices and image labels together in
+        // content and expose machine-readable counters as client metadata.
+        json!({"content":self.content,"isError":self.failed,
+            "_meta":{"ai.cua/live":{
+                "view":view.map(|v| v.id), "window":view.map(|v|v.window),
+                "source":camera.map(|c|c.backend),
+                "requested":self.requested, "attempted":self.attempted, "completed":self.completed,
+                "unattempted":unattempted, "missing_receipt": self.answered < self.attempted
+            }}
+        })
+    }
+}
+
 struct Live {
+    preview: preview::Publisher,
+    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+    private_pointer: Option<platform_linux::input::private_xvfb::Grant>,
     driver: Driver,
     pid: u32,
     foreground: bool,
@@ -115,12 +189,7 @@ impl Live {
                 continue;
             }
             if let Some(id) = w["window_id"].as_u64().filter(|id| *id != 0) {
-                let title: String = w["title"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(160)
-                    .collect();
+                let title = w["title"].as_str().unwrap_or_default();
                 windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
             }
         }
@@ -157,20 +226,31 @@ impl Live {
 
     async fn stop(&mut self) {
         self.stopped = true;
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        self.private_pointer.take();
         self.view = None;
         self.windows.clear();
         self.stop_camera().await;
     }
 
-    async fn turn(&mut self, turn: Turn) -> Result<Value> {
+    async fn turn(&mut self, turn: Turn, log: &mut Journal) {
+        if let Err(error) = self.run_turn(turn, log).await {
+            self.view = None;
+            self.stop_camera().await;
+            log.fail(format!(
+                "{error}. Observe again before deciding whether to retry."
+            ));
+        }
+    }
+
+    async fn run_turn(&mut self, turn: Turn, log: &mut Journal) -> Result<()> {
         ensure!(!self.stopped, "session ended");
         if turn.stop {
             self.stop().await;
-            return Ok(json!({"content":[text("Stopped. No actions sent. Previews discarded.")]}));
+            log.push("Stopped. No actions sent. Previews discarded.");
+            return Ok(());
         }
         ensure!(turn.wait_ms <= 3000, "wait exceeds 3000 ms");
-        let mut output = vec![];
-        let mut failed = false;
         let mut now = match self.windows().await {
             Ok(windows) => windows,
             Err(err) => {
@@ -179,105 +259,53 @@ impl Live {
             }
         };
         let current = self.view.as_ref().map(|v| v.window);
-        let mut next = select(&self.windows, &now, current);
         if turn.actions.is_empty() {
             if let Some(id) = turn.window {
                 ensure!(now.contains_key(&id), "window outside authorized app");
-                next = Some(id);
-            }
-            if turn.wait_ms > 0 {
-                if let Some(camera) = self.camera.as_mut().filter(|c| Some(c.window) == next) {
-                    camera.wait_for_change(turn.wait_ms).await;
-                    now = self.windows().await?;
-                    next = select(&self.windows, &now, current);
-                }
             }
         } else {
             let view = self.view.take().context("observe with {} before acting")?;
-            let mut steps = view.compile(&turn)?;
-            for step in &mut steps {
-                // move_cursor without a typed target only animates the overlay.
-                if let Some(hover) = step.get_mut("move_cursor") {
-                    hover["target"] =
-                        json!({"kind":"window","pid":self.pid,"window_id":view.window});
-                }
-            }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            if now != self.windows || self.camera.as_ref().is_none_or(|c| c.film.borrow().ended) {
-                failed = true;
-                output.push(text("View expired or windows changed. No actions sent."));
+            let steps = view.compile(&turn)?;
+            if now != self.windows || self.camera.as_ref().is_none_or(Camera::ended) {
+                log.fail("View expired or windows changed. No actions sent.");
             } else {
-                for (i, step) in steps.iter().enumerate() {
-                    // Each dispatch remains exact-window. A new dialog must
-                    // never inherit the rest of the previous window's plan.
-                    let camera = self.camera.as_mut().context("preview stopped")?;
-                    if turn.actions[i].uses_pixels() && !camera.still_current().await {
-                        failed = true;
-                        output.push(text(format!("Stopped before action {}: pixels changed or capture unavailable. Use the new view.",i+1)));
-                        break;
-                    }
-                    if i > 0 || turn.actions[i].uses_pixels() {
-                        now = self.windows().await?;
-                    }
-                    if now != self.windows
-                        || Instant::now() >= deadline
-                        || self.camera.as_ref().is_none_or(|c| c.film.borrow().ended)
-                    {
-                        failed = true;
-                        output.push(text(format!(
-                            "Stopped before action {}: window change or deadline.",
-                            i + 1
-                        )));
-                        break;
-                    }
-                    let desktop = match &turn.actions[i] {
-                        program::Action::Hover(point) if self.desktop_hover => {
-                            Some(desktop_point(&view, &now[&view.window]["bounds"], *point)?)
-                        }
-                        _ => None,
-                    };
-                    let reply = self.dispatch(view.window, step, desktop).await?;
-                    let ok = !reply.is_error && dispatched(desktop.is_some(), &structured(&reply)?);
-                    if desktop.is_some() && ok && !reply.images.is_empty() {
-                        output.push(text("Hover popup (observation only):"));
-                        output.push(image(&reply)?);
-                    }
-                    output.push(text(format!(
-                        "Action {}: {}",
-                        i + 1,
-                        reply.text.chars().take(1100).collect::<String>()
-                    )));
-                    if !ok {
-                        failed = true;
-                        break;
+                self.run_plan(&view, &turn.actions, steps, log).await?;
+                if !log.failed && matches!(turn.actions.last(), Some(program::Action::Drag(_))) {
+                    if let Some(camera) = &mut self.camera {
+                        camera.settle().await;
                     }
                 }
                 now = self.windows().await?;
-                next = select(&self.windows, &now, current);
             }
+        }
+        let mut next = turn.window.or_else(|| select(&self.windows, &now, current));
+        let ms = match (turn.wait_for, turn.wait_ms) {
+            (Some(_), 0) => 1500,
+            (_, n) => n,
+        };
+        if !log.failed && ms != 0 && self.windows == now && next == current && current.is_some() {
+            now = self.wait(turn.wait_for.unwrap_or_default(), ms).await?;
+            next = select(&self.windows, &now, current);
         }
         self.view = None;
         self.windows = now;
         if let Some(camera) = &self.camera {
-            let film = camera.film.borrow().clone();
-            output.push(text(format!(
-                "Live: {} samples, {} distinct consecutive frames for window {}{}.",
-                film.samples,
-                film.sequence,
-                camera.window,
-                if film.ended { " (stream ended)" } else { "" }
-            )));
-            if turn.replay {
-                film.replay(&mut output);
+            camera.report(&mut log.content, turn.replay);
+            if Some(camera.window) != next || camera.ended() {
+                self.stop_camera().await;
             }
         }
-        self.stop_camera().await;
-        output.push(text(format!(
-            "Windows in authorized app: {}",
-            json!(self.windows)
-        )));
-        if let Some(id) = next {
-            let r = call(
+        // AX and capture can straddle a dialog appearing. Reconcile once
+        // before issuing a new view, never replay the preceding actions.
+        let mut observation = None;
+        for _ in 0..2 {
+            let Some(id) = next else { break };
+            let source = if self.camera.is_none() {
+                Some(Source::prepare(self.pid, id, !self.foreground && !self.desktop_hover).await?)
+            } else {
+                None
+            };
+            let result = call(
                 &self.driver,
                 "get_window_state",
                 json!({
@@ -286,49 +314,221 @@ impl Live {
                 }),
             )
             .await?;
-            ensure!(!r.is_error, "observation failed: {}", r.text);
-            let data = structured(&r)?;
-            let frame = image(&r)?;
-            self.generation += 1;
-            let pixels = if data["screenshot_frame_valid"] == true {
-                data["screenshot_width"]
-                    .as_u64()
-                    .zip(data["screenshot_height"].as_u64())
-            } else {
-                None
-            };
-            self.view = Some(View {
-                id: self.generation,
-                window: id,
-                snapshot: data["snapshot_id"].as_str().map(str::to_owned),
-                pixels,
-            });
-            output.push(text(format!(
-                "Current view {} · window {id}. {}\n{}",
-                self.generation,
-                if failed {
-                    "Plan stopped. Check the result before continuing."
-                } else {
-                    "Check the outcome before claiming success."
-                },
-                r.text.chars().take(8000).collect::<String>()
-            )));
-            self.camera = Some(Camera::start(self.driver.clone(), self.pid, id, &frame));
-            output.push(frame);
-        } else {
-            output.push(text(
-                "Choose one listed window with {\"window\":ID} before acting.",
-            ));
+            let after = self.windows().await?;
+            if after == self.windows {
+                ensure!(!result.is_error, "observation failed: {}", result.text);
+                ensure!(
+                    !self.camera.as_ref().is_some_and(Camera::ended),
+                    "window stream ended during capture"
+                );
+                observation = Some((id, result, source));
+                break;
+            }
+            next = select(&self.windows, &after, Some(id));
+            self.windows = after;
+            self.stop_camera().await;
         }
-        Ok(json!({"content":output,"isError":failed}))
+        let mut listed = self.windows.clone();
+        for w in listed.values_mut() {
+            let title = w["title"].as_str().unwrap_or_default();
+            w["title"] = json!(title.chars().take(160).collect::<String>());
+        }
+        log.push(format!("Windows in authorized app: {}", json!(listed)));
+        if let Some((id, result, source)) = observation {
+            self.observe(id, result, source, log).await?;
+        } else if next.is_some() {
+            log.fail("Windows are still changing. Observe again before continuing.");
+        } else {
+            log.push("Choose one listed window with {\"window\":ID} before acting.");
+        }
+        Ok(())
+    }
+
+    async fn wait(&mut self, until: program::WaitFor, ms: u64) -> Result<Windows> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        // A new modal need not damage its parent. Check the authorized
+        // window list during an explicit wait without walking the AX tree.
+        loop {
+            let Some(camera) = &mut self.camera else {
+                return self.windows().await;
+            };
+            let slice = end
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(120));
+            let changed = match until {
+                program::WaitFor::Change => camera.wait_for_change(slice).await,
+                program::WaitFor::Window => {
+                    tokio::time::sleep(slice).await;
+                    camera.ended()
+                }
+            };
+            let now = self.windows().await?;
+            if changed || now != self.windows || Instant::now() >= end {
+                return Ok(now);
+            }
+        }
+    }
+
+    async fn run_plan(
+        &mut self,
+        view: &View,
+        actions: &[program::Action],
+        steps: Vec<Value>,
+        log: &mut Journal,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for (i, (action, mut step)) in actions.iter().zip(steps).enumerate() {
+            // A dialog must never inherit the rest of its parent's plan.
+            let n = i + 1;
+            if action.uses_pixels() {
+                let camera = self.camera.as_mut().context("preview stopped")?;
+                if !camera.still_current().await {
+                    log.fail(format!("Stopped before action {n}: pixels changed or capture unavailable. Use the new view."));
+                    break;
+                }
+            }
+            if ((i > 0 || action.uses_pixels()) && self.windows().await? != self.windows)
+                || Instant::now() >= deadline
+                || self.camera.as_ref().is_none_or(Camera::ended)
+            {
+                log.fail(format!(
+                    "Stopped before action {n}: window change or deadline."
+                ));
+                break;
+            }
+            let desktop = match action {
+                program::Action::Hover(point) if self.desktop_hover => Some(desktop_point(
+                    view,
+                    &self.windows[&view.window]["bounds"],
+                    *point,
+                )?),
+                program::Action::Hover(_) => {
+                    // Without a typed target move_cursor only animates the overlay.
+                    step["move_cursor"]["target"] =
+                        json!({"kind":"window","pid":self.pid,"window_id":view.window});
+                    None
+                }
+                _ => None,
+            };
+            log.attempted = n;
+            let reply = self.dispatch(view.window, &step, desktop).await?;
+            log.push(format!(
+                "Action {n}: {}",
+                reply.text.chars().take(1100).collect::<String>()
+            ));
+            let ok = !reply.is_error && dispatched(desktop.is_some(), &structured(&reply)?);
+            log.answered = n;
+            if let Some(tx) = &log.progress {
+                let _ = tx.try_send((n, ok));
+            }
+            if !ok {
+                log.failed = true;
+                break;
+            }
+            log.completed = n;
+            if desktop.is_some() && !reply.images.is_empty() {
+                log.push("Hover popup (observation only):");
+                log.content.push(image(&reply)?);
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe(
+        &mut self,
+        id: u64,
+        r: ToolResult,
+        source: Option<Source>,
+        log: &mut Journal,
+    ) -> Result<()> {
+        let data = structured(&r)?;
+        let frame = image(&r)?;
+        self.generation += 1;
+        let pixels = if data["screenshot_frame_valid"] == true {
+            data["screenshot_width"]
+                .as_u64()
+                .zip(data["screenshot_height"].as_u64())
+        } else {
+            None
+        };
+        self.view = Some(View {
+            id: self.generation,
+            window: id,
+            snapshot: data["snapshot_id"].as_str().map(str::to_owned),
+            pixels,
+        });
+        let tree = data["tree_markdown"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&r.text);
+        log.push(format!(
+            "Current view {} · window {id}. {}\n{}",
+            self.generation,
+            if log.failed {
+                "Plan stopped. Check the result before continuing."
+            } else {
+                "Check the outcome before claiming success."
+            },
+            tree.chars().take(8000).collect::<String>()
+        ));
+        if data["degraded"] == true || data["truncated"] == true || tree.chars().nth(8000).is_some()
+        {
+            log.push("Partial accessibility context. Missing controls may still be present.");
+        }
+        if pixels.is_none() {
+            log.push("Image for observation only. Coordinate input unavailable.");
+        }
+        if let Some(camera) = &mut self.camera {
+            camera.renew(&frame);
+        } else {
+            let camera = Camera::start(
+                self.driver.clone(),
+                self.pid,
+                id,
+                &frame,
+                source.context("missing prepared source")?,
+                self.preview.clone(),
+            )
+            .await;
+            log.push(format!(
+                "Watching via {}. Use only the current image for input.",
+                camera.backend
+            ));
+            self.camera = Some(camera);
+        }
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        if let (Some(_), Some(size)) = (&self.private_pointer, pixels) {
+            let pid = self.pid;
+            if let Ok(Ok(rects)) = tokio::task::spawn_blocking(move || {
+                platform_linux::input::private_xvfb::drag_obstructions(pid, id, size)
+            })
+            .await
+            {
+                if !rects.is_empty() {
+                    log.push(format!(
+                        "Avoid these covered areas during drag [left,top,right,bottom]: {}. Use uncovered parts of both items, including along the entire path.",
+                        json!(rects)
+                    ));
+                }
+            }
+        }
+        log.content.push(frame);
+        Ok(())
     }
 }
 
-pub(super) fn run(pid: u32, foreground: bool, desktop_hover: bool) -> Result<()> {
+pub(super) fn run(
+    pid: u32,
+    foreground: bool,
+    desktop_hover: bool,
+    private_xvfb: bool,
+) -> Result<()> {
+    #[cfg(not(all(target_os = "linux", feature = "experimental-live")))]
+    ensure!(!private_xvfb, "private pointer requires Linux Xvfb");
     if desktop_hover {
         #[cfg(target_os = "linux")]
         ensure!(
-            !platform_linux::wayland::is_wayland(),
+            platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11,
             "desktop hover requires Linux X11"
         );
         #[cfg(not(target_os = "linux"))]
@@ -339,11 +539,29 @@ pub(super) fn run(pid: u32, foreground: bool, desktop_hover: bool) -> Result<()>
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, pid, foreground, desktop_hover))
+    rt.block_on(session(
+        driver,
+        pid,
+        foreground,
+        desktop_hover,
+        private_xvfb,
+    ))
 }
 
-async fn session(driver: Driver, pid: u32, foreground: bool, desktop_hover: bool) -> Result<()> {
+async fn session(
+    driver: Driver,
+    pid: u32,
+    foreground: bool,
+    desktop_hover: bool,
+    _private_xvfb: bool,
+) -> Result<()> {
+    let (preview, viewer) = preview::channel();
     let mut live = Live {
+        preview,
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        private_pointer: _private_xvfb
+            .then(|| platform_linux::input::private_xvfb::authorize(pid))
+            .transpose()?,
         driver,
         pid,
         foreground,
@@ -354,7 +572,7 @@ async fn session(driver: Driver, pid: u32, foreground: bool, desktop_hover: bool
         generation: 0,
         stopped: false,
     };
-    let result = transport::serve(&mut live).await;
+    let result = transport::serve(&mut live, viewer).await;
     live.stop().await;
     live.driver.shutdown().await?;
     result
@@ -363,6 +581,28 @@ async fn session(driver: Driver, pid: u32, foreground: bool, desktop_hover: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_after_dispatch_keeps_receipts_and_separates_unknown_from_unsent() {
+        let mut journal = Journal::new(4);
+        journal.push("Action 1: recorded");
+        journal.completed = 1;
+        journal.answered = 1;
+        journal.attempted = 2;
+        journal.fail("connection closed");
+        let reply = journal.finish(None, None);
+        assert_eq!(reply["isError"], true);
+        assert_eq!(reply["content"][1]["text"], "Action 1: recorded");
+        assert_eq!(reply["content"][2]["text"], "connection closed");
+        assert_eq!(
+            reply["_meta"]["ai.cua/live"],
+            json!({
+                "requested":4, "attempted":2, "completed":1, "unattempted":2,
+                "missing_receipt":true, "view":null, "window":null, "source":null
+            })
+        );
+        assert!(reply.get("structuredContent").is_none());
+    }
 
     #[test]
     fn hover_can_return_popup_evidence_without_claiming_the_effect() {

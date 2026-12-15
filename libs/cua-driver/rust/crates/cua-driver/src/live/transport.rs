@@ -4,7 +4,7 @@
 //! Stdio host for the experimental tool. A cancellation or disconnect ends
 //! the session. There is never a backlog of accepted action programs.
 
-use super::{program, text, Live};
+use super::{preview::Viewer, program, text, Journal, Live};
 use anyhow::Result;
 use cua_driver_core::{
     mcp_wire::{self, ProtocolSession},
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use tokio::sync::mpsc;
 
-fn send(reply: Response) -> Result<()> {
+fn send(reply: impl serde::Serialize) -> Result<()> {
     let mut out = std::io::stdout().lock();
     serde_json::to_writer(&mut out, &reply)?;
     out.write_all(b"\n")?;
@@ -22,30 +22,21 @@ fn send(reply: Response) -> Result<()> {
     Ok(())
 }
 
-async fn execute(live: &mut Live, req: &Request, id: Value) -> Response {
-    let Ok(call) = req.tool_call() else {
-        return Response::error(id, -32602, "missing tool");
-    };
+fn parse_turn(req: &Request) -> Result<program::Turn, String> {
+    let call = req.tool_call().map_err(|_| "missing tool")?;
     if call.name != "computer" {
-        return Response::error(id, -32602, "unknown tool");
+        return Err("unknown tool".into());
     }
-    let turn = match serde_json::from_value(call.args) {
-        Ok(t) => t,
-        Err(e) => {
-            return Response::error(id, -32602, format!("Invalid program, nothing sent: {e}"))
-        }
-    };
-    match live.turn(turn).await {
-        Ok(result) => Response::ok(id, result),
-        Err(err) => {
-            live.view = None;
-            live.stop_camera().await;
-            Response::ok(
-                id,
-                json!({"content":[text(format!("{err}. Observe again before deciding whether to retry. Earlier input may have been sent."))],"isError":true}),
-            )
-        }
-    }
+    serde_json::from_value(call.args).map_err(|e| format!("Invalid program, nothing sent: {e}"))
+}
+
+fn progress(token: &Value, step: usize, total: usize, ok: bool) -> Result<()> {
+    send(
+        json!({"jsonrpc":"2.0","method":"notifications/progress","params":{
+            "progressToken":token, "progress":step, "total":total,
+            "message":if ok {"Step returned OK"} else {"Step failed"}
+        }}),
+    )
 }
 
 fn stop_request(req: &Request) -> bool {
@@ -55,7 +46,25 @@ fn stop_request(req: &Request) -> bool {
             .is_ok_and(|c| c.name == "computer" && c.args == json!({"stop":true}))
 }
 
-pub async fn serve(live: &mut Live) -> Result<()> {
+/// Resource requests are serviced even while a plan is running. They see
+/// the last published preview and have no access to the actor or its SDK.
+fn side_request(protocol: &mut ProtocolSession, viewer: &mut Viewer, req: Request) -> Result<()> {
+    let Some(id) = req.id.clone() else {
+        return Ok(());
+    };
+    let era = match protocol.validate(&req) {
+        Ok(era) => era,
+        Err(err) => return send(err),
+    };
+    let reply = match req.method.as_str() {
+        "ping" => Response::ok(id, json!({})),
+        method if method.starts_with("resources/") => viewer.request(&req, id),
+        _ => Response::error(id, -32000, "A turn is in progress. No actions queued."),
+    };
+    send(mcp_wire::finish_response(era, &req.method, reply))
+}
+
+pub async fn serve(live: &mut Live, mut viewer: Viewer) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1);
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
@@ -76,7 +85,17 @@ pub async fn serve(live: &mut Live) -> Result<()> {
         }
     });
     let mut protocol = ProtocolSession::default();
-    while let Some(message) = rx.recv().await {
+    loop {
+        let message = tokio::select! {
+            message = rx.recv() => match message {
+                Some(m) => m,
+                None => return Ok(()),
+            },
+            notice = viewer.notification() => {
+                send(notice)?;
+                continue;
+            }
+        };
         let Ok(req) = message else {
             send(Response::parse_error())?;
             continue;
@@ -90,45 +109,94 @@ pub async fn serve(live: &mut Live) -> Result<()> {
             }
         };
         let reply = match req.method.as_str() {
-            "initialize" => {
+            "initialize" | "server/discover" => {
                 let mut info = initialize_result();
-                info["capabilities"] = json!({"tools":{}});
+                if req.method == "server/discover" {
+                    info = json!({"supportedVersions":[mcp_wire::MODERN_PROTOCOL_VERSION]});
+                }
+                info["capabilities"] = json!({"tools":{},"resources":{"subscribe":true}});
                 info["instructions"] = json!(
                     "Use computer({}) to see the authorized app. Batch known actions and stop at decisions. Views are single-use."
                 );
                 Response::ok(id, info)
             }
             "ping" => Response::ok(id, json!({})),
+            method if method.starts_with("resources/") => viewer.request(&req, id),
             "tools/list" => Response::ok(id, program::inventory()),
             "tools/call" => {
-                let running = execute(live, &req, id.clone());
-                tokio::pin!(running);
-                loop {
-                    tokio::select! {
-                        biased;
-                        message = rx.recv() => match message {
-                            None => return Ok(()),
-                            Some(Ok(other)) if other.method == "notifications/cancelled" &&
-                                other.params.as_ref().and_then(|p| p.get("requestId")) == Some(&id) => return Ok(()),
-                            Some(Ok(other)) if stop_request(&other) => {
-                                send(Response::error(id, -32800, "Stopped. Earlier actions may have run."))?;
-                                if let Some(stop_id) = other.id {
-                                    send(Response::ok(stop_id, json!({"content":[text("Stopping live session.")]})))?;
-                                }
-                                return Ok(());
-                            }
-                            Some(Ok(other)) => if let Some(other_id) = other.id {
-                                send(Response::error(other_id, -32000, "A turn is in progress. No actions queued."))?;
-                            },
-                            Some(Err(_)) => send(Response::parse_error())?,
-                        },
-                        result = &mut running => break result
+                let turn = match parse_turn(&req) {
+                    Ok(turn) => turn,
+                    Err(message) => {
+                        send(mcp_wire::finish_response(
+                            era,
+                            &req.method,
+                            Response::error(id, -32602, message),
+                        ))?;
+                        continue;
                     }
+                };
+                let total = turn.actions.len();
+                let mut log = Journal::new(total);
+                let token = &req.params.as_ref().unwrap_or(&Value::Null)["_meta"]["progressToken"];
+                // At most one receipt per admitted action. A viewer cannot
+                // back up native dispatch by requesting per-step progress.
+                let (tx, mut steps) = mpsc::channel(12);
+                if token.is_string() || token.is_i64() || token.is_u64() {
+                    log.progress = Some(tx);
                 }
+                // Keep the journal outside the future. On stop, drop the
+                // in-flight call first, then revoke the target before writing
+                // any response (even to a client that stopped reading).
+                let interrupted = {
+                    let running = live.turn(turn, &mut log);
+                    tokio::pin!(running);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            message = rx.recv() => match message {
+                                None => return Ok(()),
+                                Some(Ok(other)) if other.method == "notifications/cancelled" &&
+                                    other.params.as_ref().and_then(|p| p.get("requestId")) == Some(&id) => return Ok(()),
+                                Some(Ok(other)) if stop_request(&other) => break Some(other),
+                                Some(Ok(other)) => side_request(&mut protocol, &mut viewer, other)?,
+                                Some(Err(_)) => send(Response::parse_error())?,
+                            },
+                            Some((n, ok)) = steps.recv() => progress(token, n, total, ok)?,
+                            () = &mut running => break None,
+                            notice = viewer.notification() => send(notice)?,
+                        }
+                    }
+                };
+                if let Some(stop) = interrupted {
+                    live.stop().await;
+                    log.content.retain(|item| item["type"] == "text");
+                    log.fail("Stopped. Check earlier actions before retrying.");
+                    let receipt = log.finish(None, None);
+                    send(mcp_wire::finish_response(
+                        era,
+                        &req.method,
+                        Response::error_with_data(
+                            id,
+                            -32800,
+                            "Stopped. Earlier actions may have run.",
+                            Some(receipt),
+                        ),
+                    ))?;
+                    if let Some(stop_id) = stop.id {
+                        send(Response::ok(
+                            stop_id,
+                            json!({"content":[text("Stopped live session.")]}),
+                        ))?;
+                    }
+                    return Ok(());
+                }
+                while let Ok((n, ok)) = steps.try_recv() {
+                    progress(token, n, total, ok)?;
+                }
+                Response::ok(id, log.finish(live.view.as_ref(), live.camera.as_ref()))
             }
             _ => Response::method_not_found(id, &req.method),
         };
         send(mcp_wire::finish_response(era, &req.method, reply))?;
     }
-    Ok(())
 }

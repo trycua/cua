@@ -80,6 +80,7 @@ fi
 # --- Parse arguments ----------------------------------------------------
 
 BUILD_CONFIG="debug"
+BUILD_ARGS=(-p cua-driver -p cursor-theme-cli)
 INSTALL_AUTOSTART=false
 # Empty means "not passed" — the env var / default applies instead (see BIN_DIR below).
 BIN_DIR_OVERRIDE=""
@@ -97,6 +98,9 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --release)
             BUILD_CONFIG="release"
+            ;;
+        --experimental-live)
+            BUILD_ARGS+=(--features cua-driver/experimental-live)
             ;;
         --autostart)
             INSTALL_AUTOSTART=true
@@ -122,6 +126,7 @@ while [ "$#" -gt 0 ]; do
             echo ""
             echo "Options:"
             echo "  --release     Build the release configuration (default: debug)."
+            echo "  --experimental-live  Include the opt-in live MCP host."
             echo "  --autostart   Also register a logon-time daemon:"
             echo "                  macOS: LaunchAgent under ~/Library/LaunchAgents"
             echo "                  Linux: systemd --user unit"
@@ -232,10 +237,9 @@ export CARGO_TARGET_DIR="$BUILD_TARGET_DIR"
 echo "${BOLD}Building cua-driver ($BUILD_CONFIG)...${NORMAL}"
 cd "$REPO_ROOT"
 if [ "$BUILD_CONFIG" = "release" ]; then
-    cargo build --release -p cua-driver -p cursor-theme-cli
-else
-    cargo build -p cua-driver -p cursor-theme-cli
+    BUILD_ARGS+=(--release)
 fi
+cargo build "${BUILD_ARGS[@]}"
 
 BUILT_BINARY="$BUILD_TARGET_DIR/$BUILD_CONFIG/cua-driver"
 BUILT_THEME_BINARY="$BUILD_TARGET_DIR/$BUILD_CONFIG/cua-cursor-theme"

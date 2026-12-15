@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+experimental-live = []
+
 [dependencies]
 tempfile = "3"
 tokio = { workspace = true }

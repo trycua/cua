@@ -796,8 +796,9 @@ fn dispatch() -> i32 {
             pid,
             foreground,
             desktop_hover,
+            private_xvfb,
         } => {
-            if let Err(error) = live::run(pid, foreground, desktop_hover) {
+            if let Err(error) = live::run(pid, foreground, desktop_hover, private_xvfb) {
                 eprintln!("cua-driver live: {error}");
                 return 1;
             }

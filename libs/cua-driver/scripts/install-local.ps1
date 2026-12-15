@@ -38,7 +38,8 @@ param(
     # a scheduled task registered.
     [switch]$AutoStart = $true,
     [switch]$NoAutoStart,
-    [switch]$NoPathUpdate
+    [switch]$NoPathUpdate,
+    [switch]$ExperimentalLive
 )
 # `-NoAutoStart` is the explicit opt-out; takes precedence over the
 # default-true `-AutoStart` for callers who'd rather read negative
@@ -184,7 +185,9 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 # ---------- Build ----------------------------------------------------------
 
-Write-Step "cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli"
+$buildArgs = @("build", "--release", "-p", "cua-driver", "-p", "cua-driver-uia", "-p", "cursor-theme-cli")
+if ($ExperimentalLive) { $buildArgs += @("--features", "cua-driver/experimental-live") }
+Write-Step "cargo $($buildArgs -join ' ')"
 Push-Location $RepoRoot
 try {
     # Windows PowerShell 5.1 promotes native stderr into ErrorRecord objects.
@@ -193,7 +196,7 @@ try {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli
+        & cargo @buildArgs
         $buildExit = $LASTEXITCODE
     }
     finally {

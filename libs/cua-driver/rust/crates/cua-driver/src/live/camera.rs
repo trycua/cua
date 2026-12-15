@@ -1,47 +1,67 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Sample independently of model turns. No action tokens, disk, frame queue,
-//! or catch-up bursts. A slow reader sees at most the last four changes.
+//! A window subscription survives model turns. One publisher, a four-frame
+//! history, no catch-up bursts. Only a fresh actor view can extend the lease.
 
-use super::{call, image, structured, Driver};
+use super::{call, image, preview, source::Source, structured, Driver};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
-use tokio::{sync::watch, task::JoinHandle, time::Instant};
+use tokio::{
+    sync::{watch, Notify},
+    task::JoinHandle,
+    time::{sleep, sleep_until, Instant},
+};
 
-const PERIOD: Duration = Duration::from_millis(160);
+const FALLBACK: Duration = Duration::from_millis(160);
+const MIN_PERIOD: Duration = Duration::from_millis(80);
+const HEARTBEAT: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(45);
+const HISTORY: usize = 4;
 
 #[derive(Clone, Default)]
 pub struct Film {
     pub sequence: u64,
     pub samples: u64,
     sampled_at: Option<Instant>,
-    pub recent: VecDeque<(Instant, Arc<Value>)>,
-    pub ended: bool,
+    latest: Option<[u8; 32]>,
+    recent: VecDeque<(Instant, Arc<Value>)>,
+    ended: bool,
 }
 
 impl Film {
-    fn push(&mut self, at: Instant, frame: Value) {
+    fn push(&mut self, at: Instant, frame: Value) -> Option<Arc<Value>> {
         self.samples += 1;
         self.sampled_at = Some(at);
-        if self.recent.back().is_some_and(|(_, f)| **f == frame) {
-            return;
+        let hash = digest(&frame);
+        if self.latest.replace(hash) == Some(hash) {
+            return None;
         }
-        if self.recent.len() == 4 {
+        if self.recent.len() == HISTORY {
             self.recent.pop_front();
         }
         self.sequence += 1;
-        self.recent.push_back((at, Arc::new(frame)));
+        let frame = Arc::new(frame);
+        self.recent.push_back((at, frame.clone()));
+        Some(frame)
     }
 
-    pub fn replay(&self, output: &mut Vec<Value>) {
-        for (at, frame) in &self.recent {
-            output.push(json!({"type":"text","text":format!("Historical preview, {} ms ago. Do not use for input.", at.elapsed().as_millis())}));
+    fn replay(&self, output: &mut Vec<Value>) {
+        for (i, (at, frame)) in self.recent.iter().enumerate() {
+            let sequence = self.sequence - self.recent.len() as u64 + i as u64 + 1;
+            output.push(json!({"type":"text","text":format!("Historical preview #{sequence}, {} ms ago. Do not use for input.",at.elapsed().as_millis())}));
             output.push((**frame).clone());
         }
+    }
+}
+
+struct Feed(preview::Publisher);
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.0.send_replace(None);
     }
 }
 
@@ -51,62 +71,174 @@ fn digest(frame: &Value) -> [u8; 32] {
 
 pub struct Camera {
     pub window: u64,
-    pub film: watch::Receiver<Film>,
+    pub backend: &'static str,
+    film: watch::Receiver<Film>,
+    lease: watch::Sender<Instant>,
+    request: Arc<Notify>,
     anchor: [u8; 32],
+    since: (u64, u64),
     worker: JoinHandle<()>,
 }
 
+async fn expired(mut lease: watch::Receiver<Instant>) {
+    loop {
+        let deadline = *lease.borrow_and_update() + IDLE;
+        tokio::select! {
+            _=sleep_until(deadline)=>return,
+            update=lease.changed()=>if update.is_err(){return},
+        }
+    }
+}
+
 impl Camera {
-    pub fn start(driver: Driver, pid: u32, window: u64, frame: &Value) -> Self {
+    pub async fn start(
+        driver: Driver,
+        pid: u32,
+        window: u64,
+        frame: &Value,
+        source: Source,
+        publisher: preview::Publisher,
+    ) -> Self {
+        let source = source.activate(pid, window).await;
+        let backend = source.name();
+        let period = if matches!(&source, Source::Sampled) {
+            FALLBACK
+        } else {
+            HEARTBEAT
+        };
         let (send, film) = watch::channel(Film::default());
+        let (lease, lifetime) = watch::channel(Instant::now());
+        let request = Arc::new(Notify::new());
+        let force = request.clone();
+        let feed = Feed(publisher);
         let worker = tokio::spawn(async move {
-            let deadline = Instant::now() + IDLE;
-            while Instant::now() < deadline && !send.is_closed() {
-                let at = Instant::now();
-                let Ok(Ok(frame)) =
-                    tokio::time::timeout_at(deadline, preview(&driver, pid, window)).await
-                else {
-                    break;
-                };
-                send.send_modify(|film| film.push(at, frame));
-                tokio::time::sleep_until(at + PERIOD).await;
+            let feed = feed;
+            let (pulse, mut changes) = watch::channel(0);
+            let capture = async {
+                loop {
+                    changes.borrow_and_update();
+                    let at = Instant::now();
+                    let Ok(frame) = preview(&driver, pid, window).await else {
+                        return;
+                    };
+                    send.send_modify(|film| {
+                        if let Some(image) = film.push(at, frame) {
+                            feed.0.send_replace(Some(preview::Frame {
+                                window,
+                                sequence: film.sequence,
+                                at,
+                                image,
+                            }));
+                        }
+                    });
+                    // Collapse a burst into one read. A coordinate guard may
+                    // explicitly request a read even on a completely idle UI.
+                    tokio::select! {
+                        _=force.notified()=>{},
+                        _=async {
+                            tokio::select! {
+                                _=sleep(period)=>{},
+                                _=changes.changed()=>{},
+                            }
+                            sleep_until(at+MIN_PERIOD).await;
+                        }=>{}
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _=expired(lifetime)=>{},
+                _=source.run(pulse)=>{},
+                _=capture=>{},
             }
-            send.send_modify(|film| {
-                film.ended = true;
-                film.recent.clear();
+            send.send_modify(|f| {
+                f.ended = true;
+                f.recent.clear();
             });
         });
         Self {
             window,
+            backend,
             film,
+            lease,
+            request,
             anchor: digest(frame),
+            since: (0, 0),
             worker,
         }
     }
 
-    // Ask the already running sampler for a frame *started* after
-    // receipt of the program. Never aim with preview pixels.
+    pub fn ended(&self) -> bool {
+        self.worker.is_finished()
+            || self.film.borrow().ended
+            || self.lease.borrow().elapsed() >= IDLE
+    }
+
+    pub fn renew(&mut self, frame: &Value) {
+        let film = self.film.borrow();
+        self.since = (film.samples, film.sequence);
+        self.anchor = digest(frame);
+        self.lease.send_replace(Instant::now());
+    }
+
+    pub fn report(&self, output: &mut Vec<Value>, replay: bool) {
+        let film = self.film.borrow().clone();
+        let changes = film.sequence - self.since.1;
+        let lost = changes.saturating_sub(HISTORY as u64);
+        output.push(super::text(format!(
+            "Live: {} samples, {} new frames for window {} ({}), {} overwritten this turn{}.",
+            film.samples - self.since.0,
+            changes,
+            self.window,
+            self.backend,
+            lost,
+            if self.ended() { "; stream ended" } else { "" }
+        )));
+        if replay {
+            film.replay(output);
+        }
+    }
+
     pub async fn still_current(&mut self) -> bool {
         let start = Instant::now();
+        self.request.notify_one();
         let sample = self
             .film
             .wait_for(|f| f.ended || f.sampled_at.is_some_and(|at| at >= start));
         matches!(tokio::time::timeout(Duration::from_millis(1500),sample).await,
-            Ok(Ok(f)) if !f.ended && f.recent.back().is_some_and(|(_,frame)|digest(frame)==self.anchor))
+            Ok(Ok(f)) if !f.ended && f.latest == Some(self.anchor))
     }
 
-    pub async fn wait_for_change(&mut self, ms: u64) {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(ms),
+    pub async fn wait_for_change(&mut self, duration: Duration) -> bool {
+        let from = *self.lease.borrow();
+        tokio::time::timeout(
+            duration,
             self.film.wait_for(|f| {
                 f.ended
-                    || f.sequence > 1
-                    || f.recent
-                        .back()
-                        .is_some_and(|(_, frame)| digest(frame) != self.anchor)
+                    || (f.sampled_at.is_some_and(|at| at >= from)
+                        && (f.sequence > self.since.1 + 1
+                            || f.latest.is_some_and(|hash| hash != self.anchor)))
             }),
         )
-        .await;
+        .await
+        .is_ok()
+    }
+
+    /// Give a gesture's release and final repaint a chance to arrive before
+    /// issuing a new action frame. Never stall on a looping animation.
+    pub async fn settle(&mut self) {
+        let end = Instant::now() + Duration::from_millis(350);
+        loop {
+            let seq = self.film.borrow().sequence;
+            let until = (Instant::now() + MIN_PERIOD).min(end);
+            if until >= end || self.ended() {
+                break;
+            }
+            let next = self.film.wait_for(|f| f.ended || f.sequence != seq);
+            if !matches!(tokio::time::timeout_at(until, next).await, Ok(Ok(_))) {
+                break;
+            }
+        }
     }
 
     pub async fn close(self) {
@@ -140,15 +272,15 @@ mod tests {
     fn transient_changes_survive_a_return_to_the_same_frame() {
         let mut film = Film::default();
         for n in [0, 0, 1, 2, 3, 2, 2] {
-            film.push(Instant::now(), json!(n));
+            film.push(Instant::now(), json!({"data":n.to_string()}));
         }
         assert_eq!((film.samples, film.sequence), (7, 5));
         assert_eq!(
             film.recent
                 .iter()
-                .map(|(_, x)| x.as_u64().unwrap())
+                .map(|(_, x)| x["data"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            [1, 2, 3, 2]
+            ["1", "2", "3", "2"]
         );
     }
 
@@ -160,6 +292,10 @@ mod tests {
         let (sender, receiver) = watch::channel(film);
         let mut camera = Camera {
             window: 1,
+            backend: "sampled",
+            lease: watch::channel(Instant::now()).0,
+            request: Arc::new(Notify::new()),
+            since: (0, 0),
             film: receiver,
             anchor: digest(&matching),
             worker: tokio::spawn(std::future::pending()),
@@ -171,7 +307,9 @@ mod tests {
             _=&mut sample=>panic!("accepted a cached preview"),
             _=tokio::task::yield_now()=>{}
         }
-        sender.send_modify(|f| f.push(Instant::now(), json!({"data":"changed"})));
+        sender.send_modify(|f| {
+            f.push(Instant::now(), json!({"data":"changed"}));
+        });
         assert!(!sample.await);
     }
 }

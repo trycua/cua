@@ -7,6 +7,7 @@
 #
 # Flags (forwarded verbatim to the Rust helper):
 #   --release              build the release configuration (default: debug)
+#   --experimental-live    include the opt-in live MCP host
 #   --autostart            register an auto-start daemon (macOS: LaunchAgent;
 #                          Linux: systemd user unit). Default off.
 #   --require-stable-signing

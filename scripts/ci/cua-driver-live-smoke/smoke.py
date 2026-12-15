@@ -34,12 +34,17 @@ summary.md to $GITHUB_STEP_SUMMARY when set. Exits 1 when any check fails.
 
 import argparse
 import base64
+import contextlib
+import csv
+import errno
 import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -254,9 +259,11 @@ def start_fixture(log):
     )
 
 
-def find_window(smoke, pid):
+def find_window(smoke, pid, *, process=None):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(f"fixture process {pid} exited with {process.returncode} before opening a window")
         listed = smoke.call("list_windows", {"pid": pid})
         for window in listed.structured.get("windows") or []:
             if window.get("pid") == pid and TITLE in (window.get("title") or ""):
@@ -549,8 +556,166 @@ def live_host_check(smoke):
         live.close()
 
 
-def private_drag_check(smoke, log):
-    check = "Xvfb independent drag and occlusion"
+def xdo(*args):
+    return subprocess.check_output(["xdotool", *map(str, args)], text=True, timeout=5).strip()
+
+
+@contextlib.contextmanager
+def browser_profile():
+    # Chrome's network service can finish a profile write just after the
+    # browser exits. Retry only this directory race, then surface failures.
+    profile = tempfile.TemporaryDirectory(prefix="cua-live-chrome-")
+    try:
+        yield profile.name
+    finally:
+        for attempt in range(5):
+            try:
+                profile.cleanup()
+                break
+            except OSError as error:
+                if error.errno != errno.ENOTEMPTY or attempt == 4:
+                    raise
+                time.sleep(0.1)
+
+
+def covered_form_check(smoke):
+    """A real browser under the GTK fixture, verified by the page and X11."""
+    check = "Chromium covered form on private Xvfb"
+    live = browser = None
+    with browser_profile() as profile, (smoke.out / "chrome.log").open("wb") as chrome_log:
+        try:
+            browser = subprocess.Popen(
+                ["google-chrome", "--force-renderer-accessibility", "--no-first-run",
+                 "--disable-background-networking", "--disable-extensions",
+                 f"--user-data-dir={profile}", f"--app={(HERE / 'covered-form.html').as_uri()}"],
+                env=dict(os.environ, ACCESSIBILITY_ENABLED="1", NO_AT_BRIDGE="0"),
+                stdout=subprocess.DEVNULL, stderr=chrome_log,
+            )
+            window = find_window(smoke, browser.pid, process=browser)
+            xdo("windowsize", window, 820, 620, "windowmove", window, 60, 60)
+            xdo("windowmove", smoke.window_id, 60, 60, "windowactivate", "--sync", smoke.window_id)
+            if int(xdo("getwindowfocus")) != smoke.window_id:
+                raise RuntimeError("GTK window could not take focus")
+            pointer = xdo("getmouselocation")
+            live = smoke.open_session(live_pid=browser.pid, private_xvfb=True)
+            first = computer(live, {"window": window})
+            # An intercepted select-all must not append text or submit.
+            denied = computer(live, {"view": first["view"], "actions": [
+                {"set": ["Protected", "Forbidden"]}, {"click": "Record entry"},
+            ]}, refusal="could not verify field focus or whole-field selection")
+            if denied["unattempted"] != 1 or xdo("getwindowname", window) != TITLE:
+                raise RuntimeError("continued after a refused edit")
+            result = computer(live, {"view": denied["view"], "actions": [
+                {"click": "Priority"}, {"set": ["Stage", "reviewed"]},
+                {"set": ["Owner", "Ada_4"]}, {"click": "Record entry"},
+            ]})
+            expected = f"{TITLE} | true | Reviewed | Ada_4 | Unchanged"
+            if result["completed"] != 4 or xdo("getwindowname", window) != expected:
+                raise RuntimeError("page did not confirm all four actions")
+            blocked = computer(live, {"view": result["view"], "actions": [
+                {"scroll": [100, 200, "down", 2]},
+            ]}, refusal="private input target is covered")
+            computer(live, {"view": blocked["view"], "actions": [
+                {"scroll": [660, 200, "down", 2]},
+            ]})
+            if xdo("getwindowname", window) != f"{TITLE} | Scrolled":
+                raise RuntimeError("page did not scroll under the exposed point")
+            if int(xdo("getwindowfocus")) != smoke.window_id or pointer != xdo("getmouselocation"):
+                raise RuntimeError("focus or pointer changed")
+            smoke.record(check, "pass", "intercepted edit and covered wheel stopped, option, owner and scroll verified")
+        except Exception as error:  # noqa: BLE001 - record a failed smoke row
+            smoke.record(check, "fail", f"{type(error).__name__}: {error}")
+        finally:
+            if live:
+                live.close()
+            if browser and browser.poll() is None:
+                browser.terminate()
+                try:
+                    browser.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    browser.kill()
+                    browser.wait()
+
+
+def covered_sheet_check(smoke, log):
+    """Verify persisted cells independently of the driver's tree and key receipts."""
+    check = "Calc under cover on private Xvfb"
+    with tempfile.TemporaryDirectory(prefix="cua-live-sheet-") as tmp:
+        root = Path(tmp)
+        command = ["libreoffice", f"-env:UserInstallation={(root / 'profile').as_uri()}",
+                   "--norestore", "--nologo", "--nofirststartwizard"]
+        env = dict(os.environ, ACCESSIBILITY_ENABLED="1", NO_AT_BRIDGE="0", SAL_USE_VCLPLUGIN="gtk3")
+
+        def convert(source, fmt):
+            subprocess.run([*command, "--headless", "--convert-to", fmt, source],
+                           cwd=root, env=env, stdout=log, stderr=log, check=True, timeout=40)
+
+        try:
+            source = root / "CuaLive.csv"
+            source.write_text("Original\n", encoding="utf-8")
+            convert(source, "ods")
+            source.unlink()
+            book = root / "CuaLive.ods"
+            before = book.stat().st_mtime_ns
+            app = subprocess.Popen([*command, book], env=env, start_new_session=True,
+                                   stdout=log, stderr=log)
+            live = None
+            try:
+                window = int(subprocess.check_output(
+                    ["xdotool", "search", "--sync", "--onlyvisible", "--name", "CuaLive.ods.*Calc"],
+                    text=True, timeout=30).splitlines()[0])
+                pid = int(xdo("getwindowpid", window))
+                xdo("windowsize", window, 1000, 720, "windowmove", window, 60, 60)
+                xdo("windowmove", smoke.window_id, 60, 60, "windowactivate", "--sync", smoke.window_id)
+                pointer = xdo("getmouselocation")
+                live = smoke.open_session(live_pid=pid, private_xvfb=True)
+                # Calc maps the frame and menus before the document. Act
+                # only on a view that actually offers cell navigation.
+                deadline = time.monotonic() + 20
+                while True:
+                    args = {"window": window}
+                    message = live.request("tools/call", {"name": "computer", "arguments": args})
+                    reply = Call("computer", args, message)
+                    if reply.is_error or time.monotonic() > deadline:
+                        raise RuntimeError(f"no spreadsheet view: {reply.text[:300]}")
+                    if "Spreadsheet. Current cell A1." in reply.text:
+                        view = message["result"]["_meta"]["ai.cua/live"]
+                        break
+                for address, value in [("B2", "Near"), ("BB41", "Far")]:
+                    view = computer(live, {"view": view["view"], "actions": [
+                        {"click": address}, {"insert": value}, {"key": "enter"},
+                    ]})
+                computer(live, {"view": view["view"], "actions": [{"shortcut": "save"}]})
+                if int(xdo("getwindowfocus")) != smoke.window_id or pointer != xdo("getmouselocation"):
+                    raise RuntimeError("focus or pointer changed")
+                deadline = time.monotonic() + 5
+                while before == book.stat().st_mtime_ns:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("workbook was not saved")
+                    time.sleep(0.05)
+            finally:
+                if live:
+                    live.close()
+                if app.poll() is None:
+                    os.killpg(app.pid, signal.SIGTERM)
+                    try:
+                        app.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(app.pid, signal.SIGKILL)
+                        app.wait()
+            convert(book, "csv")
+            with source.open(encoding="utf-8", newline="") as file:
+                rows = list(csv.reader(file))
+            actual = {(r, c): v for r, row in enumerate(rows) for c, v in enumerate(row) if v}
+            if actual != {(0, 0): "Original", (1, 1): "Near", (40, 53): "Far"}:
+                raise RuntimeError(f"unexpected saved cells: {actual}")
+            smoke.record(check, "pass", "reopened saved workbook, verified A1, B2, BB41, focus and pointer")
+        except Exception as error:  # noqa: BLE001 - report a failed row
+            smoke.record(check, "fail", f"{type(error).__name__}: {error}")
+
+
+def private_input_check(smoke, log):
+    check = "Xvfb independent pointer and keyboard"
     events = smoke.out / "drag-events.txt"
     fixture = subprocess.Popen(
         ["/usr/bin/python3", str(HERE / "fixture_gtk3.py"), "--drag", str(events)],
@@ -563,17 +728,67 @@ def private_drag_check(smoke, log):
         view = computer(live, {"window": window}, check_frame=True)
         # Both endpoints are clear. The middle of the first path is hidden.
         for path, refusal in [
-            ([340, 50, 340, 230], "private drag target is covered"),
+            ([340, 50, 340, 230], "private input target is covered"),
             ([90, 50, 90, 230], None),
             ([90, 230, 90, 50], None),
         ]:
             plan = {"view": view["view"], "actions": [{"drag": path}]}
             view = computer(live, plan, refusal=refusal)
+        def current_row(role, label):
+            message = live.request("tools/call", {"name": "computer", "arguments": {}})
+            index = find_row(Call("computer", {}, message).text, role, label)
+            if index is None:
+                raise RuntimeError(f"missing {role} {label}")
+            return message["result"]["_meta"]["ai.cua/live"]["view"], index
+
+        # A group and a leaf expose exactly the same action names. Only
+        # expansion is permitted on a group, and repeating it is idempotent.
+        def tree_action(label, action, refusal=None):
+            current, index = current_row("table cell", label)
+            plan = {"view": current, "actions": [{"tree": {"row": index, "action": action}}]}
+            return computer(live, plan, refusal=refusal)
+
+        tree_action("Projects", "open", refusal="expand this group first")
+        tree_action("Projects", "expand")
+        tree_action("Projects", "expand")
+        tree_action("Projects", "collapse")
+        tree_action("Projects", "expand")
+        tree_action("Demo", "open")
+        current, index = current_row(BUTTON, "Review")
+        dialog = computer(live, {"view": current, "actions": [{"click": index}]})
+        if dialog["window"] == window:
+            raise RuntimeError("nested dialog not observed")
+        current, index = current_row(BUTTON, "Dismiss")
+        computer(live, {"view": current, "actions": [{"click": index}]})
+        view = computer(live, {"window": window})
+        # set_value must not activate a plain entry. An implicit Enter
+        # would log an extra submission before the deliberate one below.
+        view = computer(live, {"view": view["view"], "actions": [{"set": ["Draft", "Pending"]}]})
+        view = computer(live, {"view": view["view"], "actions": [{"click": [230, 21]}]})
+        # A missing keysym must reject the entire string before its prefix lands.
+        view = computer(live, {"view": view["view"], "actions": [{"insert": "bad☃"}]},
+                        refusal="private keyboard cannot remap keys")
+        view = computer(live, {"view": view["view"], "actions": [
+            {"shortcut": "select_all"}, {"insert": "Ad_4"}, {"key": "left"}, {"key": "left"},
+            {"insert": "a"}, {"key": "end"}, {"key": "enter"},
+        ]})
+        # A different process owns the foreground. The target will try to
+        # take it back, and the final keystroke must not run after that.
+        xdo("windowactivate", "--sync", smoke.window_id)
+        if int(xdo("getwindowfocus")) != smoke.window_id:
+            raise RuntimeError("foreground fixture did not take focus")
+        view = computer(live, {"view": view["view"], "actions": [
+            {"shortcut": "select_all"}, {"insert": "Present"}, {"key": "enter"}, {"insert": "bad"},
+        ]}, refusal="focus_outcome=restored")
+        if view["attempted"] != 3 or int(xdo("getwindowfocus")) != smoke.window_id:
+            raise RuntimeError("plan continued or foreground was not restored")
         computer(live, {"stop": True})
         actual = events.read_text(encoding="utf-8").splitlines()
-        if actual != ["start", "Top to Bottom", "start", "Bottom to Top"]:
+        if actual != ["start", "Top to Bottom", "start", "Bottom to Top",
+                      "expanded", "collapsed", "expanded", "opened Demo",
+                      "review press", "dismissed", "field press", "submitted Ada_4", "present requested"]:
             raise RuntimeError(f"unexpected app events: {actual}")
-        smoke.record(check, "pass", "covered path refused before press, two drops with focus and pointer intact")
+        smoke.record(check, "pass", "two drops and edit kept focus and pointer, self-activation restored and plan stopped")
     except Exception as error:  # noqa: BLE001 - report a failed row
         smoke.record(check, "fail", f"{type(error).__name__}: {error}")
     finally:
@@ -1047,7 +1262,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--driver", required=True, help="path to the cua-driver binary")
     parser.add_argument("--check-live", action="store_true", help="also exercise the experimental-live host")
-    parser.add_argument("--check-private-xvfb", action="store_true", help="exercise independent drag on disposable Xvfb")
+    parser.add_argument("--check-chromium", action="store_true", help="exercise a covered form on disposable Xvfb")
+    parser.add_argument("--check-calc", action="store_true", help="exercise Calc on disposable Xvfb")
+    parser.add_argument("--check-private-xvfb", action="store_true", help="exercise independent input on disposable Xvfb")
     parser.add_argument("--out", required=True, help="artifact directory")
     options = parser.parse_args()
     # Tool text carries non-ASCII marks; a Windows console is cp1252.
@@ -1098,8 +1315,12 @@ def main():
         run_checks(smoke)
         if options.check_live:
             live_host_check(smoke)
+        if options.check_chromium:
+            covered_form_check(smoke)
+        if options.check_calc:
+            covered_sheet_check(smoke, fixture_log)
         if options.check_private_xvfb:
-            private_drag_check(smoke, fixture_log)
+            private_input_check(smoke, fixture_log)
     except Exception as error:  # noqa: BLE001 - every error becomes a failed row
         smoke.record("smoke harness", "fail", f"{type(error).__name__}: {error}")
     finally:

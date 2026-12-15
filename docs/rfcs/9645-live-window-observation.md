@@ -74,7 +74,8 @@ reports overwrites and limits each encoded frame to 3 MiB. A slow reader
 cannot accumulate an unbounded queue. Capture stops on expiry or source loss.
 
 **The actor gets a single-use view.** The `computer` tool returns current
-pixels and numbered accessibility context. A caller can project the next
+pixels and numbered accessibility context. Long views prioritize named
+controls, values and selected state over repeating coordinates. A caller can project the next
 view to a text query, retaining native row numbers, or request pixels only.
 A pixels-only view has no addressable rows even if the SDK retains a prior
 snapshot. A program names its view and up
@@ -101,6 +102,22 @@ input. On X11 the SDK can target an app's accessible menu tree without
 opening it. Windows and macOS routes can activate a window, so the prototype
 requires the foreground grant for menu paths on those platforms. Wayland
 has no XID-based native menu route. The actor must confirm the effect.
+
+On X11 a GTK tree exposes a toggle, edit and activation on the same cell.
+The experimental host can request a specific expansion state or open a leaf.
+Its private SDK tool uses the window input and OS security prompt checks.
+It verifies the observed cell's identity and containing tree, checks the
+current state before toggling, and reads back the result. Opening a leaf
+returns an unverified receipt. Other platforms omit this action.
+
+A native spreadsheet can contain far more rows than its visible tree.
+On private Xvfb the host offers cell addresses in a view with one grid
+and one address field. A click on `"B2"` resolves that cell through the
+native table. Driver checks its name, focuses it, and requires the other
+field to confirm the address before allowing an edit. A click on
+`{"name":"B2"}` still means a literal label. The prototype requires a GTK
+table directly under a spreadsheet document. Browser grids and other
+platforms keep their existing label semantics.
 
 **The client can account for effects.** The result includes ordered step
 receipts and a monotonic timeline. A capture begun before the call has a
@@ -139,10 +156,38 @@ No observer can rule out a race between checking a target and delivering input.
 
 Two Linux lab options require a separate decision before wider use. On X11,
 desktop hover can move the desktop pointer and reveal content from other apps.
-A separate Xvfb-only option uses an independent pointer for background drags on
-a private display. Neither option is necessary for the basic session.
+A separate Xvfb-only option creates a non-core XI2 pointer and keyboard on a
+private display. The pointer can drag and make plain left clicks at exposed
+points. A GTK button can hold an accessibility request open until the
+dialog it creates has closed. The host can use the pointer when the
+observed frame's hit test returns the same button at its current center
+and the X server confirms the point is exposed. A hidden button can still
+take its native action. Neither route retries a dispatched click.
+The keyboard follows this pointer without changing the core focus.
+Keys address the control currently selected in the app. A text replacement
+in an eligible Chromium field checks internal focus, whole-field selection
+and readback on the observed accessibility object. A fully covered window
+cannot take private keyboard input. Adjacent short inserts and navigation
+keys share the initial focus snapshot and a final settling period. Every
+step still checks for a change and every stroke still verifies the target.
+An app may ignore input or change focus in response.
+When an edit changes desktop focus, the host interrupts the plan and reports
+whether it could restore focus. Even a transient interruption counts as
+interference. A switch to an unrelated app takes precedence.
+The host must treat the whole display as disposable. Neither option is
+necessary for the basic session.
 
 ## Alternatives and rollout
+
+Two public designs illustrate the distinction between observing and acting.
+The [Freefall Rust client](https://github.com/colonelpanic8/freefall/blob/328d4ecef4f530710a118eaa458852b2a309725d/src/session.rs#L307-L337)
+filters commands by readiness and ID, then gates execution on capture freshness.
+The [other Freefall project's Codex adapter](https://github.com/walidboulanouar/freefall/blob/98e1c3279f3461b33b78219e845ab64a439cf6e6/src/freefall/providers/chatgpt.py#L707-L750)
+can deliver a complete tool call before the model finishes its turn.
+Here the unit of work is a validated program bound to one view. A partial
+model response cannot trigger input. Consuming the view prevents replay.
+While the program runs, viewers can follow the app, see step receipts and
+stop further work. This works over local stdio with an ordinary model client.
 
 Existing `run_steps` calls remain appropriate for a predictable transition.
 Polling between turns moves timing and resource management into every client.

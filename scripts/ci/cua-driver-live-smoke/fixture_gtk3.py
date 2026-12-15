@@ -92,7 +92,7 @@ def main():
 
 def drag_fixture(log):
     """Two real drag targets. A second window covers only the middle of one path."""
-    from gi.repository import Gdk
+    from gi.repository import Gdk, GLib
 
     def window(title, x, y, width, height):
         win = Gtk.Window(title=title)
@@ -119,7 +119,9 @@ def drag_fixture(log):
         Gtk.drag_finish(context, True, False, timestamp)
 
     rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, homogeneous=True)
-    target.add(rows)
+    overlay = Gtk.Overlay()
+    target.add(overlay)
+    overlay.add(rows)
     formats = [Gtk.TargetEntry.new("text/plain", Gtk.TargetFlags.SAME_APP, 0)]
     for name in ("Top", "Bottom"):
         row = Gtk.EventBox()
@@ -130,8 +132,59 @@ def drag_fixture(log):
         row.connect("drag-data-get", lambda w, ctx, data, *_, item=name: data.set_text(item, -1))
         row.connect("drag-data-received", drop, name)
         rows.pack_start(row, True, True, 0)
+    field = named(Gtk.Entry(), "Draft")
+    field.set_text("Old")
+    field.set_halign(Gtk.Align.CENTER)
+    field.set_valign(Gtk.Align.START)
+    field.set_margin_top(4)
+    def submit(widget):
+        if widget.get_text() == "Present":
+            # Reproduce a toolkit activating itself just after commit.
+            print("present requested", file=log, flush=True)
+            GLib.timeout_add(45, target.present)
+        else:
+            record(f"submitted {widget.get_text()}")
+
+    field.connect("activate", submit)
+    field.connect("button-press-event", lambda *_: record("field press"))
+    field.connect("key-press-event", lambda _, e: record("partial write") if e.keyval == Gdk.KEY_b else False)
+    overlay.add_overlay(field)
+    groups = Gtk.TreeStore(str)
+    parent = groups.append(None, ["Projects"])
+    groups.append(parent, ["Demo"])
+    tree = Gtk.TreeView(model=groups)
+    tree.append_column(Gtk.TreeViewColumn("Group", Gtk.CellRendererText(), text=0))
+    tree.set_headers_visible(False)
+    tree.set_halign(Gtk.Align.END)
+    tree.set_valign(Gtk.Align.END)
+    tree.set_size_request(126, 66)
+    tree.connect("row-expanded", lambda *_: record("expanded"))
+    tree.connect("row-collapsed", lambda *_: record("collapsed"))
+    tree.connect("row-activated", lambda _, path, _col: record(f"opened {groups[path][0]}"))
+    overlay.add_overlay(tree)
+
+    def review(_button):
+        # Keep the button's handler on the stack until a second action.
+        # Synchronously activating it through AT-SPI can strand that bus.
+        dialog = Gtk.Dialog(title="Review", transient_for=target, modal=True)
+        dialog.set_focus_on_map(False)
+        dialog.set_accept_focus(False)
+        dialog.add_button("Dismiss", Gtk.ResponseType.CANCEL)
+        if dialog.run() == Gtk.ResponseType.CANCEL:
+            record("dismissed")
+        dialog.destroy()
+
+    button = Gtk.Button(label="Review")
+    button.set_halign(Gtk.Align.CENTER)
+    button.set_valign(Gtk.Align.END)
+    button.connect("button-press-event", lambda *_: record("review press"))
+    button.connect("clicked", review)
+    overlay.add_overlay(button)
     target.show_all()
-    blocker.add(Gtk.Entry())
+    busy = Gtk.Entry()
+    busy.connect("key-press-event", lambda *_: record("key leaked"))
+    busy.connect("changed", lambda *_: record("text leaked"))
+    blocker.add(busy)
     blocker.show_all()
     blocker.present()
     # Keep an override-redirect popup over part of the entry. Without it

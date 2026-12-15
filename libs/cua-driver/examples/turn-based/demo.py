@@ -142,7 +142,7 @@ async def exercise(client, fixture, updates):
     assert dialog != parent
     await turn(window=parent)
     await turn(
-        "No click sent: a modal dialog blocks the live click window",
+        "No click sent: a modal dialog blocks the live input window",
         completed=0,
         view=latest["view"],
         actions=[{"click": "Review"}],

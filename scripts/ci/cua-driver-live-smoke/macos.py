@@ -93,6 +93,37 @@ def preview(client, view, after=0):
     raise TimeoutError("no new preview")
 
 
+def presented_window(pid):
+    # The fixture writes its initial state *before* showing its window.
+    # Match the native harness's application_presented boundary. A live
+    # session revokes its grant when the app has no windows, so a first
+    # computer call cannot double as a readiness probe.
+    probe = """
+import AppKit
+let pid = Int32(CommandLine.arguments.last!)!
+let deadline = Date(timeIntervalSinceNow: 30)
+while Date() < deadline {
+    guard let app = NSRunningApplication(processIdentifier: pid) else { exit(2) }
+    if app.isFinishedLaunching,
+       let rows = CGWindowListCopyWindowInfo(
+           [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+       ) as? [[String: Any]],
+       let window = rows.first(where: {
+           ($0[kCGWindowOwnerPID as String] as? Int32) == pid &&
+           ($0[kCGWindowLayer as String] as? Int) == 0
+       }), let id = window[kCGWindowNumber as String] as? UInt32 {
+        print(id)
+        exit(0)
+    }
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+}
+exit(3)
+"""
+    return int(subprocess.check_output(
+        ["xcrun", "swift", "-", str(pid)], input=probe, text=True, timeout=90
+    ))
+
+
 def run(app, fixture, work):
     state = work / "appkit.json"
     proc = subprocess.Popen([fixture], env={**os.environ, "CUA_APPKIT_TASK_STATE": str(state)})
@@ -103,12 +134,16 @@ def run(app, fixture, work):
         first = json.loads(state.read_text())
         if first["pid"] != proc.pid or first["counter"] != 0:
             raise RuntimeError("incorrect fixture state")
+        window = presented_window(proc.pid)
+        print(f"AppKit presented window {window} for PID {proc.pid}", flush=True)
         with launch(app, proc.pid, work) as client:
             client.request("initialize", {
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "appkit-smoke", "version": "1"},
             })
-            view = computer(client, {})
+            view = computer(client, {"window": window})
+            if view["window"] != window:
+                raise RuntimeError("wrong AppKit window")
             if view["source"] != "ScreenCaptureKit":
                 raise RuntimeError(f"native stream unavailable: {view['source']}")
             initial = preview(client, view)

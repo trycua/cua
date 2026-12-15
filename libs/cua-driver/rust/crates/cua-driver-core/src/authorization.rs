@@ -1374,6 +1374,7 @@ pub fn configured_permission_mode() -> Result<PermissionMode, String> {
 /// invalid policy or mode is fatal.
 pub fn validate_startup_authorization() -> anyhow::Result<()> {
     crate::policy::validate_configured_policy()?;
+    crate::session::configured_session_idle_ttl().map_err(anyhow::Error::msg)?;
     let mode = configured_permission_mode().map_err(anyhow::Error::msg)?;
     if mode == PermissionMode::Unrestricted && env_flag(DISABLE_UNRESTRICTED_ENV) {
         return Err(PermissionModeError::UnrestrictedDisabled.into());
@@ -1414,6 +1415,7 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
         None => "unavailable",
     };
     let mode = configured_permission_mode();
+    let session_idle_ttl = crate::session::configured_session_idle_ttl();
     let policy = crate::policy::configured_policy();
     let managed_policy = crate::policy::configured_managed_policy();
     let user_policy_sha256 = crate::policy::user_policy_sha256().ok().flatten();
@@ -1458,6 +1460,9 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
         } else {
             "built_in_default"
         },
+        "session_idle_ttl_seconds": session_idle_ttl.as_ref().ok().map(|ttl| ttl.as_secs()),
+        "session_idle_ttl_valid": session_idle_ttl.is_ok(),
+        "session_idle_ttl_source": crate::session::configured_session_idle_ttl_source(),
         "unrestricted_disabled_by_admin": env_flag(DISABLE_UNRESTRICTED_ENV),
         "user_policy_configured": std::env::var_os(crate::policy::POLICY_FILE_ENV).is_some(),
         "user_policy_active": matches!(policy, Ok(Some(_))),

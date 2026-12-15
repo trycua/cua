@@ -28,7 +28,8 @@ use std::sync::{
 };
 
 const RECORDING_IDLE_TTL_SECS_DEFAULT: u64 = 300;
-const SESSION_IDLE_TTL_SECS_DEFAULT: u64 = 300;
+const MAX_LIFECYCLE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const MIN_LIFECYCLE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 #[cfg(test)]
 // A tokio mutex: the async tests hold it across awaits to serialize runtime
 // ownership, and it does not poison the remaining tests when one fails.
@@ -68,6 +69,9 @@ pub(crate) struct RuntimeOptions {
     /// public tool arguments or transport metadata.
     pub authorization_host: Option<Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     pub activity_observer: Option<Arc<dyn DriverActivityObserver>>,
+    /// Optional explicit session idle TTL override for this runtime. When
+    /// `None`, the runtime reads `cua_driver_core::session::configured_session_idle_ttl()`.
+    pub session_idle_ttl: Option<std::time::Duration>,
 }
 
 impl RuntimeOptions {
@@ -86,6 +90,7 @@ impl RuntimeOptions {
             compatibility_authorization: None,
             authorization_host: None,
             activity_observer: None,
+            session_idle_ttl: None,
         }
     }
 
@@ -214,6 +219,12 @@ impl DriverRuntime {
                 "Cua Driver requires an interactive Windows user session: {reason}"
             )));
         }
+        let session_idle_ttl = match options.session_idle_ttl {
+            Some(ttl) => cua_driver_core::session::validate_session_idle_ttl(ttl)
+                .map_err(RuntimeCreateError::Authorization)?,
+            None => cua_driver_core::session::configured_session_idle_ttl()
+                .map_err(RuntimeCreateError::Authorization)?,
+        };
         let authorization_registry = Arc::new(match options.authorization_ceiling.clone() {
             Some(ceiling) => SessionAuthorizationRegistry::with_ceiling(ceiling),
             None => SessionAuthorizationRegistry::process()
@@ -243,7 +254,7 @@ impl DriverRuntime {
             activity_observer: options.activity_observer.clone(),
         });
         *runtime.lifecycle_maintenance.lock().unwrap() =
-            Some(spawn_lifecycle_maintenance(&runtime));
+            Some(spawn_lifecycle_maintenance(&runtime, session_idle_ttl));
         Ok(runtime)
     }
 
@@ -570,22 +581,26 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) -> LifecycleMaintenance {
+fn lifecycle_sweep_interval(effective_session_ttl: std::time::Duration) -> std::time::Duration {
+    (effective_session_ttl / 2).clamp(MIN_LIFECYCLE_SWEEP_INTERVAL, MAX_LIFECYCLE_SWEEP_INTERVAL)
+}
+
+fn spawn_lifecycle_maintenance(
+    runtime: &Arc<DriverRuntime>,
+    session_ttl: std::time::Duration,
+) -> LifecycleMaintenance {
+    let effective_ttl = runtime
+        .compatibility_context
+        .effective_lifecycle_idle_ttl(session_ttl);
+    let sweep_interval = lifecycle_sweep_interval(effective_ttl);
     let runtime = Arc::downgrade(runtime);
     let (shutdown, shutdown_rx) = std::sync::mpsc::channel();
     let recording_ttl = configured_ttl(
         "CUA_DRIVER_RS_RECORDING_IDLE_TTL_SECS",
         RECORDING_IDLE_TTL_SECS_DEFAULT,
     );
-    let session_ttl = std::time::Duration::from_secs(configured_ttl(
-        "CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS",
-        SESSION_IDLE_TTL_SECS_DEFAULT,
-    ));
     let thread = std::thread::spawn(move || loop {
-        if shutdown_rx
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .is_ok()
-        {
+        if shutdown_rx.recv_timeout(sweep_interval).is_ok() {
             break;
         }
         let Some(runtime) = runtime.upgrade() else {
@@ -1037,5 +1052,115 @@ mod tests {
             probe.send(()).is_err(),
             "lifecycle maintenance is still running after shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_rejects_invalid_session_idle_ttl() {
+        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
+        for invalid in [
+            Duration::ZERO,
+            cua_driver_core::session::MAX_SESSION_IDLE_TTL + Duration::from_secs(1),
+        ] {
+            let mut options = standard_options();
+            options.session_idle_ttl = Some(invalid);
+            assert!(
+                matches!(
+                    DriverRuntime::create(options),
+                    Err(RuntimeCreateError::Authorization(_))
+                ),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_sweeper_honors_custom_session_idle_ttl() {
+        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
+        let mut options = standard_options();
+        options.session_idle_ttl = Some(Duration::from_secs(1));
+        let runtime = DriverRuntime::create(options).unwrap();
+        let public = "runtime-custom-idle-sweeper";
+        let internal = runtime.compatibility_context.runtime_session_key(public);
+
+        let started = runtime
+            .invoke(
+                "start_session",
+                serde_json::json!({"session": public, "capture_scope": "auto"}),
+            )
+            .await
+            .unwrap();
+        assert_ne!(started.is_error, Some(true));
+        assert!(cua_driver_core::session::has_session_activity(&internal));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cua_driver_core::session::is_session_ended(&internal) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background sweeper did not evict idle session after custom 1s TTL"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lifecycle_sweeper_honors_bounded_manifest_idle_timeout_narrowing() {
+        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("narrow-idle.yaml");
+        std::fs::write(
+            &manifest_path,
+            "version: 3\nexpires_after: 10m\nidle_timeout: 1s\nallow:\n  tools: [start_session, get_session]\n",
+        )
+        .unwrap();
+        let manifest =
+            Arc::new(cua_driver_core::session_manifest::load_manifest(&manifest_path).unwrap());
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Bounded],
+            false,
+            Duration::from_secs(600),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        let mut options = RuntimeOptions::embedded_with_ceiling(
+            false,
+            ceiling,
+            PermissionMode::Bounded,
+            Some(manifest),
+        );
+        options.authorization_host = Some(Arc::new(TestProtectedHost));
+        options.session_idle_ttl = Some(Duration::from_secs(1800));
+        let runtime = DriverRuntime::create(options).unwrap();
+        let public = "runtime-manifest-narrowed-idle";
+        let internal = runtime.compatibility_context.runtime_session_key(public);
+
+        let started = runtime
+            .invoke("start_session", serde_json::json!({"session": public}))
+            .await
+            .unwrap();
+        assert_ne!(started.is_error, Some(true));
+        let snapshot = cua_driver_core::session::session_snapshot(
+            &internal,
+            &internal,
+            Duration::from_secs(1800),
+        )
+        .expect("live session snapshot");
+        assert_eq!(
+            snapshot.idle_ttl,
+            Duration::from_secs(1),
+            "bounded manifest idle_timeout must strictly narrow configured 1800s TTL"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cua_driver_core::session::is_session_ended(&internal) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background sweeper did not evict session narrowed by manifest idle_timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        runtime.shutdown().await;
     }
 }

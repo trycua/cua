@@ -1301,12 +1301,22 @@ fn isolated_session_lifecycle(
     owner_transport: &str,
     mode: PrepareProfileMode,
 ) -> Option<Value> {
-    let snapshot = crate::session::session_snapshot(
+    isolated_session_lifecycle_with_default_ttl(
         session,
         owner_transport,
-        crate::session::DEFAULT_SESSION_IDLE_TTL,
+        mode,
+        crate::session::default_session_idle_ttl(),
     )
-    .filter(|snapshot| !snapshot.ending)?;
+}
+
+fn isolated_session_lifecycle_with_default_ttl(
+    session: &str,
+    owner_transport: &str,
+    mode: PrepareProfileMode,
+    default_ttl: std::time::Duration,
+) -> Option<Value> {
+    let snapshot = crate::session::session_snapshot(session, owner_transport, default_ttl)
+        .filter(|snapshot| !snapshot.ending)?;
     Some(json!({
         "owner": "session",
         "idle_expires_in_seconds": snapshot.idle_ttl.as_secs(),
@@ -5063,6 +5073,37 @@ mod tests {
             );
             crate::session::end_session(&session);
         }
+    }
+
+    #[test]
+    fn isolated_session_lifecycle_uses_configured_default_and_narrows_with_session_ttl() {
+        let (default_session, default_owner) = start_lifecycle_session(None);
+        let custom_default = std::time::Duration::from_secs(1800);
+        let lifecycle = isolated_session_lifecycle_with_default_ttl(
+            &default_session,
+            &default_owner,
+            PrepareProfileMode::IsolatedNew,
+            custom_default,
+        )
+        .expect("live session has lifecycle");
+        assert_eq!(lifecycle["idle_expires_in_seconds"], 1800);
+        assert_eq!(lifecycle["profile_persists_after_session"], false);
+        crate::session::end_session(&default_session);
+
+        // When the session itself carries a narrowed TTL (e.g. from a bounded
+        // manifest idle_timeout < configured TTL), that narrowed TTL wins.
+        let (narrow_session, narrow_owner) =
+            start_lifecycle_session(Some(std::time::Duration::from_secs(120)));
+        let narrowed = isolated_session_lifecycle_with_default_ttl(
+            &narrow_session,
+            &narrow_owner,
+            PrepareProfileMode::IsolatedNamed,
+            custom_default,
+        )
+        .expect("live session has lifecycle");
+        assert_eq!(narrowed["idle_expires_in_seconds"], 120);
+        assert_eq!(narrowed["profile_persists_after_session"], true);
+        crate::session::end_session(&narrow_session);
     }
 
     #[cfg(unix)]

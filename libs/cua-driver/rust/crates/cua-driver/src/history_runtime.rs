@@ -33,6 +33,8 @@ pub struct DaemonLaunchState {
     pub no_permissions_gate: bool,
     #[serde(default)]
     pub no_automation_prompts: bool,
+    #[serde(default)]
+    pub session_idle_ttl_secs: Option<u64>,
     pub grants: Vec<String>,
 }
 
@@ -52,6 +54,7 @@ pub fn configure_daemon_launch_state(
     approve_capability_manifest: bool,
     no_permissions_gate: bool,
     no_automation_prompts: bool,
+    session_idle_ttl_secs: Option<u64>,
     grants: &[String],
 ) {
     let state = DAEMON_LAUNCH_STATE.get_or_init(|| Mutex::new(DaemonLaunchState::default()));
@@ -62,6 +65,7 @@ pub fn configure_daemon_launch_state(
         approve_capability_manifest,
         no_permissions_gate,
         no_automation_prompts,
+        session_idle_ttl_secs,
         grants: grants.to_vec(),
     };
 }

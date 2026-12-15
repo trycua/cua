@@ -94,7 +94,19 @@ fn configure_startup_permission_mode(
     capability_manifest: Option<&str>,
     approve_capability_manifest: bool,
     grants: &[String],
-) -> anyhow::Result<()> {
+    session_idle_ttl_secs: Option<&str>,
+) -> anyhow::Result<Option<u64>> {
+    let cli_session_idle_ttl_secs = if let Some(raw_ttl) = session_idle_ttl_secs {
+        let ttl = cua_driver_core::session::parse_session_idle_ttl_secs(raw_ttl)
+            .map_err(anyhow::Error::msg)?;
+        std::env::set_var(
+            cua_driver_core::session::SESSION_IDLE_TTL_SECS_ENV,
+            ttl.as_secs().to_string(),
+        );
+        Some(ttl.as_secs())
+    } else {
+        None
+    };
     if let Some(mode) = permission_mode {
         std::env::set_var(cua_driver_core::authorization::PERMISSION_MODE_ENV, mode);
     } else if dangerously_bypass_approvals
@@ -138,7 +150,7 @@ fn configure_startup_permission_mode(
             "DANGER: Cua Driver is running in unrestricted mode. Runtime approval prompts are disabled; prompt injection or unintended input may act with every capability allowed by the built-in, managed, and user policy ceilings. Use only in a disposable or fully trusted environment."
         );
     }
-    Ok(())
+    Ok(cli_session_idle_ttl_secs)
 }
 
 /// Execute finite commands in a child so the parent can observe every exit,
@@ -597,6 +609,7 @@ fn dispatch() -> i32 {
             no_automation_prompts,
             grants,
             experimental_history,
+            session_idle_ttl_secs,
         } => {
             // Claim the socket before building the desktop runtime, so from
             // here on `stop` and `status` see this launch as starting. A
@@ -604,16 +617,20 @@ fn dispatch() -> i32 {
             let socket_lock = serve::claim_socket_for_launch(
                 &socket.clone().unwrap_or_else(serve::default_socket_path),
             );
-            if let Err(error) = configure_startup_permission_mode(
+            let parsed_session_idle_ttl_secs = match configure_startup_permission_mode(
                 permission_mode.as_deref(),
                 dangerously_bypass_approvals,
                 capability_manifest.as_deref(),
                 approve_capability_manifest,
                 &grants,
+                session_idle_ttl_secs.as_deref(),
             ) {
-                eprintln!("cua-driver: authorization startup error: {error}");
-                return Platform::STARTUP_AUTHORIZATION_EXIT;
-            }
+                Ok(ttl_secs) => ttl_secs,
+                Err(error) => {
+                    eprintln!("cua-driver: authorization startup error: {error}");
+                    return Platform::STARTUP_AUTHORIZATION_EXIT;
+                }
+            };
             responsibility::reexec_disclaimed_if_needed(socket_lock.as_ref());
             responsibility::warn_if_unbundled();
             if let Err(error) = history_runtime::configure_admission(history_admission_requested(
@@ -630,6 +647,7 @@ fn dispatch() -> i32 {
                 approve_capability_manifest,
                 no_permissions_gate,
                 no_automation_prompts,
+                parsed_session_idle_ttl_secs,
                 &grants,
             );
             let gate = Platform::serve_preflight(no_permissions_gate, no_automation_prompts);
@@ -790,8 +808,15 @@ fn dispatch() -> i32 {
             direct,
             grants,
             text_only,
+            session_idle_ttl_secs,
         } => {
-            if let Err(e) = run_mcp(socket, direct, &grants, text_only) {
+            if let Err(e) = run_mcp(
+                socket,
+                direct,
+                &grants,
+                text_only,
+                session_idle_ttl_secs.as_deref(),
+            ) {
                 eprintln!("cua-driver-rs: {e}");
                 return 1;
             }
@@ -822,6 +847,7 @@ fn run_mcp(
     direct: bool,
     grants: &[String],
     text_only: bool,
+    session_idle_ttl_secs: Option<&str>,
 ) -> anyhow::Result<()> {
     let startup_started = std::time::Instant::now();
     // Typed envelopes are answered or relayed outside the stdio loops that
@@ -833,7 +859,7 @@ fn run_mcp(
     // before connecting to or launching the daemon.
     version_check::maybe_announce_update();
     if mcp_uses_direct_runtime(socket.as_deref(), direct)? {
-        configure_startup_permission_mode(None, false, None, false, grants)?;
+        configure_startup_permission_mode(None, false, None, false, grants, session_idle_ttl_secs)?;
         telemetry::capture_mcp_startup_completed(
             "sdk_owned_runtime",
             "not_applicable",
@@ -843,6 +869,13 @@ fn run_mcp(
         );
         run_mcp_direct(text_only)
     } else {
+        if let Some(raw_ttl) = session_idle_ttl_secs {
+            cua_driver_core::session::parse_session_idle_ttl_secs(raw_ttl)
+                .map_err(anyhow::Error::msg)?;
+            anyhow::bail!(
+                "--session-idle-ttl-secs configures the runtime and is supported on `cua-driver serve` and direct `cua-driver mcp --direct`; start `cua-driver serve --session-idle-ttl-secs <seconds>` and connect with `cua-driver mcp --socket <path>`"
+            );
+        }
         cli::run_mcp_via_daemon_proxy(socket, grants, text_only, |daemon, success, reason| {
             telemetry::capture_mcp_startup_completed(
                 "daemon_proxy",

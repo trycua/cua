@@ -398,13 +398,48 @@ impl EffectiveAuthorizationContext {
         self.transport_session.as_deref()
     }
 
-    /// Lifecycle idle TTL selected by a trusted delegated-session host. An
-    /// ordinary compatibility context uses the product default instead.
+    /// Effective lifecycle idle TTL for this authorization context given the
+    /// runtime's configured default idle TTL.
+    ///
+    /// A `TrustedHost` delegated session uses its explicit `idle_ttl` (already
+    /// narrowed by any capability manifest `idle_timeout`). A `Process`
+    /// compatibility context uses `default_ttl`, strictly narrowed (never
+    /// widened) by any capability manifest `idle_timeout`.
+    pub fn effective_lifecycle_idle_ttl(&self, default_ttl: Duration) -> Duration {
+        match self.source {
+            AuthorizationContextSource::TrustedHost => self.clock.idle_ttl.unwrap_or(default_ttl),
+            AuthorizationContextSource::Process => match self.clock.idle_ttl {
+                Some(manifest_idle) => default_ttl.min(manifest_idle),
+                None => default_ttl,
+            },
+        }
+    }
+
+    /// Lifecycle idle TTL override for this context against an explicit
+    /// runtime default TTL.
+    ///
+    /// Returns `Some(ttl)` for a `TrustedHost` delegated session or when a
+    /// `Process` context's capability manifest strictly narrows `default_ttl`;
+    /// returns `None` when the session inherits `default_ttl` unchanged.
+    #[doc(hidden)]
+    pub fn lifecycle_idle_ttl_override_with_default(
+        &self,
+        default_ttl: Duration,
+    ) -> Option<Duration> {
+        match self.source {
+            AuthorizationContextSource::TrustedHost => self.clock.idle_ttl,
+            AuthorizationContextSource::Process => {
+                let effective = self.effective_lifecycle_idle_ttl(default_ttl);
+                (effective != default_ttl).then_some(effective)
+            }
+        }
+    }
+
+    /// Lifecycle idle TTL override for this context against the process's
+    /// configured default session idle TTL.
     #[doc(hidden)]
     pub fn lifecycle_idle_ttl_override(&self) -> Option<Duration> {
-        (self.source == AuthorizationContextSource::TrustedHost)
-            .then_some(self.clock.idle_ttl)
-            .flatten()
+        self.lifecycle_idle_ttl_override_with_default(crate::session::default_session_idle_ttl())
     }
 
     #[doc(hidden)]
@@ -1585,5 +1620,95 @@ mod tests {
         assert!(!combined.contains("transport-a"));
         assert!(!combined.contains(&connection.id.0.to_string()));
         assert!(!combined.contains(&host.id.0.to_string()));
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn process_context_lifecycle_idle_ttl_strictly_narrows_with_bounded_manifest() {
+        let registry =
+            SessionAuthorizationRegistry::delegated_for_test(SessionModeCeiling::delegated(
+                [PermissionMode::Standard, PermissionMode::Bounded],
+                false,
+            ));
+        let default_300 = Duration::from_secs(300);
+        let custom_1800 = Duration::from_secs(1800);
+
+        let no_manifest = registry
+            .compatibility_context(PermissionMode::Standard, None)
+            .unwrap();
+        assert_eq!(
+            no_manifest.effective_lifecycle_idle_ttl(default_300),
+            default_300
+        );
+        assert_eq!(
+            no_manifest.effective_lifecycle_idle_ttl(custom_1800),
+            custom_1800
+        );
+        assert_eq!(
+            no_manifest.lifecycle_idle_ttl_override_with_default(default_300),
+            None
+        );
+        assert_eq!(
+            no_manifest.lifecycle_idle_ttl_override_with_default(custom_1800),
+            None
+        );
+
+        let mut narrow_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            narrow_file,
+            "version: 3\nexpires_after: 1h\nidle_timeout: 2m\nallow:\n  tools: [get_config]"
+        )
+        .unwrap();
+        let narrow_manifest =
+            Arc::new(crate::session_manifest::load_manifest(narrow_file.path()).unwrap());
+        let narrow = registry
+            .compatibility_context(PermissionMode::Bounded, Some(narrow_manifest))
+            .unwrap();
+        assert_eq!(
+            narrow.effective_lifecycle_idle_ttl(default_300),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            narrow.lifecycle_idle_ttl_override_with_default(default_300),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            narrow.effective_lifecycle_idle_ttl(custom_1800),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            narrow.lifecycle_idle_ttl_override_with_default(custom_1800),
+            Some(Duration::from_secs(120))
+        );
+
+        let mut wide_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            wide_file,
+            "version: 3\nexpires_after: 2h\nidle_timeout: 1h\nallow:\n  tools: [get_config]"
+        )
+        .unwrap();
+        let wide_manifest =
+            Arc::new(crate::session_manifest::load_manifest(wide_file.path()).unwrap());
+        let wide = registry
+            .compatibility_context(PermissionMode::Bounded, Some(wide_manifest))
+            .unwrap();
+        assert_eq!(
+            wide.effective_lifecycle_idle_ttl(default_300),
+            default_300,
+            "manifest idle_timeout must never widen the default idle TTL"
+        );
+        assert_eq!(
+            wide.lifecycle_idle_ttl_override_with_default(default_300),
+            None
+        );
+        assert_eq!(
+            wide.effective_lifecycle_idle_ttl(custom_1800),
+            custom_1800,
+            "manifest idle_timeout must never widen a configured idle TTL"
+        );
+        assert_eq!(
+            wide.lifecycle_idle_ttl_override_with_default(custom_1800),
+            None
+        );
     }
 }

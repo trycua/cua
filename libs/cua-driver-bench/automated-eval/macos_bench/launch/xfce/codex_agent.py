@@ -38,7 +38,7 @@ def config(servers, model, effort):
     for name, spec in servers.items():
         section = f"mcp_servers.{json.dumps(name)}"
         text += f"\n[{section}]\n"
-        text += f'command = {json.dumps(spec["command"])}\nargs = {json.dumps(spec["args"])}\n'
+        text += f"command = {json.dumps(spec['command'])}\nargs = {json.dumps(spec['args'])}\n"
         text += (
             'startup_timeout_sec = 60\nrequired = true\ndefault_tools_approval_mode = "approve"\n'
         )
@@ -67,7 +67,7 @@ def guard_input(item, servers):
     """Feed Codex tool starts through the same GUI-only scanner as the Claude arm."""
     kind = item["type"]
     if kind == "mcp_tool_call" and item["server"] in servers:
-        name = f'mcp__{item["server"]}__{item["tool"]}'
+        name = f"mcp__{item['server']}__{item['tool']}"
     elif kind in ("agent_message", "reasoning", "todo_list", "plan", "error"):
         return None
     else:

@@ -142,7 +142,9 @@ class XfceSessionTest(unittest.TestCase):
             )
             driver.chmod(0o700)
             codex = root / "codex"
-            codex.write_text(f"#!{sys.executable}\n" """import json,os,sys,tomllib
+            codex.write_text(
+                f"#!{sys.executable}\n"
+                """import json,os,sys,tomllib
 from pathlib import Path
 if '--version' in sys.argv:
     print('fixture')
@@ -163,7 +165,8 @@ print(json.dumps(dict(type='item.started', item=tool)))
 print(json.dumps(dict(type='item.completed', item=dict(tool, status='completed'))))
 print(json.dumps(dict(type='item.completed', item=dict(type='command_execution',id='two',command='invalid'))))
 print(json.dumps(dict(type='turn.completed')))
-""")
+"""
+            )
             codex.chmod(0o700)
             auth = root / "fake-auth"
             auth.touch()

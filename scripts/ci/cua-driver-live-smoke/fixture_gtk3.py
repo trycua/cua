@@ -126,18 +126,26 @@ def drag_fixture(log):
     blocker.add(Gtk.Entry())
     blocker.show_all()
     blocker.present()
+    # Keep an override-redirect popup over part of the entry. Without it
+    # the regular screenshot path only composites intermittently at startup.
+    popup = Gtk.Window(type=Gtk.WindowType.POPUP)
+    popup.set_accept_focus(False)
+    popup.set_default_size(64, 32)
+    popup.move(388, 202)
+    popup.add(Gtk.Label(label="Menu"))
+    popup.show_all()
     Gtk.main()
 
 
 def check_frame(image):
-    """Both points must show the target color, including behind the entry."""
+    """Check an uncovered point, one behind the entry and one behind the popup."""
     from gi.repository import GdkPixbuf
 
     loader = GdkPixbuf.PixbufLoader()
     loader.write(image)
     loader.close()
     pixels = loader.get_pixbuf()
-    for x in (90, 340):
+    for x in (90, 270, 340):
         offset = 138 * pixels.get_rowstride() + x * pixels.get_n_channels()
         if pixels.get_pixels()[offset:offset + 3] != bytes.fromhex("345678"):
             raise RuntimeError(f"incorrect target pixels at ({x}, 138)")

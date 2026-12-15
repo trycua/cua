@@ -12,7 +12,7 @@ mod transport;
 
 use anyhow::{bail, ensure, Context, Result};
 use camera::Camera;
-use cua_driver_sdk::{CuaDriver, ToolResult};
+use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use program::{Turn, View};
 use serde_json::{json, Value};
 use source::Source;
@@ -35,8 +35,8 @@ fn structured(reply: &ToolResult) -> Result<Value> {
     )?)
 }
 
-fn image(reply: &ToolResult) -> Result<Value> {
-    let [frame] = reply.images.as_slice() else {
+fn image(images: &[ImageContent]) -> Result<Value> {
+    let [frame] = images else {
         bail!("no unique frame")
     };
     ensure!(
@@ -44,6 +44,14 @@ fn image(reply: &ToolResult) -> Result<Value> {
         "oversized frame"
     );
     Ok(json!({"type":"image","mimeType":frame.mime_type,"data":frame.data_base64}))
+}
+
+fn window_image(images: &[ImageContent], data: &Value) -> Result<Value> {
+    ensure!(
+        data["screenshot_composited"] != true,
+        "a window-only capture is unavailable"
+    );
+    image(images)
 }
 
 fn text(s: impl AsRef<str>) -> Value {
@@ -439,7 +447,7 @@ impl Live {
             log.completed = n;
             if desktop.is_some() && !reply.images.is_empty() {
                 log.push("Hover popup (observation only):");
-                log.content.push(image(&reply)?);
+                log.content.push(image(&reply.images)?);
             }
         }
         Ok(())
@@ -453,7 +461,7 @@ impl Live {
         log: &mut Journal,
     ) -> Result<()> {
         let data = structured(&r)?;
-        let frame = image(&r)?;
+        let frame = window_image(&r.images, &data)?;
         self.generation += 1;
         let pixels = if data["screenshot_frame_valid"] == true {
             data["screenshot_width"]
@@ -546,6 +554,8 @@ pub(super) fn run(
         bail!("desktop hover requires Linux X11");
     }
     crate::configure_startup_permission_mode(None, false, None, false, &[])?;
+    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+    platform_linux::input::focus_guard::live::dedicate_to(pid)?;
     let driver = crate::direct_driver()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -592,6 +602,21 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_region_fallback_cannot_become_a_window_frame() {
+        let shot = [ImageContent {
+            mime_type: "image/png".into(),
+            data_base64: "eA==".into(),
+        }];
+        assert_eq!(
+            window_image(&shot, &json!({"screenshot_composited":true}))
+                .unwrap_err()
+                .to_string(),
+            "a window-only capture is unavailable"
+        );
+        assert_eq!(window_image(&shot, &json!({})).unwrap()["data"], "eA==");
+    }
 
     #[test]
     fn failure_after_dispatch_keeps_receipts_and_separates_unknown_from_unsent() {

@@ -4,7 +4,7 @@
 //! A window subscription survives model turns. One publisher, a four-frame
 //! history, no catch-up bursts. Only a fresh actor view can extend the lease.
 
-use super::{call, image, preview, source::Source, structured, Driver};
+use super::{call, preview, source::Source, structured, window_image, Driver};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -257,11 +257,12 @@ pub async fn preview(driver: &Driver, pid: u32, window: u64) -> Result<Value> {
         }),
     )
     .await?;
+    let data = structured(&result)?;
     ensure!(
-        !result.is_error && structured(&result)?["display_only"] == true,
+        !result.is_error && data["display_only"] == true,
         "preview unavailable"
     );
-    image(&result)
+    window_image(&result.images, &data)
 }
 
 #[cfg(test)]

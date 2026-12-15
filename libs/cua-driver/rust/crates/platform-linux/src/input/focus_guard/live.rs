@@ -8,7 +8,7 @@
 use super::{FocusSnapshot, X};
 use anyhow::{bail, ensure, Context, Result};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, watch};
@@ -31,33 +31,48 @@ static DELIVERIES: LazyLock<broadcast::Sender<Delivery>> =
 // The dedicated stdio process admits exactly one actor. Platform tools
 // may run on a different task from the SDK caller. Keep the constraint
 // active across that handoff, including while the agent cursor glides.
-#[derive(Clone, Copy)]
-enum Dispatch {
-    Standard,
-    Active(u32, u64),
-    Revoked,
+struct Scope {
+    pid: u32,
+    action: Mutex<Option<u64>>,
 }
 
-static DISPATCH: Mutex<Dispatch> = Mutex::new(Dispatch::Standard);
+static LIVE: OnceLock<Scope> = OnceLock::new();
+
+/// Installed by the host at startup. Tool arguments and named sessions
+/// cannot change the scope or opt an ordinary client into live behavior.
+pub fn dedicate_to(pid: u32) -> Result<()> {
+    ensure!(pid != 0, "missing live target");
+    ensure!(
+        LIVE.set(Scope {
+            pid,
+            action: Mutex::new(None),
+        })
+        .is_ok(),
+        "live target already configured"
+    );
+    Ok(())
+}
+
+pub(crate) fn window_only() -> bool {
+    LIVE.get().is_some()
+}
 
 #[must_use = "the live grant must outlive the SDK call"]
-pub struct ActionWindow(());
+pub struct ActionWindow(&'static Scope);
 
 pub fn for_window(pid: u32, window: u64) -> Result<ActionWindow> {
-    let mut state = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
-    ensure!(
-        !matches!(*state, Dispatch::Active(..)),
-        "another live dispatch is in progress"
-    );
-    *state = Dispatch::Active(pid, window);
-    Ok(ActionWindow(()))
+    let scope = LIVE.get().context("missing live target")?;
+    ensure!(scope.pid == pid, "live target changed");
+    let mut active = scope.action.lock().unwrap_or_else(|e| e.into_inner());
+    ensure!(active.is_none(), "another live dispatch is in progress");
+    *active = Some(window);
+    Ok(ActionWindow(scope))
 }
 
 impl Drop for ActionWindow {
     fn drop(&mut self) {
         // A cancelled SDK call can still have a worker in the cursor glide.
-        // Never let that worker continue as a standard, unscoped caller.
-        *DISPATCH.lock().unwrap_or_else(|e| e.into_inner()) = Dispatch::Revoked;
+        *self.0.action.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -65,13 +80,15 @@ impl Drop for ActionWindow {
 /// not. Recheck after the cursor glide and before AX delivery. A transient
 /// may belong to a portal or a different process, so follow its parent.
 pub(crate) async fn before_ax_click(pid: u32, window: Option<u64>) -> Result<()> {
-    let expected = match *DISPATCH.lock().unwrap_or_else(|e| e.into_inner()) {
-        Dispatch::Standard => return Ok(()),
-        Dispatch::Revoked => bail!("live dispatch ended"),
-        Dispatch::Active(pid, window) => (pid, window),
+    let Some(scope) = LIVE.get() else {
+        return Ok(());
     };
     let window = window.context("missing live click window")?;
-    ensure!(expected == (pid, window), "live click target changed");
+    let active = *scope.action.lock().unwrap_or_else(|e| e.into_inner());
+    ensure!(
+        scope.pid == pid && active == Some(window),
+        "live click target changed or dispatch ended"
+    );
     let target = Window::try_from(window)?;
     crate::input::action::spawn_blocking_bounded(
         "live click check",

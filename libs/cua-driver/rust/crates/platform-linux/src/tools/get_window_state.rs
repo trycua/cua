@@ -628,6 +628,13 @@ fn build_element_entry(
 }
 
 fn window_overlays(pid: u32, xid: u64) -> WindowOverlays {
+    // Live actors and preview readers use the redirected window itself.
+    // A popup can appear at any point during capture. Compositing it from
+    // the root would mix other windows into the selected window's frame.
+    #[cfg(feature = "experimental-live")]
+    if crate::input::focus_guard::live::window_only() {
+        return WindowOverlays::default();
+    }
     let mut out = WindowOverlays {
         window_rect: crate::x11::window_info(xid).map(|w| (w.x, w.y, w.width, w.height)),
         ..Default::default()

@@ -85,11 +85,11 @@ The display-only worker reads through the SDK without walking the accessibility 
 | Platform | Repaint signal and limits |
 | --- | --- |
 | macOS | A window-scoped ScreenCaptureKit stream requires existing screen recording permission and Driver capture consent. Input has separate permissions. |
-| Windows | Windows Graphics Capture uses a window frame pool on a dedicated thread. Capture indicators remain under OS control for the stream. |
+| Windows | Windows Graphics Capture uses a window frame pool on a dedicated thread. Capture indicators remain under OS control for the stream. A screen-region fallback cannot supply a live view. |
 | X11 | Requires XDamage, XFixes and automatic XComposite redirection. Driver waits for initially obscured areas to repaint before returning any pixels. A background AT-SPI click requires an EWMH stacking list. Driver checks it again after the cursor moves and refuses a click behind a mapped modal transient. On supporting window managers it can request that a newly raised transient move back below the still-active user's window after a background action. A brief raise is possible. |
 | Wayland | Sampled capture subject to the compositor's window identification and capture support. A view can be unavailable. |
 
-On macOS and Windows, if the native subscription cannot supply a first frame, Driver reports `sampled` and continues only if the SDK can still capture the window. PID selection narrows the tool surface. It cannot sandbox effects of the app or protect against OS identifier reuse. Visual equality cannot rule out a race between checking and input.
+On macOS and Windows, if the native subscription cannot supply a first frame, Driver reports `sampled` and continues only if the SDK can still capture the window. On X11 a separate popup does not appear in the parent image. Select a listed dialog by its window ID. PID selection narrows the tool surface. It cannot sandbox effects of the app or protect against OS identifier reuse. Visual equality cannot rule out a race between checking and input.
 
 Delivery defaults to background. The host can choose `--foreground`, which may change focus and move the pointer. Driver never upgrades delivery automatically. Two additional grants are specific to private Linux X11 desktops.
 

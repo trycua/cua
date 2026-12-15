@@ -469,18 +469,37 @@ def count_value(markdown):
     return int(match.group(1)) if match else None
 
 
+PREVIEW = {"uri": "cua://live/preview"}
+
+
+def preview_image(live, window):
+    deadline = time.monotonic() + 10
+    while True:
+        image = live.request("resources/read", PREVIEW)
+        if image.get("error", {}).get("code") != -32002 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    frame, = image["result"]["contents"]
+    meta = frame["_meta"]
+    if not frame["blob"] or not meta["display_only"] or meta["window"] != window:
+        raise RuntimeError("missing or misdirected preview")
+    return frame["blob"]
+
+
 def computer(live, args, *, refusal=None, check_frame=False):
     message = live.request("tools/call", {"name": "computer", "arguments": args})
     reply = Call("computer", args, message)
     if reply.is_error != bool(refusal) or (refusal and refusal not in reply.text):
         raise RuntimeError(f"unexpected reply: {reply.text[:300].replace(chr(10), ' ')}")
+    view = message["result"]["_meta"]["ai.cua/live"]
     if check_frame:
         frame, = (part for part in message["result"]["content"] if part["type"] == "image")
-        subprocess.run(
-            ["/usr/bin/python3", str(HERE / "fixture_gtk3.py"), "--check-frame"],
-            input=base64.b64decode(frame["data"]), check=True, timeout=10,
-        )
-    return message["result"]["_meta"]["ai.cua/live"]
+        for encoded in (frame["data"], preview_image(live, view["window"])):
+            subprocess.run(
+                ["/usr/bin/python3", str(HERE / "fixture_gtk3.py"), "--check-frame"],
+                input=base64.b64decode(encoded), check=True, timeout=10,
+            )
+    return view
 
 
 def live_host_check(smoke):
@@ -491,23 +510,13 @@ def live_host_check(smoke):
         smoke.record(check, "fail", "missing initial count")
         return
     live = smoke.open_session(live_pid=smoke.pid)
-    resource = {"uri": "cua://live/preview"}
 
     try:
         view = computer(live, {"window": smoke.window_id})
         sources = {"Windows Graphics Capture", "sampled"} if WINDOWS else {"XDamage"}
         if view["source"] not in sources or view["window"] != smoke.window_id:
             raise RuntimeError(f"unexpected stream: {view}")
-        deadline = time.monotonic() + 10
-        while True:
-            image = live.request("resources/read", resource)
-            if image.get("error", {}).get("code") != -32002 or time.monotonic() >= deadline:
-                break
-            time.sleep(0.1)
-        frame, = image["result"]["contents"]
-        meta = frame["_meta"]
-        if not frame["blob"] or not meta["display_only"] or meta["window"] != view["window"]:
-            raise RuntimeError("missing or misdirected preview")
+        preview_image(live, view["window"])
         target = f"Count: {before + 1}"
         plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": target}]}
         if computer(live, plan)["completed"] != 2:
@@ -515,7 +524,7 @@ def live_host_check(smoke):
         if computer(live, plan, refusal="stale or missing view")["attempted"] != 0:
             raise RuntimeError("reused view dispatched input")
         computer(live, {"stop": True})
-        if live.request("resources/read", resource).get("error", {}).get("code") != -32002:
+        if live.request("resources/read", PREVIEW).get("error", {}).get("code") != -32002:
             raise RuntimeError("preview survived stop")
         after = count_value(tree(smoke.wait_for_text(target)))
         if after != before + 1:

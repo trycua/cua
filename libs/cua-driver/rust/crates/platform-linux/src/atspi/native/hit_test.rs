@@ -102,7 +102,7 @@ async fn same_named_item_on_chain(
         if !is_row_container_role(&role.trim().to_ascii_lowercase()) {
             continue;
         }
-        let Some(Ok(children)) = call(raw_children(conn.connection(), &node.oref)).await else {
+        let Some(children) = hit_children(conn.connection(), &node.oref).await else {
             continue;
         };
         for child in children.iter().take(REDIRECT_CHILDREN_CAP) {

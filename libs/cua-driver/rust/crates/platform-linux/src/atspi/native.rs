@@ -956,6 +956,21 @@ async fn raw_children(
         .collect())
 }
 
+/// Hit tests descend into arbitrary containers, including a spreadsheet
+/// reached through a stale tab's bounds. The peer does all the work of
+/// GetChildren even if we time out or take only a prefix of its reply.
+/// Skip the optional sibling search unless its size is known and bounded.
+async fn hit_children(
+    conn: &atspi::zbus::Connection,
+    parent: &RawObjectRef,
+) -> Option<Vec<RawObjectRef>> {
+    let count = call(raw_child_count(conn, parent)).await?.ok()?;
+    if !(1..=CHILD_ENUMERATION_CAP as i32).contains(&count) {
+        return None;
+    }
+    call(raw_children(conn, parent)).await?.ok()
+}
+
 /// Resolve the process id behind an application accessible's D-Bus name.
 async fn pid_of(
     dbus: &atspi::zbus::fdo::DBusProxy<'_>,
@@ -5344,6 +5359,48 @@ mod input_dispatch_tests {
             (service, client)
         });
         Some((bus, service, client))
+    }
+
+    struct Container(i32, Arc<Mutex<Vec<String>>>);
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Container {
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            self.0
+        }
+
+        fn get_children(&self) -> Vec<(String, zbus::zvariant::OwnedObjectPath)> {
+            self.1.lock().unwrap().push(self.0.to_string());
+            vec![(SERVICE.into(), PATH.try_into().unwrap())]
+        }
+    }
+
+    #[test]
+    fn point_lookups_never_request_every_cell_of_a_sheet() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let Some((_bus, service, client)) = fake_accessible(log.clone()) else {
+            return;
+        };
+        runtime().block_on(async {
+            for (i, count) in [1, 0, -1, super::CHILD_ENUMERATION_CAP as i32 + 1, i32::MAX]
+                .into_iter()
+                .enumerate()
+            {
+                let parent = super::RawObjectRef {
+                    name: SERVICE.into(),
+                    path: format!("{PATH}/table{i}"),
+                };
+                service
+                    .object_server()
+                    .at(parent.path.as_str(), Container(count, log.clone()))
+                    .await
+                    .unwrap();
+                let children = super::hit_children(&client, &parent).await;
+                assert_eq!(children.map(|v| v.len()), (count == 1).then_some(1));
+            }
+        });
+        assert_eq!(*log.lock().unwrap(), ["1"]);
     }
 
     fn landed(error: &anyhow::Error) -> bool {

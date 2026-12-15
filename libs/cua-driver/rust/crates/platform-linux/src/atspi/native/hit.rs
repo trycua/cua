@@ -101,13 +101,10 @@ async fn child_under(
     parent_role: &str,
 ) -> Option<RawObjectRef> {
     const MAX_CHILDREN: usize = 64;
-    let children = call(parent.get_children()).await?.ok()?;
+    let children = super::hit_children(conn.connection(), &raw_of(parent)).await?;
     let mut best: Option<(i64, RawObjectRef)> = None;
     let mut selected = None;
-    for child in children.iter().take(MAX_CHILDREN) {
-        let Some(raw) = RawObjectRef::from_atspi(child) else {
-            continue;
-        };
+    for raw in children.into_iter().take(MAX_CHILDREN) {
         let Ok(acc) = accessible_for(conn, &raw).await else {
             continue;
         };

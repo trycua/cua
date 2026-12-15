@@ -35,11 +35,15 @@ Use a disposable desktop. Choose a test app you have permission to observe and c
 | --- | --- |
 | Activate a row, named control or screenshot position | `{"click":4}`, `{"double_click":"Report"}`, `{"right_click":[120,45]}` |
 | Replace a field or select a combo option | `{"set":["Quantity","2"]}` |
-| Insert text | `{"type":[3,"Ada"]}` |
+| Insert text into a target | `{"type":[3,"Ada"]}` |
+| Type at an already verified insertion point | `{"insert":"Ada"}` |
+| Send an application shortcut | `{"shortcut":"find"}`, `select_all`, `undo`, `save` |
 | Navigate | `{"key":"tab"}`, `{"key":"enter"}`, `{"key":"down"}` (one key, see the tool schema for the allowlist) |
 | Hover or drag in the window | `{"hover":[240,35]}`, `{"drag":[20,50,20,80]}` |
 | Scroll at a point | `{"scroll":[150,80,"down",3]}` (up/down/left/right, 1–50 steps) |
 | Require tree text before continuing | `{"expect":"Ready"}` (up to 1.5 seconds) |
+
+For keyboard-driven workflows, `{"shortcut":"select_all"}` followed by `{"insert":"Replacement"}` keeps the current selection until typing begins. Verify the intended field already has focus. Shortcuts send Command on macOS or Control on Windows and Linux with F, A, Z or S. Apps may customize these keys. Check the resulting view, especially after a save. A dialog interrupts the program.
 
 Use full control names where available. A row index is an unquoted JSON integer. Use `{"click":0}` for row `[0]` and `{"click":{"name":"0"}}` to find a button labeled “0”. Driver rejects ambiguous strings such as `"0"` before dispatching any step. A named action or check uses a separate lookup session so it cannot replace the numbered controls in the actor’s view. A row always refers to its original snapshot, even if the list has since reordered. A rejected program consumes its view and can return a fresh one in the same reply.
 

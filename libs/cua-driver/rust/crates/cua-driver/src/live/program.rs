@@ -8,7 +8,7 @@ use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-// Navigation and activation only. No chords or arbitrary extra arguments.
+// Keep the model out of raw modifiers and desktop-wide hotkeys.
 const KEYS: &[&str] = &[
     "enter",
     "tab",
@@ -25,6 +25,20 @@ const KEYS: &[&str] = &[
     "left",
     "right",
 ];
+
+// These are app conventions. Use the native tool's verified window route
+// and report its receipt. A successful key dispatch does not prove a save.
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("find", "f"),
+    ("select_all", "a"),
+    ("save", "s"),
+    ("undo", "z"),
+];
+const PRIMARY: &str = if cfg!(target_os = "macos") {
+    "cmd"
+} else {
+    "ctrl"
+};
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -53,6 +67,8 @@ pub enum Action {
     DoubleClick(Control),
     RightClick(Control),
     Key(String),
+    Shortcut(String),
+    Insert(String),
     Scroll((u32, u32, String, u32)),
     Set((Control, String)),
     Type((Control, String)),
@@ -96,6 +112,8 @@ impl Action {
             Self::DoubleClick(_) => "double_click",
             Self::RightClick(_) => "right_click",
             Self::Key(_) => "key",
+            Self::Shortcut(_) => "shortcut",
+            Self::Insert(_) => "insert",
             Self::Scroll(_) => "scroll",
             Self::Set(_) => "set",
             Self::Type(_) => "type",
@@ -183,6 +201,17 @@ impl View {
                 Action::Click(c) => json!({"click":self.target(c)?}),
                 Action::DoubleClick(c) => json!({"double_click":self.target(c)?}),
                 Action::RightClick(c) => json!({"right_click":self.target(c)?}),
+                Action::Shortcut(name) => {
+                    let (_, key) = SHORTCUTS
+                        .iter()
+                        .find(|(action, _)| *action == name)
+                        .ok_or_else(|| anyhow::anyhow!("unsupported shortcut"))?;
+                    json!({"press_key":{"key":key,"modifiers":[PRIMARY]}})
+                }
+                Action::Insert(text) => {
+                    ensure!(!text.is_empty(), "empty insertion");
+                    json!({"type_text":{"text":text}})
+                }
                 Action::Key(key) => {
                     ensure!(KEYS.contains(&key.as_str()), "unsupported key");
                     json!({"press_key":{"key":key}})
@@ -221,6 +250,7 @@ impl View {
 }
 
 pub fn inventory(delivery: &str) -> Value {
+    let shortcuts: Vec<_> = SHORTCUTS.iter().map(|(name, _)| *name).collect();
     json!({"tools":[{
         "name":"computer",
         "description":format!("Live control of the host-selected app. {delivery} {}", concat!(
@@ -229,7 +259,7 @@ pub fn inventory(delivery: &str) -> Value {
             "Prefer full control names. For row [3] use the integer 3 without quotes. For a numeric label use {\"name\":\"3\"}. ",
             "Use [x,y] in the current image for visual targets. ",
             "Example: {\"view\":1,\"actions\":[{\"set\":[\"Name\",\"Ada\"]},{\"click\":\"Save\"},{\"expect\":\"Saved\"}]}. ",
-            "set replaces a field or selects a combo box option by exact text. type inserts. ",
+            "set replaces a field or selects a combo box option. type targets a field. insert types at the current focus. ",
             "hover:[x,y] reveals controls. drag:[x1,y1,x2,y2] moves an item. ",
             "Use one drag per turn when items move. Use wait_for:window to catch a delayed dialog in the same reply. ",
             "A failed check or window change stops remaining actions. Check what ran. Never blindly replay. ",
@@ -244,6 +274,8 @@ pub fn inventory(delivery: &str) -> Value {
                     "double_click":{"description":"row number, name, or [x,y]"},
                     "right_click":{"description":"row number, name, or [x,y]"},
                     "key":{"type":"string","enum":KEYS,"description":"One navigation key in the current window"},
+                    "shortcut":{"type":"string","enum":shortcuts,"description":"Application shortcut. Check the resulting view."},
+                    "insert":{"type":"string","minLength":1,"description":"Text at the current insertion point. Verify focus first."},
                     "scroll":{"type":"array","minItems":4,"maxItems":4,"description":"[x, y, direction, amount]. up/down/left/right, 1-50 steps."},
                     "set":{"type":"array","minItems":2,"maxItems":2,"description":"[field name or integer row, replacement text or exact combo option]"},
                     "type":{"type":"array","minItems":2,"maxItems":2,"description":"[target, text]. Use a field name, integer row or point."},
@@ -302,6 +334,14 @@ mod tests {
             (
                 json!({"view":7,"actions":[{"key":"alt+tab"}]}),
                 "unsupported key",
+            ),
+            (
+                json!({"view":7,"actions":[{"click":"Edit"},{"shortcut":"alt+tab"}]}),
+                "unsupported shortcut",
+            ),
+            (
+                json!({"view":7,"actions":[{"insert":""}]}),
+                "empty insertion",
             ),
             (
                 json!({"view":7,"actions":[{"scroll":[50,30,"down",51]}]}),
@@ -364,6 +404,31 @@ mod tests {
                 json!({"click":{"name":"0"}}),
                 json!({"click":{"name":"Save"}}),
                 json!({"expect":{"text":"Saved","timeout_ms":1500}}),
+            ]
+        );
+    }
+
+    #[test]
+    fn application_shortcuts_and_insertion_compile_without_clicking_again() {
+        let t: Turn = serde_json::from_value(json!({
+            "view":7, "actions":[{"shortcut":"find"},{"insert":"Ada"},{"key":"enter"},
+                {"shortcut":"select_all"},{"shortcut":"undo"},{"shortcut":"save"}]
+        }))
+        .unwrap();
+        let primary = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        assert_eq!(
+            view().compile(&t).unwrap(),
+            vec![
+                json!({"press_key":{"key":"f","modifiers":[primary]}}),
+                json!({"type_text":{"text":"Ada"}}),
+                json!({"press_key":{"key":"enter"}}),
+                json!({"press_key":{"key":"a","modifiers":[primary]}}),
+                json!({"press_key":{"key":"z","modifiers":[primary]}}),
+                json!({"press_key":{"key":"s","modifiers":[primary]}}),
             ]
         );
     }

@@ -80,6 +80,12 @@ check or detected window change stops the remaining program. The next reply
 can already contain the dialog, but the dialog never inherits the click
 intended for its parent.
 
+For keyboard workflows, the actor can type at an already verified insertion
+point or address a specific field. Alongside navigation keys, the prototype
+accepts four common application shortcuts for finding text, selecting all,
+saving and undoing. Driver supplies their platform modifiers. An app can
+rebind these keys. The actor must confirm their effects.
+
 **The client can account for effects.** The result includes ordered step
 receipts and a monotonic timeline. A capture begun before the call has a
 negative offset. The first detected window change bounds when Driver noticed

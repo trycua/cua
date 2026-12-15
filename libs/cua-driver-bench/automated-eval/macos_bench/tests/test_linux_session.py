@@ -81,10 +81,11 @@ elif "health_report" in a:
 class LinuxLauncherTest(unittest.TestCase):
     script = HERE.parent / "launch" / "linux_session.sh"
 
-    def launch(self, evidence: Path, *command: str) -> subprocess.CompletedProcess:
+    def launch(self, evidence: Path, *command: str, no_cursor: bool = False) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if k != "CDB_BENCH_PID_LOG"}
+        options = ["--no-cursor"] if no_cursor else []
         return subprocess.run(
-            ["bash", str(self.script), "--evidence", str(evidence), "--", *command],
+            ["bash", str(self.script), *options, "--evidence", str(evidence), "--", *command],
             capture_output=True,
             text=True,
             timeout=120,
@@ -113,6 +114,21 @@ class LinuxLauncherTest(unittest.TestCase):
                     os.kill(entry["pid"], 0)
             self.assertEqual(LinuxSessionSupervisorTest._session_pids(ev), [])
             self.assertEqual((ev / "exit").read_text().strip(), "command=0 evidence=0")
+            self.assertNotIn("-nocursor", (ev / "launch.log").read_text())
+
+    @unittest.skipUnless(shutil.which("xdotool"), "xdotool required")
+    def test_without_cursor_drawing_pointer_motion_is_still_observable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ev = Path(tmp) / "ev"
+            done = self.launch(
+                ev, "bash", "-ec",
+                "xdotool mousemove --sync 321 234; xdotool getmouselocation --shell",
+                no_cursor=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+            log = (ev / "launch.log").read_text()
+            self.assertIn("Xvfb -nocursor", log)
+            self.assertIn("X=321\nY=234", log)
 
     def test_status_passes_through(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

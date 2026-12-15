@@ -204,6 +204,33 @@ cua-driver serve \
   --approve-capability-manifest
 ```
 
+Choose the least powerful mode that fits whether a person is present:
+
+1. **Isolated profile, standard mode** — when the task does not need the
+   person's signed-in browser state. Use the isolated browser above.
+2. **Existing profile, standard mode** — when someone trusted can approve the
+   launch (the `--grant existing-profile` launch below, or an embedding
+   host's authorization callback).
+3. **Existing profile, bounded mode** — for unattended work. The trusted
+   launcher — the person starting the daemon — approves the manifest above
+   with `--approve-capability-manifest`, and the session then binds the exact
+   window with `browser_prepare` below. An agent cannot approve its own
+   manifest, widen it, or reconfigure a running daemon.
+4. **Unrestricted mode** — the escape hatch at the end of this section, only
+   after explicit risk acceptance on a disposable or externally isolated
+   machine.
+
+A manifest is deny by default: undeclared tools and resources are denied, and
+`ask` does not open a runtime prompt for unattended work (v1/v2 `ask` entries
+are denied). `expires_after` and `idle_timeout` are required in bounded mode;
+when either elapses, the bounded authorization ends, and resuming unattended
+work needs a new trusted launch with an approved manifest. Because the
+manifest above names `origins`, it may only allow the typed `browser_*` tools:
+generic desktop and page tools see whatever tab is open and bypass the typed
+browser-origin adapter, so the runtime refuses to start with both. See
+[Set permissions](/cua-driver/guides/permissions) for the full mode and
+manifest semantics.
+
 For a standalone standard-mode launch instead, use
 `cua-driver mcp --grant existing-profile` or
 `cua-driver serve --grant existing-profile`. On macOS with the
@@ -255,6 +282,24 @@ Disk Access or a per-app grant, so attachment through the daemon refuses with
 `browser_route_unavailable` until CuaDriver.app has that access. Grant it Full
 Disk Access in System Settings, then restart the daemon. A runtime started with
 `cua-driver mcp --direct` reads the folder with its host app's access instead.
+
+### Escape hatch: unrestricted mode
+
+Unrestricted mode is an escape hatch for disposable or externally isolated
+machines whose operator has explicitly accepted the risk — never a shortcut
+to avoid repeated approval prompts on a person's real profile or machine:
+
+```bash test="cli-shape" id="cua-driver-serve-unrestricted-browser"
+cua-driver serve --dangerously-bypass-approvals
+```
+
+Unrestricted mode bypasses Cua's approval checks and offers no protection
+against prompt injection: page content can steer the agent, and with an
+existing profile attached that means steering a signed-in session, pages,
+cookies, and storage included. It also lets input reach OS security prompts
+that standard and bounded mode refuse. For unattended autonomous browser
+work, prefer the bounded manifest above; see
+[Set permissions](/cua-driver/guides/permissions) for how the modes compare.
 
 ## Refusals
 

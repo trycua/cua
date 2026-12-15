@@ -54,6 +54,14 @@ pub(crate) const DEFAULT_EXPECT_TIMEOUT_MS: u64 = 2_000;
 /// Longest wait any single check may ask for.
 pub(crate) const MAX_CHECK_TIMEOUT_MS: u64 = 10_000;
 use crate::expectation::STATE_POLL_INTERVAL as POLL_INTERVAL;
+/// Pauses after the first misses of a wait, before it settles on
+/// [`POLL_INTERVAL`]. A control that appears just after the first read is
+/// then seen within tens of milliseconds instead of a full interval later.
+const EARLY_RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_millis(15),
+    Duration::from_millis(30),
+    Duration::from_millis(60),
+];
 const CANDIDATES_SHOWN: usize = 5;
 /// Most windows of one app a lookup reads per poll.
 const MAX_WINDOWS_SEARCHED: usize = 4;
@@ -750,21 +758,28 @@ impl<'a> Locator<'a> {
     ) -> Result<Found, Miss> {
         let started = Instant::now();
         let deadline = (started + timeout).min(self.deadline);
+        let mut misses = 0;
         loop {
+            let read_started = Instant::now();
             let attempt = self.find_once(window, element).await;
             match attempt {
                 Ok(found) => return Ok(found),
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
-                Err(miss) => {
-                    if Instant::now() + POLL_INTERVAL > deadline {
+                Err(mut miss) => {
+                    let now = Instant::now();
+                    let Some(pause) = next_pause(
+                        misses,
+                        now - read_started,
+                        deadline.saturating_duration_since(now),
+                    ) else {
                         let waited = started.elapsed().as_millis();
-                        let mut miss = miss;
                         if waited > 0 {
                             miss.message = format!("{} (waited {waited} ms)", miss.message);
                         }
                         return Err(miss);
-                    }
-                    tokio::time::sleep(POLL_INTERVAL).await;
+                    };
+                    misses += 1;
+                    tokio::time::sleep(pause).await;
                 }
             }
         }
@@ -878,26 +893,53 @@ impl<'a> Locator<'a> {
         };
         let started = Instant::now();
         let deadline = (started + check.timeout).min(self.deadline);
+        let mut misses = 0;
         loop {
+            let read_started = Instant::now();
             let outcome = self.check_once(check, &window_spec, started).await;
             match outcome {
                 Ok(checked) => return Ok(checked),
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
-                Err(miss) => {
-                    if Instant::now() + POLL_INTERVAL > deadline {
-                        let mut miss = miss;
+                Err(mut miss) => {
+                    let now = Instant::now();
+                    let Some(pause) = next_pause(
+                        misses,
+                        now - read_started,
+                        deadline.saturating_duration_since(now),
+                    ) else {
                         miss.message = format!(
                             "{} (checked for {} ms)",
                             miss.message,
                             started.elapsed().as_millis()
                         );
                         return Err(miss);
-                    }
-                    tokio::time::sleep(POLL_INTERVAL).await;
+                    };
+                    misses += 1;
+                    tokio::time::sleep(pause).await;
                 }
             }
         }
     }
+}
+
+/// How long a wait pauses after its `misses`-th miss before reading again,
+/// or `None` when the next read could not finish before the deadline.
+///
+/// The first pauses come from [`EARLY_RETRY_PAUSES`], later ones are
+/// [`POLL_INTERVAL`]. A pause is never shorter than the last read took (up to
+/// [`POLL_INTERVAL`]), so a large tree is read no more often than at the
+/// fixed cadence. The pause shrinks to fit the time left, so a short timeout
+/// still reads again when one more read of that cost fits.
+fn next_pause(misses: usize, last_read: Duration, remaining: Duration) -> Option<Duration> {
+    let budget = remaining
+        .checked_sub(last_read)
+        .filter(|left| !left.is_zero())?;
+    let pause = EARLY_RETRY_PAUSES
+        .get(misses)
+        .map_or(POLL_INTERVAL, |early| {
+            (*early).max(last_read).min(POLL_INTERVAL)
+        });
+    Some(pause.min(budget))
 }
 
 /// Elements of a read that match `spec`. Exact name matches win over
@@ -1574,6 +1616,37 @@ fn role_matches(wanted: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn early_misses_retry_quickly_then_settle_on_the_poll_interval() {
+        let long = Duration::from_secs(3);
+        let pauses: Vec<_> = (0..5)
+            .map(|misses| next_pause(misses, MS, long).unwrap())
+            .collect();
+        assert_eq!(
+            pauses,
+            [15 * MS, 30 * MS, 60 * MS, POLL_INTERVAL, POLL_INTERVAL]
+        );
+    }
+
+    #[test]
+    fn a_slow_read_keeps_the_fixed_cadence() {
+        let long = Duration::from_secs(3);
+        assert_eq!(next_pause(0, 40 * MS, long), Some(40 * MS));
+        assert_eq!(next_pause(0, 400 * MS, long), Some(POLL_INTERVAL));
+        assert_eq!(next_pause(5, 400 * MS, long), Some(POLL_INTERVAL));
+    }
+
+    #[test]
+    fn a_short_timeout_reads_again_only_when_another_read_fits() {
+        assert_eq!(next_pause(0, 2 * MS, 50 * MS), Some(15 * MS));
+        assert_eq!(next_pause(3, 2 * MS, 50 * MS), Some(48 * MS));
+        assert_eq!(next_pause(0, 20 * MS, 20 * MS), None);
+        assert_eq!(next_pause(0, 30 * MS, 20 * MS), None);
+        assert_eq!(next_pause(0, Duration::ZERO, Duration::ZERO), None);
+    }
 
     fn read(elements: Vec<Value>, markdown: &str) -> Read {
         Read {

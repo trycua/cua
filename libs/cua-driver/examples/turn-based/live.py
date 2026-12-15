@@ -73,7 +73,12 @@ class Window:
                     self.history.append(Frame(sequence, started, image.mimeType, image.data))
                     self.changed.set()
                 # One outstanding read at most. Never replay missed ticks.
-                await asyncio.sleep(max(0, 0.1 - (time.monotonic() - started)))
+                try:
+                    await asyncio.wait_for(
+                        self.stopped.wait(), max(0, 0.1 - (time.monotonic() - started))
+                    )
+                except TimeoutError:
+                    pass
         except Exception as exc:
             self.error = exc
             self.stop()
@@ -144,5 +149,6 @@ async def observe(observer, actor, pid, window_id):
         yield window
     finally:
         window.stop()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        # Drain a pending read before closing the MCP connection. Cancelling
+        # it mid-response can race the transport's stdout reader.
+        await asyncio.wait_for(task, timeout=5)

@@ -27,7 +27,8 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
             data = next(images, None)
             if data is None:
                 done.set()
-                await asyncio.Future()
+                await asyncio.sleep(0.02)
+                data = "discard on shutdown"
             return SimpleNamespace(
                 isError=False,
                 structuredContent={"display_only": True},

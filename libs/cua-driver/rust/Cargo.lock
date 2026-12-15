@@ -1232,6 +1232,7 @@ dependencies = [
  "cua-telemetry",
  "cursor-overlay",
  "des",
+ "dispatch2",
  "embed-resource",
  "flate2",
  "fs2",

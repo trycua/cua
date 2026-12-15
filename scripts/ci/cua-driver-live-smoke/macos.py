@@ -52,6 +52,8 @@ class Client:
 @contextlib.contextmanager
 def launch(app, pid, work):
     requests, replies = work / "requests", work / "replies"
+    stderr = work / "driver.log"
+    stderr.touch(mode=0o600)
     os.mkfifo(requests, 0o600)
     os.mkfifo(replies, 0o600)
     # Open both ends before asking LaunchServices to open the app. This
@@ -62,7 +64,7 @@ def launch(app, pid, work):
     ):
         launcher = subprocess.Popen([
             "/usr/bin/open", "-n", "-g", "-W", "--stdin", requests, "--stdout", replies,
-            "--stderr", work / "driver.log", app, "--args", "live", "--pid", str(pid),
+            "--stderr", stderr, app, "--args", "live", "--pid", str(pid),
         ])
         try:
             yield Client(writer, reader)
@@ -74,6 +76,10 @@ def launch(app, pid, work):
                 launcher.kill()
                 launcher.wait()
                 raise
+            finally:
+                for line in stderr.read_text(errors="replace").splitlines():
+                    if line.startswith("cua-driver live: ScreenCaptureKit "):
+                        print(line[:300], file=sys.stderr)
 
 
 def preview(client, view, after=0):
@@ -144,8 +150,6 @@ def run(app, fixture, work):
             view = computer(client, {"window": window})
             if view["window"] != window:
                 raise RuntimeError("wrong AppKit window")
-            if view["source"] != "ScreenCaptureKit":
-                raise RuntimeError(f"native stream unavailable: {view['source']}")
             initial = preview(client, view)
             result = computer(client, {
                 "view": view["view"],
@@ -156,7 +160,9 @@ def run(app, fixture, work):
             final = json.loads(state.read_text())
             if result["completed"] != 2 or final["pid"] != proc.pid or final["counter"] != 1:
                 raise RuntimeError("missing receipt or incorrect independent counter")
-            print(f"ScreenCaptureKit previews {initial} -> {next_frame}, AppKit counter 0 -> 1")
+            print(f"{view['source']} previews {initial} -> {next_frame}, AppKit counter 0 -> 1")
+            if view["source"] != "ScreenCaptureKit" or result["source"] != "ScreenCaptureKit":
+                raise RuntimeError("native ScreenCaptureKit stream unavailable")
     finally:
         if proc.poll() is None:
             proc.terminate()

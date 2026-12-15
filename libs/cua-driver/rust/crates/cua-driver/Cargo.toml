@@ -74,6 +74,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 platform-macos = { path = "../platform-macos" }
+dispatch2 = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 platform-windows = { path = "../platform-windows" }
@@ -90,6 +91,7 @@ platform-linux = { path = "../platform-linux" }
 default = []
 # Local evaluation of the live host while RFC #9645 is in review.
 experimental-live = [
+    "dep:dispatch2",
     "platform-linux/experimental-live",
     "platform-macos/experimental-live",
     "platform-windows/experimental-live",

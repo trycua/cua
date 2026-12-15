@@ -4,7 +4,7 @@
 //! Blocking native stream ownership. Never move a capture object between
 //! threads or let a stuck native completion block a model turn indefinitely.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
@@ -42,9 +42,16 @@ impl WindowWatch {
         std::thread::Builder::new()
             .name("cua-live-window".into())
             .spawn(move || {
-                let Ok(_owner) = OWNER.try_lock() else { return };
-                let Ok(mut surface) = platform::subscribe(pid, window, paint, stop, &ready) else {
+                let Ok(_owner) = OWNER.try_lock() else {
+                    eprintln!("cua-driver live: {NAME} worker is still busy");
                     return;
+                };
+                let mut surface = match platform::subscribe(pid, window, paint, stop, &ready) {
+                    Ok(surface) => surface,
+                    Err(error) => {
+                        eprintln!("cua-driver live: {NAME} subscription failed: {error}");
+                        return;
+                    }
                 };
                 if ready.send(()).is_ok() {
                     while let Err(mpsc::RecvTimeoutError::Timeout) =
@@ -60,12 +67,14 @@ impl WindowWatch {
             })?;
         // A successful start is insufficient on some virtual displays. Do
         // not advertise a native feed until at least one frame has arrived.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            start.await?;
-            worker.frames.changed().await?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
+        tokio::time::timeout(Duration::from_secs(3), start)
+            .await
+            .context("start timed out")?
+            .context("worker exited during startup")?;
+        tokio::time::timeout(Duration::from_secs(2), worker.frames.changed())
+            .await
+            .context("no complete frame arrived")?
+            .context("stream ended before the first frame")?;
         Ok(worker)
     }
 

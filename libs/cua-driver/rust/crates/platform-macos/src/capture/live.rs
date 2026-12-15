@@ -53,9 +53,12 @@ fn start(
     ready: &oneshot::Sender<()>,
 ) -> Result<SCStream> {
     ensure!(
-        crate::permissions::status::screen_recording_granted()
-            && crate::capture_consent::direct_capture_consented(),
-        "window stream requires existing capture consent"
+        crate::permissions::status::screen_recording_granted(),
+        "window stream needs Screen Recording permission"
+    );
+    ensure!(
+        crate::capture_consent::direct_capture_consented(),
+        "window stream needs direct capture consent"
     );
     let identity = current_window_capture_identity(window)?;
     ensure!(identity.pid == i32::try_from(pid)?, "window owner changed");

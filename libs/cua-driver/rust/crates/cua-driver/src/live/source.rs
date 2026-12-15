@@ -51,8 +51,12 @@ impl Source {
             any(target_os = "macos", target_os = "windows"),
             feature = "experimental-live"
         ))]
-        if let Ok(feed) = stream::WindowWatch::open(pid, window).await {
-            return Self::Surface(feed);
+        match stream::WindowWatch::open(pid, window).await {
+            Ok(feed) => return Self::Surface(feed),
+            Err(error) => eprintln!(
+                "cua-driver live: {} unavailable ({error}), sampling instead",
+                stream::NAME
+            ),
         }
         let _ = (pid, window);
         self

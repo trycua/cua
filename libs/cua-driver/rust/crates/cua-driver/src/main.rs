@@ -798,10 +798,20 @@ fn dispatch() -> i32 {
             desktop_hover,
             private_xvfb,
         } => {
-            if let Err(error) = live::run(pid, foreground, desktop_hover, private_xvfb) {
-                eprintln!("cua-driver live: {error}");
-                return 1;
-            }
+            let run = move || match live::run(pid, foreground, desktop_hover, private_xvfb) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("cua-driver live: {error}");
+                    1
+                }
+            };
+            // A headless stdio host has no AppKit overlay to service the
+            // main dispatch queue. Keep it available to ScreenCaptureKit
+            // and the window observer while the worker owns the session.
+            #[cfg(all(target_os = "macos", feature = "experimental-live"))]
+            return Platform::run_long_lived(run, || dispatch2::dispatch_main());
+            #[cfg(not(all(target_os = "macos", feature = "experimental-live")))]
+            return run();
         }
         cli::Command::Mcp {
             socket,

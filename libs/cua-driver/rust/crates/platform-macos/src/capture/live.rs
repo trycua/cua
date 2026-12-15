@@ -9,8 +9,8 @@ use super::{build_window_capture_plan, current_window_capture_identity, lock_win
 use anyhow::{ensure, Context, Result};
 use screencapturekit::cm::SCFrameStatus;
 use screencapturekit::prelude::{
-    CMSampleBuffer, CMSampleBufferExt, CMSampleBufferSCExt, CMTime, ErrorHandler, SCStream,
-    SCStreamConfiguration, SCStreamOutputType,
+    CMSampleBuffer, CMSampleBufferExt, CMTime, ErrorHandler, SCStream, SCStreamConfiguration,
+    SCStreamOutputType,
 };
 use std::sync::{mpsc, Once};
 use std::time::{Duration, Instant};
@@ -95,7 +95,7 @@ fn start(
             move |sample: CMSampleBuffer, _: SCStreamOutputType| {
                 // A static window can send a single Started image followed
                 // by Idle markers. A status alone is never proof of pixels.
-                let status = sample.frame_status();
+                let status = super::frame_status(&sample);
                 let content = status.is_some_and(SCFrameStatus::has_content)
                     && sample.is_data_ready()
                     && sample.image_buffer().is_some();

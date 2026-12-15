@@ -53,6 +53,8 @@
 //! included, goes through ScreenCaptureKit with nothing excluded, the same
 //! image `screencapture -x` takes.
 
+mod frame_status;
+pub(crate) use frame_status::frame_status;
 #[cfg(feature = "experimental-live")]
 pub mod live;
 

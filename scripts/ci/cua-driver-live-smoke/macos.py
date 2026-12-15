@@ -6,6 +6,7 @@ Only the fixture's state file is used to verify the effect. No image is saved.
 """
 
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -82,7 +83,7 @@ def launch(app, pid, work):
                         print(line[:300], file=sys.stderr)
 
 
-def preview(client, view, after=(0, 0)):
+def preview(client, view, after=(0, 0, None)):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         message = client.request("resources/read", {"uri": "cua://live/preview"})
@@ -92,8 +93,10 @@ def preview(client, view, after=(0, 0)):
             if not frame["blob"] or not meta["display_only"] or meta["window"] != view["window"]:
                 raise RuntimeError("invalid preview")
             sequence, repaints = meta["sequence"], meta["repaints"]
-            if sequence > after[0] and (view["source"] == "sampled" or repaints > after[1]):
-                return sequence, repaints
+            if sequence > after[0] and repaints > after[1]:
+                digest = hashlib.sha256(frame["blob"].encode()).digest()
+                if digest != after[2]:
+                    return sequence, repaints, digest
         elif message["error"]["code"] != -32002:
             raise RuntimeError("preview read failed")
         time.sleep(0.1)
@@ -151,9 +154,22 @@ def run(app, fixture, work):
             view = computer(client, {"window": window})
             if view["window"] != window:
                 raise RuntimeError("wrong AppKit window")
-            initial = preview(client, view)
+            if view["source"] != "ScreenCaptureKit":
+                raise RuntimeError("native ScreenCaptureKit stream unavailable")
+            preview(client, view)
+            # Leave the client idle across a permission heartbeat, as it
+            # would be while a turn-based model reads the first image.
+            time.sleep(1.2)
+            ready = computer(client, {"window": window})
+            history = ready["timeline"]["history"]
+            print(f"Second view after idle, window change at {ready['timeline']['window_change_ms']} ms",
+                  flush=True)
+            if (ready["source"] != view["source"] or ready["view"] != view["view"] + 1
+                    or ready["window"] != window or history["window"] != window or history["ended"]):
+                raise RuntimeError("stream failed to survive between turns")
+            initial = preview(client, ready)
             result = computer(client, {
-                "view": view["view"],
+                "view": ready["view"],
                 "actions": [{"click": "Increment"}, {"expect": "counter=1"}],
             })
             next_frame = preview(client, result, initial)
@@ -163,7 +179,7 @@ def run(app, fixture, work):
                 raise RuntimeError("missing receipt or incorrect independent counter")
             print(f"{view['source']} previews {initial[0]} -> {next_frame[0]}, "
                   f"native repaints {initial[1]} -> {next_frame[1]}, AppKit counter 0 -> 1")
-            if view["source"] != "ScreenCaptureKit" or result["source"] != "ScreenCaptureKit":
+            if result["source"] != "ScreenCaptureKit" or result["window"] != window:
                 raise RuntimeError("native ScreenCaptureKit stream unavailable")
     finally:
         if proc.poll() is None:

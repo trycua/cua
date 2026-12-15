@@ -94,7 +94,7 @@ async fn expired(mut lease: watch::Receiver<Instant>) {
 }
 
 impl Camera {
-    pub async fn start(
+    pub fn start(
         driver: Driver,
         pid: u32,
         window: u64,
@@ -102,7 +102,6 @@ impl Camera {
         source: Source,
         publisher: preview::Publisher,
     ) -> Self {
-        let source = source.activate(pid, window).await;
         let backend = source.name();
         let period = if matches!(&source, Source::Sampled) {
             FALLBACK

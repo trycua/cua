@@ -243,8 +243,22 @@ impl Live {
                 // A bad program consumes the view but doesn't end observation.
                 // Never honor a window selector smuggled into an action turn.
                 Err(err) => log.fail(format!("{err}. No actions sent.")),
-                Ok(_) if now != self.windows || self.camera.as_ref().is_none_or(Camera::ended) => {
-                    log.fail("View expired or windows changed. No actions sent.");
+                Ok(_) if now != self.windows => {
+                    let opened = now
+                        .keys()
+                        .filter(|id| !self.windows.contains_key(id))
+                        .count();
+                    let closed = self
+                        .windows
+                        .keys()
+                        .filter(|id| !now.contains_key(id))
+                        .count();
+                    log.fail(format!(
+                        "Windows changed before input ({opened} opened, {closed} closed)."
+                    ));
+                }
+                Ok(_) if self.camera.as_ref().is_none_or(Camera::ended) => {
+                    log.fail("View expired before input.");
                 }
                 Ok(steps) => {
                     self.run_plan(&view, &turn.actions, steps, log).await?;
@@ -281,13 +295,30 @@ impl Live {
         // AX and capture can straddle a dialog appearing. Reconcile once
         // before issuing a new view, never replay the preceding actions.
         let mut observation = None;
+        let mut source = None;
         for _ in 0..2 {
             let Some(id) = next else { break };
-            let source = if self.camera.is_none() {
-                Some(Source::prepare(self.pid, id, !self.foreground && !self.desktop_hover).await?)
-            } else {
-                None
-            };
+            if self.camera.is_none() && source.is_none() {
+                let prepared = Source::prepare(
+                    &self.driver,
+                    self.pid,
+                    id,
+                    !self.foreground && !self.desktop_hover,
+                )
+                .await?;
+                if prepared.started_stream() {
+                    // Stream startup can be much slower than a snapshot.
+                    // Re-establish the observation baseline while the stream
+                    // is active. Input still requires a later, separate call.
+                    let active = self.windows(log).await?;
+                    next = select(&self.windows, &active, Some(id));
+                    self.windows = active;
+                    if next != Some(id) {
+                        continue;
+                    }
+                }
+                source = Some(prepared);
+            }
             let result = call(
                 &self.driver,
                 "get_window_state",
@@ -309,7 +340,10 @@ impl Live {
             }
             next = select(&self.windows, &after, Some(id));
             self.windows = after;
-            self.stop_camera().await;
+            if next != Some(id) || !source.as_ref().is_some_and(Source::started_stream) {
+                source = None;
+                self.stop_camera().await;
+            }
         }
         let mut listed = self.windows.clone();
         for w in listed.values_mut() {
@@ -473,8 +507,7 @@ impl Live {
                 &frame,
                 source.context("missing prepared source")?,
                 self.preview.clone(),
-            )
-            .await;
+            );
             log.push(format!(
                 "Watching via {}. {} Use only the current image for input.",
                 camera.backend,

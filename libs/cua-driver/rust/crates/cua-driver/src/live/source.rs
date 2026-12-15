@@ -27,8 +27,15 @@ pub enum Source {
 impl Source {
     /// X11 needs a backing store *before* the very first actor frame.
     /// Never fall back to an unredirected GetImage of an obscured window.
-    /// This stage does not read any pixels.
-    pub async fn prepare(pid: u32, window: u64, background: bool) -> Result<Self> {
+    /// On a native media backend, authorize a display-only read first.
+    /// Starting capture can change window decorations, bounds and the
+    /// list of windows. Mint the action frame only after startup.
+    pub async fn prepare(
+        driver: &super::Driver,
+        pid: u32,
+        window: u64,
+        background: bool,
+    ) -> Result<Self> {
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
         if platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11 {
             use anyhow::Context;
@@ -41,25 +48,33 @@ impl Source {
             )?;
             return Ok(Self::X11(Box::new(feed)));
         }
-        let _ = (pid, window, background);
-        Ok(Self::Sampled)
-    }
-
-    /// Only start a native media stream after the first authorized SDK capture.
-    pub async fn activate(self, pid: u32, window: u64) -> Self {
         #[cfg(all(
             any(target_os = "macos", target_os = "windows"),
             feature = "experimental-live"
         ))]
-        match stream::WindowWatch::open(pid, window).await {
-            Ok(feed) => return Self::Surface(feed),
-            Err(error) => eprintln!(
-                "cua-driver live: {} unavailable ({error}), sampling instead",
-                stream::NAME
-            ),
+        {
+            super::camera::preview(driver, pid, window).await?;
+            match stream::WindowWatch::open(pid, window).await {
+                Ok(feed) => return Ok(Self::Surface(feed)),
+                Err(error) => eprintln!(
+                    "cua-driver live: {} unavailable ({error}), sampling instead",
+                    stream::NAME
+                ),
+            }
         }
-        let _ = (pid, window);
-        self
+        let _ = (driver, pid, window, background);
+        Ok(Self::Sampled)
+    }
+
+    pub fn started_stream(&self) -> bool {
+        #[cfg(all(
+            any(target_os = "macos", target_os = "windows"),
+            feature = "experimental-live"
+        ))]
+        if matches!(self, Self::Surface(_)) {
+            return true;
+        }
+        false
     }
 
     pub fn name(&self) -> &'static str {

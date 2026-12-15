@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Exercise the installed, signed live host against the repository AppKit fixture.
+
+Run in an authorized GUI session. This client never changes privacy settings.
+Only the fixture's state file is used to verify the effect. No image is saved.
+"""
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+from smoke import computer
+
+
+class Client:
+    """LaunchServices connects the signed app to private named pipes."""
+
+    def __init__(self, writer, reader):
+        self.writer = writer
+        self.reader = reader
+        self.number = 0
+
+    def request(self, method, params):
+        self.number += 1
+        request = {"jsonrpc": "2.0", "id": self.number, "method": method, "params": params}
+        self.writer.write(json.dumps(request) + "\n")
+        self.writer.flush()
+        deadline = time.monotonic() + 45
+        line = bytearray()
+        while time.monotonic() < deadline:
+            if select.select([self.reader], [], [], 1)[0]:
+                line.extend(os.read(self.reader, 65536))
+                if line.endswith(b"\n"):
+                    message = json.loads(line)
+                    if message.get("id") != self.number:
+                        raise RuntimeError(f"unexpected message during {method}")
+                    return message
+        raise TimeoutError(f"no response to {method}")
+
+
+@contextlib.contextmanager
+def launch(app, pid, work):
+    requests, replies = work / "requests", work / "replies"
+    os.mkfifo(requests, 0o600)
+    os.mkfifo(replies, 0o600)
+    # Open both ends before asking LaunchServices to open the app. This
+    # avoids a deadlock regardless of the order it connects its streams.
+    with (
+        os.fdopen(os.open(requests, os.O_RDWR), "w", encoding="utf-8") as writer,
+        os.fdopen(os.open(replies, os.O_RDWR), "rb", buffering=0) as reader,
+    ):
+        launcher = subprocess.Popen([
+            "/usr/bin/open", "-n", "-g", "-W", "--stdin", requests, "--stdout", replies,
+            "--stderr", work / "driver.log", app, "--args", "live", "--pid", str(pid),
+        ])
+        try:
+            yield Client(writer, reader)
+        finally:
+            writer.close()  # EOF terminates the live host, even after a failed check.
+            try:
+                launcher.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                launcher.kill()
+                launcher.wait()
+                raise
+
+
+def preview(client, view, after=0):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        message = client.request("resources/read", {"uri": "cua://live/preview"})
+        if "result" in message:
+            frame, = message["result"]["contents"]
+            meta = frame["_meta"]
+            if not frame["blob"] or not meta["display_only"] or meta["window"] != view["window"]:
+                raise RuntimeError("invalid preview")
+            if meta["sequence"] > after:
+                return meta["sequence"]
+        elif message["error"]["code"] != -32002:
+            raise RuntimeError("preview read failed")
+        time.sleep(0.1)
+    raise TimeoutError("no new preview")
+
+
+def run(app, fixture, work):
+    state = work / "appkit.json"
+    proc = subprocess.Popen([fixture], env={**os.environ, "CUA_APPKIT_TASK_STATE": str(state)})
+    try:
+        deadline = time.monotonic() + 30
+        while not state.exists() and time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.1)
+        first = json.loads(state.read_text())
+        if first["pid"] != proc.pid or first["counter"] != 0:
+            raise RuntimeError("incorrect fixture state")
+        with launch(app, proc.pid, work) as client:
+            client.request("initialize", {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "appkit-smoke", "version": "1"},
+            })
+            view = computer(client, {})
+            if view["source"] != "ScreenCaptureKit":
+                raise RuntimeError(f"native stream unavailable: {view['source']}")
+            initial = preview(client, view)
+            result = computer(client, {
+                "view": view["view"],
+                "actions": [{"click": "Increment"}, {"expect": "counter=1"}],
+            })
+            next_frame = preview(client, result, initial)
+            computer(client, {"stop": True})
+            final = json.loads(state.read_text())
+            if result["completed"] != 2 or final["pid"] != proc.pid or final["counter"] != 1:
+                raise RuntimeError("missing receipt or incorrect independent counter")
+            print(f"ScreenCaptureKit previews {initial} -> {next_frame}, AppKit counter 0 -> 1")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        run(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), Path(temp))

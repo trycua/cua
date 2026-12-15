@@ -16,7 +16,9 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
   * set_value in the foreground on a combo box with no options (Linux) is
     refused as option_not_found and leaves no popup behind,
   * display_only previews (and plain screenshot-only reads) keep the agent's
-    element tokens valid.
+    element tokens valid,
+  * with --check-live, the experimental stdio host can publish a preview,
+    click exactly once and revoke both view and preview access.
 
 Also checked: an element_token alone (no pid) acts and a stale one is
 refused as `stale_element_token`. Those are required: each is `pass` or
@@ -31,6 +33,7 @@ summary.md to $GITHUB_STEP_SUMMARY when set. Exits 1 when any check fails.
 """
 
 import argparse
+import base64
 import json
 import os
 import queue
@@ -59,9 +62,12 @@ COMBO_HARD = WINDOWS or sys.platform.startswith("linux")
 class Mcp:
     """Line-delimited JSON-RPC over the stdio of `cua-driver mcp`."""
 
-    def __init__(self, driver, socket, env, log):
+    def __init__(self, driver, socket, env, log, *, live_pid=None, private_xvfb=False):
+        command = ["mcp", "--socket", socket] if live_pid is None else ["live", "--pid", str(live_pid)]
+        if private_xvfb:
+            command.append("--private-xvfb")
         self.proc = subprocess.Popen(
-            [driver, "mcp", "--socket", socket],
+            [driver, *command],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=log,
@@ -461,6 +467,98 @@ def hard(status):
 def count_value(markdown):
     match = re.search(r"Count: (\d+)", markdown)
     return int(match.group(1)) if match else None
+
+
+def computer(live, args, *, refusal=None, check_frame=False):
+    message = live.request("tools/call", {"name": "computer", "arguments": args})
+    reply = Call("computer", args, message)
+    if reply.is_error != bool(refusal) or (refusal and refusal not in reply.text):
+        raise RuntimeError(f"unexpected reply: {reply.text[:300].replace(chr(10), ' ')}")
+    if check_frame:
+        frame, = (part for part in message["result"]["content"] if part["type"] == "image")
+        subprocess.run(
+            ["/usr/bin/python3", str(HERE / "fixture_gtk3.py"), "--check-frame"],
+            input=base64.b64decode(frame["data"]), check=True, timeout=10,
+        )
+    return message["result"]["_meta"]["ai.cua/live"]
+
+
+def live_host_check(smoke):
+    """Use the existing daemon as an independent witness of the live host's input."""
+    check = "live preview, one-use view and stop"
+    before = count_value(tree(smoke.read()))
+    if before is None:
+        smoke.record(check, "fail", "missing initial count")
+        return
+    live = smoke.open_session(live_pid=smoke.pid)
+    resource = {"uri": "cua://live/preview"}
+
+    try:
+        view = computer(live, {"window": smoke.window_id})
+        sources = {"Windows Graphics Capture", "sampled"} if WINDOWS else {"XDamage"}
+        if view["source"] not in sources or view["window"] != smoke.window_id:
+            raise RuntimeError(f"unexpected stream: {view}")
+        deadline = time.monotonic() + 10
+        while True:
+            image = live.request("resources/read", resource)
+            if image.get("error", {}).get("code") != -32002 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        frame, = image["result"]["contents"]
+        meta = frame["_meta"]
+        if not frame["blob"] or not meta["display_only"] or meta["window"] != view["window"]:
+            raise RuntimeError("missing or misdirected preview")
+        target = f"Count: {before + 1}"
+        plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": target}]}
+        if computer(live, plan)["completed"] != 2:
+            raise RuntimeError("missing click or expectation receipt")
+        if computer(live, plan, refusal="stale or missing view")["attempted"] != 0:
+            raise RuntimeError("reused view dispatched input")
+        computer(live, {"stop": True})
+        if live.request("resources/read", resource).get("error", {}).get("code") != -32002:
+            raise RuntimeError("preview survived stop")
+        after = count_value(tree(smoke.wait_for_text(target)))
+        if after != before + 1:
+            raise RuntimeError(f"independent count changed from {before} to {after}")
+        smoke.record(check, "pass", f"{view['source']}, {before} -> {after}")
+    except Exception as error:  # noqa: BLE001 - report a failed row, without image data
+        smoke.record(check, "fail", f"{type(error).__name__}: {error}")
+    finally:
+        live.close()
+
+
+def private_drag_check(smoke, log):
+    check = "Xvfb independent drag and occlusion"
+    events = smoke.out / "drag-events.txt"
+    fixture = subprocess.Popen(
+        ["/usr/bin/python3", str(HERE / "fixture_gtk3.py"), "--drag", str(events)],
+        stdout=log, stderr=log,
+    )
+    live = None
+    try:
+        window = find_window(smoke, fixture.pid)
+        live = smoke.open_session(live_pid=fixture.pid, private_xvfb=True)
+        view = computer(live, {"window": window}, check_frame=True)
+        # Both endpoints are clear. The middle of the first path is hidden.
+        for path, refusal in [
+            ([340, 50, 340, 230], "private drag target is covered"),
+            ([90, 50, 90, 230], None),
+            ([90, 230, 90, 50], None),
+        ]:
+            plan = {"view": view["view"], "actions": [{"drag": path}]}
+            view = computer(live, plan, refusal=refusal)
+        computer(live, {"stop": True})
+        actual = events.read_text(encoding="utf-8").splitlines()
+        if actual != ["start", "Top to Bottom", "start", "Bottom to Top"]:
+            raise RuntimeError(f"unexpected app events: {actual}")
+        smoke.record(check, "pass", "covered path refused before press, two drops with focus and pointer intact")
+    except Exception as error:  # noqa: BLE001 - report a failed row
+        smoke.record(check, "fail", f"{type(error).__name__}: {error}")
+    finally:
+        if live is not None:
+            live.close()
+        fixture.terminate()
+        fixture.wait(timeout=10)
 
 
 def click_still_lands(smoke):
@@ -926,6 +1024,8 @@ def write_reports(smoke, out, platform_name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--driver", required=True, help="path to the cua-driver binary")
+    parser.add_argument("--check-live", action="store_true", help="also exercise the experimental-live host")
+    parser.add_argument("--check-private-xvfb", action="store_true", help="exercise independent drag on disposable Xvfb")
     parser.add_argument("--out", required=True, help="artifact directory")
     options = parser.parse_args()
     # Tool text carries non-ASCII marks; a Windows console is cp1252.
@@ -951,8 +1051,8 @@ def main():
     daemon = start_daemon(driver, socket, env, daemon_log)
     fixture = None
 
-    def open_session():
-        mcp = Mcp(driver, socket, env, mcp_log)
+    def open_session(*, live_pid=None, private_xvfb=False):
+        mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid, private_xvfb=private_xvfb)
         init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-smoke", "version": "1"}})
         if "error" in init:
             mcp.close()
@@ -974,6 +1074,10 @@ def main():
         smoke.window_id = find_window(smoke, fixture.pid)
         print(f"fixture pid={smoke.pid} window_id={smoke.window_id}", flush=True)
         run_checks(smoke)
+        if options.check_live:
+            live_host_check(smoke)
+        if options.check_private_xvfb:
+            private_drag_check(smoke, fixture_log)
     except Exception as error:  # noqa: BLE001 - every error becomes a failed row
         smoke.record("smoke harness", "fail", f"{type(error).__name__}: {error}")
     finally:

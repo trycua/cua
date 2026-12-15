@@ -118,6 +118,10 @@ def test_hosted_macos_probe_identity_gates_pass_for_a_dispatched_hosted_run(
 
 
 HOSTED_RUNNER_REFUSALS = [
+    (
+        {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "CUA_E2E_INTERNAL_LANE": "live"},
+        "live smoke requires a manual dispatch",
+    ),
     ({"GITHUB_ACTIONS": ""}, "requires GitHub Actions"),
     ({"GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/feature"}, "runs only from workflow_dispatch, a stable cua-driver-rs tag release gate, the nightly schedule on main, or the post-merge push to main"),
     ({"GITHUB_EVENT_NAME": "pull_request"}, "runs only from workflow_dispatch, a stable cua-driver-rs tag release gate, the nightly schedule on main, or the post-merge push to main"),
@@ -131,7 +135,7 @@ HOSTED_RUNNER_REFUSALS = [
     ({"SSH_TTY": "/dev/ttys001"}, "SSH sessions cannot seed or certify hosted TCC state"),
     (
         {"CUA_E2E_INTERNAL_LANE": "all"},
-        "CUA_E2E_INTERNAL_LANE must be shared, native, capture, or browser",
+        "CUA_E2E_INTERNAL_LANE must be shared, native, capture, browser, or live",
     ),
 ]
 
@@ -200,7 +204,7 @@ def test_hosted_macos_probe_is_manual_exact_sha_and_least_privilege() -> None:
     assert "CUA_MACOS_HOSTED_PROBE_DIR: ${{ runner.temp" not in workflow
     assert 'echo "CUA_MACOS_HOSTED_PROBE_DIR=${artifact_dir}" >> "${GITHUB_ENV}"' in workflow
     # Release gates and manual runs keep all four lanes; the PR quick lane (quick=true) runs `shared` on Electron + WKWebView and the whole `native` lane (#8089, #8220).
-    assert "matrix:\n        lane: ${{ fromJSON(inputs.quick && '[\"shared\",\"native\"]' || '[\"shared\",\"native\",\"capture\",\"browser\"]') }}" in workflow
+    assert "matrix:\n        lane: ${{ fromJSON(inputs.mode == 'live' && '[\"live\"]' || inputs.quick && '[\"shared\",\"native\"]' || '[\"shared\",\"native\",\"capture\",\"browser\"]') }}" in workflow
     assert "CUA_E2E_HARNESS_FILTER: ${{ inputs.quick && matrix.lane == 'shared' && 'electron,wkwebview' || '' }}" in workflow
     assert "rust-macos-hosted-${{ inputs.quick && 'quick-result' || 'certification' }}" in workflow
     assert "fail-fast: false" in workflow
@@ -218,8 +222,9 @@ def test_hosted_macos_probe_is_manual_exact_sha_and_least_privilege() -> None:
     assert "secrets: inherit" not in workflow
     # A called workflow has no mode input; hosted jobs run unless lume is chosen.
     assert workflow.count("    if: inputs.mode != 'lume'\n") == 2
-    assert "    if: ${{ always() && inputs.mode != 'lume' }}\n" in workflow
+    assert "    if: ${{ always() && inputs.mode != 'lume' && inputs.mode != 'live' }}\n" in workflow
     assert "    if: inputs.mode == 'lume'\n" in workflow
+    assert "inputs.mode == 'live' && '-live' || ''" in workflow
     # Manual dispatches never queue into (and replace) a release-gate call.
     assert (
         "group: e2e-rust-macos-hosted-${{ github.event_name }}-${{ inputs.source_sha }}"

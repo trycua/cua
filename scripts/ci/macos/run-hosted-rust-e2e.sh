@@ -194,7 +194,11 @@ fi
   || fail "SSH sessions cannot seed or certify hosted TCC state"
 case "${LANE}" in
   shared|native|capture|browser) ;;
-  *) fail "CUA_E2E_INTERNAL_LANE must be shared, native, capture, or browser" ;;
+  live)
+    [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]] \
+      || fail "live smoke requires a manual dispatch"
+    ;;
+  *) fail "CUA_E2E_INTERNAL_LANE must be shared, native, capture, browser, or live" ;;
 esac
 
 CURRENT_USER="$(id -un)"
@@ -375,8 +379,11 @@ grep -Eq "certificate (leaf|root)" "${BOOTSTRAP_DIR}/signing-probe-requirement.t
 
 mark_phase "install-local"
 echo "[INSTALL] Building and installing ${SOURCE_SHA} with a temporary certificate identity"
-bash "${DRIVER_ROOT}/scripts/install-local.sh" \
-  --release --require-stable-signing \
+install_args=(--release --require-stable-signing)
+if [[ "${LANE}" == live ]]; then
+  install_args+=(--experimental-live)
+fi
+bash "${DRIVER_ROOT}/scripts/install-local.sh" "${install_args[@]}" \
   2>&1 | tee "${BOOTSTRAP_DIR}/install-local.log"
 
 capture_command_output "${BOOTSTRAP_DIR}/codesign-requirement.txt" \
@@ -412,6 +419,18 @@ bash "${TCC_SEEDER}" \
   --app "${LOCAL_APP}" \
   --expected-client com.trycua.driver.local \
   2>&1 | tee "${BOOTSTRAP_DIR}/seed-tcc.log"
+
+# Supporting smoke only. Keep the ordinary matrix on the default build and
+# never issue a certification artifact for the experimental command.
+if [[ "${LANE}" == live ]]; then
+  mark_phase "live-smoke"
+  bash "${DRIVER_ROOT}/tests/fixtures/build/macos.sh" --only appkit
+  python3 "${SCRIPT_DIR}/../cua-driver-live-smoke/macos.py" \
+    "${LOCAL_APP}" \
+    "${DRIVER_ROOT}/rust/test-apps/harness-appkit/CuaTestHarness.AppKit.app/Contents/MacOS/CuaTestHarness.AppKit" \
+    2>&1 | tee "${BOOTSTRAP_DIR}/live-smoke.log"
+  exit 0
+fi
 
 echo "[DAEMON] Launching the installed app in unrestricted disposable-worker mode"
 mark_phase "daemon-start"

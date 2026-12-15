@@ -133,6 +133,26 @@ struct Live {
     stopped: bool,
 }
 
+// macOS can attribute the system sharing indicator to the captured app.
+// It is not an app window and must never become a dialog or input target.
+fn authorized_windows(data: &Value, pid: u32) -> Result<Windows> {
+    let mut windows = Windows::new();
+    for w in data["windows"].as_array().context("invalid window list")? {
+        if w["pid"] != pid
+            || w["is_on_screen"] == false
+            || w["kind"] == cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR
+        {
+            continue;
+        }
+        if let Some(id) = w["window_id"].as_u64().filter(|id| *id != 0) {
+            let title = w["title"].as_str().unwrap_or_default();
+            windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
+        }
+    }
+    ensure!(!windows.is_empty(), "authorized app has no visible windows");
+    Ok(windows)
+}
+
 fn select(previous: &Windows, now: &Windows, current: Option<u64>) -> Option<u64> {
     if now.len() == 1 {
         return now.keys().next().copied();
@@ -183,18 +203,7 @@ impl Live {
         .await?;
         ensure!(!r.is_error, "window discovery failed: {}", r.text);
         let data = structured(&r)?;
-        let mut windows = Windows::new();
-        for w in data["windows"].as_array().context("invalid window list")? {
-            if w["pid"] != self.pid || w["is_on_screen"] == false {
-                continue;
-            }
-            if let Some(id) = w["window_id"].as_u64().filter(|id| *id != 0) {
-                let title = w["title"].as_str().unwrap_or_default();
-                windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
-            }
-        }
-        ensure!(!windows.is_empty(), "authorized app has no visible windows");
-        Ok(windows)
+        authorized_windows(&data, self.pid)
     }
 
     async fn dispatch(
@@ -634,6 +643,31 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "desktop hover needs a 1:1 window frame"
+        );
+    }
+
+    #[test]
+    fn a_sharing_indicator_cannot_become_the_next_view() {
+        let mut data = json!({"windows":[
+            {"pid":5,"window_id":2,"kind":"window_sharing_indicator"},
+            {"pid":5,"window_id":3,"is_on_screen":false},
+            {"pid":6,"window_id":4}
+        ]});
+        assert_eq!(
+            authorized_windows(&data, 5).unwrap_err().to_string(),
+            "authorized app has no visible windows"
+        );
+        data["windows"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"pid":5,"window_id":1,"title":"Document"}));
+        assert_eq!(
+            authorized_windows(&data, 5)
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [1]
         );
     }
 

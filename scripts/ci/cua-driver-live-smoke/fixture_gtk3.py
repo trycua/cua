@@ -4,6 +4,8 @@ dropdown combo box, an editable combo box and an empty dropdown combo box,
 each with a label that echoes its state so a fresh snapshot can verify every
 action."""
 
+import sys
+
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -80,5 +82,71 @@ def main():
     Gtk.main()
 
 
-if __name__ == "__main__":
+def drag_fixture(log):
+    """Two real drag targets. A second window covers only the middle of one path."""
+    from gi.repository import Gdk
+
+    def window(title, x, y, width, height):
+        win = Gtk.Window(title=title)
+        win.set_decorated(False)
+        win.set_default_size(width, height)
+        win.move(x, y)
+        return win
+
+    target = window("Cua Live Smoke", 80, 80, 460, 280)
+    style = Gtk.CssProvider()
+    style.load_from_data(b"window { background-color: #345678; }")
+    target.get_style_context().add_provider(style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    blocker = window("Busy window", 320, 180, 200, 80)
+    pointer = target.get_display().get_default_seat().get_pointer()
+    origin = pointer.get_position()[1:]
+
+    def record(event):
+        if not blocker.is_active() or pointer.get_position()[1:] != origin:
+            event = "focus or pointer changed"
+        print(event, file=log, flush=True)
+
+    def drop(widget, context, x, y, data, info, timestamp, name):
+        record(f"{data.get_text()} to {name}")
+        Gtk.drag_finish(context, True, False, timestamp)
+
+    rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, homogeneous=True)
+    target.add(rows)
+    formats = [Gtk.TargetEntry.new("text/plain", Gtk.TargetFlags.SAME_APP, 0)]
+    for name in ("Top", "Bottom"):
+        row = Gtk.EventBox()
+        row.add(Gtk.Label(label=name))
+        row.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, formats, Gdk.DragAction.COPY)
+        row.drag_dest_set(Gtk.DestDefaults.ALL, formats, Gdk.DragAction.COPY)
+        row.connect("drag-begin", lambda *_: record("start"))
+        row.connect("drag-data-get", lambda w, ctx, data, *_, item=name: data.set_text(item, -1))
+        row.connect("drag-data-received", drop, name)
+        rows.pack_start(row, True, True, 0)
+    target.show_all()
+    blocker.add(Gtk.Entry())
+    blocker.show_all()
+    blocker.present()
+    Gtk.main()
+
+
+def check_frame(image):
+    """Both points must show the target color, including behind the entry."""
+    from gi.repository import GdkPixbuf
+
+    loader = GdkPixbuf.PixbufLoader()
+    loader.write(image)
+    loader.close()
+    pixels = loader.get_pixbuf()
+    for x in (90, 340):
+        offset = 138 * pixels.get_rowstride() + x * pixels.get_n_channels()
+        if pixels.get_pixels()[offset:offset + 3] != bytes.fromhex("345678"):
+            raise RuntimeError(f"incorrect target pixels at ({x}, 138)")
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--check-frame"]:
+    check_frame(sys.stdin.buffer.read())
+elif __name__ == "__main__" and sys.argv[1:2] == ["--drag"]:
+    with open(sys.argv[2], "w", encoding="utf-8") as log:
+        drag_fixture(log)
+elif __name__ == "__main__":
     main()

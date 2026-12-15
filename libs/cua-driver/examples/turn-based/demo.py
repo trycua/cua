@@ -99,11 +99,28 @@ async def exercise(client, fixture, updates):
     ]
     print(re.search(r"Live: .*", report).group())
     await turn("stale or missing view", view=3, actions=[{"click": 0}])
+    assert latest["view"] == 5 and latest["window"] == parent
+    await turn(
+        "Ambiguous numeric control",
+        view=latest["view"],
+        actions=[{"click": "Finished"}, {"click": "0"}],
+    )
+    assert latest["attempted"] == 0 and latest["view"] == 6
+    await turn(
+        "select a window in a separate observation",
+        view=latest["view"],
+        window=0,
+        actions=[{"click": 0}],
+    )
+    assert latest["attempted"] == 0 and latest["window"] == parent
     assert await command("log") == "Continue Completed"
     assert await command("0 Review") == "armed"
-    assert "Current view 5" in await turn()
+    assert 'button "Review"' in await turn()
     report = await turn(
-        "Stopped before action 2", completed=1, view=5, actions=[{"click": "Review"}, {"click": 0}]
+        "Stopped before action 2",
+        completed=1,
+        view=latest["view"],
+        actions=[{"click": "Review"}, {"click": 0}],
     )
     assert "Confirm review" in report and "Dismiss" in report
     timeline = latest["timeline"]

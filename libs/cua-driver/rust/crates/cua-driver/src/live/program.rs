@@ -62,10 +62,11 @@ pub enum Action {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Control {
     Row(u32),
     Name(String),
+    Named { name: String },
     Pixel([u32; 2]),
 }
 
@@ -125,8 +126,21 @@ impl View {
                     .ok_or_else(|| anyhow::anyhow!("no current tree"))?;
                 json!({"element_token":format!("{snapshot}:{row}")})
             }
-            Control::Name(name) => {
-                ensure!(!name.trim().is_empty(), "empty control name");
+            Control::Name(name) | Control::Named { name } => {
+                let label = name.trim();
+                ensure!(!label.is_empty(), "empty control name");
+                // Some clients stringify all items of a mixed-type array.
+                // A guess in either direction can hit a numeric button.
+                if matches!(control, Control::Name(_)) {
+                    let index = label
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(label);
+                    ensure!(
+                        !index.bytes().all(|c| c.is_ascii_digit()),
+                        "Ambiguous numeric control. Use an unquoted integer for a row or {{\"name\":\"0\"}} for a numeric label"
+                    );
+                }
                 json!({"name":name})
             }
             Control::Pixel(point) => self.point(*point)?,
@@ -193,8 +207,9 @@ pub fn inventory(delivery: &str) -> Value {
         "description":format!("Live control of the host-selected app. {delivery} {}", concat!(
             "Start with {} for a screenshot and numbered controls. ",
             "Send all known actions together with the latest view number. Each reply already includes the new view. ",
-            "Use control numbers from [N], exact names, or [x,y] in the latest image. ",
-            "Example: {\"view\":1,\"actions\":[{\"set\":[3,\"Ada\"]},{\"click\":\"Save\"},{\"expect\":\"Saved\"}]}. ",
+            "Prefer full control names. For row [3] use the integer 3 without quotes. For a numeric label use {\"name\":\"3\"}. ",
+            "Use [x,y] in the current image for visual targets. ",
+            "Example: {\"view\":1,\"actions\":[{\"set\":[\"Name\",\"Ada\"]},{\"click\":\"Save\"},{\"expect\":\"Saved\"}]}. ",
             "set replaces a field or selects a combo box option by exact text. type inserts. ",
             "hover:[x,y] reveals controls. drag:[x1,y1,x2,y2] moves an item. ",
             "Use one drag per turn when items move. Use wait_for:window to catch a delayed dialog in the same reply. ",
@@ -211,8 +226,8 @@ pub fn inventory(delivery: &str) -> Value {
                     "right_click":{"description":"row number, name, or [x,y]"},
                     "key":{"type":"string","enum":KEYS,"description":"One navigation key in the current window"},
                     "scroll":{"type":"array","minItems":4,"maxItems":4,"description":"[x, y, direction, amount]. up/down/left/right, 1-50 steps."},
-                    "set":{"type":"array","description":"[row or name, replacement text or exact combo option]"},
-                    "type":{"type":"array","description":"[row, name or point, text]"},
+                    "set":{"type":"array","minItems":2,"maxItems":2,"description":"[field name or integer row, replacement text or exact combo option]"},
+                    "type":{"type":"array","minItems":2,"maxItems":2,"description":"[target, text]. Use a field name, integer row or point."},
                     "hover":{"type":"array","items":{"type":"integer"}},
                     "drag":{"type":"array","items":{"type":"integer"}},
                     "expect":{"type":"string","description":"Wait for visible tree text before continuing"}
@@ -256,6 +271,10 @@ mod tests {
             (
                 json!({"view":7,"actions":[{"click":" "}]}),
                 "empty control name",
+            ),
+            (
+                json!({"view":7,"actions":[{"click":"Edit"},{"set":["0","1"]}]}),
+                "Ambiguous numeric control. Use an unquoted integer for a row or {\"name\":\"0\"} for a numeric label",
             ),
             (
                 json!({"view":7,"actions":[{"expect":" "}]}),
@@ -305,6 +324,7 @@ mod tests {
         }
         for args in [
             json!({"click":{"pid":1,"window_id":3}}),
+            json!({"click":{"name":"0","pid":1}}),
             json!({"click":2,"type":[1,"value"]}),
             json!({"tool":"launch_app"}),
         ] {
@@ -315,13 +335,14 @@ mod tests {
     #[test]
     fn compile_binds_rows_to_actor_and_keeps_checks_in_order() {
         let t = serde_json::from_value(
-            json!({"view":7,"actions":[{"set":[0,"Name"]},{"click":"Save"},{"expect":"Saved"}]}),
+            json!({"view":7,"actions":[{"set":[0,"Name"]},{"click":{"name":"0"}},{"click":"Save"},{"expect":"Saved"}]}),
         )
         .unwrap();
         assert_eq!(
             view().compile(&t).unwrap(),
             vec![
                 json!({"set_value":{"element_token":"s00000003:0","value":"Name"}}),
+                json!({"click":{"name":"0"}}),
                 json!({"click":{"name":"Save"}}),
                 json!({"expect":{"text":"Saved","timeout_ms":1500}}),
             ]

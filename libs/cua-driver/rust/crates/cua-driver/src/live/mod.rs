@@ -232,26 +232,34 @@ impl Live {
             }
         };
         let current = self.view.as_ref().map(|v| v.window);
-        if turn.actions.is_empty() {
+        let selected = if turn.actions.is_empty() {
             if let Some(id) = turn.window {
                 ensure!(now.contains_key(&id), "window outside authorized app");
             }
+            turn.window
         } else {
             let view = self.view.take().context("observe with {} before acting")?;
-            let steps = view.compile(&turn)?;
-            if now != self.windows || self.camera.as_ref().is_none_or(Camera::ended) {
-                log.fail("View expired or windows changed. No actions sent.");
-            } else {
-                self.run_plan(&view, &turn.actions, steps, log).await?;
-                if !log.failed && matches!(turn.actions.last(), Some(program::Action::Drag(_))) {
-                    if let Some(camera) = &mut self.camera {
-                        camera.settle().await;
-                    }
+            match view.compile(&turn) {
+                // A bad program consumes the view but doesn't end observation.
+                // Never honor a window selector smuggled into an action turn.
+                Err(err) => log.fail(format!("{err}. No actions sent.")),
+                Ok(_) if now != self.windows || self.camera.as_ref().is_none_or(Camera::ended) => {
+                    log.fail("View expired or windows changed. No actions sent.");
                 }
-                now = self.windows(log).await?;
+                Ok(steps) => {
+                    self.run_plan(&view, &turn.actions, steps, log).await?;
+                    if !log.failed && matches!(turn.actions.last(), Some(program::Action::Drag(_)))
+                    {
+                        if let Some(camera) = &mut self.camera {
+                            camera.settle().await;
+                        }
+                    }
+                    now = self.windows(log).await?;
+                }
             }
-        }
-        let mut next = turn.window.or_else(|| select(&self.windows, &now, current));
+            None
+        };
+        let mut next = selected.or_else(|| select(&self.windows, &now, current));
         let ms = match (turn.wait_for, turn.wait_ms) {
             (Some(_), 0) => 1500,
             (_, n) => n,

@@ -19,6 +19,8 @@ struct VMVirtualizationServiceContext {
     let stackedDiskSpecs: [StackedDiskSpec]?
     let nbdDisks: NBDDisks?
     let networkMode: NetworkMode
+    /// The root disk's stack and caching; an NBD root replaces both.
+    var rootDisk: RootDisk = RootDisk()
     /// Adds a virtio socket device (for host port forwards over vsock and
     /// the guest time service).
     var socketDevice: Bool = false
@@ -523,7 +525,8 @@ final class DarwinVirtualizationService: BaseVirtualizationService {
         vzConfig.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
         var storageDevices = [
             try config.nbdDisks?.rootDevice()
-                ?? createStorageDeviceConfiguration(diskPath: config.diskPath)
+                ?? config.rootDisk.storageDevice(
+                    diskPath: config.diskPath, cachingMode: config.rootDisk.caching.mode)
         ]
         if let mount = config.mount {
             storageDevices.append(
@@ -739,8 +742,7 @@ final class LinuxVirtualizationService: BaseVirtualizationService {
         let diskCachingMode = VZDiskImageCachingMode.cached
         var storageDevices = [
             try config.nbdDisks?.rootDevice()
-                ?? createStorageDeviceConfiguration(
-                    diskPath: config.diskPath, cachingMode: diskCachingMode)
+                ?? config.rootDisk.storageDevice(diskPath: config.diskPath, cachingMode: diskCachingMode)
         ]
         if let mount = config.mount {
             storageDevices.append(

@@ -80,6 +80,29 @@ struct Run: AsyncParsableCommand {
     var stackedDisks: [String] = []
 
     @Option(
+        name: [.customLong("root-disk-stack")],
+        help: ArgumentHelp(
+            """
+            Boot from a disk stack instead of the VM's disk image, in the form of --disk-stack \
+            (e.g. --root-disk-stack="golden/disk.img+vm-root.asif"). The base opens read-only and this \
+            VM's writes go to the topmost layer, so one base can back many VMs at once. Requires macOS 27.
+            """,
+            discussion: """
+                The stack lasts for this run only: the VM's disk image keeps none of the writes, so pass \
+                the same stack every time the VM runs. A suspended state, a run without the option and \
+                lume push all use the disk image.
+                """),
+        completion: .file())
+    var rootDiskStack: String?
+
+    @Option(
+        name: [.customLong("root-disk-caching")],
+        help: ArgumentHelp(
+            "Host caching of a macOS guest's root disk: automatic (default), cached or uncached.",
+            discussion: "Linux guests always use cached."))
+    var rootDiskCaching: RootDisk.Caching = .automatic
+
+    @Option(
         name: [.customLong("nbd-disk")],
         help: ArgumentHelp(
             """
@@ -272,6 +295,10 @@ struct Run: AsyncParsableCommand {
         try stackedDisks.map { try StackedDiskSpec(argument: $0) }
     }
 
+    private func parsedRootDisk() throws -> RootDisk {
+        RootDisk(stack: try rootDiskStack.map { try StackedDiskSpec(argument: $0) }, caching: rootDiskCaching)
+    }
+
     private func parsedVsockForwards() throws -> [VsockPortForwarder.Rule] {
         try vsockForwards.map { try VsockPortForwarder.Rule(argument: $0) }
     }
@@ -304,6 +331,10 @@ struct Run: AsyncParsableCommand {
         // it builds the disks, and a bad URL would only show in the child's log.
         _ = try parsedNBDDisks()
         _ = try parsedVsockForwards()
+        if rootDiskStack != nil && nbdRoot != nil {
+            throw ValidationError("'--root-disk-stack' cannot be combined with '--nbd-root'.")
+        }
+        _ = try parsedRootDisk()
         if let stopTimeout, stopTimeout <= 0 {
             throw ValidationError("--stop-timeout must be positive")
         }
@@ -355,6 +386,7 @@ struct Run: AsyncParsableCommand {
             usbMassStoragePaths: parsedUSBStorageDevices.isEmpty ? nil : parsedUSBStorageDevices,
             additionalDiskPaths: parsedAdditionalDisks.isEmpty ? nil : parsedAdditionalDisks,
             stackedDiskSpecs: stackedDisks.isEmpty ? nil : try parsedStackedDisks(),
+            rootDisk: try parsedRootDisk(),
             vsockForwards: vsockForwards.isEmpty ? nil : try parsedVsockForwards(),
             nbdDisks: try parsedNBDDisks(),
             stopTimeout: stopTimeout.map { TimeInterval($0) },

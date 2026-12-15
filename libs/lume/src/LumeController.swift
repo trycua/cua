@@ -1350,6 +1350,7 @@ final class LumeController {
         usbMassStoragePaths: [Path]? = nil,
         additionalDiskPaths: [Path]? = nil,
         stackedDiskSpecs: [StackedDiskSpec]? = nil,
+        rootDisk: RootDisk = RootDisk(),
         vsockForwards: [VsockPortForwarder.Rule]? = nil,
         nbdDisks: NBDDisks? = nil,
         stopTimeout: TimeInterval? = nil,
@@ -1390,6 +1391,8 @@ final class LumeController {
                 "usb_storage_devices": "\(usbMassStoragePaths?.count ?? 0)",
                 "additional_disks": "\(additionalDiskPaths?.count ?? 0)",
                 "stacked_disks": "\(stackedDiskSpecs?.count ?? 0)",
+                "root_disk_stack": rootDisk.stack?.paths.map(\.path).joined(separator: "+") ?? "none",
+                "root_disk_caching": rootDisk.caching.rawValue,
                 "nbd_root": nbdDisks?.root?.absoluteString ?? "none",
                 "nbd_disks": "\(nbdDisks?.extra.count ?? 0)",
                 "network_override": networkMode?.description ?? "vm-config",
@@ -1478,6 +1481,7 @@ final class LumeController {
             try validateNotProvisioning(vmDir, name: normalizedName)
             try validateNoPendingResize(vmDir, name: normalizedName)
 
+            let allStacks = (stackedDiskSpecs ?? []) + [rootDisk.stack].compactMap { $0 }
             // Validate parameters using the located VMDirectory
             try validateRunParameters(
                 vmDir: vmDir, // Pass vmDir
@@ -1486,19 +1490,19 @@ final class LumeController {
                 mount: mount,
                 usbMassStoragePaths: usbMassStoragePaths,
                 additionalDiskPaths: additionalDiskPaths,
-                stackedDiskSpecs: stackedDiskSpecs
+                stackedDiskSpecs: allStacks.isEmpty ? nil : allStacks
             )
 
             // The mount and USB images attach read-only; these disks grow on the
-            // host. An NBD root replaces the VM's disk, NBD disks grow wherever
-            // their server keeps them, and a disk stack writes only to its
-            // topmost layer.
+            // host. An NBD root or a root disk stack replaces the VM's disk, NBD
+            // disks grow wherever their server keeps them, and a disk stack
+            // writes only to its topmost layer.
             let writableDisks =
-                (nbdDisks?.root == nil ? [diskPath ?? vmDir.diskPath] : [])
+                (nbdDisks?.root == nil && rootDisk.stack == nil ? [diskPath ?? vmDir.diskPath] : [])
                 + (additionalDiskPaths ?? [])
             if let shortfall = HostDiskSpace.shortfall(
                 writableDisks: writableDisks,
-                growingLayers: (stackedDiskSpecs ?? []).compactMap(\.writableLayer),
+                growingLayers: allStacks.compactMap(\.writableLayer),
                 probe: hostVolumeSpaceProbe)
             {
                 throw VMError.insufficientHostSpace(
@@ -1535,6 +1539,7 @@ final class LumeController {
                 usbMassStoragePaths: usbMassStoragePaths,
                 additionalDiskPaths: additionalDiskPaths,
                 stackedDiskSpecs: stackedDiskSpecs,
+                rootDisk: rootDisk,
                 vsockForwards: vsockForwards,
                 nbdDisks: nbdDisks,
                 stopTimeout: stopTimeout,

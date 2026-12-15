@@ -232,6 +232,7 @@ class VM {
         vncPort: Int = 0, vncPassword: String? = nil, recoveryMode: Bool = false,
         usbMassStoragePaths: [Path]? = nil, additionalDiskPaths: [Path]? = nil,
         stackedDiskSpecs: [StackedDiskSpec]? = nil,
+        rootDisk: RootDisk = RootDisk(),
         vsockForwards: [VsockPortForwarder.Rule]? = nil,
         nbdDisks: NBDDisks? = nil,
         stopTimeout: TimeInterval? = nil,
@@ -365,6 +366,7 @@ class VM {
                 usbMassStoragePaths: usbMassStoragePaths,
                 additionalDiskPaths: additionalDiskPaths,
                 stackedDiskSpecs: stackedDiskSpecs,
+                rootDisk: rootDisk,
                 nbdDisks: nbdDisks,
                 networkMode: networkMode
             )
@@ -1612,6 +1614,7 @@ class VM {
         usbMassStoragePaths: [Path]? = nil,
         additionalDiskPaths: [Path]? = nil,
         stackedDiskSpecs: [StackedDiskSpec]? = nil,
+        rootDisk: RootDisk = RootDisk(),
         nbdDisks: NBDDisks? = nil,
         networkMode: NetworkMode? = nil
     ) throws -> VMVirtualizationServiceContext {
@@ -1637,7 +1640,8 @@ class VM {
             additionalDiskPaths: additionalDiskPaths,
             stackedDiskSpecs: stackedDiskSpecs,
             nbdDisks: nbdDisks,
-            networkMode: effectiveNetworkMode
+            networkMode: effectiveNetworkMode,
+            rootDisk: rootDisk
         )
     }
 

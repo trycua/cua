@@ -230,8 +230,9 @@ pub unsafe fn copy_url_attr(element: AXUIElementRef) -> Option<String> {
     Some(url.absolute().get_string().to_string())
 }
 
-/// Copy a numeric attribute from an AX element as an `f64`. Returns `None` on
-/// any error or if the attribute is not a `CFNumber`. SwiftUI sliders expose a
+/// Copy a finite numeric attribute from an AX element as an `f64`. Returns
+/// `None` on any error, if the attribute is not a `CFNumber`, or if its value
+/// is non-finite (`NaN` / `±Inf`). SwiftUI sliders expose a
 /// readable numeric `AXValue` even when that value is not settable — this lets
 /// the stepping fallback read the control's current position for feedback.
 ///
@@ -252,7 +253,7 @@ pub unsafe fn copy_number_attr(element: AXUIElementRef, attr_name: &str) -> Opti
         return None;
     }
     let n = CFNumber::wrap_under_create_rule(value as _);
-    n.to_f64()
+    n.to_f64().filter(|v| v.is_finite())
 }
 
 /// Copy a boolean attribute from an AX element. Returns `None` on any error
@@ -416,71 +417,47 @@ pub unsafe fn copy_action_names(element: AXUIElementRef) -> Vec<String> {
         .collect()
 }
 
+/// Validate an AX screen frame `[x, y, width, height]`, rejecting non-finite
+/// coordinates or dimensions and negative extents while preserving valid
+/// negative multi-monitor origins and zero-extent slivers.
+pub(crate) fn finite_screen_frame(x: f64, y: f64, w: f64, h: f64) -> Option<[f64; 4]> {
+    (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0)
+        .then_some([x, y, w, h])
+}
+
+/// Validate a non-empty AX screen rect `[x, y, width, height]` with finite
+/// components and extents of at least one point.
+pub(crate) fn finite_screen_rect(x: f64, y: f64, w: f64, h: f64) -> Option<[f64; 4]> {
+    finite_screen_frame(x, y, w, h).filter(|[_, _, w, h]| *w >= 1.0 && *h >= 1.0)
+}
+
+fn finite_screen_center([x, y, w, h]: [f64; 4]) -> Option<(f64, f64)> {
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    (cx.is_finite() && cy.is_finite()).then_some((cx, cy))
+}
+
 /// Read the on-screen center of an AX element (AXPosition + AXSize → center).
 /// Returns `(cx, cy)` in screen coordinates, or `None` if either attribute
-/// is unavailable or the element has zero size.
+/// is unavailable, non-finite, or the element is smaller than one point.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn element_screen_center(element: AXUIElementRef) -> Option<(f64, f64)> {
-    // AXPosition → CGPoint
-    let pos_attr = CFStr::new("AXPosition");
-    let mut pos_ref: CFTypeRef = std::ptr::null();
-    let err = AXUIElementCopyAttributeValue(element, pos_attr.as_concrete_TypeRef(), &mut pos_ref);
-    if err != kAXErrorSuccess || pos_ref.is_null() {
-        return None;
-    }
-    #[repr(C)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-    let mut pos = CGPoint { x: 0.0, y: 0.0 };
-    let ok = AXValueGetValue(
-        pos_ref as AXValueRef,
-        kAXValueCGPointType,
-        &mut pos as *mut _ as *mut std::ffi::c_void,
-    );
-    CFRelease(pos_ref);
-    if !ok {
-        return None;
-    }
-
-    // AXSize → CGSize
-    let sz_attr = CFStr::new("AXSize");
-    let mut sz_ref: CFTypeRef = std::ptr::null();
-    let err2 = AXUIElementCopyAttributeValue(element, sz_attr.as_concrete_TypeRef(), &mut sz_ref);
-    if err2 != kAXErrorSuccess || sz_ref.is_null() {
-        return None;
-    }
-    #[repr(C)]
-    struct CGSize {
-        w: f64,
-        h: f64,
-    }
-    let mut sz = CGSize { w: 0.0, h: 0.0 };
-    let ok2 = AXValueGetValue(
-        sz_ref as AXValueRef,
-        kAXValueCGSizeType,
-        &mut sz as *mut _ as *mut std::ffi::c_void,
-    );
-    CFRelease(sz_ref);
-    if !ok2 || sz.w < 1.0 || sz.h < 1.0 {
-        return None;
-    }
-
-    Some((pos.x + sz.w / 2.0, pos.y + sz.h / 2.0))
+    element_screen_rect(element).and_then(finite_screen_center)
 }
 
 /// Read the on-screen bounding rect of an AX element.
-/// Returns `[x, y, width, height]` in screen coordinates (top-left origin), or `None`.
+/// Returns `[x, y, width, height]` in screen coordinates (top-left origin), or
+/// `None` if either attribute is unavailable, non-finite, or smaller than one
+/// point.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
-    element_screen_frame(element).filter(|[_, _, w, h]| *w >= 1.0 && *h >= 1.0)
+    element_screen_frame(element).and_then(|[x, y, w, h]| finite_screen_rect(x, y, w, h))
 }
 
 /// Like [`element_screen_rect`] but keeps an empty frame. Chromium reports
@@ -533,11 +510,11 @@ pub unsafe fn element_screen_frame(element: AXUIElementRef) -> Option<[f64; 4]> 
         &mut sz as *mut _ as *mut std::ffi::c_void,
     );
     CFRelease(sz_ref);
-    if !ok2 || !sz.w.is_finite() || !sz.h.is_finite() || sz.w < 0.0 || sz.h < 0.0 {
+    if !ok2 {
         return None;
     }
 
-    Some([pos.x, pos.y, sz.w, sz.h])
+    finite_screen_frame(pos.x, pos.y, sz.w, sz.h)
 }
 
 /// Get the focused UI element of a running application by pid.
@@ -2101,5 +2078,49 @@ mod tests {
         let false_result = unsafe { coerce_stringish_value(false_value.as_CFTypeRef()) }.unwrap();
         assert_eq!(false_result.string_value, None);
         assert_eq!(false_result.state_value, "0");
+    }
+
+    #[test]
+    fn screen_frame_and_rect_reject_non_finite_values_and_preserve_valid_geometry() {
+        for bad in [
+            [f64::NAN, 10.0, 80.0, 24.0],
+            [10.0, f64::NAN, 80.0, 24.0],
+            [f64::INFINITY, 10.0, 80.0, 24.0],
+            [10.0, f64::NEG_INFINITY, 80.0, 24.0],
+            [10.0, 20.0, f64::NAN, 24.0],
+            [10.0, 20.0, f64::INFINITY, 24.0],
+            [10.0, 20.0, 80.0, f64::NEG_INFINITY],
+            [10.0, 20.0, -1.0, 24.0],
+            [10.0, 20.0, 80.0, -0.5],
+        ] {
+            assert_eq!(
+                finite_screen_frame(bad[0], bad[1], bad[2], bad[3]),
+                None,
+                "frame must reject {bad:?}"
+            );
+            assert_eq!(
+                finite_screen_rect(bad[0], bad[1], bad[2], bad[3]),
+                None,
+                "rect must reject {bad:?}"
+            );
+        }
+
+        // Negative origins are valid on secondary displays left of or above the primary display.
+        assert_eq!(
+            finite_screen_rect(-1440.0, -200.0, 120.0, 32.0),
+            Some([-1440.0, -200.0, 120.0, 32.0])
+        );
+        // Zero-height slivers are kept by finite_screen_frame for reveal scrolling, not by rect.
+        assert_eq!(
+            finite_screen_frame(10.0, 20.0, 100.0, 0.0),
+            Some([10.0, 20.0, 100.0, 0.0])
+        );
+        assert_eq!(finite_screen_rect(10.0, 20.0, 100.0, 0.0), None);
+        // Center rejects overflow to infinity when x + w/2 exceeds f64::MAX.
+        assert_eq!(finite_screen_center([f64::MAX, 0.0, f64::MAX, 10.0]), None);
+        assert_eq!(
+            finite_screen_center([-100.0, 20.0, 40.0, 10.0]),
+            Some((-80.0, 25.0))
+        );
     }
 }

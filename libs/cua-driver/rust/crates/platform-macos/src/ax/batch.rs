@@ -354,7 +354,9 @@ impl NodeAttributes {
                     CFRelease(value);
                     return Ok(None);
                 }
-                Ok(CFNumber::wrap_under_create_rule(value as _).to_f64())
+                Ok(CFNumber::wrap_under_create_rule(value as _)
+                    .to_f64()
+                    .filter(|n| n.is_finite()))
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
@@ -362,7 +364,9 @@ impl NodeAttributes {
                 if CFGetTypeID(value) != CFNumber::type_id() {
                     return None;
                 }
-                CFNumber::wrap_under_get_rule(value as _).to_f64()
+                CFNumber::wrap_under_get_rule(value as _)
+                    .to_f64()
+                    .filter(|n| n.is_finite())
             }
         }
     }
@@ -391,7 +395,7 @@ impl NodeAttributes {
     }
 
     /// [`element_screen_rect`]: `[x, y, width, height]`, or `None` when either
-    /// value is missing or the element is smaller than one point.
+    /// value is missing, non-finite, or the element is smaller than one point.
     pub(crate) unsafe fn screen_rect(&self) -> Option<[f64; 4]> {
         match self {
             NodeAttributes::Single {
@@ -423,10 +427,10 @@ impl NodeAttributes {
                     size.as_mut_ptr().cast(),
                 );
                 CFRelease(sz);
-                if !size_ok || size[0] < 1.0 || size[1] < 1.0 {
+                if !size_ok {
                     return Ok(None);
                 }
-                Ok(Some([point[0], point[1], size[0], size[1]]))
+                Ok(finite_screen_rect(point[0], point[1], size[0], size[1]))
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
@@ -434,12 +438,10 @@ impl NodeAttributes {
                 let mut size = [0.0_f64; 2];
                 if !self.ax_value(NodeAttr::Position, kAXValueCGPointType, &mut point)
                     || !self.ax_value(NodeAttr::Size, kAXValueCGSizeType, &mut size)
-                    || size[0] < 1.0
-                    || size[1] < 1.0
                 {
                     return None;
                 }
-                Some([point[0], point[1], size[0], size[1]])
+                finite_screen_rect(point[0], point[1], size[0], size[1])
             }
         }
     }
@@ -761,5 +763,64 @@ mod tests {
             "NodeAttr::Children must be last so deferred-children reads \
              keep every other attribute's slot index stable"
         );
+    }
+
+    #[test]
+    fn batched_screen_rect_and_number_reject_non_finite_values() {
+        use super::super::bindings::{kAXValueCGPointType, kAXValueCGSizeType, AXValueCreate};
+        use core_foundation::{
+            array::CFArray,
+            base::{CFType, CFTypeRef, TCFType},
+            number::CFNumber,
+            string::CFString,
+        };
+
+        let make_batch = |point: [f64; 2], size: [f64; 2], min_val: f64, max_val: f64| {
+            let placeholder = CFString::new("").as_CFType();
+            let pos = unsafe { AXValueCreate(kAXValueCGPointType, point.as_ptr().cast()) };
+            let sz = unsafe { AXValueCreate(kAXValueCGSizeType, size.as_ptr().cast()) };
+            assert!(!pos.is_null() && !sz.is_null());
+            let pos = unsafe { CFType::wrap_under_create_rule(pos as CFTypeRef) };
+            let sz = unsafe { CFType::wrap_under_create_rule(sz as CFTypeRef) };
+
+            let mut slots = vec![placeholder; NodeAttr::ALL.len()];
+            slots[NodeAttr::Position.index() as usize] = pos;
+            slots[NodeAttr::Size.index() as usize] = sz;
+            slots[NodeAttr::MinValue.index() as usize] = CFNumber::from(min_val).as_CFType();
+            slots[NodeAttr::MaxValue.index() as usize] = CFNumber::from(max_val).as_CFType();
+
+            let array = CFArray::from_CFTypes(&slots);
+            let raw = array.as_concrete_TypeRef();
+            std::mem::forget(array);
+            super::NodeAttributes::Batch(raw)
+        };
+
+        for (point, size) in [
+            ([f64::NAN, 10.0], [80.0, 24.0]),
+            ([10.0, f64::INFINITY], [80.0, 24.0]),
+            ([f64::NEG_INFINITY, 10.0], [80.0, 24.0]),
+            ([10.0, 20.0], [f64::NAN, 24.0]),
+            ([10.0, 20.0], [f64::INFINITY, 24.0]),
+            ([10.0, 20.0], [80.0, f64::NEG_INFINITY]),
+            ([10.0, 20.0], [0.5, 24.0]),
+        ] {
+            let batch = make_batch(point, size, f64::NAN, f64::INFINITY);
+            assert_eq!(
+                unsafe { batch.screen_rect() },
+                None,
+                "batched screen_rect must reject point={point:?} size={size:?}"
+            );
+            assert_eq!(unsafe { batch.number(NodeAttr::MinValue) }, None);
+            assert_eq!(unsafe { batch.number(NodeAttr::MaxValue) }, None);
+        }
+
+        // Valid negative multi-monitor origin and finite range bounds survive intact.
+        let valid = make_batch([-1440.0, -200.0], [120.0, 32.0], 0.0, 100.0);
+        assert_eq!(
+            unsafe { valid.screen_rect() },
+            Some([-1440.0, -200.0, 120.0, 32.0])
+        );
+        assert_eq!(unsafe { valid.number(NodeAttr::MinValue) }, Some(0.0));
+        assert_eq!(unsafe { valid.number(NodeAttr::MaxValue) }, Some(100.0));
     }
 }

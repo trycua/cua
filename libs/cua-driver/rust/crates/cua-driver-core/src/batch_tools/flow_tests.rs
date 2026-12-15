@@ -355,7 +355,7 @@ async fn a_named_target_that_appears_late_is_waited_for() {
     let result = harness
         .run(json!({"steps": [
             {"wait_for": {"app": "Demo", "text": "Step 2"}},
-            {"click": {"role": "button", "name": "Finish"}, "timeout_ms": 90}
+            {"click": {"role": "button", "name": "Finish"}}
         ]}))
         .await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
@@ -385,6 +385,40 @@ async fn short_wait_rechecks_a_transition_but_zero_timeout_reads_once() {
             assert_eq!(harness.calls("get_window_state").len(), 2);
         }
     }
+}
+
+#[tokio::test]
+async fn a_target_that_appears_just_after_the_first_read_is_found_within_a_short_timeout() {
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().screen = 1;
+    harness.ui.lock().unwrap().finish_delay_reads = 1;
+    let started = std::time::Instant::now();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Finish"}, "timeout_ms": 50}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click").len(), 1);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_missing_target_is_read_a_bounded_number_of_times() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Submit"}, "timeout_ms": 1_000}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let reads = harness.calls("get_window_state").len();
+    // Three early retries on top of the 100 ms cadence (about ten reads).
+    assert!(reads <= 14, "{reads} reads");
 }
 
 #[tokio::test]

@@ -6,6 +6,7 @@
 #
 # Usage: xfce_session.py --task ID --run-index N --condition foreground|background --out DIR
 #                        [--timeout S] -- COMMAND [ARG...]
+# {lab_pid} in COMMAND names the BenchLab process started for this trial. Multi-app tasks have no single PID.
 #
 # One Bench v2 trial on an existing X11 desktop with an EWMH window manager (XFCE/xfwm4 here), run as the desktop
 # user with the session's environment. The X11 counterpart of windows_session.py for the ten public tasks:
@@ -546,6 +547,7 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
             row["harness_error"] = f"pointer park failed: {row['pointer_parked']}"
             return row
         first_window = None
+        lab_pid = ""
         if cdb is not None:
             row["workspace"] = str(cdb.workspace)
             try:
@@ -579,6 +581,7 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
                 stderr=subprocess.STDOUT,
             )
             procs.append(lab)
+            lab_pid = str(lab.pid)
             if not hs.wait_for(lambda: state.exists() and X.windows_of(lab.pid), 30):
                 row["harness_error"] = "BenchLab did not start"
                 return row
@@ -613,12 +616,13 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
             .replace("{out}", str(out))
             .replace("{seed}", str(seed))
             .replace("{mode}", mode)
+            .replace("{lab_pid}", lab_pid)
             for a in command
         ]
         agent = subprocess.Popen(
             argv,
             cwd=str(out),
-            env={**os.environ, "CDB_BRIEF_FILE": str(out / "brief.md")},
+            env={**os.environ, "CDB_BRIEF_FILE": str(out / "brief.md"), "CDB_CONDITION": args.condition},
             start_new_session=True,
         )
         procs.append(agent)

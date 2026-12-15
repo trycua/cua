@@ -9,10 +9,12 @@
 #   python3 launch/xfce_session.py --task IR-02 --run-index 0 --condition background --out /tmp/trial \
 #       --label cua-driver --timeout 360 -- launch/xfce/agent.sh cua-driver
 #
-# ARM is cua-driver or agent-desktop. The agent needs the claude CLI (Claude Code 2.1.316), ANTHROPIC_API_KEY or a
+# To compare a build, set CDB_DRIVER_BIN to the absolute path in both arms. The experimental arm requires
+# 'cua-driver-live {lab_pid}' and optional host grants. Only BenchLab tasks have a single target process.
+# The agent needs the claude CLI (Claude Code 2.1.316), ANTHROPIC_API_KEY or a
 # logged-in session, and the desktop's environment (DISPLAY, DBUS_SESSION_BUS_ADDRESS; AT-SPI running).
 set -euo pipefail
-ARM=${1:?usage: agent.sh cua-driver|agent-desktop}
+ARM=${1:?usage: agent.sh cua-driver|cua-driver-live|agent-desktop}
 CDB_HOME=${CDB_HOME:-$HOME/cdb}
 BRIEF=${CDB_BRIEF_FILE:?CDB_BRIEF_FILE is set by xfce_session.py}
 CLAUDE=${CLAUDE:-claude}
@@ -20,11 +22,38 @@ MODEL=${MODEL:-claude-sonnet-5-5}
 TURNS=${TURNS:-45}
 
 case "$ARM" in
-  cua-driver)
+  cua-driver|cua-driver-live)
     export CUA_DRIVER_RS_TELEMETRY_ENABLED=false DO_NOT_TRACK=1
-    cat > mcp.json <<JSON
-{"mcpServers": {"cua": {"command": "$CDB_HOME/cua-driver-rs-0.38.0-linux-x86_64/cua-driver", "args": ["mcp"]}}}
-JSON
+    driver=${CDB_DRIVER_BIN:-$CDB_HOME/cua-driver-rs-0.38.0-linux-x86_64/cua-driver}
+    args=(mcp)
+    if [[ $ARM == cua-driver-live ]]; then
+      if [[ ! ${2:-} =~ ^[1-9][0-9]*$ || -z ${CDB_DRIVER_BIN:-} ]]; then
+        echo "cua-driver-live needs CDB_DRIVER_BIN and a BenchLab PID" >&2
+        exit 2
+      fi
+      args=(live --pid "$2")
+      shift 2
+      if [[ $# -eq 1 && $1 == --private-xvfb ]]; then
+        args+=("$1")
+      elif [[ $# -gt 0 ]]; then
+        if [[ ${CDB_CONDITION:-} != foreground ]] ||
+          ! { [[ $# -eq 1 && ( $1 == --desktop-hover || $1 == --foreground ) ]] ||
+              [[ $# -eq 2 && $1 == --foreground && $2 == --desktop-hover ]]; }; then
+          echo "invalid live grant for this condition" >&2
+          exit 2
+        fi
+        args+=("$@")
+      fi
+    fi
+    if [[ $driver != /* || ! -x $driver || ! -f $driver ]]; then
+      echo "Cua Driver must be an absolute executable path" >&2
+      exit 2
+    fi
+    python3 - "$driver" "${args[@]}" >mcp.json <<'PY'
+import json
+import sys
+print(json.dumps({"mcpServers": {"cua": {"command": sys.argv[1], "args": sys.argv[2:]}}}))
+PY
     ALLOWED=mcp__cua ;;
   agent-desktop)
     export AGENT_DESKTOP_TELEMETRY=0 DO_NOT_TRACK=1

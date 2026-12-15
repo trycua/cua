@@ -578,6 +578,23 @@ def browser_profile():
                 time.sleep(0.1)
 
 
+def ready_view(live, window, *labels, hint="", check=None):
+    """Wait for one usable observation on busy desktops. Never retry input."""
+    deadline = time.monotonic() + 20
+    while True:
+        args = {"window": window}
+        message = live.request("tools/call", {"name": "computer", "arguments": args})
+        reply = Call("computer", args, message)
+        if check:
+            check()
+        if reply.is_error or time.monotonic() > deadline:
+            raise RuntimeError(f"missing {labels or hint}: {reply.text[:300]}")
+        indices = {name: find_row(reply.text, ".+", f'"{name}"') for name in labels}
+        if hint in reply.text and None not in indices.values():
+            return message["result"]["_meta"]["ai.cua/live"]["view"], indices
+        time.sleep(0.15)
+
+
 def covered_form_check(smoke):
     """A real browser under the GTK fixture, verified by the page and X11."""
     check = "Chromium covered form on private Xvfb"
@@ -598,16 +615,17 @@ def covered_form_check(smoke):
                 raise RuntimeError("GTK window could not take focus")
             pointer = xdo("getmouselocation")
             live = smoke.open_session(live_pid=browser.pid, private_xvfb=True)
-            first = computer(live, {"window": window})
+            first, fields = ready_view(live, window, "Protected", "Record entry")
             # An intercepted select-all must not append text or submit.
-            denied = computer(live, {"view": first["view"], "actions": [
-                {"set": ["Protected", "Forbidden"]}, {"click": "Record entry"},
+            denied = computer(live, {"view": first, "actions": [
+                {"set": [fields["Protected"], "Forbidden"]}, {"click": fields["Record entry"]},
             ]}, refusal="could not verify field focus or whole-field selection")
             if denied["unattempted"] != 1 or xdo("getwindowname", window) != TITLE:
                 raise RuntimeError("continued after a refused edit")
-            result = computer(live, {"view": denied["view"], "actions": [
-                {"click": "Priority"}, {"set": ["Stage", "reviewed"]},
-                {"set": ["Owner", "Ada_4"]}, {"click": "Record entry"},
+            current, fields = ready_view(live, window, "Priority", "Stage", "Owner", "Record entry")
+            result = computer(live, {"view": current, "actions": [
+                {"click": fields["Priority"]}, {"set": [fields["Stage"], "reviewed"]},
+                {"set": [fields["Owner"], "Ada_4"]}, {"click": fields["Record entry"]},
             ]})
             expected = f"{TITLE} | true | Reviewed | Ada_4 | Unchanged"
             if result["completed"] != 4 or xdo("getwindowname", window) != expected:
@@ -666,28 +684,27 @@ def covered_sheet_check(smoke, log):
                     text=True, timeout=30).splitlines()[0])
                 pid = int(xdo("getwindowpid", window))
                 xdo("windowsize", window, 1000, 720, "windowmove", window, 60, 60)
+                live = smoke.open_session(live_pid=pid, private_xvfb=True)
+
+                def check_desktop():
+                    if int(xdo("getwindowfocus")) != smoke.window_id or pointer != xdo("getmouselocation"):
+                        raise RuntimeError("focus or pointer changed")
+
+                # Calc maps its frame early and can activate it again when
+                # the spreadsheet loads. Set up the cover after startup.
+                hint = "Spreadsheet. Current cell "
+                ready_view(live, window, hint=hint)
                 xdo("windowmove", smoke.window_id, 60, 60, "windowactivate", "--sync", smoke.window_id)
                 pointer = xdo("getmouselocation")
-                live = smoke.open_session(live_pid=pid, private_xvfb=True)
-                # Calc maps the frame and menus before the document. Act
-                # only on a view that actually offers cell navigation.
-                deadline = time.monotonic() + 20
-                while True:
-                    args = {"window": window}
-                    message = live.request("tools/call", {"name": "computer", "arguments": args})
-                    reply = Call("computer", args, message)
-                    if reply.is_error or time.monotonic() > deadline:
-                        raise RuntimeError(f"no spreadsheet view: {reply.text[:300]}")
-                    if "Spreadsheet. Current cell A1." in reply.text:
-                        view = message["result"]["_meta"]["ai.cua/live"]
-                        break
+                check_desktop()
                 for address, value in [("B2", "Near"), ("BB41", "Far")]:
-                    view = computer(live, {"view": view["view"], "actions": [
+                    current, _ = ready_view(live, window, hint=hint, check=check_desktop)
+                    view = computer(live, {"view": current, "actions": [
                         {"click": address}, {"insert": value}, {"key": "enter"},
                     ]})
+                    check_desktop()
                 computer(live, {"view": view["view"], "actions": [{"shortcut": "save"}]})
-                if int(xdo("getwindowfocus")) != smoke.window_id or pointer != xdo("getmouselocation"):
-                    raise RuntimeError("focus or pointer changed")
+                check_desktop()
                 deadline = time.monotonic() + 5
                 while before == book.stat().st_mtime_ns:
                     if time.monotonic() > deadline:

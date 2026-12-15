@@ -68,6 +68,7 @@ pub enum Action {
     RightClick(Control),
     Key(String),
     Shortcut(String),
+    Menu(Vec<String>),
     Insert(String),
     Scroll((u32, u32, String, u32)),
     Set((Control, String)),
@@ -113,6 +114,7 @@ impl Action {
             Self::RightClick(_) => "right_click",
             Self::Key(_) => "key",
             Self::Shortcut(_) => "shortcut",
+            Self::Menu(_) => "menu",
             Self::Insert(_) => "insert",
             Self::Scroll(_) => "scroll",
             Self::Set(_) => "set",
@@ -184,7 +186,7 @@ impl View {
         })
     }
 
-    pub fn compile(&self, turn: &Turn) -> Result<Vec<Value>> {
+    pub fn compile(&self, turn: &Turn, menus: bool) -> Result<Vec<Value>> {
         ensure!(turn.view == Some(self.id), "stale or missing view");
         ensure!(
             turn.window.is_none() && !turn.stop,
@@ -201,6 +203,14 @@ impl View {
                 Action::Click(c) => json!({"click":self.target(c)?}),
                 Action::DoubleClick(c) => json!({"double_click":self.target(c)?}),
                 Action::RightClick(c) => json!({"right_click":self.target(c)?}),
+                Action::Menu(path) => {
+                    ensure!(menus, "native menu delivery unavailable in this session");
+                    ensure!(
+                        (1..=16).contains(&path.len()) && path.iter().all(|x| !x.trim().is_empty()),
+                        "menu needs 1 to 16 nonempty labels"
+                    );
+                    json!({"invoke_menu":{"path":path}})
+                }
                 Action::Shortcut(name) => {
                     let (_, key) = SHORTCUTS
                         .iter()
@@ -249,8 +259,28 @@ impl View {
     }
 }
 
-pub fn inventory(delivery: &str) -> Value {
+pub fn inventory(delivery: &str, menus: bool) -> Value {
     let shortcuts: Vec<_> = SHORTCUTS.iter().map(|(name, _)| *name).collect();
+    let mut actions = json!({
+        "click":{"description":"row number, name, or [x,y]"},
+        "double_click":{"description":"row number, name, or [x,y]"},
+        "right_click":{"description":"row number, name, or [x,y]"},
+        "key":{"type":"string","enum":KEYS,"description":"One navigation key in the current window"},
+        "shortcut":{"type":"string","enum":shortcuts,"description":"Application shortcut. Check the resulting view."},
+        "insert":{"type":"string","minLength":1,"description":"Text at the current insertion point. Verify focus first."},
+        "scroll":{"type":"array","minItems":4,"maxItems":4,"description":"[x, y, direction, amount]. up/down/left/right, 1-50 steps."},
+        "set":{"type":"array","minItems":2,"maxItems":2,"description":"[field name or integer row, replacement text or exact combo option]"},
+        "type":{"type":"array","minItems":2,"maxItems":2,"description":"[target, text]. Use a field name, integer row or point."},
+        "hover":{"type":"array","items":{"type":"integer"}},
+        "drag":{"type":"array","items":{"type":"integer"}},
+        "expect":{"type":"string","description":"Wait for visible tree text before continuing"}
+    });
+    if menus {
+        actions["menu"] = json!({
+            "type":"array","minItems":1,"maxItems":16,"items":{"type":"string","minLength":1},
+            "description":"Exact native menu path such as [\"File\",\"Save\"]. Useful when shortcuts are unavailable."
+        });
+    }
     json!({"tools":[{
         "name":"computer",
         "description":format!("Live control of the host-selected app. {delivery} {}", concat!(
@@ -269,20 +299,7 @@ pub fn inventory(delivery: &str) -> Value {
             "view":{"type":"integer","description":"Required with actions. Single use."},
             "window":{"type":"integer"},
             "actions":{"type":"array","maxItems":12,"items":{"type":"object","minProperties":1,"maxProperties":1,
-                "additionalProperties":false,"properties":{
-                    "click":{"description":"row number, name, or [x,y]"},
-                    "double_click":{"description":"row number, name, or [x,y]"},
-                    "right_click":{"description":"row number, name, or [x,y]"},
-                    "key":{"type":"string","enum":KEYS,"description":"One navigation key in the current window"},
-                    "shortcut":{"type":"string","enum":shortcuts,"description":"Application shortcut. Check the resulting view."},
-                    "insert":{"type":"string","minLength":1,"description":"Text at the current insertion point. Verify focus first."},
-                    "scroll":{"type":"array","minItems":4,"maxItems":4,"description":"[x, y, direction, amount]. up/down/left/right, 1-50 steps."},
-                    "set":{"type":"array","minItems":2,"maxItems":2,"description":"[field name or integer row, replacement text or exact combo option]"},
-                    "type":{"type":"array","minItems":2,"maxItems":2,"description":"[target, text]. Use a field name, integer row or point."},
-                    "hover":{"type":"array","items":{"type":"integer"}},
-                    "drag":{"type":"array","items":{"type":"integer"}},
-                    "expect":{"type":"string","description":"Wait for visible tree text before continuing"}
-                }}},
+                "additionalProperties":false,"properties":actions}},
             "wait_ms":{"type":"integer","maximum":3000,"minimum":0,"description":"Wait up to this long before returning the new view, after any actions"},
             "wait_for":{"enum":["change","window"],"description":"Wait for a visual change or a window change. Defaults to 1500ms when specified."},
             "replay":{"type":"boolean","description":"Include recent distinct preview frames before the current view"},
@@ -340,6 +357,10 @@ mod tests {
                 "unsupported shortcut",
             ),
             (
+                json!({"view":7,"actions":[{"menu":["File"," "]}]}),
+                "menu needs 1 to 16 nonempty labels",
+            ),
+            (
                 json!({"view":7,"actions":[{"insert":""}]}),
                 "empty insertion",
             ),
@@ -361,7 +382,7 @@ mod tests {
             ),
         ] {
             let turn = serde_json::from_value(args).unwrap();
-            assert_eq!(view().compile(&turn).unwrap_err().to_string(), error);
+            assert_eq!(view().compile(&turn, true).unwrap_err().to_string(), error);
         }
     }
 
@@ -398,13 +419,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            view().compile(&t).unwrap(),
+            view().compile(&t, true).unwrap(),
             vec![
                 json!({"set_value":{"element_token":"s00000003:0","value":"Name"}}),
                 json!({"click":{"name":"0"}}),
                 json!({"click":{"name":"Save"}}),
                 json!({"expect":{"text":"Saved","timeout_ms":1500}}),
             ]
+        );
+    }
+
+    #[test]
+    fn native_menus_are_advertised_and_accepted_only_on_eligible_routes() {
+        let t: Turn = serde_json::from_value(json!({
+            "view":7, "actions":[{"click":"Edit"},{"menu":["File","Save"]}]
+        }))
+        .unwrap();
+        for available in [false, true] {
+            let tool = inventory("", available);
+            let actions =
+                &tool["tools"][0]["inputSchema"]["properties"]["actions"]["items"]["properties"];
+            assert!(actions["click"].is_object());
+            assert_eq!(actions["menu"].is_object(), available);
+        }
+        assert_eq!(
+            view().compile(&t, false).unwrap_err().to_string(),
+            "native menu delivery unavailable in this session"
+        );
+        assert_eq!(
+            view().compile(&t, true).unwrap()[1],
+            json!({"invoke_menu":{"path":["File","Save"]}})
         );
     }
 
@@ -421,7 +465,7 @@ mod tests {
             "ctrl"
         };
         assert_eq!(
-            view().compile(&t).unwrap(),
+            view().compile(&t, true).unwrap(),
             vec![
                 json!({"press_key":{"key":"f","modifiers":[primary]}}),
                 json!({"type_text":{"text":"Ada"}}),
@@ -442,7 +486,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            view().compile(&t).unwrap(),
+            view().compile(&t, true).unwrap(),
             vec![
                 json!({"press_key":{"key":"down"}}),
                 json!({"scroll":{"x":24,"y":52,"direction":"up","amount":2}}),

@@ -84,7 +84,11 @@ For keyboard workflows, the actor can type at an already verified insertion
 point or address a specific field. Alongside navigation keys, the prototype
 accepts four common application shortcuts for finding text, selecting all,
 saving and undoing. Driver supplies their platform modifiers. An app can
-rebind these keys. The actor must confirm their effects.
+rebind these keys. An exact menu path can reach commands without keyboard
+input. On X11 the SDK can target an app's accessible menu tree without
+opening it. Windows and macOS routes can activate a window, so the prototype
+requires the foreground grant for menu paths on those platforms. Wayland
+has no XID-based native menu route. The actor must confirm the effect.
 
 **The client can account for effects.** The result includes ordered step
 receipts and a monotonic timeline. A capture begun before the call has a

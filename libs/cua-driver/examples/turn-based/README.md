@@ -38,12 +38,15 @@ Use a disposable desktop. Choose a test app you have permission to observe and c
 | Insert text into a target | `{"type":[3,"Ada"]}` |
 | Type at an already verified insertion point | `{"insert":"Ada"}` |
 | Send an application shortcut | `{"shortcut":"find"}`, `select_all`, `undo`, `save` |
+| Invoke a native menu command where available | `{"menu":["File","Save"]}` |
 | Navigate | `{"key":"tab"}`, `{"key":"enter"}`, `{"key":"down"}` (one key, see the tool schema for the allowlist) |
 | Hover or drag in the window | `{"hover":[240,35]}`, `{"drag":[20,50,20,80]}` |
 | Scroll at a point | `{"scroll":[150,80,"down",3]}` (up/down/left/right, 1–50 steps) |
 | Require tree text before continuing | `{"expect":"Ready"}` (up to 1.5 seconds) |
 
 For keyboard-driven workflows, `{"shortcut":"select_all"}` followed by `{"insert":"Replacement"}` keeps the current selection until typing begins. Verify the intended field already has focus. Shortcuts send Command on macOS or Control on Windows and Linux with F, A, Z or S. Apps may customize these keys. Check the resulting view, especially after a save. A dialog interrupts the program.
+
+When a keyboard route is unavailable in the background, try a named control or an exact menu path. Driver never retries an action in the foreground. `menu` uses the SDK’s native menu action with the current PID and window. The path takes 1–16 nonempty labels, including the top-level menu. X11 supports background invocation when the app exposes its items without opening a menu. Windows and macOS require foreground permission for this action because their native routes can activate a window. A macOS Save may also require per-app Automation consent. The X11 menu route is unavailable on Wayland.
 
 Use full control names where available. A row index is an unquoted JSON integer. Use `{"click":0}` for row `[0]` and `{"click":{"name":"0"}}` to find a button labeled “0”. Driver rejects ambiguous strings such as `"0"` before dispatching any step. A named action or check uses a separate lookup session so it cannot replace the numbered controls in the actor’s view. A row always refers to its original snapshot, even if the list has since reordered. A rejected program consumes its view and can return a fresh one in the same reply.
 

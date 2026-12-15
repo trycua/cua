@@ -134,10 +134,10 @@ fn desktop_point(view: &View, bounds: &Value, [x, y]: [u32; 2]) -> Result<(i32, 
     Ok((offset("x", x)?, offset("y", y)?))
 }
 
-// The typed pointer receipt reports dispatch through effect, whereas
+// A direct action receipt reports dispatch through effect, whereas
 // run_steps reports ok. Neither means the app achieved the desired result.
-fn dispatched(desktop_hover: bool, data: &Value) -> bool {
-    if desktop_hover {
+fn dispatched(direct: bool, data: &Value) -> bool {
+    if direct {
         matches!(data["effect"].as_str(), Some("confirmed" | "unverifiable"))
     } else {
         data["ok"] == true
@@ -145,6 +145,20 @@ fn dispatched(desktop_hover: bool, data: &Value) -> bool {
 }
 
 impl Live {
+    // The Linux menu tool binds an XID and honors background delivery.
+    // Other native menu routes may activate a window. Keep them out of a
+    // background session even if the model constructs the action by hand.
+    fn menus(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.foreground
+        }
+    }
+
     fn delivery_notice(&self) -> String {
         let mut notice = String::from(if self.foreground {
             "Foreground delivery can change focus and move the pointer."
@@ -188,17 +202,24 @@ impl Live {
             let args = json!({"scope":"desktop","session":session,"x":x,"y":y,"dwell_ms":1200});
             return call(&self.driver, "move_cursor", args).await;
         }
-        let args = json!({
+        let mut args = json!({
             "pid":self.driver.target.pid,
             "window_id":window,
             "session":session,
-            "delivery_mode":if self.foreground {"foreground"} else {"background"},
-            "steps":[step]
+            "delivery_mode":if self.foreground {"foreground"} else {"background"}
         });
+        let tool = if let Some(menu) = step.get("invoke_menu") {
+            // invoke_menu is a direct SDK action, outside run_steps.
+            args["path"] = menu["path"].clone();
+            "invoke_menu"
+        } else {
+            args["steps"] = json!([step]);
+            "run_steps"
+        };
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
         let _target =
             platform_linux::input::focus_guard::live::for_window(self.driver.target.pid, window)?;
-        call(&self.driver, "run_steps", args).await
+        call(&self.driver, tool, args).await
     }
 
     async fn stop_camera(&mut self) {
@@ -218,6 +239,11 @@ impl Live {
 
     async fn turn(&mut self, turn: Turn, log: &mut Journal) {
         if let Err(error) = self.run_turn(turn, log).await {
+            if self.stopped || self.driver.target.verify().is_err() {
+                self.stop().await;
+                log.fail(error.to_string());
+                return;
+            }
             self.view = None;
             self.stop_camera().await;
             log.fail(format!(
@@ -249,7 +275,7 @@ impl Live {
             turn.window
         } else {
             let view = self.view.take().context("observe with {} before acting")?;
-            match view.compile(&turn) {
+            match view.compile(&turn, self.menus()) {
                 // A bad program consumes the view but doesn't end observation.
                 // Never honor a window selector smuggled into an action turn.
                 Err(err) => log.fail(format!("{err}. No actions sent.")),
@@ -441,11 +467,31 @@ impl Live {
             let reply = self
                 .dispatch(view.window, action.session(), &step, desktop)
                 .await?;
-            log.push(format!(
-                "Action {n}: {}",
-                reply.text.chars().take(1100).collect::<String>()
-            ));
-            let ok = !reply.is_error && dispatched(desktop.is_some(), &structured(&reply)?);
+            let data = if reply.is_error {
+                structured(&reply).unwrap_or_default()
+            } else {
+                structured(&reply)?
+            };
+            let direct = desktop.is_some() || matches!(action, program::Action::Menu(_));
+            let ok = !reply.is_error && dispatched(direct, &data);
+            if !ok
+                && (reply.error_code.as_deref() == Some("background_unavailable")
+                    || data["steps"][0]["code"] == "background_unavailable")
+            {
+                // The SDK can recommend explicit foreground escalation. A
+                // live actor has no authority to change the host's grant.
+                let alternative = if self.menus() {
+                    " or an exact native menu path"
+                } else {
+                    ""
+                };
+                log.push(format!("Action {n}: background_unavailable. This input cannot run in the background. Try a named control{alternative}. Only the host can grant foreground input."));
+            } else {
+                log.push(format!(
+                    "Action {n}: {}",
+                    reply.text.chars().take(1100).collect::<String>()
+                ));
+            }
             log.receipt(ok);
             if !ok {
                 break;

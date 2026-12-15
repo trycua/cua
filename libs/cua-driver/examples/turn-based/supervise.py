@@ -29,6 +29,7 @@ OPERATIONS = {
     "double_click": "Double-clicking",
     "right_click": "Opening a menu",
     "key": "Pressing a key",
+    "menu": "Choosing a menu item",
     "shortcut": "Using a shortcut",
     "insert": "Typing",
     "hover": "Hovering",

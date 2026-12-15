@@ -521,14 +521,27 @@ def live_host_check(smoke):
         plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": target}]}
         if computer(live, plan)["completed"] != 2:
             raise RuntimeError("missing click or expectation receipt")
-        if computer(live, plan, refusal="stale or missing view")["attempted"] != 0:
+        fresh = computer(live, plan, refusal="stale or missing view")
+        if fresh["attempted"] != 0:
             raise RuntimeError("reused view dispatched input")
+        expected = before + 1
+        if not WINDOWS:
+            # Exercise the exact native GTK menu path on the new view.
+            # Windows UIA can activate a window, so only a foreground
+            # session may request that route on Windows.
+            expected += 1
+            target = f"Count: {expected}"
+            menu = {"view": fresh["view"], "actions": [
+                {"menu": ["Counter", "Add one"]}, {"expect": target},
+            ]}
+            if computer(live, menu)["completed"] != 2:
+                raise RuntimeError("missing menu or expectation receipt")
         computer(live, {"stop": True})
         if live.request("resources/read", PREVIEW).get("error", {}).get("code") != -32002:
             raise RuntimeError("preview survived stop")
         after = count_value(tree(smoke.wait_for_text(target)))
-        if after != before + 1:
-            raise RuntimeError(f"independent count changed from {before} to {after}")
+        if after != expected:
+            raise RuntimeError(f"expected independent count {expected}, got {after}")
         smoke.record(check, "pass", f"{view['source']}, {before} -> {after}")
     except Exception as error:  # noqa: BLE001 - report a failed row, without image data
         smoke.record(check, "fail", f"{type(error).__name__}: {error}")

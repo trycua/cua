@@ -549,6 +549,45 @@ fn invalid_browser_state_arguments(detail: impl Into<String>) -> ToolResult {
     }))
 }
 
+/// Error for a call that completes neither mode. `get_browser_state` has two
+/// modes that the top-level schema cannot express (Bedrock rejects
+/// `anyOf`/`oneOf`), so the error names both.
+fn missing_mode_arguments(args: &Value) -> ToolResult {
+    let have = |field: &str| present(args, field);
+    let provided: Vec<&str> = ["pid", "window_id", "target_id", "tab_id"]
+        .into_iter()
+        .filter(|field| have(field))
+        .collect();
+    let given = if provided.is_empty() {
+        "none of pid, window_id, target_id, tab_id were provided".to_owned()
+    } else {
+        format!("got only {}", provided.join(", "))
+    };
+    let missing = if have("pid") || have("window_id") {
+        let missing: Vec<&str> = ["pid", "window_id"]
+            .into_iter()
+            .filter(|field| {
+                !(*field == "pid" && args.get("pid").is_some_and(Value::is_i64)
+                    || *field == "window_id" && args.get("window_id").is_some_and(Value::is_u64))
+            })
+            .collect();
+        format!(
+            " Bind mode is missing a valid integer {}.",
+            missing.join(" and ")
+        )
+    } else if have("tab_id") {
+        " tab_id without a string target_id cannot select snapshot mode: add target_id \
+         from the prior bind call."
+            .to_owned()
+    } else {
+        String::new()
+    };
+    invalid_browser_state_arguments(format!(
+        "{given}. Pass either bind mode: pid + window_id (native browser window), or \
+         snapshot mode: target_id + tab_id (from a prior bind call).{missing}"
+    ))
+}
+
 fn present(args: &Value, field: &str) -> bool {
     args.get(field).is_some_and(|value| !value.is_null())
 }
@@ -656,7 +695,8 @@ impl GetBrowserStateTool {
             description: "Read-only browser inspection. Mode 1 (bind): pass pid + \
                 window_id of a native browser window to classify it, correlate it to \
                 a CDP target (exact-or-refuse), and mint a session-scoped target id \
-                plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. The \
+                plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. Provide a complete \
+                pair: (pid, window_id) OR (target_id, tab_id). The \
                 dom_refs_v1 compatibility format returns composed DOM refs. \
                 semantic_v2 joins accessibility, DOM, layout, and viewport state; \
                 ranks visible content before retained/offscreen state; and returns a \
@@ -835,7 +875,10 @@ impl Tool for GetBrowserStateTool {
                 None => {
                     return BrowserRefusal::new(
                         BrowserRefusalCode::BrowserTabRequired,
-                        "snapshot mode requires a tab_id from a prior bind",
+                        "snapshot mode requires both target_id and tab_id, but tab_id is missing \
+                         or is not a string: pass the tab_id returned by the prior bind call alongside target_id. \
+                         get_browser_state takes either bind mode (pid + window_id) or \
+                         snapshot mode (target_id + tab_id)",
                     )
                     .to_tool_result()
                 }
@@ -1043,13 +1086,12 @@ impl Tool for GetBrowserStateTool {
                 "include_snapshot applies only in snapshot mode (target_id + tab_id)",
             );
         }
-        let pid = match args.require_i64("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let window_id = match args.require_u64("window_id") {
-            Ok(v) => v,
-            Err(e) => return e,
+        let (pid, window_id) = match (
+            args.get("pid").and_then(Value::as_i64),
+            args.get("window_id").and_then(Value::as_u64),
+        ) {
+            (Some(pid), Some(window_id)) => (pid, window_id),
+            _ => return missing_mode_arguments(&args),
         };
         let session = match require_explicit_session(&args) {
             Ok(s) => s,
@@ -4451,6 +4493,107 @@ mod tests {
         assert_eq!(structured["code"], "invalid_arguments", "{structured}");
         assert_eq!(structured["tool"], "get_browser_state");
         structured["detail"].as_str().expect("detail").to_owned()
+    }
+
+    #[tokio::test]
+    async fn incomplete_mode_arguments_name_both_modes() {
+        let cases = [
+            json!({}),
+            json!({ "session": "run-1" }),
+            json!({ "pid": 1, "session": "run-1" }),
+            json!({ "window_id": 7, "session": "run-1" }),
+            json!({ "tab_id": "tab-fixture", "session": "run-1" }),
+            json!({ "pid": 1, "tab_id": "tab-fixture", "session": "run-1" }),
+            json!({ "window_id": 7, "tab_id": "tab-fixture", "session": "run-1" }),
+            json!({ "pid": "1", "window_id": 7, "session": "run-1" }),
+            json!({ "pid": 1, "window_id": "7", "session": "run-1" }),
+            json!({ "pid": true, "window_id": 7 }),
+            json!({ "pid": 1.5, "window_id": 7 }),
+            json!({ "pid": u64::MAX, "window_id": 7 }),
+            json!({ "pid": 1, "window_id": -1 }),
+            json!({ "pid": 1, "window_id": 7.5 }),
+            json!({ "pid": null, "window_id": null, "target_id": null, "tab_id": null }),
+        ];
+        for args in cases {
+            let detail = invalid_arguments_detail(args.clone()).await;
+            assert!(
+                detail.contains("pid + window_id") && detail.contains("target_id + tab_id"),
+                "{args}: {detail}"
+            );
+        }
+        let detail = invalid_arguments_detail(json!({ "pid": 1 })).await;
+        assert!(detail.contains("got only pid"), "{detail}");
+        assert!(
+            detail.contains("missing a valid integer window_id"),
+            "{detail}"
+        );
+        let detail = invalid_arguments_detail(json!({ "window_id": 7 })).await;
+        assert!(detail.contains("missing a valid integer pid"), "{detail}");
+        for args in [
+            json!({ "tab_id": "t" }),
+            json!({ "tab_id": "t", "target_id": null }),
+            json!({ "tab_id": "t", "target_id": 7 }),
+        ] {
+            let detail = invalid_arguments_detail(args).await;
+            assert!(detail.contains("add target_id"), "{detail}");
+            assert!(detail.contains("string target_id"), "{detail}");
+        }
+        let detail = invalid_arguments_detail(json!({})).await;
+        assert!(detail.contains("none of"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn target_without_tab_names_both_modes_and_keeps_refusal_code() {
+        for args in [
+            json!({ "target_id": "bt-fixture", "session": "run-1" }),
+            json!({ "target_id": "bt-fixture", "tab_id": null, "session": "run-1" }),
+            json!({ "target_id": "bt-fixture", "tab_id": 7, "session": "run-1" }),
+            json!({ "target_id": "bt-fixture", "pid": 1, "window_id": 7, "session": "run-1" }),
+        ] {
+            let result = GetBrowserStateTool::new(engine()).invoke(args).await;
+            let s = structured(&result);
+            let message = s["refusal"]["message"].as_str().expect("refusal message");
+            assert_eq!(s["status"], "refused", "{s}");
+            assert_eq!(s["refusal"]["code"], "browser_tab_required", "{s}");
+            assert!(
+                message.contains("pid + window_id") && message.contains("target_id + tab_id"),
+                "{s}"
+            );
+            assert!(message.contains("string"), "{s}");
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_modes_keep_their_existing_routing() {
+        for (args, code) in [
+            (
+                json!({ "pid": 2, "window_id": 7, "session": "run-1" }),
+                "browser_route_unavailable",
+            ),
+            (
+                json!({ "target_id": "bt-fixture", "tab_id": "tab-fixture", "session": "run-1" }),
+                "browser_binding_stale",
+            ),
+            // A target_id still selects snapshot mode even with bind fields.
+            (
+                json!({ "pid": 2, "window_id": 7, "target_id": "bt-fixture", "tab_id": "tab-fixture", "session": "run-1" }),
+                "browser_binding_stale",
+            ),
+        ] {
+            let result = GetBrowserStateTool::new(engine()).invoke(args).await;
+            let s = structured(&result);
+            assert_eq!(s["status"], "refused", "{s}");
+            assert_eq!(s["refusal"]["code"], code, "{s}");
+        }
+    }
+
+    #[test]
+    fn get_browser_state_description_requires_a_complete_mode() {
+        let tool = GetBrowserStateTool::new(engine());
+        assert!(tool
+            .def()
+            .description
+            .contains("Provide a complete pair: (pid, window_id) OR (target_id, tab_id)"));
     }
 
     #[tokio::test]

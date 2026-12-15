@@ -90,7 +90,7 @@ impl Journal {
             let status = if self.answered < self.attempted {
                 "Last dispatch has no reliable receipt and may have run."
             } else if self.completed < self.attempted {
-                "The failed step may have had an effect."
+                "Check the failed step's receipt before retrying."
             } else if self.completed == 0 {
                 "No actions sent."
             } else {
@@ -224,6 +224,8 @@ impl Live {
             "delivery_mode":if self.foreground {"foreground"} else {"background"},
             "steps":[step]
         });
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        let _target = platform_linux::input::focus_guard::live::for_window(self.pid, window)?;
         call(&self.driver, "run_steps", args).await
     }
 

@@ -1345,6 +1345,18 @@ impl Tool for ClickTool {
             {
                 let observed_for_ax = observed.clone();
                 let guard_pid = (!delivery.is_foreground()).then_some(pid);
+                #[cfg(feature = "experimental-live")]
+                if guard_pid.is_some() && !crate::wayland::is_wayland() {
+                    if let Err(reason) =
+                        crate::input::focus_guard::live::before_ax_click(pid, xid_hint).await
+                    {
+                        let message = format!("No click sent: {reason}. Check the new view.");
+                        return ToolResult::error(message.clone()).with_structured(json!({
+                            "status":"refused", "effect":"none", "code":"live_window_changed",
+                            "refusal":{"code":"live_window_changed", "message":message}
+                        }));
+                    }
+                }
                 let ax_result = match tokio::time::timeout(
                     ELEMENT_AX_BUDGET,
                     tokio::task::spawn_blocking(move || {

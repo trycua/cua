@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
@@ -19,6 +20,8 @@ PREVIEW = AnyUrl("cua://live/preview")
 
 
 async def exercise(client, fixture, updates):
+    latest = {}
+
     async def command(line):
         fixture.stdin.write(f"{line}\n".encode())
         return (await fixture.stdout.readline()).decode().strip()
@@ -28,8 +31,9 @@ async def exercise(client, fixture, updates):
         message = "\n".join(item.text for item in reply.content if item.type == "text")
         if bool(reply.isError) != bool(error) or (error and error not in message):
             raise RuntimeError(message)
+        latest.update(reply.meta["ai.cua/live"])
         if completed is not None:
-            assert reply.meta["ai.cua/live"]["completed"] == completed
+            assert latest["completed"] == completed
         return message
 
     async def no_preview():
@@ -54,6 +58,7 @@ async def exercise(client, fixture, updates):
     await no_preview()
     assert await command("0 Continue") == "armed"
     assert "Current view 1" in await turn()
+    parent = latest["window"]
     first = await preview()
     # Simulate inference while the app changes independently of the client.
     assert await command("50 Cancel") == "armed"
@@ -85,8 +90,21 @@ async def exercise(client, fixture, updates):
     )
     assert "Confirm review" in report and "Dismiss" in report
     assert await command("log") == "Continue Completed Review"
-    report = await turn(view=6, actions=[{"click": "Dismiss"}], wait_for="window")
-    assert "Current view 7" in report and "Turn fixture" in report
+    # Selecting the parent explicitly must not let an accessibility action
+    # press a button that the dialog blocks for an ordinary user.
+    dialog = latest["window"]
+    assert dialog != parent
+    await turn(window=parent)
+    await turn(
+        "No click sent: a modal dialog blocks the live click window",
+        completed=0,
+        view=latest["view"],
+        actions=[{"click": "Review"}],
+    )
+    assert await command("log") == "Continue Completed Review"
+    await turn(window=dialog)
+    report = await turn(view=latest["view"], actions=[{"click": "Dismiss"}], wait_for="window")
+    assert latest["window"] == parent and "Turn fixture" in report
     # A local viewer can read during a pending turn. A second actor cannot queue input.
     watching = asyncio.create_task(turn(wait_for="window", wait_ms=1800))
     await asyncio.sleep(0.15)
@@ -94,12 +112,12 @@ async def exercise(client, fixture, updates):
     assert await command("0 Changed") == "armed"
     assert await preview() != first and not watching.done()
     try:
-        await turn(view=7, actions=[{"click": 0}])
+        await turn(view=latest["view"], actions=[{"click": 0}])
     except McpError as err:
         assert err.error.code == -32000
     else:
         raise AssertionError("second plan accepted during an active turn")
-    assert "Current view 8" in await watching
+    assert 'button "Changed"' in await watching
     assert await command("log") == "Continue Completed Review"
     await client.unsubscribe_resource(PREVIEW)
     await turn(stop=True)
@@ -108,9 +126,13 @@ async def exercise(client, fixture, updates):
     print("Stale input refused, transitions verified, dialog interrupted plan, stop held.")
 
 
-async def interrupt(client, fixture):
+async def interrupt(client, fixture, supervised):
     """Interrupt on a receipt, without guessing the time needed for the first click."""
     await client.initialize()
+    if supervised:
+        assert [t.name for t in (await client.list_tools()).tools] == ["computer"]
+        invalid = await client.call_tool("computer", {"actions": 2})
+        assert invalid.isError and "Expected an action list" in invalid.content[0].text
     view = await client.call_tool("computer", {})
     assert not view.isError
     first = asyncio.Event()
@@ -127,22 +149,26 @@ async def interrupt(client, fixture):
     await asyncio.wait_for(first.wait(), 5)
     assert not (await client.call_tool("computer", {"stop": True})).isError
     try:
-        await running
+        receipt = await running
     except McpError as err:
-        assert err.error.code == -32800
+        assert not supervised and err.error.code == -32800
         data = err.error.data
-        counts = data["_meta"]["ai.cua/live"]
-        assert counts["completed"] == 1 and counts["unattempted"] >= 1
-        assert counts["missing_receipt"] == (counts["attempted"] == 2)
-        assert counts["view"] is None and all(c["type"] == "text" for c in data["content"])
     else:
-        raise AssertionError("running plan ignored stop")
+        # The MCP SDK server relays the interrupted call as a tool error.
+        assert supervised and receipt.isError
+        data = receipt.model_dump(by_alias=True)
+        denied = await client.call_tool("computer", plan)
+        assert denied.isError and "No input queued" in denied.content[0].text
+    counts = data["_meta"]["ai.cua/live"]
+    assert counts["completed"] == 1 and counts["unattempted"] >= 1
+    assert counts["missing_receipt"] == (counts["attempted"] == 2)
+    assert counts["view"] is None and all(c["type"] == "text" for c in data["content"])
     fixture.stdin.write(b"log\n")
     assert (await fixture.stdout.readline()).decode().strip() == "Continue Completed Review Changed"
     print("Stopped a running plan after the first receipt. No later click reached the app.")
 
 
-async def main(binary):
+async def main(driver, supervised):
     fixture = await asyncio.create_subprocess_exec(
         "/usr/bin/python3",
         str(Path(__file__).with_name("fixture.py")),
@@ -154,7 +180,7 @@ async def main(binary):
         await fixture.stdout.readline()
         with tempfile.TemporaryDirectory() as home:
             server = StdioServerParameters(
-                command=str(binary.resolve()),
+                command=str(driver.resolve()),
                 args=["live", "--pid", str(fixture.pid)],
                 env=dict(
                     os.environ,
@@ -177,8 +203,16 @@ async def main(binary):
                 ClientSession(*streams, message_handler=on_message) as client,
             ):
                 await exercise(client, fixture, updates)
+            if supervised:
+                server.args = [
+                    str(Path(__file__).with_name("supervise.py")),
+                    server.command,
+                    "--pid",
+                    str(fixture.pid),
+                ]
+                server.command = sys.executable
             async with stdio_client(server) as streams, ClientSession(*streams) as client:
-                await interrupt(client, fixture)
+                await interrupt(client, fixture, supervised)
     finally:
         fixture.terminate()
         await fixture.wait()
@@ -187,4 +221,7 @@ async def main(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
-    asyncio.run(main(parser.parse_args().driver))
+    parser.add_argument(
+        "--supervised", action="store_true", help="exercise stop through the Tk console"
+    )
+    asyncio.run(main(**vars(parser.parse_args())))

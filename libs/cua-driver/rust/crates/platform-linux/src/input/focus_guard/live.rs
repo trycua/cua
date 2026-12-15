@@ -8,7 +8,7 @@
 use super::{FocusSnapshot, X};
 use anyhow::{bail, ensure, Context, Result};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, watch};
@@ -27,6 +27,76 @@ use x11rb::protocol::Event;
 type Delivery = (u32, Instant, FocusSnapshot);
 static DELIVERIES: LazyLock<broadcast::Sender<Delivery>> =
     LazyLock::new(|| broadcast::channel(4).0);
+
+// The dedicated stdio process admits exactly one actor. Platform tools
+// may run on a different task from the SDK caller. Keep the constraint
+// active across that handoff, including while the agent cursor glides.
+#[derive(Clone, Copy)]
+enum Dispatch {
+    Standard,
+    Active(u32, u64),
+    Revoked,
+}
+
+static DISPATCH: Mutex<Dispatch> = Mutex::new(Dispatch::Standard);
+
+#[must_use = "the live grant must outlive the SDK call"]
+pub struct ActionWindow(());
+
+pub fn for_window(pid: u32, window: u64) -> Result<ActionWindow> {
+    let mut state = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
+    ensure!(
+        !matches!(*state, Dispatch::Active(..)),
+        "another live dispatch is in progress"
+    );
+    *state = Dispatch::Active(pid, window);
+    Ok(ActionWindow(()))
+}
+
+impl Drop for ActionWindow {
+    fn drop(&mut self) {
+        // A cancelled SDK call can still have a worker in the cursor glide.
+        // Never let that worker continue as a standard, unscoped caller.
+        *DISPATCH.lock().unwrap_or_else(|e| e.into_inner()) = Dispatch::Revoked;
+    }
+}
+
+/// AT-SPI can activate a button behind a modal even when a pointer could
+/// not. Recheck after the cursor glide and before AX delivery. A transient
+/// may belong to a portal or a different process, so follow its parent.
+pub(crate) async fn before_ax_click(pid: u32, window: Option<u64>) -> Result<()> {
+    let expected = match *DISPATCH.lock().unwrap_or_else(|e| e.into_inner()) {
+        Dispatch::Standard => return Ok(()),
+        Dispatch::Revoked => bail!("live dispatch ended"),
+        Dispatch::Active(pid, window) => (pid, window),
+    };
+    let window = window.context("missing live click window")?;
+    ensure!(expected == (pid, window), "live click target changed");
+    let target = Window::try_from(window)?;
+    crate::input::action::spawn_blocking_bounded(
+        "live click check",
+        Duration::from_secs(1),
+        move || {
+            let x = X::open()?;
+            let clients = x.client_list();
+            ensure!(
+                clients.contains(&target)
+                    && x.window_pid(target) == Some(pid)
+                    && x.window_viewable(target),
+                "cannot verify live click window"
+            );
+            ensure!(
+                !clients.into_iter().any(|id| id != target
+                    && x.transient_of(id, target)
+                    && x.window_viewable(id)
+                    && crate::x11::window_is_modal(id.into())),
+                "a modal dialog blocks the live click window"
+            );
+            Ok(())
+        },
+    )
+    .await?
+}
 
 // Direct AT-SPI edits do not normally run the input focus guard. They can
 // still cause an application to open a delayed dialog after returning.

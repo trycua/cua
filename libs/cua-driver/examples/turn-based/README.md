@@ -49,6 +49,27 @@ Programs have at most 12 actions. Driver checks the 10-second deadline between a
 - `{"wait_for":"change"}` also accepts visual changes since the last view, including a sampled transition that has already reverted. Both waits default to 1,500 ms. Override with `wait_ms` up to 3,000 ms. A timeout returns a new observation. Use an explicit check for a required outcome.
 - `{"replay":true}` adds recently observed frames before the current screenshot. Each has a sequence number and age. The report counts new frames and overwrites. Only the final action frame grounds input.
 
+### Watch and stop a model
+
+For a client that only uses MCP tools, [supervise.py](supervise.py) opens a local window on the same desktop. It shows the latest preview, its age and the operation in progress. Action labels omit typed values. The preview itself can contain sensitive information.
+
+Use Python 3.11+ with Tk, Pillow and the Python MCP SDK 1.x. Install `mcp>=1.30,<2` and `Pillow>=10` into a virtual environment with Tk available. Replace the MCP entry above with this one, using absolute paths.
+
+```json
+{
+  "mcpServers": {
+    "cua": {
+      "command": "/absolute/path/to/venv/bin/python",
+      "args": ["/absolute/path/to/supervise.py", "/absolute/path/to/cua-driver", "--pid", "1234"]
+    }
+  }
+}
+```
+
+Press **Stop**, press **Esc** while the console has focus, or close its window. This ends the session. Any input already dispatched may still take effect. An interrupted program returns a tool error with the partial receipt. Reconnect to authorize a new session.
+
+The console runs the driver as a child, coalesces preview updates, and exposes only `computer` to the model. It requires no extra socket or recording. Keep it clear of the target if using `--foreground`. The console can take focus like any other window. Benchmark runs use the direct driver.
+
 ### Viewer and interruption protocol
 
 A viewer can use standard MCP resources on the **same** connection. Subscribe to `cua://live/preview` with `resources/subscribe`, then `resources/read` when `notifications/resources/updated` arrives. An initial read after subscribing picks up an existing frame. Read only as fast as the display needs. The resource has a base64 image blob and `_meta` fields `window`, `sequence`, `age_ms` and `display_only`. Sequences restart on a new stream. Updates coalesce and a gap may include intermediate UI states. Error `-32002` means no preview is available. An idle viewer cannot start capture, renew the lease or mint an action view.
@@ -65,7 +86,7 @@ The display-only worker reads through the SDK without walking the accessibility 
 | --- | --- |
 | macOS | A window-scoped ScreenCaptureKit stream requires existing screen recording permission and Driver capture consent. Input has separate permissions. |
 | Windows | Windows Graphics Capture uses a window frame pool on a dedicated thread. Capture indicators remain under OS control for the stream. |
-| X11 | Requires XDamage, XFixes and automatic XComposite redirection. Driver waits for initially obscured areas to repaint before returning any pixels. On supporting WMs it can request that a newly raised transient move back below the still-active user's window after a background action. A brief raise is possible. |
+| X11 | Requires XDamage, XFixes and automatic XComposite redirection. Driver waits for initially obscured areas to repaint before returning any pixels. A background AT-SPI click requires an EWMH stacking list. Driver checks it again after the cursor moves and refuses a click behind a mapped modal transient. On supporting window managers it can request that a newly raised transient move back below the still-active user's window after a background action. A brief raise is possible. |
 | Wayland | Sampled capture subject to the compositor's window identification and capture support. A view can be unavailable. |
 
 On macOS and Windows, if the native subscription cannot supply a first frame, Driver reports `sampled` and continues only if the SDK can still capture the window. PID selection narrows the tool surface. It cannot sandbox effects of the app or protect against OS identifier reuse. Visual equality cannot rule out a race between checking and input.
@@ -77,7 +98,7 @@ Delivery defaults to background. The host can choose `--foreground`, which may c
 
 ## Exercise it locally
 
-On an isolated Linux X11 desktop with AT-SPI, system GTK 3 introspection, Python 3.11+ and the MCP Python client 1.x, run `python3 demo.py /absolute/path/to/cua-driver` from this directory. The demo owns its fixture. It demonstrates a changing preview between turns and during a call, stale input refusal, multiple checked actions, a dialog and an explicit mid-program stop.
+On an isolated Linux X11 desktop with AT-SPI, system GTK 3 introspection, Python 3.11+ and the MCP Python client 1.x, run `python3 demo.py /absolute/path/to/cua-driver` from this directory. The demo owns its fixture. It demonstrates a changing preview between turns and during a call, stale input refusal, multiple checked actions, a dialog and an explicit mid-program stop. Add `--supervised` to exercise interruption through the console.
 
 On a Mac with the local app already authorized, use these commands from the repository root.
 
@@ -91,7 +112,7 @@ The smoke test requires an actual ScreenCaptureKit stream. It checks for a chang
 
 ### Cua Driver Bench
 
-For an internal comparison use the [Linux BenchLab launcher](../../../cua-driver-bench/automated-eval/macos_bench/launch/xfce_session.py). Run from `libs/cua-driver-bench/automated-eval/macos_bench` with the [benchmark prerequisites](../../../cua-driver-bench/README.md) and a fresh isolated desktop and output directory per run. Both arms use the same build. The launcher expands `{lab_pid}` from the process it started. Multi-app workflows have no single authorized PID and are excluded.
+For an internal comparison use the [Linux BenchLab launcher](../../../cua-driver-bench/automated-eval/macos_bench/launch/xfce_session.py). Run from `libs/cua-driver-bench/automated-eval/macos_bench` with the [benchmark prerequisites](../../../cua-driver-bench/README.md) and a fresh isolated desktop and output directory per run. Both arms use the same build. The launcher expands `{lab_pid}` from the process it started.
 
 ```sh
 export CDB_DRIVER_BIN=/absolute/path/to/cua-driver
@@ -107,5 +128,9 @@ launch/linux_session.sh --evidence "$out/live-session" -- \
 ```
 
 Alternate arm order across matched task/seed pairs. For foreground, use `--condition foreground` in both arms and replace the live grant with `--foreground --desktop-hover`. Run MB-10 and MB-11 only in foreground. Report background A22 full passes separately from foreground passes, with turns and wall time. See the [method](../../../cua-driver-bench/METHOD.md). The host chooses the app for live, so this measures the whole interface, including target selection.
+
+To repeat both arms with a stock Codex CLI, set `CDB_XFCE_AGENT=codex`. The defaults are `CDB_CODEX_MODEL=gpt-6.1-terra`, `CDB_CODEX_EFFORT=low` and the benchmark's local gateway. For an existing file-backed Codex login use `CDB_CODEX_AUTH=chatgpt`. Set `CDB_CODEX_AUTH_FILE` outside the trial output if the isolated home has no login. Each trial uses a temporary Codex home, preflights every MCP server and records completed tool calls and token usage in `codex-metrics.json`. The Codex experiment uses the wall-clock limit. Claude Code keeps its 45-turn limit. Compare each model against its own baseline. Keep raw traces private as they can include app content.
+
+For the multi-app tasks CDB-G02 through G04, provision the task pack in a disposable VM or container with its own processes and network. The reset scripts stop other app instances. Replace `'{lab_pid}' --private-xvfb` with `'{app_pids}'` for background and `'{app_pids}' --foreground` for foreground. The launcher verifies the owner of each placed app window against its launch session. Each app gets a named MCP server with independent single-use views. The sentinel and services receive no grants.
 
 For an independent locator microbenchmark use `python3 bench.py BASE_BINARY CANDIDATE_BINARY --pairs 12` and repeat with `--extra 6`. This times the existing `run_steps` wait with no model.

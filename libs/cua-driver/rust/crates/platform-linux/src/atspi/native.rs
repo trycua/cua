@@ -7749,6 +7749,21 @@ pub fn select_option_ref(object_ref: &ObjectRef, value: &str) -> Result<OptionPi
     )
 }
 
+/// Chromium advertises a literal "select" on the menu items in an
+/// expanded HTML select. Only accept it for a matched popup option. It
+/// must not become a general-purpose click verb (e.g. text.select).
+fn option_activation_index(role: &str, actions: &[String]) -> Option<usize> {
+    activation_index(role, actions).or_else(|| {
+        if role.trim().eq_ignore_ascii_case("menu item") {
+            actions
+                .iter()
+                .position(|a| a.trim().eq_ignore_ascii_case("select"))
+        } else {
+            None
+        }
+    })
+}
+
 /// Activate the option `value` names in the open popup of a snapshot-cached
 /// combo box (its items exist and act only while it is open): the option's
 /// own click/activate action selects it and closes the popup.
@@ -7789,7 +7804,7 @@ pub fn activate_option_ref(object_ref: &ObjectRef, value: &str) -> Result<Option
                 .await
                 .map_err(|e| anyhow!("option {:?} has no Action: {e}", option.name))?;
             let actions = action_names(&ap).await;
-            let chosen = activation_index(&role, &actions).ok_or_else(|| {
+            let chosen = option_activation_index(&role, &actions).ok_or_else(|| {
                 anyhow!("option {:?} advertises no activation action", option.name)
             })?;
             send_pick(
@@ -7877,7 +7892,12 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                     let terminal = is_terminal_role(&role.to_ascii_lowercase());
                     let (start, end) = text_read_range(count, terminal);
                     if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
-                        return Ok(Some(t));
+                        // Chromium can expose only the embedded menu object
+                        // here, even after a successful selection. Try
+                        // Selection below instead of reporting a mismatch.
+                        if !role.eq_ignore_ascii_case("combo box") || t != "\u{fffc}" {
+                            return Ok(Some(t));
+                        }
                     }
                 }
             }
@@ -10397,6 +10417,21 @@ mod coord_tests {
         let statisch = vec!["clickAncestor".to_owned(), "showContextMenu".to_owned()];
         assert_eq!(activation_index("entry", &entry), Some(0));
         assert_eq!(activation_index("static", &statisch), Some(0));
+    }
+
+    #[test]
+    fn only_a_matched_popup_option_can_invoke_chromiums_select_action() {
+        let actions = ["showContextMenu".to_owned(), "select".to_owned()];
+        assert_eq!(
+            super::option_activation_index("menu item", &actions),
+            Some(1)
+        );
+        assert_eq!(super::option_activation_index("text", &actions), None);
+        assert_eq!(
+            super::option_activation_index("menu item", &["text.select".into()]),
+            None
+        );
+        assert_eq!(activation_index("menu item", &actions), None);
     }
 
     #[test]

@@ -9,10 +9,10 @@ use super::{build_window_capture_plan, current_window_capture_identity, lock_win
 use anyhow::{ensure, Context, Result};
 use screencapturekit::cm::SCFrameStatus;
 use screencapturekit::prelude::{
-    CMSampleBuffer, CMSampleBufferSCExt, CMTime, ErrorHandler, SCStream, SCStreamConfiguration,
-    SCStreamOutputType,
+    CMSampleBuffer, CMSampleBufferExt, CMSampleBufferSCExt, CMTime, ErrorHandler, SCStream,
+    SCStreamConfiguration, SCStreamOutputType,
 };
-use std::sync::mpsc;
+use std::sync::{mpsc, Once};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
@@ -89,14 +89,29 @@ fn start(
             let _ = failed.try_send(());
         }),
     );
+    let first = Once::new();
     stream
         .add_output_handler(
-            move |sample: CMSampleBuffer, _: SCStreamOutputType| match sample.frame_status() {
-                Some(SCFrameStatus::Complete) => paint.send_modify(|n| *n += 1),
-                Some(SCFrameStatus::Stopped | SCFrameStatus::Suspended | SCFrameStatus::Blank) => {
+            move |sample: CMSampleBuffer, _: SCStreamOutputType| {
+                // A static window can send a single Started image followed
+                // by Idle markers. A status alone is never proof of pixels.
+                let status = sample.frame_status();
+                let content = status.is_some_and(SCFrameStatus::has_content)
+                    && sample.is_data_ready()
+                    && sample.image_buffer().is_some();
+                first.call_once(|| {
+                    if !content {
+                        eprintln!("cua-driver live: ScreenCaptureKit first sample has no usable image ({status:?})");
+                    }
+                });
+                if content {
+                    paint.send_modify(|n| *n += 1);
+                } else if matches!(
+                    status,
+                    Some(SCFrameStatus::Stopped | SCFrameStatus::Suspended | SCFrameStatus::Blank)
+                ) {
                     let _ = stop.try_send(());
                 }
-                _ => {}
             },
             SCStreamOutputType::Screen,
         )

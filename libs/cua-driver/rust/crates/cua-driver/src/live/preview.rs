@@ -16,6 +16,7 @@ const URI: &str = "cua://live/preview";
 pub struct Frame {
     pub window: u64,
     pub sequence: u64,
+    pub repaints: u64,
     pub at: Instant,
     pub image: Arc<Value>,
 }
@@ -78,7 +79,7 @@ impl Viewer {
             id,
             json!({"contents":[{
                 "uri":URI, "mimeType":frame.image["mimeType"], "blob":frame.image["data"],
-                "_meta":{"window":frame.window,"sequence":frame.sequence,
+                "_meta":{"window":frame.window,"sequence":frame.sequence,"repaints":frame.repaints,
                     "age_ms":frame.at.elapsed().as_millis(),"display_only":true}
             }]}),
         )
@@ -112,6 +113,7 @@ mod tests {
             publisher.send_replace(Some(Frame {
                 window: 13,
                 sequence: n,
+                repaints: n * 2,
                 at: Instant::now(),
                 image: Arc::new(json!({"mimeType":"image/png","data":n.to_string()})),
             }));
@@ -126,6 +128,7 @@ mod tests {
         assert_eq!(image["blob"], "100");
         assert_eq!(image["_meta"]["display_only"], true);
         assert_eq!(image["_meta"]["sequence"], 100);
+        assert_eq!(image["_meta"]["repaints"], 200);
         assert!(image["_meta"].get("view").is_none());
         assert!(!viewer.latest.has_changed().unwrap());
         publisher.send_replace(None);

@@ -116,7 +116,7 @@ impl Camera {
             let (pulse, mut changes) = watch::channel(0);
             let capture = async {
                 loop {
-                    changes.borrow_and_update();
+                    let repaints = *changes.borrow_and_update();
                     let at = Instant::now();
                     let Ok(frame) = preview(&driver, pid, window).await else {
                         return;
@@ -126,6 +126,7 @@ impl Camera {
                             feed.0.send_replace(Some(preview::Frame {
                                 window,
                                 sequence: film.sequence,
+                                repaints,
                                 at,
                                 image,
                             }));

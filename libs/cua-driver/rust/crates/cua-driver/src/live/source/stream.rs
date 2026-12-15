@@ -73,12 +73,13 @@ impl WindowWatch {
             .context("worker exited during startup")?;
         tokio::time::timeout(Duration::from_secs(2), worker.frames.changed())
             .await
-            .context("no complete frame arrived")?
+            .context("no usable frame arrived")?
             .context("stream ended before the first frame")?;
         Ok(worker)
     }
 
     pub async fn run(mut self, pulse: watch::Sender<u64>) -> Result<()> {
+        pulse.send_replace(*self.frames.borrow_and_update());
         loop {
             tokio::select! {
                 _ = pulse.closed() => return Ok(()),

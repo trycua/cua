@@ -82,7 +82,7 @@ def launch(app, pid, work):
                         print(line[:300], file=sys.stderr)
 
 
-def preview(client, view, after=0):
+def preview(client, view, after=(0, 0)):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         message = client.request("resources/read", {"uri": "cua://live/preview"})
@@ -91,8 +91,9 @@ def preview(client, view, after=0):
             meta = frame["_meta"]
             if not frame["blob"] or not meta["display_only"] or meta["window"] != view["window"]:
                 raise RuntimeError("invalid preview")
-            if meta["sequence"] > after:
-                return meta["sequence"]
+            sequence, repaints = meta["sequence"], meta["repaints"]
+            if sequence > after[0] and (view["source"] == "sampled" or repaints > after[1]):
+                return sequence, repaints
         elif message["error"]["code"] != -32002:
             raise RuntimeError("preview read failed")
         time.sleep(0.1)
@@ -160,7 +161,8 @@ def run(app, fixture, work):
             final = json.loads(state.read_text())
             if result["completed"] != 2 or final["pid"] != proc.pid or final["counter"] != 1:
                 raise RuntimeError("missing receipt or incorrect independent counter")
-            print(f"{view['source']} previews {initial} -> {next_frame}, AppKit counter 0 -> 1")
+            print(f"{view['source']} previews {initial[0]} -> {next_frame[0]}, "
+                  f"native repaints {initial[1]} -> {next_frame[1]}, AppKit counter 0 -> 1")
             if view["source"] != "ScreenCaptureKit" or result["source"] != "ScreenCaptureKit":
                 raise RuntimeError("native ScreenCaptureKit stream unavailable")
     finally:

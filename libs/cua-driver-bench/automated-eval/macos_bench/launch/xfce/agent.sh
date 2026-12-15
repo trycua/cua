@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 # Copyright (c) 2026 Cua AI, Inc.
 #
-# The agent of one Linux XFCE trial: Claude Code `claude -p` with the driver's MCP server(s) and no other tools,
+# The default agent of one Linux XFCE trial: Claude Code `claude -p` with the driver's MCP server(s) and no other tools,
 # exactly the invocation of the macOS, Windows and Hyprland release runs. Run it as the COMMAND of xfce_session.py
 # (the session sets CDB_BRIEF_FILE and runs it from the trial's output directory):
 #
@@ -10,7 +10,9 @@
 #       --label cua-driver --timeout 360 -- launch/xfce/agent.sh cua-driver
 #
 # To compare a build, set CDB_DRIVER_BIN to the absolute path in both arms. The experimental arm requires
-# 'cua-driver-live {lab_pid}' and optional host grants. Only BenchLab tasks have a single target process.
+# 'cua-driver-live {lab_pid}' for BenchLab or 'cua-driver-live {app_pids}' for the pack, plus optional grants.
+# In a pack trial each authorized app gets its own named process and independent view IDs.
+# For a separate Codex experiment set CDB_XFCE_AGENT=codex and CDB_CODEX_AUTH=chatgpt.
 # The agent needs the claude CLI (Claude Code 2.1.316), ANTHROPIC_API_KEY or a
 # logged-in session, and the desktop's environment (DISPLAY, DBUS_SESSION_BUS_ADDRESS; AT-SPI running).
 set -euo pipefail
@@ -25,13 +27,14 @@ case "$ARM" in
   cua-driver|cua-driver-live)
     export CUA_DRIVER_RS_TELEMETRY_ENABLED=false DO_NOT_TRACK=1
     driver=${CDB_DRIVER_BIN:-$CDB_HOME/cua-driver-rs-0.38.0-linux-x86_64/cua-driver}
-    args=(mcp)
+    targets=""
+    args=()
     if [[ $ARM == cua-driver-live ]]; then
-      if [[ ! ${2:-} =~ ^[1-9][0-9]*$ || -z ${CDB_DRIVER_BIN:-} ]]; then
-        echo "cua-driver-live needs CDB_DRIVER_BIN and a BenchLab PID" >&2
+      if [[ -z ${2:-} || -z ${CDB_DRIVER_BIN:-} ]]; then
+        echo "cua-driver-live needs CDB_DRIVER_BIN and an authorized target" >&2
         exit 2
       fi
-      args=(live --pid "$2")
+      targets=$2
       shift 2
       if [[ $# -eq 1 && $1 == --private-xvfb ]]; then
         args+=("$1")
@@ -49,12 +52,34 @@ case "$ARM" in
       echo "Cua Driver must be an absolute executable path" >&2
       exit 2
     fi
-    python3 - "$driver" "${args[@]}" >mcp.json <<'PY'
+    ALLOWED=$(python3 - "$driver" "$targets" "${args[@]}" <<'PY'
 import json
+import re
 import sys
-print(json.dumps({"mcpServers": {"cua": {"command": sys.argv[1], "args": sys.argv[2:]}}}))
+
+driver, targets, *grants = sys.argv[1:]
+servers = {}
+if not targets:
+    servers["cua"] = {"command": driver, "args": ["mcp"]}
+else:
+    seen = set()
+    for target in targets.split(","):
+        match = re.fullmatch(r"(?:([a-z][a-z0-9_]{0,23})=)?([1-9][0-9]{0,9})", target)
+        if not match or (not match[1] and target != targets) or int(match[2]) > 2**32 - 1:
+            print("cua-driver-live needs CDB_DRIVER_BIN and distinct authorized app targets", file=sys.stderr)
+            sys.exit(2)
+        role, pid = match.groups()
+        name = f"cua_{role}" if role else "cua"
+        if name in servers or pid in seen:
+            print("duplicate app target", file=sys.stderr)
+            sys.exit(2)
+        seen.add(pid)
+        servers[name] = {"command": driver, "args": ["live", "--pid", pid, *grants]}
+with open("mcp.json", "w", encoding="utf-8") as config:
+    json.dump({"mcpServers": servers}, config)
+print(",".join(f"mcp__{name}" for name in servers))
 PY
-    ALLOWED=mcp__cua ;;
+    ) ;;
   agent-desktop)
     export AGENT_DESKTOP_TELEMETRY=0 DO_NOT_TRACK=1
     AD=$CDB_HOME/agent-desktop/node_modules/agent-desktop/bin/agent-desktop-linux-x64
@@ -65,6 +90,12 @@ PY
 JSON
     ALLOWED=mcp__agentdesktop,mcp__agentdesktop_headed ;;
   *) echo "unknown arm $ARM" >&2; exit 2 ;;
+esac
+
+case "${CDB_XFCE_AGENT:-claude}" in
+  claude) ;;
+  codex) exec python3 "$(dirname "$0")/codex_agent.py" ;;
+  *) echo "CDB_XFCE_AGENT must be claude or codex" >&2; exit 2 ;;
 esac
 
 export MAX_THINKING_TOKENS=16000 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \

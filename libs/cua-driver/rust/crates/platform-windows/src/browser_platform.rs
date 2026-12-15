@@ -766,6 +766,21 @@ fn system_powershell_path() -> Result<PathBuf, BrowserRefusal> {
 }
 
 async fn browser_command_line(pid: u32) -> Result<String, BrowserRefusal> {
+    let fallback = browser_command_line_via_cim(pid);
+    #[cfg(target_arch = "x86_64")]
+    {
+        command_line::lookup(pid, fallback).await
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        fallback.await
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod command_line;
+
+async fn browser_command_line_via_cim(pid: u32) -> Result<String, BrowserRefusal> {
     let powershell = system_powershell_path()?;
     let script = format!(
         "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction Stop).CommandLine"

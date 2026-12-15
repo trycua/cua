@@ -290,23 +290,39 @@ fn recognize_line(
     dynamic_width: bool,
     mut decode: impl FnMut(ImageTensor) -> Result<(String, f32), InferenceError>,
 ) -> Result<(String, f32), InferenceError> {
-    let original = decode(ocr_recognizer_tensor(crop, width, height))?;
-    if !dynamic_width || original.1 >= 0.98 {
-        return Ok(original);
+    let mut read = |w| decode(ocr_recognizer_tensor(crop, w, height));
+    if !dynamic_width {
+        return read(width);
     }
 
-    // The release model has only 40 CTC steps at 320 px. Pad to a multiple
-    // of the manifest width and bound the extra pass even for a one-pixel row.
+    // A 320 px canvas gives the release model only 40 CTC steps.
     let scaled = u64::from(crop.width()) * u64::from(height);
     let canvas = u64::from(crop.height()) * u64::from(width);
     let multiple = scaled.div_ceil(canvas).min(4) as u32;
     let wider = (width * multiple).min(1280);
     if wider <= width {
-        return Ok(original);
+        return read(width);
     }
-    let retry = decode(ocr_recognizer_tensor(crop, wider, height))?;
-    if retry.1 > original.1 && !retry.0.trim().is_empty() {
-        Ok(retry)
+
+    // Avoid squeezing very long lines into less than half their natural width.
+    let wide_first = multiple > 2;
+    let (first, second) = if wide_first {
+        (wider, width)
+    } else {
+        (width, wider)
+    };
+    let initial = read(first)?;
+    if initial.1 >= 0.98 && !initial.0.trim().is_empty() {
+        return Ok(initial);
+    }
+    let fallback = read(second)?;
+    let (original, wide) = if wide_first {
+        (fallback, initial)
+    } else {
+        (initial, fallback)
+    };
+    if wide.1 > original.1 && !wide.0.trim().is_empty() {
+        Ok(wide)
     } else {
         Ok(original)
     }
@@ -607,6 +623,24 @@ mod tests {
             .unwrap();
             assert_eq!(widest, expected);
         }
+    }
+
+    #[test]
+    fn a_confident_wide_reading_needs_only_one_pass() {
+        let crop = RgbImage::new(800, 48);
+        let mut widths = Vec::new();
+        let (text, _) = recognize_line(&crop, 320, 48, true, |tensor| {
+            let width = tensor.shape[3];
+            widths.push(width);
+            Ok(if width == 320 {
+                ("1000".to_owned(), 0.8)
+            } else {
+                ("100000".to_owned(), 0.99)
+            })
+        })
+        .unwrap();
+        assert_eq!(text, "100000");
+        assert_eq!(widths, [960]);
     }
 
     #[test]

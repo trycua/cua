@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use async_trait::async_trait;
-use core_foundation::base::{CFRelease, CFTypeRef};
+use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
 use cua_driver_contract::InvokeMenuInput;
 use cua_driver_core::{
     action_record::{
@@ -772,6 +772,20 @@ unsafe fn check_shortcut(
         if copy_bool_attr(item, "AXEnabled") != Some(true) {
             return Err(changed());
         }
+        // Another item can acquire the shortcut while this one is enabling.
+        let parent = copy_element_attr(item, "AXParent").ok_or_else(changed)?;
+        let siblings = copy_children(parent);
+        CFRelease(parent as CFTypeRef);
+        let mut matches = siblings.iter().copied().filter(|&s| has_shortcut(s, combo));
+        let unique = matches.next().is_some_and(|first| {
+            CFEqual(first as CFTypeRef, item as CFTypeRef) != 0 && matches.next().is_none()
+        });
+        for sibling in siblings {
+            CFRelease(sibling as CFTypeRef);
+        }
+        if !unique {
+            return Err(changed());
+        }
         *last = title;
     } else if menu_title_key(last).to_lowercase() != menu_title_key(&title).to_lowercase() {
         return Err(changed());
@@ -972,9 +986,10 @@ unsafe fn invoke_path_in_background(
                 wait_until_enabled(target);
             }
         }
-        check_shortcut(target, shortcut, path)?;
         let enabled = copy_bool_attr(target, "AXEnabled") != Some(false);
-        if !enabled && !primed {
+        if enabled {
+            check_shortcut(target, shortcut, path)?;
+        } else if !primed {
             return Err(disabled_in_background(path, is_save));
         }
         // Revalidate after path resolution, immediately before the menu opens

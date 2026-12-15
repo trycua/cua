@@ -35,7 +35,12 @@ class Client:
         line = bytearray()
         while time.monotonic() < deadline:
             if select.select([self.reader], [], [], 1)[0]:
-                line.extend(os.read(self.reader, 65536))
+                # The LaunchServices FIFO is an unbuffered binary FileIO.
+                # One read may return just part of the screenshot.
+                chunk = self.reader.read(65536)
+                if not chunk:
+                    raise EOFError(f"driver closed stdout during {method}")
+                line.extend(chunk)
                 if line.endswith(b"\n"):
                     message = json.loads(line)
                     if message.get("id") != self.number:

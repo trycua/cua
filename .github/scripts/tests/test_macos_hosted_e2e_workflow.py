@@ -4,10 +4,12 @@ Maintainers dispatch it for pull request evidence, and the stable Cua Driver
 tag run calls it as an automatic release gate.
 """
 
+import io
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,27 @@ SOURCE_SHA = "a" * 40
 
 def read(relative_path: str) -> str:
     return (REPO_ROOT / relative_path).read_text()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="select on a pipe requires POSIX")
+def test_live_client_reads_a_frame_larger_than_the_pipe_buffer(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts/ci/cua-driver-live-smoke"))
+    from macos import Client
+
+    # Use the same raw FileIO as the LaunchServices pipe, and force multiple
+    # reads even when the OS has space to buffer the entire response.
+    reply = """
+import json, sys
+request = json.loads(sys.stdin.readline())
+print(json.dumps({"id": request["id"], "result": "A" * 150000}))
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", reply], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+    ) as proc:
+        with io.TextIOWrapper(proc.stdin, encoding="utf-8") as writer:
+            result = Client(writer, proc.stdout).request("resources/read", {})
+        assert result == {"id": 1, "result": "A" * 150000}
+        assert proc.wait(timeout=5) == 0
 
 
 def _write_executable(path: Path, body: str) -> None:

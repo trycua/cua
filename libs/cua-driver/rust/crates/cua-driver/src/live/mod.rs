@@ -5,6 +5,7 @@
 //! All desktop operations go through the native Rust SDK and its tool checks.
 
 mod camera;
+mod context;
 mod journal;
 mod preview;
 mod program;
@@ -91,8 +92,9 @@ struct Live {
 
 // macOS can attribute the system sharing indicator to the captured app.
 // It is not an app window and must never become a dialog or input target.
-fn authorized_windows(data: &Value, pid: u32) -> Result<Windows> {
+fn authorized_windows(data: &Value, pid: u32) -> Result<(Windows, Option<u64>)> {
     let mut windows = Windows::new();
+    let mut stack = BTreeMap::new();
     for w in data["windows"].as_array().context("invalid window list")? {
         if w["pid"] != pid
             || w["is_on_screen"] == false
@@ -103,10 +105,21 @@ fn authorized_windows(data: &Value, pid: u32) -> Result<Windows> {
         if let Some(id) = w["window_id"].as_u64().filter(|id| *id != 0) {
             let title = w["title"].as_str().unwrap_or_default();
             windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
+            if let Some(rank) = w["z_index"].as_i64() {
+                stack.insert(rank, id);
+            }
         }
     }
     ensure!(!windows.is_empty(), "authorized app has no visible windows");
-    Ok(windows)
+    // Only offer the frontmost app window on the initial observation, and
+    // only with a complete, unambiguous stack. A change of stacking during
+    // a program must never retarget input or look like a new dialog.
+    let front = if stack.len() == windows.len() {
+        stack.last_key_value().map(|(_, id)| *id)
+    } else {
+        None
+    };
+    Ok((windows, front))
 }
 
 fn select(previous: &Windows, now: &Windows, current: Option<u64>) -> Option<u64> {
@@ -181,6 +194,10 @@ impl Live {
     }
 
     async fn windows(&self, log: &mut Journal) -> Result<Windows> {
+        Ok(self.discover(log).await?.0)
+    }
+
+    async fn discover(&self, log: &mut Journal) -> Result<(Windows, Option<u64>)> {
         let r = call(
             &self.driver,
             "list_windows",
@@ -189,11 +206,11 @@ impl Live {
         .await?;
         ensure!(!r.is_error, "window discovery failed: {}", r.text);
         let data = structured(&r)?;
-        let windows = authorized_windows(&data, self.driver.target.pid)?;
+        let (windows, front) = authorized_windows(&data, self.driver.target.pid)?;
         if !self.windows.is_empty() && self.windows != windows {
             log.windows_changed();
         }
-        Ok(windows)
+        Ok((windows, front))
     }
 
     async fn dispatch(
@@ -264,8 +281,8 @@ impl Live {
             log.push("Stopped. No actions sent. Previews discarded.");
             return Ok(());
         }
-        ensure!(turn.wait_ms <= 3000, "wait exceeds 3000 ms");
-        let mut now = match self.windows(log).await {
+        turn.validate_observation()?;
+        let (mut now, front) = match self.discover(log).await {
             Ok(windows) => windows,
             Err(err) => {
                 self.stop().await;
@@ -277,7 +294,13 @@ impl Live {
             if let Some(id) = turn.window {
                 ensure!(now.contains_key(&id), "window outside authorized app");
             }
-            turn.window
+            if self.windows.is_empty() && turn.window.is_none() && now.len() > 1 && front.is_some()
+            {
+                log.push("Showing the frontmost window of this app. Inspect dialogs before editing. Use window to switch.");
+                front
+            } else {
+                turn.window
+            }
         } else {
             let view = self.view.take().context("observe with {} before acting")?;
             match view.compile(&turn, self.menus()) {
@@ -363,10 +386,7 @@ impl Live {
             let result = call(
                 &self.driver,
                 "get_window_state",
-                json!({
-                    "pid":self.driver.target.pid,"window_id":id,"session":"live-actor","include_screenshot":true,
-                    "max_image_dimension":1024,"max_elements":120
-                }),
+                turn.observation(self.driver.target.pid, id),
             )
             .await?;
             let after = self.windows(log).await?;
@@ -393,7 +413,8 @@ impl Live {
         }
         log.push(format!("Windows in authorized app: {}", json!(listed)));
         if let Some((id, result, source)) = observation {
-            self.observe(id, result, source, log).await?;
+            self.observe(id, result, source, turn.image_only, log)
+                .await?;
         } else if next.is_some() {
             log.fail("Windows are still changing. Observe again before continuing.");
         } else {
@@ -488,6 +509,7 @@ impl Live {
                 }
                 _ => None,
             };
+            let started = Instant::now();
             log.begin(action);
             let reply = self
                 .dispatch(view.window, action.session(), &step, desktop)
@@ -524,6 +546,22 @@ impl Live {
             if action.edits() {
                 watch_until = (Instant::now() + REACTION).min(deadline);
             }
+            if action.is_text_block() {
+                // A spreadsheet can still be processing queued keys after
+                // type_text returns. Do not blindly advance past that edit.
+                let camera = self.camera.as_mut().context("preview stopped")?;
+                let until = (Instant::now() + Duration::from_millis(1500)).min(deadline);
+                if camera.response_since(started, until).await {
+                    camera.settle().await;
+                } else {
+                    let pending = format!("Action {n}: text was sent but no new visual response was seen. It may still arrive. Observe with wait_for:change before repeating input.");
+                    if n < actions.len() {
+                        log.fail(pending);
+                        break;
+                    }
+                    log.push(pending);
+                }
+            }
             if desktop.is_some() && !reply.images.is_empty() {
                 log.push("Hover popup (observation only):");
                 log.content.push(image(&reply.images)?);
@@ -537,6 +575,7 @@ impl Live {
         id: u64,
         r: ToolResult,
         source: Option<Source>,
+        image_only: bool,
         log: &mut Journal,
     ) -> Result<()> {
         let data = structured(&r)?;
@@ -552,13 +591,31 @@ impl Live {
         self.view = Some(View {
             id: self.generation,
             window: id,
-            snapshot: data["snapshot_id"].as_str().map(str::to_owned),
+            // Some SDKs preserve an earlier snapshot on a capture-only
+            // read. It cannot supply rows for an image-only live view.
+            snapshot: if image_only {
+                None
+            } else {
+                data["snapshot_id"].as_str().map(str::to_owned)
+            },
             pixels,
         });
-        let tree = data["tree_markdown"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&r.text);
+        let (tree, partial) = if image_only {
+            (
+                "Image only. Observe with {} for numbered controls.".to_owned(),
+                false,
+            )
+        } else {
+            let raw = data["tree_markdown"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&r.text);
+            let (text, truncated) = context::compact(raw);
+            (
+                text,
+                truncated || data["degraded"] == true || data["truncated"] == true,
+            )
+        };
         log.push(format!(
             "Current view {} · window {id}. {}\n{}",
             self.generation,
@@ -567,11 +624,10 @@ impl Live {
             } else {
                 "Check the outcome before claiming success."
             },
-            tree.chars().take(8000).collect::<String>()
+            tree
         ));
-        if data["degraded"] == true || data["truncated"] == true || tree.chars().nth(8000).is_some()
-        {
-            log.push("Partial accessibility context. Missing controls may still be present.");
+        if partial {
+            log.push("Partial accessibility context. Missing controls may still be present. Use query to focus on specific text.");
         }
         if pixels.is_none() {
             log.push("Image for observation only. Coordinate input unavailable.");
@@ -742,11 +798,31 @@ mod tests {
         assert_eq!(
             authorized_windows(&data, 5)
                 .unwrap()
+                .0
                 .keys()
                 .copied()
                 .collect::<Vec<_>>(),
             [1]
         );
+    }
+
+    #[test]
+    fn only_a_complete_stack_can_choose_a_starting_window() {
+        let mut data = json!({"windows":[
+            {"pid":5,"window_id":2,"z_index":7},
+            {"pid":6,"window_id":3,"z_index":11},
+            {"pid":5,"window_id":4,"z_index":3},
+            {"pid":5,"window_id":7,"z_index":12,"kind":"window_sharing_indicator"}
+        ]});
+        let (original, front) = authorized_windows(&data, 5).unwrap();
+        assert_eq!(front, Some(2));
+        for (rank, expected) in [(json!(null), None), (json!(7), None), (json!(8), Some(4))] {
+            data["windows"][2]["z_index"] = rank;
+            let (now, top) = authorized_windows(&data, 5).unwrap();
+            assert_eq!(top, expected);
+            assert_eq!(original, now);
+            assert_eq!(select(&original, &now, Some(2)), Some(2));
+        }
     }
 
     #[test]

@@ -245,6 +245,21 @@ impl Camera {
         .is_ok()
     }
 
+    /// Wait for a *different* frame whose capture started during or after
+    /// this edit. An earlier click in the same program can already have
+    /// satisfied wait_for_change. A repaint is not proof of a correct edit.
+    pub async fn response_since(&mut self, start: Instant, until: Instant) -> bool {
+        self.request.notify_one();
+        let anchor = self.anchor;
+        let response = self.film.wait_for(|film| {
+            film.ended
+                || film.recent.back().is_some_and(|(at, _)| {
+                    *at >= start && (film.sequence > 1 || film.latest != Some(anchor))
+                })
+        });
+        matches!(tokio::time::timeout_at(until, response).await, Ok(Ok(film)) if !film.ended)
+    }
+
     /// Give a gesture's release and final repaint a chance to arrive before
     /// issuing a new action frame. Never stall on a looping animation.
     pub async fn settle(&mut self) {
@@ -349,6 +364,26 @@ mod tests {
         assert_eq!(history["frames"][0]["sequence"], 4);
         camera.report(&mut log, false);
         assert_eq!(log.history.unwrap()["new_frames"], 0);
+    }
+
+    #[tokio::test]
+    async fn an_earlier_repaint_and_a_heartbeat_do_not_confirm_a_text_edit() {
+        let (sender, mut camera) = camera(&json!({"data":"old"}));
+        let click = json!({"data":"focused"});
+        sender.send_modify(|f| {
+            f.push(Instant::now(), click.clone());
+        });
+        let start = Instant::now();
+        sender.send_modify(|f| {
+            f.push(Instant::now(), click);
+        });
+        assert!(!camera.response_since(start, Instant::now()).await);
+        sender.send_modify(|f| {
+            f.push(Instant::now(), json!({"data":"typed"}));
+        });
+        assert!(camera.response_since(start, Instant::now()).await);
+        sender.send_modify(|f| f.ended = true);
+        assert!(!camera.response_since(start, Instant::now()).await);
     }
 
     #[tokio::test]

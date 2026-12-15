@@ -46,10 +46,41 @@ pub struct Turn {
     pub view: Option<u64>,
     pub window: Option<u64>,
     pub actions: Vec<Action>,
+    pub query: Option<String>,
+    pub image_only: bool,
     pub replay: bool,
     pub stop: bool,
     pub wait_ms: u64,
     pub wait_for: Option<WaitFor>,
+}
+
+impl Turn {
+    // Validate the observation *before* the first input. A bad request
+    // for the next view must never strand a caller after a successful edit.
+    pub fn validate_observation(&self) -> Result<()> {
+        ensure!(self.wait_ms <= 3000, "wait exceeds 3000 ms");
+        if let Some(query) = &self.query {
+            ensure!(!self.image_only, "query needs accessibility context");
+            ensure!(
+                query.chars().count() <= 256 && query.split('|').any(|s| !s.trim().is_empty()),
+                "query needs a search term and at most 256 characters"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn observation(&self, pid: u32, id: u64) -> Value {
+        let mut args = json!({
+            "pid":pid, "window_id":id, "session":"live-actor", "include_screenshot":true,
+            "max_image_dimension":1024, "max_elements":120
+        });
+        if let Some(query) = &self.query {
+            args["query"] = json!(query);
+        } else if self.image_only {
+            args["include_accessibility_tree"] = json!(false);
+        }
+        args
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Default)]
@@ -70,7 +101,7 @@ pub enum Action {
     Shortcut(String),
     Menu(Vec<String>),
     Insert(String),
-    Scroll((u32, u32, String, u32)),
+    Scroll(#[serde(deserialize_with = "scroll")] (u32, u32, String, u32)),
     Set((Control, String)),
     Type((Control, String)),
     Hover([u32; 2]),
@@ -78,16 +109,44 @@ pub enum Action {
     Expect(String),
 }
 
+// Some tool clients serialize a mixed array as strings. Only these
+// positions are unambiguously numbers. A bare "3" in a control position
+// can instead be a button label, so never coerce it to a row.
+fn scroll<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(u32, u32, String, u32), D::Error> {
+    let (x, y, direction, amount) = <(Value, Value, String, Value)>::deserialize(input)?;
+    let number = |v: Value| -> Result<u32, D::Error> {
+        let n = match v {
+            Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
+            Value::String(s) if s.bytes().all(|c| c.is_ascii_digit()) => s.parse().ok(),
+            _ => None,
+        };
+        n.ok_or_else(|| {
+            serde::de::Error::custom("scroll needs unsigned integer coordinates and amount")
+        })
+    };
+    Ok((number(x)?, number(y)?, direction, number(amount)?))
+}
+
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Control {
     Row(u32),
+    Indexed { row: u32 },
     Name(String),
     Named { name: String },
     Pixel([u32; 2]),
 }
 
 impl Action {
+    pub fn is_text_block(&self) -> bool {
+        match self {
+            Self::Insert(text) | Self::Type((_, text)) | Self::Set((_, text)) => {
+                text.contains(['\t', '\n', '\r']) || text.chars().nth(127).is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub fn edits(&self) -> bool {
         match self {
             Self::Set(_) | Self::Type(_) | Self::Insert(_) => true,
@@ -125,7 +184,7 @@ impl Action {
         };
         match control {
             Control::Name(_) | Control::Named { .. } => "live-lookup",
-            Control::Row(_) | Control::Pixel(_) => "live-actor",
+            Control::Row(_) | Control::Indexed { .. } | Control::Pixel(_) => "live-actor",
         }
     }
 
@@ -180,7 +239,7 @@ impl View {
 
     fn target(&self, control: &Control) -> Result<Value> {
         Ok(match control {
-            Control::Row(row) => {
+            Control::Row(row) | Control::Indexed { row } => {
                 let snapshot = self
                     .snapshot
                     .as_deref()
@@ -308,8 +367,8 @@ pub fn inventory(delivery: &str, menus: bool) -> Value {
         "description":format!("Live control of the host-selected app. {delivery} {}", concat!(
             "Start with {} for a screenshot and numbered controls. ",
             "Send all known actions together with the latest view number. Each reply already includes the new view. ",
-            "Prefer full control names. For row [3] use the integer 3 without quotes. For a numeric label use {\"name\":\"3\"}. ",
-            "Use [x,y] in the current image for visual targets. ",
+            "Prefer full control names. For row [3] use 3 or {\"row\":3}. For a numeric label use {\"name\":\"3\"}. ",
+            "Use [x,y] in the current image for visual targets. After a layout change get the next view before using more coordinates. ",
             "Example: {\"view\":1,\"actions\":[{\"set\":[\"Name\",\"Ada\"]},{\"click\":\"Save\"},{\"expect\":\"Saved\"}]}. ",
             "set replaces a field or selects a combo box option. type targets a field. insert types at the current focus. ",
             "hover:[x,y] reveals controls. drag:[x1,y1,x2,y2] moves an item. ",
@@ -320,6 +379,8 @@ pub fn inventory(delivery: &str, menus: bool) -> Value {
         "inputSchema":{"type":"object","additionalProperties":false,"properties":{
             "view":{"type":"integer","description":"Required with actions. Single use."},
             "window":{"type":"integer"},
+            "query":{"type":"string","maxLength":256,"description":"Focus the returned controls and text on a case-insensitive substring. Use a|b for either. Useful on long pages or partial views."},
+            "image_only":{"type":"boolean","description":"Fast screenshot for the next view, skipping accessibility. No numbered rows. Omit for controls."},
             "actions":{"type":"array","maxItems":12,"items":{"type":"object","minProperties":1,"maxProperties":1,
                 "additionalProperties":false,"properties":actions}},
             "wait_ms":{"type":"integer","maximum":3000,"minimum":0,"description":"Wait up to this long before returning the new view, after any actions"},
@@ -497,6 +558,75 @@ mod tests {
                 json!({"press_key":{"key":"s","modifiers":[primary]}}),
             ]
         );
+    }
+
+    #[test]
+    fn scroll_accepts_stringified_integers_but_never_coerces_other_values() {
+        for bad in [
+            json!(""),
+            json!("-1"),
+            json!("+1"),
+            json!("1.5"),
+            json!("4294967296"),
+            json!(false),
+            json!(1.5),
+        ] {
+            let error = serde_json::from_value::<Action>(json!({"scroll":[bad,52,"up",2]}))
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "scroll needs unsigned integer coordinates and amount"
+            );
+        }
+        let t: Turn = serde_json::from_value(json!({"view":7,"actions":[
+            {"scroll":["24","52","up","2"]},{"set":[{"row":3},"Ada"]}
+        ]}))
+        .unwrap();
+        assert_eq!(t.actions[1].session(), "live-actor");
+        assert_eq!(
+            view().compile(&t, true).unwrap(),
+            vec![
+                json!({"scroll":{"x":24,"y":52,"direction":"up","amount":2}}),
+                json!({"set_value":{"element_token":"s00000003:3","value":"Ada"}})
+            ]
+        );
+    }
+
+    #[test]
+    fn observation_options_only_change_the_returned_context() {
+        let turn: Turn = serde_json::from_value(json!({"query":"Name|address"})).unwrap();
+        turn.validate_observation().unwrap();
+        let mut expected = Turn::default().observation(78, 4);
+        expected["query"] = json!("Name|address");
+        assert_eq!(turn.observation(78, 4), expected);
+        let image = Turn {
+            image_only: true,
+            ..Default::default()
+        };
+        let args = image.observation(78, 4);
+        assert_eq!(args["include_accessibility_tree"], false);
+        assert_eq!(args["session"], "live-actor");
+        for (args, message) in [
+            (
+                json!({"query":"x","image_only":true}),
+                "query needs accessibility context",
+            ),
+            (
+                json!({"query":" | "}),
+                "query needs a search term and at most 256 characters",
+            ),
+            (
+                json!({"query":"x".repeat(257)}),
+                "query needs a search term and at most 256 characters",
+            ),
+        ] {
+            let invalid: Turn = serde_json::from_value(args).unwrap();
+            assert_eq!(
+                invalid.validate_observation().unwrap_err().to_string(),
+                message
+            );
+        }
     }
 
     #[test]

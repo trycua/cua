@@ -51,9 +51,12 @@ sent, what returned, and what the app showed.
 
 **The host selects the process.** One private connection serves one actor.
 An explicit PID grant covers the app's visible windows, including future
-dialogs. At most one window is observed at a time. A unique new window can
-become the next observation. When several are possible, the actor must choose
-from the list. A window selector cannot accompany actions. A second app needs
+dialogs. At most one window is observed at a time. A complete, untied stacking
+order can supply the initial view of the app's frontmost window. Otherwise
+the actor chooses among multiple windows. After startup a unique new window can
+become the next observation. When several appear, the actor must choose from
+the list. Reordering windows cannot redirect a program. A window selector
+cannot accompany actions. A second app needs
 a separate grant. Bind the PID to the process present at session startup.
 Before and after SDK calls, verify the kernel start time on Linux and macOS or
 the original process handle on Windows. Discard results if identity is lost,
@@ -71,7 +74,10 @@ reports overwrites and limits each encoded frame to 3 MiB. A slow reader
 cannot accumulate an unbounded queue. Capture stops on expiry or source loss.
 
 **The actor gets a single-use view.** The `computer` tool returns current
-pixels and numbered accessibility context. A program names its view and up
+pixels and numbered accessibility context. A caller can project the next
+view to a text query, retaining native row numbers, or request pixels only.
+A pixels-only view has no addressable rows even if the SDK retains a prior
+snapshot. A program names its view and up
 to 12 actions or checks. Driver validates the program before starting,
 routes each step through SDK authorization and delivery checks, and compares
 the current window list, titles and bounds against the view. Coordinate
@@ -79,6 +85,12 @@ actions additionally require a fresh matching image. A stale target, failed
 check or detected window change stops the remaining program. The next reply
 can already contain the dialog, but the dialog never inherits the click
 intended for its parent.
+
+For blocks of text, a real keyboard dispatch can return while the app is
+still processing input. The prototype checks the stream for a visible
+response since that edit began. If none is observed within a bounded wait,
+it reports the uncertain result and withholds subsequent actions. Repainting
+does not verify the resulting text.
 
 For keyboard workflows, the actor can type at an already verified insertion
 point or address a specific field. Alongside navigation keys, the prototype

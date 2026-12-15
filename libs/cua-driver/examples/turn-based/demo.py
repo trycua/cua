@@ -117,7 +117,13 @@ async def exercise(client, fixture, updates):
     assert latest["attempted"] == 0 and latest["window"] == parent
     assert await command("log") == "Continue Completed"
     assert await command("0 Review") == "armed"
-    assert 'button "Review"' in await turn()
+    # Capture-only reads can keep an SDK snapshot alive. That snapshot
+    # cannot be addressed by the new live view.
+    screen = await turn(image_only=True)
+    assert "Image only." in screen and 'button "Review"' not in screen
+    await turn("no current tree", view=latest["view"], actions=[{"click": 0}], completed=0)
+    assert latest["attempted"] == 0 and await command("log") == "Continue Completed"
+    assert 'button "Review"' in await turn(query="Review")
     report = await turn(
         "Stopped before action 2",
         completed=1,

@@ -14,7 +14,69 @@ superseded_by:
 
 # RFC: Target-addressable KWin input delivery for KDE/Wayland
 
-## Summary — status after #9088 (2026-12-14)
+## Summary : status after #9088 (2026-12-14)
+
+### Seat cleanup and strict recipient isolation (2026-12-15)
+
+Implementation references supplied by @kvnloo in
+[the December 15 discussion](https://github.com/trycua/cua/pull/3507#issuecomment-7747137059)
+identify the release bypass and Hermes closed-session classifier. Static
+inspection of Cua main `65c84a97cd518173aab66e9f4b4189cd1a353f92`
+confirms the release behavior below; this is a source snapshot, not a new runtime
+qualification of current main.
+
+The current protocol-2 `gateTransition()` intentionally permits a release
+unless its press was recorded as dropped. Releases paired with passed presses,
+and releases originating before arm, bypass the focus predicate and event
+counters. This permits compositor/seat key and modifier cleanup; it is not a
+recipient-isolation guarantee. Simply filtering every release is not an
+acceptable remedy because it risks stuck-key and modifier-state regressions.
+
+The historical direct-libei/helper/KWin/GTK experiment observed paired releases
+on unrelated window B in 10/10 focus-transfer cases across five sessions, with
+5/5 same-focus controls. It observed neither release-induced text mutation nor
+stuck Shift in subsequent probes after disarm. It did not demonstrate
+Driver-generated cross-window releases or harmful release-triggered actions.
+
+The desired acceptance contract remains: **preserve necessary keyboard-state
+cleanup without delivering input transitions to an unrelated application**.
+Cleanup internal to the compositor and transitions delivered to applications
+must be measured separately. Maintainers must decide and document whether a
+supported primitive can satisfy both, or explicitly scope the current route as
+a seat-cleanup trade-off that does not meet strict recipient isolation. Do not
+silently relabel that weaker route exact-target delivery. Qualification must
+observe key-down/up at both recipients, seat/modifier settlement, popup and
+XWayland interactions, and fail-closed behavior without global fallback.
+Native Wayland, independently admitted XWayland and X11 compatibility routes
+retain their distinct acceptance scopes. This amendment specifies acceptance,
+not a competing backend or production KWin fix.
+
+### Exact-revision Hermes recovery and receiver settlement (2026-12-15)
+
+The [bounded before/after evidence](3506/validation-2026-12-15/README.md)
+compares Hermes base `4c286ae7a0dcb86e70a7ad8c23c0f05c89e33ec3` with
+#108222 head `c917a87fe6d8b11ef2678f9c83775747990e0d3d`: runtime 12/18 to
+18/18, selected upstream regressions 4/15 to 15/15, independent focused
+contracts 7/25 to 22/25. These are historical exact-pin selections, not current
+main or whole-repository CI. Successful transport recovery does not replay the
+uncertain mutation; timeout behavior is preserved. Optional SDK import caching,
+failed-recreation loss of structured uncertainty, pre-existing CLI message
+classification, rejected-label recovery and rebase integration remain explicit.
+
+Following @recvlab-bench, acceptance must observe both target and sentinel at
+caller completion and after a declared settlement interval; retain ordered
+receiver events, modifier state, timestamps and reported outcome. Six of twelve
+no-fault controls completed mutation 53.44–64.51 ms after caller return, before
+the experimental 400 ms boundary. Driver completion is not application receipt;
+400 ms is not a universal safety guarantee. Native confirmed-prefix ACK and
+persistent operation deduplication remain unverified.
+
+The Driver labels the observed route `global_input`. This evidence demonstrates
+no observed recovery-induced alternate mutation request, not global-input-free
+delivery, cross-focus recipient isolation or full agent-loop safety. It
+complements @riony's #9566 qualification and #8400, and acknowledges @kvnloo's
+code-path diagnosis; it does not implement a competing backend. Maintainer
+acceptance remains outstanding.
 
 ### Verified investigation checkpoint
 
@@ -88,7 +150,7 @@ The historical proposal, experiments and acceptance cases below are retained
 for provenance; descriptions of the pre-protocol-2 baseline and deferred
 implementation are not assertions about current upstream behavior.
 
-## Historical summary — pre-#9088 feasibility and original proposal
+## Historical summary : pre-#9088 feasibility and original proposal
 
 The [maintainer decision of 2026-09-29](https://github.com/trycua/cua/issues/3506#issuecomment-5896356295)
 conditionally permits a **foreground-only first increment**, subject to a live
@@ -318,7 +380,7 @@ Re-resolving the same target does not create permission to replay an action.
 units such as frames or characters. Receipt of a request is not dispatch
 acknowledgement, and dispatched input is not proof of application effect.
 
-## Historical baseline — before #9088
+## Historical baseline : before #9088
 
 This section records the protocol-1 baseline used to formulate the original
 proposal; see the current status above for the merged protocol-2 gate.

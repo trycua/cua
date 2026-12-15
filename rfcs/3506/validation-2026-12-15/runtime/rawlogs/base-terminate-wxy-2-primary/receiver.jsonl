@@ -1,0 +1,24 @@
+{"t": 353460587774663, "target": "B", "kind": "changed", "text": ""}
+{"t": 353460589677123, "target": "A", "kind": "changed", "text": ""}
+{"t": 353463373730459, "target": "A", "kind": "key-pressed", "key": "Shift_L", "keyval": 65505, "keycode": 50, "modifiers": 0}
+{"t": 353463374277543, "target": "A", "kind": "key-released", "key": "Shift_L", "keyval": 65505, "keycode": 50, "modifiers": 1}
+{"t": 353463374426071, "target": "A", "kind": "key-pressed", "key": "w", "keyval": 119, "keycode": 25, "modifiers": 0}
+{"t": 353463374647385, "target": "A", "kind": "changed", "text": "w"}
+{"t": 353463374828584, "target": "A", "kind": "key-released", "key": "w", "keyval": 119, "keycode": 25, "modifiers": 0}
+{"t": 353463374901190, "target": "A", "kind": "key-pressed", "key": "x", "keyval": 120, "keycode": 53, "modifiers": 0}
+{"t": 353463374991869, "target": "A", "kind": "changed", "text": "wx"}
+{"t": 353463375134286, "target": "A", "kind": "key-released", "key": "x", "keyval": 120, "keycode": 53, "modifiers": 0}
+{"t": 353463375205599, "target": "A", "kind": "key-pressed", "key": "y", "keyval": 121, "keycode": 29, "modifiers": 0}
+{"t": 353463375292752, "target": "A", "kind": "changed", "text": "wxy"}
+{"t": 353463375424880, "target": "A", "kind": "key-released", "key": "y", "keyval": 121, "keycode": 29, "modifiers": 0}
+{"t": 353465196289477, "target": "A", "kind": "key-pressed", "key": "Shift_L", "keyval": 65505, "keycode": 50, "modifiers": 0}
+{"t": 353465196546277, "target": "A", "kind": "key-released", "key": "Shift_L", "keyval": 65505, "keycode": 50, "modifiers": 1}
+{"t": 353465196754126, "target": "A", "kind": "key-pressed", "key": "w", "keyval": 119, "keycode": 25, "modifiers": 0}
+{"t": 353465197041985, "target": "A", "kind": "changed", "text": "wxyw"}
+{"t": 353465197397880, "target": "A", "kind": "key-released", "key": "w", "keyval": 119, "keycode": 25, "modifiers": 0}
+{"t": 353465197536850, "target": "A", "kind": "key-pressed", "key": "x", "keyval": 120, "keycode": 53, "modifiers": 0}
+{"t": 353465197699344, "target": "A", "kind": "changed", "text": "wxywx"}
+{"t": 353465197907303, "target": "A", "kind": "key-released", "key": "x", "keyval": 120, "keycode": 53, "modifiers": 0}
+{"t": 353465198027528, "target": "A", "kind": "key-pressed", "key": "y", "keyval": 121, "keycode": 29, "modifiers": 0}
+{"t": 353465198175986, "target": "A", "kind": "changed", "text": "wxywxy"}
+{"t": 353465198343770, "target": "A", "kind": "key-released", "key": "y", "keyval": 121, "keycode": 29, "modifiers": 0}

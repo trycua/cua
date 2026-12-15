@@ -1,4 +1,12 @@
-# Consolidation handoff (local candidate)
+# Historical consolidation handoff (pre-publication snapshot)
+
+This handoff records preparation before publication of the December 14 bundle
+in commit `0759abe48ec1352a18e2a78f0970b498de452572` on PR #3507.
+The uncommitted/unpublished statements and remaining actions below describe
+that historical checkpoint, not the current publication state. They are retained
+for provenance, not instructions to republish this bundle. Later publication
+state must be established from the PR branch and the publisher's remote receipt;
+this document does not certify publication of subsequent amendments.
 
 - Publication baseline: PR #3507 open, fork `netbospl/cua`, branch
   `rfc/3506-kwin-target-input`, remote HEAD

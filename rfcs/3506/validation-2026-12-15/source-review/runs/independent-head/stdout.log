@@ -1,0 +1,211 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.10, pytest-9.2.0, pluggy-1.7.0 -- /venv/bin/python
+metadata: {'Python': '3.14.10', 'Platform': 'Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44', 'Packages': {'pytest': '9.2.0', 'pluggy': '1.7.0'}, 'Plugins': {'asyncio': '1.5.0', 'json-report': '1.5.0', 'metadata': '3.1.1', 'platformdirs': '4.15.1', 'anyio': '4.16.0'}}
+rootdir: /suite
+configfile: ../dev/null
+plugins: asyncio-1.5.0, json-report-1.5.0, metadata-3.1.1, platformdirs-4.15.1, anyio-4.16.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 25 items
+
+../suite/test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[list_windows--32602] PASSED [  4%]
+../suite/test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[list_windows--32603] PASSED [  8%]
+../suite/test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[list_windows--32001] PASSED [ 12%]
+../suite/test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[type_text--32602] PASSED [ 16%]
+../suite/test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[type_text--32603] PASSED [ 20%]
+../suite/test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[type_text--32001] PASSED [ 24%]
+../suite/test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_cursor_position] PASSED [ 28%]
+../suite/test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_displays] PASSED [ 32%]
+../suite/test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_screen_size] PASSED [ 36%]
+../suite/test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_window_state] PASSED [ 40%]
+../suite/test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[list_apps] PASSED [ 44%]
+../suite/test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[list_windows] PASSED [ 48%]
+../suite/test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[click] PASSED [ 52%]
+../suite/test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[type_text] PASSED [ 56%]
+../suite/test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[key_press] PASSED [ 60%]
+../suite/test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[run_steps] PASSED [ 64%]
+../suite/test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[unknown_future_tool] PASSED [ 68%]
+../suite/test_independent_safety.py::test_failed_recreation_never_replays[list_windows] PASSED [ 72%]
+../suite/test_independent_safety.py::test_failed_recreation_never_replays[type_text] PASSED [ 76%]
+../suite/test_independent_safety.py::test_failed_recreation_preserves_mutation_uncertainty FAILED [ 80%]
+../suite/test_independent_safety.py::test_read_repeated_connection_loss_is_bounded PASSED [ 84%]
+../suite/test_independent_safety.py::test_mutation_losses_on_separate_calls_are_not_automatic_replays PASSED [ 88%]
+../suite/test_independent_safety.py::test_timeout_marks_suspect_recovers_before_next_read_without_replay PASSED [ 92%]
+../suite/test_independent_safety.py::test_unrelated_mcp_error_daemon_proxy_text_must_not_trigger_cli_fallback FAILED [ 96%]
+../suite/test_independent_safety.py::test_sdk_installed_after_module_import_is_recognized FAILED [100%]
+
+=================================== FAILURES ===================================
+____________ test_failed_recreation_preserves_mutation_uncertainty _____________
+
+self = <test_independent_safety.Bridge object at 0x7fbc6b2c8a50>
+coro = <coroutine object session.<locals>.call at 0x7fbc6b321030>
+timeout = 30.0
+
+    def run(self, coro, timeout=None):
+>       return asyncio.run(coro)
+               ^^^^^^^^^^^^^^^^^
+
+/suite/test_independent_safety.py:19:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+/usr/lib/python3.14/asyncio/runners.py:205: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/asyncio/runners.py:128: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/asyncio/base_events.py:720: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+name = 'type_text', args = {'text': 'synthetic'}
+
+    async def call(name, args):
+        sess.sends.append((name, args))
+        outcome = next(iterator)
+        if isinstance(outcome, Exception):
+>           raise outcome
+E           mcp.shared.exceptions.MCPError: localized connection failure
+
+/suite/test_independent_safety.py:30: MCPError
+
+During handling of the above exception, another exception occurred:
+
+    def test_failed_recreation_preserves_mutation_uncertainty():
+        s = session([closed()])
+        s._recreate_session.side_effect = RuntimeError("synthetic recreation failed")
+>       result = s.call_tool("type_text", {"text": "synthetic"})
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/suite/test_independent_safety.py:85:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tools/computer_use/cua_backend_session.py:521: in call_tool
+    self._recreate_session(name, timeout, "cua-driver MCP session closed during %s; reconnecting once")
+/usr/lib/python3.14/unittest/mock.py:1176: in __call__
+    return self._mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/unittest/mock.py:1180: in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <Mock id='140447230999728'>
+args = ('type_text', 30.0, 'cua-driver MCP session closed during %s; reconnecting once')
+kwargs = {}
+
+    def _execute_mock_call(self, /, *args, **kwargs):
+        # separate from _increment_mock_call so that awaited functions are
+        # executed separately from their call, also AsyncMock overrides this method
+
+        effect = self.side_effect
+        if effect is not None:
+            if _is_exception(effect):
+>               raise effect
+E               RuntimeError: synthetic recreation failed
+
+/usr/lib/python3.14/unittest/mock.py:1241: RuntimeError
+___ test_unrelated_mcp_error_daemon_proxy_text_must_not_trigger_cli_fallback ___
+
+self = <test_independent_safety.Bridge object at 0x7fbc6b33d4d0>
+coro = <coroutine object session.<locals>.call at 0x7fbc6b320c70>
+timeout = 30.0
+
+    def run(self, coro, timeout=None):
+>       return asyncio.run(coro)
+               ^^^^^^^^^^^^^^^^^
+
+/suite/test_independent_safety.py:19:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+/usr/lib/python3.14/asyncio/runners.py:205: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/asyncio/runners.py:128: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/asyncio/base_events.py:720: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+name = 'list_windows', args = {}
+
+    async def call(name, args):
+        sess.sends.append((name, args))
+        outcome = next(iterator)
+        if isinstance(outcome, Exception):
+>           raise outcome
+E           mcp.shared.exceptions.MCPError: daemon proxy invalid parameter
+
+/suite/test_independent_safety.py:30: MCPError
+
+During handling of the above exception, another exception occurred:
+
+    def test_unrelated_mcp_error_daemon_proxy_text_must_not_trigger_cli_fallback():
+        error = MCPError(-32602, "daemon proxy invalid parameter")
+        s = session([error])
+        with pytest.raises(MCPError) as result:
+>           s.call_tool("list_windows", {})
+
+/suite/test_independent_safety.py:122:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tools/computer_use/cua_backend_session.py:518: in call_tool
+    return self._call_tool_via_cli(name, args, timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/unittest/mock.py:1176: in __call__
+    return self._mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/unittest/mock.py:1180: in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <Mock id='140447229396032'>, args = ('list_windows', {}, 30.0)
+kwargs = {}
+
+    def _execute_mock_call(self, /, *args, **kwargs):
+        # separate from _increment_mock_call so that awaited functions are
+        # executed separately from their call, also AsyncMock overrides this method
+
+        effect = self.side_effect
+        if effect is not None:
+            if _is_exception(effect):
+>               raise effect
+E               AssertionError: No CLI/global fallback permitted
+
+/usr/lib/python3.14/unittest/mock.py:1241: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  tools.computer_use.cua_backend:cua_backend_session.py:516 cua-driver MCP transport failed on list_windows (daemon proxy invalid parameter); falling back to CLI transport
+_____________ test_sdk_installed_after_module_import_is_recognized _____________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7fbc6dec7e10>
+
+    def test_sdk_installed_after_module_import_is_recognized(monkeypatch):
+        real_import = builtins.__import__
+        def unavailable(name, *args, **kwargs):
+            if name == "mcp" or name.startswith("mcp.") or name.startswith("mcp_types"):
+                raise ImportError("simulated first run before optional MCP installation")
+            return real_import(name, *args, **kwargs)
+        spec = importlib.util.spec_from_file_location("isolated_session_probe", module.__file__)
+        fresh = importlib.util.module_from_spec(spec)
+        with monkeypatch.context() as patch:
+            patch.setattr(builtins, "__import__", unavailable)
+            spec.loader.exec_module(fresh)
+        # Optional SDK now available, with no production installs or module changes.
+>       assert fresh._CuaDriverSession._is_closed_session_error(closed()) is True
+E       AssertionError: assert False is True
+E        +  where False = <function _CuaDriverSession._is_closed_session_error at 0x7fbc6b32ee50>(MCPError(-32000, 'localized connection failure', None))
+E        +    where <function _CuaDriverSession._is_closed_session_error at 0x7fbc6b32ee50> = <class 'isolated_session_probe._CuaDriverSession'>._is_closed_session_error
+E        +      where <class 'isolated_session_probe._CuaDriverSession'> = <module 'isolated_session_probe' from '/src/tools/computer_use/cua_backend_session.py'>._CuaDriverSession
+E        +    and   MCPError(-32000, 'localized connection failure', None) = closed()
+
+/suite/test_independent_safety.py:138: AssertionError
+--------------------------------- JSON report ----------------------------------
+report saved to: /out/results.json
+=========================== short test summary info ============================
+FAILED ../suite/test_independent_safety.py::test_failed_recreation_preserves_mutation_uncertainty - RuntimeError: synthetic recreation failed
+FAILED ../suite/test_independent_safety.py::test_unrelated_mcp_error_daemon_proxy_text_must_not_trigger_cli_fallback - AssertionError: No CLI/global fallback permitted
+FAILED ../suite/test_independent_safety.py::test_sdk_installed_after_module_import_is_recognized - AssertionError: assert False is True
+ +  where False = <function _CuaDriverSession._is_closed_session_error at 0x7fbc6b32ee50>(MCPError(-32000, 'localized connection failure', None))
+ +    where <function _CuaDriverSession._is_closed_session_error at 0x7fbc6b32ee50> = <class 'isolated_session_probe._CuaDriverSession'>._is_closed_session_error
+ +      where <class 'isolated_session_probe._CuaDriverSession'> = <module 'isolated_session_probe' from '/src/tools/computer_use/cua_backend_session.py'>._CuaDriverSession
+ +    and   MCPError(-32000, 'localized connection failure', None) = closed()
+========================= 3 failed, 22 passed in 0.87s =========================

@@ -1,0 +1,255 @@
+{
+  "retrieved_utc": "2026-12-15T21:35:57.242893+00:00",
+  "records": {
+    "cua-pr": {
+      "html_url": "https://github.com/trycua/cua/pull/3507",
+      "number": 3507,
+      "state": "open",
+      "title": "docs(rfc): specify KWin target-input safety contract",
+      "updated_at": "2026-12-15T20:45:26Z",
+      "merged_at": null,
+      "closed_at": null,
+      "head": {
+        "sha": "0759abe48ec1352a18e2a78f0970b498de452572",
+        "ref": "rfc/3506-kwin-target-input",
+        "label": "netbospl:rfc/3506-kwin-target-input"
+      },
+      "base": {
+        "sha": "eb679b9e021146c5d948e58b8422e6b0589cf3b1",
+        "ref": "main",
+        "label": "trycua:main"
+      }
+    },
+    "hermes-pr": {
+      "html_url": "https://github.com/NousResearch/hermes-agent/pull/108222",
+      "number": 108222,
+      "state": "open",
+      "title": "fix(computer_use): reconnect the MCP session on MCPError(CONNECTION_CLOSED)",
+      "updated_at": "2026-12-15T19:28:06Z",
+      "merged_at": null,
+      "closed_at": null,
+      "head": {
+        "sha": "c917a87fe6d8b11ef2678f9c83775747990e0d3d",
+        "ref": "liuhao/cron-bugfix-108215",
+        "label": "liuhao1024:liuhao/cron-bugfix-108215"
+      },
+      "base": {
+        "sha": "4c286ae7a0dcb86e70a7ad8c23c0f05c89e33ec3",
+        "ref": "main",
+        "label": "NousResearch:main"
+      }
+    },
+    "hermes-issue": {
+      "html_url": "https://github.com/NousResearch/hermes-agent/issues/108215",
+      "number": 108215,
+      "state": "open",
+      "title": "[Bug]: macOS daemon restart wedges computer_use forever \u2014 MCPError(CONNECTION_CLOSED) not classified as a closed session, no reconnect",
+      "updated_at": "2026-12-11T01:27:17Z",
+      "closed_at": null
+    },
+    "kde-pr": {
+      "html_url": "https://github.com/trycua/cua/pull/8400",
+      "number": 8400,
+      "state": "open",
+      "title": "feat(cua-driver): bind KDE foreground input to the target window",
+      "updated_at": "2026-12-05T18:37:49Z",
+      "merged_at": null,
+      "closed_at": null,
+      "head": {
+        "sha": "47f2e8fc30dbc1ab5f3db7bc94639219698c1a9a",
+        "ref": "fix/kwin-input-gate",
+        "label": "trycua:fix/kwin-input-gate"
+      },
+      "base": {
+        "sha": "f5ae6f61c6d71a3fbac0517aba4bc04063b2f324",
+        "ref": "main",
+        "label": "trycua:main"
+      }
+    },
+    "kde-issue": {
+      "html_url": "https://github.com/trycua/cua/issues/9566",
+      "number": 9566,
+      "state": "open",
+      "title": "linux-support-completion-plan E6 (canonical KDE row): offering to own it \u2014 scope confirmation wanted",
+      "updated_at": "2026-12-13T11:00:59Z",
+      "closed_at": null
+    },
+    "label-pr": {
+      "html_url": "https://github.com/NousResearch/hermes-agent/pull/127219",
+      "number": 127219,
+      "state": "closed",
+      "title": "fix(computer_use): move to a fresh session label when a reconnect cannot restore it",
+      "updated_at": "2026-10-03T19:56:11Z",
+      "merged_at": null,
+      "closed_at": "2026-10-03T19:56:11Z",
+      "head": {
+        "sha": "7661fe8f7fb27fbca276622934c620bc702c68f8",
+        "ref": "fix/computer-use-reconnect-session-label",
+        "label": "cresslank:fix/computer-use-reconnect-session-label"
+      },
+      "base": {
+        "sha": "c129d9897be8ae83e0f446539d3bd3f0bebc47f8",
+        "ref": "main",
+        "label": "NousResearch:main"
+      }
+    },
+    "118979": {
+      "html_url": "https://github.com/NousResearch/hermes-agent/pull/118979",
+      "number": 118979,
+      "state": "open",
+      "title": "fix(computer-use): recover public labels after CUA reconnect",
+      "updated_at": "2026-11-09T14:25:52Z",
+      "merged_at": null,
+      "closed_at": null,
+      "head": {
+        "sha": "aa611b996d9d80f5e5c2b51106c813e6a3a2b0ec",
+        "ref": "fix/118975-cua-driver-reconnect-session",
+        "label": "KoNit-K:fix/118975-cua-driver-reconnect-session"
+      },
+      "base": {
+        "sha": "548091836760a67e331b8f5643be8e5c08fae1e6",
+        "ref": "main",
+        "label": "NousResearch:main"
+      }
+    },
+    "117367": {
+      "html_url": "https://github.com/NousResearch/hermes-agent/pull/117367",
+      "number": 117367,
+      "state": "open",
+      "title": "fix(computer_use): reconnect the cua-driver session after a closed JSON-RPC transport",
+      "updated_at": "2026-09-20T17:19:43Z",
+      "merged_at": null,
+      "closed_at": null,
+      "head": {
+        "sha": "e80bab7510425ece6440205964230d3b7145fdd9",
+        "ref": "fix/cua-closed-transport-reconnect",
+        "label": "davebunn1:fix/cua-closed-transport-reconnect"
+      },
+      "base": {
+        "sha": "4e940386a442b3ee11b9ba344fe3409a4e962fbf",
+        "ref": "main",
+        "label": "NousResearch:main"
+      }
+    },
+    "115064": {
+      "html_url": "https://github.com/NousResearch/hermes-agent/pull/115064",
+      "number": 115064,
+      "state": "open",
+      "title": "fix(computer-use): reconnect on MCPError CONNECTION_CLOSED / REQUEST_TIMEOUT",
+      "updated_at": "2026-09-18T12:21:14Z",
+      "merged_at": null,
+      "closed_at": null,
+      "head": {
+        "sha": "4ee00fff0fe0224569113ef913414e97222eed87",
+        "ref": "fix/computer-use-reconnect",
+        "label": "georgebaciuro:fix/computer-use-reconnect"
+      },
+      "base": {
+        "sha": "01382698fc32ec7740b6a204d9b7a6abeac74d33",
+        "ref": "main",
+        "label": "NousResearch:main"
+      }
+    },
+    "132724": {
+      "html_url": "https://github.com/NousResearch/hermes-agent/pull/132724",
+      "number": 132724,
+      "state": "closed",
+      "title": "fix(cua-driver): resolve prerelease-flagged releases (pin 0.21.0 \u2192 0.33.1), reconnect on MCP CONNECTION_CLOSED, silence stale Windows UAC hint",
+      "updated_at": "2026-11-19T01:53:13Z",
+      "merged_at": null,
+      "closed_at": "2026-11-19T01:53:13Z",
+      "head": {
+        "sha": "28d8e4315db2ed8a37a393d7a010477e8f390f91",
+        "ref": "fix/cua-driver-prerelease-pin-and-reconnect",
+        "label": "pawelsu8:fix/cua-driver-prerelease-pin-and-reconnect"
+      },
+      "base": {
+        "sha": "8b66a51036c1e20920a17cdd049fdf55c968d683",
+        "ref": "main",
+        "label": "NousResearch:main"
+      }
+    },
+    "158203": {
+      "html_url": "https://github.com/NousResearch/hermes-agent/pull/158203",
+      "number": 158203,
+      "state": "open",
+      "title": "computer_use: reconnect after MCPError 'Connection closed'",
+      "updated_at": "2026-11-20T12:08:01Z",
+      "merged_at": null,
+      "head": {
+        "sha": "5ff3e644ad7863cba6f19bcd958a604348cf46d9",
+        "ref": "fix-mcp-connection-closed"
+      },
+      "static_review": "Four-line name-plus-English-message classifier, not exact SDK code. No execution and no fix for failed-recreation uncertainty claimed."
+    }
+  },
+  "defaults": {
+    "trycua/cua": "65c84a97cd518173aab66e9f4b4189cd1a353f92",
+    "NousResearch/hermes-agent": "a704c4376c7670e3e0e06a3baf84696146c8d5cb"
+  },
+  "discussion": [
+    {
+      "html_url": "https://github.com/trycua/cua/pull/3507#issuecomment-5804705353",
+      "created_at": "2026-09-23T23:33:34Z",
+      "updated_at": "2026-09-23T23:33:34Z",
+      "body": "One lifecycle invariant from the accepted Hyprland design looks missing here: **at-most-once mutation across transport/acknowledgement failure**.\n\nThe RFC is very strong about *where* an event may be delivered, but the transaction/result contract mostly describes pre-dispatch refusal:\n\n> stale / ambiguous / generation loss / capability loss \u2192 structured refusal\n\nThere is a different state once the KWin side has accepted an irreversible event or one frame of a multi-frame action:\n\n```text\nDriver admits action\nhelper validates target/generation\nhelper delivers click/key/frame\nreply is lost / D-Bus disconnects / helper dies before final acknowledgement\n```\n\nAt that point the Driver cannot truthfully return a normal refusal and must not retry the operation on a fresh transaction: the first mutation may already have landed.\n\nThe accepted #3550/#3551 Hyprland contract explicitly carries **private connection + increasing sequence** and says a missing final acknowledgement means delivery is unknown and the action is never replayed. I would import that invariant into this RFC:\n\n> **Before dispatch, failure may be a refusal. After dispatch may have begun, transport loss or missing acknowledgement is partial/unknown and must never authorize replay.**\n\nThat suggests the KWin mutation transport needs operation identity/replay semantics in addition to `(pid, token, generation)` \u2014 e.g. a connection-scoped monotonically increasing sequence/operation id, with duplicate/replay refusal (or cached final result if the implementation can prove that safely). Target generation alone cannot distinguish \u201csame valid target, accidentally re-issued action.\u201d\n\nFor multi-frame operations, the result should retain acknowledged progress (frames/chars delivered) when known; if the helper disappears after an acknowledgement boundary, preserve the remainder as unknown rather than collapsing to `target_identity_stale`.\n\nA focused acceptance row:\n\n1. deliver one irreversible event;\n2. suppress/drop the final helper reply;\n3. reconnect/re-resolve the same target;\n4. prove the Driver reports unknown/partial and **does not emit the event again**;\n5. send a genuinely new operation with a fresh sequence and prove it can proceed after fresh admission.\n\nThis seems worth specifying before choosing the D-Bus/interface shape, because replay ownership is part of the transport contract, not an implementation detail.",
+      "author": "kvnloo"
+    },
+    {
+      "html_url": "https://github.com/trycua/cua/pull/3507#issuecomment-7670989351",
+      "created_at": "2026-12-13T11:00:57Z",
+      "updated_at": "2026-12-13T11:00:57Z",
+      "body": "Following up on this RFC with two verified facts that may help record which parts are now satisfied versus still experimental:\n\n- The KWin input gate from #9088 is in a shipped artifact: it is an ancestor of tag `cua-driver-rs-v0.73.7` (verified via compare), and the published 0.73.7 Linux binary passes the full `kwin-target-helper` gate + driver suites (14/14 and 8/8 at the current revision of the tests).\n- The two negative experiments recorded in this RFC (the 6.6.4 guarded-driver run and the 6.6.6 two-call test) predate the gate's merge, so they describe behavior that no longer exists on the release path.\n\nCould the maintainers record which clauses of the safety contract #9088 satisfies today, and what remains explicitly experimental? We are preparing canonical KDE-row evidence (real Plasma 6.6 session, published binary, helper loaded) and want to scope the observation matrix to the contract rather than guess.\n",
+      "author": "riony"
+    },
+    {
+      "html_url": "https://github.com/trycua/cua/pull/3507#issuecomment-7681859971",
+      "created_at": "2026-12-13T22:40:47Z",
+      "updated_at": "2026-12-13T22:40:47Z",
+      "body": "For the remaining replay cases, could the test record both the acknowledged prefix and the final text in the field?\n\nIn a Qt offscreen benchmark I maintain, one field contained `a` with no confirmed prefix. Another contained `wxy` when only `wx` was confirmed. Retrying the two operation IDs produced zero further edits.\n\nThose losses were injected in the Qt harness. I haven\u2019t tested Cua\u2019s transport or reconnect behavior. The video shows the separate guest scene.\n\n[Source](https://github.com/recvlab-bench/desktop-receiver-lab) \u00b7 [Release](https://github.com/recvlab-bench/desktop-receiver-lab/releases/tag/v0.1.0) \u00b7 [Scorecard](https://recvlab-bench.github.io/desktop-receiver-lab/) \u00b7 [Demo](https://github.com/recvlab-bench/desktop-receiver-lab/releases/download/v0.1.0/demo.mp4)",
+      "author": "recvlab-bench"
+    },
+    {
+      "html_url": "https://github.com/trycua/cua/pull/3507#issuecomment-7684348495",
+      "created_at": "2026-12-14T01:14:23Z",
+      "updated_at": "2026-12-14T01:14:23Z",
+      "body": "Agreed on recording both. For the canonical KDE evidence runs we are preparing (see #9566), the plan is to log, per case: the acknowledged prefix the receiver confirmed, the final text in the field, and the driver operation outcome, so we can compare confirmed receipt, final field state and the reported outcome.\n\nOne consumer-side data point, from static inspection of Hermes Agent's current computer-use client (not the driver/transport): desktop actions are never automatically replayed, only six idempotent read-only tools are marked replay-safe, and a timed-out non-idempotent action is surfaced as outcome-unknown rather than retried (NousResearch/hermes-agent#74799). We haven't tested Cua transport reconnect behavior either. The receiver observations should help interpret those results when available.\n",
+      "author": "riony"
+    },
+    {
+      "html_url": "https://github.com/trycua/cua/pull/3507#issuecomment-7685817013",
+      "created_at": "2026-12-14T02:42:58Z",
+      "updated_at": "2026-12-14T02:42:58Z",
+      "body": "Thanks @riony. That three-way comparison makes sense.\n\nFor the late-event question in #9566, one suggestion is to sample both the target and sentinel at operation completion and again after a defined settlement interval, while retaining the ordered receiver events. That would distinguish a late edit from an unchanged field at completion.\n\nOur Qt harness records monotonic timestamps, per-field edits, key-down/up events and modifier state. Happy to share the [trace contract and receiver checks](https://github.com/recvlab-bench/desktop-receiver-lab/blob/v0.1.0/REPRODUCE.md#inspect-one-case-independently) if useful for the Rust catalogs.\n\nWe haven\u2019t tested the shipped Cua gate or transport reconnect behavior.",
+      "author": "recvlab-bench"
+    },
+    {
+      "html_url": "https://github.com/trycua/cua/pull/3507#issuecomment-7747137059",
+      "created_at": "2026-12-15T19:28:04Z",
+      "updated_at": "2026-12-15T19:28:04Z",
+      "body": "Two code references for the results in `0759abe48ec1`:\n\n- **Hermes `MCPError: Connection closed` (6/6):** this is tracked as NousResearch/hermes-agent#108215. On Hermes `main`, [`_is_closed_session_error()`](https://github.com/NousResearch/hermes-agent/blob/e47564f49a9/tools/computer_use/cua_backend_session.py#L427-L432) does not match `MCPError` with code `CONNECTION_CLOSED`, so the session keeps `_started = True` until a manual restart.\n\n  Once that error is classified, [`call_tool()`](https://github.com/NousResearch/hermes-agent/blob/e47564f49a9/tools/computer_use/cua_backend_session.py#L540-L545) already recreates the session and returns `transport_outcome_unknown` without replaying a mutation. The open fix is NousResearch/hermes-agent#108222.\n\n- **KWin paired release to window B (10/10):** this matches [`gateTransition()`](https://github.com/trycua/cua/blob/f13e2ceb93fe/libs/cua-driver/kwin-target-helper/kwin_target_helper.cpp#L211-L219). A release whose press passed the gate leaves the passed set and goes through without a call to `gate()`, so it reaches whichever window has focus. That fits the unchanged counters and the zero stuck Shift. If the RFC keeps this seat-cleanup trade-off, the contract could say so.\n",
+      "author": "kvnloo"
+    },
+    {
+      "html_url": "https://github.com/NousResearch/hermes-agent/pull/108222#issuecomment-6384185967",
+      "created_at": "2026-10-24T12:25:41Z",
+      "updated_at": "2026-10-24T12:25:41Z",
+      "body": "Adding Linux + MCP 2.3.0 protocol-level evidence in support of this PR, rather than opening another reconnection PR.\n\nI ran the same eight isolated regression cases against an unchanged main snapshot and this PR's head:\n\n| Tree | Commit | Result |\n| --- | --- | --- |\n| main snapshot | `f7fb481502bd3ef32be19e7034ba566801d7bf85` | 5 failed, 3 passed |\n| #108222 | `4b91af84fbfa5609dfc50857805e52f93139d3a1` | 8 passed |\n\nEnvironment: Linux, Python 3.14.9, `mcp` / `mcp-types` 2.3.0, AnyIO 4.14.2, pytest 9.1.1. These were focused direct-pytest runs with isolated home/profile/runtime/temp directories, not a full-suite or canonical-runner result.\n\nThe fixture uses the real MCP `ClientSession` and dispatcher over AnyIO memory streams. It closes the peer's response stream either while idle or after recording a request but before replying. On main, the dispatcher produces `MCPError(CONNECTION_CLOSED)` while the owning lifecycle remains alive; the classifier in `tools/computer_use/cua_backend_session.py` returns false, and all four read/mutation EOF cases raise instead of recovering. The fifth failure is the positive classifier assertion.\n\nWith this PR, the cases verify:\n- One replacement transport and reset notification; successful public-label redeclaration before retrying a replay-safe `list_windows` read; subsequent reads reuse the replacement.\n- A `click` with an unknown outcome is **not replayed**: it returns `transport_outcome_unknown` / `fresh_state`, including when the peer recorded the request before losing the response.\n- Classification depends on the SDK error code, not English text: a differently worded `CONNECTION_CLOSED` is accepted, while other MCP codes and a plain `RuntimeError(\"Connection closed\")` propagate without reconnecting.\n\nThe existing real-stdio crash tests already cover much of this; the additional coverage is idle EOF with a still-running lifecycle and the extra classifier-negative cases. I have a self-contained tests-only patch available if useful. This evidence does **not** exercise `REQUEST_TIMEOUT`, so it does not justify the broader classification in #115064.\n\nOne important limit, consistent with the discussion here: this peer accepts label restoration. These results do not validate rejected-label recovery or complete native Computer Use recovery. #127219 was closed in favor of the still-open #118979 for that separate concern. No native cua-driver process or live GUI was exercised, and no daemon was killed. This contribution was AI-assisted and locally exercised.\n",
+      "author": "ShivanDana"
+    },
+    {
+      "html_url": "https://github.com/NousResearch/hermes-agent/pull/108222#issuecomment-7747137590",
+      "created_at": "2026-12-15T19:28:05Z",
+      "updated_at": "2026-12-15T19:28:05Z",
+      "body": "I checked this PR against current `main` (`e47564f49a9`) and found two things to fix before merge. The three `tools/computer_use/cua_backend*.py` files on `main` match `60f02fd5d09`.\n\n- **The `mcp` import can be missing when this module loads.** The PR imports `MCPError` at module level and falls back to `None` on `ImportError`. On `main`, `cua_backend.py` imports `cua_backend_session` at the top, but [`ensure_import(\"computer-use\")`](https://github.com/NousResearch/hermes-agent/blob/e47564f49a9/tools/computer_use/cua_backend.py#L320) only installs `mcp==2.3.0` later. On a first run the fallback is cached and the new check never matches.\n\n  Looking up `MCPError` inside `_is_mcp_connection_closed()` at call time avoids that.\n\n- **Rebasing on `main` will conflict.** The PR uses `_capability_version`, but `main` no longer has it. [`_recreate_session()`](https://github.com/NousResearch/hermes-agent/blob/e47564f49a9/tools/computer_use/cua_backend_session.py#L468) now resets `self._capabilities, self._tool_schemas = {}, {}`, so the `ensure_alive()` call has to move into that version.\n\n@liuhao1024 if you would rather not rebase it yourself, I can push a branch that cherry-picks this PR's four non-merge commits (yours, @GabeDuarteM's, @Faraclas's and @ShivanDana's) onto `main`, keeping their authorship, and then adds the two fixes on top.\n",
+      "author": "kvnloo"
+    },
+    {
+      "html_url": "https://github.com/NousResearch/hermes-agent/issues/108215#issuecomment-5809542717",
+      "created_at": "2026-09-24T07:12:45Z",
+      "updated_at": "2026-09-24T07:12:45Z",
+      "body": "**One more field data point** \u2014 macOS 26.6.2 arm64, cua-driver 0.28.2, Hermes `afc3b7c` (2026-09-21), desktop-app conversation. Confirms the report on a newer commit, with the docs-prescribed remediation sequence as the trigger:\n\n1. Conversation with working `computer_use` calls.\n2. `hermes computer-use install --upgrade` (the fix for `Unknown tool: manifest`; replaces the binary and restarts the daemon).\n3. `hermes computer-use permissions grant` (stops the daemon, relaunches it via LaunchServices \u2014 the standard TCC flow).\n4. Every subsequent `computer_use` call in that conversation fails instantly and permanently: `{\"error\": \"capture failed: Connection closed\"}`.\n\nSame trace (`cua_backend_session.py:483` \u2192 `jsonrpc_dispatcher.py:336` \u2192 `MCPError(code=CONNECTION_CLOSED, message=\"Connection closed\")`). Both fallback paths are inert here: `_started` stays `True` \u2014 the lifecycle coro is parked on `_shutdown_event.wait()` and doesn't notice the dead transport \u2014 and `_timeout_suspect` stays `False` because the closed transport raises immediately instead of timing out. Several subsequent daemon restarts (all healthy) never healed the cached session.\n\n**Workaround that worked meanwhile** (for anyone stuck on current builds): the CLI transport talks to the same daemon and is unaffected \u2014 `cua-driver call get_window_state '{\"pid\":P,\"window_id\":W,\"screenshot_out_file\":\"/tmp/out.png\"}'`, `cua-driver call bring_to_front '{\"pid\":P,\"window_id\":W}'`, `cua-driver call click '{\"pid\":P,\"window_id\":W,\"x\":X,\"y\":Y,\"delivery_mode\":\"foreground\"}'`. We drove a complete capture + click session this way while the tool itself stayed dead.\n\nFor whichever fix lands first: per #118975 the rebuilt transport's public-label restore is still broken (`session_unavailable`), so the classifier change alone won't restore service \u2014 the label handling (#117367 / #118979 style) needs to ship together, or the reconnect must re-declare a fresh label.\n",
+      "author": "UOILEN1270"
+    }
+  ]
+}

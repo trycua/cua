@@ -5,7 +5,7 @@
 //! history, no catch-up bursts. Only a fresh actor view can extend the lease.
 
 use super::{call, preview, source::Source, structured, window_image, Driver, Journal};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -215,14 +215,19 @@ impl Camera {
         }
     }
 
-    pub async fn still_current(&mut self) -> bool {
+    pub async fn verify_pixels(&mut self) -> Result<()> {
         let start = Instant::now();
         self.request.notify_one();
         let sample = self
             .film
             .wait_for(|f| f.ended || f.sampled_at.is_some_and(|at| at >= start));
-        matches!(tokio::time::timeout(Duration::from_millis(1500),sample).await,
-            Ok(Ok(f)) if !f.ended && f.latest == Some(self.anchor))
+        let fresh = tokio::time::timeout(Duration::from_millis(1500), sample)
+            .await
+            .context("verification frame timed out")?
+            .context("verification stream closed")?;
+        ensure!(!fresh.ended, "verification stream ended");
+        ensure!(fresh.latest == Some(self.anchor), "pixels changed");
+        Ok(())
     }
 
     pub async fn wait_for_change(&mut self, duration: Duration) -> bool {
@@ -349,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn pixel_guard_requires_a_new_sample_even_when_cached_pixels_match() {
         let (sender, mut camera) = camera(&json!({"data":"same"}));
-        let sample = camera.still_current();
+        let sample = camera.verify_pixels();
         tokio::pin!(sample);
         tokio::select! {
             biased;
@@ -359,6 +364,6 @@ mod tests {
         sender.send_modify(|f| {
             f.push(Instant::now(), json!({"data":"changed"}));
         });
-        assert!(!sample.await);
+        assert_eq!(sample.await.unwrap_err().to_string(), "pixels changed");
     }
 }

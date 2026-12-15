@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_core::{
+    image_utils::{CapturedImage, ScreenshotEncoding},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
     window_target::{
@@ -1080,7 +1081,7 @@ impl Tool for GetWindowStateTool {
                     None
                 };
                 let captured = if let Some((png, width, height)) = preview {
-                    Ok((png, Some((width, height))))
+                    Ok((CapturedImage::Png(png), Some((width, height))))
                 } else if overlays.covers_window {
                     overlays
                         .window_rect
@@ -1088,21 +1089,23 @@ impl Tool for GetWindowStateTool {
                         .and_then(|(x, y, w, h)| {
                             crate::capture::screenshot_root_region_png(x, y, w, h)
                         })
-                        .or_else(|_| crate::routes::routes().capture_window(xid, Some(pid)))
-                        .map(|png| (png, None))
+                        .map(CapturedImage::Png)
+                        .or_else(|_| crate::routes::routes().capture_window_image(xid, Some(pid)))
+                        .map(|image| (image, None))
                 } else {
                     crate::routes::routes()
-                        .capture_window(xid, Some(pid))
-                        .map(|png| (png, None))
+                        .capture_window_image(xid, Some(pid))
+                        .map(|image| (image, None))
                 };
                 match captured {
                     Ok((raw, original_size)) => {
                         let (orig_w, orig_h) = match original_size {
                             Some(size) => size,
-                            None => crate::capture::png_dimensions_pub(&raw)?,
+                            None => raw.dimensions()?,
                         };
-                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        // X11 can resize pixels directly. Only the final PNG
+                        // is delivered and published as an action frame.
+                        let (png,w,h) = raw.encode(max_dim,ScreenshotEncoding::Png)?;
                         // An explicit per-call max_image_dimension (0 = native)
                         // is authoritative; the model-safe cap applies otherwise.
                         let cap = if explicit_max_image_dimension {

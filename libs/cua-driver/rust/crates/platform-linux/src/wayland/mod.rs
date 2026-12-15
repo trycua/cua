@@ -60,6 +60,7 @@ pub(crate) mod portal_screencast;
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 
 use cua_driver_core::action_record::ActionTransport;
+use cua_driver_core::image_utils::CapturedImage;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -1292,8 +1293,8 @@ impl WindowRoute {
     /// Capture window `xid` on this route. Wayland crops output pixels only
     /// when compositor metadata proves that the requested surface is
     /// currently rendered; otherwise it fails closed.
-    pub(crate) fn run(self, xid: u64, pid: Option<u32>) -> Outcome<Vec<u8>> {
-        match self {
+    pub(crate) fn run(self, xid: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+        let png = match self {
             WindowRoute::KWin => {
                 if !kwin_capture::knows_window(xid) {
                     return Outcome::NotApplicable;
@@ -1336,7 +1337,12 @@ impl WindowRoute {
                 crate::routes::routes().capture_display()
             })
             .into(),
-            WindowRoute::X11 => crate::capture::screenshot_window_bytes(xid).into(),
+            WindowRoute::X11 => return crate::capture::screenshot_window_image(xid).into(),
+        };
+        match png {
+            Outcome::Done(bytes) => Outcome::Done(CapturedImage::Png(bytes)),
+            Outcome::NotApplicable => Outcome::NotApplicable,
+            Outcome::Refused(error) => Outcome::Refused(error),
         }
     }
 }

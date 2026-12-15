@@ -15,6 +15,8 @@ On macOS 15 and newer, use the local **app bundle** for ScreenCaptureKit. A bare
 
 Use a disposable desktop. Choose a test app you have permission to observe and control, including its dialogs. Keep the stdio connection private to one client. Its model may receive window contents. Replace the executable path and PID in the client's MCP configuration.
 
+On Linux, some Chromium and Electron applications decide whether to expose controls at launch. If the tree shows only a window title, start a fresh instance with `ACCESSIBILITY_ENABLED=1` in that app's environment and grant its new PID. An existing process may keep its original settings. A screenshot alone cannot guarantee background delivery.
+
 ```json
 {
   "mcpServers": {
@@ -133,6 +135,8 @@ For an internal comparison use the [Linux BenchLab launcher](../../../cua-driver
 
 ```sh
 export CDB_DRIVER_BIN=/absolute/path/to/cua-driver
+# Set this before the launcher starts the desktop apps. Keep it identical in both arms.
+export ACCESSIBILITY_ENABLED=1
 session="$PWD/launch/xfce_session.py"
 agent="$PWD/launch/xfce/agent.sh"
 out=$(mktemp -d)

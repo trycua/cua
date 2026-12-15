@@ -23,6 +23,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -39,6 +40,11 @@ const XSHM_INIT_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Capture a window by X11 XID. Returns raw PNG bytes.
 pub fn screenshot_window_bytes(xid: u64) -> Result<Vec<u8>> {
+    screenshot_window_image(xid)?.into_png()
+}
+
+/// Keep native captures in memory as pixels until the caller chooses a size.
+pub(crate) fn screenshot_window_image(xid: u64) -> Result<CapturedImage> {
     capture_window_with_backends(
         xid,
         capture_via_xshm,
@@ -62,10 +68,10 @@ pub fn screenshot_window(xid: u64) -> Result<(String, u32, u32)> {
 /// `Send`/`Sync` bounds) so unit tests can drive them with `Rc`/`Cell`.
 fn capture_window_with_backends(
     xid: u64,
-    xshm: impl FnOnce(u64) -> Result<Vec<u8>>,
-    xgetimage: impl FnOnce(u64) -> Result<Vec<u8>>,
+    xshm: impl FnOnce(u64) -> Result<CapturedImage>,
+    xgetimage: impl FnOnce(u64) -> Result<CapturedImage>,
     imagemagick: impl FnOnce(u64) -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
+) -> Result<CapturedImage> {
     let xshm_err = match xshm(xid) {
         Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
         Ok(_) => "XShm returned empty image".to_string(),
@@ -79,7 +85,7 @@ fn capture_window_with_backends(
     };
 
     let imagemagick_err = match imagemagick(xid) {
-        Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+        Ok(bytes) if !bytes.is_empty() => return Ok(CapturedImage::Png(bytes)),
         Ok(_) => "ImageMagick returned empty image".to_string(),
         Err(e) => format!("{e:#}"),
     };
@@ -336,11 +342,6 @@ fn component_to_u8(pixel: u32, mask: u32) -> u8 {
     let shifted_mask = mask >> mask.trailing_zeros();
     let value = (pixel & mask) >> mask.trailing_zeros();
     ((u64::from(value) * 255 + u64::from(shifted_mask) / 2) / u64::from(shifted_mask)) as u8
-}
-
-fn packed_zpixmap_to_png(data: &[u8], w: u32, h: u32, decoder: PixelDecoder) -> Result<Vec<u8>> {
-    let rgba = packed_zpixmap_to_rgba(data, w, h, &decoder, false)?;
-    cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)
 }
 
 /// Decode a ZPixmap to RGBA. With `alpha`, the pixel bits outside the RGB
@@ -736,19 +737,54 @@ struct RawFrame {
     decoder: PixelDecoder,
 }
 
+impl RawFrame {
+    fn into_image(self) -> Result<CapturedImage> {
+        let Self {
+            mut data,
+            w,
+            h,
+            decoder,
+        } = self;
+        let layout = decoder.layout;
+        // On the common TrueColor BGRX layout the owned transfer buffer
+        // already has the right stride. X's padding byte is not alpha.
+        let rgba = if decoder.direct_colors.is_none()
+            && (decoder.red_mask, decoder.green_mask, decoder.blue_mask) == (0xff0000, 0xff00, 0xff)
+            && layout.byte_order == ImageOrder::LSB_FIRST
+            && layout.bytes_per_pixel == 4
+            && layout.stride == w as usize * 4
+            && layout.len == data.len()
+            && data.len() == layout.stride * h as usize
+        {
+            for pixel in data.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
+            }
+            data
+        } else {
+            packed_zpixmap_to_rgba(&data, w, h, &decoder, false)?
+        };
+        Ok(CapturedImage::Rgba(RgbaFrame {
+            width: w,
+            height: h,
+            rgba,
+        }))
+    }
+}
+
 fn xshm_state() -> &'static Mutex<XShmState> {
     static STATE: OnceLock<Mutex<XShmState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(XShmState::Uninit))
 }
 
-fn capture_via_xshm(xid: u64) -> Result<Vec<u8>> {
+fn capture_via_xshm(xid: u64) -> Result<CapturedImage> {
     let display = current_display();
     let mut guard = lock_mutex(xshm_state());
     let frame = capture_raw_via_xshm_state(&mut guard, &display, xid)?;
 
-    // Release the session mutex before pixel conversion and PNG encode.
+    // Release the session mutex before pixel conversion.
     drop(guard);
-    packed_zpixmap_to_png(&frame.data, frame.w, frame.h, frame.decoder)
+    frame.into_image()
 }
 
 fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) -> Result<RawFrame> {
@@ -846,7 +882,7 @@ fn xgetimage_state() -> &'static Mutex<Option<XGetImageSession>> {
     STATE.get_or_init(|| Mutex::new(None))
 }
 
-fn capture_via_persistent_xgetimage(xid: u64) -> Result<Vec<u8>> {
+fn capture_via_persistent_xgetimage(xid: u64) -> Result<CapturedImage> {
     let display = current_display();
     let mut guard = lock_mutex(xgetimage_state());
 
@@ -877,7 +913,7 @@ fn capture_via_persistent_xgetimage(xid: u64) -> Result<Vec<u8>> {
     };
 
     drop(guard);
-    packed_zpixmap_to_png(&frame.data, frame.w, frame.h, frame.decoder)
+    frame.into_image()
 }
 
 fn ensure_xgetimage_ready(guard: &mut Option<XGetImageSession>, display: &str) -> Result<()> {
@@ -1355,6 +1391,51 @@ mod tests {
             .into_raw()
     }
 
+    fn packed_zpixmap_to_png(
+        data: &[u8],
+        w: u32,
+        h: u32,
+        decoder: PixelDecoder,
+    ) -> Result<Vec<u8>> {
+        RawFrame {
+            data: data.to_vec(),
+            w,
+            h,
+            decoder,
+        }
+        .into_image()?
+        .into_png()
+    }
+
+    #[test]
+    fn bgrx_reuses_the_buffer_and_treats_padding_as_opaque() {
+        let data = vec![33, 22, 11, 0, 55, 66, 77, 99];
+        let origin = data.as_ptr();
+        let decoder = PixelDecoder {
+            layout: PackedLayout {
+                byte_order: ImageOrder::LSB_FIRST,
+                bytes_per_pixel: 4,
+                stride: 8,
+                len: data.len(),
+            },
+            red_mask: 0xff0000,
+            green_mask: 0xff00,
+            blue_mask: 0xff,
+            direct_colors: None,
+        };
+        let window = RawFrame {
+            data,
+            w: 2,
+            h: 1,
+            decoder,
+        };
+        let CapturedImage::Rgba(frame) = window.into_image().unwrap() else {
+            panic!("encoded the original window before choosing its size")
+        };
+        assert_eq!(frame.rgba.as_ptr(), origin);
+        assert_eq!(frame.rgba, [11, 22, 33, 255, 77, 66, 55, 255]);
+    }
+
     #[test]
     fn zpixmap_decoder_honors_little_endian_24bpp_stride_and_masks() {
         let decoder = PixelDecoder {
@@ -1620,7 +1701,7 @@ mod tests {
             move |xid| {
                 xshm_calls_c.set(xshm_calls_c.get() + 1);
                 assert_eq!(xid, 42);
-                Ok(png_ret)
+                Ok(CapturedImage::Png(png_ret))
             },
             move |_xid| {
                 xgetimage_calls_c.set(xgetimage_calls_c.get() + 1);
@@ -1632,7 +1713,7 @@ mod tests {
             },
         );
 
-        assert_eq!(result.expect("xshm success"), png);
+        assert_eq!(result.expect("xshm success"), CapturedImage::Png(png));
         assert_eq!(xshm_calls.get(), 1);
         assert_eq!(xgetimage_calls.get(), 0);
         assert_eq!(imagemagick_calls.get(), 0);
@@ -1658,12 +1739,12 @@ mod tests {
         let png = vec![1, 2, 3];
         let result = capture_window_with_backends(
             42,
-            |_| Ok(Vec::new()),
-            |_| Ok(Vec::new()),
+            |_| Ok(CapturedImage::Png(Vec::new())),
+            |_| Ok(CapturedImage::Png(Vec::new())),
             |_| Ok(png.clone()),
         )
         .expect("fallback succeeds");
-        assert_eq!(result, png);
+        assert_eq!(result, CapturedImage::Png(png));
     }
 
     struct LiveFixture {
@@ -1928,7 +2009,10 @@ mod tests {
     }
 
     fn raw_frame_png(frame: RawFrame) -> Vec<u8> {
-        packed_zpixmap_to_png(&frame.data, frame.w, frame.h, frame.decoder)
+        frame
+            .into_image()
+            .unwrap()
+            .into_png()
             .expect("encode raw frame")
     }
 

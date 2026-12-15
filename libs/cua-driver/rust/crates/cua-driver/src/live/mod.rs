@@ -461,8 +461,8 @@ impl Live {
             }
             if action.uses_pixels() {
                 let camera = self.camera.as_mut().context("preview stopped")?;
-                if !camera.still_current().await {
-                    log.fail(format!("Stopped before action {n}: pixels changed or capture unavailable. Use the new view."));
+                if let Err(reason) = camera.verify_pixels().await {
+                    log.fail(format!("Stopped before action {n}: {reason}. Use the new view. Prefer a control name or row if available."));
                     break;
                 }
             }

@@ -20,7 +20,7 @@
 //! the same function names so existing callers keep compiling.
 
 use anyhow::{anyhow, bail, Result};
-use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat};
+use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat};
 
 // ── PNG → JPEG ────────────────────────────────────────────────────────────
 
@@ -179,6 +179,10 @@ impl CapturedImage {
             rgba,
         } = match self {
             Self::Png(bytes) => {
+                let (w, h) = png_dimensions(&bytes)?;
+                if encoding == ScreenshotEncoding::Png && !needs_resize(w, h, max_dim) {
+                    return Ok((bytes, w, h));
+                }
                 let png = resize_png_if_needed(&bytes, max_dim)?;
                 let (w, h) = png_dimensions(&png)?;
                 let out = match encoding {
@@ -478,11 +482,15 @@ pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
             rgba.len()
         );
     }
-    let buf: ImageBuffer<image::Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, rgba.to_vec())
-        .ok_or_else(|| anyhow!("invalid RGBA buffer for w={w} h={h}"))?;
+    // Encode the caller's slice directly instead of allocating a second
+    // full-size pixel buffer for DynamicImage.
     let mut out = Vec::new();
-    DynamicImage::ImageRgba8(buf)
-        .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
+    image::codecs::png::PngEncoder::new(&mut out).write_image(
+        rgba,
+        w,
+        h,
+        ColorType::Rgba8.into(),
+    )?;
     Ok(out)
 }
 

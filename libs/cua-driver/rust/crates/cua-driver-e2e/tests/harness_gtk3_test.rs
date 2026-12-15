@@ -780,10 +780,16 @@ fn assert_waits_for_desktop_lane(
                 }),
             )
         });
-        // A read-only snapshot never waits for the lane, so the slider moving
-        // proves the drag holds it now.
+        // The slider marker and text token are both in the accessibility tree.
+        // Waiting for compositor pixels here can outlast the drag (#7897).
         let (state, slider) = loop {
-            let state = snapshot(driver, pid, window_id);
+            let state = driver.call(
+                "get_window_state",
+                serde_json::json!({
+                    "pid": pid, "window_id": window_id, "include_screenshot": false
+                }),
+            );
+            assert!(!state.is_error(), "slider read failed: {}", state.text());
             if let Some(slider) =
                 state_number(state.tree_text(), "slider_value=").filter(|value| *value > 0)
             {

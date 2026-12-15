@@ -2343,28 +2343,10 @@ fn embedded_browser_case(spec: &HostSpec) -> CaseSpec {
     }
 }
 
-/// The refusal an embedded browser row declares, or `None` when it must
-/// bind. Browser identity is not accepted on niri: its Linux browser route
-/// has no exact window geometry there, so Electron binding fails closed.
+/// The niri harness uses floating windows, whose exact placement and PID
+/// the browser route can attest. Require the full Electron round trip there too.
 fn embedded_browser_refusal(spec: &HostSpec) -> Option<RefusalCode> {
-    if spec.name != "electron" {
-        Some(RefusalCode::BrowserRouteUnavailable)
-    } else if niri_session() {
-        Some(RefusalCode::BrowserWrongTargetRefused)
-    } else {
-        None
-    }
-}
-
-fn niri_session() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        platform_linux::wayland::is_wayland() && platform_linux::wayland::niri::is_session()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    (spec.name != "electron").then_some(RefusalCode::BrowserRouteUnavailable)
 }
 
 #[test]

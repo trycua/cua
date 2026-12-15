@@ -4,7 +4,7 @@
 //! A window subscription survives model turns. One publisher, a four-frame
 //! history, no catch-up bursts. Only a fresh actor view can extend the lease.
 
-use super::{call, preview, source::Source, structured, window_image, Driver};
+use super::{call, preview, source::Source, structured, window_image, Driver, Journal};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -182,11 +182,21 @@ impl Camera {
         self.lease.send_replace(Instant::now());
     }
 
-    pub fn report(&self, output: &mut Vec<Value>, replay: bool) {
+    pub fn report(&self, log: &mut Journal, replay: bool) {
         let film = self.film.borrow().clone();
         let changes = film.sequence - self.since.1;
         let lost = changes.saturating_sub(HISTORY as u64);
-        output.push(super::text(format!(
+        let first = film.sequence - film.recent.len() as u64 + 1;
+        let frames: Vec<_> = film
+            .recent
+            .iter()
+            .enumerate()
+            .map(|(i, (at, _))| json!({"sequence":first + i as u64, "read_ms":log.offset(*at)}))
+            .collect();
+        log.history = Some(json!({
+            "window":self.window, "frames":frames, "overwritten":lost
+        }));
+        log.push(format!(
             "Live: {} samples, {} new frames for window {} ({}), {} overwritten this turn{}.",
             film.samples - self.since.0,
             changes,
@@ -194,9 +204,9 @@ impl Camera {
             self.backend,
             lost,
             if self.ended() { "; stream ended" } else { "" }
-        )));
+        ));
         if replay {
-            film.replay(output);
+            film.replay(&mut log.content);
         }
     }
 

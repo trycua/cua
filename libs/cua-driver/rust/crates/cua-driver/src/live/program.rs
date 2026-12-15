@@ -70,6 +70,21 @@ pub enum Control {
 }
 
 impl Action {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Click(_) => "click",
+            Self::DoubleClick(_) => "double_click",
+            Self::RightClick(_) => "right_click",
+            Self::Key(_) => "key",
+            Self::Scroll(_) => "scroll",
+            Self::Set(_) => "set",
+            Self::Type(_) => "type",
+            Self::Hover(_) => "hover",
+            Self::Drag(_) => "drag",
+            Self::Expect(_) => "expect",
+        }
+    }
+
     pub fn uses_pixels(&self) -> bool {
         matches!(
             self,

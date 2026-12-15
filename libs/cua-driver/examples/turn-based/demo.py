@@ -67,6 +67,9 @@ async def exercise(client, fixture, updates):
     assert await preview() != first
     report = await turn("pixels changed", completed=0, view=1, actions=[{"click": [100, 15]}])
     assert 'button "Cancel"' in report and await command("log") == ""
+    refusal = latest["timeline"]
+    assert refusal["steps"] == [] and refusal["history"]["window"] == parent
+    assert any(frame["read_ms"] < 0 for frame in refusal["history"]["frames"])
     assert await command("0 Continue") == "armed"
     assert "Current view 3" in await turn()
     await asyncio.sleep(0.45)
@@ -82,6 +85,18 @@ async def exercise(client, fixture, updates):
         replay=True,
     )
     assert 'button "Finished"' in report and "Historical preview" in report
+    timeline = latest["timeline"]
+    steps = timeline["steps"]
+    assert [step["action"] for step in steps] == ["click", "expect"] * 2
+    previous = 0
+    for step in steps:
+        assert step["ok"] and previous <= step["start_ms"] <= step["end_ms"]
+        previous = step["end_ms"]
+    assert previous <= timeline["duration_ms"]
+    frames = timeline["history"]["frames"]
+    assert [f["sequence"] for f in frames] == [
+        int(n) for n in re.findall(r"Historical preview #(\d+)", report)
+    ]
     print(re.search(r"Live: .*", report).group())
     await turn("stale or missing view", view=3, actions=[{"click": 0}])
     assert await command("log") == "Continue Completed"
@@ -91,6 +106,10 @@ async def exercise(client, fixture, updates):
         "Stopped before action 2", completed=1, view=5, actions=[{"click": "Review"}, {"click": 0}]
     )
     assert "Confirm review" in report and "Dismiss" in report
+    timeline = latest["timeline"]
+    (step,) = timeline["steps"]
+    assert step["end_ms"] <= timeline["window_change_ms"] <= timeline["duration_ms"]
+    assert timeline["history"]["window"] == parent
     assert await command("log") == "Continue Completed Review"
     # Selecting the parent explicitly must not let an accessibility action
     # press a button that the dialog blocks for an ordinary user.
@@ -172,6 +191,10 @@ async def interrupt(client, fixture, supervised):
     assert 1 <= len(steps) <= counts["attempted"]
     assert all(line.startswith(f"Action {i}: ") for i, line in enumerate(steps, 1))
     assert counts["missing_receipt"] == (len(steps) < counts["attempted"])
+    trace = counts["timeline"]["steps"]
+    assert len(trace) == counts["attempted"] and trace[0]["ok"]
+    assert (trace[-1]["end_ms"] is None) == counts["missing_receipt"]
+    assert (trace[-1]["ok"] is None) == counts["missing_receipt"]
     fixture.stdin.write(b"log\n")
     assert (await fixture.stdout.readline()).decode().strip() == "Continue Completed Review Changed"
     print("Stopped a running plan after the first receipt. No later click reached the app.")

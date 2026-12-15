@@ -5,6 +5,7 @@
 //! All desktop operations go through the native Rust SDK and its tool checks.
 
 mod camera;
+mod journal;
 mod preview;
 mod program;
 mod source;
@@ -13,6 +14,7 @@ mod transport;
 use anyhow::{bail, ensure, Context, Result};
 use camera::Camera;
 use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
+use journal::Journal;
 use program::{Turn, View};
 use serde_json::{json, Value};
 use source::Source;
@@ -56,74 +58,6 @@ fn window_image(images: &[ImageContent], data: &Value) -> Result<Value> {
 
 fn text(s: impl AsRef<str>) -> Value {
     json!({"type":"text","text":s.as_ref()})
-}
-
-/// Keep receipts even if window discovery, capture or another SDK call
-/// fails after a mutation. A completed step is never proof of app success.
-struct Journal {
-    content: Vec<Value>,
-    requested: usize,
-    progress: Option<tokio::sync::mpsc::Sender<(usize, bool)>>,
-    attempted: usize,
-    answered: usize,
-    completed: usize,
-    failed: bool,
-}
-
-impl Journal {
-    fn new(requested: usize) -> Self {
-        Self {
-            requested,
-            progress: None,
-            content: vec![],
-            attempted: 0,
-            answered: 0,
-            completed: 0,
-            failed: false,
-        }
-    }
-
-    fn push(&mut self, message: impl AsRef<str>) {
-        self.content.push(text(message));
-    }
-
-    fn fail(&mut self, message: impl AsRef<str>) {
-        self.failed = true;
-        self.push(message);
-    }
-
-    fn finish(mut self, view: Option<&View>, camera: Option<&Camera>) -> Value {
-        let unattempted = self.requested - self.attempted;
-        if self.failed && self.requested > 0 {
-            let status = if self.answered < self.attempted {
-                "Last dispatch has no reliable receipt and may have run."
-            } else if self.completed < self.attempted {
-                "Check the failed step's receipt before retrying."
-            } else if self.completed == 0 {
-                "No actions sent."
-            } else {
-                "Check earlier effects before retrying."
-            };
-            self.content.insert(
-                0,
-                text(format!(
-                    "{} of {} steps returned OK, {} unattempted. {status}",
-                    self.completed, self.requested, unattempted
-                )),
-            );
-        }
-        // Some clients replace all text blocks with structuredContent.
-        // Keep the receipts, control indices and image labels together in
-        // content and expose machine-readable counters as client metadata.
-        json!({"content":self.content,"isError":self.failed,
-            "_meta":{"ai.cua/live":{
-                "view":view.map(|v| v.id), "window":view.map(|v|v.window),
-                "source":camera.map(|c|c.backend),
-                "requested":self.requested, "attempted":self.attempted, "completed":self.completed,
-                "unattempted":unattempted, "missing_receipt": self.answered < self.attempted
-            }}
-        })
-    }
 }
 
 struct Live {
@@ -218,7 +152,7 @@ impl Live {
         notice
     }
 
-    async fn windows(&self) -> Result<Windows> {
+    async fn windows(&self, log: &mut Journal) -> Result<Windows> {
         let r = call(
             &self.driver,
             "list_windows",
@@ -227,7 +161,11 @@ impl Live {
         .await?;
         ensure!(!r.is_error, "window discovery failed: {}", r.text);
         let data = structured(&r)?;
-        authorized_windows(&data, self.pid)
+        let windows = authorized_windows(&data, self.pid)?;
+        if !self.windows.is_empty() && self.windows != windows {
+            log.windows_changed();
+        }
+        Ok(windows)
     }
 
     async fn dispatch(
@@ -286,7 +224,7 @@ impl Live {
             return Ok(());
         }
         ensure!(turn.wait_ms <= 3000, "wait exceeds 3000 ms");
-        let mut now = match self.windows().await {
+        let mut now = match self.windows(log).await {
             Ok(windows) => windows,
             Err(err) => {
                 self.stop().await;
@@ -310,7 +248,7 @@ impl Live {
                         camera.settle().await;
                     }
                 }
-                now = self.windows().await?;
+                now = self.windows(log).await?;
             }
         }
         let mut next = turn.window.or_else(|| select(&self.windows, &now, current));
@@ -319,13 +257,15 @@ impl Live {
             (_, n) => n,
         };
         if !log.failed && ms != 0 && self.windows == now && next == current && current.is_some() {
-            now = self.wait(turn.wait_for.unwrap_or_default(), ms).await?;
+            now = self
+                .wait(turn.wait_for.unwrap_or_default(), ms, log)
+                .await?;
             next = select(&self.windows, &now, current);
         }
         self.view = None;
         self.windows = now;
         if let Some(camera) = &self.camera {
-            camera.report(&mut log.content, turn.replay);
+            camera.report(log, turn.replay);
             if Some(camera.window) != next || camera.ended() {
                 self.stop_camera().await;
             }
@@ -349,7 +289,7 @@ impl Live {
                 }),
             )
             .await?;
-            let after = self.windows().await?;
+            let after = self.windows(log).await?;
             if after == self.windows {
                 ensure!(!result.is_error, "observation failed: {}", result.text);
                 ensure!(
@@ -379,13 +319,18 @@ impl Live {
         Ok(())
     }
 
-    async fn wait(&mut self, until: program::WaitFor, ms: u64) -> Result<Windows> {
+    async fn wait(
+        &mut self,
+        until: program::WaitFor,
+        ms: u64,
+        log: &mut Journal,
+    ) -> Result<Windows> {
         let end = Instant::now() + Duration::from_millis(ms);
         // A new modal need not damage its parent. Check the authorized
         // window list during an explicit wait without walking the AX tree.
         loop {
             let Some(camera) = &mut self.camera else {
-                return self.windows().await;
+                return self.windows(log).await;
             };
             let slice = end
                 .saturating_duration_since(Instant::now())
@@ -397,7 +342,7 @@ impl Live {
                     camera.ended()
                 }
             };
-            let now = self.windows().await?;
+            let now = self.windows(log).await?;
             if changed || now != self.windows || Instant::now() >= end {
                 return Ok(now);
             }
@@ -422,7 +367,7 @@ impl Live {
                     break;
                 }
             }
-            if ((i > 0 || action.uses_pixels()) && self.windows().await? != self.windows)
+            if ((i > 0 || action.uses_pixels()) && self.windows(log).await? != self.windows)
                 || Instant::now() >= deadline
                 || self.camera.as_ref().is_none_or(Camera::ended)
             {
@@ -445,22 +390,17 @@ impl Live {
                 }
                 _ => None,
             };
-            log.attempted = n;
+            log.begin(action);
             let reply = self.dispatch(view.window, &step, desktop).await?;
             log.push(format!(
                 "Action {n}: {}",
                 reply.text.chars().take(1100).collect::<String>()
             ));
             let ok = !reply.is_error && dispatched(desktop.is_some(), &structured(&reply)?);
-            log.answered = n;
-            if let Some(tx) = &log.progress {
-                let _ = tx.try_send((n, ok));
-            }
+            log.receipt(ok);
             if !ok {
-                log.failed = true;
                 break;
             }
-            log.completed = n;
             if desktop.is_some() && !reply.images.is_empty() {
                 log.push("Hover popup (observation only):");
                 log.content.push(image(&reply.images)?);
@@ -632,28 +572,6 @@ mod tests {
             "a window-only capture is unavailable"
         );
         assert_eq!(window_image(&shot, &json!({})).unwrap()["data"], "eA==");
-    }
-
-    #[test]
-    fn failure_after_dispatch_keeps_receipts_and_separates_unknown_from_unsent() {
-        let mut journal = Journal::new(4);
-        journal.push("Action 1: recorded");
-        journal.completed = 1;
-        journal.answered = 1;
-        journal.attempted = 2;
-        journal.fail("connection closed");
-        let reply = journal.finish(None, None);
-        assert_eq!(reply["isError"], true);
-        assert_eq!(reply["content"][1]["text"], "Action 1: recorded");
-        assert_eq!(reply["content"][2]["text"], "connection closed");
-        assert_eq!(
-            reply["_meta"]["ai.cua/live"],
-            json!({
-                "requested":4, "attempted":2, "completed":1, "unattempted":2,
-                "missing_receipt":true, "view":null, "window":null, "source":null
-            })
-        );
-        assert!(reply.get("structuredContent").is_none());
     }
 
     #[test]

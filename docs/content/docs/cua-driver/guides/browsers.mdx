@@ -154,11 +154,13 @@ storage, and loopback is not authentication: other processes running as the
 same user can reach an open endpoint.
 
 Relaunching the browser yourself with `--remote-debugging-port` does not reach
-that profile. Chrome and Edge ignore the flag on their default user-data
-directory: no listener opens and no `DevToolsActivePort` file is written. The
-flag works only with a different `--user-data-dir`, which is a different,
-signed-out profile. The browser's own remote-debugging switch, which
-`browser_prepare` drives below, is the route into the real profile.
+that profile. On Chrome 136 and later, and on Edge, the flag is ignored on the
+browser's default user-data directory: no listener opens and no
+`DevToolsActivePort` file is written. The flag only works with a different
+(non-default) `--user-data-dir`, which is a different, signed-out profile meant
+for throwaway automation. For a person's real, signed-in profile, the only
+route is the browser's own remote-debugging switch, which `browser_prepare`
+drives below.
 
 <Callout type="warn">
   Attachment is an explicit boundary. It needs `--grant existing-profile` at launch (standard),
@@ -229,6 +231,14 @@ profile. The result's `side_effects` reports what it did (for example
 that page's accessibility tree, a bounded pixel click on the setup page may
 briefly foreground the approved window and then restore focus.
 
+A browser whose debugging was enabled by that switch publishes its WebSocket
+endpoint in the profile's `DevToolsActivePort` file, but it does not serve the
+HTTP discovery API: `GET /json/version` on the same port returns 404. That is
+why the driver treats the file, matched to the approved process's loopback
+listener, as the ownership proof for this route, rather than discovery over
+`/json/*`. Do not replace that proof with HTTP discovery; it is unavailable
+exactly on the existing-profile route.
+
 After `attached_existing_profile`, bind again with `get_browser_state`; old
 ids are invalid. The grant lives in memory: it expires after 30 minutes idle or
 8 hours, and ends with the session or runtime. Ending the session does not turn
@@ -239,8 +249,11 @@ Wayland; Chrome, Edge, and Chromium on Sway; Brave on macOS, Windows, and Linux
 X11. On Linux, the desktop's accessibility bus must be on before the browser
 starts (`gsettings set org.gnome.desktop.interface toolkit-accessibility true`);
 Cua Driver turns on the browser's accessibility tree itself, so no
-`--force-renderer-accessibility` flag is needed. On macOS, setup recognizes
-English UI labels only. On Windows, setup does not depend on the UI language. On
+`--force-renderer-accessibility` flag is needed (see
+[#2915](https://github.com/trycua/cua/issues/2915) for why the old
+`ScreenReaderEnabled` premise no longer holds on current Chrome). On macOS,
+setup recognizes English UI labels only. On Windows, setup does not depend on
+the UI language. On
 Linux, setup accepts a localized browser, but the browser's internal setup page
 must show its English heading and checkbox.
 

@@ -59,6 +59,7 @@ pub struct OnnxBackend {
     detector: Mutex<Session>,
     ocr_detector: Mutex<Session>,
     ocr_recognizer: Mutex<Session>,
+    dynamic_recognizer_width: bool,
     dictionary: Vec<String>,
 }
 
@@ -102,13 +103,15 @@ impl OnnxBackend {
             .map_err(|error| InferenceError::Dictionary(error.to_string()))?;
         let dictionary =
             parse_dictionary(&dictionary_source, validated.manifest.ocr.dictionary_format)?;
-        verify_recognizer_io(&ocr_recognizer, &validated, dictionary.len())?;
+        let dynamic_recognizer_width =
+            verify_recognizer_io(&ocr_recognizer, &validated, dictionary.len())?;
 
         Ok(Self {
             validated,
             detector: Mutex::new(detector),
             ocr_detector: Mutex::new(ocr_detector),
             ocr_recognizer: Mutex::new(ocr_recognizer),
+            dynamic_recognizer_width,
             dictionary,
         })
     }
@@ -243,21 +246,27 @@ impl OnnxBackend {
         }
         let crop = image::imageops::crop_imm(image, x1, y1, x2 - x1, y2 - y1).to_image();
         let manifest = &self.validated.manifest.ocr.recognizer;
-        let tensor = ocr_recognizer_tensor(&crop, manifest.input_width, manifest.input_height);
-        let (shape, output) = run_tensor(
-            &self.ocr_recognizer,
-            "ocr_recognizer",
-            &manifest.input_name,
-            &manifest.output_name,
-            tensor,
+        let (text, recognition_confidence) = recognize_line(
+            &crop,
+            manifest.input_width,
+            manifest.input_height,
+            self.dynamic_recognizer_width,
+            |tensor| {
+                let (shape, output) = run_tensor(
+                    &self.ocr_recognizer,
+                    "ocr_recognizer",
+                    &manifest.input_name,
+                    &manifest.output_name,
+                    tensor,
+                )?;
+                ctc_decode(&output, &shape, &self.dictionary, manifest.blank_index).map_err(
+                    |reason| InferenceError::Output {
+                        model: "ocr_recognizer",
+                        reason,
+                    },
+                )
+            },
         )?;
-        let (text, recognition_confidence) =
-            ctc_decode(&output, &shape, &self.dictionary, manifest.blank_index).map_err(
-                |reason| InferenceError::Output {
-                    model: "ocr_recognizer",
-                    reason,
-                },
-            )?;
         // The recognizer dictionary includes a space class, so a crop can
         // decode to whitespace only. Driver rejects whitespace-only text, and
         // one such region would invalidate the whole parse.
@@ -271,6 +280,35 @@ impl OnnxBackend {
             confidence: (detection.score * recognition_confidence).clamp(0.0, 1.0),
             class_id: None,
         }))
+    }
+}
+
+fn recognize_line(
+    crop: &RgbImage,
+    width: u32,
+    height: u32,
+    dynamic_width: bool,
+    mut decode: impl FnMut(ImageTensor) -> Result<(String, f32), InferenceError>,
+) -> Result<(String, f32), InferenceError> {
+    let original = decode(ocr_recognizer_tensor(crop, width, height))?;
+    if !dynamic_width || original.1 >= 0.98 {
+        return Ok(original);
+    }
+
+    // The release model has only 40 CTC steps at 320 px. Pad to a multiple
+    // of the manifest width and bound the extra pass even for a one-pixel row.
+    let scaled = u64::from(crop.width()) * u64::from(height);
+    let canvas = u64::from(crop.height()) * u64::from(width);
+    let multiple = scaled.div_ceil(canvas).min(4) as u32;
+    let wider = (width * multiple).min(1280);
+    if wider <= width {
+        return Ok(original);
+    }
+    let retry = decode(ocr_recognizer_tensor(crop, wider, height))?;
+    if retry.1 > original.1 && !retry.0.trim().is_empty() {
+        Ok(retry)
+    } else {
+        Ok(original)
     }
 }
 
@@ -431,7 +469,7 @@ fn verify_recognizer_io(
     session: &Session,
     validated: &ValidatedManifest,
     dictionary_len: usize,
-) -> Result<(), InferenceError> {
+) -> Result<bool, InferenceError> {
     let manifest = &validated.manifest.ocr.recognizer;
     verify_io(
         session,
@@ -458,7 +496,12 @@ fn verify_recognizer_io(
             });
         }
     }
-    Ok(())
+    let input = session
+        .inputs
+        .iter()
+        .find(|input| input.name == manifest.input_name)
+        .expect("verify_io proved the input exists");
+    Ok(matches!(&input.input_type, ValueType::Tensor { shape, .. } if shape[3] < 0))
 }
 
 fn verify_tensor_type(
@@ -546,6 +589,46 @@ fn run_tensor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_lines_get_more_ctc_steps_only_when_the_model_allows_it() {
+        for (width, dynamic, expected) in [
+            (320, true, 320),
+            (800, false, 320),
+            (800, true, 960),
+            (8192, true, 1280),
+        ] {
+            let crop = RgbImage::new(width, 48);
+            let mut widest = 0;
+            recognize_line(&crop, 320, 48, dynamic, |tensor| {
+                widest = widest.max(tensor.shape[3]);
+                Ok((String::new(), 0.0))
+            })
+            .unwrap();
+            assert_eq!(widest, expected);
+        }
+    }
+
+    #[test]
+    fn wider_input_must_improve_the_reading() {
+        let crop = RgbImage::new(800, 48);
+        for (retry, expected) in [
+            (("100000", 0.99), "100000"),
+            (("10000", 0.75), "1000"),
+            ((" ", 0.99), "1000"),
+        ] {
+            let (text, _) = recognize_line(&crop, 320, 48, true, |tensor| {
+                let (text, score) = if tensor.shape[3] == 320 {
+                    ("1000", 0.8)
+                } else {
+                    retry
+                };
+                Ok((text.to_owned(), score))
+            })
+            .unwrap();
+            assert_eq!(text, expected);
+        }
+    }
 
     #[test]
     fn recognized_text_trims_and_drops_whitespace_only_crops() {

@@ -75,7 +75,7 @@ impl Combo {
 
     /// Whether a menu item with this `AXMenuItemCmdChar` and
     /// `AXMenuItemCmdModifiers` fires on this combo.
-    fn matches(&self, cmd_char: &str, modifiers: i64) -> bool {
+    pub(super) fn matches(&self, cmd_char: &str, modifiers: i64) -> bool {
         modifiers & MOD_NO_COMMAND == 0
             && cmd_char.to_uppercase() == self.character
             && (modifiers & MOD_SHIFT != 0) == self.shift
@@ -326,7 +326,7 @@ where
             && !crate::browser::electron_js::ElectronJs::is_electron(pid);
         let in_front = apps::frontmost_pid() == Some(pid);
         if native && !in_front {
-            find(pid, &combo)
+            find(pid, &combo).map(|item| (item, combo))
         } else {
             None
         }
@@ -334,7 +334,7 @@ where
     .await
     .ok()
     .flatten();
-    let Some(item) = menu_item else {
+    let Some((item, combo)) = menu_item else {
         return BackgroundMenuDispatch::FallThrough(None);
     };
 
@@ -416,7 +416,7 @@ where
         pid,
         wid,
         item.path,
-        super::invoke_menu::MenuRequest::KeyEquivalent(target.key_display),
+        super::invoke_menu::MenuRequest::KeyEquivalent(target.key_display, combo),
         false,
     )
     .await;

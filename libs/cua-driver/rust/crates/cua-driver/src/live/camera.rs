@@ -76,7 +76,10 @@ pub struct Camera {
     lease: watch::Sender<Instant>,
     request: Arc<Notify>,
     anchor: [u8; 32],
-    since: (u64, u64),
+    // Frames can arrive between reporting the previous film and issuing
+    // the next actor view. Account for them without waking that view's wait.
+    reported: (u64, u64),
+    view_sequence: u64,
     worker: JoinHandle<()>,
 }
 
@@ -164,7 +167,8 @@ impl Camera {
             lease,
             request,
             anchor: digest(frame),
-            since: (0, 0),
+            reported: (0, 0),
+            view_sequence: 0,
             worker,
         }
     }
@@ -176,15 +180,17 @@ impl Camera {
     }
 
     pub fn renew(&mut self, frame: &Value) {
-        let film = self.film.borrow();
-        self.since = (film.samples, film.sequence);
+        self.view_sequence = self.film.borrow().sequence;
         self.anchor = digest(frame);
         self.lease.send_replace(Instant::now());
     }
 
-    pub fn report(&self, log: &mut Journal, replay: bool) {
+    pub fn report(&mut self, log: &mut Journal, replay: bool) {
         let film = self.film.borrow().clone();
-        let changes = film.sequence - self.since.1;
+        let ended = self.ended();
+        let samples = film.samples - self.reported.0;
+        let changes = film.sequence - self.reported.1;
+        self.reported = (film.samples, film.sequence);
         let lost = changes.saturating_sub(HISTORY as u64);
         let first = film.sequence - film.recent.len() as u64 + 1;
         let frames: Vec<_> = film
@@ -194,16 +200,17 @@ impl Camera {
             .map(|(i, (at, _))| json!({"sequence":first + i as u64, "read_ms":log.offset(*at)}))
             .collect();
         log.history = Some(json!({
-            "window":self.window, "frames":frames, "overwritten":lost
+            "window":self.window, "frames":frames, "overwritten":lost,
+            "samples":samples, "new_frames":changes, "ended":ended
         }));
         log.push(format!(
             "Live: {} samples, {} new frames for window {} ({}), {} overwritten this turn{}.",
-            film.samples - self.since.0,
+            samples,
             changes,
             self.window,
             self.backend,
             lost,
-            if self.ended() { "; stream ended" } else { "" }
+            if ended { "; stream ended" } else { "" }
         ));
         if replay {
             film.replay(&mut log.content);
@@ -227,7 +234,7 @@ impl Camera {
             self.film.wait_for(|f| {
                 f.ended
                     || (f.sampled_at.is_some_and(|at| at >= from)
-                        && (f.sequence > self.since.1 + 1
+                        && (f.sequence > self.view_sequence + 1
                             || f.latest.is_some_and(|hash| hash != self.anchor)))
             }),
         )
@@ -296,22 +303,54 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn pixel_guard_requires_a_new_sample_even_when_cached_pixels_match() {
-        let matching = json!({"data":"same"});
+    fn camera(matching: &Value) -> (watch::Sender<Film>, Camera) {
         let mut film = Film::default();
         film.push(Instant::now(), matching.clone());
         let (sender, receiver) = watch::channel(film);
-        let mut camera = Camera {
+        let camera = Camera {
             window: 1,
             backend: "sampled",
             lease: watch::channel(Instant::now()).0,
             request: Arc::new(Notify::new()),
-            since: (0, 0),
+            reported: (0, 0),
+            view_sequence: 0,
             film: receiver,
-            anchor: digest(&matching),
+            anchor: digest(matching),
             worker: tokio::spawn(std::future::pending()),
         };
+        (sender, camera)
+    }
+
+    #[tokio::test]
+    async fn repaints_during_observation_are_counted_once_but_do_not_wake_a_new_wait() {
+        let same = json!({"data":"same"});
+        let (sender, mut camera) = camera(&same);
+        let mut log = Journal::new(0);
+        camera.report(&mut log, false);
+        sender.send_modify(|f| {
+            for n in 0..5 {
+                f.push(Instant::now(), json!({"data":n.to_string()}));
+            }
+            f.push(Instant::now(), same.clone());
+        });
+        camera.renew(&same);
+        sender.send_modify(|f| {
+            f.push(Instant::now(), same.clone());
+        });
+        assert!(!camera.wait_for_change(Duration::ZERO).await);
+        camera.report(&mut log, false);
+        let history = log.history.take().unwrap();
+        assert_eq!(history["new_frames"], 6);
+        assert_eq!(history["samples"], 7);
+        assert_eq!(history["overwritten"], 2);
+        assert_eq!(history["frames"][0]["sequence"], 4);
+        camera.report(&mut log, false);
+        assert_eq!(log.history.unwrap()["new_frames"], 0);
+    }
+
+    #[tokio::test]
+    async fn pixel_guard_requires_a_new_sample_even_when_cached_pixels_match() {
+        let (sender, mut camera) = camera(&json!({"data":"same"}));
         let sample = camera.still_current();
         tokio::pin!(sample);
         tokio::select! {

@@ -272,7 +272,7 @@ impl Live {
         }
         self.view = None;
         self.windows = now;
-        if let Some(camera) = &self.camera {
+        if let Some(camera) = &mut self.camera {
             camera.report(log, turn.replay);
             if Some(camera.window) != next || camera.ended() {
                 self.stop_camera().await;

@@ -9,6 +9,7 @@ mod journal;
 mod preview;
 mod program;
 mod source;
+mod target;
 mod transport;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -21,11 +22,20 @@ use source::Source;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-type Driver = Arc<CuaDriver>;
+#[derive(Clone)]
+struct Driver {
+    sdk: Arc<CuaDriver>,
+    target: Arc<target::Target>,
+}
 type Windows = BTreeMap<u64, Value>;
 
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
-    Ok(driver.call_tool(name.into(), args.to_string()).await?)
+    driver.target.verify()?;
+    let result = driver.sdk.call_tool(name.into(), args.to_string()).await;
+    // On loss of identity, discard the result. A dispatched operation has
+    // an unknown receipt and must never be automatically replayed.
+    driver.target.verify()?;
+    Ok(result?)
 }
 
 fn structured(reply: &ToolResult) -> Result<Value> {
@@ -65,7 +75,6 @@ struct Live {
     #[cfg(all(target_os = "linux", feature = "experimental-live"))]
     private_pointer: Option<platform_linux::input::private_xvfb::Grant>,
     driver: Driver,
-    pid: u32,
     foreground: bool,
     desktop_hover: bool,
     camera: Option<Camera>,
@@ -156,12 +165,12 @@ impl Live {
         let r = call(
             &self.driver,
             "list_windows",
-            json!({"pid":self.pid,"on_screen_only":true}),
+            json!({"pid":self.driver.target.pid,"on_screen_only":true}),
         )
         .await?;
         ensure!(!r.is_error, "window discovery failed: {}", r.text);
         let data = structured(&r)?;
-        let windows = authorized_windows(&data, self.pid)?;
+        let windows = authorized_windows(&data, self.driver.target.pid)?;
         if !self.windows.is_empty() && self.windows != windows {
             log.windows_changed();
         }
@@ -180,14 +189,15 @@ impl Live {
             return call(&self.driver, "move_cursor", args).await;
         }
         let args = json!({
-            "pid":self.pid,
+            "pid":self.driver.target.pid,
             "window_id":window,
             "session":session,
             "delivery_mode":if self.foreground {"foreground"} else {"background"},
             "steps":[step]
         });
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        let _target = platform_linux::input::focus_guard::live::for_window(self.pid, window)?;
+        let _target =
+            platform_linux::input::focus_guard::live::for_window(self.driver.target.pid, window)?;
         call(&self.driver, "run_steps", args).await
     }
 
@@ -299,13 +309,9 @@ impl Live {
         for _ in 0..2 {
             let Some(id) = next else { break };
             if self.camera.is_none() && source.is_none() {
-                let prepared = Source::prepare(
-                    &self.driver,
-                    self.pid,
-                    id,
-                    !self.foreground && !self.desktop_hover,
-                )
-                .await?;
+                let prepared =
+                    Source::prepare(&self.driver, id, !self.foreground && !self.desktop_hover)
+                        .await?;
                 if prepared.started_stream() {
                     // Stream startup can be much slower than a snapshot.
                     // Re-establish the observation baseline while the stream
@@ -323,7 +329,7 @@ impl Live {
                 &self.driver,
                 "get_window_state",
                 json!({
-                    "pid":self.pid,"window_id":id,"session":"live-actor","include_screenshot":true,
+                    "pid":self.driver.target.pid,"window_id":id,"session":"live-actor","include_screenshot":true,
                     "max_image_dimension":1024,"max_elements":120
                 }),
             )
@@ -426,8 +432,7 @@ impl Live {
                 )?),
                 program::Action::Hover(_) => {
                     // Without a typed target move_cursor only animates the overlay.
-                    step["move_cursor"]["target"] =
-                        json!({"kind":"window","pid":self.pid,"window_id":view.window});
+                    step["move_cursor"]["target"] = json!({"kind":"window","pid":self.driver.target.pid,"window_id":view.window});
                     None
                 }
                 _ => None,
@@ -502,7 +507,6 @@ impl Live {
         } else {
             let camera = Camera::start(
                 self.driver.clone(),
-                self.pid,
                 id,
                 &frame,
                 source.context("missing prepared source")?,
@@ -517,7 +521,7 @@ impl Live {
         }
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
         if let (Some(_), Some(size)) = (&self.private_pointer, pixels) {
-            let pid = self.pid;
+            let pid = self.driver.target.pid;
             if let Ok(Ok(rects)) = tokio::task::spawn_blocking(move || {
                 platform_linux::input::private_xvfb::drag_obstructions(pid, id, size)
             })
@@ -553,25 +557,22 @@ pub(super) fn run(
         #[cfg(not(target_os = "linux"))]
         bail!("desktop hover requires Linux X11");
     }
+    let target = Arc::new(target::Target::bind(pid)?);
     crate::configure_startup_permission_mode(None, false, None, false, &[])?;
     #[cfg(all(target_os = "linux", feature = "experimental-live"))]
     platform_linux::input::focus_guard::live::dedicate_to(pid)?;
-    let driver = crate::direct_driver()?;
+    let driver = Driver {
+        sdk: crate::direct_driver()?,
+        target,
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(
-        driver,
-        pid,
-        foreground,
-        desktop_hover,
-        private_xvfb,
-    ))
+    rt.block_on(session(driver, foreground, desktop_hover, private_xvfb))
 }
 
 async fn session(
     driver: Driver,
-    pid: u32,
     foreground: bool,
     desktop_hover: bool,
     _private_xvfb: bool,
@@ -581,10 +582,9 @@ async fn session(
         preview,
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
         private_pointer: _private_xvfb
-            .then(|| platform_linux::input::private_xvfb::authorize(pid))
+            .then(|| platform_linux::input::private_xvfb::authorize(driver.target.pid))
             .transpose()?,
         driver,
-        pid,
         foreground,
         desktop_hover,
         camera: None,
@@ -594,7 +594,7 @@ async fn session(
         stopped: false,
     };
     let result = transport::serve(&mut live, viewer).await;
-    live.driver.shutdown().await?;
+    live.driver.sdk.shutdown().await?;
     result
 }
 

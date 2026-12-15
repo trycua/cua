@@ -54,8 +54,12 @@ An explicit PID grant covers the app's visible windows, including future
 dialogs. At most one window is observed at a time. A unique new window can
 become the next observation. When several are possible, the actor must choose
 from the list. A window selector cannot accompany actions. A second app needs
-a separate grant. An OS PID can be reused and an application can cause effects
-outside its own windows. A PID grant does not provide process isolation.
+a separate grant. Bind the PID to the process present at session startup.
+Before and after SDK calls, verify the kernel start time on Linux and macOS or
+the original process handle on Windows. Discard results if identity is lost,
+including preview images. In-flight effects can be unknown. A replacement app
+requires a new session. An app can still cause effects outside its own windows.
+These checks cannot isolate processes or eliminate races inside native calls.
 
 **The viewer follows pixels.** A successful actor read starts a short capture
 lease. A separate SDK session reads display-only images without walking the
@@ -157,7 +161,7 @@ further access.
 ## Open questions
 
 - Should a host grant a single window, an app, or separately approve new
-  windows? How should a restarted app be distinguished from a reused PID?
+  windows? Should the host also verify the executable or its signing identity?
 - What visible consent and local stop control should be required for a
   distributed build? Which native operations can still complete after Stop?
 - What memory and capture budgets are appropriate for real workloads, and

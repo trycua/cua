@@ -30,12 +30,9 @@ impl Source {
     /// On a native media backend, authorize a display-only read first.
     /// Starting capture can change window decorations, bounds and the
     /// list of windows. Mint the action frame only after startup.
-    pub async fn prepare(
-        driver: &super::Driver,
-        pid: u32,
-        window: u64,
-        background: bool,
-    ) -> Result<Self> {
+    pub async fn prepare(driver: &super::Driver, window: u64, background: bool) -> Result<Self> {
+        driver.target.verify()?;
+        let pid = driver.target.pid;
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
         if platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11 {
             use anyhow::Context;
@@ -53,7 +50,7 @@ impl Source {
             feature = "experimental-live"
         ))]
         {
-            super::camera::preview(driver, pid, window).await?;
+            super::camera::preview(driver, window).await?;
             match stream::WindowWatch::open(pid, window).await {
                 Ok(feed) => return Ok(Self::Surface(feed)),
                 Err(error) => eprintln!(
@@ -62,7 +59,7 @@ impl Source {
                 ),
             }
         }
-        let _ = (driver, pid, window, background);
+        let _ = (pid, window, background);
         Ok(Self::Sampled)
     }
 

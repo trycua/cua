@@ -96,7 +96,6 @@ async fn expired(mut lease: watch::Receiver<Instant>) {
 impl Camera {
     pub fn start(
         driver: Driver,
-        pid: u32,
         window: u64,
         frame: &Value,
         source: Source,
@@ -120,7 +119,7 @@ impl Camera {
                 loop {
                     let repaints = *changes.borrow_and_update();
                     let at = Instant::now();
-                    let Ok(frame) = preview(&driver, pid, window).await else {
+                    let Ok(frame) = preview(&driver, window).await else {
                         return;
                     };
                     send.send_modify(|film| {
@@ -264,12 +263,12 @@ impl Camera {
     }
 }
 
-pub async fn preview(driver: &Driver, pid: u32, window: u64) -> Result<Value> {
+pub async fn preview(driver: &Driver, window: u64) -> Result<Value> {
     let result = call(
         driver,
         "get_window_state",
         json!({
-            "pid":pid, "window_id":window, "session":"live-preview", "display_only":true,
+            "pid":driver.target.pid, "window_id":window, "session":"live-preview", "display_only":true,
             "include_screenshot":true,"include_accessibility_tree":false,"max_image_dimension":1024
         }),
     )

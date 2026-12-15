@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.76.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.2...cua-driver-rs-v0.76.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cua-driver:** send keys for an Open panel's fields to the process that draws it ([#9607](https://github.com/trycua/cua/issues/9607)) ([9362c94](https://github.com/trycua/cua/commit/9362c941432dd921ff8999d3e2ae4cc2a15c5b06))
+
 ## [0.76.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.1...cua-driver-rs-v0.76.2) (2026-12-14)
 
 

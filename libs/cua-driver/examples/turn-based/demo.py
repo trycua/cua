@@ -76,18 +76,20 @@ async def exercise(client, fixture, updates):
     report = await turn(
         view=3,
         actions=[
-            {"click": "Continue"},
+            # A lookup must not retire the numbered row from this view.
+            {"expect": "Continue"},
+            {"click": 0},
             {"expect": "Completed"},
             {"click": "Completed"},
             {"expect": "Finished"},
         ],
-        completed=4,
+        completed=5,
         replay=True,
     )
     assert 'button "Finished"' in report and "Historical preview" in report
     timeline = latest["timeline"]
     steps = timeline["steps"]
-    assert [step["action"] for step in steps] == ["click", "expect"] * 2
+    assert [step["action"] for step in steps] == ["expect", "click"] * 2 + ["expect"]
     previous = 0
     for step in steps:
         assert step["ok"] and previous <= step["start_ms"] <= step["end_ms"]

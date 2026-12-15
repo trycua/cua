@@ -171,18 +171,18 @@ impl Live {
     async fn dispatch(
         &self,
         window: u64,
+        session: &str,
         step: &Value,
         desktop: Option<(i32, i32)>,
     ) -> Result<ToolResult> {
         if let Some((x, y)) = desktop {
-            let args =
-                json!({"scope":"desktop","session":"live-actor","x":x,"y":y,"dwell_ms":1200});
+            let args = json!({"scope":"desktop","session":session,"x":x,"y":y,"dwell_ms":1200});
             return call(&self.driver, "move_cursor", args).await;
         }
         let args = json!({
             "pid":self.pid,
             "window_id":window,
-            "session":"live-actor",
+            "session":session,
             "delivery_mode":if self.foreground {"foreground"} else {"background"},
             "steps":[step]
         });
@@ -399,7 +399,9 @@ impl Live {
                 _ => None,
             };
             log.begin(action);
-            let reply = self.dispatch(view.window, &step, desktop).await?;
+            let reply = self
+                .dispatch(view.window, action.session(), &step, desktop)
+                .await?;
             log.push(format!(
                 "Action {n}: {}",
                 reply.text.chars().take(1100).collect::<String>()

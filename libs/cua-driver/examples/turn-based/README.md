@@ -41,7 +41,7 @@ Use a disposable desktop. Choose a test app you have permission to observe and c
 | Scroll at a point | `{"scroll":[150,80,"down",3]}` (up/down/left/right, 1–50 steps) |
 | Require tree text before continuing | `{"expect":"Ready"}` (up to 1.5 seconds) |
 
-Use full control names where available. A row index is an unquoted JSON integer. Use `{"click":0}` for row `[0]` and `{"click":{"name":"0"}}` to find a button labeled “0”. Driver rejects ambiguous strings such as `"0"` before dispatching any step. A rejected program consumes its view and can return a fresh one in the same reply.
+Use full control names where available. A row index is an unquoted JSON integer. Use `{"click":0}` for row `[0]` and `{"click":{"name":"0"}}` to find a button labeled “0”. Driver rejects ambiguous strings such as `"0"` before dispatching any step. A named action or check uses a separate lookup session so it cannot replace the numbered controls in the actor’s view. A row always refers to its original snapshot, even if the list has since reordered. A rejected program consumes its view and can return a fresh one in the same reply.
 
 Programs have at most 12 actions. Driver checks the 10-second deadline between actions. A native call can finish later. The SDK validates and authorizes each step. Use a fresh view after a gesture that changes the layout. Before a coordinate action a new display-only capture must match the action image. Cursor blink and animation can conservatively refuse input. Prefer names where possible.
 

@@ -71,6 +71,25 @@ pub enum Control {
 }
 
 impl Action {
+    // Locator and expectation reads create fresh element snapshots. Keep
+    // them out of the session that owns the view's numbered rows. Never
+    // rebind a row to the same index in a newer, potentially reordered tree.
+    pub fn session(&self) -> &'static str {
+        let control = match self {
+            Self::Expect(_) => return "live-lookup",
+            Self::Click(c)
+            | Self::DoubleClick(c)
+            | Self::RightClick(c)
+            | Self::Set((c, _))
+            | Self::Type((c, _)) => c,
+            _ => return "live-actor",
+        };
+        match control {
+            Control::Name(_) | Control::Named { .. } => "live-lookup",
+            Control::Row(_) | Control::Pixel(_) => "live-actor",
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Click(_) => "click",

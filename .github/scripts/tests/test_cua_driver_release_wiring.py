@@ -1241,9 +1241,13 @@ fi
         self.assertGreaterEqual(main.count("telemetry::run_lifecycle_worker_if_requested()"), 1)
         self.assertGreaterEqual(main.count("telemetry::spawn_first_run_registration_worker()"), 2)
         self.assertIn("CUA_DRIVER_LIFECYCLE_TELEMETRY_WORKER", telemetry)
-        self.assertIn(".stdin(Stdio::null())", telemetry)
-        self.assertIn(".stdout(Stdio::null())", telemetry)
-        self.assertIn(".stderr(Stdio::null())", telemetry)
+        # Workers spawn detached: null stdio, and no inherited handles on Windows.
+        self.assertIn(".detached()", telemetry)
+        self.assertIn(".spawn_with_env(", telemetry)
+        process = self.read("libs/cua-driver/rust/crates/cua-driver-core/src/process.rs")
+        self.assertIn(".stdin(Stdio::null())", process)
+        self.assertIn(".stdout(Stdio::null())", process)
+        self.assertIn(".stderr(Stdio::null())", process)
 
     def test_released_linux_smoke_follows_publication_and_installs_xkbcommon(self) -> None:
         workflow = self.read(".github/workflows/ci-distro-compat-cua-driver.yml")

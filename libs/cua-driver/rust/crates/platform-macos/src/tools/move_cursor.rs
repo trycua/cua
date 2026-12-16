@@ -33,7 +33,9 @@ fn def() -> &'static ToolDef {
             x/y are window screenshot pixels (as for click) and only the agent cursor moves \
             there; in a background app it also hovers through a route that leaves the real \
             pointer alone where one exists (AXShowAlternateUI on the element under the point, \
-            or an Electron page) and says so. Without a target, moves only the agent cursor \
+            or an Electron page) and says so. To hover with the real pointer (hover-only \
+            controls, tooltips) pass delivery_mode \"foreground\" with the window target: it \
+            moves the real pointer to that window point. Without a target, moves only the agent cursor \
             overlay, in screen points. Other macOS hover and tooltips follow the real pointer, \
             so most background apps see no hover; for a web page in Chrome, Edge or Brave use \
             browser_pointer hover instead. With scope=desktop, moves the user's real OS pointer \
@@ -48,7 +50,7 @@ fn def() -> &'static ToolDef {
                 "y": { "type": "number", "description": "Destination Y, in the same space as x." },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"window\" (default) moves only the agent cursor overlay; \"desktop\" moves the real OS pointer." },
                 "cursor_id": { "type": "string", "description": "Cursor instance to move. Default: 'default'." },
-                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Desktop scope only. Default \"background\": refuses, before moving anything, when the point is over a window of an app that is not in front, since that would move the user's pointer. \"foreground\": move the real pointer anyway; only when nobody is using this screen or the user agreed.")
+                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Default \"background\": with scope=desktop, refuses, before moving anything, when the point is over a window of an app that is not in front, since that would move the user's pointer; with a window target, moves only the agent cursor. \"foreground\": move the real pointer, so the app sees a hover (with a window target, x,y stay window screenshot pixels); only when nobody is using this screen or the user agreed.")
             },
             "additionalProperties": false
         }),
@@ -150,9 +152,11 @@ impl MoveCursorTool {
     /// hover through the SkyLight, public or both routes).
     async fn move_over_window(&self, args: &Value, pid: i32, wid: u32) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
-        }
+        // The overlay only draws the agent cursor. Hover routes (the real
+        // pointer on request, AXShowAlternateUI, an Electron page) do not
+        // need it, so a runtime without one still hovers; it just draws
+        // nothing.
+        let overlay = self.state.cursor_overlay_available;
         let (x, y) = match (args.require_f64("x"), args.require_f64("y")) {
             (Ok(x), Ok(y)) => (x, y),
             (Err(e), _) | (_, Err(e)) => return e,
@@ -179,18 +183,37 @@ impl MoveCursorTool {
             ));
         }
         let cursor_id = super::cursor_tools::resolve_cursor_key(args);
-        crate::cursor::overlay::send_command(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-        );
-        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y).await;
+        if overlay {
+            crate::cursor::overlay::send_command(
+                cursor_id.clone(),
+                cursor_overlay::OverlayCommand::PinAbove(wid as u64),
+            );
+            crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y).await;
+        }
         self.state
             .cursor_registry
             .update_position(&cursor_id, screen_x, screen_y);
+        let undrawn = if overlay {
+            ""
+        } else {
+            " The agent cursor overlay is unavailable here, so none was drawn."
+        };
+        // An explicit foreground request hands over the real pointer: macOS
+        // apps track hover and show tooltips from it, so this is the only
+        // way to reveal a hover-only control or a tooltip in a window the
+        // user is not about to use. The window point maps to the screen the
+        // same way a click's does, so the caller needs no desktop coordinates.
+        if cua_driver_core::delivery::DeliveryMode::from_args(args).is_foreground() {
+            return self
+                .hover_with_real_pointer(args, pid, wid, (x, y), (screen_x, screen_y), overlay)
+                .await;
+        }
         if crate::apps::frontmost_pid() == Some(pid) {
             return ToolResult::text(format!(
                 "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-                 pointer did not move."
+                 pointer did not move. To hover (hover-only controls, tooltips), repeat this call \
+                 with delivery_mode:\"foreground\": it moves the real pointer to the same point, \
+                 so use it only when nobody is using this screen or the user agreed.{undrawn}"
             ))
             .with_action_record(ActionExecutionRecord::cursor_move(
                 ActionTransport::AgentCursorOverlay,
@@ -238,7 +261,7 @@ impl MoveCursorTool {
                 )
             };
             return ToolResult::text(format!(
-                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). {outcome}"
+                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). {outcome}{undrawn}"
             ))
             .with_action_record(ActionExecutionRecord::cursor_move(
                 ActionTransport::AgentCursorOverlay,
@@ -270,10 +293,65 @@ impl MoveCursorTool {
         }
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-             pointer did not move.{BACKGROUND_HOVER_NOTE}"
+             pointer did not move.{BACKGROUND_HOVER_NOTE}{undrawn}"
         ))
         .with_action_record(ActionExecutionRecord::cursor_move(
             ActionTransport::AgentCursorOverlay,
+            args,
+        ))
+    }
+}
+
+impl MoveCursorTool {
+    /// `delivery_mode:"foreground"` with a window target: move the real
+    /// pointer to the window point so the app sees a hover.
+    async fn hover_with_real_pointer(
+        &self,
+        args: &Value,
+        pid: i32,
+        wid: u32,
+        window_point: (f64, f64),
+        screen_point: (f64, f64),
+        overlay: bool,
+    ) -> ToolResult {
+        let (x, y) = window_point;
+        let (screen_x, screen_y) = screen_point;
+        let moved = tokio::task::spawn_blocking(move || {
+            crate::input::mouse::move_cursor_desktop(screen_x, screen_y)
+        })
+        .await;
+        match moved {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return ToolResult::error(format!("desktop pointer move failed: {error}"))
+            }
+            Err(error) => {
+                return ToolResult::error(format!("desktop pointer task failed: {error}"))
+            }
+        }
+        let covered = if crate::apps::frontmost_pid() == Some(pid) {
+            String::new()
+        } else {
+            tokio::task::spawn_blocking(move || inactive_app_under_point(screen_x, screen_y))
+                .await
+                .ok()
+                .flatten()
+                .map(|app| inactive_app_note(&app))
+                .unwrap_or_default()
+        };
+        let drawn = if overlay {
+            ""
+        } else {
+            " The agent cursor overlay is unavailable here, so none was drawn."
+        };
+        ToolResult::text(format!(
+            "Moved the real pointer over window {wid} at ({x:.0}, {y:.0}) (screen point \
+             {screen_x:.0}, {screen_y:.0}). The app sees a hover now: hover-only controls \
+             appear and tooltips show after about a second, so call get_window_state or zoom \
+             to read them. The pointer stays there until you move it.{covered}{drawn}"
+        ))
+        .with_action_record(ActionExecutionRecord::cursor_move(
+            ActionTransport::MacosCgEventHid,
             args,
         ))
     }

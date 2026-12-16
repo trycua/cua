@@ -1802,18 +1802,24 @@ mod tests {
 
     #[test]
     fn process_targeted_tools_cannot_target_the_authorization_daemon() {
-        for tool in [
-            "click",
-            #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-            "live_tree",
-        ] {
+        let assert_denied = |tool: &str| {
             let error = authorize_tool_call(
                 tool,
                 &serde_json::json!({"pid": std::process::id(), "x": 1, "y": 1}),
             )
             .unwrap_err();
-            assert!(error.to_string().contains("authorization process"));
-        }
+            assert!(
+                matches!(
+                    error,
+                    crate::policy::AuthorizationError::Denied(ref reason)
+                        if reason == "Cua Driver refuses operations that target its own authorization process"
+                ),
+                "{tool}: {error}"
+            );
+        };
+        assert_denied("click");
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        assert_denied("live_tree");
     }
 
     #[test]

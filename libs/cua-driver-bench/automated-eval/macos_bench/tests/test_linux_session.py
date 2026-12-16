@@ -81,7 +81,9 @@ elif "health_report" in a:
 class LinuxLauncherTest(unittest.TestCase):
     script = HERE.parent / "launch" / "linux_session.sh"
 
-    def launch(self, evidence: Path, *command: str, no_cursor: bool = False) -> subprocess.CompletedProcess:
+    def launch(
+        self, evidence: Path, *command: str, no_cursor: bool = False
+    ) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if k != "CDB_BENCH_PID_LOG"}
         options = ["--no-cursor"] if no_cursor else []
         return subprocess.run(
@@ -121,7 +123,9 @@ class LinuxLauncherTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ev = Path(tmp) / "ev"
             done = self.launch(
-                ev, "bash", "-ec",
+                ev,
+                "bash",
+                "-ec",
                 "xdotool mousemove --sync 321 234; xdotool getmouselocation --shell",
                 no_cursor=True,
             )

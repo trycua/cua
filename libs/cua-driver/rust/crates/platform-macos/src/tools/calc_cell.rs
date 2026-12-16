@@ -42,6 +42,25 @@ pub(super) fn cell_address(text: &str) -> Option<String> {
     ((1..=3).contains(&letters) && row_ok).then(|| text.to_ascii_uppercase())
 }
 
+/// What the Name Box takes to go somewhere: a cell (`H9`), a range
+/// (`A1:B2`), a sheet-qualified reference (`$Sheet1.$A$1`, `'My Sheet'.C3`,
+/// `Sheet1!A1`) or a defined name. A plain cell address is upper-cased as
+/// [`cell_address`] has it; anything else keeps its case, since a sheet name
+/// has one. `None` for text the Name Box would not read as a place: empty,
+/// too long, or carrying Tab, Return or other control and punctuation
+/// characters.
+pub(super) fn name_box_target(text: &str) -> Option<String> {
+    let text = text.trim();
+    if let Some(address) = cell_address(text) {
+        return Some(address);
+    }
+    let allowed = |c: char| {
+        c.is_alphanumeric() || matches!(c, '$' | '.' | ':' | '\'' | '!' | '_' | ' ' | '-')
+    };
+    let has_name = text.chars().any(char::is_alphanumeric);
+    (has_name && text.chars().count() <= 255 && text.chars().all(allowed)).then(|| text.to_owned())
+}
+
 /// Text a cell takes as one entry: Tab and Return would commit it and move
 /// on, so a value carrying them is not a single cell's value.
 pub(super) fn single_entry(value: &str) -> bool {
@@ -150,15 +169,27 @@ pub(super) fn go_to_and_type(pid: i32, address: &str, text: Option<&str>) -> any
     let result = (|| {
         hotkey(pid, "a", &["cmd"])?;
         for ch in address.chars() {
-            press_key(pid, &ch.to_ascii_lowercase().to_string(), &[])?;
+            // A space is the Space key; a symbol (`$`, `.`, `:`) goes through
+            // the key that types it, with Shift where it takes Shift.
+            let key = if ch == ' ' {
+                "space".to_owned()
+            } else {
+                ch.to_ascii_lowercase().to_string()
+            };
+            press_key(pid, &key, &[])?;
         }
         press_key(pid, "return", &[])?;
+        // A plain cell address reads back in the Name Box. A range, a
+        // sheet-qualified reference or a defined name does not (Calc shows the
+        // cell it went to), so there the Name Box giving up focus is the sign.
+        let plain = cell_address(address).is_some();
         let arrived = wait_for(|| {
             focused_name_box(pid).is_none_or(|focused| {
                 unsafe { CFRelease(focused as CFTypeRef) };
                 false
-            }) && unsafe { copy_string_attr(name_box, "AXValue") }
-                .is_some_and(|shown| shown.eq_ignore_ascii_case(address))
+            }) && (!plain
+                || unsafe { copy_string_attr(name_box, "AXValue") }
+                    .is_some_and(|shown| shown.eq_ignore_ascii_case(address)))
         });
         if !arrived {
             let shown = unsafe { copy_string_attr(name_box, "AXValue") }.unwrap_or_default();
@@ -236,7 +267,9 @@ pub(super) fn cell_outcome(
 
 #[cfg(test)]
 mod tests {
-    use super::{cell_address, cell_outcome, cell_text, classify, single_entry, CalcTarget};
+    use super::{
+        cell_address, cell_outcome, cell_text, classify, name_box_target, single_entry, CalcTarget,
+    };
 
     #[test]
     fn a_missing_value_is_empty_only_while_the_cell_answers() {
@@ -286,6 +319,26 @@ mod tests {
             "H 9",
         ] {
             assert_eq!(cell_address(not_one), None, "{not_one:?}");
+        }
+    }
+
+    #[test]
+    fn the_name_box_takes_ranges_sheet_references_and_names() {
+        assert_eq!(name_box_target(" ab12 ").as_deref(), Some("AB12"));
+        for place in [
+            "$Sheet1.A1",
+            "$Sheet1.$A$1",
+            "Sheet1.A1",
+            "'My Sheet'.C3",
+            "Sheet1!A1",
+            "$A$1",
+            "A1:B2",
+            "Total",
+        ] {
+            assert_eq!(name_box_target(place).as_deref(), Some(place), "{place}");
+        }
+        for not_a_place in ["", "   ", "$", "A\n1", "A1\tB2", "=SUM(A1)", "A1;B2"] {
+            assert_eq!(name_box_target(not_a_place), None, "{not_a_place:?}");
         }
     }
 

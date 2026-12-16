@@ -67,7 +67,9 @@ const IMAGES_KEPT: usize = 2;
 /// Extra time the engine thread gets to notice a deadline or cancel.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
 
-/// Driver tools a script may call, besides the batchable actions.
+/// Driver tools a script may call, besides the batchable actions: reads, and
+/// the menu bar. A script that opens an app's File or Edit menu runs the menu
+/// item by path, which is how a native menu is driven without a click.
 const READ_TOOLS: &[&str] = &[
     "launch_app",
     "list_apps",
@@ -75,6 +77,7 @@ const READ_TOOLS: &[&str] = &[
     "get_window_state",
     "verify_state",
     "zoom",
+    "invoke_menu",
 ];
 
 /// Whether the tool is offered: yes, unless the person running the driver
@@ -183,7 +186,8 @@ impl Tool for RunScriptTool {
                 window pixels.\n\
                 - `cua.call(tool, args)` for any other allowed tool: click, double_click, \
                 right_click, set_value, type_text, press_key, hotkey, scroll, drag, \
-                launch_app, list_apps, list_windows, get_window_state, verify_state, zoom.\n\
+                launch_app, list_apps, list_windows, get_window_state, verify_state, zoom, \
+                invoke_menu.\n\
                 A failed driver call throws a CuaError (catch it to recover). Every call goes \
                 through the same session, permission and approval checks as a direct call.\n\n\
                 Limits: `timeout_ms` wall time (default 30000, max 120000), `max_calls` driver \

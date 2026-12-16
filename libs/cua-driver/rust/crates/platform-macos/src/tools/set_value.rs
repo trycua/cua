@@ -423,11 +423,12 @@ async fn calc_set_value(
 ) -> ToolResult {
     use super::calc_cell::CalcTarget;
     let (address, text) = match &target {
-        CalcTarget::NameBox => match super::calc_cell::cell_address(&value) {
+        CalcTarget::NameBox => match super::calc_cell::name_box_target(&value) {
             Some(address) => (address, None),
             None => {
                 return ToolResult::error(format!(
-                    "set_value on the Name Box takes one cell address such as H9; got {value:?}."
+                    "set_value on the Name Box takes a place to go to, such as H9, A1:B2, \
+                     $Sheet1.$A$1 or a defined name; got {value:?}."
                 ))
             }
         },

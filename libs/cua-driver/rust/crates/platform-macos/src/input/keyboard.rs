@@ -88,6 +88,9 @@ pub fn press_key_while(
     // that process, not in the app that owns the frame.
     let pid =
         crate::windows::PanelRoute::find(pid, None, true).map_or(pid, |route| route.recipient);
+    let (resolved_key, resolved_modifiers) = resolve_symbol_key(key, modifiers);
+    let resolved_refs: Vec<&str> = resolved_modifiers.iter().map(String::as_str).collect();
+    let (key, modifiers) = (resolved_key.as_str(), resolved_refs.as_slice());
     // Handle "+" / "plus" → Shift+= (US keyboard layout).
     let (key_code, flags) = if key == "+" || key.to_lowercase() == "plus" {
         (
@@ -404,6 +407,9 @@ pub fn hotkey(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
 /// The events are PID-routed like the background path, so the key-up drops
 /// Command the same way: see [`pid_key_press`].
 pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
+    let (resolved_key, resolved_modifiers) = resolve_symbol_key(key, modifiers);
+    let resolved_refs: Vec<&str> = resolved_modifiers.iter().map(String::as_str).collect();
+    let (key, modifiers) = (resolved_key.as_str(), resolved_refs.as_slice());
     let key_code = target_key_code(pid, key, modifiers)?;
     let [down, up] = pid_key_press(key_code, modifier_flags(modifiers));
     post_key_no_auth(pid, down.0, down.1, down.2)?;
@@ -420,6 +426,9 @@ pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Res
 /// no process addressing.
 pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     crate::security_prompt::refuse_frontmost_keys(prompt)?;
+    let (resolved_key, resolved_modifiers) = resolve_symbol_key(key, modifiers);
+    let resolved_refs: Vec<&str> = resolved_modifiers.iter().map(String::as_str).collect();
+    let (key, modifiers) = (resolved_key.as_str(), resolved_refs.as_slice());
 
     // The HID queue reaches the frontmost app, which may be Screen Sharing.
     let key_code = target_key_code(crate::apps::frontmost_pid(), key, modifiers)?;
@@ -719,6 +728,9 @@ pub fn press_key_bare_global(
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_frontmost_keys(prompt)?;
+    let (resolved_key, resolved_modifiers) = resolve_symbol_key(key, modifiers);
+    let resolved_refs: Vec<&str> = resolved_modifiers.iter().map(String::as_str).collect();
+    let (key, modifiers) = (resolved_key.as_str(), resolved_refs.as_slice());
 
     let key_code = target_key_code(pid, key, modifiers)?;
     let mut modifier_keys = Vec::new();
@@ -1344,6 +1356,87 @@ fn read_current_layout() -> Option<KeyLayout> {
 /// The error for a name `key_name_to_code` does not know, saying what to send
 /// instead: a combination such as "shift+Right" is a key plus modifiers, and
 /// a printable symbol is text.
+/// The key that types `ch` on the US layout, as its unshifted character and
+/// whether Shift is held: `*` is Shift on the `8` key.
+fn us_base_for_symbol(ch: char) -> Option<(char, bool)> {
+    Some(match ch {
+        '_' => ('-', true),
+        '+' => ('=', true),
+        '{' => ('[', true),
+        '}' => (']', true),
+        '|' => ('\\', true),
+        ':' => (';', true),
+        '"' => ('\'', true),
+        '<' => (',', true),
+        '>' => ('.', true),
+        '?' => ('/', true),
+        '~' => ('`', true),
+        '!' => ('1', true),
+        '@' => ('2', true),
+        '#' => ('3', true),
+        '$' => ('4', true),
+        '%' => ('5', true),
+        '^' => ('6', true),
+        '&' => ('7', true),
+        '*' => ('8', true),
+        '(' => ('9', true),
+        ')' => ('0', true),
+        '-' | '=' | '[' | ']' | '\\' | ';' | '\'' | ',' | '.' | '/' | '`' => (ch, false),
+        _ => return None,
+    })
+}
+
+/// The key a symbol name presses on `layout`, as the character that key types
+/// with no modifier and whether Shift is held to type the symbol: `*` is
+/// `('8', true)` on a US layout and `('*', false)` on a layout with a plain
+/// `*` key. `None` when `key` is no symbol, or no key types it. A layout that
+/// could not be read keeps the US positions, as `+` always did.
+fn symbol_key_on(key: &str, layout: Option<&KeyLayout>) -> Option<(char, bool)> {
+    let ch = cua_driver_core::key_names::symbol_for_key_name(key)?;
+    let Some(layout) = layout else {
+        return us_base_for_symbol(ch);
+    };
+    if layout.plain.iter().any(|&(_, typed)| typed == ch) {
+        return Some((ch, false));
+    }
+    let code = layout
+        .shifted
+        .iter()
+        .find(|&&(_, typed)| typed == ch)
+        .map(|&(code, _)| code)?;
+    layout
+        .plain
+        .iter()
+        .find(|&&(plain_code, _)| plain_code == code)
+        .map(|&(_, typed)| (typed, true))
+}
+
+/// `key` and `modifiers` with a symbol key name resolved to the key that types
+/// it on the current layout, plus Shift when that takes Shift: `press_key`
+/// `asterisk` presses Shift+8 on a US layout, like the user's own keyboard.
+/// A name that is already a key (`return`, `a`, `-`) and a name no key types
+/// come back unchanged, the latter to fail with its usual hint.
+fn resolve_symbol_key(key: &str, modifiers: &[&str]) -> (String, Vec<String>) {
+    let unchanged = || {
+        (
+            key.to_owned(),
+            modifiers.iter().map(|m| (*m).to_owned()).collect(),
+        )
+    };
+    if key_name_to_code(key).is_ok() {
+        return unchanged();
+    }
+    let layout = current_layout();
+    let Some((base, shift)) = symbol_key_on(key, layout.as_deref()) else {
+        return unchanged();
+    };
+    let mut modifiers: Vec<String> = modifiers.iter().map(|m| (*m).to_owned()).collect();
+    if shift && !modifiers.iter().any(|m| m.eq_ignore_ascii_case("shift")) {
+        modifiers.push("shift".to_owned());
+    }
+    (base.to_string(), modifiers)
+}
+
 fn unknown_key_message(key: &str) -> String {
     if key.chars().count() > 1 && key.contains('+') && !key.ends_with('+') {
         let parts: Vec<&str> = key.split('+').collect();
@@ -1455,7 +1548,72 @@ mod tests {
         }
         // Single characters are keys in their own right.
         assert_eq!(super::key_name_to_code("-").unwrap(), 27);
+        // A symbol name is no key of its own; `resolve_symbol_key` finds the key that types it.
         assert!(super::key_name_to_code("asterisk").is_err());
+    }
+
+    fn us_symbols_layout() -> KeyLayout {
+        let plain = vec![(18, '1'), (28, '8'), (27, '-'), (44, '/'), (47, '.')];
+        let shifted = vec![(18, '!'), (28, '*'), (27, '_'), (44, '?'), (47, '>')];
+        KeyLayout::new(plain, Vec::new(), Vec::new()).with_shifted(shifted)
+    }
+
+    #[test]
+    fn a_symbol_name_presses_the_key_that_types_it_with_shift() {
+        let layout = us_symbols_layout();
+        for name in ["asterisk", "star", "*", "Asterisk"] {
+            assert_eq!(
+                symbol_key_on(name, Some(&layout)),
+                Some(('8', true)),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            symbol_key_on("underscore", Some(&layout)),
+            Some(('-', true))
+        );
+        assert_eq!(symbol_key_on("question", Some(&layout)), Some(('/', true)));
+        // A plain key keeps no Shift.
+        assert_eq!(symbol_key_on("minus", Some(&layout)), Some(('-', false)));
+        assert_eq!(symbol_key_on("period", Some(&layout)), Some(('.', false)));
+    }
+
+    #[test]
+    fn a_symbol_on_a_plain_key_of_another_layout_needs_no_shift() {
+        // A layout with `*` on an unshifted key (the French keypad row, a
+        // Dvorak-like remap): no Shift, and the key's own character.
+        let plain = vec![(42, '*'), (18, '&')];
+        let layout = KeyLayout::new(plain, Vec::new(), Vec::new()).with_shifted(vec![(18, '1')]);
+        assert_eq!(symbol_key_on("asterisk", Some(&layout)), Some(('*', false)));
+    }
+
+    #[test]
+    fn a_symbol_no_key_types_is_not_resolved() {
+        let layout = us_symbols_layout();
+        assert_eq!(symbol_key_on("percent", Some(&layout)), None);
+        assert_eq!(symbol_key_on("not a symbol", Some(&layout)), None);
+        assert_eq!(symbol_key_on("é", Some(&layout)), None);
+    }
+
+    #[test]
+    fn an_unread_layout_keeps_the_us_positions() {
+        assert_eq!(symbol_key_on("asterisk", None), Some(('8', true)));
+        assert_eq!(symbol_key_on("plus", None), Some(('=', true)));
+        assert_eq!(symbol_key_on("slash", None), Some(('/', false)));
+        assert_eq!(symbol_key_on("@", None), Some(('2', true)));
+    }
+
+    #[test]
+    fn real_keys_and_names_are_left_alone_by_symbol_resolution() {
+        for key in ["return", "a", "-", "f5", "left", "shift"] {
+            let (resolved, modifiers) = resolve_symbol_key(key, &["cmd"]);
+            assert_eq!(resolved, key);
+            assert_eq!(modifiers, vec!["cmd".to_owned()]);
+        }
+        // An unknown name stays unknown and fails with its usual hint.
+        let (resolved, _) = resolve_symbol_key("nonsense", &[]);
+        assert_eq!(resolved, "nonsense");
+        assert!(key_name_to_code(&resolved).is_err());
     }
 
     #[test]
@@ -1464,7 +1622,7 @@ mod tests {
         assert!(combo.contains("modifiers"), "{combo}");
         assert!(combo.contains("hotkey"), "{combo}");
         assert!(combo.contains("key:\"Right\""), "{combo}");
-        let symbol = key_name_to_code("asterisk").unwrap_err().to_string();
+        let symbol = key_name_to_code("not a key").unwrap_err().to_string();
         assert!(symbol.contains("type_text"), "{symbol}");
         assert!(key_name_to_code("shift").is_ok());
     }

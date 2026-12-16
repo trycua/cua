@@ -399,6 +399,13 @@ impl Tool for DragTool {
             .flatten(),
             _ => None,
         };
+        // Watch for the user's app losing active status, as a background
+        // pixel click does, so the result never hides it.
+        let activation = if fg {
+            None
+        } else {
+            super::click::watch_user_app_deactivation(prior_front)
+        };
         let focus_without_raise = if fg {
             false
         } else {
@@ -540,7 +547,9 @@ impl Tool for DragTool {
                 .update_position(&cursor_key, to_sx, to_sy);
         }
 
-        if !fg {
+        let reactivated = if fg {
+            false
+        } else {
             super::click::restore_user_focus_after_background_pixel(
                 undo,
                 pid,
@@ -549,10 +558,11 @@ impl Tool for DragTool {
                 window_id,
                 focus_without_raise,
             )
-            .await;
-        }
+            .await
+        };
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let finished = super::click::finish_background_pixel(snapshot, activation, reactivated);
+        let (changes, user_app_deactivated) = finished.await;
 
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
@@ -574,6 +584,8 @@ impl Tool for DragTool {
                 "delivery_mode:foreground; window fronted, hardware pointer moved, HID event tap",
                 "cgevent_hid",
             )
+        } else if user_app_deactivated {
+            (super::click::USER_APP_DEACTIVATED_NOTE, "cgevent")
         } else {
             (
                 "background: routed to the window's pid, pointer not moved, window not raised",
@@ -597,30 +609,42 @@ impl Tool for DragTool {
             Ok(Ok(BackgroundDrag::SessionOpen)) => {
                 drag_and_drop_session_result(pid, wid, changes.result_suffix())
             }
-            Ok(Ok(outcome)) => ToolResult::text(format!(
-                "✅ Posted drag{btn_suffix}{mod_suffix} to pid {pid} window {wid} \
-                 from window-pixel ({}, {}) → ({}, {}), \
-                 screen ({}, {}) → ({}, {}) \
-                 in {duration_ms}ms / {steps} steps ({route_note}; not driver-verified — \
-                 confirm via screenshot).{session_note}{}",
-                from_x as i64,
-                from_y as i64,
-                to_x as i64,
-                to_y as i64,
-                from_sx as i64,
-                from_sy as i64,
-                to_sx as i64,
-                to_sy as i64,
-                changes.result_suffix(),
-            ))
-            .with_structured(serde_json::json!({
-                "path": path,
-                "delivery_mode": if fg { "foreground" } else { "background" },
-                "verified": false,
-                "effect": "unverifiable",
-                "drag_session": outcome == BackgroundDrag::SessionDropped,
-                "focus_without_raise": focus_without_raise
-            })),
+            Ok(Ok(outcome)) => {
+                let mut structured = serde_json::json!({
+                    "path": path,
+                    "delivery_mode": if fg {
+                        "foreground"
+                    } else {
+                        super::click::background_pixel_delivery(user_app_deactivated)
+                    },
+                    "verified": false,
+                    "effect": "unverifiable",
+                    "drag_session": outcome == BackgroundDrag::SessionDropped,
+                    "focus_without_raise": focus_without_raise
+                });
+                // Only a background drag watches the target's activation; a
+                // foreground drag activates it on purpose.
+                if !fg {
+                    structured["user_app_deactivated"] = user_app_deactivated.into();
+                }
+                ToolResult::text(format!(
+                    "✅ Posted drag{btn_suffix}{mod_suffix} to pid {pid} window {wid} \
+                     from window-pixel ({}, {}) → ({}, {}), \
+                     screen ({}, {}) → ({}, {}) \
+                     in {duration_ms}ms / {steps} steps ({route_note}; not driver-verified — \
+                     confirm via screenshot).{session_note}{}",
+                    from_x as i64,
+                    from_y as i64,
+                    to_x as i64,
+                    to_y as i64,
+                    from_sx as i64,
+                    from_sy as i64,
+                    to_sx as i64,
+                    to_sy as i64,
+                    changes.result_suffix(),
+                ))
+                .with_structured(structured)
+            }
             Ok(Err(e)) => crate::security_prompt::tool_result(&e)
                 .unwrap_or_else(|| ToolResult::error(format!("drag failed: {e}"))),
             Err(e) => ToolResult::error(format!("Task error: {e}")),

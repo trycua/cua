@@ -319,6 +319,7 @@ mod native {
                     AxSnapshot {
                         elements: vec![*ptr],
                         identities: Vec::new(),
+                        regions: Vec::new(),
                     },
                 );
                 if window == 0 {

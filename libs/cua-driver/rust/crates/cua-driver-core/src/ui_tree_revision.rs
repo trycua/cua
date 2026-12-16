@@ -271,7 +271,7 @@ mod tests {
         ViewKey {
             query: None,
             max_elements,
-            max_depth: None,
+            ..ViewKey::default()
         }
     }
 

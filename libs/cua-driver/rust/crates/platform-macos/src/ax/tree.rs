@@ -225,6 +225,109 @@ fn is_addressable(actions_present: bool, value_settable: bool) -> bool {
     actions_present || value_settable
 }
 
+#[derive(Debug, Clone)]
+pub struct AXRegion {
+    pub label: String,
+    pub role: String,
+    pub depth: usize,
+    pub element_index: Option<usize>,
+    pub element: super::snapshot::RetainedElement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AXSurface {
+    pub kind: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtreeWalkError {
+    StaleRootElement,
+    /// The budget ran out before the root itself was read: while checking
+    /// that it is still in the window, or before the walk admitted it.
+    RootCheckTimedOut,
+}
+
+const MAX_REGIONS_PER_WALK: usize = 32;
+const MAX_REGION_CAPTURE_DEPTH: usize = 6;
+
+fn is_semantic_region_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXGroup"
+            | "AXSplitGroup"
+            | "AXToolbar"
+            | "AXTabGroup"
+            | "AXOutline"
+            | "AXTable"
+            | "AXScrollArea"
+            | "AXSheet"
+            | "AXPopover"
+            | "AXDrawer"
+    )
+}
+
+pub(crate) fn classify_overlay_surface(
+    role: &str,
+    subrole: Option<&str>,
+    identifier: Option<&str>,
+) -> Option<&'static str> {
+    if role == "AXSheet" || subrole == Some("AXSheet") {
+        Some("sheet")
+    } else if role == "AXPopover" {
+        Some("popover")
+    } else if role == "AXMenu" {
+        Some("menu")
+    } else if identifier.is_some_and(|id| matches!(id, "open-panel" | "save-panel")) {
+        Some("file_panel")
+    } else if subrole.is_some_and(|sr| matches!(sr, "AXDialog" | "AXSystemDialog")) {
+        Some("dialog")
+    } else {
+        None
+    }
+}
+
+unsafe fn push_region(
+    regions: &mut Vec<AXRegion>,
+    element: AXUIElementRef,
+    label: String,
+    role: String,
+    depth: usize,
+    element_index: Option<usize>,
+) {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || element.is_null() {
+        return;
+    }
+    if let Some(existing) = regions.iter_mut().find(|r| {
+        r.element.as_ptr() != 0
+            && CFEqual(r.element.as_ptr() as CFTypeRef, element as CFTypeRef) != 0
+    }) {
+        if existing.element_index.is_none() && element_index.is_some() {
+            existing.element_index = element_index;
+        }
+        return;
+    }
+    if regions.len() >= MAX_REGIONS_PER_WALK {
+        return;
+    }
+    regions.push(AXRegion {
+        label: trimmed.to_owned(),
+        role,
+        depth,
+        element_index,
+        element: super::snapshot::RetainedElement::retain(element as usize),
+    });
+}
+
 /// The hint an empty field shows: AXPlaceholderValue, trimmed, only while
 /// the field has no value. It is never the value itself, so an empty field
 /// reads as empty, not as its placeholder (#3786).
@@ -241,6 +344,8 @@ pub(crate) fn shown_placeholder(node: &AXNode) -> Option<&str> {
 pub struct TreeWalkResult {
     pub tree_markdown: String,
     pub nodes: Vec<AXNode>,
+    pub regions: Vec<AXRegion>,
+    pub surfaces: Vec<AXSurface>,
     /// True when the walk was cut short by its node or time budget.
     pub truncated: bool,
     /// True when nodes past `max_depth` were omitted, independently of budget `truncated`.
@@ -365,29 +470,362 @@ pub fn walk_tree_budgeted(
     walk_tree_with_web_content(pid, window_id, query, max_depth, budget, true)
 }
 
+/// Walk ONLY the subtree rooted at a retained element/region handle belonging
+/// to `(pid, window_id)`, plus direct `AXStaticText` status children of the
+/// owning `AXWindow` so window-level banners remain observable without walking
+/// sibling containers.
+pub fn walk_subtree_budgeted(
+    pid: i32,
+    window_id: u32,
+    root_element: &super::snapshot::RetainedElement,
+    query: Option<&str>,
+    max_depth: usize,
+    budget: WalkBudget,
+) -> Result<TreeWalkResult, SubtreeWalkError> {
+    with_menubar_included(false, || {
+        walk_scoped(
+            pid,
+            Some(window_id),
+            query,
+            max_depth,
+            budget,
+            true,
+            Some(root_element),
+        )
+    })
+}
+
+// The caller holds the retained top-level elements for the whole walk.
+#[allow(clippy::too_many_arguments)]
+unsafe fn walk_matched_subtree(
+    window_id: u32,
+    window_scope: Option<WindowScope>,
+    walk_these: &[AXUIElementRef],
+    root_element: &super::snapshot::RetainedElement,
+    query: Option<&str>,
+    max_depth: usize,
+    mut budget: WalkBudget,
+    mut surfaces: Vec<AXSurface>,
+) -> Result<TreeWalkResult, SubtreeWalkError> {
+    let mut nodes = Vec::new();
+    let mut lines = Vec::new();
+    let mut regions = Vec::new();
+    let mut index_counter = 0;
+    let mut depth_truncated = false;
+    budget.start_clock();
+    let root_ptr = root_element.as_ptr() as AXUIElementRef;
+    if root_ptr.is_null() {
+        return Err(SubtreeWalkError::StaleRootElement);
+    }
+    set_messaging_timeout(root_ptr);
+    let root_role = copy_string_attr(root_ptr, "AXRole");
+    if budget.expired() {
+        return Err(SubtreeWalkError::RootCheckTimedOut);
+    }
+    let Some(root_role) = root_role else {
+        return Err(SubtreeWalkError::StaleRootElement);
+    };
+
+    // Locate the matched AXWindow in top_level so we can preserve window
+    // header context, direct status text, and top-level sibling region handles.
+    let matched_win = walk_these.iter().copied().find(|&candidate| {
+        let role = copy_string_attr(candidate, "AXRole").unwrap_or_default();
+        matches!(role.as_str(), "AXWindow" | "AXSheet")
+            && ax_get_window_id(candidate) == Some(window_id)
+    });
+
+    // A retained element that still answers AXRole may have moved to
+    // another window since the snapshot that named it; walk it only while
+    // it is still inside this one. The check runs on the walk's clock.
+
+    let mut context = SubtreeContext::default();
+    context.observe(&root_role);
+    let placement = match matched_win {
+        // A check that used up the budget leaves nothing to read the
+        // subtree with, so it counts as timed out as well.
+        Some(win) => match root_placement(root_ptr, win, &budget, &mut context) {
+            RootPlacement::Within if budget.expired() => RootPlacement::TimedOut,
+            placement => placement,
+        },
+        None => RootPlacement::Outside,
+    };
+    if placement != RootPlacement::Within {
+        return Err(match placement {
+            RootPlacement::TimedOut => SubtreeWalkError::RootCheckTimedOut,
+            _ => SubtreeWalkError::StaleRootElement,
+        });
+    }
+
+    let root_is_window =
+        matched_win.is_some_and(|w| CFEqual(w as CFTypeRef, root_ptr as CFTypeRef) != 0);
+
+    let depth = usize::from(!root_is_window);
+    walk_element(
+        root_ptr,
+        depth,
+        0,
+        None,
+        context.native_menu && !context.web,
+        context.web,
+        &mut nodes,
+        &mut lines,
+        &mut regions,
+        &mut surfaces,
+        &mut index_counter,
+        &mut budget,
+        &mut depth_truncated,
+        max_depth,
+        true,
+    );
+    if budget.outcome().nodes_visited == 0 {
+        return Err(SubtreeWalkError::RootCheckTimedOut);
+    }
+
+    if !root_is_window {
+        // The window row goes above the subtree, read after it so the
+        // root gets the budget first.
+        // Its title and identifier are optional, each read only while the
+        // budget lasts; the window's frame is in the response already.
+        if let Some(win_elem) = matched_win {
+            let win_title = within(&mut budget, || copy_string_attr(win_elem, "AXTitle"))
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty());
+            let win_node = AXNode {
+                element_index: None,
+                role: "AXWindow".into(),
+                title: win_title,
+                value: None,
+                description: None,
+                placeholder: None,
+                subrole: None,
+                identifier: within(&mut budget, || copy_string_attr(win_elem, "AXIdentifier")),
+                help: None,
+                actions: vec![],
+                custom_actions: vec![],
+                element_ptr: win_elem as usize,
+                depth: 0,
+                parent_element_index: None,
+                frame: None,
+                value_state: None,
+                value_description: None,
+                min_value: None,
+                max_value: None,
+                enabled: None,
+                selected: None,
+                url: None,
+                in_web_content: false,
+            };
+            lines.insert(0, (0, format_node_line(&win_node)));
+            nodes.insert(0, win_node);
+        }
+
+        if let Some(win_elem) = matched_win {
+            // With what is left of the budget, read the window's direct
+            // children (non-recursively) for its AXStaticText banners and the
+            // sibling region tokens, and show the banners under the window row.
+            let mut status_lines = Vec::new();
+            let mut status_nodes = Vec::new();
+            for win_child in children_within_budget(win_elem, &mut budget) {
+                if budget.expired() {
+                    budget.stop_for_timeout();
+                    CFRelease(win_child as CFTypeRef);
+                    continue;
+                }
+                set_messaging_timeout(win_child);
+                let child_role = within(&mut budget, || copy_string_attr(win_child, "AXRole"))
+                    .unwrap_or_else(|| "AXUnknown".into());
+                let is_root = CFEqual(win_child as CFTypeRef, root_ptr as CFTypeRef) != 0;
+                if child_role == "AXStaticText" && !is_root {
+                    let st_title = within(&mut budget, || copy_string_attr(win_child, "AXTitle"))
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    let st_val = within(&mut budget, || copy_stringish_attr(win_child, "AXValue"))
+                        .and_then(|v| v.string_value)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    let st_desc =
+                        within(&mut budget, || copy_string_attr(win_child, "AXDescription"))
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty());
+                    if st_title.is_some() || st_val.is_some() || st_desc.is_some() {
+                        let st_node = AXNode {
+                            element_index: None,
+                            role: "AXStaticText".into(),
+                            title: st_title,
+                            value: st_val,
+                            description: st_desc,
+                            placeholder: None,
+                            subrole: None,
+                            identifier: within(&mut budget, || {
+                                copy_string_attr(win_child, "AXIdentifier")
+                            }),
+                            help: None,
+                            actions: vec![],
+                            custom_actions: vec![],
+                            element_ptr: win_child as usize,
+                            depth: 1,
+                            parent_element_index: None,
+                            frame: None,
+                            value_state: None,
+                            value_description: None,
+                            min_value: None,
+                            max_value: None,
+                            enabled: None,
+                            selected: None,
+                            url: None,
+                            in_web_content: false,
+                        };
+                        status_lines.push((1, format_node_line(&st_node)));
+                        status_nodes.push(st_node);
+                    }
+                } else if is_semantic_region_role(&child_role) {
+                    if let Some(lbl) =
+                        within(&mut budget, || copy_string_attr(win_child, "AXTitle"))
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                within(&mut budget, || copy_string_attr(win_child, "AXDescription"))
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                    {
+                        push_region(&mut regions, win_child, lbl, child_role.clone(), 1, None);
+                    } else if child_role == "AXSplitGroup" || child_role == "AXGroup" {
+                        for split_child in children_within_budget(win_child, &mut budget) {
+                            if budget.expired() {
+                                budget.stop_for_timeout();
+                                CFRelease(split_child as CFTypeRef);
+                                continue;
+                            }
+                            set_messaging_timeout(split_child);
+                            let split_role =
+                                within(&mut budget, || copy_string_attr(split_child, "AXRole"))
+                                    .unwrap_or_else(|| "AXUnknown".into());
+                            if is_semantic_region_role(&split_role)
+                                && regions.len() < MAX_REGIONS_PER_WALK
+                            {
+                                if let Some(lbl) =
+                                    within(&mut budget, || copy_string_attr(split_child, "AXTitle"))
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            within(&mut budget, || {
+                                                copy_string_attr(split_child, "AXDescription")
+                                            })
+                                            .filter(|s| !s.trim().is_empty())
+                                        })
+                                {
+                                    push_region(
+                                        &mut regions,
+                                        split_child,
+                                        lbl,
+                                        split_role,
+                                        2,
+                                        None,
+                                    );
+                                }
+                            }
+                            CFRelease(split_child as CFTypeRef);
+                        }
+                    }
+                }
+                if let Some(kind) = classify_overlay_surface(
+                    &child_role,
+                    within(&mut budget, || copy_string_attr(win_child, "AXSubrole")).as_deref(),
+                    within(&mut budget, || copy_string_attr(win_child, "AXIdentifier")).as_deref(),
+                ) {
+                    surfaces.push(AXSurface {
+                        kind: kind.to_owned(),
+                        role: child_role,
+                        subrole: within(&mut budget, || copy_string_attr(win_child, "AXSubrole")),
+                        title: within(&mut budget, || copy_string_attr(win_child, "AXTitle"))
+                            .filter(|s| !s.trim().is_empty()),
+                        element_index: None,
+                        window_id: Some(window_id),
+                    });
+                }
+                CFRelease(win_child as CFTypeRef);
+            }
+            lines.splice(1..1, status_lines);
+            nodes.splice(1..1, status_nodes);
+        }
+    }
+
+    // A context read that ran past the deadline may have come back empty.
+    if budget.expired() {
+        budget.stop_for_timeout();
+    }
+    prune_echo_text_rows(&mut lines);
+    let mut tree_markdown = if let Some(q) = query {
+        budget.filter_query_rows(&lines, q)
+    } else {
+        render_lines(&lines)
+    };
+    let walk = budget.outcome();
+    if let Some(note) = walk.note() {
+        tree_markdown.push('\n');
+        tree_markdown.push_str(&note);
+    }
+
+    Ok(TreeWalkResult {
+        tree_markdown,
+        nodes,
+        regions,
+        surfaces,
+        truncated: walk.truncated(),
+        depth_truncated,
+        walk,
+        window_scope,
+        ax_enumeration: None,
+    })
+}
+
 fn walk_tree_with_web_content(
+    pid: i32,
+    window_id: Option<u32>,
+    query: Option<&str>,
+    max_depth: usize,
+    budget: WalkBudget,
+    include_web_content: bool,
+) -> TreeWalkResult {
+    walk_scoped(
+        pid,
+        window_id,
+        query,
+        max_depth,
+        budget,
+        include_web_content,
+        None,
+    )
+    .expect("only subtree reads can refuse a root")
+}
+
+fn walk_scoped(
     pid: i32,
     window_id: Option<u32>,
     query: Option<&str>,
     max_depth: usize,
     mut budget: WalkBudget,
     include_web_content: bool,
-) -> TreeWalkResult {
+    root: Option<&super::snapshot::RetainedElement>,
+) -> Result<TreeWalkResult, SubtreeWalkError> {
     super::responsiveness::install_default_messaging_timeout();
 
     let mut nodes: Vec<AXNode> = Vec::new();
     let mut lines: Vec<(usize, String)> = Vec::new(); // (depth, line)
+    let mut regions: Vec<AXRegion> = Vec::new();
+    let mut surfaces: Vec<AXSurface> = Vec::new();
     let mut index_counter = 0usize;
     let mut depth_truncated = false;
     let mut window_scope: Option<WindowScope> = None;
+    let skip_menubar = SKIP_MENUBAR.with(std::cell::Cell::get);
     let mut ax_enumeration: Option<AXEnumerationSummary> = None;
 
     unsafe {
         let app_elem = AXUIElementCreateApplication(pid);
         if app_elem.is_null() {
-            return TreeWalkResult {
+            return Ok(TreeWalkResult {
                 tree_markdown: String::new(),
                 nodes,
+                regions,
+                surfaces,
                 truncated: false,
                 depth_truncated: false,
                 walk: budget.outcome(),
@@ -396,7 +834,7 @@ fn walk_tree_with_web_content(
                     ax_windows_error: None,
                 }),
                 ax_enumeration: None,
-            };
+            });
         }
         set_messaging_timeout(app_elem);
 
@@ -413,15 +851,17 @@ fn walk_tree_with_web_content(
                 let owner = crate::windows::resolve_window_owner(pid, wid);
                 if let Some(scope) = scope_from_owner(&owner) {
                     CFRelease(app_elem as CFTypeRef);
-                    return TreeWalkResult {
+                    return Ok(TreeWalkResult {
                         tree_markdown: String::new(),
                         nodes,
+                        regions,
+                        surfaces,
                         truncated: false,
                         depth_truncated: false,
                         walk: budget.outcome(),
                         window_scope: Some(scope),
                         ax_enumeration: None,
-                    };
+                    });
                 }
             }
 
@@ -446,11 +886,6 @@ fn walk_tree_with_web_content(
             let (mut top_level, ax_windows_error, ax_windows_elapsed, mut enumeration) =
                 copy_top_level(app_elem, pid, window_id);
 
-            // Scope: keep non-window children (menu bar) + the target window —
-            // but ONLY once the target window has actually been identified. When
-            // nothing claims the requested id, `decide_window_scope` reports why
-            // and walks nothing; it must never fall back to "everything that isn't
-            // a window", which is how issue #2237 returned menu bars as panels.
             let Some(wid) = window_id else {
                 // window_id == None: check whether the app is frozen. When
                 // copy_top_level returned an AXWindows error that waited out
@@ -463,20 +898,22 @@ fn walk_tree_with_web_content(
                     CFRelease(app_elem as CFTypeRef);
                     budget.stop_for_app_unresponsive();
                     let walk = budget.outcome();
-                    return TreeWalkResult {
+                    return Ok(TreeWalkResult {
                         tree_markdown: walk.note().unwrap_or_default(),
                         nodes,
+                        regions,
+                        surfaces,
                         truncated: walk.truncated(),
                         depth_truncated: false,
                         walk,
                         window_scope: None,
                         ax_enumeration: None,
-                    };
+                    });
                 }
                 let walk = top_level.clone();
                 break (top_level, walk);
             };
-            let decision =
+            let (decision, top_surfaces) =
                 scope_top_level(&mut top_level, pid, wid, ax_windows_error, &mut enumeration);
             if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                 match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
@@ -506,9 +943,11 @@ fn walk_tree_with_web_content(
                             CFRelease(app_elem as CFTypeRef);
                             budget.stop_for_app_unresponsive();
                             let walk = budget.outcome();
-                            return TreeWalkResult {
+                            return Ok(TreeWalkResult {
                                 tree_markdown: walk.note().unwrap_or_default(),
                                 nodes,
+                                regions,
+                                surfaces,
                                 truncated: walk.truncated(),
                                 depth_truncated: false,
                                 walk,
@@ -517,15 +956,25 @@ fn walk_tree_with_web_content(
                                     ax_windows_error: Some(kAXErrorCannotComplete),
                                 }),
                                 ax_enumeration: None,
-                            };
+                            });
                         }
                     }
                 }
             }
+            surfaces = top_surfaces;
             let walk = decision
                 .walk
                 .iter()
-                .map(|&index| top_level[index])
+                .filter_map(|&index| {
+                    let elem = top_level[index];
+                    if skip_menubar
+                        && copy_string_attr(elem, "AXRole").as_deref() == Some("AXMenuBar")
+                    {
+                        None
+                    } else {
+                        Some(elem)
+                    }
+                })
                 .collect();
             ax_enumeration =
                 matches!(decision.scope, WindowScope::AxUnresolved { .. }).then_some(enumeration);
@@ -551,10 +1000,101 @@ fn walk_tree_with_web_content(
             budget.count_matches(q);
         }
 
+        if let (Some(root), Some(wid), Some(scope)) = (root, window_id, &window_scope) {
+            if scope.is_matched() {
+                let result = walk_matched_subtree(
+                    wid,
+                    window_scope,
+                    &walk_these,
+                    root,
+                    query,
+                    max_depth,
+                    budget,
+                    surfaces,
+                );
+                release_all(top_level);
+                CFRelease(app_elem as CFTypeRef);
+                return result;
+            }
+        }
+
         // Walk each top-level child at depth 0.
+        // The region pre-seed below reads AX before the first node is
+        // admitted, so it runs on the walk's clock too.
+        budget.start_clock();
         let shares = SiblingShares::reserve(&mut budget, false, walk_these.len());
         for (position, child) in walk_these.into_iter().enumerate() {
             budget.release(shares.of(position));
+            // Pre-seed top-level window child regions before DFS so a dense middle
+            // container exhausting `max_elements` never hides downstream sibling
+            // containers (e.g. Inspector / Footer panes).
+            if window_id.is_some()
+                && !budget.expired()
+                && copy_string_attr(child, "AXRole").as_deref() == Some("AXWindow")
+            {
+                for win_child in children_within_budget(child, &mut budget) {
+                    if budget.expired() {
+                        budget.stop_for_timeout();
+                        CFRelease(win_child as CFTypeRef);
+                        continue;
+                    }
+                    set_messaging_timeout(win_child);
+                    let child_role = within(&mut budget, || copy_string_attr(win_child, "AXRole"))
+                        .unwrap_or_else(|| "AXUnknown".into());
+                    if is_semantic_region_role(&child_role) && regions.len() < MAX_REGIONS_PER_WALK
+                    {
+                        if let Some(lbl) =
+                            within(&mut budget, || copy_string_attr(win_child, "AXTitle"))
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    within(&mut budget, || {
+                                        copy_string_attr(win_child, "AXDescription")
+                                    })
+                                    .filter(|s| !s.trim().is_empty())
+                                })
+                        {
+                            push_region(&mut regions, win_child, lbl, child_role, 1, None);
+                        } else if child_role == "AXSplitGroup" || child_role == "AXGroup" {
+                            for split_child in children_within_budget(win_child, &mut budget) {
+                                if budget.expired() {
+                                    budget.stop_for_timeout();
+                                    CFRelease(split_child as CFTypeRef);
+                                    continue;
+                                }
+                                set_messaging_timeout(split_child);
+                                let split_role =
+                                    within(&mut budget, || copy_string_attr(split_child, "AXRole"))
+                                        .unwrap_or_else(|| "AXUnknown".into());
+                                if is_semantic_region_role(&split_role)
+                                    && regions.len() < MAX_REGIONS_PER_WALK
+                                {
+                                    if let Some(lbl) = within(&mut budget, || {
+                                        copy_string_attr(split_child, "AXTitle")
+                                    })
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| {
+                                        within(&mut budget, || {
+                                            copy_string_attr(split_child, "AXDescription")
+                                        })
+                                        .filter(|s| !s.trim().is_empty())
+                                    }) {
+                                        push_region(
+                                            &mut regions,
+                                            split_child,
+                                            lbl,
+                                            split_role,
+                                            2,
+                                            None,
+                                        );
+                                    }
+                                }
+                                CFRelease(split_child as CFTypeRef);
+                            }
+                        }
+                    }
+                    CFRelease(win_child as CFTypeRef);
+                }
+            }
             walk_element(
                 child,
                 0,
@@ -564,6 +1104,8 @@ fn walk_tree_with_web_content(
                 false,
                 &mut nodes,
                 &mut lines,
+                &mut regions,
+                &mut surfaces,
                 &mut index_counter,
                 &mut budget,
                 &mut depth_truncated,
@@ -593,15 +1135,17 @@ fn walk_tree_with_web_content(
         tree_markdown.push_str(&note);
     }
 
-    TreeWalkResult {
+    Ok(TreeWalkResult {
         tree_markdown,
         nodes,
+        regions,
+        surfaces,
         truncated: walk.truncated(),
         depth_truncated,
         walk,
         window_scope,
         ax_enumeration,
-    }
+    })
 }
 
 /// The application's top-level AX children: `AXChildren` ∪ `AXWindows`.
@@ -687,13 +1231,17 @@ unsafe fn copy_top_level(
 /// window it is attached to. When no window claims `wid`, the matching
 /// attached sheet is appended to `top_level`, so the walk covers that sheet
 /// and not the parent window's own controls.
+///
+/// Overlay surfaces (sheets, popovers, menus, dialogs, file panels) on this
+/// window are recorded alongside the scope decision. An unmatched scope
+/// returns no surfaces.
 unsafe fn scope_top_level(
     top_level: &mut Vec<AXUIElementRef>,
     pid: i32,
     wid: u32,
     ax_windows_error: Option<AXError>,
     enumeration: &mut AXEnumerationSummary,
-) -> ScopeDecision {
+) -> (ScopeDecision, Vec<AXSurface>) {
     let mut candidates: Vec<TopLevelCandidate> = top_level
         .iter()
         .map(|&child| top_level_candidate(child))
@@ -724,9 +1272,34 @@ unsafe fn scope_top_level(
             }
         }
     }
-    decide_window_scope(&candidates, wid, ax_windows_error, || {
+    let mut surfaces = Vec::new();
+    for (&child, candidate) in top_level.iter().zip(&candidates) {
+        if candidate.ax_window_id.is_none_or(|id| id == wid) {
+            if let Some(kind) = classify_overlay_surface(
+                &candidate.role,
+                candidate.subrole.as_deref(),
+                candidate.identifier.as_deref(),
+            ) {
+                surfaces.push(AXSurface {
+                    kind: kind.to_owned(),
+                    role: candidate.role.clone(),
+                    subrole: candidate.subrole.clone(),
+                    title: copy_string_attr(child, "AXTitle")
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    element_index: None,
+                    window_id: candidate.ax_window_id,
+                });
+            }
+        }
+    }
+    let decision = decide_window_scope(&candidates, wid, ax_windows_error, || {
         crate::windows::resolve_window_owner(pid, wid)
-    })
+    });
+    if !decision.scope.is_matched() {
+        surfaces.clear();
+    }
+    (decision, surfaces)
 }
 
 unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
@@ -746,6 +1319,115 @@ unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
         subrole,
         identifier,
         ax_window_id,
+    }
+}
+
+/// An optional read, skipped (and recorded as a timeout) once `budget` has
+/// run out.
+fn within<T>(budget: &mut WalkBudget, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    if budget.expired() {
+        budget.stop_for_timeout();
+        return None;
+    }
+    read()
+}
+
+/// `element`'s children, or none once `budget` has run out (recorded as a
+/// timeout), so optional context reads never start after the deadline.
+unsafe fn children_within_budget(
+    element: AXUIElementRef,
+    budget: &mut WalkBudget,
+) -> Vec<AXUIElementRef> {
+    if budget.expired() {
+        budget.stop_for_timeout();
+        return Vec::new();
+    }
+    let children = copy_children(element);
+    // A fetch that ran past the deadline may be cut short; drop it rather
+    // than report partial context as complete.
+    if budget.expired() {
+        budget.stop_for_timeout();
+        release_all(children);
+        return Vec::new();
+    }
+    children
+}
+
+// A subtree can start below a web document or a native menu. Recover the
+// same traversal context that a walk from the window would carry down.
+#[derive(Default)]
+struct SubtreeContext {
+    web: bool,
+    native_menu: bool,
+}
+
+impl SubtreeContext {
+    fn observe(&mut self, role: &str) {
+        self.web |= is_web_content_role(role);
+        self.native_menu |= is_native_menu_subtree_root(role);
+    }
+}
+
+/// Longest `AXParent` chain [`root_placement`] follows before giving up.
+const MAX_ANCESTRY_HOPS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootPlacement {
+    Within,
+    Outside,
+    TimedOut,
+}
+
+/// Whether `element` is `ancestor` or lies under it by `AXParent`, giving up
+/// with [`RootPlacement::TimedOut`] once `budget` has run out.
+unsafe fn root_placement(
+    element: AXUIElementRef,
+    ancestor: AXUIElementRef,
+    budget: &WalkBudget,
+    context: &mut SubtreeContext,
+) -> RootPlacement {
+    if budget.expired() {
+        return RootPlacement::TimedOut;
+    }
+    if CFEqual(element as CFTypeRef, ancestor as CFTypeRef) != 0 {
+        return RootPlacement::Within;
+    }
+    let mut current = copy_element_attr(element, "AXParent");
+    let mut placement = RootPlacement::Outside;
+    for _ in 0..MAX_ANCESTRY_HOPS {
+        let Some(parent) = current.take() else {
+            break;
+        };
+        if budget.expired() {
+            CFRelease(parent as CFTypeRef);
+            placement = RootPlacement::TimedOut;
+            break;
+        }
+        set_messaging_timeout(parent);
+        if CFEqual(parent as CFTypeRef, ancestor as CFTypeRef) != 0 {
+            CFRelease(parent as CFTypeRef);
+            placement = RootPlacement::Within;
+            break;
+        }
+        if let Some(role) = copy_string_attr(parent, "AXRole") {
+            context.observe(&role);
+        }
+        if budget.expired() {
+            CFRelease(parent as CFTypeRef);
+            return RootPlacement::TimedOut;
+        }
+        current = copy_element_attr(parent, "AXParent");
+        CFRelease(parent as CFTypeRef);
+    }
+    if let Some(parent) = current {
+        CFRelease(parent as CFTypeRef);
+    }
+    // A parent lookup that ran past the deadline may have come back empty
+    // only because it timed out.
+    if placement == RootPlacement::Outside && budget.expired() {
+        RootPlacement::TimedOut
+    } else {
+        placement
     }
 }
 
@@ -840,6 +1522,8 @@ unsafe fn walk_element(
     in_web_content: bool,
     nodes: &mut Vec<AXNode>,
     lines: &mut Vec<(usize, String)>,
+    regions: &mut Vec<AXRegion>,
+    surfaces: &mut Vec<AXSurface>,
     counter: &mut usize,
     budget: &mut WalkBudget,
     depth_truncated: &mut bool,
@@ -869,6 +1553,11 @@ unsafe fn walk_element(
     let role = attrs
         .string(NodeAttr::Role)
         .unwrap_or_else(|| "AXUnknown".into());
+    // A subtree read drops the menu bar entirely. The full window read still
+    // keeps it and only collapses closed menus.
+    if role == "AXMenuBar" && SKIP_MENUBAR.with(std::cell::Cell::get) {
+        return;
+    }
 
     // A Single fallback whose circuit breaker tripped means the app stopped
     // answering individual attribute reads. Stop the walk for the same reason
@@ -969,6 +1658,8 @@ unsafe fn walk_element(
                 in_web_content,
                 nodes,
                 lines,
+                regions,
+                surfaces,
                 counter,
                 budget,
                 depth_truncated,
@@ -1060,6 +1751,8 @@ unsafe fn walk_element(
                 in_web_content,
                 nodes,
                 lines,
+                regions,
+                surfaces,
                 counter,
                 budget,
                 depth_truncated,
@@ -1182,6 +1875,60 @@ unsafe fn walk_element(
         }
     };
 
+    if is_semantic_region_role(&role) && depth <= MAX_REGION_CAPTURE_DEPTH {
+        let region_label = if !visible_title.is_empty() {
+            Some(visible_title.clone())
+        } else if !visible_description.is_empty() {
+            Some(visible_description.clone())
+        } else {
+            None
+        };
+        if let Some(lbl) = region_label {
+            push_region(
+                regions,
+                element,
+                lbl,
+                role.clone(),
+                depth,
+                node.element_index,
+            );
+        }
+    }
+    if matches!(role.as_str(), "AXSheet" | "AXPopover") {
+        // Read from this node's batched reply; only a node read attribute by
+        // attribute makes a separate request, and only within the budget.
+        let subrole = match node.subrole.clone() {
+            Some(subrole) => Some(subrole),
+            None => within(budget, || attrs.string(NodeAttr::Subrole)),
+        };
+        if let Some(kind) =
+            classify_overlay_surface(&role, subrole.as_deref(), identifier.as_deref())
+        {
+            let already_listed = surfaces.iter().any(|s| {
+                s.kind == kind && s.role == role && s.title.as_deref() == node.title.as_deref()
+            });
+            if !already_listed {
+                surfaces.push(AXSurface {
+                    kind: kind.to_owned(),
+                    role: role.clone(),
+                    subrole,
+                    title: node.title.clone(),
+                    element_index: node.element_index,
+                    window_id: None,
+                });
+            }
+        }
+    } else if role == "AXMenuBarItem" && node.selected == Some(true) {
+        surfaces.push(AXSurface {
+            kind: "menu".into(),
+            role: role.clone(),
+            subrole: None,
+            title: node.title.clone(),
+            element_index: node.element_index,
+            window_id: None,
+        });
+    }
+
     // Track this node as the parent for its descendants only when it was
     // assigned an element_index (mirrors what the markdown shows: only
     // indexed rows are addressable in click(element_index=N)).
@@ -1197,7 +1944,10 @@ unsafe fn walk_element(
     lines.push((depth, line));
     nodes.push(node);
 
-    let (children, children_timed_out) = if reads_children {
+    let (children, children_timed_out) = if reads_children && budget.expired() {
+        budget.stop_for_timeout();
+        (Vec::new(), false)
+    } else if reads_children {
         attrs.children_of(element)
     } else {
         (Vec::new(), false)
@@ -1218,6 +1968,8 @@ unsafe fn walk_element(
             in_web_content,
             nodes,
             lines,
+            regions,
+            surfaces,
             counter,
             budget,
             depth_truncated,
@@ -1426,12 +2178,28 @@ fn format_node_line(node: &AXNode) -> String {
     parts
 }
 
+thread_local! {
+    static SKIP_MENUBAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Shown on the menu bar row. A read lists the menu titles and the items of
 /// an open menu only; the items of a closed menu are never read (see
 /// `super::menu_reads`).
 pub(crate) const COLLAPSED_MENU_NOTE: &str =
     "(menus collapsed: closed menus are not read; run an item with invoke_menu path, \
      which lists a level's items when a segment is not found)";
+
+/// Run `walk` with `AXMenuBar` included or skipped completely on this thread.
+pub fn with_menubar_included<T>(include_menubar: bool, walk: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SKIP_MENUBAR.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(SKIP_MENUBAR.with(|flag| flag.replace(!include_menubar)));
+    walk()
+}
 
 /// Actions every web-content element advertises. Listing them on each row
 /// cost about a third of a web tree's text and told the caller nothing; the
@@ -1535,6 +2303,18 @@ fn render_lines(lines: &[(usize, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtree_inherits_menu_and_web_context_through_wrappers() {
+        let mut context = SubtreeContext::default();
+        for role in ["AXButton", "AXMenuItem", "AXGroup"] {
+            context.observe(role);
+        }
+        assert!(context.native_menu && !context.web);
+        context.observe("AXWebArea");
+        context.observe("AXGroup");
+        assert!(context.web);
+    }
     use std::cell::Cell;
 
     /// Issue #4039: an unresolved scope reports how many top-level AXWindows

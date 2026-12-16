@@ -51,6 +51,7 @@ fn normalized_label(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
+#[derive(Debug)]
 pub struct RetainedElement(usize, Option<ObservedIdentity>);
 
 impl RetainedElement {
@@ -101,6 +102,7 @@ pub struct AxSnapshot {
     /// One per entry of `elements`. An element without one never passes
     /// [`RetainedElement::observed_identity_is_current`].
     pub identities: Vec<ObservedIdentity>,
+    pub regions: Vec<RetainedElement>,
 }
 
 impl AxSnapshot {
@@ -116,7 +118,14 @@ impl AxSnapshot {
                 .filter(|node| node.element_index.is_some())
                 .map(ObservedIdentity::from_node)
                 .collect(),
+            regions: Vec::new(),
         }
+    }
+
+    pub fn from_walk(walk: &super::tree::TreeWalkResult) -> Self {
+        let mut snapshot = Self::from_nodes(&walk.nodes);
+        snapshot.regions = walk.regions.iter().map(|r| r.element.clone()).collect();
+        snapshot
     }
 }
 
@@ -131,6 +140,12 @@ impl SnapshotPayload for AxSnapshot {
             element.1 = self.identities.get(index).cloned();
             element
         })
+    }
+    fn region_len(&self) -> usize {
+        self.regions.len()
+    }
+    fn retain_region(&self, index: usize) -> Option<RetainedElement> {
+        self.regions.get(index).cloned()
     }
 }
 
@@ -171,6 +186,7 @@ mod tests {
         AxSnapshot {
             elements: vec![ptr],
             identities: vec![],
+            regions: Vec::new(),
         }
     }
 

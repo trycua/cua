@@ -1500,12 +1500,31 @@ type AppIdentityKey = (i64, u64, Option<String>);
 struct AppIdentity {
     fields: Vec<(&'static str, Value)>,
     at: std::time::Instant,
+    /// Since when `list_apps` has not named this instance; `None` once it has.
+    unnamed_since: Option<std::time::Instant>,
+}
+
+impl AppIdentity {
+    /// A named instance is reusable at once. An unnamed one may still be
+    /// starting, so it is listed again until it has stayed unnamed for
+    /// [`APP_UNNAMED_SETTLE`]; then it is reused too, so a process `list_apps`
+    /// never names (a Windows Store app's own process) stops paying a full
+    /// listing on each call.
+    fn settled(&self) -> bool {
+        self.unnamed_since
+            .is_none_or(|since| since.elapsed() >= APP_UNNAMED_SETTLE)
+    }
 }
 
 /// How long one process instance's `list_apps` answer is reused. A process
 /// keeps its identity while it runs; the bound only limits how long an app
 /// installed or removed meanwhile goes unnoticed.
 const APP_IDENTITY_TTL: Duration = Duration::from_secs(60);
+
+/// How long a process instance must stay unnamed by `list_apps` before that
+/// answer is reused. A listing takes longer than this on Windows (0.4-0.5 s),
+/// so in practice an unnamed process is listed twice, then remembered.
+const APP_UNNAMED_SETTLE: Duration = Duration::from_millis(250);
 
 /// Call arguments (carrying an `element_token`) -> the `(pid, window_id)` of
 /// the live snapshot that token names, or `None` when it is stale or unknown.
@@ -1695,24 +1714,24 @@ impl ToolRegistry {
         if let Some(fingerprint) = fingerprint {
             resource["fingerprint"] = serde_json::to_value(fingerprint).unwrap_or(Value::Null);
         }
-        let known = key.as_ref().and_then(|key| {
-            let identities = self.app_identities.lock().ok()?;
-            identities
-                .get(key)
-                .filter(|identity| identity.at.elapsed() < APP_IDENTITY_TTL)
-                .cloned()
-        });
-        let identity = match known {
-            Some(identity) => identity,
-            None => {
-                let Some(identity) = self.list_app_identity(pid).await else {
+        let remembered = key
+            .as_ref()
+            .and_then(|key| self.app_identities.lock().ok()?.get(key).cloned())
+            .filter(|identity| identity.at.elapsed() < APP_IDENTITY_TTL);
+        let identity = match remembered {
+            Some(identity) if identity.settled() => identity,
+            remembered => {
+                let Some(mut identity) = self.list_app_identity(pid).await else {
                     return;
                 };
-                // Only a process `list_apps` named is remembered: one it did
-                // not list yet (it may still be starting) is asked again.
-                if let (Some(key), false, Ok(mut identities)) =
-                    (key, identity.fields.is_empty(), self.app_identities.lock())
-                {
+                if identity.fields.is_empty() {
+                    identity.unnamed_since = Some(
+                        remembered
+                            .and_then(|remembered| remembered.unnamed_since)
+                            .unwrap_or(identity.at),
+                    );
+                }
+                if let (Some(key), Ok(mut identities)) = (key, self.app_identities.lock()) {
                     identities.retain(|_, identity| identity.at.elapsed() < APP_IDENTITY_TTL);
                     identities.insert(key, identity.clone());
                 }
@@ -1751,6 +1770,7 @@ impl ToolRegistry {
         Some(AppIdentity {
             fields,
             at: std::time::Instant::now(),
+            unnamed_since: None,
         })
     }
 
@@ -9993,8 +10013,21 @@ mod app_identity_tests {
     }
 
     #[tokio::test]
-    async fn an_unlisted_process_is_asked_again() {
+    async fn an_unlisted_process_is_asked_again_until_it_settles() {
         let (registry, _, asked) = registry();
+        for _ in 0..3 {
+            let mut resource = json!({"pid": 43});
+            registry
+                .enrich_application_resource(&mut resource, 43)
+                .await;
+            assert!(resource.get("bundle_id").is_none());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        for identity in registry.app_identities.lock().unwrap().values_mut() {
+            identity.unnamed_since = identity
+                .unnamed_since
+                .map(|since| since - super::APP_UNNAMED_SETTLE);
+        }
         for _ in 0..2 {
             let mut resource = json!({"pid": 43});
             registry
@@ -10002,7 +10035,7 @@ mod app_identity_tests {
                 .await;
             assert!(resource.get("bundle_id").is_none());
         }
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

@@ -26,6 +26,7 @@ def main():
     entry = named(Gtk.Entry(), "Name field")
     status = Gtk.Label(label="Status: idle")
     apply_button = Gtk.Button(label="Apply")
+    apply_button.set_tooltip_text("Apply the name")
     apply_button.connect(
         "clicked", lambda _b: status.set_text("Applied: " + entry.get_text())
     )

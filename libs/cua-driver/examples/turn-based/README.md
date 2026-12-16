@@ -54,7 +54,7 @@ Use a numbered row from the current view when possible. A full name runs a fresh
 
 Programs have at most 12 actions. Driver checks the 10-second deadline between actions. A native call can finish later. The SDK validates and authorizes each step. Use a fresh view after a gesture that changes the layout. Before a coordinate action a new display-only capture must match the action image. Cursor blink and animation can conservatively refuse input. Prefer names where possible.
 
-The host sends one ordinary SDK step at a time through `run_steps`, with `invoke_menu` for menu paths. Hover uses `move_cursor` with the selected window as its target. The SDK determines whether the app can receive that input. Control names are literal labels on every platform.
+The host sends one ordinary SDK step at a time through `run_steps`, with `invoke_menu` for menu paths. Hover always takes a point in the current window image. Background hover targets that window through `move_cursor` and leaves the user's pointer in place. Some apps only react to the real pointer. With `--foreground`, the host converts the checked point to desktop screenshot coordinates and calls `move_cursor` with the SDK's primary desktop target. Control names are literal labels on every platform.
 
 ## Choose what comes back
 
@@ -115,13 +115,13 @@ The display-only worker reads through the SDK without walking the accessibility 
 | Platform | Repaint signal and limits |
 | --- | --- |
 | macOS | A window-scoped ScreenCaptureKit stream requires existing screen recording permission and Driver capture consent. Input has separate permissions. |
-| Windows | Windows Graphics Capture uses a window frame pool on a dedicated thread. Capture indicators remain under OS control for the stream. A screen-region fallback cannot supply a live view. |
-| X11 | Requires XDamage, XFixes and automatic XComposite redirection. Driver waits for initially obscured areas to repaint. A reported modal blocks a view of its parent. The host rejects screen composites and leaves window stacking to the desktop. |
+| Windows | Windows Graphics Capture uses a window frame pool on a dedicated thread. Capture indicators remain under OS control. Only foreground sessions can use a screen-region fallback. |
+| X11 | Requires XDamage, XFixes and automatic XComposite redirection. Driver waits for initially obscured areas to repaint. A reported modal blocks a view of its parent. The desktop manages window stacking. |
 | Wayland | Sampled capture subject to the compositor's window identification and capture support. A view can be unavailable. |
 
-On macOS and Windows, if the native subscription cannot supply a first frame, Driver reports `sampled` and continues only if the SDK can still capture the window. On X11 a separate popup does not appear in the parent image. Select a listed dialog by its window ID. The host binds the PID at startup. It checks the process start time on Linux and macOS or a handle to the original process on Windows, before and after each SDK call. If the process exits or its identity cannot be verified, the result of an in-flight action can be unknown. Start a new session with the replacement app. The grant cannot sandbox app effects or eliminate races inside a native call.
+On macOS and Windows, if the native subscription cannot supply a first frame, Driver reports `sampled` and continues only if the SDK can still capture the window. Select a listed dialog by its window ID. The host binds the PID at startup. It checks the process start time on Linux and macOS or a handle to the original process on Windows, before and after each SDK call. If the process exits or its identity cannot be verified, the result of an in-flight action can be unknown. Start a new session with the replacement app. The grant cannot sandbox app effects or eliminate races inside a native call.
 
-Delivery defaults to background. The tool description and the first view report the host's choice. The host can choose `--foreground`, which may change focus and move the pointer. Driver never upgrades delivery automatically.
+Background sessions require isolated window images. The host can choose `--foreground` to permit focus changes, real pointer movement and screen crops of the window. Both actor views and supervisor previews can then show overlapping popups and tooltips **and content from other apps covering the window**. Keep the window clear on a disposable desktop. The tool description and first view report the host's choice. Driver never upgrades delivery automatically.
 
 An app may still raise a dialog or take focus in response to background input. A refusal or an uncertain receipt calls for a new observation before another attempt.
 
@@ -129,7 +129,7 @@ An app may still raise a dialog or take focus in response to background input. A
 
 On an isolated Linux X11 desktop with AT-SPI, system GTK 3 introspection, Python 3.11+ and the MCP Python client 1.x, run `python3 demo.py /absolute/path/to/cua-driver` from this directory. The demo owns its fixture. It demonstrates a changing preview between turns and during a call, stale input refusal, multiple checked actions, a dialog and an explicit mid-program stop. Add `--supervised` to exercise interruption through the console.
 
-The [Linux smoke workflow](../../../../.github/workflows/smoke-cua-driver-live.yml) runs on a disposable X11 desktop. Pass `--check-live` to [smoke.py](../../../../scripts/ci/cua-driver-live-smoke/smoke.py) to check XDamage, preview access, single-use views, GTK menu invocation, interruption on a failed check and Stop alongside the ordinary SDK checks.
+The [Linux smoke workflow](../../../../.github/workflows/smoke-cua-driver-live.yml) runs on a disposable X11 desktop. Pass `--check-live` to [smoke.py](../../../../scripts/ci/cua-driver-live-smoke/smoke.py) to check XDamage, preview access, single-use views, GTK menu invocation, foreground hover with a native tooltip, interruption on a failed check and Stop alongside the ordinary SDK checks.
 
 On a Mac with the local app already authorized, use these commands from the repository root.
 

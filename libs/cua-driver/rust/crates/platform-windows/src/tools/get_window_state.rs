@@ -9,7 +9,7 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::impl_::{bitmap_to_screen, is_chromium_browser_target, ToolState};
+use super::impl_::{is_chromium_browser_target, ToolState};
 
 #[cfg(test)]
 mod get_window_state_actions_tests {
@@ -619,10 +619,17 @@ impl Tool for GetWindowStateTool {
             // to call `bring_to_front` instead of retrying).
             // The previous `Err(_) => None` silently dropped the error and
             // upstream agents saw an empty response with no signal.
+            let mut frame = None;
             let (screenshot, screenshot_err, composited) = if do_shot {
                 match crate::capture::screenshot_window_bytes_with_source(hwnd) {
-                    Ok((raw, source)) => {
+                    Ok((raw, source, geometry)) => {
                         let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
+                        // Preserve the exact source crop. DWM can inset both
+                        // edges, and another HWND read can race a resize.
+                        frame = geometry.filter(|g| {
+                            u32::try_from(g.width) == Ok(native_w)
+                                && u32::try_from(g.height) == Ok(native_h)
+                        });
                         let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
                         let (w, h) = crate::capture::png_dimensions_pub(&png)?;
                         // `screenshot_out_file` set (any mode) → write to disk and
@@ -649,7 +656,7 @@ impl Tool for GetWindowStateTool {
             } else {
                 (None, None, false)
             };
-            Ok((screenshot, screenshot_err, composited))
+            Ok((screenshot, screenshot_err, composited, frame))
         });
         let result: anyhow::Result<_> =
             match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
@@ -663,14 +670,12 @@ impl Tool for GetWindowStateTool {
                         UIA_SCREENSHOT_TIMEOUT.as_secs()
                     )),
                     false,
+                    None,
                 )),
             };
-        let result = result.map(|(screenshot, screenshot_err, composited)| {
-            (tree_result, screenshot, screenshot_err, composited)
-        });
 
         match result {
-            Ok((tree_opt, screenshot_opt, screenshot_err, composited)) => {
+            Ok((screenshot_opt, screenshot_err, composited, frame)) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
                 let screenshot_scale = screenshot_opt
@@ -679,7 +684,7 @@ impl Tool for GetWindowStateTool {
                 let mut published_snapshot = false;
                 let mut invalidated = Vec::new();
 
-                if let Some((tr, payload, walk)) = tree_opt {
+                if let Some((tr, payload, walk)) = tree_result {
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());
                     let count = tr
                         .nodes
@@ -737,12 +742,11 @@ impl Tool for GetWindowStateTool {
                     // Screenshot pixels: the capture's top-left is the DWM
                     // bitmap origin (the inverse of the pixel tools'
                     // `bitmap_to_screen`), downsized by delivered/native.
-                    let elements = match screenshot_opt.as_ref() {
-                        Some((_, _, w, _, native_w, _, _)) if *native_w > 0 => {
-                            let (ox, oy) = bitmap_to_screen(hwnd, 0, 0);
+                    let elements = match (screenshot_opt.as_ref(), frame) {
+                        (Some((_, _, w, _, native_w, _, _)), Some(crop)) => {
                             cua_driver_core::element_frame::with_screenshot_frames(
                                 elements,
-                                (f64::from(ox), f64::from(oy)),
+                                (f64::from(crop.left), f64::from(crop.top)),
                                 f64::from(*w) / f64::from(*native_w),
                             )
                         }
@@ -906,6 +910,7 @@ impl Tool for GetWindowStateTool {
                     }
                     structured["screenshot_width"] = json!(w);
                     structured["screenshot_height"] = json!(h);
+                    structured["screenshot_frame_valid"] = json!(frame.is_some());
                     cua_driver_core::element_frame::publish_frame_scale(
                         &mut structured,
                         w,
@@ -942,6 +947,9 @@ impl Tool for GetWindowStateTool {
                     if !title.is_empty() {
                         structured["window_title"] = json!(title);
                     }
+                    let (x, y, w, h) = frame.map_or((*x, *y, *w, *h), |crop| {
+                        (crop.left, crop.top, crop.width, crop.height)
+                    });
                     structured["window_bounds"] =
                         json!({ "x": x, "y": y, "width": w, "height": h });
                 }

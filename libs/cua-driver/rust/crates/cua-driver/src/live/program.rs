@@ -4,7 +4,8 @@
 //! The model describes a short program. Only the host supplies identity,
 //! session, delivery and capture policy. Never forward an arbitrary args map.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use cua_driver_contract::{ScreenSizeOutput, WindowBounds};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -229,15 +230,65 @@ pub struct View {
     pub window: u64,
     pub snapshot: Option<String>,
     pub pixels: Option<(u64, u64)>,
+    pub bounds: Option<WindowBounds>,
 }
 
 impl View {
-    fn point(&self, [x, y]: [u32; 2]) -> Result<Value> {
+    // The actor only supplies window image pixels. Use the capture's own
+    // bounds (which may exclude borders) for a host-authorized desktop move.
+    fn hover(&self, [x, y]: [u32; 2], desktop: Option<&ScreenSizeOutput>) -> Result<Value> {
+        let (w, h) = self.frame([x, y])?;
+        let Some(screen) = desktop else {
+            return Ok(json!({"x":x, "y":y,
+                "target":{"kind":"window","pid":self.pid,"window_id":self.window}}));
+        };
+        let bounds = self
+            .bounds
+            .as_ref()
+            .context("foreground hover needs window bounds")?;
         ensure!(
-            self.pixels
-                .is_some_and(|(w, h)| u64::from(x) < w && u64::from(y) < h),
-            "point outside the latest action frame"
+            bounds.width > 0.0 && bounds.height > 0.0,
+            "invalid window bounds"
         );
+        let mut x = bounds.x + f64::from(x) * bounds.width / w as f64;
+        let mut y = bounds.y + f64::from(y) * bounds.height / h as f64;
+        if let Some(origin) = screen.extensions.get("frame_origin") {
+            x -= origin["x"].as_f64().context("invalid desktop origin")?;
+            y -= origin["y"].as_f64().context("invalid desktop origin")?;
+        }
+        ensure!(
+            (0.0..screen.width).contains(&x) && (0.0..screen.height).contains(&y),
+            "hover point outside the desktop frame"
+        );
+        // macOS window bounds are in points. Windows already reports physical
+        // pixels and Wayland's desktop frame uses logical pixels.
+        let scale = if cfg!(target_os = "macos") {
+            screen.scale_factor
+        } else {
+            1.0
+        };
+        ensure!(scale > 0.0, "invalid desktop scale");
+        let mut args = json!({
+            "x": (x * scale).floor() as i64, "y": (y * scale).floor() as i64
+        });
+        args["target"] = json!({"kind":"desktop","display_id":"primary"});
+        // On X11 a desktop move observes hover effects only with a dwell.
+        // Use the ordinary SDK default for this operation.
+        #[cfg(target_os = "linux")]
+        if !platform_linux::wayland::is_wayland() {
+            args["dwell_ms"] = json!(platform_linux::input::clamp_hover_dwell(None));
+        }
+        Ok(args)
+    }
+
+    fn frame(&self, [x, y]: [u32; 2]) -> Result<(u64, u64)> {
+        self.pixels
+            .filter(|&(w, h)| u64::from(x) < w && u64::from(y) < h)
+            .context("point outside the latest action frame")
+    }
+
+    fn point(&self, [x, y]: [u32; 2]) -> Result<Value> {
+        self.frame([x, y])?;
         Ok(json!({"x":x,"y":y}))
     }
 
@@ -271,7 +322,12 @@ impl View {
         })
     }
 
-    pub fn compile(&self, turn: &Turn, menus: bool) -> Result<Vec<Value>> {
+    pub fn compile(
+        &self,
+        turn: &Turn,
+        menus: bool,
+        desktop: Option<&ScreenSizeOutput>,
+    ) -> Result<Vec<Value>> {
         ensure!(turn.view == Some(self.id), "stale or missing view");
         ensure!(
             turn.window.is_none() && !turn.stop,
@@ -331,13 +387,7 @@ impl View {
                     args["text"] = json!(text);
                     json!({"type_text":args})
                 }
-                Action::Hover(p) => {
-                    // Untargeted move_cursor only animates the overlay.
-                    let mut args = self.point(*p)?;
-                    args["target"] =
-                        json!({"kind":"window","pid":self.pid,"window_id":self.window});
-                    json!({"move_cursor":args})
-                }
+                Action::Hover(p) => json!({"move_cursor":self.hover(*p, desktop)?}),
                 Action::Drag([x, y, u, v]) => {
                     self.point([*x, *y])?;
                     self.point([*u, *v])?;
@@ -425,6 +475,7 @@ mod tests {
             window: 9,
             snapshot: Some("s00000003".into()),
             pixels: Some((100, 60)),
+            bounds: None,
         }
     }
 
@@ -489,7 +540,7 @@ mod tests {
             ),
         ] {
             let turn = serde_json::from_value(args).unwrap();
-            assert_eq!(view().compile(&turn, true).unwrap_err().to_string(), error);
+            assert_eq!(view().compile(&turn, true, None).unwrap_err().to_string(), error);
         }
     }
 
@@ -512,6 +563,7 @@ mod tests {
         for args in [
             json!({"click":{"pid":1,"window_id":3}}),
             json!({"click":{"name":"0","pid":1}}),
+            json!({"hover":{"x":0,"y":0,"target":{"kind":"desktop","display_id":"primary"}}}),
             json!({"click":2,"type":[1,"value"]}),
             json!({"tool":"launch_app"}),
         ] {
@@ -531,7 +583,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            view().compile(&t, true).unwrap(),
+            view().compile(&t, true, None).unwrap(),
             vec![
                 json!({"set_value":{"element_token":"s00000003:0","value":"Name"}}),
                 json!({"set_value":{"name":"0","value":"3"}}),
@@ -573,11 +625,11 @@ mod tests {
             assert_eq!(actions["menu"].is_object(), available);
         }
         assert_eq!(
-            view().compile(&t, false).unwrap_err().to_string(),
+            view().compile(&t, false, None).unwrap_err().to_string(),
             "native menu delivery unavailable in this session"
         );
         assert_eq!(
-            view().compile(&t, true).unwrap()[1],
+            view().compile(&t, true, None).unwrap()[1],
             json!({"invoke_menu":{"path":["File","Save"]}})
         );
     }
@@ -595,7 +647,7 @@ mod tests {
             "ctrl"
         };
         assert_eq!(
-            view().compile(&t, true).unwrap(),
+            view().compile(&t, true, None).unwrap(),
             vec![
                 json!({"press_key":{"key":"f","modifiers":[primary]}}),
                 json!({"type_text":{"text":"Ada"}}),
@@ -632,7 +684,7 @@ mod tests {
         .unwrap();
         assert_eq!(t.actions[1].session(), "live-actor");
         assert_eq!(
-            view().compile(&t, true).unwrap(),
+            view().compile(&t, true, None).unwrap(),
             vec![
                 json!({"scroll":{"x":24,"y":52,"direction":"up","amount":2}}),
                 json!({"set_value":{"element_token":"s00000003:3","value":"Ada"}})
@@ -679,6 +731,62 @@ mod tests {
     }
 
     #[test]
+    fn foreground_hover_maps_the_checked_image_into_the_desktop_frame() {
+        let mut current = view();
+        current.bounds = Some(WindowBounds {
+            x: -1800.0,
+            y: 50.0,
+            width: 200.0,
+            height: 120.0,
+        });
+        let desktop = serde_json::from_value(json!({"width":3840,"height":1080,"scale_factor":2,
+                "frame_origin":{"x":-1920,"y":0}}))
+        .unwrap();
+        let turn: Turn = serde_json::from_value(json!({
+            "view":7, "actions":[{"hover":[20,15]}]
+        }))
+        .unwrap();
+        let steps = current.compile(&turn, false, Some(&desktop)).unwrap();
+        let scale = if cfg!(target_os = "macos") { 2 } else { 1 };
+        assert_eq!(steps[0]["move_cursor"]["x"], 160 * scale);
+        assert_eq!(steps[0]["move_cursor"]["y"], 80 * scale);
+        assert_eq!(
+            steps[0]["move_cursor"]["target"],
+            json!({"kind":"desktop","display_id":"primary"})
+        );
+    }
+
+    #[test]
+    fn foreground_hover_refuses_invalid_pixels_before_any_step() {
+        let mut current = view();
+        current.bounds = Some(WindowBounds {
+            x: -50.0,
+            y: 0.0,
+            width: 200.0,
+            height: 120.0,
+        });
+        let desktop =
+            serde_json::from_value(json!({"width":800,"height":600,"scale_factor":1})).unwrap();
+        for (point, error) in [
+            ([0, 0], "hover point outside the desktop frame"),
+            ([100, 0], "point outside the latest action frame"),
+            ([25, 60], "point outside the latest action frame"),
+        ] {
+            let turn: Turn = serde_json::from_value(json!({
+                "view":7, "actions":[{"click":1},{"hover":point}]
+            }))
+            .unwrap();
+            assert_eq!(
+                current
+                    .compile(&turn, false, Some(&desktop))
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+        }
+    }
+
+    #[test]
     fn navigation_stays_window_scoped_and_pointer_steps_require_a_frame() {
         let t: Turn = serde_json::from_value(json!({
             "view":7, "actions":[{"key":"down"},{"scroll":[24,52,"up",2]},
@@ -687,7 +795,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            view().compile(&t, true).unwrap(),
+            view().compile(&t, true, None).unwrap(),
             vec![
                 json!({"press_key":{"key":"down"}}),
                 json!({"scroll":{"x":24,"y":52,"direction":"up","amount":2}}),

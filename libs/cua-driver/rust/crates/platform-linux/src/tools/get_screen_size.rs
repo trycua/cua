@@ -40,29 +40,23 @@ impl Tool for GetScreenSizeTool {
             return result;
         }
         let result = tokio::task::spawn_blocking(|| {
-            if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
-                // Shared manifest admission needs content-free display
-                // metadata even when this native desktop has no X11 DISPLAY.
-                // The adapter attests the IPC/Wayland compositor peer and
-                // refuses layouts its logical frame cannot represent: no
-                // powered output, or a rotated powered output.
-                // Scaled outputs report logical pixels plus the output scale.
-                // The size and the monitor list come from one snapshot.
-                let (frame, monitors) = crate::wayland::hyprland::screen_report()?;
-                return Ok((frame.width, frame.height, frame.scale, Some(monitors)));
-            }
-            if crate::wayland::is_wayland() && crate::wayland::niri::is_session() {
-                // niri reports logical output geometry and its fractional
-                // scale over attested IPC, for a single-output layout.
-                let (frame, monitors) = crate::wayland::niri::screen_report()?;
-                return Ok((frame.width, frame.height, frame.scale, Some(monitors)));
-            }
             if crate::wayland::is_wayland() {
-                // KWin and Mutter: the logical layout, the frame desktop
-                // capture and input use. The scale is the largest output's,
-                // like the frame get_desktop_state reports.
-                if let Some((frame, monitors)) = crate::wayland::logical_layout::screen_report()? {
-                    return Ok((frame.width, frame.height, frame.scale, Some(monitors)));
+                // Use one attested snapshot for size, layout origin and
+                // powered outputs, even when there is no X11 DISPLAY.
+                let layout = if crate::wayland::hyprland::is_session() {
+                    Some(crate::wayland::hyprland::screen_report()?)
+                } else if crate::wayland::niri::is_session() {
+                    Some(crate::wayland::niri::screen_report()?)
+                } else {
+                    crate::wayland::logical_layout::screen_report()?
+                };
+                if let Some((frame, monitors)) = layout {
+                    return Ok((
+                        frame.width,
+                        frame.height,
+                        frame.scale,
+                        Some((frame.x, frame.y, monitors)),
+                    ));
                 }
             }
             // X11 reports pixel dimensions; scale factor on X11 is not
@@ -70,11 +64,11 @@ impl Tool for GetScreenSizeTool {
             // assumption). Other Wayland compositors retain their existing
             // limitation; do not infer native metadata support there.
             let (w, h) = x11_screen_size()?;
-            Ok::<(u32, u32, f64, Option<Value>), anyhow::Error>((w, h, 1.0, None))
+            Ok::<_, anyhow::Error>((w, h, 1.0, None))
         })
         .await;
         match result {
-            Ok(Ok((w, h, scale, Some(monitors)))) => {
+            Ok(Ok((w, h, scale, Some((x, y, monitors))))) => {
                 // Tell the agent which monitors are actually on: the desktop
                 // frame covers powered monitors only and changes as they turn
                 // on or off, so re-read it after any display change.
@@ -104,6 +98,9 @@ impl Tool for GetScreenSizeTool {
                 ))
                 .with_structured(json!({
                     "width": w, "height": h, "scale_factor": scale, "monitors": monitors,
+                    // Window bounds use compositor layout coordinates. Frame
+                    // pixel (0, 0) can be on an output left of or above (0, 0).
+                    "frame_origin": {"x":x, "y":y},
                 }))
             }
             // Matches Swift text format 1:1.

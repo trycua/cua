@@ -281,7 +281,7 @@ pub async fn preview(driver: &Driver, window: u64) -> Result<Value> {
         !result.is_error && data["display_only"] == true,
         "preview unavailable"
     );
-    window_image(window, &result.images, &data)
+    window_image(window, &result.images, &data, driver.foreground)
 }
 
 #[cfg(test)]

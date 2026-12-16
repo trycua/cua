@@ -56,7 +56,7 @@ const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2u32);
 
 mod frame_geometry {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct FrameGeometry {
+    pub(crate) struct FrameGeometry {
         pub left: i32,
         pub top: i32,
         pub width: i32,
@@ -527,7 +527,7 @@ unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32,
 
 /// Capture a window by HWND, returning raw PNG bytes.
 pub fn screenshot_window_bytes(hwnd: u64) -> Result<Vec<u8>> {
-    screenshot_window_bytes_with_source(hwnd).map(|(bytes, _)| bytes)
+    screenshot_window_bytes_with_source(hwnd).map(|(bytes, ..)| bytes)
 }
 
 /// Capture a window by HWND. Returns `(png_bytes, occluded_flag)` — the
@@ -541,8 +541,10 @@ pub fn screenshot_window_bytes_with_occlusion(hwnd: u64) -> Result<(Vec<u8>, boo
     screenshot_window_mapped(hwnd).map(|(png, source, _)| (png, source.occluded()))
 }
 
-pub(crate) fn screenshot_window_bytes_with_source(hwnd: u64) -> Result<(Vec<u8>, CaptureSource)> {
-    let (bytes, source, _) = screenshot_window_mapped(hwnd)?;
+pub(crate) fn screenshot_window_bytes_with_source(
+    hwnd: u64,
+) -> Result<(Vec<u8>, CaptureSource, Option<FrameGeometry>)> {
+    let (bytes, source, geometry) = screenshot_window_mapped(hwnd)?;
     if source.occluded() {
         bail!(
             "cannot capture occluded window 0x{hwnd:x}: screen-region fallback \
@@ -550,7 +552,7 @@ pub(crate) fn screenshot_window_bytes_with_source(hwnd: u64) -> Result<(Vec<u8>,
                window_id and take a fresh snapshot, or use get_desktop_state."
         );
     }
-    Ok((bytes, source))
+    Ok((bytes, source, geometry))
 }
 
 /// Capture the final input point against the exact source frame. WGC frame

@@ -108,7 +108,10 @@ has no XID-based native menu route. The actor must confirm the effect.
 
 **The SDK owns input.** The host compiles each action into an ordinary
 `run_steps` call or an exact `invoke_menu` request. Hover uses the SDK’s
-window-targeted `move_cursor`. A name always denotes a control label.
+window-targeted `move_cursor` in background sessions. With an explicit
+foreground grant the host maps the checked window pixel to the SDK’s desktop
+target using window bounds and `get_screen_size`. The actor cannot supply a
+desktop point or change delivery. A name always denotes a control label.
 Platform adapters supply repaint notifications and retain the same delivery
 rules for standard and live sessions.
 
@@ -135,8 +138,12 @@ after cancellation. The caller must inspect the result before retrying.
 
 ## Platform and permission boundaries
 
-The prototype defaults to background input. Foreground delivery requires an
-explicit host choice. The model cannot change it. Use the signed application
+The prototype defaults to background input and isolated window images.
+The host can grant `--foreground` to allow focus changes, real pointer movement
+and SDK screen crops of the window in actor views and supervisor previews.
+These crops can show tooltips and other content overlapping the window,
+including content from other apps. Keep the target unobscured on a disposable
+desktop. The model cannot change the grant. Use the signed application
 identity and the existing recording, capture consent and input checks on macOS.
 Run Windows capture and input in the interactive user session. Test on a
 disposable desktop with a visible way for the user to end the session.
@@ -144,8 +151,8 @@ disposable desktop with a visible way for the user to end the session.
 | Platform | Repaint source | Limitation |
 | --- | --- | --- |
 | macOS | Window-scoped ScreenCaptureKit | A usable image is required before announcing a stream. System sharing indicators cannot become targets. |
-| Windows | Windows Graphics Capture | A screen-region fallback cannot supply an isolated window view. |
-| X11 | XDamage with automatic XComposite redirection | Refuse an incompletely painted backing store. A popup can make the SDK return a composited image, which the host rejects. |
+| Windows | Windows Graphics Capture | A screen-region fallback requires foreground permission. Pixel actions require a capture matching the window geometry. |
+| X11 | XDamage with automatic XComposite redirection | Refuse an incompletely painted backing store. A popup can require a composited image, which background sessions reject. |
 | Wayland | Sampled SDK reads | Window identification, capture and input depend on the compositor. Report unavailable capabilities. |
 
 macOS and Windows can fall back to explicitly reported sampling when authorized

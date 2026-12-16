@@ -27,6 +27,7 @@ use tokio::time::Instant;
 struct Driver {
     sdk: Arc<CuaDriver>,
     target: Arc<target::Target>,
+    foreground: bool,
 }
 type Windows = BTreeMap<u64, Value>;
 
@@ -48,7 +49,12 @@ fn structured(reply: &ToolResult) -> Result<Value> {
     )?)
 }
 
-fn window_image(window: u64, images: &[ImageContent], data: &Value) -> Result<Value> {
+fn window_image(
+    window: u64,
+    images: &[ImageContent],
+    data: &Value,
+    foreground: bool,
+) -> Result<Value> {
     // A parent explicitly selected behind a modal must not yield an
     // actionable view, even when the dialog does not overlap its pixels.
     ensure!(
@@ -59,8 +65,10 @@ fn window_image(window: u64, images: &[ImageContent], data: &Value) -> Result<Va
             .any(|dialog| dialog["modal"] == true && dialog["transient_for"] == window),
         "a modal dialog blocks this window"
     );
+    // A screen crop can show the app's popups, but also unrelated pixels
+    // over the window. Only the host can authorize that for a session.
     ensure!(
-        data["screenshot_composited"] != true,
+        foreground || data["screenshot_composited"] != true,
         "a window-only capture is unavailable"
     );
     let [frame] = images else {
@@ -80,7 +88,6 @@ fn text(s: impl AsRef<str>) -> Value {
 struct Live {
     preview: preview::Publisher,
     driver: Driver,
-    foreground: bool,
     camera: Option<Camera>,
     windows: Windows,
     view: Option<View>,
@@ -153,13 +160,13 @@ impl Live {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            self.foreground
+            self.driver.foreground
         }
     }
 
     fn delivery_notice(&self) -> &'static str {
-        if self.foreground {
-            "Foreground delivery can change focus and move the pointer."
+        if self.driver.foreground {
+            "Foreground delivery can change focus, move the pointer and show overlapping screen content."
         } else {
             "Background delivery cannot switch to foreground input."
         }
@@ -167,6 +174,25 @@ impl Live {
 
     async fn windows(&self, log: &mut Journal) -> Result<Windows> {
         Ok(self.discover(log).await?.0)
+    }
+
+    async fn compile(&self, view: &View, turn: &Turn) -> Result<Vec<Value>> {
+        let desktop = if self.driver.foreground
+            && turn
+                .actions
+                .iter()
+                .any(|a| matches!(a, program::Action::Hover(_)))
+        {
+            let screen = call(&self.driver, "get_screen_size", json!({})).await?;
+            ensure!(!screen.is_error, "desktop geometry unavailable");
+            Some(
+                serde_json::from_value(structured(&screen)?)
+                    .context("foreground hover needs desktop geometry")?,
+            )
+        } else {
+            None
+        };
+        view.compile(turn, self.menus(), desktop.as_ref())
     }
 
     async fn discover(&self, log: &mut Journal) -> Result<(Windows, Option<u64>)> {
@@ -190,7 +216,7 @@ impl Live {
             "pid":self.driver.target.pid,
             "window_id":window,
             "session":session,
-            "delivery_mode":if self.foreground {"foreground"} else {"background"}
+            "delivery_mode":if self.driver.foreground {"foreground"} else {"background"}
         });
         let tool = if let Some(menu) = step.get("invoke_menu") {
             // invoke_menu is a direct SDK action, outside run_steps.
@@ -260,7 +286,7 @@ impl Live {
             }
         } else {
             let view = self.view.take().context("observe with {} before acting")?;
-            match view.compile(&turn, self.menus()) {
+            match self.compile(&view, &turn).await {
                 // A bad program consumes the view but doesn't end observation.
                 // Never honor a window selector smuggled into an action turn.
                 Err(err) => log.fail(err.to_string()),
@@ -492,7 +518,7 @@ impl Live {
         log: &mut Journal,
     ) -> Result<()> {
         let data = structured(&r)?;
-        let frame = window_image(id, &r.images, &data)?;
+        let frame = window_image(id, &r.images, &data, self.driver.foreground)?;
         self.generation += 1;
         let pixels = if data["screenshot_frame_valid"] == true {
             data["screenshot_width"]
@@ -529,6 +555,7 @@ impl Live {
                 data["snapshot_id"].as_str().map(str::to_owned)
             },
             pixels,
+            bounds: serde_json::from_value(data["window_bounds"].clone()).ok(),
         });
         log.push(format!(
             "Current view {} · window {id}. {}\n{}",
@@ -574,19 +601,19 @@ pub(super) fn run(pid: u32, foreground: bool) -> Result<()> {
     let driver = Driver {
         sdk: crate::direct_driver()?,
         target,
+        foreground,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, foreground))
+    rt.block_on(session(driver))
 }
 
-async fn session(driver: Driver, foreground: bool) -> Result<()> {
+async fn session(driver: Driver) -> Result<()> {
     let (preview, viewer) = preview::channel();
     let mut live = Live {
         preview,
         driver,
-        foreground,
         camera: None,
         windows: Windows::new(),
         view: None,
@@ -603,23 +630,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_isolated_unblocked_windows_can_supply_frames() {
+    fn screen_crops_need_foreground_and_never_bypass_a_modal() {
         let shot = [ImageContent {
             mime_type: "image/png".into(),
             data_base64: "eA==".into(),
         }];
+        let data = json!({"screenshot_composited":true});
         assert_eq!(
-            window_image(1, &shot, &json!({"screenshot_composited":true}))
+            window_image(1, &shot, &data, false)
                 .unwrap_err()
                 .to_string(),
             "a window-only capture is unavailable"
         );
-        let data = json!({"dialogs":[{"modal":true, "transient_for":1}]});
-        assert_eq!(
-            window_image(1, &shot, &data).unwrap_err().to_string(),
-            "a modal dialog blocks this window"
-        );
-        assert_eq!(window_image(2, &shot, &data).unwrap()["data"], "eA==");
+        assert_eq!(window_image(1, &shot, &data, true).unwrap()["data"], "eA==");
+        for foreground in [true, false] {
+            let data = json!({"dialogs":[{"modal":true, "transient_for":1}],
+                "screenshot_composited":foreground});
+            assert_eq!(
+                window_image(1, &shot, &data, foreground)
+                    .unwrap_err()
+                    .to_string(),
+                "a modal dialog blocks this window"
+            );
+            assert_eq!(
+                window_image(2, &shot, &data, foreground).unwrap()["data"],
+                "eA=="
+            );
+        }
     }
 
     #[test]

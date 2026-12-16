@@ -18,7 +18,7 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
   * display_only previews (and plain screenshot-only reads) keep the agent's
     element tokens valid,
   * with --check-live, the experimental stdio host can publish a preview,
-    interrupt a batch on a failed check and revoke view and preview access.
+    interrupt a batch, revoke access and hover with the appropriate pointer.
 
 Also checked: an element_token alone (no pid) acts and a stale one is
 refused as `stale_element_token`. Those are required: each is `pass` or
@@ -61,8 +61,10 @@ COMBO_HARD = WINDOWS or sys.platform.startswith("linux")
 class Mcp:
     """Line-delimited JSON-RPC over the stdio of `cua-driver mcp`."""
 
-    def __init__(self, driver, socket, env, log, *, live_pid=None):
+    def __init__(self, driver, socket, env, log, *, live_pid=None, foreground=False):
         command = ["mcp", "--socket", socket] if live_pid is None else ["live", "--pid", str(live_pid)]
+        if foreground:
+            command.append("--foreground")
         self.proc = subprocess.Popen(
             [driver, *command],
             stdin=subprocess.PIPE,
@@ -543,6 +545,44 @@ def live_host_check(smoke):
             raise RuntimeError(f"expected independent count {expected}, got {after}")
         smoke.record(check, "pass", f"{view['source']}, {before} -> {after}")
     except Exception as error:  # noqa: BLE001 - report a failed row, without image data
+        smoke.record(check, "fail", f"{type(error).__name__}: {error}")
+    finally:
+        live.close()
+
+
+def live_hover_check(smoke, *, foreground):
+    """Observe the OS pointer and GTK popup through the independent daemon."""
+    check = ("live foreground hover moves the real pointer and returns a view"
+             if foreground else "live background hover leaves the OS pointer in place")
+    live = smoke.open_session(live_pid=smoke.pid, foreground=foreground)
+    try:
+        state = smoke.read(full_output=True, include_screenshot=True, max_image_dimension=1024)
+        button = next(e for e in state.structured["elements"] if e.get("label") == "Apply")
+        frame = button["screenshot_frame"]
+        # Use the window margin for the background probe. Leaving a button
+        # can animate its style as the next session takes its first image.
+        point = [frame["x"] + frame["w"] // 2, frame["y"] + frame["h"] // 2] if foreground else [1, 1]
+        before = smoke.call("get_cursor_position", {}).structured
+        view = computer(live, {"window": smoke.window_id})
+        result = computer(live, {"view": view["view"], "actions": [{"hover": point}]})
+        if result["completed"] != 1 or result["window"] != smoke.window_id or not result["view"]:
+            raise RuntimeError("missing hover receipt or window view")
+        pos = smoke.call("get_cursor_position", {}).structured
+        rect = button["frame"]
+        if not foreground:
+            if (pos["x"], pos["y"]) != (before["x"], before["y"]):
+                raise RuntimeError(f"background hover moved the OS pointer from {before} to {pos}")
+        elif not (rect["x"] <= pos["x"] < rect["x"] + rect["w"]
+                  and rect["y"] <= pos["y"] < rect["y"] + rect["h"]):
+            raise RuntimeError(f"OS pointer {pos} missed the Apply button {rect}")
+        if foreground and not WINDOWS:
+            after = smoke.read(include_screenshot=True, include_accessibility_tree=False).structured
+            if not (after.get("screenshot_composited") and
+                    any(p.get("pid") == smoke.pid for p in after.get("popups", []))):
+                raise RuntimeError("GTK tooltip did not appear over the window")
+        preview_image(live, smoke.window_id)
+        smoke.record(check, "pass", f"window point {point}, OS pointer {pos}")
+    except Exception as error:  # noqa: BLE001 - never log image data
         smoke.record(check, "fail", f"{type(error).__name__}: {error}")
     finally:
         live.close()
@@ -1037,8 +1077,8 @@ def main():
     daemon = start_daemon(driver, socket, env, daemon_log)
     fixture = None
 
-    def open_session(*, live_pid=None):
-        mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid)
+    def open_session(*, live_pid=None, foreground=False):
+        mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid, foreground=foreground)
         init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-smoke", "version": "1"}})
         if "error" in init:
             mcp.close()
@@ -1062,6 +1102,8 @@ def main():
         run_checks(smoke)
         if options.check_live:
             live_host_check(smoke)
+            live_hover_check(smoke, foreground=False)
+            live_hover_check(smoke, foreground=True)
     except Exception as error:  # noqa: BLE001 - every error becomes a failed row
         smoke.record("smoke harness", "fail", f"{type(error).__name__}: {error}")
     finally:

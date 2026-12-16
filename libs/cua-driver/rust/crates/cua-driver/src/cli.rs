@@ -613,7 +613,7 @@ pub fn parse_command() -> Command {
 
     #[cfg(any(feature = "experimental-live", test))]
     if args.first().is_some_and(|arg| arg == "live") {
-        const USAGE: &str = "Usage: cua-driver live --pid PID [--foreground]\nExperimental live MCP. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background.";
+        const USAGE: &str = "Usage: cua-driver live --pid PID [--foreground]\nExperimental live MCP. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
         if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
             println!("{USAGE}");
             process::exit(0);

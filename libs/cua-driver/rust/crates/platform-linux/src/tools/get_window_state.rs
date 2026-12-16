@@ -628,6 +628,16 @@ fn build_element_entry(
     Some(entry)
 }
 
+// Override-redirect windows include unrelated overlays, even unnamed
+// screen-sized ones. Resolve missing _NET_WM_PID via XRes before attributing
+// a popup to the app or switching to a screen capture.
+fn app_popup(popup: &crate::input::PopupWindow, pid: u32) -> bool {
+    match popup.pid {
+        Some(owner) => owner == pid,
+        None => crate::x11::window_belongs_to_pid(popup.window, pid),
+    }
+}
+
 fn window_overlays(pid: u32, xid: u64) -> WindowOverlays {
     let mut out = WindowOverlays {
         window_rect: crate::x11::window_info(xid).map(|w| (w.x, w.y, w.width, w.height)),
@@ -679,17 +689,11 @@ fn window_overlays(pid: u32, xid: u64) -> WindowOverlays {
             "owning_pid": window.pid,
         }));
     }
-    for popup in crate::input::mapped_popup_windows() {
-        if popup.window == xid || popup.pid.is_some_and(|owner| owner != pid) {
+    for mut popup in crate::input::mapped_popup_windows() {
+        if popup.window == xid || !app_popup(&popup, pid) {
             continue;
         }
-        // Desktop-wide override-redirect windows that are nobody's menu:
-        // mutter's guard window and the driver's own cursor overlay.
-        if popup.pid.is_none()
-            && (popup.title.contains("guard window") || popup.title.starts_with("Cua."))
-        {
-            continue;
-        }
+        popup.pid = Some(pid);
         covers |= over((popup.x, popup.y, popup.width, popup.height));
         out.popups.push(popup.to_json());
     }
@@ -840,7 +844,7 @@ impl Tool for GetWindowStateTool {
                     if let Some(popup) = crate::input::mapped_popup_windows()
                         .into_iter()
                         .rev()
-                        .find(|p| p.pid == Some(pid))
+                        .find(|p| app_popup(p, pid))
                     {
                         return PidRead::Window(popup.window);
                     }
@@ -986,8 +990,7 @@ impl Tool for GetWindowStateTool {
                 || crate::wayland::window_was_listed_for_pid(pid, xid)
         } else {
             crate::x11::window_belongs_to_pid(xid, pid)
-                || crate::input::popup_window_info(xid)
-                    .is_some_and(|popup| popup.pid.is_none_or(|owner| owner == pid))
+                || popup_meta.as_ref().is_some_and(|popup| popup.pid == Some(pid))
                 // A cross-process dialog/plugin window transient-for one of
                 // pid's own windows (GIMP export dialogs, LibreOffice's
                 // Document Recovery) legitimately belongs to a different pid

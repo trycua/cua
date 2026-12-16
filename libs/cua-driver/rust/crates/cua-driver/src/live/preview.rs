@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! An MCP viewer can follow the app even during an action program. This is
-//! a latest-value channel, never a queue. Reads cannot start capture, renew
+//! a latest-value channel, never a queue. Reads cannot open a stream, renew
 //! a lease, mint a view, or choose a target. Only SDK display-only images
 //! can be published here.
 
@@ -21,27 +21,41 @@ pub struct Frame {
     pub image: Arc<Value>,
 }
 
-pub type Publisher = watch::Sender<Option<Frame>>;
+#[derive(Clone, Copy, Default)]
+pub(super) struct Demand {
+    pub subscribed: bool,
+    pub polls: u64,
+    pub actor: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub struct Publisher {
+    pub latest: watch::Sender<Option<Frame>>,
+    pub demand: watch::Sender<Demand>,
+}
 
 pub struct Viewer {
     latest: watch::Receiver<Option<Frame>>,
-    subscribed: bool,
+    demand: watch::Sender<Demand>,
 }
 
 pub fn channel() -> (Publisher, Viewer) {
-    let (publisher, latest) = watch::channel(None);
+    let (frames, latest) = watch::channel(None);
+    let demand = watch::Sender::new(Demand::default());
     (
-        publisher,
-        Viewer {
-            latest,
-            subscribed: false,
+        Publisher {
+            latest: frames,
+            demand: demand.clone(),
         },
+        Viewer { latest, demand },
     )
 }
 
 impl Viewer {
     pub async fn notification(&mut self) -> Value {
-        if !self.subscribed || self.latest.changed().await.is_err() {
+        // Release the watch read lock before waiting. Actor checks also write demand.
+        let subscribed = self.demand.borrow().subscribed;
+        if !subscribed || self.latest.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
         json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":URI}})
@@ -67,10 +81,23 @@ impl Viewer {
             return Response::error(id, -32002, "Unknown live resource");
         }
         if method != "resources/read" {
-            self.subscribed = method == "resources/subscribe";
+            self.demand.send_if_modified(|d| {
+                let before = d.subscribed;
+                d.subscribed = method == "resources/subscribe";
+                d.subscribed != before
+            });
             self.latest.borrow_and_update();
             return Response::ok(id, json!({}));
         }
+        // A polling client gets the last frame immediately and requests
+        // one refresh on an existing stream. Never extend the actor lease.
+        self.demand.send_if_modified(|d| {
+            if d.subscribed {
+                return false;
+            }
+            d.polls = d.polls.wrapping_add(1);
+            true
+        });
         let latest = self.latest.borrow_and_update();
         let Some(frame) = latest.as_ref() else {
             return Response::error(id, -32002, "No active preview");
@@ -109,8 +136,9 @@ mod tests {
             rpc(&mut viewer, "resources/subscribe", URI)["result"],
             json!({})
         );
+        assert!(publisher.demand.borrow().subscribed);
         for n in 1..=100 {
-            publisher.send_replace(Some(Frame {
+            publisher.latest.send_replace(Some(Frame {
                 window: 13,
                 sequence: n,
                 repaints: n * 2,
@@ -131,10 +159,14 @@ mod tests {
         assert_eq!(image["_meta"]["repaints"], 200);
         assert!(image["_meta"].get("view").is_none());
         assert!(!viewer.latest.has_changed().unwrap());
-        publisher.send_replace(None);
+        assert_eq!(publisher.demand.borrow().polls, 0);
+        rpc(&mut viewer, "resources/unsubscribe", URI);
+        assert!(!publisher.demand.borrow().subscribed);
+        publisher.latest.send_replace(None);
         assert_eq!(
             rpc(&mut viewer, "resources/read", URI)["error"]["code"],
             -32002
         );
+        assert_eq!(publisher.demand.borrow().polls, 1);
     }
 }

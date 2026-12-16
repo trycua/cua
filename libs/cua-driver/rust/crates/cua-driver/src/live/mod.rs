@@ -14,7 +14,7 @@ mod target;
 mod transport;
 
 use anyhow::{bail, ensure, Context, Result};
-use camera::Camera;
+use camera::{Camera, FrameCheck};
 use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use journal::Journal;
 use program::{Turn, View};
@@ -49,12 +49,7 @@ fn structured(reply: &ToolResult) -> Result<Value> {
     )?)
 }
 
-fn window_image(
-    window: u64,
-    images: &[ImageContent],
-    data: &Value,
-    foreground: bool,
-) -> Result<Value> {
+fn check_surface(window: u64, data: &Value, foreground: bool) -> Result<()> {
     // A parent explicitly selected behind a modal must not yield an
     // actionable view, even when the dialog does not overlap its pixels.
     ensure!(
@@ -71,6 +66,16 @@ fn window_image(
         foreground || data["screenshot_composited"] != true,
         "a window-only capture is unavailable"
     );
+    Ok(())
+}
+
+fn window_image(
+    window: u64,
+    images: &[ImageContent],
+    data: &Value,
+    foreground: bool,
+) -> Result<Value> {
+    check_surface(window, data, foreground)?;
     let [frame] = images else {
         bail!("no unique frame")
     };
@@ -127,6 +132,14 @@ fn authorized_windows(data: &Value, pid: u32) -> Result<(Windows, Option<u64>)> 
     Ok((windows, front))
 }
 
+// Titles are presentation metadata. Only the selected window supplies
+// coordinates, but any newly visible or missing ID can indicate a dialog.
+fn stable(previous: &Windows, now: &Windows, target: u64) -> bool {
+    previous.keys().eq(now.keys())
+        && matches!((previous.get(&target), now.get(&target)),
+            (Some(a), Some(b)) if a["bounds"] == b["bounds"])
+}
+
 fn select(previous: &Windows, now: &Windows, current: Option<u64>) -> Option<u64> {
     if now.len() == 1 {
         return now.keys().next().copied();
@@ -146,6 +159,25 @@ fn dispatched(direct: bool, data: &Value) -> bool {
         matches!(data["effect"].as_str(), Some("confirmed" | "unverifiable"))
     } else {
         data["ok"] == true
+    }
+}
+
+// A plan's original pixels can only be verified before its first input.
+// A leading expectation is read-only. Later points still need a fresh
+// authorized frame (including cross-process modal checks). A long edit
+// also needs a baseline so a previous click cannot confirm the edit.
+fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
+    use program::Action;
+    let action = &actions[i];
+    if !matches!(action, Action::Expect(_))
+        && actions[..i].iter().all(|a| matches!(a, Action::Expect(_)))
+        && actions.iter().any(Action::uses_pixels)
+    {
+        Some(FrameCheck::Anchor)
+    } else if action.uses_pixels() || action.is_text_block() {
+        Some(FrameCheck::Surface)
+    } else {
+        None
     }
 }
 
@@ -290,7 +322,7 @@ impl Live {
                 // A bad program consumes the view but doesn't end observation.
                 // Never honor a window selector smuggled into an action turn.
                 Err(err) => log.fail(err.to_string()),
-                Ok(_) if now != self.windows => {
+                Ok(_) if !now.keys().eq(self.windows.keys()) => {
                     let opened = now
                         .keys()
                         .filter(|id| !self.windows.contains_key(id))
@@ -303,6 +335,9 @@ impl Live {
                     log.fail(format!(
                         "Windows changed before input ({opened} opened, {closed} closed)."
                     ));
+                }
+                Ok(_) if !stable(&self.windows, &now, view.window) => {
+                    log.fail("Target window bounds changed before input.");
                 }
                 Ok(_) if self.camera.as_ref().is_none_or(Camera::ended) => {
                     log.fail("View expired before input.");
@@ -319,7 +354,11 @@ impl Live {
             (Some(_), 0) => 1500,
             (_, n) => n,
         };
-        if !log.failed && ms != 0 && self.windows == now && next == current && current.is_some() {
+        if !log.failed
+            && ms != 0
+            && next == current
+            && current.is_some_and(|id| stable(&self.windows, &now, id))
+        {
             now = self
                 .wait(
                     turn.wait_for.unwrap_or_default(),
@@ -365,7 +404,8 @@ impl Live {
             )
             .await?;
             let after = self.windows(log).await?;
-            if after == self.windows {
+            if stable(&self.windows, &after, id) {
+                self.windows = after;
                 ensure!(!result.is_error, "observation failed: {}", result.text);
                 ensure!(
                     !self.camera.as_ref().is_some_and(Camera::ended),
@@ -409,6 +449,7 @@ impl Live {
             let Some(camera) = &mut self.camera else {
                 return self.windows(log).await;
             };
+            let window = camera.window;
             let slice = end
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(120));
@@ -420,7 +461,7 @@ impl Live {
                 }
             };
             let now = self.windows(log).await?;
-            if changed || now != self.windows || Instant::now() >= end {
+            if changed || !stable(&self.windows, &now, window) || Instant::now() >= end {
                 return Ok(now);
             }
         }
@@ -437,23 +478,25 @@ impl Live {
         for (i, (action, step)) in actions.iter().zip(steps).enumerate() {
             // A dialog must never inherit the rest of its parent's plan.
             let n = i + 1;
-            if action.uses_pixels() {
+            let check = frame_check(actions, i);
+            if let Some(check) = check {
                 let camera = self.camera.as_mut().context("preview stopped")?;
-                if let Err(reason) = camera.verify_pixels().await {
+                if let Err(reason) = camera.verify_pixels(check).await {
                     log.fail(format!("Stopped before action {n}: {reason}."));
                     break;
                 }
             }
-            let refusal =
-                if (i > 0 || action.uses_pixels()) && self.windows(log).await? != self.windows {
-                    Some("window changed")
-                } else if Instant::now() >= deadline {
-                    Some("10-second plan deadline reached")
-                } else if self.camera.as_ref().is_none_or(Camera::ended) {
-                    Some("window stream ended")
-                } else {
-                    None
-                };
+            let refusal = if (i > 0 || check.is_some())
+                && !stable(&self.windows, &self.windows(log).await?, view.window)
+            {
+                Some("window changed")
+            } else if Instant::now() >= deadline {
+                Some("10-second plan deadline reached")
+            } else if self.camera.as_ref().is_none_or(Camera::ended) {
+                Some("window stream ended")
+            } else {
+                None
+            };
             if let Some(reason) = refusal {
                 log.fail(format!("Stopped before action {n}: {reason}."));
                 break;
@@ -568,7 +611,7 @@ impl Live {
             tree
         ));
         if partial {
-            log.push("Partial accessibility context. Some controls may be omitted.");
+            log.push("Partial accessibility context. Use query to find omitted controls by text.");
         }
         if pixels.is_none() {
             log.push("Image for observation only. Coordinate input unavailable.");
@@ -628,6 +671,48 @@ async fn session(driver: Driver) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_plans_check_drift_before_input_then_only_require_safe_frames() {
+        use FrameCheck::{Anchor, Surface};
+        let turn: Turn = serde_json::from_value(json!({"actions":[
+            {"expect":"Ready"}, {"key":"tab"}, {"click":[8,9]},
+            {"type":{"point":[10,20],"value":"hello"}}, {"insert":"a\nb"}
+        ]}))
+        .unwrap();
+        let checks =
+            |a: &[program::Action]| (0..a.len()).map(|i| frame_check(a, i)).collect::<Vec<_>>();
+        assert_eq!(
+            checks(&turn.actions),
+            [
+                None,
+                Some(Anchor),
+                Some(Surface),
+                Some(Surface),
+                Some(Surface)
+            ]
+        );
+        assert_eq!(checks(&turn.actions[2..4]), [Some(Anchor), Some(Surface)]);
+        assert_eq!(checks(&turn.actions[..2]), [None, None]);
+    }
+
+    #[test]
+    fn window_stability_tracks_membership_and_only_target_bounds() {
+        let before = Windows::from([
+            (1, json!({"title":"Document","bounds":{"x":1}})),
+            (2, json!({"title":"Inbox","bounds":{"x":3}})),
+        ]);
+        let mut now = before.clone();
+        now.get_mut(&1).unwrap()["title"] = json!("Document *");
+        now.get_mut(&2).unwrap()["bounds"]["x"] = json!(8);
+        assert!(stable(&before, &now, 1));
+        assert!(!stable(&before, &now, 2));
+        now.remove(&2);
+        assert!(!stable(&before, &now, 1));
+        assert!(!stable(&now, &before, 1));
+        now.insert(3, before[&2].clone());
+        assert!(!stable(&before, &now, 1));
+    }
 
     #[test]
     fn screen_crops_need_foreground_and_never_bypass_a_modal() {

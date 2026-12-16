@@ -37,6 +37,12 @@ use uuid::Uuid;
 
 pub(crate) const DEFAULT_MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
+/// How many recently expired or evicted ids the registry remembers, so a late
+/// lookup says "expired, take a fresh capture" instead of "unknown". An id is
+/// 16 bytes, and a session that mints captures in a burst can turn over far
+/// more than `max_captures` ids between two calls of an agent.
+const EXPIRED_ID_MEMORY: usize = 1024;
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct CaptureId {
     namespace: [u8; 16],
@@ -932,9 +938,34 @@ impl CaptureRegistry {
         outcome
     }
 
+    /// Make room for one capture. The runtime is shared by every session, so
+    /// the victim is the oldest capture of the session holding the most of
+    /// them: a session that mints captures in a burst (a recorder, a polling
+    /// client, a long run of observations) evicts its own, never the single
+    /// capture a quieter session is about to parse or click. With one session
+    /// this is plain oldest-first. An evicted id is remembered, so a later
+    /// lookup reports `Expired` ("take a fresh capture") rather than the
+    /// misleading `Unknown`.
     fn evict_oldest(&self, inner: &mut RegistryInner) {
-        if let Some(id) = inner.insertion_order.front().copied() {
+        let mut per_session: HashMap<&Arc<str>, usize> = HashMap::new();
+        for capture in inner.captures.values() {
+            *per_session.entry(&capture.binding.session_id).or_default() += 1;
+        }
+        let heaviest = per_session.values().copied().max().unwrap_or(0);
+        let victim = inner
+            .insertion_order
+            .iter()
+            .copied()
+            .find(|id| {
+                inner
+                    .captures
+                    .get(id)
+                    .is_some_and(|capture| per_session[&capture.binding.session_id] == heaviest)
+            })
+            .or_else(|| inner.insertion_order.front().copied());
+        if let Some(id) = victim {
             self.remove_capture(inner, id);
+            self.remember_expired(inner, id);
         }
     }
 
@@ -958,7 +989,7 @@ impl CaptureRegistry {
         if inner.expired_ids.insert(id) {
             inner.expired_order.push_back(id);
         }
-        while inner.expired_order.len() > self.config.max_captures {
+        while inner.expired_order.len() > self.config.max_captures.max(EXPIRED_ID_MEMORY) {
             if let Some(oldest) = inner.expired_order.pop_front() {
                 inner.expired_ids.remove(&oldest);
             }
@@ -1288,6 +1319,69 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_from_one_session_never_evicts_another_sessions_capture() {
+        let service = CaptureService::new(config(4, 100_000)).unwrap();
+        let quiet = service.binding("quiet", 1).unwrap();
+        let noisy = service.binding("noisy", 1).unwrap();
+        let target = CaptureTarget::Window {
+            pid: 7,
+            window_id: 9,
+        };
+        let kept = service
+            .publish(publication(png(2, 2, 1), target.clone(), "quiet", 1))
+            .unwrap();
+        let mut noisy_ids = Vec::new();
+        for value in 0..20_u8 {
+            noisy_ids.push(
+                service
+                    .publish(publication(
+                        png(2, 2, 10 + value),
+                        target.clone(),
+                        "noisy",
+                        1,
+                    ))
+                    .unwrap(),
+            );
+        }
+        // The quiet session's only capture survives 20 captures from another
+        // session; the noisy session lost its own oldest ones instead.
+        assert!(service.read_for_perception(kept, &quiet).is_ok());
+        assert!(service
+            .read_for_perception(*noisy_ids.last().unwrap(), &noisy)
+            .is_ok());
+        assert_eq!(
+            service.read_for_perception(noisy_ids[0], &noisy).err(),
+            Some(CaptureLookupError::Expired),
+            "an evicted capture reports Expired (take a fresh capture), not Unknown"
+        );
+    }
+
+    #[test]
+    fn a_single_session_still_evicts_oldest_first() {
+        let service = CaptureService::new(config(2, 100_000)).unwrap();
+        let owner = service.binding("only", 1).unwrap();
+        let target = CaptureTarget::Window {
+            pid: 7,
+            window_id: 9,
+        };
+        let first = service
+            .publish(publication(png(2, 2, 1), target.clone(), "only", 1))
+            .unwrap();
+        let second = service
+            .publish(publication(png(2, 2, 2), target.clone(), "only", 1))
+            .unwrap();
+        let third = service
+            .publish(publication(png(2, 2, 3), target, "only", 1))
+            .unwrap();
+        assert_eq!(
+            service.read_for_perception(first, &owner).err(),
+            Some(CaptureLookupError::Expired)
+        );
+        assert!(service.read_for_perception(second, &owner).is_ok());
+        assert!(service.read_for_perception(third, &owner).is_ok());
+    }
+
+    #[test]
     fn stores_immutable_png_metadata_and_never_reuses_ids() {
         let service = CaptureService::new(config(2, 10_000)).unwrap();
         let owner = service.binding("session-a", 1).unwrap();
@@ -1588,7 +1682,7 @@ mod tests {
                 action_request(evicted, evicting_owner, target.clone(), (2, 2))
             )
             .unwrap_err(),
-            CaptureActionError::Lookup(CaptureLookupError::Unknown)
+            CaptureActionError::Lookup(CaptureLookupError::Expired)
         );
 
         let (expiring, clock) = clocked(config(2, 100_000));
@@ -1844,7 +1938,7 @@ mod tests {
             let (first, second, third) = (store(), store(), store());
             assert_eq!(
                 service.read_for_perception(first, &owner).unwrap_err(),
-                CaptureLookupError::Unknown,
+                CaptureLookupError::Expired,
                 "{name} limit evicts the oldest"
             );
             assert!(

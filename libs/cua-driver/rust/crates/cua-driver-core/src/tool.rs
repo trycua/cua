@@ -1282,6 +1282,16 @@ impl std::fmt::Display for ProtectedResourceScopeError {
 pub trait Tool: Send + Sync {
     fn def(&self) -> &ToolDef;
 
+    /// A sentence `tools/list` puts in front of this tool's description while
+    /// the tool cannot currently succeed (for example, an optional extension
+    /// is not installed). The tool stays listed and callable: a state change
+    /// takes effect on the next list without a restart, so the note only
+    /// saves an agent from spending turns on calls that cannot work. The
+    /// default is no note.
+    fn list_description_note(&self) -> Option<String> {
+        None
+    }
+
     /// Implementation-attested routing that cannot touch the primary input
     /// lane. The adapter must serialize its own lifecycle and fail closed if
     /// that independent route is unavailable; it must never fall back to
@@ -1859,12 +1869,33 @@ impl ToolRegistry {
     }
 
     pub fn tools_list(&self) -> Value {
+        self.tools_list_with_notes(false)
+    }
+
+    /// The list a connected client receives: `tools_list` plus each tool's
+    /// current-state note (see [`Tool::list_description_note`]). Inspection
+    /// and generated documentation use `tools_list`, so what they publish does
+    /// not depend on what happens to be installed on the machine that built
+    /// them.
+    pub fn tools_list_live(&self) -> Value {
+        self.tools_list_with_notes(true)
+    }
+
+    fn tools_list_with_notes(&self, live: bool) -> Value {
         let list: Vec<Value> = self
             .order
             .iter()
             .filter(|name| crate::policy::is_tool_listable(name))
             .filter_map(|name| self.tools.get(name))
-            .map(|tool| tool.def().to_list_entry())
+            .map(|tool| {
+                let mut entry = tool.def().to_list_entry();
+                if let Some(note) = tool.list_description_note().filter(|_| live) {
+                    if let Some(description) = entry["description"].as_str() {
+                        entry["description"] = Value::String(format!("{note} {description}"));
+                    }
+                }
+                entry
+            })
             .collect();
         // `capability_version` is the contract version for the
         // capability tokens claimed by each tool entry. Bumped on

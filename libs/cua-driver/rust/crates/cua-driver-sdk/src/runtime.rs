@@ -314,7 +314,7 @@ impl DriverRuntime {
     }
 
     pub(crate) fn tools_list(&self) -> Option<Value> {
-        self.is_running().then(|| self.registry.tools_list())
+        self.is_running().then(|| self.registry.tools_list_live())
     }
 
     pub(crate) fn is_known_tool(&self, name: &str) -> bool {

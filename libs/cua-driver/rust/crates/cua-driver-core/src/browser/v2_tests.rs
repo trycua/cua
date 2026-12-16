@@ -3915,11 +3915,10 @@ async fn semantic_snapshot_uses_bounded_dom_fallback_only_for_known_size_failure
     let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
     assert_eq!(snap["status"], "ok", "{snap}");
     assert_eq!(snap["snapshot"]["complete"], false, "{snap}");
-    assert_at_most_two_document_requests(&f);
     assert_eq!(
-        document_depths(&f).len(),
-        2,
-        "a size failure takes one bounded fallback"
+        document_depths(&f),
+        vec![-1, 256, 128, 64, 32, 16, 8],
+        "size refusals step down until a read fits"
     );
 }
 
@@ -3946,7 +3945,8 @@ fn document_depths(f: &Fixture) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-/// Each document read makes the full-depth request first and at most one more.
+/// Each document read makes the full-depth request first and, when a read
+/// times out, at most one more.
 fn assert_at_most_two_document_requests(f: &Fixture) {
     let sessions = document_depths_by_session(f);
     assert!(!sessions.is_empty());
@@ -3989,6 +3989,7 @@ async fn semantic_snapshot_stops_when_the_fallback_after_a_size_error_times_out(
     let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
     assert_eq!(snap["status"], "refused", "{snap}");
     assert_at_most_two_document_requests(&f);
+    assert_eq!(document_depths(&f), vec![-1, 256]);
 }
 
 #[tokio::test]

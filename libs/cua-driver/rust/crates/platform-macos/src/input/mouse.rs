@@ -21,6 +21,7 @@ use core_graphics::{
 use cua_driver_core::security_prompt::PromptInput;
 use foreign_types::ForeignType;
 
+/// Bounds on the wait between a desktop click's warp and its press.
 const WARP_SETTLE_CAP: std::time::Duration = std::time::Duration::from_millis(40);
 const WARP_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 const WARP_STABLE: std::time::Duration = std::time::Duration::from_millis(15);
@@ -239,8 +240,11 @@ fn click_at_xy_desktop_inner(
     // Re-couple cursor + mouse-delta so the synthesized click hit-tests at the
     // warped point, not the pre-warp one.
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+    // Hold the press until the cursor reads at the target on two reads
+    // WARP_STABLE apart. The floor keeps the primer move apart from the warp,
+    // as in move_cursor_desktop; a warp that never reads back waits the cap.
     let started = std::time::Instant::now();
-    cua_driver_core::input_pacing::wait_until_stable(
+    let _ = cua_driver_core::input_pacing::wait_until_stable(
         WARP_SETTLE_CAP,
         WARP_POLL,
         WARP_STABLE,

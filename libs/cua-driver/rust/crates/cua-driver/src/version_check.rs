@@ -918,6 +918,7 @@ mod tests {
         for owner in [
             crate::updater::UpdateOwner::Pacman,
             crate::updater::UpdateOwner::HostApp("Cua Spaces".to_owned()),
+            crate::updater::UpdateOwner::PythonPackage,
         ] {
             run_check_and_announce_with_owner(
                 "0.24.0",

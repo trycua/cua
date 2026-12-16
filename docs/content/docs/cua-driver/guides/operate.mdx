@@ -243,6 +243,11 @@ The Cua Driver inside Cua Spaces for Mac updates with the app. Its update and
 channel commands refuse and point to **Cua Spaces > Check for Updates…**, so a
 second standalone driver is never installed beside it.
 
+The Cua Driver inside the `cua-driver` Python package updates with pip:
+`python -m pip install --upgrade cua-driver`. Its update and channel commands
+refuse and print that command. If you also use the standalone installer, the copy
+that comes first on your `PATH` is the one that runs.
+
 ### Before updating to 0.35
 
 0.35 changes three things that scripts and wrappers may depend on. The typed

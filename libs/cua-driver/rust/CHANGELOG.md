@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.76.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.5...cua-driver-rs-v0.76.6) (2026-12-16)
+
+
+### Performance Improvements
+
+* **cua-driver:** remember each process's list_apps identity for manifest checks ([#9689](https://github.com/trycua/cua/issues/9689)) ([eb26c5c](https://github.com/trycua/cua/commit/eb26c5c8cb7ccb180d0fca2753669b62c95777a0))
+
 ## [0.76.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.4...cua-driver-rs-v0.76.5) (2026-12-16)
 
 

@@ -196,7 +196,7 @@ export function demoReadiness(profile: string | null | undefined, mode: DemoSetu
 
 const MB = 1_048_576;
 
-function consentFor(e: CatalogEntry, move: TeleportMove, files: string[], groups: SensitiveGroup[]): ConsentItem[] {
+function consentFor(e: CatalogEntry, move: TeleportMove, files: string[], groups: SensitiveGroup[], profile?: string | null): ConsentItem[] {
   const items: ConsentItem[] = [];
   if (e.installSource === "manifest" && e.installId) {
     items.push({ kind: "install", key: e.installId, label: `${e.name} ${e.installVersion ?? ""}`.trim(), detail: "pinned, sha256 verified", bytes: 0, sensitive: false });
@@ -208,14 +208,15 @@ function consentFor(e: CatalogEntry, move: TeleportMove, files: string[], groups
     items.push({ kind: "secret", key: "Cookies", label: "Sign-in cookies", detail: "12 cookies", bytes: 15 * MB, sensitive: true });
     return items;
   }
-  const profile = e.providerId === "firefox" ? ".mozilla/firefox/default" : ".config/google-chrome/Default";
+  const chromeProfile = profile && profile !== "Default" ? profile : "Default";
+  const path = e.providerId === "firefox" ? ".mozilla/firefox/default" : `.config/google-chrome/${chromeProfile}`;
   items.push({ kind: "state", key: "tabs.json", label: "Open tabs", detail: "18 tabs", bytes: 24_576, sensitive: false });
-  items.push({ kind: "state", key: `${profile}/Preferences`, label: "Preferences", detail: "", bytes: 8192, sensitive: false });
+  items.push({ kind: "state", key: `${path}/Preferences`, label: "Preferences", detail: "", bytes: 8192, sensitive: false });
   if (groups.includes("sign_ins")) {
-    items.push({ kind: "secret", key: `${profile}/Cookies`, label: "Cookies", detail: "60 cookies", bytes: 486_400, sensitive: true });
+    items.push({ kind: "secret", key: `${path}/Cookies`, label: "Cookies", detail: "60 cookies", bytes: 486_400, sensitive: true });
   }
   if (groups.includes("history")) {
-    items.push({ kind: "secret", key: `${profile}/History`, label: "Browsing history", detail: "4,920 pages, 42 bookmarks", bytes: 262_144, sensitive: true });
+    items.push({ kind: "secret", key: `${path}/History`, label: "Browsing history", detail: "4,920 pages, 42 bookmarks", bytes: 262_144, sensitive: true });
   }
   return items;
 }
@@ -247,10 +248,10 @@ export function demoTeleportHandlers({ wait, emit, now, stepMs }: DemoTeleportDe
     "teleport.remoteWindows": async () => DEMO_REMOTE_WINDOWS.map((w) => ({ ...w })),
     "teleport.icon": async () => null,
     "teleport.thumbnail": async () => null,
-    "teleport.plan": async ({ spaceId, entry: e, move, files, sensitiveGroups }) => {
+    "teleport.plan": async ({ spaceId, entry: e, move, files, sensitiveGroups, profile }) => {
       await wait(stepMs);
       const app = find(e.id);
-      const consent = consentFor(app, move, files, sensitiveGroups);
+      const consent = consentFor(app, move, files, sensitiveGroups, profile);
       const plan: TeleportPlan = {
         app,
         spaceId,

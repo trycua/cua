@@ -67,6 +67,11 @@ pub struct PlanOptions {
     /// Launch the app when done (default true).
     #[serde(default = "yes")]
     pub launch: bool,
+    /// Browser profile to read (a name such as `Profile 1`, or a path); `None`
+    /// reads `Default`. Providers without profiles ignore it. The manifest the
+    /// plan is built from and the consent's profile must name the same one.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 fn default_scope() -> TransferScope {
@@ -74,6 +79,11 @@ fn default_scope() -> TransferScope {
 }
 fn yes() -> bool {
     true
+}
+
+/// A browser profile selector without surrounding spaces; blank is absent.
+fn trimmed_profile(profile: Option<&str>) -> Option<&str> {
+    profile.map(str::trim).filter(|p| !p.is_empty())
 }
 
 impl PlanOptions {
@@ -86,6 +96,7 @@ impl PlanOptions {
             sensitive_groups: vec![],
             scope: TransferScope::FullProfile,
             launch: true,
+            profile: None,
         }
     }
 }
@@ -438,11 +449,18 @@ impl TeleportPlan {
             .password_domains
             .clone()
             .filter(|_| consent.include_passwords);
-        self.profile = consent
-            .profile
-            .clone()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
+        // The profile is part of what the plan lists: the consent cannot
+        // silently read a different one (its paths would not match).
+        let plan_profile = trimmed_profile(self.profile.as_deref()).map(str::to_string);
+        if let Some(consent_profile) = trimmed_profile(consent.profile.as_deref()) {
+            let plan_profile = plan_profile.as_deref().unwrap_or("Default");
+            if consent_profile != plan_profile {
+                return Err(UxError::NotApproved(format!(
+                    "this plan reads the {plan_profile} profile, not {consent_profile:?}; plan the teleport again for the profile you chose"
+                )));
+            }
+        }
+        self.profile = plan_profile;
         self.save_to_keyvault = self.sensitive && consent.save_to_keyvault;
         Ok(ApprovedPlan(self))
     }
@@ -696,7 +714,7 @@ pub fn build(
         from_vault: None,
         include_passwords: false,
         password_domains: None,
-        profile: None,
+        profile: trimmed_profile(options.profile.as_deref()).map(str::to_string),
     })
 }
 
@@ -1208,9 +1226,14 @@ mod tests {
                 "a chosen domain keeps the store"
             );
         }
-        // The chosen browser profile rides along, trimmed; blank or absent is
-        // `Default` (None), never invented.
-        let named = p
+        // The profile is chosen before planning: the plan carries it (trimmed)
+        // and its items come from that profile's manifest. Consent confirms
+        // it, and a run cannot switch to another profile.
+        let mut named_options = o.clone();
+        named_options.profile = Some(" Profile 1 ".into());
+        let named_plan = plan(&named_options).unwrap();
+        assert_eq!(named_plan.profile.as_deref(), Some("Profile 1"));
+        let named = named_plan
             .clone()
             .approve(Consent {
                 profile: Some(" Profile 1 ".into()),
@@ -1218,7 +1241,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(named.plan().profile.as_deref(), Some("Profile 1"));
-        for blank in [None, Some("  ".to_string())] {
+        assert_eq!(
+            named_plan
+                .clone()
+                .approve(ok.clone())
+                .unwrap()
+                .plan()
+                .profile
+                .as_deref(),
+            Some("Profile 1"),
+            "an absent consent profile keeps the one the plan was built for"
+        );
+        let switched = named_plan.clone().approve(Consent {
+            profile: Some("Profile 2".into()),
+            ..ok.clone()
+        });
+        assert!(
+            matches!(&switched, Err(UxError::NotApproved(m)) if m.contains("Profile 1") && m.contains("Profile 2")),
+            "{switched:?}"
+        );
+        // A plan built for Default cannot be approved as another profile.
+        let switched = p.clone().approve(Consent {
+            profile: Some("Profile 1".into()),
+            ..ok.clone()
+        });
+        assert!(
+            matches!(&switched, Err(UxError::NotApproved(m)) if m.contains("Default")),
+            "{switched:?}"
+        );
+        for blank in [None, Some("  ".to_string()), Some("Default".to_string())] {
             let a = p
                 .clone()
                 .approve(Consent {

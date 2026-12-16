@@ -172,9 +172,10 @@ impl SpaceAppTeleport for Space {
                     provider.clone()
                 };
                 let scope = options.scope;
+                let profile = options.profile.clone();
                 Some(
                     tokio::task::spawn_blocking(move || {
-                        sessions.transfer_manifest(&provider, scope)
+                        sessions.transfer_manifest(&provider, scope, profile.as_deref())
                     })
                     .await
                     .map_err(|e| Error::Transfer(e.to_string()))??,
@@ -314,9 +315,12 @@ impl SpaceAppTeleport for Space {
                 } else {
                     provider_id.clone()
                 };
-                let manifest = tokio::task::spawn_blocking(move || s2.manifest(&pid, scope))
-                    .await
-                    .map_err(|e| Error::Transfer(e.to_string()))??;
+                let profile = plan.profile.clone();
+                let manifest = tokio::task::spawn_blocking(move || {
+                    s2.manifest_for_profile(&pid, scope, profile.as_deref())
+                })
+                .await
+                .map_err(|e| Error::Transfer(e.to_string()))??;
                 // The plan's consent already listed and acknowledged these
                 // exact items.
                 let approval = manifest.approving(&self.id().to_string(), items, plan.sensitive)?;
@@ -619,16 +623,18 @@ fn stage_text(stage: &TeleportStage, app: &str, cookies: bool, macos: bool) -> S
 
 impl AppSessions {
     /// The provider's raw manifest (for [`cua_teleport::ux::plan::build`]).
+    /// `profile` names the browser profile whose items the plan will list.
     pub fn transfer_manifest(
         &self,
         app: &str,
         scope: cua_teleport::TransferScope,
+        profile: Option<&str>,
     ) -> Result<cua_teleport::TransferManifest> {
         let s = match scope {
             cua_teleport::TransferScope::TabsOnly => TeleportScope::Tabs,
             cua_teleport::TransferScope::FullProfile => TeleportScope::Full,
         };
-        let m = self.manifest(app, s)?;
+        let m = self.manifest_for_profile(app, s, profile)?;
         Ok(cua_teleport::TransferManifest {
             provider_id: m.app.clone(),
             app_display_name: m.display_name.clone(),

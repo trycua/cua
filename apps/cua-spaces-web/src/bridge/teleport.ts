@@ -142,6 +142,12 @@ export const setupBlocked = (r: KvReadiness): boolean => !r.keyvault_initialized
 export const setupProfile = (r: KvReadiness, chosen: string | null): string | null =>
   chosen ?? r.profiles.find((p) => p.last_used)?.dir ?? r.default_profile ?? r.profiles[0]?.dir ?? null;
 
+/** A browser profile as a plan names it: `Default` and absent are the same. */
+const namedProfile = (p: string | null | undefined): string | null => {
+  const v = p?.trim();
+  return v && v !== "Default" ? v : null;
+};
+
 /** The privacy panes the sheet opens (System Settings, Privacy and Security). */
 export const FULL_DISK_ACCESS_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 export const AUTOMATION_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation";
@@ -170,6 +176,8 @@ interface Session {
   setup: TeleportSetup | null;
   /** The browser profile chosen in the setup sheet; null reads the default. */
   profile: string | null;
+  /** The profile the current plan was built from; null is `Default`. */
+  plannedProfile: string | null;
 }
 
 /** An image the grid shows (an icon or a live preview), by what it asks for. */
@@ -311,6 +319,7 @@ export class TeleportStore {
       runId: null,
       setup: null,
       profile: null,
+      plannedProfile: null,
     };
     this.publish();
     const opened = ++this.generation;
@@ -411,15 +420,52 @@ export class TeleportStore {
     if (!s || !this.view?.frame.canPlan || !s.state.entry || !s.state.move) return;
     const { entry, move, files } = s.state;
     const sensitiveGroups = this.view.frame.planSensitive;
+    const profile = s.profile;
     this.send({ type: "plan" });
     const opened = this.generation;
     try {
-      const plan = await this.adapter.call("teleport.plan", { spaceId: s.spaceId, entry, move, files, sensitiveGroups });
+      const plan = await this.adapter.call("teleport.plan", { spaceId: s.spaceId, entry, move, files, sensitiveGroups, profile });
       if (this.generation !== opened) return;
+      this.patch({ plannedProfile: profile });
       this.send({ type: "planned", plan });
       await this.loadChoices();
     } catch (e) {
       if (this.generation === opened) this.send({ type: "failed", message: words(e) });
+    }
+  }
+
+  /** Rebuilds the plan when the setup sheet chose another browser profile:
+   * the review lists the chosen profile's items, and the run reads the same
+   * ones. Returns false when the picker moved on or planning failed. */
+  private async replanForProfile(live: () => boolean): Promise<boolean> {
+    const s = this.session;
+    if (!s || !s.state.entry || !s.state.move) return false;
+    if (namedProfile(s.profile) === namedProfile(s.plannedProfile)) return true;
+    // The first plan already reached the review: step back to the options so
+    // the core accepts the new plan and replaces the review with it.
+    if (s.state.step === "consent") this.send({ type: "back" });
+    const current = this.session;
+    if (!current || !live() || current.state.step !== "options") return false;
+    const { entry, move, files } = current.state;
+    if (!entry || !move) return false;
+    const sensitiveGroups = this.view?.frame.planSensitive ?? [];
+    this.send({ type: "plan" });
+    try {
+      const plan = await this.adapter.call("teleport.plan", {
+        spaceId: current.spaceId,
+        entry,
+        move,
+        files,
+        sensitiveGroups,
+        profile: current.profile,
+      });
+      if (!live()) return false;
+      this.patch({ plannedProfile: current.profile });
+      this.send({ type: "planned", plan });
+      return true;
+    } catch (e) {
+      if (live()) this.send({ type: "failed", message: words(e) });
+      return false;
     }
   }
 
@@ -446,6 +492,7 @@ export class TeleportStore {
         return;
       }
       this.patch({ setup: null });
+      if (!(await this.replanForProfile(live))) return;
     }
     await this.loadSites(provider, live);
   }
@@ -517,8 +564,10 @@ export class TeleportStore {
     const provider = s?.state.entry?.providerId;
     if (!s?.setup || !provider || s.setup.blocked) return;
     const opened = this.generation;
+    const live = () => this.generation === opened;
     this.patch({ setup: null });
-    await this.loadSites(provider, () => this.generation === opened);
+    if (!(await this.replanForProfile(live))) return;
+    await this.loadSites(provider, live);
   }
 
   /** Without Full Disk Access, send open tabs only: back to the options with
@@ -700,6 +749,7 @@ export class TeleportStore {
       runId: null,
       setup: null,
       profile: null,
+      plannedProfile: null,
     };
     this.publish();
   }

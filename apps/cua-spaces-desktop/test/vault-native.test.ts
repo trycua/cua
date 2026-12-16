@@ -659,9 +659,14 @@ describe.skipIf(!built)("Teleport and the Keyvault on the app core", () => {
           sensitiveGroups: ["signIns", "history"],
           scope: undefined,
           launch: true,
+          profile: undefined,
         });
         expect(cache.plan(aurora)?.json).toBe(plan.json);
         expect(cache.planCount).toBe(1);
+        // The browser profile chosen in the setup sheet reaches the plan too,
+        // not only the run's consent.
+        await call("teleport.plan", { spaceId: aurora, entry: { id: "slack" }, move: "app_with_state", files: [], sensitiveGroups: [], profile: "Profile 2" });
+        expect(sdk.planCalls.at(-1)!.options).toMatchObject({ profile: "Profile 2" });
       });
 
       it("maps the move words, and the app alone for anything else", async () => {

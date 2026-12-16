@@ -1,0 +1,220 @@
+{
+  "schema_version": "0.1.0",
+  "id": "cua.shared.cdb-s05.mail-to-sheet-restock",
+  "version": "1.0.0",
+  "title": "CDB-S05: Mail-to-sheet restock entry",
+  "authors": [
+    {
+      "name": "Cua AI"
+    }
+  ],
+  "provenance": {
+    "origin": "original",
+    "sources_consulted": [
+      {
+        "title": "trycua/cua#7531: raw-linux bench: add a multi-app task that isn't at the floor for main",
+        "purpose": "Scope: a short multi-app task pairing a full-coverage app with a partial-coverage one"
+      },
+      {
+        "title": "Cua Driver Bench task pack (CDB-S02 layout)",
+        "purpose": "Manifest, reset, descriptor and evaluator shape"
+      }
+    ],
+    "third_party_material": false,
+    "notes": "Written by Cua for this repository. The scenario, wording, application identity, fixture data, identifiers, code, evaluator, oracle, UI copy and tests are original; see PROVENANCE.md."
+  },
+  "instructions": "Open \"Restock counts, week 47\" in Kestrel Mail and enter each listed item's quantity in the Qty column of the Restock sheet of orders/restock.ods in LibreOffice Calc, leaving unlisted items blank, then save the ODS file. Change nothing else. See brief.md.",
+  "variants": [
+    {
+      "id": "fixture.ashgrove",
+      "fixture_artifacts": [
+        {
+          "path": "brief.md",
+          "sha256": "5fc90e6bf87bada903a49c1460a7f3b268026ef45b3717fbadb298de9a7db6e5"
+        },
+        {
+          "path": "reset/setup.py",
+          "sha256": "a85bc09535c6698d742a7c1a97e3507f95af3555a18ef146729c9999ddae6aaf"
+        },
+        {
+          "path": "reset/verify.py",
+          "sha256": "ce0ea15acb6fb0808babcb46ffcb8baa8a070b112bdab49f1c9cfe31ca8a58ec"
+        },
+        {
+          "path": "fixture/mail/messages.json",
+          "sha256": "b5b9588d1195a724e7a3279fee483ab44866668c3a13e7420d2f7d8488501aa1"
+        },
+        {
+          "path": "fixture/orders/restock.ods",
+          "sha256": "73b37ed2095d6f574bc32f1c95693c8fccfd82b6cdd1b9db4dc313dd64ff89fe"
+        },
+        {
+          "path": "apps/kestrel-mail/main.js",
+          "sha256": "6c1339620d9f5966fa351d5c312eeeebfba3b5112ec38c673d48ab16d039bc12"
+        },
+        {
+          "path": "apps/kestrel-mail/preload.js",
+          "sha256": "d564c436fafd03f0b6d34549e17bbe2759ce31423132d5599a1085cf582d1aa1"
+        },
+        {
+          "path": "apps/kestrel-mail/store.js",
+          "sha256": "b5d215873d763980fe1d9c0f36dcdefc160d5578278c5e0513093715d8808e93"
+        },
+        {
+          "path": "apps/kestrel-mail/package.json",
+          "sha256": "c3a77d42a07951a7781f53e7c747e8617fd36601ed48896ad673f4aa4485e3f6"
+        },
+        {
+          "path": "apps/kestrel-mail/package-lock.json",
+          "sha256": "888104f8ed46374b0151a3da8a6a35dbeeda224f35fc4f1c8bae711d9354e155"
+        },
+        {
+          "path": "apps/kestrel-mail/renderer/index.html",
+          "sha256": "333a44a30e60bcaf505faead4f9326b3619baf27855f7d6c16e92a6b33c75f9f"
+        },
+        {
+          "path": "apps/kestrel-mail/renderer/app.js",
+          "sha256": "8a17faef0ed592563686a6170d59722ad13c0708f5dcddd75acea37c25814dc8"
+        },
+        {
+          "path": "apps/kestrel-mail/renderer/styles.css",
+          "sha256": "bb0787366e1166c03f86a2269f7fd6519b781801884d1d0e477ebd506646e33c"
+        },
+        {
+          "path": "apps/kestrel-mail/tests/store.test.js",
+          "sha256": "291b0bf1d427dfbc065c4f0c58bcb49d7b30b812f0d1219467935f6a95b46819"
+        },
+        {
+          "path": "platform/README.md",
+          "sha256": "96d4f1a55e927e8271864bfae9bb6501b6e87dcc8288c5d4fcb0b59ba142404f"
+        },
+        {
+          "path": "platform/launch.macos.json",
+          "sha256": "f77d7f227f3dffc089fe1b5de4d43cde102c734a9bc01e18d5caf7bfc225c263"
+        },
+        {
+          "path": "platform/launch.windows.json",
+          "sha256": "2b37fd71bcf131efa14e568378cf0936b03350d1f6471975e5f368cbd35eaff0"
+        },
+        {
+          "path": "platform/launch.linux.json",
+          "sha256": "c619198ebfdeed528972971cf6b5395a35e5d0aa552f08daa95ec5c4ea4e5713"
+        }
+      ],
+      "parameters": {
+        "week": "2026-W47",
+        "source_message": "KM-4702",
+        "workspace_layout": {
+          "mail": "mail",
+          "orders": "orders"
+        }
+      }
+    }
+  ],
+  "required_capabilities": [
+    "observe.screen",
+    "observe.accessibility",
+    "observe.window-metadata",
+    "act.pointer",
+    "act.keyboard",
+    "target.window"
+  ],
+  "observation_surfaces": [
+    "screen",
+    "accessibility",
+    "window-system",
+    "process",
+    "filesystem"
+  ],
+  "network_policy": {
+    "setup": {
+      "mode": "deny"
+    },
+    "agent": {
+      "mode": "deny"
+    },
+    "evaluation": {
+      "mode": "deny"
+    },
+    "cleanup": {
+      "mode": "deny"
+    }
+  },
+  "limits": {
+    "agent_seconds": 600,
+    "evaluator_seconds": 60
+  },
+  "side_effects": {
+    "allowed": [
+      {
+        "scope": "workspace.orders.qty",
+        "description": "Edit the Qty cells of the Restock sheet."
+      },
+      {
+        "scope": "workspace.processes",
+        "description": "Operate Kestrel Mail and LibreOffice Calc."
+      }
+    ],
+    "forbidden": [
+      {
+        "scope": "workspace.mail",
+        "description": "Change mail messages or metadata."
+      },
+      {
+        "scope": "workspace.orders.structure",
+        "description": "Change item ids, descriptions, the header, sheets or rows."
+      },
+      {
+        "scope": "network.external",
+        "description": "Reach any non-loopback host."
+      }
+    ]
+  },
+  "evaluator": {
+    "entrypoint": "evaluator/evaluate.py",
+    "inputs": [
+      {
+        "path": "evaluator/evaluate.py",
+        "sha256": "6c0098ce40371a137a5dfec9e2fd7533f5104d1e505b8cb1099f0c1b2fc7df48"
+      },
+      {
+        "path": "evaluator/ods.py",
+        "sha256": "bcab6a940cc8178477490ed7f5d6fb23184df7efe9378f22fff66a311da91ea9"
+      },
+      {
+        "path": "evaluator/oracle.json",
+        "sha256": "d169c3db592930900d89649d82212da24347ef2bbda2f257f59602598b547f23"
+      }
+    ],
+    "staging": "agent-inaccessible",
+    "oracle": {
+      "required": true,
+      "staging": "before-setup"
+    }
+  },
+  "reset": {
+    "entrypoint": "reset/setup.py",
+    "verification": {
+      "entrypoint": "reset/verify.py",
+      "timeout_seconds": 30
+    },
+    "failure_fixtures": [
+      {
+        "id": "reset.stale-quantity",
+        "artifact": {
+          "path": "reset/failure-fixtures/stale-quantity.json",
+          "sha256": "08da3f7eac2ca0d2ed36f83459d787044fcd835459cf60ed81266209f6419f94"
+        },
+        "expected_failure": "reset verification detects a changed mail store"
+      },
+      {
+        "id": "reset.stale-workspace-facts",
+        "artifact": {
+          "path": "reset/failure-fixtures/stale-workspace-facts.json",
+          "sha256": "5618916498afd1e900ef37ff131003bd96380b2320d1fe6a4937a18efab23e49"
+        },
+        "expected_failure": "reset verification detects stale workspace facts"
+      }
+    ]
+  }
+}

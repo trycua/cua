@@ -27,7 +27,7 @@ import summarize_sentinel  # noqa: E402
 import windows_session as WS  # noqa: E402
 
 BENCHLAB_TASKS = ("MB-09", "MB-10", "MB-11", "IR-01", "IR-02", "IR-03", "IR-04")
-CDB_TASKS = ("CDB-G02", "CDB-G03", "CDB-G04")
+CDB_TASKS = ("CDB-G02", "CDB-G03", "CDB-G04", "CDB-G05")
 
 
 def _emitted(path: Path) -> set[str]:

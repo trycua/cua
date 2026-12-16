@@ -1,0 +1,10 @@
+{
+  "id": "stale-workspace-facts",
+  "description": "The workspace facts name another week before reset verification.",
+  "write": {
+    "path": "cdb-s05.workspace.json",
+    "replace": "2026-W47",
+    "with": "2026-W46"
+  },
+  "expected_failure": "facts_valid"
+}

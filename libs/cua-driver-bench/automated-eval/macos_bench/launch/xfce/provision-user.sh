@@ -20,8 +20,8 @@ fi
 mkdir -p agent-desktop && (cd agent-desktop && [ -d node_modules/agent-desktop ] || npm install --no-audit --no-fund --silent agent-desktop@1.2.0)
 sha256sum cua-driver-rs-0.38.0-linux-x86_64/cua-driver agent-desktop/node_modules/agent-desktop/bin/agent-desktop-linux-x64
 
-# Electron apps of CDB-G02..G04 (`npx electron .` in each app directory).
-for a in cdb-s02/apps/lighthouse-desk cdb-s03/apps/ledger-lantern-mail cdb-s04/apps/rillwatch-cases cdb-s04/apps/margin-lantern-manual; do
+# Electron apps of CDB-G02..G05 (`npx electron .` in each app directory).
+for a in cdb-s02/apps/lighthouse-desk cdb-s03/apps/ledger-lantern-mail cdb-s04/apps/rillwatch-cases cdb-s04/apps/margin-lantern-manual cdb-s05/apps/kestrel-mail; do
   (cd "$PACK/tasks/shared/$a" && npm ci --no-audit --no-fund --silent && npx electron --version >/dev/null)
   if [ "${BENCH_NO_SANDBOX_SHIMS:-1}" = 1 ]; then
     d=$PACK/tasks/shared/$a/node_modules/electron/dist

@@ -8,7 +8,7 @@
 # One trial on a Windows desktop, run in the interactive session of the user who owns it:
 #   1. derive the seed (fairness rule), render the brief (+ the background paragraph), write DIR/brief.md;
 #   2. start the task's apps: BenchLab (windows/benchlab.py) for the BenchLab tasks, or for a pack task
-#      (CDB-G02 to CDB-G04) reset its workspace and start the apps of its platform/launch.windows.json
+#      (CDB-G02 to CDB-G05) reset its workspace and start the apps of its platform/launch.windows.json
 #      (windows/cdb.py); then the sentinel (windows/sentinel.py): in the background condition the
 #      "User activity" window partly covers the task's windows, is brought to the front and types;
 #   3. arm the sentinel, run COMMAND (the agent; `{brief}`, `{out}`, `{seed}`, `{mode}`, `{workspace}` in its
@@ -40,7 +40,7 @@ import cdb_fairness  # noqa: E402
 import summarize_sentinel  # noqa: E402
 
 LAB_TASKS = ("MB-09", "MB-10", "MB-11", "IR-01", "IR-02", "IR-03", "IR-04")
-CDB_TASKS = ("CDB-G02", "CDB-G03", "CDB-G04")
+CDB_TASKS = ("CDB-G02", "CDB-G03", "CDB-G04", "CDB-G05")
 TASKS = CDB_TASKS + LAB_TASKS
 LAB_FRAME = (40, 40, 760, 540)
 WITNESS_FRAME = (1000, 640, 600, 320)

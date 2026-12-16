@@ -10,8 +10,12 @@ them from here (`CDB_TASKPACK`, see
 | [`tasks/shared/cdb-s02`](tasks/shared/cdb-s02) | CDB-G02 | Copperfield Mail, Signal Quay Chat and Daymark Calendar (Electron), LibreOffice Calc |
 | [`tasks/shared/cdb-s03`](tasks/shared/cdb-s03) | CDB-G03 | Ledger Lantern Mail (Electron), LibreOffice Calc, GnuCash |
 | [`tasks/shared/cdb-s04`](tasks/shared/cdb-s04) | CDB-G04 | Rillwatch Cases and Margin Lantern Manual (Electron), the Morrowglass Archive site in Chrome, a log file |
+| [`tasks/shared/cdb-s05`](tasks/shared/cdb-s05) | CDB-G05 (separate) | Kestrel Mail (Electron), LibreOffice Calc |
 | [`tasks/shared/web-01`](tasks/shared/web-01) | WEB-01 (separate) | Fern signup in Chrome |
 | [`tasks/shared/web-02`](tasks/shared/web-02) | WEB-02 (separate) | Pebble checkout in Chrome |
+
+CDB-G05 is a short mail-to-sheet task written in this repository for #7531, not a member of
+`bench_v2.V2_TASKS`. Select it with `--tasks CDB-G05`; `run_bench.EXTRA_MULTI_APP_TASKS` lists it.
 
 WEB-01 and WEB-02 are Amendment 24.3 originals, not members of `bench_v2.V2_TASKS`.
 Select them explicitly with `--tasks WEB-01 WEB-02`; `run_bench.WEB_TASKS` lists them.
@@ -35,7 +39,7 @@ Each task directory holds:
 
 ## Source and changes
 
-The three `cdb-s0*` tasks were written by Cua in its private benchmark repository and are
+The `cdb-s02` to `cdb-s04` tasks were written by Cua in its private benchmark repository and are
 copied from revision `16a1937a79ff2ee2e48f5b5d9bb5e6f944119b5a`, the revision
 every registered Bench v2 run used. The copy differs from that revision only in
 licence and provenance metadata:

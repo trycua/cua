@@ -1,0 +1,10 @@
+{
+  "id": "stale-quantity",
+  "description": "A prior trial's week 47 count was left in the mail store before reset verification.",
+  "write": {
+    "path": "mail/messages.json",
+    "replace": "ASH-104 Cane sugar, 20 kg: 20",
+    "with": "ASH-104 Cane sugar, 20 kg: 2"
+  },
+  "expected_failure": "changed"
+}

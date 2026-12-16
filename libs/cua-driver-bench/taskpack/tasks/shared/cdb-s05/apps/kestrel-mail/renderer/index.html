@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'">
+  <title>Kestrel Mail</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>Kestrel Mail</h1>
+  </header>
+  <main>
+    <section class="panel" aria-labelledby="inbox-heading">
+      <h2 id="inbox-heading">Inbox</h2>
+      <ul id="inbox" class="items" aria-label="Inbox messages"></ul>
+    </section>
+    <section class="panel" aria-labelledby="message-heading">
+      <h2 id="message-heading">Message</h2>
+      <article id="message" aria-live="polite">
+        <p class="meta">Choose a message to read it.</p>
+      </article>
+    </section>
+  </main>
+  <p id="status" role="status" aria-live="polite">Loading inbox…</p>
+  <script src="app.js"></script>
+</body>
+</html>

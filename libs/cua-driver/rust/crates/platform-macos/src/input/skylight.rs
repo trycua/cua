@@ -1686,8 +1686,12 @@ fn sibling_holds_focus(
 /// been processed, after the same settle the activation path waits.
 fn deliver_then_repin_overlay(action: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
     let result = action();
-    std::thread::sleep(std::time::Duration::from_millis(40));
-    crate::cursor::overlay::request_repin();
+    let _ = std::thread::Builder::new()
+        .name("cua-overlay-repin".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            crate::cursor::overlay::request_repin();
+        });
     result
 }
 
@@ -2147,11 +2151,17 @@ mod repin_tests {
         let mut delivered = false;
         let result = deliver_then_repin_overlay(|| {
             delivered = true;
-            // Not requested before the event has been delivered.
             assert!(!crate::cursor::overlay::take_repin_request());
             Ok(())
         });
         assert!(result.is_ok() && delivered);
-        assert!(crate::cursor::overlay::take_repin_request());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !crate::cursor::overlay::take_repin_request() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no repin after the event"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

@@ -248,6 +248,15 @@
     "expected_text_marker": "HARNESS_TEXT_MARKER_v1"
    },
    {
+    "id": "selectable_text",
+    "kind": "text_drag_select",
+    "description": "TextBlock with IsTextSelectionEnabled. Tests the drag tool: a foreground drag across it must reach the XAML pointer stack with intermediate moves, and the fixture state publishes the resulting SelectedText.",
+    "controls": {
+     "text_block_aid": "txt-selectable"
+    },
+    "expected_text_marker": "SELECTABLE_TEXT_MARKER_v1"
+   },
+   {
     "id": "text_input",
     "kind": "text_box_mirror",
     "controls": {

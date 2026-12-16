@@ -1245,15 +1245,15 @@ fn winui3_uia_multi_invoke(
     outcome
 }
 
-/// WinUI3 background gesture resolution, shared by click / double_click /
-/// right_click / drag. For a WinUI3 (`WinUIDesktopWin32WindowClass`) target:
+/// WinUI3 background click resolution, shared by click / double_click /
+/// right_click. For a WinUI3 (`WinUIDesktopWin32WindowClass`) target:
 ///
 ///  - **double-click (left)** on a cached InvokePattern element → a double UIA
 ///    Invoke (lands + holds the no-foreground contract; see
 ///    [`winui3_uia_multi_invoke`]).
 ///  - **everything else** — right/middle click, double-click without an
-///    invokable cached element, any drag — cannot both land AND hold the
-///    contract on WinUI3: UIA has no right-click/drag analogue, the content
+///    invokable cached element — cannot both land AND hold the
+///    contract on WinUI3: UIA has no right-click analogue, the content
 ///    island ignores posted `WM_*BUTTON`, and the pointer injector
 ///    click-activates the frame. So we return the structured
 ///    `background_unavailable` error (the honest result — the caller can retry

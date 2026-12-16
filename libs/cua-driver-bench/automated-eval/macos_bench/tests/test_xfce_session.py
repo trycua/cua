@@ -57,16 +57,8 @@ class XfceSessionTest(unittest.TestCase):
                 (["cua-driver"], ["mcp"]),
                 (["cua-driver-live", "123"], ["live", "--pid", "123"]),
                 (
-                    ["cua-driver-live", "123", "--private-xvfb"],
-                    ["live", "--pid", "123", "--private-xvfb"],
-                ),
-                (
-                    ["cua-driver-live", "123", "--desktop-hover"],
-                    ["live", "--pid", "123", "--desktop-hover"],
-                ),
-                (
-                    ["cua-driver-live", "123", "--foreground", "--desktop-hover"],
-                    ["live", "--pid", "123", "--foreground", "--desktop-hover"],
+                    ["cua-driver-live", "123", "--foreground"],
+                    ["live", "--pid", "123", "--foreground"],
                 ),
             ]:
                 result = run(*arm)
@@ -101,10 +93,10 @@ class XfceSessionTest(unittest.TestCase):
                 ["{app_pids}"],
                 ["mail=1,2"],
                 ["a.b=1"],
-                ["mail=4294967296"],
+                ["mail=2147483648"],
                 ["mail=1", "--foreground"],
                 ["123", "--foreground"],
-                ["123", "--private-xvfb", "other"],
+                ["123", "--unknown"],
             ]:
                 result = run("cua-driver-live", *args, condition="background")
                 self.assertEqual(result.returncode, 2, result.stderr)

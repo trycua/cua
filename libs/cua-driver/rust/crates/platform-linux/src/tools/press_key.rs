@@ -235,15 +235,6 @@ impl Tool for PressKeyTool {
             )
             .await;
         }
-        #[cfg(feature = "experimental-live")]
-        if super::impl_::private_keyboard(&args, pid, xid, resolved_element_index.is_some()) {
-            return super::impl_::send_private_keys(
-                pid,
-                xid,
-                crate::input::private_xvfb::Keys::Chord(key, mods),
-            )
-            .await;
-        }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;
         }

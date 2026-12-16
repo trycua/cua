@@ -487,41 +487,6 @@ impl Tool for ScrollTool {
             }
         }
 
-        // X11 wheel buttons. Keep the same direction mapping for both
-        // independent and ordinary pointer delivery.
-        let button: u8 = match direction.as_str() {
-            "up" => 4,
-            "left" => 6,
-            "right" => 7,
-            _ => 5,
-        };
-        #[cfg(feature = "experimental-live")]
-        if let Some((x, y)) = pixel_target.filter(|_| {
-            !delivery.is_foreground()
-                && crate::input::private_xvfb::enabled(pid)
-                && args.opt_u64("window_id") == Some(xid)
-                && !desktop_frame_requested(&args)
-        }) {
-            use crate::input::{focus_guard, private_xvfb};
-            if let Err(e) = focus_guard::live::before_direct_input(pid, Some(xid)).await {
-                return input_error_result(e);
-            }
-            let sent =
-                spawn_blocking_bounded("private wheel", foreground_budget(amount), move || {
-                    focus_guard::guarded(Some(pid), || {
-                        private_xvfb::scroll(pid, xid, (x as i32, y as i32), button, amount)
-                    })
-                })
-                .await;
-            return match sent {
-                Ok(Ok(((),guard))) => super::impl_::attach_focus_guard(
-                    ToolResult::text(format!("Sent {amount} wheel detents {direction}. Check the new view."))
-                        .with_structured(json!({"path":"xtest","device":"private_xi2","delivery_mode":"background","verified":false,"effect":"unverifiable"})),
-                    guard.as_ref()),
-                Ok(Err(e))=>input_error_result(e),
-                Err(e)=>ToolResult::error(format!("Task error: {e}")),
-            };
-        }
         if !isolated_background {
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
@@ -764,6 +729,14 @@ impl Tool for ScrollTool {
             }),
         };
 
+        // X11 scroll buttons: 4=up, 5=down, 6=left, 7=right
+        // Note: "page" scroll is still per-click on X11; send more ticks for page.
+        let button: u8 = match direction.as_str() {
+            "up" => 4,
+            "left" => 6,
+            "right" => 7,
+            _ => 5,
+        };
         let cursor_id_for_task = cursor_id.clone();
         let direction_for_wayland = direction.clone();
         let amount_u32 = amount as u32;

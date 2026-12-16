@@ -140,26 +140,19 @@ async def exercise(client, fixture, updates):
     # press a button that the dialog blocks for an ordinary user.
     dialog = latest["window"]
     assert dialog != parent
-    await turn(window=parent)
-    await turn(
-        "No click sent: a modal dialog blocks the live input window",
-        completed=0,
-        view=latest["view"],
-        actions=[{"click": "Review"}],
-    )
+    await turn("a modal dialog blocks this window", window=parent, completed=0)
+    assert latest["view"] is None and latest["attempted"] == 0
     assert await command("log") == "Continue Completed Review"
     await turn(window=dialog)
     report = await turn(view=latest["view"], actions=[{"click": "Dismiss"}], wait_for="window")
     assert latest["window"] == parent and "Turn fixture" in report
-    # A field edit returns before the app presents a delayed confirmation.
-    # The next click must never enter the SDK, even on a fast desktop.
+    # Ask for a window change explicitly when an edit can open a dialog.
     await turn(
-        "Stopped before action 2: window changed after editing.",
         completed=1,
         view=latest["view"],
-        actions=[{"set": {"name": "Notes", "value": "draft"}}, {"click": "Review"}],
+        actions=[{"set": {"name": "Notes", "value": "draft"}}],
+        wait_for="window",
     )
-    assert latest["attempted"] == 1 and latest["unattempted"] == 1
     assert latest["window"] != parent and await command("log") == "Continue Completed Review"
     await turn(view=latest["view"], actions=[{"click": "Dismiss"}], wait_for="window")
     assert latest["window"] == parent

@@ -140,30 +140,12 @@ impl Tool for SetValueTool {
         //    all, type, commit with Tab.
         let is_combo = token.observed.role.eq_ignore_ascii_case("combo box");
         let wayland = crate::wayland::is_wayland();
-        #[cfg(feature = "experimental-live")]
-        if !delivery.is_foreground()
-            && crate::input::private_xvfb::enabled(pid)
-            && matches!(
-                token.observed.role.to_ascii_lowercase().as_str(),
-                "entry" | "text" | "search box" | "textbox"
-            )
-        {
-            return replace_private_field(pid, xid, token, value).await;
-        }
         let background_route = !delivery.is_foreground()
             && !wayland
             && crate::input::real_pointer_input_available()
             && crate::input::real_keyboard_input_available();
         let foreground_route = delivery.is_foreground() && !wayland;
         if !background_route && !foreground_route {
-            #[cfg(feature = "experimental-live")]
-            if crate::input::focus_guard::live::active(pid, xid) {
-                // A live actor cannot change the host's input grant.
-                return ToolResult::error(format!(
-                    "set_value_unavailable: no writable route to [{idx}] with the current grant. {ax_error}."
-                ))
-                .with_structured(json!({"code":"set_value_unavailable", "effect":"none"}));
-            }
             let detail = format!(
                 "{ax_error}; the keyboard fallback needs {}",
                 if wayland {
@@ -282,50 +264,6 @@ impl Tool for SetValueTool {
             Err(error) => ToolResult::error(format!("Task error: {error}")),
         }
     }
-}
-
-#[cfg(feature = "experimental-live")]
-async fn replace_private_field(
-    pid: u32,
-    xid: u64,
-    token: crate::atspi::TokenElement,
-    value: String,
-) -> ToolResult {
-    if let Err(e) = crate::input::focus_guard::live::before_direct_input(pid, Some(xid)).await {
-        return input_error_result(e);
-    }
-    let idx = token.index;
-    let expected = value.clone();
-    let edit = spawn_blocking_bounded(
-        "private field edit",
-        foreground_budget(value.len()),
-        move || {
-            crate::input::private_xvfb::Keys::replace(pid, xid, token.object()?, value)?;
-            Ok(token)
-        },
-    )
-    .await;
-    let field = match edit {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => return input_error_result(e),
-        Err(e) => return ToolResult::error(format!("Task error: {e}")),
-    };
-    // A receipt for input is insufficient when another step could submit
-    // the form. Re-read the exact observed field. Never retry the edit.
-    for _ in 0..5 {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        let actual = read_back(field.clone()).await;
-        if actual.as_deref() == Some(expected.as_str()) {
-            let mut result = set_value_result(idx, &expected, "xtest", actual, None);
-            if let Some(details) = result.structured_content.as_mut() {
-                details["device"] = json!("private_xi2");
-                details["delivery_mode"] = json!("background");
-            }
-            return result;
-        }
-    }
-    ToolResult::error(format!("Input sent to field [{idx}], but its value could not be confirmed. Inspect the new view before continuing."))
-        .with_structured(json!({"code":"edit_unconfirmed","path":"xtest","device":"private_xi2","verified":false,"effect":"unverifiable"}))
 }
 
 /// `set_value` named an option the combo box or list does not have.

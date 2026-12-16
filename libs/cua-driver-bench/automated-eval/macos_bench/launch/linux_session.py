@@ -55,7 +55,7 @@ def _on_int(*_a) -> None:
 
 def _usage() -> None:
     print(
-        "usage: linux_session.sh [--no-cursor] [--evidence DIR] [--check-run DIR]... -- COMMAND [ARG...]",
+        "usage: linux_session.sh [--evidence DIR] [--check-run DIR]... -- COMMAND [ARG...]",
         file=sys.stderr,
     )
     sys.exit(2)
@@ -211,7 +211,6 @@ def _setup_evidence(arg: str | None) -> tuple[Path, bool]:
 
 
 def _parse_args(argv):
-    no_cursor = False
     evidence = None
     checks: list[str] = []
     i = 0
@@ -225,9 +224,6 @@ def _parse_args(argv):
             else:
                 checks.append(argv[i + 1])
             i += 2
-        elif a == "--no-cursor":
-            no_cursor = True
-            i += 1
         elif a == "--":
             i += 1
             break
@@ -236,7 +232,7 @@ def _parse_args(argv):
     command = argv[i:]
     if not command:
         _usage()
-    return evidence, checks, command, no_cursor
+    return evidence, checks, command
 
 
 def _env_float(name: str, default: float, *, positive: bool) -> float:
@@ -257,7 +253,7 @@ def main(argv) -> int:
     if sys.platform != "linux":
         print("linux_session.sh requires Linux", file=sys.stderr)
         return 2
-    evidence_arg, checks, command, no_cursor = _parse_args(argv)
+    evidence_arg, checks, command = _parse_args(argv)
     timeout = _env_float("CDB_SESSION_TIMEOUT", 0.0, positive=False)
     grace = _env_float("CDB_SESSION_GRACE", 10.0, positive=True)
     ev, new = _setup_evidence(evidence_arg)
@@ -280,7 +276,7 @@ def main(argv) -> int:
     components: list[tuple[str, subprocess.Popen]] = []
     runtime = Path(tempfile.mkdtemp(prefix="cdb-session-"))
     try:
-        status = _run_session(ev, ledger, log, runtime, command, grace, components, no_cursor)
+        status = _run_session(ev, ledger, log, runtime, command, grace, components)
     finally:
         for role, proc in reversed(components):
             _stop(proc, grace, role, log)
@@ -294,9 +290,9 @@ def _start_failed_status() -> int:
     return state.cancel or 1
 
 
-def _run_session(ev, ledger, log, runtime, command, grace, components, no_cursor) -> int:
+def _run_session(ev, ledger, log, runtime, command, grace, components) -> int:
     try:
-        env = _start_components(ev, ledger, log, runtime, components, no_cursor)
+        env = _start_components(ev, ledger, log, runtime, components)
     except (OSError, RuntimeError) as e:
         _log(log, f"session start failed: {e}")
         return _start_failed_status() if stopping() else 1
@@ -347,7 +343,7 @@ def _run_session(ev, ledger, log, runtime, command, grace, components, no_cursor
 _LEAK: list[int] = []
 
 
-def _start_components(ev, ledger, log, runtime, components, no_cursor):
+def _start_components(ev, ledger, log, runtime, components):
     def add(role, proc):
         components.append((role, proc))
         _ledger(ledger, proc.pid, role)
@@ -359,15 +355,11 @@ def _start_components(ev, ledger, log, runtime, components, no_cursor):
     for k in ("WAYLAND_DISPLAY", "AT_SPI_BUS_ADDRESS"):
         base.pop(k, None)
 
-    # Independent XI2 masters can upset Xvfb's software cursor under
-    # compositing. Leave input and pointer measurement fully enabled.
-    if no_cursor:
-        _log(log, "Xvfb -nocursor (cursor drawing disabled)")
     r, w = os.pipe()
     try:
         xvfb = _start_group(
             ["Xvfb", "-displayfd", str(w), "-auth", str(auth), "-nolisten", "tcp",
-             "-screen", "0", "1920x1080x24", *(["-nocursor"] if no_cursor else [])],
+             "-screen", "0", "1920x1080x24"],
             log=ev / "xvfb.log", env=base, pass_fds=(w,),
         )  # fmt: skip
     except OSError:

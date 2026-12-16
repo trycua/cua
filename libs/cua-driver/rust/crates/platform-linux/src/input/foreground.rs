@@ -303,16 +303,13 @@ const WINDOW_CHANGE_TITLE_GRACE: Duration = Duration::from_millis(60);
 /// for ~200 ms).
 const FOCUS_RETRY: Duration = Duration::from_millis(500);
 
-/// The live host continues to observe its window between actions. Bound
-/// only the synchronous report. Activation, grab and focus checks retain
-/// their original deadlines. Explicit host overrides still take precedence.
-fn window_change_bounds(observed: bool) -> WindowObservationBounds {
-    let timeout = if observed {
-        cua_driver_core::step_pacing::BATCH_REPORT_WINDOW
-    } else {
-        WINDOW_CHANGE_DEADLINE
-    };
-    WindowObservationBounds::from_env(timeout, WINDOW_CHANGE_POLL)
+/// Post-action observation bounds: `WINDOW_CHANGE_DEADLINE` /
+/// `WINDOW_CHANGE_POLL` unless the embedding host set
+/// `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` / `CUA_DRIVER_WINDOW_CHANGE_POLL_MS`
+/// on the daemon environment (shared parsing with macOS in
+/// `cua_driver_core::window_observation`).
+fn window_change_bounds() -> WindowObservationBounds {
+    WindowObservationBounds::from_env(WINDOW_CHANGE_DEADLINE, WINDOW_CHANGE_POLL)
 }
 
 /// Poll `pid`'s window set until it differs from `before` or the deadline
@@ -1078,11 +1075,7 @@ impl Activated {
         // the window set / focus within the target's process, and one that
         // landed elsewhere moves focus out of it. The window set is polled
         // rather than read after a fixed settle: it returns on the first change.
-        #[cfg(feature = "experimental-live")]
-        let observed = super::focus_guard::live::observing(target_pid, target);
-        #[cfg(not(feature = "experimental-live"))]
-        let observed = false;
-        let bounds = window_change_bounds(observed);
+        let bounds = window_change_bounds();
         let observed = operation_deadline(bounds.timeout);
         let (windows_after, window_change) = run_with_deadline(
             operation_deadline(

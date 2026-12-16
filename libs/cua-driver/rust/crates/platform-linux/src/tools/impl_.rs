@@ -2286,46 +2286,6 @@ pub(crate) enum KeyRoute {
     Terminal,
 }
 
-// Only the live actor's unqualified key, shortcut and insert actions use
-// the private keyboard. Field edits still require a verified field route.
-#[cfg(feature = "experimental-live")]
-pub(crate) fn private_keyboard(args: &Value, pid: u32, xid: u64, has_element: bool) -> bool {
-    crate::input::private_xvfb::enabled(pid)
-        && !crate::input::delivery::DeliveryMode::from_args(args).is_foreground()
-        && args.opt_u64("window_id") == Some(xid)
-        && !has_element
-        && args.get("x").is_none()
-        && args.get("y").is_none()
-}
-
-#[cfg(feature = "experimental-live")]
-pub(crate) async fn send_private_keys(
-    pid: u32,
-    xid: u64,
-    keys: crate::input::private_xvfb::Keys,
-) -> ToolResult {
-    use crate::input::{focus_guard::live, private_xvfb::Keys};
-    if let Err(error) = live::before_direct_input(pid, Some(xid)).await {
-        return input_error_result(error.context("private key target unavailable"));
-    }
-    let mut result = json!({"path":"xtest","device":"private_xi2","delivery_mode":"background","verified":false,"effect":"unverifiable"});
-    let budget = match &keys {
-        Keys::Text(text) => {
-            result["characters"] = json!(text.chars().count());
-            text_typing_budget(text)
-        }
-        Keys::Chord(..) => foreground_budget(0),
-    };
-    match spawn_blocking_bounded("private Xvfb keyboard", budget, move || keys.send(pid, xid)).await
-    {
-        Ok(Ok(())) => {
-            ToolResult::text("Private keyboard sent (unverified).").with_structured(result)
-        }
-        Ok(Err(e)) => input_error_result(e),
-        Err(e) => ToolResult::error(format!("Task error: {e}")),
-    }
-}
-
 /// Background key delivery that honours a keyboard grab held by the target's
 /// own popup (a Qt combo list / completer, a GTK or VCL menu): the X server
 /// drops core key events from any other master keyboard to a client that
@@ -5414,15 +5374,6 @@ pub fn build_registry_with_provider(
     r.register(pid_window_guarded(BringToFrontTool, &pid_window_candidates));
     r.register(Box::new(SetWindowFrameTool));
     r.register(Box::new(InvokeMenuTool));
-    #[cfg(feature = "experimental-live")]
-    if crate::input::focus_guard::live::window_only()
-        && crate::desktop::desktop() == crate::desktop::Desktop::X11
-    {
-        r.register(pid_window_guarded(
-            super::live_tree::LiveTree(state.clone()),
-            &pid_window_candidates,
-        ));
-    }
     r.register(pid_window_guarded(
         ClickTool {
             state: state.clone(),

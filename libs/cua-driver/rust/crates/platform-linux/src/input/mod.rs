@@ -25,8 +25,6 @@ mod hover;
 pub mod interactive;
 mod mpx_keyboard;
 mod mpx_owner;
-#[cfg(feature = "experimental-live")]
-pub mod private_xvfb;
 /// One-shot targeted pointer/keyboard delivery with explicit
 /// auto/background/foreground semantics (embedders).
 pub mod targeted;
@@ -1044,16 +1042,6 @@ fn with_server_grabbed<T>(
 /// Take a free master pair (or one whose holder is provably gone) and mark it
 /// as ours; add a new pair named `base` only when none can be taken.
 fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
-    claim_from_pool(display, base, "CUA ", true)
-}
-
-// Core-event and XI2-only pairs cannot be interchanged after creation.
-fn claim_from_pool(
-    display: *mut x11::xlib::Display,
-    base: &str,
-    prefix: &str,
-    core: bool,
-) -> Result<ClaimedPair> {
     let current = mpx_owner::Owner::current().ok();
     let mark = own_holder_mark(current.as_ref());
     let atom = holder_atom(display);
@@ -1062,7 +1050,7 @@ fn claim_from_pool(
     }
     with_server_grabbed(display, || {
         for (pointer_id, keyboard_id, name) in xi2_master_pointers(display)? {
-            if !name.starts_with(prefix) {
+            if !name.starts_with("CUA ") {
                 continue;
             }
             let holder = pair_holder(
@@ -1085,28 +1073,24 @@ fn claim_from_pool(
             }
         }
 
-        let pair = add_pair(display, base, core)?;
+        let pair = add_master_pair(display, base)?;
         write_holder_mark(display, pair.pointer_id, atom, &mark);
         Ok(pair)
     })
 }
 
 fn add_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
-    add_pair(display, base, true)
-}
-
-fn add_pair(display: *mut x11::xlib::Display, base: &str, core: bool) -> Result<ClaimedPair> {
     let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
     let name = CString::new(base)?;
     unsafe {
         let add = change.add();
         (*add)._type = x11::xinput2::XIAddMaster;
         (*add).name = name.as_ptr() as *mut _;
-        // Ordinary sessions keep core events so core-only apps (xterm, Tk, …) receive the
+        // Core events stay on so core-only apps (xterm, Tk, …) receive the
         // drags too. Note this is not what makes the WM focus the dragged
         // window — XI2-aware WMs grab buttons for XIAllMasterDevices — see
         // the active-window save/restore in send_parallel_virtual_pointer_drags.
-        (*add).send_core = core.into();
+        (*add).send_core = 1;
         (*add).enable = 1;
     }
     let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };

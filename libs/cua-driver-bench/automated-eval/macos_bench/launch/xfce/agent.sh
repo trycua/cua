@@ -10,7 +10,7 @@
 #       --label cua-driver --timeout 360 -- launch/xfce/agent.sh cua-driver
 #
 # To compare a build, set CDB_DRIVER_BIN to the absolute path in both arms. The experimental arm requires
-# 'cua-driver-live {lab_pid}' for BenchLab or 'cua-driver-live {app_pids}' for the pack, plus optional grants.
+# 'cua-driver-live {lab_pid}' for BenchLab or 'cua-driver-live {app_pids}' for the pack, optionally followed by --foreground.
 # In a pack trial each authorized app gets its own named process and independent view IDs.
 # For a separate Codex experiment set CDB_XFCE_AGENT=codex and CDB_CODEX_AUTH=chatgpt.
 # The agent needs the claude CLI (Claude Code 2.1.316), ANTHROPIC_API_KEY or a
@@ -36,12 +36,8 @@ case "$ARM" in
       fi
       targets=$2
       shift 2
-      if [[ $# -eq 1 && $1 == --private-xvfb ]]; then
-        args+=("$1")
-      elif [[ $# -gt 0 ]]; then
-        if [[ ${CDB_CONDITION:-} != foreground ]] ||
-          ! { [[ $# -eq 1 && ( $1 == --desktop-hover || $1 == --foreground ) ]] ||
-              [[ $# -eq 2 && $1 == --foreground && $2 == --desktop-hover ]]; }; then
+      if [[ $# -gt 0 ]]; then
+        if [[ ${CDB_CONDITION:-} != foreground || $# -ne 1 || $1 != --foreground ]]; then
           echo "invalid live grant for this condition" >&2
           exit 2
         fi
@@ -65,7 +61,7 @@ else:
     seen = set()
     for target in targets.split(","):
         match = re.fullmatch(r"(?:([a-z][a-z0-9_]{0,23})=)?([1-9][0-9]{0,9})", target)
-        if not match or (not match[1] and target != targets) or int(match[2]) > 2**32 - 1:
+        if not match or (not match[1] and target != targets) or int(match[2]) > 2**31 - 1:
             print("cua-driver-live needs CDB_DRIVER_BIN and distinct authorized app targets", file=sys.stderr)
             sys.exit(2)
         role, pid = match.groups()

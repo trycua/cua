@@ -42,7 +42,6 @@ On Linux, some Chromium and Electron applications decide whether to expose contr
 | Send an application shortcut | `{"shortcut":"find"}`, `select_all`, `undo`, `save` |
 | Invoke a native menu command where available | `{"menu":["File","Save"]}` |
 | Navigate | `{"key":"tab"}`, `{"key":"enter"}`, `{"key":"down"}` (one key, see the tool schema for the allowlist) |
-| Navigate a GTK tree table on X11 | `{"tree":{"row":3,"action":"expand"}}`, `collapse` or `open` |
 | Hover or drag in the window | `{"hover":[240,35]}`, `{"drag":[20,50,20,80]}` |
 | Scroll at a point | `{"scroll":[150,80,"down",3]}` (up/down/left/right, 1–50 steps) |
 | Require tree text before continuing | `{"expect":"Ready"}` (up to 1.5 seconds) |
@@ -55,9 +54,7 @@ Use a numbered row from the current view when possible. A full name runs a fresh
 
 Programs have at most 12 actions. Driver checks the 10-second deadline between actions. A native call can finish later. The SDK validates and authorizes each step. Use a fresh view after a gesture that changes the layout. Before a coordinate action a new display-only capture must match the action image. Cursor blink and animation can conservatively refuse input. Prefer names where possible.
 
-On X11 the live host follows the last action with a window check and a fresh view. In foreground mode the synchronous window report defaults to 100 ms for that action, ordinary field edits, select-all and scrolling. Activations with more steps pending keep the 800 ms report. A dialog can open after the report. Use `wait_for` when you expect one. The host can still set `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` explicitly.
-
-For a GTK tree, use the row number of the cell with the group name. Driver checks whether the group already has the requested state before toggling it. Read the new view for child row numbers and use `open` only on a leaf. Confirm the result in the next view. The action requires a native GTK tree table on X11. A grid of editable spreadsheet cells is a different kind of control.
+The host sends one ordinary SDK step at a time through `run_steps`, with `invoke_menu` for menu paths. Hover uses `move_cursor` with the selected window as its target. The SDK determines whether the app can receive that input. Control names are literal labels on every platform.
 
 ## Choose what comes back
 
@@ -70,7 +67,7 @@ Use one setting at a time. When entering a block of text containing tabs, line b
 
 ## Follow a change
 
-After a field edit, Driver watches for delayed dialogs before a click, drag, menu command, Enter, Space or Save in the same plan. Consecutive edits run together. The watch ends 350 ms after the last successful edit or as soon as a window change interrupts the plan. A later prompt is still possible. For a consequential decision, end the plan and inspect the new view.
+Driver compares the app’s windows, titles and bounds between steps. A dialog can appear after a check. If the next action depends on the outcome of an edit, end the batch and inspect the returned view.
 
 - Use `{"view":2,"actions":[{"click":"Review"}],"wait_for":"window"}` to catch a delayed dialog in the same reply. A window change need not repaint its parent.
 - `{"wait_for":"change"}` also accepts visual changes since the last view, including a sampled transition that has already reverted. Both waits default to 1,500 ms. Override with `wait_ms` up to 3,000 ms. A timeout returns a new observation. Use an explicit check for a required outcome.
@@ -119,37 +116,20 @@ The display-only worker reads through the SDK without walking the accessibility 
 | --- | --- |
 | macOS | A window-scoped ScreenCaptureKit stream requires existing screen recording permission and Driver capture consent. Input has separate permissions. |
 | Windows | Windows Graphics Capture uses a window frame pool on a dedicated thread. Capture indicators remain under OS control for the stream. A screen-region fallback cannot supply a live view. |
-| X11 | Requires XDamage, XFixes and automatic XComposite redirection. Driver waits for initially obscured areas to repaint before returning any pixels. A background AT-SPI click requires an EWMH stacking list. Driver checks it again after the cursor moves and refuses a click behind a mapped modal transient. On supporting window managers it can request that a newly raised transient move back below the still-active user's window after a background action. A brief raise is possible. |
+| X11 | Requires XDamage, XFixes and automatic XComposite redirection. Driver waits for initially obscured areas to repaint. A reported modal blocks a view of its parent. The host rejects screen composites and leaves window stacking to the desktop. |
 | Wayland | Sampled capture subject to the compositor's window identification and capture support. A view can be unavailable. |
 
 On macOS and Windows, if the native subscription cannot supply a first frame, Driver reports `sampled` and continues only if the SDK can still capture the window. On X11 a separate popup does not appear in the parent image. Select a listed dialog by its window ID. The host binds the PID at startup. It checks the process start time on Linux and macOS or a handle to the original process on Windows, before and after each SDK call. If the process exits or its identity cannot be verified, the result of an in-flight action can be unknown. Start a new session with the replacement app. The grant cannot sandbox app effects or eliminate races inside a native call.
 
-Delivery defaults to background. The tool description and the first view report the host's choice. The host can choose `--foreground`, which may change focus and move the pointer. Driver never upgrades delivery automatically. Two additional grants are specific to private Linux X11 desktops.
+Delivery defaults to background. The tool description and the first view report the host's choice. The host can choose `--foreground`, which may change focus and move the pointer. Driver never upgrades delivery automatically.
 
-- `--desktop-hover` permits real pointer motion and desktop popup observation on hover. This can include other apps. Use an isolated foreground session. It requires a 1:1 window screenshot and never enables desktop clicks.
-- `--private-xvfb` permits an independent non-core XI2 pointer and keyboard on a local, same-user Xvfb server. Only use it on a disposable display. Start Xvfb with `-nocursor` when possible. Some Xvfb builds stop while painting an extra cursor under compositing. This flag disables cursor drawing, and X11 still tracks movement and focus. It supports unmodified left-button drags, single left clicks, scrolling and typing. Avoid the reported covered areas at wheel and pointer targets and along the entire drag path. Input devices are parked and reused until the server exits. Do not combine this grant with either foreground option.
-
-On this display a single left click at an exposed pixel uses the independent pointer. A covered point stops the plan. A numbered or named control can still work behind another window. For GTK buttons, Driver asks the app to confirm that the center still hits the observed button before trying the pointer. This keeps nested dialogs readable in apps that block accessibility requests during a button action. Clicking a GTK page tab by row can use the tab list’s native selection and check that the tab became selected.
-
-Consecutive Tab, arrow, Home and End keys and short inserts on this private keyboard keep the original focus snapshot. Driver checks it between actions, validates every keystroke and watches for delayed focus changes after the sequence.
-
-For a named field or dropdown, try `set` first. On Linux, Driver can select a matching HTML option through Chromium's accessibility tree even when the dropdown is closed. Private Xvfb adds a keyboard route for single-line replacements in Chromium text boxes. Driver checks that the original field is focused inside the app, verifies that the previous contents are selected, then reads back the new value. If it cannot confirm the change, the plan stops. The app can still receive partial input.
-
-If a field has no writable route on private Xvfb, click an exposed point inside it and inspect the result. With the correct caret, use `{"view":2,"actions":[{"shortcut":"select_all"},{"insert":"Ada"}]}`. The private keyboard follows its paired pointer to an exposed part of this window. The field itself may be covered. It cannot select a field on its own. Unmapped characters are refused before typing. The route never changes the global keymap or writes the clipboard. Some applications ignore these events or change focus on their own. Verify the result before trying again.
-
-When a private edit disturbs the desktop, Driver stops the plan and reports the focus outcome. It tries to return focus when the target took it. A restored focus can still interrupt a user. Treat that outcome as interference in an evaluation. Check what landed before continuing.
-
-### Native spreadsheet views
-
-An X11 view of a single GTK spreadsheet grid can include numbered tabs, the editor text and a sample of visible nonempty cell values. Sampling follows the grid's own hit tests and is limited to 160 cells and 360 ms. It can omit populated cells. A `query` returns matching controls and `{}` restores the grid view.
-
-When foreground or private Xvfb input is enabled and the grid has one address field, `{"click":"B2"}` selects a cell and `{"click":{"name":"B2"}}` targets a literal label. Driver checks the native cell and its address readout. A numbered tab takes a separate call. Driver checks the selection again before focusing a cell. The address field itself is read-only on this route.
+An app may still raise a dialog or take focus in response to background input. A refusal or an uncertain receipt calls for a new observation before another attempt.
 
 ## Exercise it locally
 
 On an isolated Linux X11 desktop with AT-SPI, system GTK 3 introspection, Python 3.11+ and the MCP Python client 1.x, run `python3 demo.py /absolute/path/to/cua-driver` from this directory. The demo owns its fixture. It demonstrates a changing preview between turns and during a call, stale input refusal, multiple checked actions, a dialog and an explicit mid-program stop. Add `--supervised` to exercise interruption through the console.
 
-The [Linux smoke workflow](../../../../.github/workflows/smoke-cua-driver-live.yml) runs the real input tests on a disposable Xvfb display. Use `--check-private-xvfb` for GTK menus, a nested dialog, typing, focus restoration and drag delivery. Add `--check-chromium` for a covered browser form and `--check-calc` for a workbook that is edited, saved and independently reopened. The tests require Chrome and LibreOffice Calc with the GTK 3 integration respectively.
+The [Linux smoke workflow](../../../../.github/workflows/smoke-cua-driver-live.yml) runs on a disposable X11 desktop. Pass `--check-live` to [smoke.py](../../../../scripts/ci/cua-driver-live-smoke/smoke.py) to check XDamage, preview access, single-use views, GTK menu invocation, interruption on a failed check and Stop alongside the ordinary SDK checks.
 
 On a Mac with the local app already authorized, use these commands from the repository root.
 
@@ -172,20 +152,20 @@ export ACCESSIBILITY_ENABLED=1
 session="$PWD/launch/xfce_session.py"
 agent="$PWD/launch/xfce/agent.sh"
 out=$(mktemp -d)
-launch/linux_session.sh --no-cursor --evidence "$out/mcp-session" -- \
+launch/linux_session.sh --evidence "$out/mcp-session" -- \
   python3 "$session" --task IR-03 --run-index 0 --condition background \
   --out "$out/mcp" --label current --timeout 360 -- "$agent" cua-driver
-launch/linux_session.sh --no-cursor --evidence "$out/live-session" -- \
+launch/linux_session.sh --evidence "$out/live-session" -- \
   python3 "$session" --task IR-03 --run-index 0 --condition background \
-  --out "$out/live" --label live --timeout 360 -- "$agent" cua-driver-live '{lab_pid}' --private-xvfb
+  --out "$out/live" --label live --timeout 360 -- "$agent" cua-driver-live '{lab_pid}'
 ```
 
-Alternate arm order across matched task/seed pairs. For foreground, use `--condition foreground` in both arms and replace the live grant with `--foreground --desktop-hover`. Run MB-10 and MB-11 only in foreground. Report background A22 full passes separately from foreground passes, with turns and wall time. See the [method](../../../cua-driver-bench/METHOD.md).
+Alternate arm order across matched task/seed pairs. For foreground, use `--condition foreground` in both arms and append `--foreground` to the live command. Run MB-10 and MB-11 only in foreground. Report background A22 full passes separately from foreground passes, with turns and wall time. See the [method](../../../cua-driver-bench/METHOD.md).
 
-**Interpretation.** This comparison measures the whole interface. The host preselects `{lab_pid}` or `{app_pids}` for live. Standard MCP discovers its targets. Only the live background arm gets `--private-xvfb`, which works only on Xvfb. Those differences prevent isolating the effect of continuous observation or predicting background behavior on a shared desktop. CDB-G02 through G04 were used repeatedly during development. Report them as in-distribution results and reserve unseen workflows for validation.
+**Interpretation.** This comparison measures the whole interface. The host preselects `{lab_pid}` or `{app_pids}` for live. Standard MCP discovers its targets. This target-selection difference prevents isolating the effect of continuous observation. CDB-G02 through G04 were used repeatedly during development. Report them as in-distribution results and reserve unseen workflows for validation.
 
 To repeat both arms with a stock Codex CLI, set `CDB_XFCE_AGENT=codex`. The defaults are `CDB_CODEX_MODEL=gpt-6.1-terra`, `CDB_CODEX_EFFORT=low` and the benchmark's local gateway. For an existing file-backed Codex login use `CDB_CODEX_AUTH=chatgpt`. Set `CDB_CODEX_AUTH_FILE` outside the trial output if the isolated home has no login. Each trial uses a temporary Codex home, preflights every MCP server and records completed tool calls and token usage in `codex-metrics.json`. The Codex experiment uses the wall-clock limit. Claude Code keeps its 45-turn limit. Compare each model against its own baseline. Keep raw traces private as they can include app content.
 
-For the multi-app tasks CDB-G02 through G04, provision the task pack in a disposable VM or container with its own processes and network. The reset scripts stop other app instances. Replace `'{lab_pid}' --private-xvfb` with `'{app_pids}' --private-xvfb` for background on a disposable Xvfb display and `'{app_pids}' --foreground` for foreground. The launcher verifies the owner of each placed app window against its launch session. Each app gets a named MCP server with independent single-use views. The sentinel and services receive no grants.
+For the multi-app tasks CDB-G02 through G04, provision the task pack in a disposable VM or container with its own processes and network. The reset scripts stop other app instances. Replace `'{lab_pid}'` with `'{app_pids}'` for background and `'{app_pids}' --foreground` for foreground. The launcher verifies the owner of each placed app window against its launch session. Each app gets a named MCP server with independent single-use views. The sentinel and services receive no grants.
 
 For an independent locator microbenchmark use `python3 bench.py BASE_BINARY CANDIDATE_BINARY --pairs 12` and repeat with `--extra 6`. This times the existing `run_steps` wait with no model.

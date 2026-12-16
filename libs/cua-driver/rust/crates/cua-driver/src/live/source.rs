@@ -30,17 +30,14 @@ impl Source {
     /// On a native media backend, authorize a display-only read first.
     /// Starting capture can change window decorations, bounds and the
     /// list of windows. Mint the action frame only after startup.
-    pub async fn prepare(driver: &super::Driver, window: u64, background: bool) -> Result<Self> {
+    pub async fn prepare(driver: &super::Driver, window: u64) -> Result<Self> {
         driver.target.verify()?;
         let pid = driver.target.pid;
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
         if platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11 {
             use anyhow::Context;
-            let feed = platform_linux::input::focus_guard::live::WindowWatch::open(
-                pid, window, background,
-            )
-            .await
-            .context(
+            use platform_linux::input::focus_guard::live::WindowWatch;
+            let feed = WindowWatch::open(pid, window).await.context(
                 "live X11 needs a fully painted, owned window with Composite, Damage and XFixes",
             )?;
             return Ok(Self::X11(Box::new(feed)));
@@ -59,7 +56,7 @@ impl Source {
                 ),
             }
         }
-        let _ = (pid, window, background);
+        let _ = (pid, window);
         Ok(Self::Sampled)
     }
 

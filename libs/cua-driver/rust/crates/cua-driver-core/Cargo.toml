@@ -7,8 +7,6 @@ publish = false
 
 [features]
 default = ["yaml", "rego", "script"]
-# Policy for the X11 live host's SDK-only tree operation.
-experimental-live = []
 yaml = ["dep:regex"]
 rego = ["dep:regorus"]
 # `run_script` tool: an embedded QuickJS engine (rquickjs and quickjs-ng,

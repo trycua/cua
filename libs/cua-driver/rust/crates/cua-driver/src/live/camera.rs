@@ -260,23 +260,6 @@ impl Camera {
         matches!(tokio::time::timeout_at(until, response).await, Ok(Ok(film)) if !film.ended)
     }
 
-    /// Give a gesture's release and final repaint a chance to arrive before
-    /// issuing a new action frame. Never stall on a looping animation.
-    pub async fn settle(&mut self) {
-        let end = Instant::now() + super::REACTION;
-        loop {
-            let seq = self.film.borrow().sequence;
-            let until = (Instant::now() + MIN_PERIOD).min(end);
-            if until >= end || self.ended() {
-                break;
-            }
-            let next = self.film.wait_for(|f| f.ended || f.sequence != seq);
-            if !matches!(tokio::time::timeout_at(until, next).await, Ok(Ok(_))) {
-                break;
-            }
-        }
-    }
-
     pub async fn close(self) {
         self.worker.abort();
         let _ = self.worker.await;
@@ -298,7 +281,7 @@ pub async fn preview(driver: &Driver, window: u64) -> Result<Value> {
         !result.is_error && data["display_only"] == true,
         "preview unavailable"
     );
-    window_image(&result.images, &data)
+    window_image(window, &result.images, &data)
 }
 
 #[cfg(test)]

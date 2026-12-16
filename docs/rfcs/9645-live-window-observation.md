@@ -106,28 +106,17 @@ opening it. Windows and macOS routes can activate a window, so the prototype
 requires the foreground grant for menu paths on those platforms. Wayland
 has no XID-based native menu route. The actor must confirm the effect.
 
-On X11 a GTK tree exposes a toggle, edit and activation on the same cell.
-The experimental host can request a specific expansion state or open a leaf.
-Its private SDK tool uses the window input and OS security prompt checks.
-It verifies the observed cell's identity and containing tree, checks the
-current state before toggling, and reads back the result. Opening a leaf
-returns an unverified receipt. Other platforms omit this action.
+**The SDK owns input.** The host compiles each action into an ordinary
+`run_steps` call or an exact `invoke_menu` request. Hover uses the SDK’s
+window-targeted `move_cursor`. A name always denotes a control label.
+Platform adapters supply repaint notifications and retain the same delivery
+rules for standard and live sessions.
 
-A native spreadsheet can contain far more rows than its visible tree.
-On X11 a full actor view can include a bounded sample of visible nonempty
-cells. Driver starts at the top left of the grid and advances by hit-tested
-cell edges. It stops after 160 probes or 360 ms and omits the sample from
-previews, queries and image-only views. A missing address says nothing about
-the value in that cell. The sample has no authority to dispatch actions.
-
-With foreground or private Xvfb input, the host offers cell addresses in
-a view with one grid and one address field. A click on `"B2"` resolves
-that cell through the native table. A numbered sheet tab is a separate
-turn. Driver checks the selected tab, focuses the exact named cell and
-requires the other field to confirm the address before allowing an edit. A click on
-`{"name":"B2"}` still means a literal label. The prototype requires a GTK
-table directly under a spreadsheet document. Browser grids and other
-platforms keep their existing label semantics.
+Driver checks the window list between steps. It does not pause after each
+edit to predict when a dialog might open. When the next decision depends on
+a new window, the caller can end the batch with `wait_for: "window"`.
+The host then polls the window list within a bounded wait. A visual wait
+also wakes on a changed frame. Neither timeout proves the app is idle.
 
 **The client can account for effects.** The result includes ordered step
 receipts and a monotonic timeline. A capture begun before the call has a
@@ -156,7 +145,7 @@ disposable desktop with a visible way for the user to end the session.
 | --- | --- | --- |
 | macOS | Window-scoped ScreenCaptureKit | A usable image is required before announcing a stream. System sharing indicators cannot become targets. |
 | Windows | Windows Graphics Capture | A screen-region fallback cannot supply an isolated window view. |
-| X11 | XDamage with automatic XComposite redirection | Refuse an incompletely painted backing store. A window manager can briefly raise a dialog before a stacking correction. |
+| X11 | XDamage with automatic XComposite redirection | Refuse an incompletely painted backing store. A popup can make the SDK return a composited image, which the host rejects. |
 | Wayland | Sampled SDK reads | Window identification, capture and input depend on the compositor. Report unavailable capabilities. |
 
 macOS and Windows can fall back to explicitly reported sampling when authorized
@@ -164,28 +153,10 @@ window capture remains available. Sampling and bounded history can miss
 transient states. Animated content can make a pixel guard reject valid input.
 No observer can rule out a race between checking a target and delivering input.
 
-Two Linux lab options require a separate decision before wider use. On X11,
-desktop hover can move the desktop pointer and reveal content from other apps.
-A separate Xvfb-only option creates a non-core XI2 pointer and keyboard on a
-private display. The pointer can drag and make plain left clicks at exposed
-points. A GTK button can hold an accessibility request open until the
-dialog it creates has closed. The host can use the pointer when the
-observed frame's hit test returns the same button at its current center
-and the X server confirms the point is exposed. A hidden button can still
-take its native action. Neither route retries a dispatched click.
-The keyboard follows this pointer without changing the core focus.
-Keys address the control currently selected in the app. A text replacement
-in an eligible Chromium field checks internal focus, whole-field selection
-and readback on the observed accessibility object. A fully covered window
-cannot take private keyboard input. Adjacent short inserts and navigation
-keys share the initial focus snapshot and a final settling period. Every
-step still checks for a change and every stroke still verifies the target.
-An app may ignore input or change focus in response.
-When an edit changes desktop focus, the host interrupts the plan and reports
-whether it could restore focus. Even a transient interruption counts as
-interference. A switch to an unrelated app takes precedence.
-The host must treat the whole display as disposable. Neither option is
-necessary for the basic session.
+A reported modal dialog blocks a new view of its parent. The host leaves
+stacking and focus management to the desktop and ordinary SDK. An app can
+still open a window, take focus or ignore input. A host must account for
+those effects when evaluating background use.
 
 ## Alternatives and rollout
 
@@ -241,8 +212,7 @@ further access.
   windows? Should the host also verify the executable or its signing identity?
 - What visible consent and local stop control should be required for a
   distributed build? Which native operations can still complete after Stop?
-- What memory and capture budgets are appropriate for real workloads, and
-  should any lab-only input grants graduate to the SDK?
+- What memory and capture budgets are appropriate for real workloads?
 
 ## Decision record
 

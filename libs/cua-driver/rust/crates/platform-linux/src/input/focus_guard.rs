@@ -861,19 +861,7 @@ impl FocusSnapshot {
         let mut stable = 0;
         let mut resent = 0;
         let deadline = Instant::now() + crate::interaction::CLEANUP_CAP;
-        let restore = || {
-            // The private Xvfb keyboard can type while someone is switching
-            // apps. Only repair a transfer to the target, never a switch to
-            // an unrelated window. Recheck even before a second request.
-            #[cfg(feature = "experimental-live")]
-            if let Some(pid) = target_pid.filter(|&p| super::private_xvfb::enabled(p)) {
-                if !self.private_restore_allowed(&x, pid, deadline) {
-                    return false;
-                }
-            }
-            self.reassert(&x, wm_only)
-        };
-        let mut reasserted = restore();
+        let mut reasserted = self.reassert(&x, wm_only);
         while reasserted && Instant::now() < deadline {
             std::thread::sleep(
                 RESTORE_POLL.min(deadline.saturating_duration_since(Instant::now())),
@@ -891,7 +879,7 @@ impl FocusSnapshot {
             stable = 0;
             if resent < 2 {
                 resent += 1;
-                reasserted = restore();
+                reasserted = self.reassert(&x, wm_only);
             }
         }
         if !report.restored {
@@ -964,20 +952,6 @@ impl FocusSnapshot {
     }
 }
 
-/// A direct edit usually stays entirely inside a single widget. With
-/// independent input, toolkits can still activate the toplevel on commit.
-/// Keep the guard around the whole edit, including a failed partial one.
-pub(crate) fn edit<T>(_pid: u32, body: impl FnOnce() -> Result<T>) -> Result<T> {
-    #[cfg(feature = "experimental-live")]
-    {
-        if super::private_xvfb::enabled(_pid) {
-            return live::private_edit(_pid, body);
-        }
-        live::before_edit(_pid);
-    }
-    body()
-}
-
 /// Run `body` (a background delivery) between a snapshot and a restore.
 /// The restore runs whether or not the body succeeded: a delivery that fails
 /// after it opened a popup or let the app take the focus must still give the
@@ -987,18 +961,9 @@ pub fn guarded<T>(
     target_pid: Option<u32>,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<FocusGuardReport>)> {
-    // Live plans must stop even if the focus transfer was successfully
-    // repaired. run_steps can otherwise reduce the warning to a success.
-    #[cfg(feature = "experimental-live")]
-    if let Some(pid) = target_pid.filter(|&p| super::private_xvfb::enabled(p)) {
-        return live::private_edit(pid, body).map(|value| (value, None));
-    }
-    let snapshot = FocusSnapshot::capture();
-    #[cfg(feature = "experimental-live")]
-    if let (Some(pid), Some(before)) = (target_pid, &snapshot) {
-        live::background_delivery(pid, before);
-    }
-    restore_after(snapshot, body, |s| s.restore_if_changed(target_pid))
+    restore_after(FocusSnapshot::capture(), body, |s| {
+        s.restore_if_changed(target_pid)
+    })
 }
 
 /// [`guarded`] for a body that has already let the desktop settle (the MPX

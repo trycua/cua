@@ -30,11 +30,6 @@ struct Driver {
 }
 type Windows = BTreeMap<u64, Value>;
 
-// A native edit receipt can precede an app's asynchronous validation,
-// sheet or confirmation prompt. Share the same short reaction budget with
-// drag settling. This cannot rule out a later transition.
-const REACTION: Duration = Duration::from_millis(350);
-
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
     driver.target.verify()?;
     let result = driver.sdk.call_tool(name.into(), args.to_string()).await;
@@ -53,7 +48,21 @@ fn structured(reply: &ToolResult) -> Result<Value> {
     )?)
 }
 
-fn image(images: &[ImageContent]) -> Result<Value> {
+fn window_image(window: u64, images: &[ImageContent], data: &Value) -> Result<Value> {
+    // A parent explicitly selected behind a modal must not yield an
+    // actionable view, even when the dialog does not overlap its pixels.
+    ensure!(
+        !data["dialogs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|dialog| dialog["modal"] == true && dialog["transient_for"] == window),
+        "a modal dialog blocks this window"
+    );
+    ensure!(
+        data["screenshot_composited"] != true,
+        "a window-only capture is unavailable"
+    );
     let [frame] = images else {
         bail!("no unique frame")
     };
@@ -64,25 +73,14 @@ fn image(images: &[ImageContent]) -> Result<Value> {
     Ok(json!({"type":"image","mimeType":frame.mime_type,"data":frame.data_base64}))
 }
 
-fn window_image(images: &[ImageContent], data: &Value) -> Result<Value> {
-    ensure!(
-        data["screenshot_composited"] != true,
-        "a window-only capture is unavailable"
-    );
-    image(images)
-}
-
 fn text(s: impl AsRef<str>) -> Value {
     json!({"type":"text","text":s.as_ref()})
 }
 
 struct Live {
     preview: preview::Publisher,
-    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-    private_input: Option<platform_linux::input::private_xvfb::Grant>,
     driver: Driver,
     foreground: bool,
-    desktop_hover: bool,
     camera: Option<Camera>,
     windows: Windows,
     view: Option<View>,
@@ -134,24 +132,6 @@ fn select(previous: &Windows, now: &Windows, current: Option<u64>) -> Option<u64
     }
 }
 
-// An explicit desktop grant permits a *hover*, never desktop clicks.
-// For this X11 path require a one-to-one image instead of guessing a scale.
-fn desktop_point(view: &View, bounds: &Value, [x, y]: [u32; 2]) -> Result<(i32, i32)> {
-    let (w, h) = view.pixels.context("missing action frame")?;
-    ensure!(
-        bounds["width"] == w && bounds["height"] == h && u64::from(x) < w && u64::from(y) < h,
-        "desktop hover needs a 1:1 window frame"
-    );
-    let offset = |key: &str, delta: u32| {
-        bounds[key]
-            .as_i64()
-            .and_then(|v| v.checked_add(i64::from(delta)))
-            .and_then(|v| i32::try_from(v).ok())
-            .context("invalid desktop bounds")
-    };
-    Ok((offset("x", x)?, offset("y", y)?))
-}
-
 // A direct action receipt reports dispatch through effect, whereas
 // run_steps reports ok. Neither means the app achieved the desired result.
 fn dispatched(direct: bool, data: &Value) -> bool {
@@ -177,20 +157,12 @@ impl Live {
         }
     }
 
-    fn delivery_notice(&self) -> String {
-        let mut notice = String::from(if self.foreground {
+    fn delivery_notice(&self) -> &'static str {
+        if self.foreground {
             "Foreground delivery can change focus and move the pointer."
         } else {
-            "Background delivery targets this app without switching to foreground input. Named controls can work behind other windows. The app can still open dialogs."
-        });
-        if self.desktop_hover {
-            notice.push_str(" Hover moves the desktop pointer and may show other apps.");
+            "Background delivery cannot switch to foreground input."
         }
-        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        if self.private_input.is_some() {
-            notice.push_str(" Private Xvfb has a separate pointer and keyboard. Pixel input requires an exposed point. Named controls can work under cover.");
-        }
-        notice
     }
 
     async fn windows(&self, log: &mut Journal) -> Result<Windows> {
@@ -213,17 +185,7 @@ impl Live {
         Ok((windows, front))
     }
 
-    async fn dispatch(
-        &self,
-        window: u64,
-        session: &str,
-        step: &Value,
-        desktop: Option<(i32, i32)>,
-    ) -> Result<ToolResult> {
-        if let Some((x, y)) = desktop {
-            let args = json!({"scope":"desktop","session":session,"x":x,"y":y,"dwell_ms":1200});
-            return call(&self.driver, "move_cursor", args).await;
-        }
+    async fn dispatch(&self, window: u64, session: &str, step: &Value) -> Result<ToolResult> {
         let mut args = json!({
             "pid":self.driver.target.pid,
             "window_id":window,
@@ -234,21 +196,6 @@ impl Live {
             // invoke_menu is a direct SDK action, outside run_steps.
             args["path"] = menu["path"].clone();
             "invoke_menu"
-        } else if let Some(tree) = step.get("live_tree") {
-            args["session"] = json!("live-actor");
-            for key in [
-                "element_token",
-                "action",
-                "readout",
-                "selected_tab",
-                "position",
-                "name",
-            ] {
-                if let Some(value) = tree.get(key) {
-                    args[key] = value.clone();
-                }
-            }
-            "live_tree"
         } else {
             args["steps"] = json!([step]);
             "run_steps"
@@ -264,8 +211,6 @@ impl Live {
 
     async fn stop(&mut self) {
         self.stopped = true;
-        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        self.private_input.take();
         self.view = None;
         self.windows.clear();
         self.stop_camera().await;
@@ -308,7 +253,7 @@ impl Live {
             }
             if self.windows.is_empty() && turn.window.is_none() && now.len() > 1 && front.is_some()
             {
-                log.push("Showing the frontmost window of this app. Inspect dialogs before editing. Use window to switch.");
+                log.push("Showing the frontmost window of this app.");
                 front
             } else {
                 turn.window
@@ -338,12 +283,6 @@ impl Live {
                 }
                 Ok(steps) => {
                     self.run_plan(&view, &turn.actions, steps, log).await?;
-                    if !log.failed && matches!(turn.actions.last(), Some(program::Action::Drag(_)))
-                    {
-                        if let Some(camera) = &mut self.camera {
-                            camera.settle().await;
-                        }
-                    }
                     now = self.windows(log).await?;
                 }
             }
@@ -379,9 +318,7 @@ impl Live {
         for _ in 0..2 {
             let Some(id) = next else { break };
             if self.camera.is_none() && source.is_none() {
-                let prepared =
-                    Source::prepare(&self.driver, id, !self.foreground && !self.desktop_hover)
-                        .await?;
+                let prepared = Source::prepare(&self.driver, id).await?;
                 if prepared.started_stream() {
                     // Stream startup can be much slower than a snapshot.
                     // Re-establish the observation baseline while the stream
@@ -425,8 +362,7 @@ impl Live {
         }
         log.push(format!("Windows in authorized app: {}", json!(listed)));
         if let Some((id, result, source)) = observation {
-            self.observe(id, result, source, turn.image_only, log)
-                .await?;
+            self.observe(id, result, source, turn.image_only, log)?;
         } else if next.is_some() {
             log.fail("Windows are still changing. Observe again before continuing.");
         } else {
@@ -471,33 +407,14 @@ impl Live {
         steps: Vec<Value>,
         log: &mut Journal,
     ) -> Result<()> {
-        let mut watch_until = Instant::now();
-        let deadline = watch_until + Duration::from_secs(10);
-        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        let keys = platform_linux::input::focus_guard::live::KeyRun::default();
-        for (i, (action, mut step)) in actions.iter().zip(steps).enumerate() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for (i, (action, step)) in actions.iter().zip(steps).enumerate() {
             // A dialog must never inherit the rest of its parent's plan.
             let n = i + 1;
-            // Let consecutive field edits run together. Before an activation,
-            // watch for a delayed dialog for the balance of the last edit's
-            // budget. Always revalidate coordinates *after* this wait.
-            if action.activates()
-                && Instant::now() < watch_until
-                && (self.windows(log).await? != self.windows
-                    || self
-                        .wait(program::WaitFor::Window, watch_until, log)
-                        .await?
-                        != self.windows)
-            {
-                log.fail(format!(
-                    "Stopped before action {n}: window changed after editing."
-                ));
-                break;
-            }
             if action.uses_pixels() {
                 let camera = self.camera.as_mut().context("preview stopped")?;
                 if let Err(reason) = camera.verify_pixels().await {
-                    log.fail(format!("Stopped before action {n}: {reason}. Use the new view. Prefer a control name or row if available."));
+                    log.fail(format!("Stopped before action {n}: {reason}."));
                     break;
                 }
             }
@@ -515,41 +432,15 @@ impl Live {
                 log.fail(format!("Stopped before action {n}: {reason}."));
                 break;
             }
-            let desktop = match action {
-                program::Action::Hover(point) if self.desktop_hover => Some(desktop_point(
-                    view,
-                    &self.windows[&view.window]["bounds"],
-                    *point,
-                )?),
-                program::Action::Hover(_) => {
-                    // Without a typed target move_cursor only animates the overlay.
-                    step["move_cursor"]["target"] = json!({"kind":"window","pid":self.driver.target.pid,"window_id":view.window});
-                    None
-                }
-                _ => None,
-            };
             let started = Instant::now();
-            let reply = {
-                #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-                let _target = platform_linux::input::focus_guard::live::for_window(
-                    self.driver.target.pid,
-                    view.window,
-                    action.observed_by_host(n == actions.len()),
-                    (self.private_input.is_some() && action.typing())
-                        .then(|| (&keys, actions.get(n).is_some_and(program::Action::typing))),
-                )?;
-                log.begin(action);
-                self.dispatch(view.window, action.session(), &step, desktop)
-                    .await?
-            };
+            log.begin(action);
+            let reply = self.dispatch(view.window, action.session(), &step).await?;
             let data = if reply.is_error {
                 structured(&reply).unwrap_or_default()
             } else {
                 structured(&reply)?
             };
-            let direct = desktop.is_some()
-                || step.get("live_tree").is_some()
-                || matches!(action, program::Action::Menu(_));
+            let direct = matches!(action, program::Action::Menu(_));
             let ok = !reply.is_error && dispatched(direct, &data);
             if !ok
                 && (reply.error_code.as_deref() == Some("background_unavailable")
@@ -557,18 +448,9 @@ impl Live {
             {
                 // The SDK can recommend explicit foreground escalation. A
                 // live actor has no authority to change the host's grant.
-                #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-                if self.private_input.is_some() {
-                    log.push(format!("Action {n}: background_unavailable for this route. The host permits private keyboard input and clicks at exposed points."));
-                    log.receipt(false);
-                    break;
-                }
-                let alternative = if self.menus() {
-                    " or an exact native menu path"
-                } else {
-                    ""
-                };
-                log.push(format!("Action {n}: background_unavailable. This input cannot run in the background. Try a named control{alternative}. Only the host can grant foreground input."));
+                log.push(format!(
+                    "Action {n}: background_unavailable. Only the host can grant foreground input."
+                ));
             } else {
                 let receipt = reply
                     .text
@@ -583,18 +465,13 @@ impl Live {
             if !ok {
                 break;
             }
-            if action.edits() {
-                watch_until = (Instant::now() + REACTION).min(deadline);
-            }
             if action.is_text_block() {
-                // A spreadsheet can still be processing queued keys after
+                // An app may still be processing queued keys after
                 // type_text returns. Do not blindly advance past that edit.
                 let camera = self.camera.as_mut().context("preview stopped")?;
                 let until = (Instant::now() + Duration::from_millis(1500)).min(deadline);
-                if camera.response_since(started, until).await {
-                    camera.settle().await;
-                } else {
-                    let pending = format!("Action {n}: text was sent but no new visual response was seen. It may still arrive. Observe with wait_for:change before repeating input.");
+                if !camera.response_since(started, until).await {
+                    let pending = format!("Action {n}: text was sent but no new visual response was seen. The result is uncertain.");
                     if n < actions.len() {
                         log.fail(pending);
                         break;
@@ -602,15 +479,11 @@ impl Live {
                     log.push(pending);
                 }
             }
-            if desktop.is_some() && !reply.images.is_empty() {
-                log.push("Hover popup (observation only):");
-                log.content.push(image(&reply.images)?);
-            }
         }
         Ok(())
     }
 
-    async fn observe(
+    fn observe(
         &mut self,
         id: u64,
         r: ToolResult,
@@ -619,7 +492,7 @@ impl Live {
         log: &mut Journal,
     ) -> Result<()> {
         let data = structured(&r)?;
-        let frame = window_image(&r.images, &data)?;
+        let frame = window_image(id, &r.images, &data)?;
         self.generation += 1;
         let pixels = if data["screenshot_frame_valid"] == true {
             data["screenshot_width"]
@@ -628,22 +501,9 @@ impl Live {
         } else {
             None
         };
-        let grid = data["live_sheet"].as_array().filter(|_| !image_only);
-        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        let sheet = grid
-            .filter(|_| pixels.is_some() && (self.private_input.is_some() || self.foreground))
-            .and_then(|_| program::Sheet::from_elements(&data["elements"]));
-        #[cfg(not(all(target_os = "linux", feature = "experimental-live")))]
-        let sheet: Option<program::Sheet> = None;
-        let (tree, partial) = if let Some(cells) = grid {
-            let address = sheet.as_ref().map(|s| s.address.as_str());
+        let (tree, partial) = if image_only {
             (
-                context::spreadsheet(&data["elements"], cells, address),
-                false,
-            )
-        } else if image_only {
-            (
-                "Image only. Observe with {} for numbered controls and cell addressing.".to_owned(),
+                "Image only. Observe with {} for numbered controls.".to_owned(),
                 false,
             )
         } else {
@@ -658,6 +518,7 @@ impl Live {
             )
         };
         self.view = Some(View {
+            pid: self.driver.target.pid,
             id: self.generation,
             window: id,
             // Some SDKs preserve an earlier snapshot on a capture-only
@@ -668,7 +529,6 @@ impl Live {
                 data["snapshot_id"].as_str().map(str::to_owned)
             },
             pixels,
-            sheet,
         });
         log.push(format!(
             "Current view {} · window {id}. {}\n{}",
@@ -681,18 +541,7 @@ impl Live {
             tree
         ));
         if partial {
-            log.push("Partial accessibility context. Missing controls may still be present. Use query to focus on specific text.");
-        }
-        if cfg!(target_os = "linux")
-            && self.menus()
-            && data["elements"].as_array().into_iter().flatten().any(|el| {
-                el["role"] == "table cell"
-                    && el["actions"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|name| name == "expand or contract"))
-            })
-        {
-            log.push(r#"Tree rows support {"tree":{"row":3,"action":"expand"}}. Use the numbered cell with the group name. Read the new rows, then use action "open" on a leaf. This also works behind other windows."#);
+            log.push("Partial accessibility context. Some controls may be omitted.");
         }
         if pixels.is_none() {
             log.push("Image for observation only. Coordinate input unavailable.");
@@ -714,48 +563,14 @@ impl Live {
             ));
             self.camera = Some(camera);
         }
-        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        if let (Some(_), Some(size)) = (&self.private_input, pixels) {
-            let pid = self.driver.target.pid;
-            if let Ok(Ok(rects)) = tokio::task::spawn_blocking(move || {
-                platform_linux::input::private_xvfb::drag_obstructions(pid, id, size)
-            })
-            .await
-            {
-                if !rects.is_empty() {
-                    log.push(format!(
-                        "Drag paths must avoid covered areas [left,top,right,bottom]: {}. Use uncovered points for clicks that set the caret. Named controls can work under cover.",
-                        json!(rects)
-                    ));
-                }
-            }
-        }
         log.content.push(frame);
         Ok(())
     }
 }
 
-pub(super) fn run(
-    pid: u32,
-    foreground: bool,
-    desktop_hover: bool,
-    private_xvfb: bool,
-) -> Result<()> {
-    #[cfg(not(all(target_os = "linux", feature = "experimental-live")))]
-    ensure!(!private_xvfb, "private pointer requires Linux Xvfb");
-    if desktop_hover {
-        #[cfg(target_os = "linux")]
-        ensure!(
-            platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11,
-            "desktop hover requires Linux X11"
-        );
-        #[cfg(not(target_os = "linux"))]
-        bail!("desktop hover requires Linux X11");
-    }
+pub(super) fn run(pid: u32, foreground: bool) -> Result<()> {
     let target = Arc::new(target::Target::bind(pid)?);
     crate::configure_startup_permission_mode(None, false, None, false, &[])?;
-    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-    platform_linux::input::focus_guard::live::dedicate_to(pid)?;
     let driver = Driver {
         sdk: crate::direct_driver()?,
         target,
@@ -763,25 +578,15 @@ pub(super) fn run(
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, foreground, desktop_hover, private_xvfb))
+    rt.block_on(session(driver, foreground))
 }
 
-async fn session(
-    driver: Driver,
-    foreground: bool,
-    desktop_hover: bool,
-    _private_xvfb: bool,
-) -> Result<()> {
+async fn session(driver: Driver, foreground: bool) -> Result<()> {
     let (preview, viewer) = preview::channel();
     let mut live = Live {
         preview,
-        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-        private_input: _private_xvfb
-            .then(|| platform_linux::input::private_xvfb::authorize(driver.target.pid))
-            .transpose()?,
         driver,
         foreground,
-        desktop_hover,
         camera: None,
         windows: Windows::new(),
         view: None,
@@ -798,52 +603,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn screen_region_fallback_cannot_become_a_window_frame() {
+    fn only_isolated_unblocked_windows_can_supply_frames() {
         let shot = [ImageContent {
             mime_type: "image/png".into(),
             data_base64: "eA==".into(),
         }];
         assert_eq!(
-            window_image(&shot, &json!({"screenshot_composited":true}))
+            window_image(1, &shot, &json!({"screenshot_composited":true}))
                 .unwrap_err()
                 .to_string(),
             "a window-only capture is unavailable"
         );
-        assert_eq!(window_image(&shot, &json!({})).unwrap()["data"], "eA==");
+        let data = json!({"dialogs":[{"modal":true, "transient_for":1}]});
+        assert_eq!(
+            window_image(1, &shot, &data).unwrap_err().to_string(),
+            "a modal dialog blocks this window"
+        );
+        assert_eq!(window_image(2, &shot, &data).unwrap()["data"], "eA==");
     }
 
     #[test]
-    fn hover_can_return_popup_evidence_without_claiming_the_effect() {
-        let sent = json!({"effect":"unverifiable","route":"global_input"});
+    fn menu_and_batch_receipts_have_distinct_success_fields() {
+        let sent = json!({"effect":"unverifiable"});
         assert!(dispatched(true, &sent));
         assert!(!dispatched(false, &sent));
         assert!(!dispatched(true, &json!({"effect":"refused"})));
         assert!(!dispatched(true, &json!({"ok":true})));
-    }
-
-    #[test]
-    fn desktop_hover_needs_a_valid_one_to_one_frame_and_signed_origin() {
-        let view = View {
-            id: 1,
-            window: 10,
-            snapshot: None,
-            sheet: None,
-            pixels: Some((120, 80)),
-        };
-        let bounds = json!({"x":-130,"y":40,"width":120,"height":80});
-        assert_eq!(desktop_point(&view, &bounds, [50, 40]).unwrap(), (-80, 80));
-        assert_eq!(
-            desktop_point(&view, &bounds, [120, 40])
-                .unwrap_err()
-                .to_string(),
-            "desktop hover needs a 1:1 window frame"
-        );
-        assert_eq!(
-            desktop_point(&view, &json!({"width":240,"height":160}), [50, 40])
-                .unwrap_err()
-                .to_string(),
-            "desktop hover needs a 1:1 window frame"
-        );
     }
 
     #[test]

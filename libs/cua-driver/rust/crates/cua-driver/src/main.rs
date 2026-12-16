@@ -792,13 +792,8 @@ fn dispatch() -> i32 {
             );
         }
         #[cfg(any(feature = "experimental-live", test))]
-        cli::Command::Live {
-            pid,
-            foreground,
-            desktop_hover,
-            private_xvfb,
-        } => {
-            let run = move || match live::run(pid, foreground, desktop_hover, private_xvfb) {
+        cli::Command::Live { pid, foreground } => {
+            let run = move || match live::run(pid, foreground) {
                 Ok(()) => 0,
                 Err(error) => {
                     eprintln!("cua-driver live: {error}");

@@ -808,12 +808,10 @@ pub fn focus_token(pid: u32, token: &TokenElement) -> Result<bool> {
 
 /// Type into the token's editable.
 pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()> {
-    crate::input::focus_guard::edit(pid, || {
-        token.act(
-            |object| native::type_into_editable_ref(object, text),
-            |idx| native::type_into_editable_at(pid, idx, text),
-        )
-    })
+    token.act(
+        |object| native::type_into_editable_ref(object, text),
+        |idx| native::type_into_editable_at(pid, idx, text),
+    )
 }
 
 /// [`set_value`] on the token's element. `Err` messages starting with
@@ -831,21 +829,19 @@ pub(crate) fn write_token_value(
     token: &TokenElement,
     value: &str,
 ) -> Result<Option<String>> {
-    crate::input::focus_guard::edit(pid, || {
-        token
-            .act(
-                |object| match native::set_value_ref(object, value) {
-                    // A missing value route is the element's own answer, not a
-                    // failure to reach it, so it is never re-resolved.
-                    Err(error) if native::is_no_value_route(&error) => {
-                        Ok(select_option(object, value).unwrap_or(Err(error)).map(Some))
-                    }
-                    done => done.map(|()| Ok(None)),
-                },
-                |idx| Ok(native::set_value(pid, idx, value).map(|()| None)),
-            )
-            .and_then(|done| done)
-    })
+    token
+        .act(
+            |object| match native::set_value_ref(object, value) {
+                // A missing value route is the element's own answer, not a
+                // failure to reach it, so it is never re-resolved.
+                Err(error) if native::is_no_value_route(&error) => {
+                    Ok(select_option(object, value).unwrap_or(Err(error)).map(Some))
+                }
+                done => done.map(|()| Ok(None)),
+            },
+            |idx| Ok(native::set_value(pid, idx, value).map(|()| None)),
+        )
+        .and_then(|done| done)
 }
 
 /// The open popup of the token's combo box: activate the option `value`

@@ -15,11 +15,7 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver/src/live/**"
       - "libs/cua-driver/rust/crates/cua-driver/src/cli.rs"
       - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard/**"
-      - "libs/cua-driver/rust/crates/platform-linux/src/input/private_xvfb.rs"
-      - "libs/cua-driver/rust/crates/platform-linux/src/input/private_xvfb/**"
       - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard.rs"
-      - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard/**"
-      - "libs/cua-driver/rust/crates/platform-linux/src/input/foreground.rs"
       - "libs/cua-driver/rust/crates/platform-windows/src/wgc.rs"
       - "libs/cua-driver/rust/crates/platform-windows/src/wgc/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/src/window_state_view.rs"
@@ -67,17 +63,14 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            libreoffice-calc libreoffice-gtk3
-            xvfb xdotool dbus-x11 at-spi2-core openbox python3-gi gir1.2-gtk-3.0 clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev libxdo-dev libssl-dev
+            xvfb dbus-x11 at-spi2-core openbox python3-gi gir1.2-gtk-3.0 clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev libxdo-dev libssl-dev
       - name: Build cua-driver
         run: cargo build --release --locked -p cua-driver --features experimental-live --manifest-path libs/cua-driver/rust/Cargo.toml
       - name: Run live smoke
         run: |
-          # No software cursor rendering for the independent master.
-          # Core pointer position and focus are checked through X11.
-          xvfb-run -a --server-args="-screen 0 1920x1080x24 -nocursor" \
+          xvfb-run -a --server-args="-screen 0 1920x1080x24" \
             dbus-run-session -- bash -c \
-            "openbox >/tmp/openbox.log 2>&1 & sleep 2; python3 scripts/ci/cua-driver-live-smoke/smoke.py --check-live --check-private-xvfb --check-chromium --check-calc --driver libs/cua-driver/rust/target/release/cua-driver --out artifacts/live-smoke/linux"
+            "openbox >/tmp/openbox.log 2>&1 & sleep 2; python3 scripts/ci/cua-driver-live-smoke/smoke.py --check-live --driver libs/cua-driver/rust/target/release/cua-driver --out artifacts/live-smoke/linux"
       - name: Upload smoke evidence
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4

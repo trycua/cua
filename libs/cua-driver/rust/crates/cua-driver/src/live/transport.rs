@@ -136,10 +136,9 @@ async fn requests(live: &mut Live, mut viewer: Viewer, out: &Output) -> Result<(
             }
             "ping" => Response::ok(id, json!({})),
             method if method.starts_with("resources/") => viewer.request(&req, id),
-            "tools/list" => Response::ok(
-                id,
-                program::inventory(&live.delivery_notice(), live.menus()),
-            ),
+            "tools/list" => {
+                Response::ok(id, program::inventory(live.delivery_notice(), live.menus()))
+            }
             "tools/call" => {
                 let turn = match parse_turn(&req) {
                     Ok(turn) => turn,

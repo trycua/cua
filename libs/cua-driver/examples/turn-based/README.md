@@ -139,13 +139,11 @@ If a field has no writable route on private Xvfb, click an exposed point inside 
 
 When a private edit disturbs the desktop, Driver stops the plan and reports the focus outcome. It tries to return focus when the target took it. A restored focus can still interrupt a user. Treat that outcome as interference in an evaluation. Check what landed before continuing.
 
-When a private Xvfb view reports **Spreadsheet. Current cell**, use `{"click":"B2"}` to select a cell, even offscreen. The driver resolves the native GTK grid and verifies the new address in a separate field before sending more input. Use `{"name":"B2"}` as the click target to request a literal label. After changing sheets, read the new view first. A startup view can contain just the menus.
+### Native spreadsheet views
 
-```json
-{"view":2,"actions":[{"click":"B2"},{"insert":"Ada"},{"key":"enter"}]}
-```
+An X11 view of a single GTK spreadsheet grid can include numbered tabs, the editor text and a sample of visible nonempty cell values. Sampling follows the grid's own hit tests and is limited to 160 cells and 360 ms. It can omit populated cells. A `query` returns matching controls and `{}` restores the grid view.
 
-Without that capability, select an exposed cell in the current image or navigate with arrow keys. Check the address before replacing a value. Entering an address in the name box can bring the spreadsheet forward. Backspace may open a dialog. Use Enter to commit and verify the result before saving. A keyboard receipt alone cannot confirm the file changed.
+When foreground or private Xvfb input is enabled and the grid has one address field, `{"click":"B2"}` selects a cell and `{"click":{"name":"B2"}}` targets a literal label. Driver checks the native cell and its address readout. A numbered tab takes a separate call. Driver checks the selection again before focusing a cell. The address field itself is read-only on this route.
 
 ## Exercise it locally
 

@@ -655,8 +655,11 @@ fn harness_gtk3_foreground_click_respects_overlay_stacking() {
                     refused.text()
                 );
                 assert!(
-                    refused.text().contains("btn-overlay-banner"),
-                    "the refusal names the wrong owner: {}",
+                    refused.text().contains("btn-overlay-banner")
+                        && refused.text().contains("No click was sent")
+                        && !refused.text().contains("click by pixel")
+                        && !refused.text().contains("Use pixel x,y"),
+                    "the refusal must identify the obstruction without suggesting a bypass: {}",
                     refused.text()
                 );
                 std::thread::sleep(Duration::from_millis(250));

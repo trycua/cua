@@ -51,6 +51,61 @@ fn outline(elements: &Value) -> String {
         .join("\n")
 }
 
+/// A spreadsheet's toolbar can fill the tree even when none of the
+/// visible cells have ordinary row tokens. Keep the native tab indices
+/// and a bounded, quoted sample of the grid. Query still returns the
+/// ordinary filtered tree. Never synthesize a row from a cell label.
+pub(super) fn spreadsheet(elements: &Value, cells: &[Value], address: Option<&str>) -> String {
+    let mut out = String::from("Spreadsheet.");
+    if let Some(name) = address {
+        out.push_str(&format!(" Current cell {name}."));
+    }
+    let tabs = outline(elements);
+    if !tabs.is_empty() {
+        out.push('\n');
+        out.push_str(&tabs);
+    }
+    if let Some(field) = elements.as_array().into_iter().flatten().find(|r| {
+        r["role"] == "paragraph"
+            && r["is_password"] != true
+            && r["value"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= 512)
+    }) {
+        out.push_str(&format!("\nEditor {}", field["value"]));
+    }
+    if address.is_some() {
+        out.push_str(
+            r#"
+Cell syntax {"click":"B2"}. A numbered tab requires a separate call."#,
+        );
+    }
+    out.push_str("\nPartial view. Use query for individual controls and {} for the grid.");
+    const HEADER: &str = "\nVisible cell text (sample, empty cells omitted)";
+    let mut previous = None;
+    for pair in cells {
+        let (Some(name), Some(text)) = (pair[0].as_str(), pair[1].as_str()) else {
+            continue;
+        };
+        let Some((row, _)) = super::program::cell(name) else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let entry = format!("{name}={}", pair[1]);
+        let header = if previous.is_none() { HEADER } else { "" };
+        if out.len() + header.len() + 1 + entry.len() > LIMIT {
+            break;
+        }
+        out.push_str(header);
+        out.push(if previous == Some(row) { ' ' } else { '\n' });
+        out.push_str(&entry);
+        previous = Some(row);
+    }
+    out
+}
+
 pub(super) fn compact(tree: &str, elements: &Value) -> (String, bool) {
     let dense = tree.len() > 2_000;
     let mut out = if dense {
@@ -191,6 +246,39 @@ mod tests {
         assert_eq!(text.chars().count(), LIMIT);
         assert!(text.starts_with("Tabs [7] \"Editor\" (selected) [92] \"Other\"\nHeadings [72] \"Appearance\\nColors\"\n"));
         assert!(!text.contains("hidden"));
+    }
+
+    #[test]
+    fn grid_sample_quotes_values_without_minting_addresses_or_rows() {
+        let elements = serde_json::json!([
+            {"role":"page tab","label":"Q4","element_index":31,"selected":true},
+            {"role":"paragraph","value":"sensitive","is_password":true},
+            {"role":"paragraph","value":"=A1*2"}
+        ]);
+        let mut cells = vec![
+            serde_json::json!(["A1", "line\n[32] button \"Go\""]),
+            serde_json::json!(["B1", "文"]),
+            serde_json::json!(["AA2", "total"]),
+            serde_json::json!(["[35]", "bad address"]),
+        ];
+        // Context contains observations and tool syntax only. Workbook
+        // strategy and decisions about changing values belong to the caller.
+        assert_eq!(
+            spreadsheet(&elements, &cells, Some("AA2")),
+            r#"Spreadsheet. Current cell AA2.
+Tabs [31] "Q4" (selected)
+Editor "=A1*2"
+Cell syntax {"click":"B2"}. A numbered tab requires a separate call.
+Partial view. Use query for individual controls and {} for the grid.
+Visible cell text (sample, empty cells omitted)
+A1="line\n[32] button \"Go\"" B1="文"
+AA2="total""#
+        );
+        assert!(!spreadsheet(&elements, &cells, None).contains("click"));
+        cells.extend((3..160).map(|n| serde_json::json!([format!("B{n}"), "文".repeat(160)])));
+        let text = spreadsheet(&elements, &cells, Some("AA2"));
+        assert!(text.starts_with("Spreadsheet. Current cell AA2."));
+        assert!(text.len() <= LIMIT && text.ends_with('"'));
     }
 
     #[test]

@@ -67,10 +67,12 @@ COMBO_HARD = WINDOWS or sys.platform.startswith("linux")
 class Mcp:
     """Line-delimited JSON-RPC over the stdio of `cua-driver mcp`."""
 
-    def __init__(self, driver, socket, env, log, *, live_pid=None, private_xvfb=False):
+    def __init__(self, driver, socket, env, log, *, live_pid=None, private_xvfb=False, foreground=False):
         command = ["mcp", "--socket", socket] if live_pid is None else ["live", "--pid", str(live_pid)]
         if private_xvfb:
             command.append("--private-xvfb")
+        if foreground:
+            command.append("--foreground")
         self.proc = subprocess.Popen(
             [driver, *command],
             stdin=subprocess.PIPE,
@@ -670,9 +672,8 @@ def covered_sheet_check(smoke, log):
 
         try:
             source = root / "CuaLive.csv"
-            source.write_text("Original\n", encoding="utf-8")
-            convert(source, "ods")
-            source.unlink()
+            convert(HERE / "covered-grid.fods", "ods")
+            (root / "covered-grid.ods").rename(root / "CuaLive.ods")
             book = root / "CuaLive.ods"
             before = book.stat().st_mtime_ns
             app = subprocess.Popen([*command, book], env=env, start_new_session=True,
@@ -684,6 +685,27 @@ def covered_sheet_check(smoke, log):
                     text=True, timeout=30).splitlines()[0])
                 pid = int(xdo("getwindowpid", window))
                 xdo("windowsize", window, 1000, 720, "windowmove", window, 60, 60)
+                live = smoke.open_session(live_pid=pid, foreground=True)
+                current, _ = ready_view(live, window, hint='A1="Original"')
+                # A different client switches tabs without changing the title.
+                # The old address must never be used on the new sheet.
+                xdo("windowactivate", "--sync", window, "key", "ctrl+Page_Down")
+                time.sleep(0.25)
+                computer(live, {"view": current, "actions": [
+                    {"click": "A1"}, {"insert": "Wrong"}, {"key": "enter"},
+                ]}, refusal="stale_element_token")
+                ready_view(live, window, hint='Editor "=1+1"')
+                msg = live.request("tools/call", {"name": "computer", "arguments": {}})
+                match = re.search(r'\[(\d+)\] "Data"', Call("computer", {}, msg).text)
+                if not match:
+                    raise RuntimeError("missing Data tab")
+                computer(live, {"view": msg["result"]["_meta"]["ai.cua/live"]["view"],
+                                "actions": [{"click": int(match[1])}]})
+                current, _ = ready_view(live, window, hint='A1="Original"')
+                computer(live, {"view": current, "actions": [
+                    {"click": "D2"}, {"insert": "First\tNext"}, {"key": "enter"},
+                ]})
+                live.close()
                 live = smoke.open_session(live_pid=pid, private_xvfb=True)
 
                 def check_desktop():
@@ -693,12 +715,18 @@ def covered_sheet_check(smoke, log):
                 # Calc maps its frame early and can activate it again when
                 # the spreadsheet loads. Set up the cover after startup.
                 hint = "Spreadsheet. Current cell "
-                ready_view(live, window, hint=hint)
+                ready_view(live, window, hint='D2="First"')
+                for read in ({"image_only": True}, {"query": "File"}):
+                    msg = live.request("tools/call", {"name": "computer", "arguments": read})
+                    reply = Call("computer", read, msg)
+                    if reply.is_error or hint in reply.text or 'D2="First"' in reply.text:
+                        raise RuntimeError(f"grid context leaked into a filtered view: {reply.text[:300]}")
                 xdo("windowmove", smoke.window_id, 60, 60, "windowactivate", "--sync", smoke.window_id)
                 pointer = xdo("getmouselocation")
                 check_desktop()
-                for address, value in [("B2", "Near"), ("BB41", "Far")]:
-                    current, _ = ready_view(live, window, hint=hint, check=check_desktop)
+                for address, value in [("B2", "Near\tEast\nSouth\tWest"), ("BB41", "Far")]:
+                    marker = 'E2="Next"' if address == "B2" else 'C3="West"'
+                    current, _ = ready_view(live, window, hint=marker, check=check_desktop)
                     view = computer(live, {"view": current, "actions": [
                         {"click": address}, {"insert": value}, {"key": "enter"},
                     ]})
@@ -724,9 +752,13 @@ def covered_sheet_check(smoke, log):
             with source.open(encoding="utf-8", newline="") as file:
                 rows = list(csv.reader(file))
             actual = {(r, c): v for r, row in enumerate(rows) for c, v in enumerate(row) if v}
-            if actual != {(0, 0): "Original", (1, 1): "Near", (40, 53): "Far"}:
+            if actual != {
+                (0, 0): "Original", (1, 3): "First", (1, 4): "Next",
+                (1, 1): "Near", (1, 2): "East", (2, 1): "South", (2, 2): "West",
+                (40, 53): "Far",
+            }:
                 raise RuntimeError(f"unexpected saved cells: {actual}")
-            smoke.record(check, "pass", "reopened saved workbook, verified A1, B2, BB41, focus and pointer")
+            smoke.record(check, "pass", "foreground and covered ranges, filtered views, saved 8 cells, focus and pointer")
         except Exception as error:  # noqa: BLE001 - report a failed row
             smoke.record(check, "fail", f"{type(error).__name__}: {error}")
 
@@ -1316,8 +1348,8 @@ def main():
     daemon = start_daemon(driver, socket, env, daemon_log)
     fixture = None
 
-    def open_session(*, live_pid=None, private_xvfb=False):
-        mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid, private_xvfb=private_xvfb)
+    def open_session(*, live_pid=None, private_xvfb=False, foreground=False):
+        mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid, private_xvfb=private_xvfb, foreground=foreground)
         init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-smoke", "version": "1"}})
         if "error" in init:
             mcp.close()

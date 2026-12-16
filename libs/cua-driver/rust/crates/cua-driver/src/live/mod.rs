@@ -188,7 +188,7 @@ impl Live {
         }
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
         if self.private_input.is_some() {
-            notice.push_str(" Private Xvfb has a separate pointer and keyboard. Prefer set for fields and dropdowns even under cover. To navigate, click an exposed point or use tab and arrow keys. Verify the caret before using select_all and insert.");
+            notice.push_str(" Private Xvfb has a separate pointer and keyboard. Pixel input requires an exposed point. Named controls can work under cover.");
         }
         notice
     }
@@ -236,7 +236,14 @@ impl Live {
             "invoke_menu"
         } else if let Some(tree) = step.get("live_tree") {
             args["session"] = json!("live-actor");
-            for key in ["element_token", "action", "readout", "position", "name"] {
+            for key in [
+                "element_token",
+                "action",
+                "readout",
+                "selected_tab",
+                "position",
+                "name",
+            ] {
                 if let Some(value) = tree.get(key) {
                     args[key] = value.clone();
                 }
@@ -552,7 +559,7 @@ impl Live {
                 // live actor has no authority to change the host's grant.
                 #[cfg(all(target_os = "linux", feature = "experimental-live"))]
                 if self.private_input.is_some() {
-                    log.push(format!("Action {n}: background_unavailable for this route. Try set for a field, a single left click at an exposed point, or use tab and arrow keys within the app. Check focus before inserting text."));
+                    log.push(format!("Action {n}: background_unavailable for this route. The host permits private keyboard input and clicks at exposed points."));
                     log.receipt(false);
                     break;
                 }
@@ -621,22 +628,22 @@ impl Live {
         } else {
             None
         };
-        self.view = Some(View {
-            id: self.generation,
-            window: id,
-            // Some SDKs preserve an earlier snapshot on a capture-only
-            // read. It cannot supply rows for an image-only live view.
-            snapshot: if image_only {
-                None
-            } else {
-                data["snapshot_id"].as_str().map(str::to_owned)
-            },
-            pixels,
-            sheet: None,
-        });
-        let (tree, partial) = if image_only {
+        let grid = data["live_sheet"].as_array().filter(|_| !image_only);
+        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        let sheet = grid
+            .filter(|_| pixels.is_some() && (self.private_input.is_some() || self.foreground))
+            .and_then(|_| program::Sheet::from_elements(&data["elements"]));
+        #[cfg(not(all(target_os = "linux", feature = "experimental-live")))]
+        let sheet: Option<program::Sheet> = None;
+        let (tree, partial) = if let Some(cells) = grid {
+            let address = sheet.as_ref().map(|s| s.address.as_str());
             (
-                "Image only. Observe with {} for numbered controls.".to_owned(),
+                context::spreadsheet(&data["elements"], cells, address),
+                false,
+            )
+        } else if image_only {
+            (
+                "Image only. Observe with {} for numbered controls and cell addressing.".to_owned(),
                 false,
             )
         } else {
@@ -650,6 +657,19 @@ impl Live {
                 truncated || data["degraded"] == true || data["truncated"] == true,
             )
         };
+        self.view = Some(View {
+            id: self.generation,
+            window: id,
+            // Some SDKs preserve an earlier snapshot on a capture-only
+            // read. It cannot supply rows for an image-only live view.
+            snapshot: if image_only {
+                None
+            } else {
+                data["snapshot_id"].as_str().map(str::to_owned)
+            },
+            pixels,
+            sheet,
+        });
         log.push(format!(
             "Current view {} · window {id}. {}\n{}",
             self.generation,
@@ -696,20 +716,6 @@ impl Live {
         }
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
         if let (Some(_), Some(size)) = (&self.private_input, pixels) {
-            if tree
-                .lines()
-                .any(|line| line.trim_start().starts_with("- document spreadsheet = "))
-            {
-                if let Some(sheet) = program::Sheet::from_elements(&data["elements"]) {
-                    log.push(format!(
-                        r#"Spreadsheet. Current cell {}. Use {{"click":"B2"}} even under cover. Driver checks the address. Use insert to replace, then Enter to commit (up to 4 such edits per call). Avoid the address box and Backspace, which can activate the app or open dialogs. Switch sheets with the numbered tab in a separate call."#,
-                        sheet.address
-                    ));
-                    self.view.as_mut().context("no current view")?.sheet = Some(sheet);
-                } else {
-                    log.push("Spreadsheet. Use an exposed cell or arrow keys and check the address before inserting. Avoid the name box and Backspace, which can activate the app or open dialogs.");
-                }
-            }
             let pid = self.driver.target.pid;
             if let Ok(Ok(rects)) = tokio::task::spawn_blocking(move || {
                 platform_linux::input::private_xvfb::drag_obstructions(pid, id, size)

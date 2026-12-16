@@ -34,7 +34,8 @@ impl Tool for LiveTree {
                     "session":cua_driver_core::tool_schema::session_schema(),
                     "element_token":cua_driver_core::tool_schema::element_token_schema(),
                     "delivery_mode":crate::input::delivery::delivery_mode_schema(),
-                    "action":{"type":"string","enum":["expand","collapse","open","select"]},
+                    "action":{"type":"string","enum":["expand","collapse","open","select","tab"]},
+                    "selected_tab":cua_driver_core::tool_schema::element_token_schema(),
                     "readout":cua_driver_core::tool_schema::element_token_schema(),
                     "name":{"type":"string","maxLength":10},
                     "position":{"type":"array","items":{"type":"integer","minimum":0},"minItems":2,"maxItems":2}
@@ -63,7 +64,7 @@ impl Tool for LiveTree {
             };
             let t = match prove_token_element(pid, &resolved, "live_tree").await? {
                 // The document heuristic includes native spreadsheets.
-                // select_cell checks the toolkit and the actual parent role.
+                // sheet::select checks the toolkit and the actual parent role.
                 Some(t)
                     if t.observed.role == role
                         && (role == "table" || !t.observed.in_web_content) =>
@@ -77,10 +78,10 @@ impl Tool for LiveTree {
             }
             Ok(t)
         };
-        let role = if action == "select" {
-            "table"
-        } else {
-            "table cell"
+        let role = match action {
+            "select" => "table",
+            "tab" => "page tab",
+            _ => "table cell",
         };
         let row = match resolve(&args, role).await {
             Ok(t) => t,
@@ -93,7 +94,8 @@ impl Tool for LiveTree {
             ) else {
                 return ToolResult::error("missing cell address");
             };
-            if !crate::input::private_xvfb::enabled(pid)
+            if !(crate::input::private_xvfb::enabled(pid)
+                || crate::input::delivery::DeliveryMode::from_args(&args).is_foreground())
                 || !(0..1048576).contains(&at[0])
                 || !(0..16384).contains(&at[1])
             {
@@ -105,7 +107,17 @@ impl Tool for LiveTree {
                 Ok(t) => t,
                 Err(e) => return e,
             };
-            Some((field, at, name.to_owned()))
+            let tab = if let Some(token) = args.get("selected_tab") {
+                let mut selected = args.clone();
+                selected["element_token"] = token.clone();
+                match resolve(&selected, "page tab").await {
+                    Ok(t) => Some(t),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
+            Some((field, tab, at, name.to_owned()))
         } else {
             None
         };
@@ -114,20 +126,28 @@ impl Tool for LiveTree {
         }
         let command = action.to_owned();
         let receipt = match &cell {
-            Some((_, _, name)) => format!("Address field confirms {name}."),
+            Some((_, _, _, name)) => format!("Address field confirms {name}."),
+            None if action == "tab" => format!("Selected tab [{}]. Check the new view.", row.index),
             None => format!("Tree {action} on [{}]. Check the new view.", row.index),
         };
         let result = spawn_blocking_bounded("tree row", foreground_budget(0), move || {
             focus_guard::guarded(Some(pid), || {
-                if let Some((field, at, name)) = cell {
-                    crate::atspi::native::tree::select_cell(
+                if let Some((field, tab, at, name)) = cell {
+                    crate::atspi::native::sheet::select(
                         row.object()?,
                         field.object()?,
+                        tab.as_ref().map(|t| t.object()).transpose()?,
                         at,
                         &name,
                         pid,
                         xid,
                     )
+                } else if command == "tab" {
+                    if crate::atspi::native::tree::select_tab(row.object()?, pid, xid)? {
+                        Ok(true)
+                    } else {
+                        anyhow::bail!("tab selection unavailable")
+                    }
                 } else {
                     crate::atspi::native::tree::perform(row.object()?, &command, pid, xid)
                 }

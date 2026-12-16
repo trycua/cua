@@ -307,10 +307,12 @@ pub struct View {
 pub struct Sheet {
     grid: u32,
     readout: u32,
+    tabs: Vec<u32>,
+    selected: Option<u32>,
     pub address: String,
 }
 
-fn cell(name: &str) -> Option<(u32, u32)> {
+pub(super) fn cell(name: &str) -> Option<(u32, u32)> {
     let i = name.bytes().position(|b| b.is_ascii_digit())?;
     let (letters, digits) = name.split_at(i);
     if !(1..=3).contains(&i)
@@ -342,8 +344,22 @@ impl Sheet {
         if grids.next().is_some() || fields.next().is_some() {
             return None;
         }
+        let mut tabs = Vec::new();
+        let mut selected = None;
+        for tab in rows.iter().filter(|r| r["role"] == "page tab") {
+            let index = tab["element_index"].as_u64()?.try_into().ok()?;
+            tabs.push(index);
+            if tab["selected"] == true && selected.replace(index).is_some() {
+                return None;
+            }
+        }
+        if !tabs.is_empty() && selected.is_none() {
+            return None;
+        }
         Some(Self {
             grid,
+            tabs,
+            selected,
             readout: field["element_index"].as_u64()?.try_into().ok()?,
             address: field["value"].as_str()?.to_owned(),
         })
@@ -409,6 +425,18 @@ impl View {
         for action in &turn.actions {
             if let Some(sheet) = &self.sheet {
                 match action {
+                    Action::Click(target @ (Control::Row(row) | Control::Indexed { row }))
+                        if sheet.tabs.contains(row) =>
+                    {
+                        ensure!(
+                            turn.actions.len() == 1,
+                            "A numbered tab requires a separate call."
+                        );
+                        let mut args = self.target(target)?;
+                        args["action"] = json!("tab");
+                        steps.push(json!({"live_tree":args}));
+                        continue;
+                    }
                     Action::Click(Control::Name(name)) => {
                         if let Some(at) = cell(name) {
                             let mut args = self.target(&Control::Row(sheet.grid))?;
@@ -417,6 +445,10 @@ impl View {
                             args["position"] = json!(at);
                             args["readout"] =
                                 self.target(&Control::Row(sheet.readout))?["element_token"].clone();
+                            if let Some(tab) = sheet.selected {
+                                args["selected_tab"] =
+                                    self.target(&Control::Row(tab))?["element_token"].clone();
+                            }
                             steps.push(json!({"live_tree":args}));
                             continue;
                         }
@@ -428,7 +460,7 @@ impl View {
                     | Action::RightClick(target)
                         if sheet.is_readout(target) =>
                     {
-                        anyhow::bail!("Address box can take foreground focus. Click a single cell by name instead, then insert without pressing Enter first.")
+                        anyhow::bail!("The address field is read-only in this view. Cell addresses are click targets.")
                     }
                     _ => {}
                 }
@@ -572,7 +604,7 @@ pub fn inventory(delivery: &str, menus: bool) -> Value {
             "view":{"type":"integer","description":"Required with actions. Single use."},
             "window":{"type":"integer"},
             "query":{"type":"string","maxLength":256,"description":"Focus the returned controls and text on a case-insensitive substring. Use a|b for either. Useful on long pages or partial views."},
-            "image_only":{"type":"boolean","description":"Fast screenshot for the next view, skipping accessibility. No numbered rows. Omit for controls."},
+            "image_only":{"type":"boolean","description":"Fast screenshot for the next view, skipping accessibility. No numbered rows or cell addresses. Omit for controls."},
             "actions":{"type":"array","maxItems":12,"items":{"type":"object","minProperties":1,"maxProperties":1,
                 "additionalProperties":false,"properties":actions}},
             "wait_ms":{"type":"integer","maximum":3000,"minimum":0,"description":"Wait up to this long before returning the new view, after any actions"},
@@ -757,7 +789,9 @@ mod tests {
         let rows = json!([
             {"role":"table","element_index":9},
             {"role":"text","value":"F3","element_index":25},
-            {"role":"text","value":"H2","element_index":12,"is_password":true}
+            {"role":"text","value":"H2","element_index":12,"is_password":true},
+            {"role":"page tab","element_index":31,"selected":true},
+            {"role":"page tab","element_index":32,"selected":false}
         ]);
         let mut v = view();
         let turn = |action| serde_json::from_value(json!({"view":7,"actions":[action]})).unwrap();
@@ -771,14 +805,31 @@ mod tests {
             v.compile(&click, true).unwrap(),
             [json!({"live_tree":{
                 "action":"select","name":"BB41","position":[40,53],
-                "element_token":"s00000003:9","readout":"s00000003:25"
+                "selected_tab":"s00000003:31","element_token":"s00000003:9","readout":"s00000003:25"
             }})]
         );
+        let mut switch = turn(json!({"click":32}));
+        assert_eq!(
+            v.compile(&switch, true).unwrap(),
+            [json!({"live_tree":{"action":"tab", "element_token":"s00000003:32"}})]
+        );
+        switch.actions.push(Action::Insert("wrong sheet".into()));
+        assert_eq!(
+            v.compile(&switch, true).unwrap_err().to_string(),
+            "A numbered tab requires a separate call."
+        );
         for target in [json!(25), json!({"row":25}), json!("F3")] {
-            assert_eq!(v.compile(&turn(json!({"set":[target,"BB41"]})),true).unwrap_err().to_string(),
-                "Address box can take foreground focus. Click a single cell by name instead, then insert without pressing Enter first.");
+            assert_eq!(
+                v.compile(&turn(json!({"set":[target,"BB41"]})), true)
+                    .unwrap_err()
+                    .to_string(),
+                "The address field is read-only in this view. Cell addresses are click targets."
+            );
         }
         let mut ambiguous = rows;
+        ambiguous[4]["selected"] = json!(true);
+        assert!(Sheet::from_elements(&ambiguous).is_none());
+        ambiguous[4]["selected"] = json!(false);
         ambiguous[2]["is_password"] = json!(false);
         assert!(Sheet::from_elements(&ambiguous).is_none());
         assert_eq!(cell("XFD1048576"), Some((1_048_575, 16_383)));

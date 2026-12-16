@@ -3,7 +3,7 @@ title: Live window observation for turn-based Cua Driver clients
 authors:
   - injaneity
 created: 2026-12-15
-last_updated: 2026-12-15
+last_updated: 2026-12-16
 status: review
 discussion: https://github.com/trycua/cua/issues/9645
 rfc_pr: https://github.com/trycua/cua/pull/9647
@@ -78,8 +78,11 @@ pixels and numbered accessibility context. Long views prioritize named
 controls, values and selected state over repeating coordinates. A caller can project the next
 view to a text query, retaining native row numbers, or request pixels only.
 A pixels-only view has no addressable rows even if the SDK retains a prior
-snapshot. A program names its view and up
-to 12 actions or checks. Driver validates the program before starting,
+snapshot. Field edits advertise separate properties for an integer row or
+literal name and the text value. This preserves types in clients that coerce
+mixed arrays to strings. An ambiguous numeric string still fails before input.
+
+A program names its view and up to 12 actions or checks. Driver validates the program before starting,
 routes each step through SDK authorization and delivery checks, and compares
 the current window list, titles and bounds against the view. Coordinate
 actions additionally require a fresh matching image. A stale target, failed
@@ -111,10 +114,17 @@ current state before toggling, and reads back the result. Opening a leaf
 returns an unverified receipt. Other platforms omit this action.
 
 A native spreadsheet can contain far more rows than its visible tree.
-On private Xvfb the host offers cell addresses in a view with one grid
-and one address field. A click on `"B2"` resolves that cell through the
-native table. Driver checks its name, focuses it, and requires the other
-field to confirm the address before allowing an edit. A click on
+On X11 a full actor view can include a bounded sample of visible nonempty
+cells. Driver starts at the top left of the grid and advances by hit-tested
+cell edges. It stops after 160 probes or 360 ms and omits the sample from
+previews, queries and image-only views. A missing address says nothing about
+the value in that cell. The sample has no authority to dispatch actions.
+
+With foreground or private Xvfb input, the host offers cell addresses in
+a view with one grid and one address field. A click on `"B2"` resolves
+that cell through the native table. A numbered sheet tab is a separate
+turn. Driver checks the selected tab, focuses the exact named cell and
+requires the other field to confirm the address before allowing an edit. A click on
 `{"name":"B2"}` still means a literal label. The prototype requires a GTK
 table directly under a spreadsheet document. Browser grids and other
 platforms keep their existing label semantics.

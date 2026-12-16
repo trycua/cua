@@ -68,101 +68,10 @@ pub(crate) fn button_point(
     )
 }
 
-/// Selection.SelectChild can highlight a cell while leaving the text
-/// cursor elsewhere. Focus the exact named cell and require independent
-/// confirmation from the address field before permitting the next step.
-pub(crate) fn select_cell(
-    grid: &ObjectRef,
-    field: &ObjectRef,
-    [row, column]: [i32; 2],
-    name: &str,
-    pid: u32,
-    xid: u64,
-) -> Result<bool> {
-    bounded_for(
-        REF_ACTION_BUDGET,
-        async {
-            let conn = shared_connection().await?;
-            let (sheet, role) = live_accessible(conn, grid).await?;
-            ensure!(
-                role == "table"
-                    && grid.bus == field.bus
-                    && toolkit_of(&sheet)
-                        .await
-                        .is_some_and(|s| s.eq_ignore_ascii_case("gtk")),
-                "spreadsheet target changed"
-            );
-            let parent = call(sheet.parent())
-                .await
-                .context("missing sheet parent")??;
-            let parent = RawObjectRef::from_atspi(&parent)
-                .filter(|p| p.name == grid.bus)
-                .context("missing sheet owner")?;
-            let doc = accessible_for(conn, &parent).await?;
-            ensure!(
-                call(doc.get_role_name())
-                    .await
-                    .context("missing document role")??
-                    == "document spreadsheet",
-                "not a native spreadsheet"
-            );
-            let proxies = sheet.proxies().await?;
-            let table = proxies.table().await?;
-            let target = call(table.get_accessible_at(row, column))
-                .await
-                .context("cell lookup timed out")??;
-            let cell = RawObjectRef::from_atspi(&target)
-                .filter(|p| p.name == grid.bus)
-                .context("missing spreadsheet cell")?;
-            let cell = accessible_for(conn, &cell).await?;
-            ensure!(
-                call(cell.get_role_name())
-                    .await
-                    .context("missing cell role")??
-                    == "table cell"
-                    && call(cell.name()).await.context("missing cell name")?? == name,
-                "cell does not match address"
-            );
-            let state = call(cell.get_state())
-                .await
-                .context("missing cell state")??;
-            ensure!(
-                is_enabled_state(&state)
-                    && state.contains(State::Focusable)
-                    && !state.contains(State::Defunct),
-                "cell unavailable"
-            );
-            let (readout, role) = live_accessible(conn, field).await?;
-            ensure!(role == "text", "spreadsheet address field changed");
-            let parts = readout.proxies().await?;
-            let text = parts.text().await?;
-            let proxies = cell.proxies().await?;
-            let component = proxies.component().await?;
-            ensure!(
-                crate::input::focus_guard::live::active(pid, xid),
-                "cell dispatch ended"
-            );
-            crate::input::action::admit(|| ())?;
-            ensure!(
-                super::send_input("focus cell", component.grab_focus()).await?,
-                "cell focus was declined"
-            );
-            for _ in 0..10 {
-                if matches!(call(text.get_text(0,-1)).await,Some(Ok(value)) if value==name) {
-                    return Ok(true);
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            bail!("cell focus unconfirmed. Check the new view before editing.")
-        },
-        || Err(anyhow!("cell selection timed out. Check the new view.")),
-    )
-}
-
 /// Some GTK page tabs have no Action interface. Their parent owns
 /// Selection. Check the reverse link before using its transient index,
 /// then check the original tab. Never clear or act on the old selection.
-pub(crate) fn select_tab(object: &ObjectRef) -> Result<bool> {
+pub(crate) fn select_tab(object: &ObjectRef, pid: u32, xid: u64) -> Result<bool> {
     use super::{send_input, CachedElementGone, InputMayHaveLanded};
     bounded_for(
         REF_ACTION_BUDGET,
@@ -211,6 +120,10 @@ pub(crate) fn select_tab(object: &ObjectRef) -> Result<bool> {
                 return Err(CachedElementGone("tab unavailable".into()).into());
             }
             if !state.contains(State::Selected) {
+                ensure!(
+                    crate::input::focus_guard::live::active(pid, xid),
+                    "tab dispatch ended"
+                );
                 crate::input::action::admit(|| ())?;
                 if !send_input("select tab", selection.select_child(index)).await?
                     || !matches!(call(tab.get_state()).await, Some(Ok(s)) if s.contains(State::Selected))

@@ -32,6 +32,8 @@ pub(crate) mod hit_test;
 #[cfg(feature = "experimental-live")]
 pub(crate) mod private_field;
 #[cfg(feature = "experimental-live")]
+pub(crate) mod sheet;
+#[cfg(feature = "experimental-live")]
 pub(crate) mod tree;
 
 /// Per-call D-Bus timeout: a single unresponsive accessible (common in large,

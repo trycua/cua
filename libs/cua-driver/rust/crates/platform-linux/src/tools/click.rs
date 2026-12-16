@@ -331,7 +331,7 @@ fn private_activation(
         return Ok(None);
     }
     let route = match element.role.as_str() {
-        "page tab" if tree::select_tab(object)? => {
+        "page tab" if tree::select_tab(object, pid, xid)? => {
             json!({"path":"ax", "verified":false, "effect":"unverifiable"})
         }
         "button" | "push button" => {
@@ -629,10 +629,9 @@ impl ClickTool {
                         crate::atspi::native::hit_test::PointOwnership::Mismatch { owner } => {
                             return ToolResult::error(format!(
                                 "click: element [{idx}] (pid {pid}) has a snapshot frame at \
-                                 ({sx_i}, {sy_i}), but that screen point is owned by {} rather \
-                                 than the observed element; a real pointer click there would hit \
-                                 the wrong control. Re-snapshot with get_window_state, or click by \
-                                 pixel from a screenshot.",
+                                 ({sx_i}, {sy_i}), but that screen point is owned by {}. No click was sent. \
+                                 Inspect the obstruction before retrying. Avoid guessing at another \
+                                 pixel on the covered control.",
                                 owner.describe()
                             ))
                             .with_structured(json!({

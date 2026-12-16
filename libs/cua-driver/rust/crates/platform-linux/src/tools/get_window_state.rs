@@ -1046,6 +1046,16 @@ impl Tool for GetWindowStateTool {
             let binds_window = tree_result.as_ref().is_some_and(|tree| {
                 crate::atspi::snapshot_binds_window(pid, xid, tree.window_scoped, tree.trusted)
             });
+            // Only enrich a dedicated actor's full observation. Sample
+            // before capture so the pixels are at least as new as the text.
+            #[cfg(feature = "experimental-live")]
+            let cells = tree_result.as_ref().filter(|_| {
+                binds_window && !observation_only && should_capture && query_for_walk.is_none()
+                    && crate::input::focus_guard::live::window_only()
+                    && crate::desktop::desktop() == crate::desktop::Desktop::X11
+            }).and_then(crate::atspi::native::sheet::visible);
+            #[cfg(not(feature = "experimental-live"))]
+            let cells: Option<Vec<(String, String)>> = None;
             // Bounds and element indices come from the same captured AT-SPI
             // traversal. Joining two live walks by ordinal mis-associated
             // Chromium controls when its lazy subtree changed between walks.
@@ -1170,12 +1180,21 @@ impl Tool for GetWindowStateTool {
                 screenshot_error,
                 overlays,
                 binds_window,
+                cells,
             ))
         })
         .await;
 
         match result {
-            Ok(Ok((tree_opt, shot_opt, bounds, screenshot_error, overlays, binds_window))) => {
+            Ok(Ok((
+                tree_opt,
+                shot_opt,
+                bounds,
+                screenshot_error,
+                overlays,
+                binds_window,
+                cells,
+            ))) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": xid, "pid": pid });
                 let screenshot_scale = shot_opt.as_ref().map(|(_, _, w, _, original_w, _)| {
@@ -1266,6 +1285,9 @@ impl Tool for GetWindowStateTool {
                         .flatten()
                         .unzip();
                     published_snapshot = snapshot_id.is_some();
+                    if let (Some(_), Some(cells)) = (snapshot_id, cells) {
+                        structured["live_sheet"] = json!(cells);
+                    }
                     invalidated.extend(replaced.into_iter().flatten());
 
                     // Structured `elements` array: one entry per actionable node.

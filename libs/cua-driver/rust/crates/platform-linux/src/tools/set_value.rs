@@ -156,6 +156,14 @@ impl Tool for SetValueTool {
             && crate::input::real_keyboard_input_available();
         let foreground_route = delivery.is_foreground() && !wayland;
         if !background_route && !foreground_route {
+            #[cfg(feature = "experimental-live")]
+            if crate::input::focus_guard::live::active(pid, xid) {
+                // A live actor cannot change the host's input grant.
+                return ToolResult::error(format!(
+                    "set_value_unavailable: no writable route to [{idx}] with the current grant. {ax_error}."
+                ))
+                .with_structured(json!({"code":"set_value_unavailable", "effect":"none"}));
+            }
             let detail = format!(
                 "{ax_error}; the keyboard fallback needs {}",
                 if wayland {

@@ -108,8 +108,8 @@ pub enum Action {
     Tree(Tree),
     Insert(String),
     Scroll(#[serde(deserialize_with = "scroll")] (u32, u32, String, u32)),
-    Set((Control, String)),
-    Type((Control, String)),
+    Set(#[serde(deserialize_with = "field")] (Control, String)),
+    Type(#[serde(deserialize_with = "field")] (Control, String)),
     Hover([u32; 2]),
     Drag([u32; 4]),
     Expect(String),
@@ -156,6 +156,26 @@ pub enum Control {
     Name(String),
     Named { name: String },
     Pixel([u32; 2]),
+}
+
+// Mixed arrays lose type information in some clients. Advertise separate
+// keys for the row and the text. Accept the original pairs on the wire
+// without ever interpreting an ambiguous numeric string as a row.
+fn field<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(Control, String), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Edit {
+        Pair(Control, String),
+        Row { row: u32, value: String },
+        Name { name: String, value: String },
+        Point { point: [u32; 2], value: String },
+    }
+    Ok(match Edit::deserialize(input)? {
+        Edit::Pair(target, value) => (target, value),
+        Edit::Row { row, value } => (Control::Indexed { row }, value),
+        Edit::Name { name, value } => (Control::Named { name }, value),
+        Edit::Point { point, value } => (Control::Pixel(point), value),
+    })
 }
 
 impl Action {
@@ -486,6 +506,25 @@ impl View {
     }
 }
 
+fn field_schema(typing: bool) -> Value {
+    let mut properties = json!({
+        "row":{"type":"integer","minimum":0},
+        "name":{"type":"string","minLength":1},
+        "value":{"type":"string"}
+    });
+    let mut targets = vec![json!({"required":["row"]}), json!({"required":["name"]})];
+    if typing {
+        properties["point"] = json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}});
+        targets.push(json!({"required":["point"]}));
+    }
+    json!({
+        "type":"object","required":["value"],"additionalProperties":false,
+        "properties":properties,"oneOf":targets,
+        "description":if typing { "Insert text at one row, name or point." }
+            else { "Replace a field or select an exact combo option. Use row or name." }
+    })
+}
+
 pub fn inventory(delivery: &str, menus: bool) -> Value {
     let shortcuts: Vec<_> = SHORTCUTS.iter().map(|(name, _)| *name).collect();
     let mut actions = json!({
@@ -496,8 +535,8 @@ pub fn inventory(delivery: &str, menus: bool) -> Value {
         "shortcut":{"type":"string","enum":shortcuts,"description":"Application shortcut. Check the resulting view."},
         "insert":{"type":"string","minLength":1,"description":"Text at the current insertion point. Verify focus first."},
         "scroll":{"type":"array","minItems":4,"maxItems":4,"description":"[x, y, direction, amount]. up/down/left/right, 1-50 steps."},
-        "set":{"type":"array","minItems":2,"maxItems":2,"description":"[field name or integer row, replacement text or exact combo option]"},
-        "type":{"type":"array","minItems":2,"maxItems":2,"description":"[target, text]. Use a field name, integer row or point."},
+        "set":field_schema(false),
+        "type":field_schema(true),
         "hover":{"type":"array","items":{"type":"integer"}},
         "drag":{"type":"array","items":{"type":"integer"}},
         "expect":{"type":"string","description":"Wait for visible tree text before continuing"}
@@ -522,7 +561,7 @@ pub fn inventory(delivery: &str, menus: bool) -> Value {
             "Group up to 12 known actions per call with the latest view number. Each reply includes a new view. ",
             "Prefer numbered controls in the current view. Use 3 or {\"row\":3} for [3]. A full name does a new search. For a numeric label use {\"name\":\"3\"}. ",
             "Use [x,y] in the current image for visual targets. After a layout change get the next view before using more coordinates. ",
-            "Example: {\"view\":1,\"actions\":[{\"set\":[{\"row\":3},\"Ada\"]},{\"click\":7},{\"expect\":\"Saved\"}]}. ",
+            "Example: {\"view\":1,\"actions\":[{\"set\":{\"row\":3,\"value\":\"Ada\"}},{\"click\":7},{\"expect\":\"Saved\"}]}. ",
             "set replaces a field or selects a combo box option. type targets a field. insert types at the current focus. ",
             "hover:[x,y] reveals controls. drag:[x1,y1,x2,y2] moves an item. ",
             "Use one drag per turn when items move. Use wait_for:window to catch a delayed dialog in the same reply. ",
@@ -675,19 +714,42 @@ mod tests {
 
     #[test]
     fn compile_binds_rows_to_actor_and_keeps_checks_in_order() {
-        let t = serde_json::from_value(
-            json!({"view":7,"actions":[{"set":[0,"Name"]},{"click":{"name":"0"}},{"click":"Save"},{"expect":"Saved"}]}),
-        )
+        let t = serde_json::from_value(json!({
+            "view":7, "actions":[
+                {"set":{"row":0,"value":"Name"}},
+                {"set":{"name":"0","value":"3"}},
+                {"type":{"point":[12,9],"value":"Ada"}},
+                {"click":{"name":"0"}},{"click":"Save"},{"expect":"Saved"}
+            ]
+        }))
         .unwrap();
         assert_eq!(
             view().compile(&t, true).unwrap(),
             vec![
                 json!({"set_value":{"element_token":"s00000003:0","value":"Name"}}),
+                json!({"set_value":{"name":"0","value":"3"}}),
+                json!({"type_text":{"x":12,"y":9,"text":"Ada"}}),
                 json!({"click":{"name":"0"}}),
                 json!({"click":{"name":"Save"}}),
                 json!({"expect":{"text":"Saved","timeout_ms":1500}}),
             ]
         );
+    }
+
+    #[test]
+    fn field_edits_bind_exactly_one_explicit_target_before_input() {
+        for edit in [
+            json!({"row":"1","value":"Text"}),
+            json!({"row":1,"name":"Other","value":"Text"}),
+            json!({"name":"Title","value":"Text","pid":12}),
+            json!({"value":"Text"}),
+        ] {
+            let err = serde_json::from_value::<Action>(json!({"set":edit}))
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(err, "data did not match any variant of untagged enum Edit");
+        }
     }
 
     #[test]

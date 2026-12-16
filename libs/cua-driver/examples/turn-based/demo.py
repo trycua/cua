@@ -157,7 +157,7 @@ async def exercise(client, fixture, updates):
         "Stopped before action 2: window changed after editing.",
         completed=1,
         view=latest["view"],
-        actions=[{"set": ["Notes", "draft"]}, {"click": "Review"}],
+        actions=[{"set": {"name": "Notes", "value": "draft"}}, {"click": "Review"}],
     )
     assert latest["attempted"] == 1 and latest["unattempted"] == 1
     assert latest["window"] != parent and await command("log") == "Continue Completed Review"

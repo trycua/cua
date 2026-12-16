@@ -618,14 +618,14 @@ def covered_form_check(smoke):
             first, fields = ready_view(live, window, "Protected", "Record entry")
             # An intercepted select-all must not append text or submit.
             denied = computer(live, {"view": first, "actions": [
-                {"set": [fields["Protected"], "Forbidden"]}, {"click": fields["Record entry"]},
+                {"set": {"row": fields["Protected"], "value": "Forbidden"}}, {"click": fields["Record entry"]},
             ]}, refusal="could not verify field focus or whole-field selection")
             if denied["unattempted"] != 1 or xdo("getwindowname", window) != TITLE:
                 raise RuntimeError("continued after a refused edit")
             current, fields = ready_view(live, window, "Priority", "Stage", "Owner", "Record entry")
             result = computer(live, {"view": current, "actions": [
-                {"click": fields["Priority"]}, {"set": [fields["Stage"], "reviewed"]},
-                {"set": [fields["Owner"], "Ada_4"]}, {"click": fields["Record entry"]},
+                {"click": fields["Priority"]}, {"set": {"row": fields["Stage"], "value": "reviewed"}},
+                {"set": {"row": fields["Owner"], "value": "Ada_4"}}, {"click": fields["Record entry"]},
             ]})
             expected = f"{TITLE} | true | Reviewed | Ada_4 | Unchanged"
             if result["completed"] != 4 or xdo("getwindowname", window) != expected:
@@ -780,7 +780,7 @@ def private_input_check(smoke, log):
         view = computer(live, {"window": window})
         # set_value must not activate a plain entry. An implicit Enter
         # would log an extra submission before the deliberate one below.
-        view = computer(live, {"view": view["view"], "actions": [{"set": ["Draft", "Pending"]}]})
+        view = computer(live, {"view": view["view"], "actions": [{"set": {"name": "Draft", "value": "Pending"}}]})
         view = computer(live, {"view": view["view"], "actions": [{"click": [230, 21]}]})
         # A missing keysym must reject the entire string before its prefix lands.
         view = computer(live, {"view": view["view"], "actions": [{"insert": "bad☃"}]},

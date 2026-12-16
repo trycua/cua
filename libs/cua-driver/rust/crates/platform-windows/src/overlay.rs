@@ -522,7 +522,14 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
         },
     );
 
-    let _ = rx.await;
+    let limit = cua_driver_core::step_pacing::glide_wait_limit(std::time::Duration::from_secs(8));
+    if limit.is_zero() {
+        return;
+    }
+    if OVERLAY_HWND.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let _ = tokio::time::timeout(limit, rx).await;
 }
 
 /// Spin up the overlay on a dedicated thread (STA for Win32 message loop).
@@ -795,6 +802,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     // Message loop ended (WM_DESTROY): release the raised timer resolution
     // if the loop went down while still at the ACTIVE cadence.
+    OVERLAY_HWND.store(0, std::sync::atomic::Ordering::Release);
     set_timer_resolution_raised(false);
 }
 

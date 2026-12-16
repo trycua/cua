@@ -81,13 +81,23 @@ fn resolve(pacing: StepPacing, env: Option<&str>) -> StepPacing {
     }
 }
 
+/// Optional operator cap in milliseconds on cursor glide waits (0 = instant).
+pub const MAX_GLIDE_WAIT_ENV: &str = "CUA_DRIVER_MAX_GLIDE_WAIT_MS";
+
 /// The longest a step waits for the cursor to arrive, given the arrival limit
 /// of a direct call.
 pub fn glide_wait_limit(direct: Duration) -> Duration {
-    match current() {
+    let base = match current() {
         StepPacing::Single => direct,
         StepPacing::Batched => direct.min(BATCH_GLIDE_WAIT),
+    };
+    if let Some(ms) = std::env::var(MAX_GLIDE_WAIT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return base.min(Duration::from_millis(ms));
     }
+    base
 }
 
 /// How long the step's result waits for a window change, given the report

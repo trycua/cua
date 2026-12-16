@@ -629,8 +629,10 @@ function drawBadgeChip(cr, glyph, filled, fillColor) {
 export default class WinRectsExtension extends Extension {
   enable() {
     this._captureClones = new Map();
-    if (Number.parseInt(Config.PACKAGE_VERSION, 10) >= 50)
-      throw new Error('winrects@cua is unsupported on GNOME Shell 50 or newer for session safety');
+    // GNOME 50 is supported, but every capture entry point fails closed
+    // there (see _refuseUnsafeCapture); GNOME 51+ is refused outright.
+    if (Number.parseInt(Config.PACKAGE_VERSION, 10) >= 51)
+      throw new Error('winrects@cua is unsupported on GNOME Shell 51 or newer for session safety');
     this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
     this._impl.export(Gio.DBus.session, '/org/cua/WinRects');
     this._nameId = Gio.bus_own_name(
@@ -826,7 +828,7 @@ export default class WinRectsExtension extends Extension {
     }
   }
   GetVersion() {
-    return 13;
+    return 14;
   }
   GetRects() {
     const actors = global.get_window_actors();
@@ -866,10 +868,29 @@ export default class WinRectsExtension extends Extension {
     }
     return JSON.stringify(out);
   }
+  // GNOME 50 removed the X11 compositor paths, and its offscreen capture
+  // routes (Shell.Screenshot, actor.paint_to_content, composite_to_stream)
+  // can dereference a NULL shaped texture in Mutter and SIGSEGV the whole
+  // session (Mutter #5278; cua #3985, #5416). There is no validated safe
+  // capture path on GNOME 50 yet, so every capture entry point fails closed
+  // here, before any offscreen render. Geometry, activation, Move and the
+  // cursor overlay stay fully available. No bypass exists by design.
+  _refuseUnsafeCapture(invocation) {
+    if (Number.parseInt(Config.PACKAGE_VERSION, 10) < 50) return false;
+    invocation.return_dbus_error(
+      'org.cua.WinRects.CaptureFailed',
+      'Capture is disabled on GNOME Shell 50 and newer: offscreen and Xwayland '
+        + 'capture can crash the compositor (Mutter #5278; cua #3985, #5416). '
+        + 'Window geometry, activation, Move and the cursor overlay remain available.'
+    );
+    return true;
+  }
   CaptureWindowAsync([id, pid], invocation) {
+    if (this._refuseUnsafeCapture(invocation)) return;
     return this._captureWindow(id, pid, 0, invocation);
   }
   CaptureWindowPreviewAsync([id, pid, maxDimension], invocation) {
+    if (this._refuseUnsafeCapture(invocation)) return;
     if (maxDimension < 1 || maxDimension > 4096) {
       invocation.return_dbus_error('org.cua.WinRects.InvalidSize', 'Invalid preview size');
       return;
@@ -957,6 +978,7 @@ export default class WinRectsExtension extends Extension {
     }
   }
   async CaptureAsync(_params, invocation) {
+    if (this._refuseUnsafeCapture(invocation)) return;
     try {
       const shooter = new Shell.Screenshot();
       const stream = Gio.MemoryOutputStream.new_resizable();

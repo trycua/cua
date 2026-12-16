@@ -33,7 +33,9 @@ It exposes `org.cua.WinRects` on the session bus:
   `move_resize_frame` on it sends a `xdg_toplevel.configure` the client is free
   to ignore, so a `Resize` method would report success while nothing changed.
 - `Capture() -> png_base64`: capture the compositor stage through Shell's
-  screenshot API. cua-driver crops it with the same authoritative geometry.
+  screenshot API. cua-driver crops it with the same authoritative geometry. On
+  GNOME 50 this fails closed with `CaptureFailed` before any offscreen render
+  (see [Compatibility](#gnome-shell-compatibility)).
 - `MoveCursor(x,y)` / `ClickPulse(x,y)` / `HideCursor()`: position and hide
   the agent cursor as a Clutter actor on the compositor stage.
 - `SetCursorState(action,delivery,target,active)`: render the same 12 semantic
@@ -62,33 +64,53 @@ It exposes `org.cua.WinRects` on the session bus:
   never shows and the target is not activated. `pid` 0 skips the owner check.
   A 1x1 transparent clone keeps Mutter painting a fully covered window and
   expires 4 s after the last capture. Refused while the screen is locked, for
-  minimized windows, and above 32 MiB.
+  minimized windows, and above 32 MiB. On GNOME 50 this fails closed with
+  `CaptureFailed` before any offscreen render (see
+  [Compatibility](#gnome-shell-compatibility)).
 - `CaptureWindowPreview(id,pid,max_dimension) -> (png_base64, width, height)`
   (API 10): the same capture, downscaled on the GPU so its long edge is at
   most `max_dimension` (1 to 4096). `width`/`height` are the window's
   full-size pixels, which cua-driver reports as the original size. cua-driver
   removes GNOME's per-capture `Creation Time` PNG chunk, so identical frames
-  are byte-identical.
+  are byte-identical. On GNOME 50 this fails closed with `CaptureFailed` before
+  any offscreen render (see [Compatibility](#gnome-shell-compatibility)).
 
 It runs in the shell's privileged context, so **no xdg-desktop-portal grant** is
 needed (unlike libei/RemoteDesktop).
 
 ## GNOME Shell compatibility
 
-GNOME 45–49 remain supported. GNOME 50 and newer are temporarily refused
-for session safety following reports of session-ending crashes. This is
-containment, not a fix for the underlying native crash. Without the helper,
-window geometry, capture, activation, and the agent cursor are unavailable.
+GNOME 45–50 are supported by helper v14. GNOME 51 and newer are refused:
+`enable()` fails with a clear error until the helper is ported and tested there.
 
-Existing v8/v10 users on GNOME 50 must run
-`gnome-extensions disable winrects@cua` before further diagnostics and keep
-it disabled. Replacing files does not unload an already-active extension.
+On GNOME 50, capture fails closed. `Capture`, `CaptureWindow`, and
+`CaptureWindowPreview` each return the D-Bus error `org.cua.WinRects.CaptureFailed`
+before calling `Shell.Screenshot`, `paint_to_content`, `composite_to_stream`, or
+any other offscreen render. This is deliberate. GNOME 50 removed the X11
+compositor paths, and Mutter's offscreen capture path has a documented
+NULL-shaped-texture crash when an Xwayland window's shaped texture is
+temporarily NULL (upstream Mutter issue #5278, open and unmerged). cua-driver
+issue [#3985](https://github.com/trycua/cua/issues/3985) reports that a single
+helper capture call on GNOME Shell 50.1 fails and takes gnome-shell down,
+restarting the whole session, and
+[#5416](https://github.com/trycua/cua/issues/5416) ties the helper's presence to
+crashes around Xwayland startup. Until a validated safe capture path exists, the
+helper refuses capture rather than risk the session. There is no bypass and no
+environment switch.
 
-API 11 adds `PlayCursorPath` and `SetCursorLook`, API 13 adds `Move`, and both
-keep this guard. T3 Code's v10 does
-not have this safety guard. Both installers overwrite an installed helper
-of the same version, so whichever app installed last determines whether the
-guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
+Everything else keeps working on GNOME 50: `GetRects` geometry, `Activate`,
+`Move`, and the full agent-cursor overlay (semantic states, path, float, halo,
+and chips). GNOME 45–49 are unchanged, including capture.
+
+Helpers v13 and earlier refuse to enable on GNOME 50, so only v14 loads there.
+If the helper is missing or out of date on GNOME 50, re-run the installer and
+log out/in so v14 loads.
+
+To disable the helper, run `gnome-extensions disable winrects@cua`. To remove
+it, run `gnome-extensions uninstall winrects@cua` or delete
+`~/.local/share/gnome-shell/extensions/winrects@cua`. Replacing files does not
+unload an already-active extension; log out and back in after enabling,
+disabling, or removing it.
 
 ## Install
 
@@ -99,7 +121,7 @@ guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
 gnome-extensions info winrects@cua
 ```
 
-On GNOME 45–49, expect State: ACTIVE. On GNOME 50 and newer, expect
+On GNOME 45–50, expect State: ACTIVE. On GNOME 51 and newer, expect
 OUT OF DATE or ERROR instead.
 
 cua-driver auto-detects it at runtime (`wayland::shell_helper`). AX operations
@@ -156,6 +178,7 @@ any copy serve every client:
 | 8       | The semantic `SetCursorState` contract; shipped by Cua Driver 0.34 |
 | 9       | `CaptureWindow(id,pid)`                                            |
 | 10      | `CaptureWindowPreview(id,pid,max_dimension)`                       |
+| 14      | GNOME 50 support; capture fails closed with `CaptureFailed` there  |
 
 Cua Driver 0.34 and earlier bundle v8 or older, and their installers overwrite
 an installed helper unconditionally. Running one of those installers after an app

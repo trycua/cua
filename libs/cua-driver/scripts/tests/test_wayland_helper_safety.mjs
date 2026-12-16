@@ -31,7 +31,7 @@ globalThis.helperMocks = {
     get: () => globalThis.helperMocks.cairo,
     construct: () => { bump('cairo'); return stub; },
   }),
-  Main: { layoutManager: stub },
+  Main: { layoutManager: stub, sessionMode: { isLocked: false, isGreeter: false } },
 };
 register(`data:text/javascript,${encodeURIComponent(`
 export async function resolve(specifier, context, next) {
@@ -45,7 +45,7 @@ export async function load(url, context, next) {
     let source;
     if (name.endsWith('/extension.js')) source = 'export class Extension {}';
     else if (name.includes('/config.js')) source = 'export const PACKAGE_VERSION = globalThis.shellVersion';
-    else if (name.endsWith('/main.js')) source = 'export const layoutManager = globalThis.helperMocks.Main.layoutManager';
+    else if (name.endsWith('/main.js')) source = 'export const layoutManager = globalThis.helperMocks.Main.layoutManager; export const sessionMode = globalThis.helperMocks.Main.sessionMode;';
     else source = 'export default globalThis.helperMocks[' + JSON.stringify(name.replace('gi://', '')) + ']';
     return { format: 'module', source, shortCircuit: true };
   }
@@ -55,21 +55,21 @@ export async function load(url, context, next) {
 }
 `)}`);
 
-for (const version of ['50', '50.1', '50.beta', '50.rc', '51', '45', '46', '47', '48', '49']) {
+for (const version of ['45', '46', '47', '48', '49', '50', '50.1', '50.beta', '50.rc', '51', '52']) {
   globalThis.shellVersion = version;
   const { default: Extension } = await import(`${extension}?${version}`);
   const helper = new Extension();
   for (const key of Object.keys(counts)) delete counts[key];
-  if (Number.parseInt(version, 10) >= 50) {
+  if (Number.parseInt(version, 10) >= 51) {
     assert.throws(() => helper.enable(), {
-      message: 'winrects@cua is unsupported on GNOME Shell 50 or newer for session safety',
+      message: 'winrects@cua is unsupported on GNOME Shell 51 or newer for session safety',
     });
     assert.deepEqual(counts, {});
     helper.disable();
     assert.deepEqual(counts, {});
   } else {
     helper.enable();
-    assert.equal(helper.GetVersion(), 13);
+    assert.equal(helper.GetVersion(), 14);
     assert.equal(counts.export, 1);
     assert.equal(counts.own, 1);
     assert.equal(counts.actor, 5);
@@ -81,7 +81,132 @@ for (const version of ['50', '50.1', '50.beta', '50.rc', '51', '45', '46', '47',
   }
 }
 const metadata = JSON.parse(await readFile(new URL('metadata.json', extension)));
-assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
+assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49', '50']);
+assert.equal(metadata['version'], 14);
+
+// API 14: GNOME 50 fails every capture entry point closed with
+// org.cua.WinRects.CaptureFailed before any offscreen render, while 45-49
+// keep their old behavior. The instrumented mocks record each offscreen
+// primitive, so the zeros on 50 only mean something because the 49 control
+// below reaches them.
+{
+  const offscreen = {
+    screenshotConstructed: 0,
+    screenshotCalled: 0,
+    compositeCalled: 0,
+    paintToContentCalled: 0,
+  };
+  class InstrumentedScreenshot {
+    constructor() {
+      offscreen.screenshotConstructed++;
+    }
+    screenshot() {
+      offscreen.screenshotCalled++;
+      return Promise.resolve();
+    }
+    static composite_to_stream() {
+      offscreen.compositeCalled++;
+      return Promise.resolve();
+    }
+  }
+  // Mutate the shared mock object in place: the gi://Shell module is cached
+  // under a query-less URL, so replacing helperMocks.Shell would not reach
+  // imports that were already resolved.
+  globalThis.helperMocks.Shell.Screenshot = InstrumentedScreenshot;
+  const windowActor = {
+    meta_window: {
+      get_stable_sequence: () => 42,
+      get_pid: () => 7,
+      minimized: false,
+      get_frame_rect: () => ({ x: 0, y: 0, width: 10, height: 10 }),
+      get_buffer_rect: () => ({ x: 0, y: 0, width: 10, height: 10 }),
+    },
+    get_resource_scale: () => 1,
+    paint_to_content: () => {
+      offscreen.paintToContentCalled++;
+      return null;
+    },
+  };
+  globalThis.get_window_actors = () => [windowActor];
+  globalThis.stage = { add_child: () => {} };
+  globalThis.display = { get_size: () => [1920, 1080] };
+  globalThis.helperMocks.GLib.base64_encode = () => 'AAAA';
+  globalThis.helperMocks.GLib.Variant = class Variant {
+    constructor(type, values) {
+      this.type = type;
+      this.values = values;
+    }
+  };
+  globalThis.helperMocks.Gio.MemoryOutputStream = {
+    new_resizable: () => ({
+      close: () => {},
+      get_data_size: () => 4,
+      steal_as_bytes: () => ({ get_data: () => new Uint8Array([1, 2, 3, 4]) }),
+      is_closed: () => false,
+    }),
+  };
+  const recordingInvocation = () => {
+    const errors = [];
+    const values = [];
+    return {
+      errors,
+      values,
+      return_dbus_error: (domain, message) => errors.push([domain, message]),
+      return_value: (value) => values.push(value),
+    };
+  };
+  const resetOffscreen = () => {
+    for (const key of Object.keys(offscreen)) offscreen[key] = 0;
+  };
+  const captureCalls = [
+    ['Capture', (helper, invocation) => helper.CaptureAsync([], invocation)],
+    ['CaptureWindow', (helper, invocation) => helper.CaptureWindowAsync([42, 7], invocation)],
+    ['CaptureWindowPreview', (helper, invocation) => helper.CaptureWindowPreviewAsync([42, 7, 512], invocation)],
+  ];
+
+  for (const version of ['50', '50.1']) {
+    globalThis.shellVersion = version;
+    const { default: Extension } = await import(`${extension}?capture-gate-${version}`);
+    const helper = new Extension();
+    helper.enable();
+    assert.equal(helper.GetVersion(), 14);
+    for (const [name, call] of captureCalls) {
+      resetOffscreen();
+      const invocation = recordingInvocation();
+      await call(helper, invocation);
+      assert.equal(invocation.values.length, 0, `${name} returned a value on ${version}`);
+      assert.equal(invocation.errors.length, 1, `${name} returned ${invocation.errors.length} errors on ${version}`);
+      assert.equal(invocation.errors[0][0], 'org.cua.WinRects.CaptureFailed');
+      assert.match(invocation.errors[0][1], /GNOME Shell 50/);
+      assert.deepEqual(offscreen, {
+        screenshotConstructed: 0,
+        screenshotCalled: 0,
+        compositeCalled: 0,
+        paintToContentCalled: 0,
+      }, `${name} reached an offscreen capture path on ${version}`);
+    }
+    helper.disable();
+  }
+
+  // Control: on a supported Shell the same instrumentation sees the
+  // offscreen primitives, so the zeros above come from the gate and not
+  // from dead mocks. GNOME 49 capture must not be refused.
+  globalThis.shellVersion = '49';
+  const { default: Extension } = await import(`${extension}?capture-gate-49`);
+  const helper = new Extension();
+  helper.enable();
+  resetOffscreen();
+  const stageInvocation = recordingInvocation();
+  await helper.CaptureAsync([], stageInvocation);
+  assert.ok(offscreen.screenshotConstructed > 0, 'GNOME 49 must reach Shell.Screenshot');
+  assert.ok(offscreen.screenshotCalled > 0, 'GNOME 49 must reach Shell.Screenshot.screenshot');
+  assert.equal(stageInvocation.errors.length, 0, 'GNOME 49 stage capture must not be refused');
+  resetOffscreen();
+  const windowInvocation = recordingInvocation();
+  await helper.CaptureWindowAsync([42, 7], windowInvocation);
+  assert.ok(offscreen.paintToContentCalled > 0, 'GNOME 49 must reach paint_to_content');
+  helper.disable();
+}
 
 // API 11: the helper plays cua-driver's planned poses and paints its halo.
 {

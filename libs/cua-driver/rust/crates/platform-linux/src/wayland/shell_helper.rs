@@ -1325,8 +1325,9 @@ mod tests {
     #[test]
     fn bundled_helper_uses_host_owned_modifier_badge_chips() {
         assert!(EXTENSION_SOURCE.contains("GetVersion()"));
-        // v13 adds Move(id, x, y) for compositor-side window placement.
-        assert!(EXTENSION_SOURCE.contains("return 13;"));
+        // v13 adds Move(id, x, y) for compositor-side window placement;
+        // v14 adds GNOME 50 support with capture failing closed there.
+        assert!(EXTENSION_SOURCE.contains("return 14;"));
         assert!(EXTENSION_SOURCE.contains("<method name=\"Move\">"));
         assert!(EXTENSION_SOURCE.contains("PlayCursorPath(trackJson)"));
         assert!(EXTENSION_SOURCE.contains("SetCursorLook(lookJson)"));
@@ -1357,7 +1358,13 @@ mod tests {
         assert!(!EXTENSION_SOURCE.contains("function drawModifiers"));
         let metadata: serde_json::Value =
             serde_json::from_str(EXTENSION_METADATA).expect("valid bundled helper metadata");
-        assert_eq!(metadata["version"], 13);
+        assert_eq!(metadata["version"], 14);
+        // GNOME 50 is the newest supported Shell; 51+ stays refused.
+        let shell_versions = metadata["shell-version"]
+            .as_array()
+            .expect("shell-version is an array");
+        let versions: Vec<&str> = shell_versions.iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(versions, ["45", "46", "47", "48", "49", "50"]);
 
         for action in [
             "idle", "observe", "click", "drag", "scroll", "text", "key", "navigate", "app",

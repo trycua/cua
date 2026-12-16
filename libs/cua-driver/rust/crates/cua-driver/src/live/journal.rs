@@ -92,7 +92,7 @@ impl Journal {
         }
     }
 
-    pub fn finish(mut self, view: Option<&View>, camera: Option<&Camera>) -> Value {
+    pub fn finish(mut self, ready: Option<(&View, &Camera)>) -> Value {
         let attempted = self.steps.len();
         let completed = self
             .steps
@@ -123,8 +123,8 @@ impl Journal {
         // Keep receipts, control indices and image labels in content.
         json!({"content":self.content,"isError":self.failed,
             "_meta":{"ai.cua/live":{
-                "view":view.map(|v| v.id), "window":view.map(|v|v.window),
-                "source":camera.map(|c|c.backend),
+                "view":ready.map(|(v, _)| v.id), "window":ready.map(|(v, _)| v.window),
+                "source":ready.map(|(_, c)| c.backend),
                 "requested":self.requested, "attempted":attempted, "completed":completed,
                 "unattempted":unattempted, "missing_receipt":missing,
                 "timeline":{
@@ -150,7 +150,7 @@ mod tests {
         journal.receipt(true);
         journal.begin(&Action::Expect("sensitive value".into()));
         journal.fail("connection closed");
-        let mut reply = journal.finish(None, None);
+        let mut reply = journal.finish(None);
         assert_eq!(reply["isError"], true);
         assert_eq!(reply["content"][1]["text"], "Action 1: recorded");
         assert_eq!(reply["content"][2]["text"], "connection closed");

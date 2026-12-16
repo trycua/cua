@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Feature-gated live MCP host for one explicitly authorized process.
-//! All desktop operations go through the native Rust SDK and its tool checks.
+//! Feature-gated live layer of `cua-driver mcp --live` for one explicitly
+//! authorized process. All desktop operations go through the native Rust
+//! SDK and its tool checks. `models/live_session.tla` checks the session
+//! states and the checks before each input.
 
 mod camera;
 mod context;
@@ -19,9 +21,15 @@ use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use journal::Journal;
 use program::{Turn, View};
 use serde_json::{json, Value};
-use source::Source;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
+
+/// The process and delivery the host granted with `--live --pid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub pid: u32,
+    pub foreground: bool,
+}
 
 #[derive(Clone)]
 struct Driver {
@@ -90,14 +98,23 @@ fn text(s: impl AsRef<str>) -> Value {
     json!({"type":"text","text":s.as_ref()})
 }
 
+/// One explicit session state. A view and the watch on its window exist
+/// together, and only while Ready. A turn holds both while Executing and
+/// consumes the view, whatever it asks for.
+enum State {
+    Idle,
+    Ready(View, Camera),
+    Executing,
+    Stopped,
+}
+
 struct Live {
     preview: preview::Publisher,
     driver: Driver,
-    camera: Option<Camera>,
+    // The authorized windows when the last turn ended.
     windows: Windows,
-    view: Option<View>,
-    generation: u64,
-    stopped: bool,
+    views: u64,
+    state: State,
 }
 
 // macOS can attribute the system sharing indicator to the captured app.
@@ -204,6 +221,13 @@ impl Live {
         }
     }
 
+    fn ready(&self) -> Option<(&View, &Camera)> {
+        match &self.state {
+            State::Ready(view, camera) => Some((view, camera)),
+            _ => None,
+        }
+    }
+
     async fn windows(&self, log: &mut Journal) -> Result<Windows> {
         Ok(self.discover(log).await?.0)
     }
@@ -261,50 +285,66 @@ impl Live {
         call(&self.driver, tool, args).await
     }
 
-    async fn stop_camera(&mut self) {
-        if let Some(camera) = self.camera.take() {
+    async fn stop(&mut self) {
+        if let State::Ready(_, camera) = std::mem::replace(&mut self.state, State::Stopped) {
             camera.close().await;
         }
-    }
-
-    async fn stop(&mut self) {
-        self.stopped = true;
-        self.view = None;
         self.windows.clear();
-        self.stop_camera().await;
+        // A Stop that interrupted a turn dropped its watch without waiting.
+        self.preview.latest.send_replace(None);
     }
 
     async fn turn(&mut self, turn: Turn, log: &mut Journal) {
-        if let Err(error) = self.run_turn(turn, log).await {
-            if self.stopped || self.driver.target.verify().is_err() {
-                self.stop().await;
-                log.fail(error.to_string());
-                return;
-            }
-            self.view = None;
-            self.stop_camera().await;
-            log.fail(format!(
-                "{error}. Observe again before deciding whether to retry."
-            ));
+        if matches!(self.state, State::Stopped) {
+            return log.fail("session ended");
         }
-    }
-
-    async fn run_turn(&mut self, turn: Turn, log: &mut Journal) -> Result<()> {
-        ensure!(!self.stopped, "session ended");
         if turn.stop {
             self.stop().await;
-            log.push("Stopped. No actions sent. Previews discarded.");
-            return Ok(());
+            return log.push("Stopped. No actions sent. Previews discarded.");
         }
+        let (view, mut camera) = match std::mem::replace(&mut self.state, State::Executing) {
+            State::Ready(view, camera) => (Some(view), Some(camera)),
+            _ => (None, None),
+        };
+        let result = self.run_turn(turn, view, &mut camera, log).await;
+        close(&mut camera).await;
+        self.state = match result {
+            Ok(Some((view, camera))) => State::Ready(view, camera),
+            Ok(None) => State::Idle,
+            Err(error)
+                if matches!(self.state, State::Stopped) || self.driver.target.verify().is_err() =>
+            {
+                self.stop().await;
+                return log.fail(error.to_string());
+            }
+            Err(error) => {
+                log.fail(format!(
+                    "{error}. Observe again before deciding whether to retry."
+                ));
+                State::Idle
+            }
+        };
+    }
+
+    /// One turn: an optional plan on the consumed view, an optional wait,
+    /// and a new view of the selected window. The watch stays open only
+    /// for the window of the returned view.
+    async fn run_turn(
+        &mut self,
+        turn: Turn,
+        view: Option<View>,
+        camera: &mut Option<Camera>,
+        log: &mut Journal,
+    ) -> Result<Option<(View, Camera)>> {
         turn.validate_observation()?;
         let (mut now, front) = match self.discover(log).await {
             Ok(windows) => windows,
             Err(err) => {
-                self.stop().await;
+                self.state = State::Stopped;
                 return Err(err);
             }
         };
-        let current = self.view.as_ref().map(|v| v.window);
+        let current = view.as_ref().map(|v| v.window);
         let selected = if turn.actions.is_empty() {
             if let Some(id) = turn.window {
                 ensure!(now.contains_key(&id), "window outside authorized app");
@@ -317,7 +357,7 @@ impl Live {
                 turn.window
             }
         } else {
-            let view = self.view.take().context("observe with {} before acting")?;
+            let view = view.context("observe with {} before acting")?;
             match self.compile(&view, &turn).await {
                 // A bad program consumes the view but doesn't end observation.
                 // Never honor a window selector smuggled into an action turn.
@@ -339,13 +379,14 @@ impl Live {
                 Ok(_) if !stable(&self.windows, &now, view.window) => {
                     log.fail("Target window bounds changed before input.");
                 }
-                Ok(_) if self.camera.as_ref().is_none_or(Camera::ended) => {
-                    log.fail("View expired before input.");
-                }
-                Ok(steps) => {
-                    self.run_plan(&view, &turn.actions, steps, log).await?;
-                    now = self.windows(log).await?;
-                }
+                Ok(steps) => match camera.as_mut().filter(|c| !c.ended()) {
+                    None => log.fail("View expired before input."),
+                    Some(camera) => {
+                        self.run_plan(&view, camera, &turn.actions, steps, log)
+                            .await?;
+                        now = self.windows(log).await?;
+                    }
+                },
             }
             None
         };
@@ -359,32 +400,32 @@ impl Live {
             && next == current
             && current.is_some_and(|id| stable(&self.windows, &now, id))
         {
+            let end = Instant::now() + Duration::from_millis(ms);
             now = self
-                .wait(
-                    turn.wait_for.unwrap_or_default(),
-                    Instant::now() + Duration::from_millis(ms),
-                    log,
-                )
+                .wait(camera.as_mut(), turn.wait_for.unwrap_or_default(), end, log)
                 .await?;
             next = select(&self.windows, &now, current);
         }
-        self.view = None;
         self.windows = now;
-        if let Some(camera) = &mut self.camera {
+        if let Some(camera) = camera {
             camera.report(log, turn.replay);
-            if Some(camera.window) != next || camera.ended() {
-                self.stop_camera().await;
-            }
+        }
+        if let Some(old) = camera.take_if(|c| Some(c.window) != next || c.ended()) {
+            old.close().await;
         }
         // AX and capture can straddle a dialog appearing. Reconcile once
         // before issuing a new view, never replay the preceding actions.
         let mut observation = None;
-        let mut source = None;
+        // A native stream this turn started. Restarting it would move the
+        // windows again, so it survives one unstable observation.
+        let mut started = false;
         for _ in 0..2 {
             let Some(id) = next else { break };
-            if self.camera.is_none() && source.is_none() {
-                let prepared = Source::prepare(&self.driver, id).await?;
-                if prepared.started_stream() {
+            if camera.is_none() {
+                let opened = Camera::open(&self.driver, id, self.preview.clone()).await?;
+                started = opened.native;
+                *camera = Some(opened);
+                if started {
                     // Stream startup can be much slower than a snapshot.
                     // Re-establish the observation baseline while the stream
                     // is active. Input still requires a later, separate call.
@@ -392,10 +433,10 @@ impl Live {
                     next = select(&self.windows, &active, Some(id));
                     self.windows = active;
                     if next != Some(id) {
+                        close(camera).await;
                         continue;
                     }
                 }
-                source = Some(prepared);
             }
             let result = call(
                 &self.driver,
@@ -408,17 +449,16 @@ impl Live {
                 self.windows = after;
                 ensure!(!result.is_error, "observation failed: {}", result.text);
                 ensure!(
-                    !self.camera.as_ref().is_some_and(Camera::ended),
+                    !camera.as_ref().is_some_and(Camera::ended),
                     "window stream ended during capture"
                 );
-                observation = Some((id, result, source));
+                observation = Some((id, result));
                 break;
             }
             next = select(&self.windows, &after, Some(id));
             self.windows = after;
-            if next != Some(id) || !source.as_ref().is_some_and(Source::started_stream) {
-                source = None;
-                self.stop_camera().await;
+            if next != Some(id) || !started {
+                close(camera).await;
             }
         }
         let mut listed = self.windows.clone();
@@ -427,29 +467,37 @@ impl Live {
             w["title"] = json!(title.chars().take(160).collect::<String>());
         }
         log.push(format!("Windows in authorized app: {}", json!(listed)));
-        if let Some((id, result, source)) = observation {
-            self.observe(id, result, source, turn.image_only, log)?;
-        } else if next.is_some() {
-            log.fail("Windows are still changing. Observe again before continuing.");
-        } else {
-            log.push("Choose one listed window with {\"window\":ID} before acting.");
+        let Some((id, result)) = observation else {
+            if next.is_some() {
+                log.fail("Windows are still changing. Observe again before continuing.");
+            } else {
+                log.push("Choose one listed window with {\"window\":ID} before acting.");
+            }
+            return Ok(None);
+        };
+        let mut camera = camera.take().context("window watch closed")?;
+        match self.observe(id, result, &mut camera, turn.image_only, log) {
+            Ok(view) => Ok(Some((view, camera))),
+            Err(error) => {
+                camera.close().await;
+                Err(error)
+            }
         }
-        Ok(())
     }
 
     async fn wait(
-        &mut self,
+        &self,
+        camera: Option<&mut Camera>,
         until: program::WaitFor,
         end: Instant,
         log: &mut Journal,
     ) -> Result<Windows> {
+        let Some(camera) = camera else {
+            return self.windows(log).await;
+        };
         // A new modal need not damage its parent. Check the authorized
         // window list while waiting without walking the AX tree.
         loop {
-            let Some(camera) = &mut self.camera else {
-                return self.windows(log).await;
-            };
-            let window = camera.window;
             let slice = end
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(120));
@@ -461,15 +509,16 @@ impl Live {
                 }
             };
             let now = self.windows(log).await?;
-            if changed || !stable(&self.windows, &now, window) || Instant::now() >= end {
+            if changed || !stable(&self.windows, &now, camera.window) || Instant::now() >= end {
                 return Ok(now);
             }
         }
     }
 
     async fn run_plan(
-        &mut self,
+        &self,
         view: &View,
+        camera: &mut Camera,
         actions: &[program::Action],
         steps: Vec<Value>,
         log: &mut Journal,
@@ -480,7 +529,6 @@ impl Live {
             let n = i + 1;
             let check = frame_check(actions, i);
             if let Some(check) = check {
-                let camera = self.camera.as_mut().context("preview stopped")?;
                 if let Err(reason) = camera.verify_pixels(check).await {
                     log.fail(format!("Stopped before action {n}: {reason}."));
                     break;
@@ -489,13 +537,14 @@ impl Live {
             let refusal = if (i > 0 || check.is_some())
                 && !stable(&self.windows, &self.windows(log).await?, view.window)
             {
-                Some("window changed")
+                Some("window changed".to_owned())
             } else if Instant::now() >= deadline {
-                Some("10-second plan deadline reached")
-            } else if self.camera.as_ref().is_none_or(Camera::ended) {
-                Some("window stream ended")
+                Some("10-second plan deadline reached".to_owned())
+            } else if camera.ended() {
+                Some("window stream ended".to_owned())
             } else {
-                None
+                // A capture after this view could not see the window.
+                camera.fault()
             };
             if let Some(reason) = refusal {
                 log.fail(format!("Stopped before action {n}: {reason}."));
@@ -537,7 +586,6 @@ impl Live {
             if action.is_text_block() {
                 // An app may still be processing queued keys after
                 // type_text returns. Do not blindly advance past that edit.
-                let camera = self.camera.as_mut().context("preview stopped")?;
                 let until = (Instant::now() + Duration::from_millis(1500)).min(deadline);
                 if !camera.response_since(started, until).await {
                     let pending = format!("Action {n}: text was sent but no new visual response was seen. The result is uncertain.");
@@ -556,13 +604,13 @@ impl Live {
         &mut self,
         id: u64,
         r: ToolResult,
-        source: Option<Source>,
+        camera: &mut Camera,
         image_only: bool,
         log: &mut Journal,
-    ) -> Result<()> {
+    ) -> Result<View> {
         let data = structured(&r)?;
         let frame = window_image(id, &r.images, &data, self.driver.foreground)?;
-        self.generation += 1;
+        self.views += 1;
         let pixels = if data["screenshot_frame_valid"] == true {
             data["screenshot_width"]
                 .as_u64()
@@ -586,9 +634,9 @@ impl Live {
                 truncated || data["degraded"] == true || data["truncated"] == true,
             )
         };
-        self.view = Some(View {
+        let view = View {
             pid: self.driver.target.pid,
-            id: self.generation,
+            id: self.views,
             window: id,
             // Some SDKs preserve an earlier snapshot on a capture-only
             // read. It cannot supply rows for an image-only live view.
@@ -599,10 +647,10 @@ impl Live {
             },
             pixels,
             bounds: serde_json::from_value(data["window_bounds"].clone()).ok(),
-        });
+        };
         log.push(format!(
             "Current view {} · window {id}. {}\n{}",
-            self.generation,
+            view.id,
             if log.failed {
                 "Plan stopped. Check the result before continuing."
             } else {
@@ -616,29 +664,48 @@ impl Live {
         if pixels.is_none() {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
-        if let Some(camera) = &mut self.camera {
-            camera.renew(&frame);
-        } else {
-            let camera = Camera::start(
-                self.driver.clone(),
-                id,
-                &frame,
-                source.context("missing prepared source")?,
-                self.preview.clone(),
-            );
+        if camera.renew(&frame) {
             log.push(format!(
                 "Watching via {}. {} Use only the current image for input.",
                 camera.backend,
                 self.delivery_notice()
             ));
-            self.camera = Some(camera);
         }
         log.content.push(frame);
-        Ok(())
+        Ok(view)
     }
 }
 
-pub(super) fn run(pid: u32, foreground: bool) -> Result<()> {
+async fn close(camera: &mut Option<Camera>) {
+    if let Some(camera) = camera.take() {
+        camera.close().await;
+    }
+}
+
+/// Run `cua-driver mcp --live`. Returns the process exit status.
+pub(crate) fn main(grant: Grant) -> i32 {
+    let run = move || match run(grant) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("cua-driver live: {error}");
+            1
+        }
+    };
+    // A headless stdio host has no AppKit overlay to service the main
+    // dispatch queue. Keep it available to ScreenCaptureKit and the window
+    // observer while the worker owns the session.
+    #[cfg(all(target_os = "macos", feature = "experimental-live"))]
+    return crate::Platform::run_long_lived(run, || dispatch2::dispatch_main());
+    #[cfg(not(all(target_os = "macos", feature = "experimental-live")))]
+    run()
+}
+
+fn run(Grant { pid, foreground }: Grant) -> Result<()> {
+    // Typed envelopes would bypass this transport's turn and preview rules.
+    ensure!(
+        !crate::mcp_envelope::configured()?,
+        "--live cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1"
+    );
     let target = Arc::new(target::Target::bind(pid)?);
     crate::configure_startup_permission_mode(None, false, None, false, &[])?;
     let driver = Driver {
@@ -657,11 +724,9 @@ async fn session(driver: Driver) -> Result<()> {
     let mut live = Live {
         preview,
         driver,
-        camera: None,
         windows: Windows::new(),
-        view: None,
-        generation: 0,
-        stopped: false,
+        views: 0,
+        state: State::Idle,
     };
     let result = transport::serve(&mut live, viewer).await;
     live.driver.sdk.shutdown().await?;

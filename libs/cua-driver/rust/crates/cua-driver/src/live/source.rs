@@ -5,6 +5,7 @@
 //! window selection and image transform apply to every frame on every OS.
 
 use anyhow::Result;
+use std::{future::Future, pin::Pin};
 use tokio::sync::watch;
 
 #[cfg(all(
@@ -13,15 +14,14 @@ use tokio::sync::watch;
 ))]
 mod stream;
 
-pub enum Source {
-    #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-    X11(Box<platform_linux::input::focus_guard::live::WindowWatch>),
-    #[cfg(all(
-        any(target_os = "macos", target_os = "windows"),
-        feature = "experimental-live"
-    ))]
-    Surface(stream::WindowWatch),
-    Sampled,
+/// A window's event watch. `run` raises `changes` until the window or its
+/// stream goes away. A sampled source never raises it.
+pub struct Source {
+    pub name: &'static str,
+    /// A native media stream, whose startup can move windows.
+    pub native: bool,
+    pub changes: watch::Receiver<u64>,
+    pub run: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 impl Source {
@@ -33,6 +33,7 @@ impl Source {
     pub async fn prepare(driver: &super::Driver, window: u64) -> Result<Self> {
         driver.target.verify()?;
         let pid = driver.target.pid;
+        let (pulse, changes) = watch::channel(0);
         #[cfg(all(target_os = "linux", feature = "experimental-live"))]
         if platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11 {
             use anyhow::Context;
@@ -40,7 +41,14 @@ impl Source {
             let feed = WindowWatch::open(pid, window).await.context(
                 "live X11 needs a fully painted, owned window with Composite, Damage and XFixes",
             )?;
-            return Ok(Self::X11(Box::new(feed)));
+            return Ok(Self {
+                name: "XDamage",
+                native: false,
+                changes,
+                run: Box::pin(async move {
+                    let _ = feed.run(pulse).await;
+                }),
+            });
         }
         #[cfg(all(
             any(target_os = "macos", target_os = "windows"),
@@ -49,7 +57,16 @@ impl Source {
         {
             super::camera::preview(driver, window).await?;
             match stream::WindowWatch::open(pid, window).await {
-                Ok(feed) => return Ok(Self::Surface(feed)),
+                Ok(feed) => {
+                    return Ok(Self {
+                        name: stream::NAME,
+                        native: true,
+                        changes,
+                        run: Box::pin(async move {
+                            let _ = feed.run(pulse).await;
+                        }),
+                    })
+                }
                 Err(error) => eprintln!(
                     "cua-driver live: {} unavailable ({error}), sampling instead",
                     stream::NAME
@@ -57,46 +74,15 @@ impl Source {
             }
         }
         let _ = (pid, window);
-        Ok(Self::Sampled)
+        Ok(Self {
+            name: "sampled",
+            native: false,
+            changes,
+            run: Box::pin(async move { pulse.closed().await }),
+        })
     }
 
-    pub fn started_stream(&self) -> bool {
-        #[cfg(all(
-            any(target_os = "macos", target_os = "windows"),
-            feature = "experimental-live"
-        ))]
-        if matches!(self, Self::Surface(_)) {
-            return true;
-        }
-        false
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-            Self::X11(_) => "XDamage",
-            #[cfg(all(
-                any(target_os = "macos", target_os = "windows"),
-                feature = "experimental-live"
-            ))]
-            Self::Surface(_) => stream::NAME,
-            Self::Sampled => "sampled",
-        }
-    }
-
-    pub async fn run(self, tx: watch::Sender<u64>) -> Result<()> {
-        match self {
-            #[cfg(all(target_os = "linux", feature = "experimental-live"))]
-            Self::X11(feed) => feed.run(tx).await,
-            #[cfg(all(
-                any(target_os = "macos", target_os = "windows"),
-                feature = "experimental-live"
-            ))]
-            Self::Surface(feed) => feed.run(tx).await,
-            Self::Sampled => {
-                tx.closed().await;
-                Ok(())
-            }
-        }
+    pub fn sampled(&self) -> bool {
+        self.name == "sampled"
     }
 }

@@ -20,11 +20,6 @@ use std::process;
 
 /// Which CLI command was requested.
 pub enum Command {
-    #[cfg(any(feature = "experimental-live", test))]
-    Live {
-        pid: u32,
-        foreground: bool,
-    },
     Mcp {
         /// Select an explicit daemon socket/pipe path. Without one, Windows
         /// and Linux own a direct runtime while macOS uses the default app
@@ -38,6 +33,10 @@ pub enum Command {
         grants: Vec<String>,
         /// Never return image content to this MCP client (`--text-only`).
         text_only: bool,
+        /// `--live --pid PID [--foreground]`: serve the live layer for one
+        /// authorized process instead of the ordinary tool surface.
+        #[cfg(any(feature = "experimental-live", test))]
+        live: Option<crate::live::Grant>,
     },
     ListTools,
     Describe(String),
@@ -605,6 +604,52 @@ fn finite_tool_name_from_args(args: &[String]) -> Option<String> {
     }
 }
 
+#[cfg(any(feature = "experimental-live", test))]
+const LIVE_USAGE: &str = "Usage: cua-driver mcp --live --pid PID [--foreground]\n       cua-driver live --pid PID [--foreground]\nExperimental live MCP. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
+
+/// `cua-driver mcp --live --pid PID [--foreground] [--direct]`, or its
+/// earlier spelling `cua-driver live --pid PID [--foreground]`. None for
+/// every other command line, so `mcp` without `--live` parses as before.
+/// `Err(None)` asks for help.
+#[cfg(any(feature = "experimental-live", test))]
+fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<String>>> {
+    let (mcp, rest) = match args.split_first() {
+        Some((first, rest)) if first == "live" => (false, rest),
+        Some((first, rest)) if first == "mcp" && rest.iter().any(|a| a == "--live") => (true, rest),
+        _ => return None,
+    };
+    let fail = |message: String| Some(Err(Some(message)));
+    let (mut pid, mut foreground, mut seen) = (None, false, Vec::new());
+    let mut words = rest.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if seen.contains(&word) {
+            return fail(format!("{word} given twice"));
+        }
+        seen.push(word);
+        match word {
+            "-h" | "--help" => return Some(Err(None)),
+            "--live" | "--direct" if mcp => {}
+            "--foreground" => foreground = true,
+            "--pid" => match words.next().map(str::parse::<i32>) {
+                Some(Ok(value @ 1..)) => pid = Some(value as u32),
+                _ => return fail("--pid needs a process id from 1 to 2147483647".into()),
+            },
+            // These would silently change what the live layer authorizes.
+            "--socket" => {
+                return fail("--socket is unavailable: live mode owns its runtime".into())
+            }
+            "--text-only" => {
+                return fail("--text-only is unavailable: live mode returns window images".into())
+            }
+            other => return fail(format!("{other} is not a live option")),
+        }
+    }
+    match pid {
+        Some(pid) => Some(Ok(crate::live::Grant { pid, foreground })),
+        None => fail("--pid PID is required".into()),
+    }
+}
+
 /// Parse the first non-flag positional argument from argv to determine which
 /// subcommand to run.  Cursor-overlay flags are consumed by `CursorConfig`
 /// independently; we only care about the first non-`--` arg here.
@@ -612,29 +657,26 @@ pub fn parse_command() -> Command {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     #[cfg(any(feature = "experimental-live", test))]
-    if args.first().is_some_and(|arg| arg == "live") {
-        const USAGE: &str = "Usage: cua-driver live --pid PID [--foreground]\nExperimental live MCP. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
-        if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
-            println!("{USAGE}");
-            process::exit(0);
-        }
-        if let ["live", "--pid", value, flags @ ..] = args
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            if let Ok(pid @ 1..=i32::MAX) = value.parse::<i32>() {
-                if matches!(flags, [] | ["--foreground"]) {
-                    return Command::Live {
-                        pid: pid as u32,
-                        foreground: flags.contains(&"--foreground"),
-                    };
+    if let Some(live) = parse_live(&args) {
+        match live {
+            Ok(grant) => {
+                return Command::Mcp {
+                    socket: None,
+                    direct: true,
+                    grants: Vec::new(),
+                    text_only: false,
+                    live: Some(grant),
                 }
             }
+            Err(None) => {
+                println!("{LIVE_USAGE}");
+                process::exit(0);
+            }
+            Err(Some(error)) => {
+                eprintln!("cua-driver mcp --live: {error}\n{LIVE_USAGE}");
+                process::exit(64);
+            }
         }
-        eprintln!("{USAGE}");
-        process::exit(64);
     }
     if let Some(error) = removed_option_error(&args) {
         eprintln!("{error}");
@@ -942,6 +984,8 @@ pub fn parse_command() -> Command {
                 direct: args.iter().any(|a| a == "--direct"),
                 grants: grants.clone(),
                 text_only: args.iter().any(|a| a == "--text-only"),
+                #[cfg(any(feature = "experimental-live", test))]
+                live: None,
             }
         }
         Some("mcp") => Command::Mcp {
@@ -949,6 +993,8 @@ pub fn parse_command() -> Command {
             direct: args.iter().any(|a| a == "--direct"),
             grants: grants.clone(),
             text_only: args.iter().any(|a| a == "--text-only"),
+            #[cfg(any(feature = "experimental-live", test))]
+            live: None,
         },
         Some("list-tools") => Command::ListTools,
         Some("connect") => Command::Connect {
@@ -6859,6 +6905,74 @@ mod tests {
                 !is_long_lived_transport_command(&args(finite)),
                 "{finite:?}"
             );
+        }
+    }
+
+    #[test]
+    fn live_is_an_explicit_overlay_on_mcp() {
+        use crate::live::Grant;
+        // Without --live, mcp keeps its ordinary parser, checks and runtime.
+        for ordinary in [
+            &[][..],
+            &["mcp"],
+            &["mcp", "--direct"],
+            &["mcp", "--socket", "/tmp/s", "--text-only"],
+            &["mcp", "--pid", "5", "--foreground"],
+            &["serve", "--live"],
+            &["--embedded", "mcp", "--live"],
+        ] {
+            assert_eq!(parse_live(&args(ordinary)), None, "{ordinary:?}");
+        }
+        for (argv, pid, foreground) in [
+            (&["mcp", "--live", "--pid", "5"][..], 5, false),
+            (
+                &["mcp", "--direct", "--foreground", "--live", "--pid", "7"],
+                7,
+                true,
+            ),
+            (
+                &["live", "--pid", "2147483647", "--foreground"],
+                2147483647,
+                true,
+            ),
+        ] {
+            let grant = Grant { pid, foreground };
+            assert_eq!(parse_live(&args(argv)), Some(Ok(grant)), "{argv:?}");
+            assert!(is_long_lived_transport_command(&args(argv)), "{argv:?}");
+        }
+        assert_eq!(
+            parse_live(&args(&["mcp", "--live", "--help"])),
+            Some(Err(None))
+        );
+        let pid = "--pid needs a process id from 1 to 2147483647";
+        for (argv, error) in [
+            (&["mcp", "--live"][..], "--pid PID is required"),
+            (&["live", "--pid", "0"], pid),
+            (&["mcp", "--live", "--pid", "2147483648"], pid),
+            (&["mcp", "--live", "--pid"], pid),
+            (
+                &["mcp", "--live", "--pid", "5", "--socket", "/tmp/s"],
+                "--socket is unavailable: live mode owns its runtime",
+            ),
+            (
+                &["mcp", "--text-only", "--live", "--pid", "5"],
+                "--text-only is unavailable: live mode returns window images",
+            ),
+            (
+                &["mcp", "--live", "--pid", "5", "--grant", "existing-profile"],
+                "--grant is not a live option",
+            ),
+            (
+                &["live", "--direct", "--pid", "5"],
+                "--direct is not a live option",
+            ),
+            (
+                &["mcp", "--live", "--pid", "5", "--pid", "6"],
+                "--pid given twice",
+            ),
+        ] {
+            let error = Some(Err(Some(error.to_owned())));
+            assert_eq!(parse_live(&args(argv)), error, "{argv:?}");
         }
     }
 

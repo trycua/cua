@@ -1291,7 +1291,7 @@ impl CuaDriver {
                         options.authorization_host,
                     ),
                     activity_observer: options.activity_observer,
-                        },
+                },
             )?)),
             client_kind: DaemonClientKind::Unknown,
         }))

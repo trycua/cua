@@ -23,10 +23,6 @@ use crate::error::status;
 /// Limitation reported when no registry is linked.
 pub const NO_REGISTRY: &str = "this cua-spacesd build has no cua-driver tool registry";
 
-/// How long a driver session may sit unused before it ends (the documented
-/// five minutes; `CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS` overrides it, as it
-/// does for `cua-driver mcp`).
-const SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 /// How often idle sessions are looked for.
 const SESSION_SWEEP_EVERY: Duration = Duration::from_secs(30);
 
@@ -65,11 +61,9 @@ fn start_idle_sweep() {
         return;
     }
     STARTED.call_once(|| {
-        let ttl = std::env::var("CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| *v > 0)
-            .map_or(SESSION_IDLE_TTL, Duration::from_secs);
+        // The same TTL `get_session` reports: `CUA_DRIVER_SESSION_IDLE_TTL_SECS`
+        // (or the legacy `CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS`), else 300s.
+        let ttl = cua_driver_core::session::default_session_idle_ttl();
         drop(spawn_idle_sweep(SESSION_SWEEP_EVERY, ttl));
     });
 }

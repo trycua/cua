@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.76.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.3...cua-driver-rs-v0.76.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cua-driver:** retry a missed lookup sooner before the fixed poll cadence ([#9649](https://github.com/trycua/cua/issues/9649)) ([f13e2ce](https://github.com/trycua/cua/commit/f13e2ceb93fee7db7e36971f7eaac1137d8e29bb)), closes [#9646](https://github.com/trycua/cua/issues/9646)
+
 ## [0.76.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.2...cua-driver-rs-v0.76.3) (2026-12-15)
 
 

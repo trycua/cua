@@ -106,6 +106,18 @@ in `check_permissions` output and logs: it is **not** a trust signal; trust
 comes from the OS responsibility chain, so there is nothing to spoof by
 setting it.
 
+## Showing the cursor over other apps on macOS
+
+By default, the agent cursor sits just above its target window. When another
+app covers the target, it also covers the cursor. To keep the cursor visible,
+set `CUA_DRIVER_OVERLAY_ABOVE_ALL=1` in the daemon environment before launch.
+Only the exact value `1` enables this macOS AppKit option. Windows, X11 and
+Wayland ignore it.
+
+The overlay shows one active cursor and its badge at the status window level.
+It clips effects and custom art to that tile. The window ignores mouse events,
+but window lookup tools can still find it near the cursor until it hides.
+
 ## Choosing the agent permission mode
 
 Embedded hosts own their user-facing permission experience, but they must

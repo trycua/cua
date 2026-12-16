@@ -293,33 +293,11 @@ impl DetachedBuilder {
         program: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = S>,
     ) -> io::Result<u32> {
-        let args = args
-            .into_iter()
-            .map(|arg| arg.as_ref().to_owned())
-            .collect::<Vec<_>>();
-        #[cfg(unix)]
-        {
-            use std::process::Stdio;
-            let _ = self.no_window;
-            let mut command = Command::new(program);
-            command
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            std::os::unix::process::CommandExt::process_group(&mut command, 0);
-            Ok(command.spawn()?.id())
-        }
-        #[cfg(windows)]
-        {
-            win::spawn_detached(program.as_ref(), &args, self.no_window, &[])
-        }
+        self.spawn_with_env(program, args, std::iter::empty::<(&OsStr, &OsStr)>())
     }
 
-    /// Windows-only variant of [`spawn`](Self::spawn) that applies child-only
-    /// environment overrides without mutating the parent environment or
-    /// inheriting handles.
-    #[cfg(windows)]
+    /// [`spawn`](Self::spawn), with `envs` set in the child's environment
+    /// only. The owner's environment is not changed.
     pub fn spawn_with_env<S, I, K, V>(
         self,
         program: impl AsRef<OsStr>,
@@ -340,7 +318,24 @@ impl DetachedBuilder {
             .into_iter()
             .map(|(key, value)| (key.as_ref().to_owned(), value.as_ref().to_owned()))
             .collect::<Vec<_>>();
-        win::spawn_detached(program.as_ref(), &args, self.no_window, &envs)
+        #[cfg(unix)]
+        {
+            use std::process::Stdio;
+            let _ = self.no_window;
+            let mut command = Command::new(program);
+            command
+                .args(&args)
+                .envs(envs)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            Ok(command.spawn()?.id())
+        }
+        #[cfg(windows)]
+        {
+            win::spawn_detached(program.as_ref(), &args, self.no_window, &envs)
+        }
     }
 }
 
@@ -542,19 +537,7 @@ mod win {
     /// Windows keys such as `CUA_ß` and `CUA_SS` never collide and unpaired
     /// surrogates round-trip without loss.
     fn compare_env_keys(left: &[u16], right: &[u16]) -> io::Result<std::cmp::Ordering> {
-        let _ = i32::try_from(left.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Windows environment key exceeds i32::MAX UTF-16 code units",
-            )
-        })?;
-        let _ = i32::try_from(right.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Windows environment key exceeds i32::MAX UTF-16 code units",
-            )
-        })?;
-        // SAFETY: `left` and `right` are valid UTF-16 slices whose lengths fit in `i32`.
+        // SAFETY: `left` and `right` are valid UTF-16 slices.
         let cmp = unsafe { CompareStringOrdinal(left, right, true) };
         match cmp {
             CSTR_LESS_THAN => Ok(std::cmp::Ordering::Less),
@@ -976,6 +959,40 @@ mod tests {
         assert_eq!(process_group_target(0), None);
         assert_eq!(process_group_target(1), None);
         assert_eq!(process_group_target(u32::MAX), None);
+    }
+
+    #[test]
+    fn detached_spawn_with_env_sets_the_child_env_only() {
+        let dir = std::env::temp_dir().join(format!("cua-detached-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("env.txt");
+        let _ = std::fs::remove_file(&out);
+        let script = format!(
+            "printf '%s|%s' \"$CUA_DETACHED_ENV_TEST\" \"$HOME\" > '{}'",
+            out.display()
+        );
+        ManagedChild::builder()
+            .detached()
+            .spawn_with_env(
+                "/bin/sh",
+                ["-c", script.as_str()],
+                [("CUA_DETACHED_ENV_TEST", "child-only")],
+            )
+            .expect("spawn detached sh");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let observed = loop {
+            if let Ok(text) = std::fs::read_to_string(&out) {
+                if text.contains('|') {
+                    break text;
+                }
+            }
+            assert!(Instant::now() < deadline, "detached child never wrote env");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert_eq!(observed, format!("child-only|{home}"));
+        assert!(std::env::var_os("CUA_DETACHED_ENV_TEST").is_none());
     }
 
     #[test]

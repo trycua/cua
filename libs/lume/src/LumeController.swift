@@ -1068,6 +1068,9 @@ final class LumeController {
             try await installer.install(vm: vm, config: config, vncPort: vncPort, noDisplay: noDisplay, debug: debug, debugDir: debugDir)
 
             Logger.info("Unattended setup completed", metadata: ["name": normalizedName])
+        } catch is CancellationError {
+            Logger.info("Unattended setup cancelled", metadata: ["name": normalizedName])
+            throw CancellationError()
         } catch {
             Logger.error("Failed to run unattended setup", metadata: ["error": error.localizedDescription])
             throw error
@@ -1390,6 +1393,7 @@ final class LumeController {
                 "clipboard_device": "\(hostDevices.clipboard)",
             ])
 
+        var registeredVM: VM?
         do {
             // Check if name is an image ref to auto-pull
             let components = normalizedName.split(separator: ":")
@@ -1510,6 +1514,7 @@ final class LumeController {
                 try vm.dropSavedStateForNewIdentity()
             }
             SharedVM.shared.setVM(name: normalizedName, vm: vm)
+            registeredVM = vm
             try await vm.run(
                 displayMode: effectiveDisplayMode,
                 sharedDirectories: sharedDirectories,
@@ -1530,9 +1535,19 @@ final class LumeController {
             // itself down, so the VM no longer runs in this process.
             SharedVM.shared.removeVM(name: normalizedName, ifSame: vm)
             Logger.info("VM run ended", metadata: ["name": normalizedName])
+        } catch is CancellationError {
+            if let registeredVM {
+                SharedVM.shared.removeVM(name: normalizedName, ifSame: registeredVM)
+            }
+            Logger.info("VM run cancelled", metadata: ["name": normalizedName])
+            throw CancellationError()
         } catch {
-            SharedVM.shared.removeVM(name: normalizedName)
-            Logger.error("Failed to run VM", metadata: ["error": error.localizedDescription])
+            if let registeredVM {
+                SharedVM.shared.removeVM(name: normalizedName, ifSame: registeredVM)
+            }
+            Logger.error(
+                "Failed to run VM",
+                metadata: ["name": normalizedName, "error": error.localizedDescription])
             throw error
         }
     }

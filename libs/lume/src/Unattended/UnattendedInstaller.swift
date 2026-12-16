@@ -54,6 +54,68 @@ final class UnattendedInstaller {
         try await verifySetup(vm: vm, config: config, vncPort: vncPort)
     }
 
+    /// Stops a VM running in a background `vm.run` task cleanly: requests an
+    /// in-process-only stop first so `VM.run` exits its lifecycle wait normally
+    /// without throwing `CancellationError` (and never signals another process),
+    /// falls back to cancelling `runTask` if no running or paused in-process
+    /// service is active, awaits `runTask` so session teardown and config-lock
+    /// release finish before returning, and propagates stop failures or
+    /// non-cancellation background run failures.
+    static func stopRunningVM(_ vm: VM, runTask: Task<Void, Error>) async throws {
+        // Run cleanup in an unstructured MainActor task so an already-cancelled caller
+        // does not interrupt `waitForStart()`'s sleep loop or abort teardown mid-way.
+        try await Task { @MainActor in
+            var stopError: Error?
+            do {
+                let stopped = try await vm.stopInProcess()
+                if !stopped {
+                    runTask.cancel()
+                }
+            } catch {
+                stopError = error
+                runTask.cancel()
+            }
+
+            let runResult = await runTask.result
+
+            if let stopError {
+                throw stopError
+            }
+            switch runResult {
+            case .success, .failure(is CancellationError):
+                return
+            case .failure(let error):
+                throw error
+            }
+        }.value
+
+        try Task.checkCancellation()
+    }
+
+    /// Best-effort teardown for error and cancellation paths that already have a
+    /// primary error to propagate. Never signals another process.
+    /// Returns `true` if a running in-process VM service was stopped cleanly.
+    @discardableResult
+    private static func cleanupRunningVM(_ vm: VM, runTask: Task<Void, Error>) async -> Bool {
+        await Task { @MainActor in
+            var stoppedService = false
+            do {
+                let stopped = try await vm.stopInProcess()
+                stoppedService = stopped
+                if !stopped {
+                    runTask.cancel()
+                }
+            } catch {
+                Logger.error(
+                    "Failed to stop VM during cleanup",
+                    metadata: ["vm": vm.name, "error": error.localizedDescription])
+                runTask.cancel()
+            }
+            _ = await runTask.result
+            return stoppedService
+        }.value
+    }
+
     private func materializeFirstBootState(vm: VM, vncPort: Int) async throws {
         Logger.info("Starting VM once to materialize first-boot state before offline patch", metadata: [
             "vm": vm.name
@@ -70,15 +132,23 @@ final class UnattendedInstaller {
                     recoveryMode: false,
                     usbMassStoragePaths: []
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 vmStartError = error
                 throw error
             }
         }
 
-        try await Task.sleep(nanoseconds: 2_000_000_000)
+        do {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        } catch {
+            await Self.cleanupRunningVM(vm, runTask: vmTask)
+            throw error
+        }
 
         if let error = vmStartError {
+            _ = await vmTask.result
             Logger.error("VM failed to start during first-boot materialization", metadata: [
                 "error": error.localizedDescription
             ])
@@ -86,22 +156,24 @@ final class UnattendedInstaller {
         }
 
         do {
-            let vmIP = try await waitForIPAddress(vm: vm, timeoutSeconds: 120)
+            let vmIP = try await Self.waitForIPAddress(
+                vm: vm,
+                timeoutSeconds: 120,
+                backgroundError: { vmStartError }
+            )
             Logger.info("First-boot state materialized enough for offline patch", metadata: [
                 "vm": vm.name,
                 "ip": vmIP
             ])
+
+            try await Task.sleep(nanoseconds: 10_000_000_000)
         } catch {
-            vmTask.cancel()
-            try? await vm.stop()
+            await Self.cleanupRunningVM(vm, runTask: vmTask)
             throw error
         }
 
-        try await Task.sleep(nanoseconds: 10_000_000_000)
-
         Logger.info("Stopping VM before offline patch", metadata: ["vm": vm.name])
-        vmTask.cancel()
-        try? await vm.stop()
+        try await Self.stopRunningVM(vm, runTask: vmTask)
         try await Task.sleep(nanoseconds: 3_000_000_000)
     }
 
@@ -115,6 +187,7 @@ final class UnattendedInstaller {
             var attempts = 0
             let maxAttempts = 3
             while attempts < maxAttempts {
+                try Task.checkCancellation()
                 do {
                     try await vm.run(
                         displayMode: .none,
@@ -125,6 +198,8 @@ final class UnattendedInstaller {
                         usbMassStoragePaths: []
                     )
                     return
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     let errorDescription = error.localizedDescription
                     if errorDescription.contains("auxiliary storage") || errorDescription.contains("Failed to lock") {
@@ -144,15 +219,25 @@ final class UnattendedInstaller {
             }
         }
 
-        try await Task.sleep(nanoseconds: 2_000_000_000)
+        do {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        } catch {
+            await Self.cleanupRunningVM(vm, runTask: vmTask)
+            throw error
+        }
 
         if let error = vmStartError {
+            _ = await vmTask.result
             Logger.error("VM failed to start", metadata: ["error": error.localizedDescription])
             throw error
         }
 
         do {
-            let vmIP = try await waitForIPAddress(vm: vm, timeoutSeconds: 300)
+            let vmIP = try await Self.waitForIPAddress(
+                vm: vm,
+                timeoutSeconds: 300,
+                backgroundError: { vmStartError }
+            )
             let healthCheck = config.healthCheck ?? HealthCheck(
                 type: "ssh",
                 user: "lume",
@@ -168,7 +253,11 @@ final class UnattendedInstaller {
             ])
 
             let runner = HealthCheckRunner()
-            let passed = try await runner.run(check: healthCheck, vmIP: vmIP)
+            let passed = try await runner.run(check: healthCheck, vmIP: vmIP) {
+                if let error = vmStartError {
+                    throw error
+                }
+            }
 
             guard passed else {
                 throw UnattendedError.healthCheckFailed("Health check '\(healthCheck.type)' failed")
@@ -190,20 +279,23 @@ final class UnattendedInstaller {
                 )
                 Logger.info("Post-SSH commands completed")
             }
-
-            Logger.info("Offline unattended setup verified - stopping VM")
-            vmTask.cancel()
-            try? await vm.stop()
-            Logger.info("VM stopped", metadata: ["name": vm.name])
+        } catch is CancellationError {
+            Logger.info("Offline unattended setup verification cancelled", metadata: ["vm": vm.name])
+            await Self.cleanupRunningVM(vm, runTask: vmTask)
+            throw CancellationError()
         } catch {
             Logger.error("Offline unattended setup verification failed", metadata: [
                 "error": error.localizedDescription
             ])
-            vmTask.cancel()
-            try? await vm.stop()
-            Logger.info("VM stopped after failure", metadata: ["name": vm.name])
+            if await Self.cleanupRunningVM(vm, runTask: vmTask) {
+                Logger.info("VM stopped after failure", metadata: ["name": vm.name])
+            }
             throw error
         }
+
+        Logger.info("Offline unattended setup verified - stopping VM")
+        try await Self.stopRunningVM(vm, runTask: vmTask)
+        Logger.info("VM stopped", metadata: ["name": vm.name])
     }
 
     private func finalizeGuestSystemSetup(vmIP: String, user: String, password: String) async throws {
@@ -234,14 +326,26 @@ final class UnattendedInstaller {
         Logger.info("Guest system setup finalized via SSH", metadata: ["host": vmIP])
     }
 
-    private func waitForIPAddress(vm: VM, timeoutSeconds: Int) async throws -> String {
+    static func waitForIPAddress(
+        vm: VM,
+        timeoutSeconds: Int,
+        pollInterval: Duration = .seconds(5),
+        ipLookup: @MainActor (String) -> String? = { DHCPLeaseParser.getIPAddress(forMAC: $0) },
+        backgroundError: @MainActor () -> Error? = { nil }
+    ) async throws -> String {
+        if let error = backgroundError() {
+            throw error
+        }
         guard let macAddress = vm.vmDirContext.config.macAddress else {
             throw UnattendedError.healthCheckFailed("VM MAC address not available")
         }
 
         let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
         while Date() < deadline {
-            if let ip = DHCPLeaseParser.getIPAddress(forMAC: macAddress) {
+            if let error = backgroundError() {
+                throw error
+            }
+            if vm.hasRunningService, let ip = ipLookup(macAddress) {
                 Logger.info("Found VM IP for offline setup verification", metadata: [
                     "vm": vm.name,
                     "ip": ip
@@ -249,7 +353,11 @@ final class UnattendedInstaller {
                 return ip
             }
 
-            try await Task.sleep(nanoseconds: 5_000_000_000)
+            try await Task.sleep(for: pollInterval)
+        }
+
+        if let error = backgroundError() {
+            throw error
         }
 
         throw UnattendedError.healthCheckFailed("VM IP address not available after \(timeoutSeconds)s")

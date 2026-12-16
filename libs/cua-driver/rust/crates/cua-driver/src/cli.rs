@@ -760,10 +760,9 @@ pub fn parse_command() -> Command {
         println!("  --text-only             Never send image content to this MCP client: request");
         println!("                          tools without screenshots and replace any remaining");
         println!("                          image block with a text note. For text-only models.");
-        println!(
-            "  --session-idle-ttl-secs <secs>  Session and isolated browser idle TTL in seconds"
-        );
-        println!("                          for direct runtimes (default: 300, max: 28800; also");
+        println!("  --session-idle-ttl-secs <secs>");
+        println!("                          Session and isolated browser idle TTL in seconds for");
+        println!("                          direct runtimes (default: 300, max: 28800; also");
         println!("                          CUA_DRIVER_SESSION_IDLE_TTL_SECS).");
         println!();
         println!("agent cursor overlay (serve only — needs the daemon UI runloop):");

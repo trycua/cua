@@ -1146,7 +1146,6 @@ impl CuaDriver {
                 options.authorization_host,
             ),
             activity_observer: options.activity_observer,
-            session_idle_ttl: None,
         })
     }
 
@@ -1292,8 +1291,7 @@ impl CuaDriver {
                         options.authorization_host,
                     ),
                     activity_observer: options.activity_observer,
-                    session_idle_ttl: None,
-                },
+                        },
             )?)),
             client_kind: DaemonClientKind::Unknown,
         }))
@@ -1343,7 +1341,6 @@ impl CuaDriver {
                         options.authorization_host,
                     ),
                     activity_observer: options.activity_observer,
-                    session_idle_ttl: Some(session_idle_ttl),
                 },
             )?)),
             client_kind: DaemonClientKind::Unknown,

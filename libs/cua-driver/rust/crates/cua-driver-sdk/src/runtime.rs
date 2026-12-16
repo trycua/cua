@@ -69,9 +69,6 @@ pub(crate) struct RuntimeOptions {
     /// public tool arguments or transport metadata.
     pub authorization_host: Option<Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     pub activity_observer: Option<Arc<dyn DriverActivityObserver>>,
-    /// Optional explicit session idle TTL override for this runtime. When
-    /// `None`, the runtime reads `cua_driver_core::session::configured_session_idle_ttl()`.
-    pub session_idle_ttl: Option<std::time::Duration>,
 }
 
 impl RuntimeOptions {
@@ -90,7 +87,6 @@ impl RuntimeOptions {
             compatibility_authorization: None,
             authorization_host: None,
             activity_observer: None,
-            session_idle_ttl: None,
         }
     }
 
@@ -219,12 +215,8 @@ impl DriverRuntime {
                 "Cua Driver requires an interactive Windows user session: {reason}"
             )));
         }
-        let session_idle_ttl = match options.session_idle_ttl {
-            Some(ttl) => cua_driver_core::session::validate_session_idle_ttl(ttl)
-                .map_err(RuntimeCreateError::Authorization)?,
-            None => cua_driver_core::session::configured_session_idle_ttl()
-                .map_err(RuntimeCreateError::Authorization)?,
-        };
+        let session_idle_ttl = cua_driver_core::session::configured_session_idle_ttl()
+            .map_err(RuntimeCreateError::Authorization)?;
         let authorization_registry = Arc::new(match options.authorization_ceiling.clone() {
             Some(ceiling) => SessionAuthorizationRegistry::with_ceiling(ceiling),
             None => SessionAuthorizationRegistry::process()
@@ -1055,56 +1047,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_rejects_invalid_session_idle_ttl() {
-        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
-        for invalid in [
-            Duration::ZERO,
-            cua_driver_core::session::MAX_SESSION_IDLE_TTL + Duration::from_secs(1),
-        ] {
-            let mut options = standard_options();
-            options.session_idle_ttl = Some(invalid);
-            assert!(
-                matches!(
-                    DriverRuntime::create(options),
-                    Err(RuntimeCreateError::Authorization(_))
-                ),
-                "expected {invalid:?} to be rejected"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn lifecycle_sweeper_honors_custom_session_idle_ttl() {
-        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
-        let mut options = standard_options();
-        options.session_idle_ttl = Some(Duration::from_secs(1));
-        let runtime = DriverRuntime::create(options).unwrap();
-        let public = "runtime-custom-idle-sweeper";
-        let internal = runtime.compatibility_context.runtime_session_key(public);
-
-        let started = runtime
-            .invoke(
-                "start_session",
-                serde_json::json!({"session": public, "capture_scope": "auto"}),
-            )
-            .await
-            .unwrap();
-        assert_ne!(started.is_error, Some(true));
-        assert!(cua_driver_core::session::has_session_activity(&internal));
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !cua_driver_core::session::is_session_ended(&internal) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "background sweeper did not evict idle session after custom 1s TTL"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn lifecycle_sweeper_honors_bounded_manifest_idle_timeout_narrowing() {
         let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
@@ -1130,7 +1072,6 @@ mod tests {
             Some(manifest),
         );
         options.authorization_host = Some(Arc::new(TestProtectedHost));
-        options.session_idle_ttl = Some(Duration::from_secs(1800));
         let runtime = DriverRuntime::create(options).unwrap();
         let public = "runtime-manifest-narrowed-idle";
         let internal = runtime.compatibility_context.runtime_session_key(public);
@@ -1143,13 +1084,13 @@ mod tests {
         let snapshot = cua_driver_core::session::session_snapshot(
             &internal,
             &internal,
-            Duration::from_secs(1800),
+            cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
         )
         .expect("live session snapshot");
         assert_eq!(
             snapshot.idle_ttl,
             Duration::from_secs(1),
-            "bounded manifest idle_timeout must strictly narrow configured 1800s TTL"
+            "bounded manifest idle_timeout must narrow the configured TTL"
         );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

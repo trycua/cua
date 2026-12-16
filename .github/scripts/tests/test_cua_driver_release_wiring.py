@@ -2,6 +2,7 @@
 
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
 import subprocess
@@ -265,6 +266,19 @@ fi
 
         limits = self.read("docs/content/docs/cua-driver/guides/troubleshoot.mdx")
         self.assertIn("without this grant it returns the tree only (no PNG)", limits)
+
+    def test_macos_bundle_does_not_opt_into_automatic_termination(self) -> None:
+        # AppKit reclaims an app that advertises automatic-termination support
+        # once macOS reports memory pressure. The only long-lived process in
+        # this bundle is the headless `serve` daemon, so that reclaim silently
+        # disconnects every connected MCP client (issue #9518).
+        bundle = "libs/cua-driver/rust/scripts/CuaDriverBundle/Contents/Info.plist"
+        plist = plistlib.loads((REPO_ROOT / bundle).read_bytes())
+
+        self.assertFalse(
+            plist.get("NSSupportsAutomaticTermination", False),
+            "the CuaDriver daemon bundle must not opt into AppKit automatic termination",
+        )
 
     def test_release_please_owns_driver_and_lume(self) -> None:
         config = self.read("release-please-config.json")

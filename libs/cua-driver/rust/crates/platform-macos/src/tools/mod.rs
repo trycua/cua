@@ -1005,14 +1005,6 @@ pub(crate) async fn focus_by_pixel(
                 .await?;
         }
     }
-    // The requested field may already hold keyboard focus, for example after
-    // a pixel hotkey Cmd+A. Any focus action is then redundant, and the real
-    // click fallback would be destructive: Chromium's omnibox hit-tests to an
-    // enclosing AXGroup that rejects AXFocused, so the fallback click moved
-    // the caret and dropped the selection (#4125).
-    if focused_element_holds_point(pid, window_id, x, y, true).await {
-        return Ok(false);
-    }
     if let Some(ref s) = session {
         click_args["session"] = serde_json::json!(s);
     }
@@ -1021,6 +1013,17 @@ pub(crate) async fn focus_by_pixel(
     }
     if from_zoom {
         click_args["from_zoom"] = serde_json::json!(true);
+    }
+    // The readback hit-tests native window pixels. ClickTool still needs the
+    // original screenshot or zoom point so it applies the transform only once.
+    let (px, py) = window_pixel_point(state, &click_args, pid, window_id, x, y, from_zoom)?;
+    // The requested field may already hold keyboard focus, for example after
+    // a pixel hotkey Cmd+A. Any focus action is then redundant, and the real
+    // click fallback would be destructive: Chromium's omnibox hit-tests to an
+    // enclosing AXGroup that rejects AXFocused, so the fallback click moved
+    // the caret and dropped the selection (#4125).
+    if focused_element_holds_point(pid, window_id, px, py, true).await {
+        return Ok(false);
     }
     let click_tool = click::ClickTool::new(state.clone());
     let click = click_tool.invoke(click_args);
@@ -1038,7 +1041,7 @@ pub(crate) async fn focus_by_pixel(
         // whenever the click was a silent no-op — advancing on transport
         // success alone, which is exactly what the ladder forbids. Confirm the
         // focus actually moved before claiming this rung worked.
-        if await_pixel_focus(pid, window_id, x, y).await || !foreground {
+        if await_pixel_focus(pid, window_id, px, py).await || !foreground {
             return Ok(true);
         }
     } else if !foreground {
@@ -1071,7 +1074,7 @@ pub(crate) async fn focus_by_pixel(
         )));
     }
     // Let the renderer register focus before the keystrokes.
-    await_pixel_focus(pid, window_id, x, y).await;
+    await_pixel_focus(pid, window_id, px, py).await;
     Ok(true)
 }
 
@@ -1498,6 +1501,23 @@ pub(super) fn target_pid(
         "Missing required integer field: pid. Pass pid, or pass an element_token from the \
          current get_window_state (a token names its own pid).",
     ))
+}
+
+/// Map an ordinary click or its focus readback to native window pixels.
+fn window_pixel_point(
+    state: &ToolState,
+    args: &serde_json::Value,
+    pid: i32,
+    window_id: Option<u32>,
+    x: f64,
+    y: f64,
+    from_zoom: bool,
+) -> Result<(f64, f64), cua_driver_core::protocol::ToolResult> {
+    if from_zoom {
+        return Ok(zoom_context(state, args, pid, window_id)?.zoom_to_window(x, y));
+    }
+    let ratio = screenshot_scale(state, args, pid, window_id)?;
+    Ok((x * ratio, y * ratio))
 }
 
 pub(super) fn screenshot_scale(
@@ -2071,9 +2091,9 @@ mod cursor_overlay_facility_tests {
 
 #[cfg(test)]
 mod focus_click_args_tests {
-    use super::focus_click_args;
+    use super::{focus_click_args, window_pixel_point, ToolState, ZoomContext};
     use crate::ax::snapshot::AxSnapshot;
-    use cua_driver_core::snapshot_store::{SnapshotStore, NATIVE_WINDOW_PIXELS_ARG};
+    use cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
 
     #[test]
     fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
@@ -2081,7 +2101,10 @@ mod focus_click_args_tests {
         // marker, ClickTool multiplied them by the last screenshot's downscale
         // ratio (a miss), or refused when the latest read had no screenshot.
         for (delivery, action) in [("background", "focus"), ("foreground", "press")] {
-            let store = SnapshotStore::new();
+            let state = ToolState::default();
+            let store = &state.snapshots;
+            let point =
+                |args, zoom| window_pixel_point(&state, args, 1, Some(2), 280.0, 510.0, zoom);
             store.publish(1, 2, AxSnapshot::from_nodes(&[]));
             let native = focus_click_args(1, 280.0, 510.0, delivery, action, true);
             assert_eq!(native[NATIVE_WINDOW_PIXELS_ARG], serde_json::json!(true));
@@ -2099,6 +2122,18 @@ mod focus_click_args_tests {
                 .unwrap();
             assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
             assert_eq!(store.screenshot_scale(1, Some(2), &caller).unwrap(), 2.5);
+            assert_eq!(point(&native, false).unwrap(), (280.0, 510.0));
+            assert_eq!(point(&caller, false).unwrap(), (700.0, 1275.0));
+
+            let (_, screenshot) = store.screenshot_context_for_zoom(Some(1), 2, None).unwrap();
+            let zoom = ZoomContext {
+                screenshot,
+                origin_x: 100.0,
+                origin_y: 50.0,
+                scale_inv: 0.5,
+            };
+            store.set_zoom(1, None, zoom).unwrap();
+            assert_eq!(point(&caller, true).unwrap(), (240.0, 305.0));
         }
     }
 }

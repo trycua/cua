@@ -1412,30 +1412,13 @@ fn spawn_detached_worker_with_args<S: AsRef<std::ffi::OsStr>>(
     args: impl IntoIterator<Item = S>,
     envs: &[(&str, String)],
 ) -> std::io::Result<u32> {
-    #[cfg(windows)]
-    {
-        cua_driver_core::process::ManagedChild::builder()
-            .detached()
-            .spawn_with_env(
-                executable,
-                args,
-                envs.iter().map(|(key, value)| (*key, value.as_str())),
-            )
-    }
-    #[cfg(not(windows))]
-    {
-        use std::process::Stdio;
-        let mut worker = std::process::Command::new(executable);
-        worker
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for (key, value) in envs {
-            worker.env(key, value);
-        }
-        Ok(worker.spawn()?.id())
-    }
+    cua_driver_core::process::ManagedChild::builder()
+        .detached()
+        .spawn_with_env(
+            executable,
+            args,
+            envs.iter().map(|(key, value)| (*key, value.as_str())),
+        )
 }
 
 fn spawn_detached_worker(executable: &Path, envs: &[(&str, String)]) -> std::io::Result<u32> {

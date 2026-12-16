@@ -20,7 +20,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1408,6 +1407,41 @@ pub(crate) fn run_lifecycle_worker_if_requested() -> bool {
     true
 }
 
+fn spawn_detached_worker_with_args<S: AsRef<std::ffi::OsStr>>(
+    executable: &Path,
+    args: impl IntoIterator<Item = S>,
+    envs: &[(&str, String)],
+) -> std::io::Result<u32> {
+    #[cfg(windows)]
+    {
+        cua_driver_core::process::ManagedChild::builder()
+            .detached()
+            .spawn_with_env(
+                executable,
+                args,
+                envs.iter().map(|(key, value)| (*key, value.as_str())),
+            )
+    }
+    #[cfg(not(windows))]
+    {
+        use std::process::Stdio;
+        let mut worker = std::process::Command::new(executable);
+        worker
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (key, value) in envs {
+            worker.env(key, value);
+        }
+        Ok(worker.spawn()?.id())
+    }
+}
+
+fn spawn_detached_worker(executable: &Path, envs: &[(&str, String)]) -> std::io::Result<u32> {
+    spawn_detached_worker_with_args(executable, std::iter::empty::<&std::ffi::OsStr>(), envs)
+}
+
 pub(crate) fn spawn_first_run_registration_worker() {
     if !is_enabled() || lifecycle_is_current() || lifecycle_retry_deferred() {
         return;
@@ -1418,12 +1452,7 @@ pub(crate) fn spawn_first_run_registration_worker() {
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let _ = std::process::Command::new(executable)
-        .env(ENV_LIFECYCLE_WORKER, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let _ = spawn_detached_worker(&executable, &[(ENV_LIFECYCLE_WORKER, "1".to_owned())]);
 }
 
 pub fn capture_install() {
@@ -1647,38 +1676,38 @@ fn spawn_update_event_worker(
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let mut worker = std::process::Command::new(executable);
-    worker
-        .env(ENV_UPDATE_EVENT_WORKER, "1")
-        .env(ENV_UPDATE_EVENT_NAME, event_name)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut envs = vec![
+        (ENV_UPDATE_EVENT_WORKER, "1".to_owned()),
+        (ENV_UPDATE_EVENT_NAME, event_name.to_owned()),
+    ];
     if let Some(source) = source {
-        worker.env(ENV_UPDATE_SOURCE, source);
+        envs.push((ENV_UPDATE_SOURCE, source.to_owned()));
     }
     if let Some(outcome) = outcome {
-        worker.env(ENV_UPDATE_OUTCOME, outcome);
+        envs.push((ENV_UPDATE_OUTCOME, outcome.to_owned()));
     }
     if let Some(version) = target_version.and_then(strict_release_version) {
-        worker.env(ENV_UPDATE_TARGET_VERSION, version);
+        envs.push((ENV_UPDATE_TARGET_VERSION, version));
     }
     if let Some(cache_hit) = cache_hit {
-        worker.env(ENV_UPDATE_CACHE_HIT, if cache_hit { "1" } else { "0" });
+        envs.push((
+            ENV_UPDATE_CACHE_HIT,
+            if cache_hit { "1" } else { "0" }.to_owned(),
+        ));
     }
     if let Some(daemon_was_running) = daemon_was_running {
-        worker.env(
+        envs.push((
             ENV_UPDATE_DAEMON_WAS_RUNNING,
-            if daemon_was_running { "1" } else { "0" },
-        );
+            if daemon_was_running { "1" } else { "0" }.to_owned(),
+        ));
     }
     if let Some(failure_class) = failure_class {
-        worker.env(ENV_UPDATE_FAILURE_CLASS, failure_class);
+        envs.push((ENV_UPDATE_FAILURE_CLASS, failure_class.to_owned()));
     }
     if let Some(elapsed) = elapsed {
-        worker.env(ENV_UPDATE_DURATION_MS, elapsed.as_millis().to_string());
+        envs.push((ENV_UPDATE_DURATION_MS, elapsed.as_millis().to_string()));
     }
-    let _ = worker.spawn();
+    let _ = spawn_detached_worker(&executable, &envs);
 }
 
 /// Run the hidden update-event delivery worker before CLI parsing. Every
@@ -1899,6 +1928,54 @@ pub(crate) fn run_cli_completion_worker_if_requested() -> bool {
     true
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_cli_completion_worker_with_args<S: AsRef<std::ffi::OsStr>>(
+    executable: &Path,
+    args: impl IntoIterator<Item = S>,
+    command: &'static str,
+    tool_name: Option<&str>,
+    computer_action: bool,
+    operation: &str,
+    client_kind: &str,
+    exit_code: i32,
+    elapsed: Duration,
+) -> Option<u32> {
+    if !is_enabled() {
+        return None;
+    }
+    let mut envs = vec![
+        (ENV_CLI_COMPLETION_WORKER, "1".to_owned()),
+        (
+            ENV_CLI_COMPLETION_COMMAND,
+            fixed_cli_command(command).to_owned(),
+        ),
+        (
+            ENV_CLI_COMPLETION_COMPUTER_ACTION,
+            if computer_action { "1" } else { "0" }.to_owned(),
+        ),
+        (
+            ENV_CLI_COMPLETION_OPERATION,
+            fixed_cli_operation(command, operation).to_owned(),
+        ),
+        (
+            ENV_CLI_COMPLETION_CLIENT_KIND,
+            fixed_cli_client_kind(command, client_kind).to_owned(),
+        ),
+        (ENV_CLI_COMPLETION_EXIT_CODE, exit_code.to_string()),
+        (
+            ENV_CLI_COMPLETION_DURATION_MS,
+            elapsed.as_millis().to_string(),
+        ),
+    ];
+    if let Some(tool_name) = tool_name {
+        envs.push((
+            ENV_CLI_COMPLETION_TOOL,
+            fixed_tool_name(tool_name).to_owned(),
+        ));
+    }
+    spawn_detached_worker_with_args(executable, args, &envs).ok()
+}
+
 pub(crate) fn spawn_cli_completion_worker(
     command: &'static str,
     tool_name: Option<&str>,
@@ -1908,41 +1985,20 @@ pub(crate) fn spawn_cli_completion_worker(
     exit_code: i32,
     elapsed: Duration,
 ) {
-    if !is_enabled() {
-        return;
-    }
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let mut worker = std::process::Command::new(executable);
-    worker
-        .env(ENV_CLI_COMPLETION_WORKER, "1")
-        .env(ENV_CLI_COMPLETION_COMMAND, fixed_cli_command(command))
-        .env(
-            ENV_CLI_COMPLETION_COMPUTER_ACTION,
-            if computer_action { "1" } else { "0" },
-        )
-        .env(
-            ENV_CLI_COMPLETION_OPERATION,
-            fixed_cli_operation(command, operation),
-        )
-        .env(
-            ENV_CLI_COMPLETION_CLIENT_KIND,
-            fixed_cli_client_kind(command, client_kind),
-        )
-        .env(ENV_CLI_COMPLETION_EXIT_CODE, exit_code.to_string())
-        .env(
-            ENV_CLI_COMPLETION_DURATION_MS,
-            elapsed.as_millis().to_string(),
-        );
-    if let Some(tool_name) = tool_name {
-        worker.env(ENV_CLI_COMPLETION_TOOL, fixed_tool_name(tool_name));
-    }
-    let _ = worker
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let _ = spawn_cli_completion_worker_with_args(
+        &executable,
+        std::iter::empty::<&std::ffi::OsStr>(),
+        command,
+        tool_name,
+        computer_action,
+        operation,
+        client_kind,
+        exit_code,
+        elapsed,
+    );
 }
 
 fn fixed_cli_command(command: &str) -> &'static str {
@@ -3886,5 +3942,215 @@ mod tests {
     fn cli_command_values_are_fixed() {
         assert_eq!(fixed_cli_command("call"), "call");
         assert_eq!(fixed_cli_command("private-customer-command"), "other");
+    }
+
+    #[cfg(windows)]
+    const TEST_DETACHED_PARENT_MARKER: &str = "CUA_TELEMETRY_DETACHED_PARENT_MARKER";
+    #[cfg(windows)]
+    const TEST_DETACHED_UNICODE_MARKER: &str = "CUA_TELEMETRY_DETACHED_UNICODE_MARKER";
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_telemetry_worker_grandchild() {
+        if std::env::var(ENV_CLI_COMPLETION_WORKER).ok().as_deref() != Some("1") {
+            return;
+        }
+        let Some(root) = std::env::var_os(TEST_CHILD_ROOT).map(PathBuf::from) else {
+            return;
+        };
+        let observed = [
+            std::env::var(ENV_CLI_COMPLETION_COMMAND).unwrap_or_default(),
+            std::env::var(ENV_CLI_COMPLETION_TOOL).unwrap_or_default(),
+            std::env::var(ENV_CLI_COMPLETION_EXIT_CODE).unwrap_or_default(),
+            std::env::var(TEST_DETACHED_PARENT_MARKER).unwrap_or_default(),
+            std::env::var(TEST_DETACHED_UNICODE_MARKER).unwrap_or_default(),
+        ]
+        .join("|");
+        std::fs::write(root.join("grandchild-env.txt"), observed).expect("write grandchild env");
+        std::fs::write(
+            root.join("grandchild-ready"),
+            std::process::id().to_string(),
+        )
+        .expect("signal grandchild ready");
+        let _ = wait_for_path(&root.join("grandchild-release"), Duration::from_secs(20));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_telemetry_worker_middle() {
+        if std::env::var(TEST_CHILD_KIND).ok().as_deref() != Some("detached-worker-middle") {
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os(TEST_CHILD_ROOT).expect("middle root"));
+        let exe = std::env::current_exe().expect("current test exe");
+        if let Some(pid) = spawn_cli_completion_worker_with_args(
+            &exe,
+            [
+                "telemetry::tests::detached_telemetry_worker_grandchild",
+                "--exact",
+                "--nocapture",
+            ],
+            "call",
+            Some("get_config"),
+            false,
+            "read",
+            "cli",
+            7,
+            Duration::from_millis(190),
+        ) {
+            std::fs::write(root.join("grandchild-pid"), pid.to_string())
+                .expect("write grandchild pid");
+            assert!(
+                wait_for_path(&root.join("grandchild-ready"), Duration::from_secs(15)),
+                "detached telemetry grandchild never became ready"
+            );
+        }
+        println!("TELEMETRY_MIDDLE_STDOUT");
+        eprintln!("TELEMETRY_MIDDLE_STDERR");
+        std::process::exit(7);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_telemetry_worker_releases_caller_pipes_while_worker_is_alive() {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+
+        struct Cleanup {
+            root: PathBuf,
+            middle: Option<Child>,
+            worker_handle: Option<HANDLE>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(mut middle) = self.middle.take() {
+                    let _ = middle.kill();
+                    let _ = middle.wait();
+                }
+                let _ = std::fs::write(self.root.join("grandchild-release"), "1");
+                if let Some(handle) = self.worker_handle.take() {
+                    let _ = unsafe { WaitForSingleObject(handle, 5_000) };
+                    let _ = unsafe { CloseHandle(handle) };
+                }
+            }
+        }
+
+        fn run_middle(
+            root: &Path,
+            cleanup: &mut Cleanup,
+        ) -> (std::process::ExitStatus, String, String) {
+            let mut cmd = Command::new(std::env::current_exe().expect("current test exe"));
+            Overrides::apply(&mut cmd);
+            cmd.args([
+                "telemetry::tests::detached_telemetry_worker_middle",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(TEST_CHILD_KIND, "detached-worker-middle")
+            .env(TEST_CHILD_ROOT, root)
+            .env(TEST_DETACHED_PARENT_MARKER, "parent-kept")
+            .env(TEST_DETACHED_UNICODE_MARKER, "한글-부모값")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+            let mut middle = cmd.spawn().expect("spawn telemetry middle helper");
+            let mut out_pipe = middle.stdout.take().expect("piped stdout");
+            let mut err_pipe = middle.stderr.take().expect("piped stderr");
+            let out_t = std::thread::spawn(move || {
+                let mut s = String::new();
+                out_pipe.read_to_string(&mut s).expect("read stdout");
+                s
+            });
+            let err_t = std::thread::spawn(move || {
+                let mut s = String::new();
+                err_pipe.read_to_string(&mut s).expect("read stderr");
+                s
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            let drain = std::thread::spawn(move || {
+                let _ = tx.send((
+                    out_t.join().expect("join stdout"),
+                    err_t.join().expect("join stderr"),
+                ));
+            });
+
+            cleanup.middle = Some(middle);
+            let status = wait_for_child(
+                cleanup.middle.as_mut().expect("middle"),
+                Duration::from_secs(15),
+            )
+            .expect("middle process timed out");
+            cleanup.middle = None;
+
+            let (stdout, stderr) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("caller pipes hung while detached telemetry worker was still alive");
+            drain.join().expect("join drain");
+            (status, stdout, stderr)
+        }
+
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let mut cleanup = Cleanup {
+                root: root.to_path_buf(),
+                middle: None,
+                worker_handle: None,
+            };
+            let (status, stdout, stderr) = run_middle(root, &mut cleanup);
+            assert_eq!(status.code(), Some(7));
+            assert!(stdout.contains("TELEMETRY_MIDDLE_STDOUT"));
+            assert!(stderr.contains("TELEMETRY_MIDDLE_STDERR"));
+
+            let pid: u32 = std::fs::read_to_string(root.join("grandchild-pid"))
+                .expect("grandchild never became ready")
+                .trim()
+                .parse()
+                .expect("parse grandchild pid");
+            let ready_pid: u32 = std::fs::read_to_string(root.join("grandchild-ready"))
+                .expect("grandchild never became ready")
+                .trim()
+                .parse()
+                .expect("parse ready pid");
+            assert_eq!(ready_pid, pid);
+
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+                .expect("open detached grandchild");
+            cleanup.worker_handle = Some(handle);
+            assert_eq!(
+                unsafe { WaitForSingleObject(handle, 0) },
+                WAIT_TIMEOUT,
+                "grandchild must still be alive when caller observes EOF"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("grandchild-env.txt")).unwrap(),
+                "call|get_config|7|parent-kept|한글-부모값"
+            );
+            let _ = std::fs::write(root.join("grandchild-release"), "1");
+            assert_eq!(unsafe { WaitForSingleObject(handle, 5_000) }, WAIT_OBJECT_0);
+        });
+
+        with_isolated_home(|root| {
+            let mut opt_out = Overrides::new();
+            opt_out.set("DO_NOT_TRACK", "1");
+            let mut cleanup = Cleanup {
+                root: root.to_path_buf(),
+                middle: None,
+                worker_handle: None,
+            };
+            let (status, stdout, stderr) = run_middle(root, &mut cleanup);
+            assert_eq!(status.code(), Some(7));
+            assert!(stdout.contains("TELEMETRY_MIDDLE_STDOUT"));
+            assert!(stderr.contains("TELEMETRY_MIDDLE_STDERR"));
+            assert!(
+                !root.join("grandchild-pid").exists() && !root.join("grandchild-ready").exists(),
+                "opted-out run must not spawn detached worker"
+            );
+            drop(opt_out);
+        });
     }
 }

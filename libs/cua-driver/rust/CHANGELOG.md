@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.76.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.4...cua-driver-rs-v0.76.5) (2026-12-16)
+
+
+### Bug Fixes
+
+* **cua-driver:** name both modes in get_browser_state argument errors ([#9652](https://github.com/trycua/cua/issues/9652)) ([02b37e9](https://github.com/trycua/cua/commit/02b37e98e2b91f7bcfc10554887e27cc96c6095f))
+* **cua-driver:** retry the Computer History writer lease briefly while a spawned child holds the lock ([#9674](https://github.com/trycua/cua/issues/9674)) ([b821a2e](https://github.com/trycua/cua/commit/b821a2e0b55fb5a5861f2363bf44610711c06294))
+* **cua-driver:** say when an update leaves the running copy unchanged ([#9679](https://github.com/trycua/cua/issues/9679)) ([0f5d71e](https://github.com/trycua/cua/commit/0f5d71e6e478c075e0bd948e935d28091fba168e))
+
 ## [0.76.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.3...cua-driver-rs-v0.76.4) (2026-12-15)
 
 

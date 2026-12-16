@@ -1486,7 +1486,7 @@ pub struct ToolRegistry {
     window_identity_resolver: Option<WindowIdentityResolver>,
     /// What `list_apps` said about each running process instance a
     /// capability-manifest check looked at, so that check does not list every
-    /// installed app again on each call (Windows: 0.4-0.5 s a call).
+    /// installed app again on each call.
     app_identities: Arc<Mutex<HashMap<AppIdentityKey, AppIdentity>>>,
 }
 
@@ -1522,8 +1522,8 @@ impl AppIdentity {
 const APP_IDENTITY_TTL: Duration = Duration::from_secs(60);
 
 /// How long a process instance must stay unnamed by `list_apps` before that
-/// answer is reused. A listing takes longer than this on Windows (0.4-0.5 s),
-/// so in practice an unnamed process is listed twice, then remembered.
+/// answer is reused. A Windows listing takes longer than this, so in practice
+/// an unnamed process is listed twice there, then remembered.
 const APP_UNNAMED_SETTLE: Duration = Duration::from_millis(250);
 
 /// Call arguments (carrying an `element_token`) -> the `(pid, window_id)` of

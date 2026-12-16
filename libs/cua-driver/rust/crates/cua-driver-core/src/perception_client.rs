@@ -312,7 +312,11 @@ impl PerceptionClient {
                 VisualParseErrorCode::NotInstalled,
                 "the optional cua-perception extension is not installed",
                 false,
-                None,
+                Some(
+                    "Do not call parse_visual_regions again until it is installed. Read \
+                     controls from get_window_state elements, or use zoom, instead."
+                        .to_owned(),
+                ),
             )
         })?;
         if cancellation.is_cancelled() {

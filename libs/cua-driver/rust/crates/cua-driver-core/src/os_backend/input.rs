@@ -520,7 +520,9 @@ impl Hover {
         } else {
             None
         };
-        if !desktop && !crate::desktop_state::Dispatch::draw_cursor() {
+        let macos_foreground_window =
+            platform == Platform::Macos && window.is_some() && call.delivery.is_foreground();
+        if !desktop && !macos_foreground_window && !crate::desktop_state::Dispatch::draw_cursor() {
             return Err(ToolResult::error("Enable the agent cursor for this session to move its overlay, or choose desktop scope to move the real pointer."));
         }
         Ok(Self {
@@ -542,6 +544,40 @@ fn real_pointer_control_requires_explicit_desktop_scope() {
         }
         assert!(Hover::parse(&json!({"x":3,"y":5,"pid":9}), platform).is_err());
     }
+}
+
+#[tokio::test]
+async fn macos_foreground_window_hover_parses_without_agent_cursor() {
+    use crate::desktop_state::DesktopMode;
+    DesktopMode::Foreground
+        .scope(async {
+            let ok = Hover::parse(
+                &json!({"x": 4, "y": 5, "pid": 1, "window_id": 2, "delivery_mode": "foreground"}),
+                Platform::Macos,
+            )
+            .expect("macOS foreground window hover moves the real pointer");
+            assert!(!ok.desktop);
+            assert!(ok.window.is_some());
+            assert!(ok.call.delivery.is_foreground());
+
+            assert!(Hover::parse(
+                &json!({"x": 4, "y": 5, "delivery_mode": "foreground"}),
+                Platform::Macos,
+            )
+            .is_err());
+            assert!(
+                Hover::parse(&json!({"x": 4, "y": 5, "pid": 1, "window_id": 2}), Platform::Macos)
+                    .is_err()
+            );
+            for other in [Platform::Linux, Platform::Windows] {
+                assert!(Hover::parse(
+                    &json!({"x": 4, "y": 5, "pid": 1, "window_id": 2, "delivery_mode": "foreground"}),
+                    other,
+                )
+                .is_err());
+            }
+        })
+        .await;
 }
 
 pub struct Click {

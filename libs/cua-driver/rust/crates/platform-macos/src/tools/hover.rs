@@ -98,9 +98,11 @@ impl Native {
         wid: u32,
         (x, y): (f64, f64),
     ) -> ToolResult {
-        if !self.state.cursor_overlay_available {
-            return self.state.cursor_overlay_unavailable();
-        }
+        // The overlay only draws the agent cursor. Hover routes (the real
+        // pointer on request, AXShowAlternateUI, an Electron page) do not
+        // need it, so a runtime without one still hovers; it just draws
+        // nothing.
+        let overlay = self.state.cursor_overlay_available;
         let ratio = match super::screenshot_scale(&self.state, call, pid, Some(wid)) {
             Ok(ratio) => ratio,
             Err(refusal) => return refusal,
@@ -114,18 +116,37 @@ impl Native {
             return refusal;
         }
         let cursor_id = super::cursor_tools::resolve_cursor_key(call);
-        crate::cursor::overlay::send_command(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-        );
-        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y, None);
+        if overlay {
+            crate::cursor::overlay::send_command(
+                cursor_id.clone(),
+                cursor_overlay::OverlayCommand::PinAbove(wid as u64),
+            );
+            crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y, None);
+        }
         self.state
             .cursor_registry
             .update_position(&cursor_id, screen_x, screen_y);
+        let undrawn = if overlay {
+            ""
+        } else {
+            " The agent cursor overlay is unavailable here, so none was drawn."
+        };
+        // An explicit foreground request hands over the real pointer: macOS
+        // apps track hover and show tooltips from it, so this is the only
+        // way to reveal a hover-only control or a tooltip in a window the
+        // user is not about to use. The window point maps to the screen the
+        // same way a click's does, so the caller needs no desktop coordinates.
+        if call.delivery.is_foreground() {
+            return self
+                .hover_with_real_pointer(call, pid, wid, (x, y), (screen_x, screen_y), overlay)
+                .await;
+        }
         if crate::apps::frontmost_pid() == Some(pid) {
             return ToolResult::text(format!(
                 "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-                 pointer did not move."
+                 pointer did not move. To hover (hover-only controls, tooltips), repeat this call \
+                 with delivery_mode:\"foreground\": it moves the real pointer to the same point, \
+                 so use it only when nobody is using this screen or the user agreed.{undrawn}"
             ))
             .with_action_record(ActionExecutionRecord::cursor_move(
                 ActionTransport::AgentCursorOverlay,
@@ -173,7 +194,7 @@ impl Native {
                 )
             };
             return ToolResult::text(format!(
-                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). {outcome}"
+                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). {outcome}{undrawn}"
             ))
             .with_action_record(ActionExecutionRecord::cursor_move(
                 ActionTransport::AgentCursorOverlay,
@@ -205,10 +226,65 @@ impl Native {
         }
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-             pointer did not move.{BACKGROUND_HOVER_NOTE}"
+             pointer did not move.{BACKGROUND_HOVER_NOTE}{undrawn}"
         ))
         .with_action_record(ActionExecutionRecord::cursor_move(
             ActionTransport::AgentCursorOverlay,
+            call,
+        ))
+    }
+}
+
+impl Native {
+    /// `delivery_mode:"foreground"` with a window target: move the real
+    /// pointer to the window point so the app sees a hover.
+    async fn hover_with_real_pointer(
+        &self,
+        call: &cua_driver_core::call::Call,
+        pid: i32,
+        wid: u32,
+        window_point: (f64, f64),
+        screen_point: (f64, f64),
+        overlay: bool,
+    ) -> ToolResult {
+        let (x, y) = window_point;
+        let (screen_x, screen_y) = screen_point;
+        let moved = tokio::task::spawn_blocking(move || {
+            crate::input::mouse::move_cursor_desktop(screen_x, screen_y)
+        })
+        .await;
+        match moved {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return ToolResult::error(format!("desktop pointer move failed: {error}"))
+            }
+            Err(error) => {
+                return ToolResult::error(format!("desktop pointer task failed: {error}"))
+            }
+        }
+        let covered = if crate::apps::frontmost_pid() == Some(pid) {
+            String::new()
+        } else {
+            tokio::task::spawn_blocking(move || inactive_app_under_point(screen_x, screen_y))
+                .await
+                .ok()
+                .flatten()
+                .map(|app| inactive_app_note(&app))
+                .unwrap_or_default()
+        };
+        let drawn = if overlay {
+            ""
+        } else {
+            " The agent cursor overlay is unavailable here, so none was drawn."
+        };
+        ToolResult::text(format!(
+            "Moved the real pointer over window {wid} at ({x:.0}, {y:.0}) (screen point \
+             {screen_x:.0}, {screen_y:.0}). The app sees a hover now: hover-only controls \
+             appear and tooltips show after about a second, so call get_window_state to read \
+             them. The pointer stays there until you move it.{covered}{drawn}"
+        ))
+        .with_action_record(ActionExecutionRecord::cursor_move(
+            ActionTransport::MacosCgEventHid,
             call,
         ))
     }
@@ -317,5 +393,35 @@ mod tests {
         let note = super::inactive_app_note("BenchLab");
         assert!(note.starts_with(" BenchLab is not the active app"));
         assert!(note.contains("bring_to_front"));
+    }
+
+    #[tokio::test]
+    async fn window_hover_does_not_refuse_when_overlay_is_unavailable() {
+        use cua_driver_core::{os_backend::Operation, tool::Tool};
+        use std::sync::Arc;
+        let state = Arc::new(super::super::ToolState::new(false, true, None));
+        for delivery_mode in [None, Some("foreground")] {
+            let mut args = serde_json::json!({
+                "button": "none",
+                "pid": 1,
+                "window_id": 2,
+                "x": 10,
+                "y": 20,
+                "session": "test",
+            });
+            if let Some(mode) = delivery_mode {
+                args["delivery_mode"] = serde_json::json!(mode);
+            }
+            let result = state.tool(Operation::Click).invoke(args).await;
+            let code = result
+                .structured_content
+                .as_ref()
+                .and_then(|v| v["code"].as_str());
+            assert_eq!(
+                code,
+                Some("screenshot_context_missing"),
+                "delivery_mode={delivery_mode:?}: {result:?}"
+            );
+        }
     }
 }

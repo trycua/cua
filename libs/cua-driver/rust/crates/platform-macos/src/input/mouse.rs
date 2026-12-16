@@ -279,10 +279,10 @@ fn click_at_xy_desktop_inner(
         Ok(())
     });
 
-    // Let AppKit consume the up event before the pointer is restored. The
-    // exact foreground guard remains active around this entire helper.
-    std::thread::sleep(std::time::Duration::from_millis(40));
     if let Some(prior) = prior {
+        // Let AppKit consume the up event before the pointer is restored. The
+        // exact foreground guard remains active around this entire helper.
+        std::thread::sleep(std::time::Duration::from_millis(40));
         let _ = warp_cursor(prior);
         unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
     }

@@ -49,11 +49,14 @@ class _RemovedDesktop:
 # module on the host.
 _LAZY = {
     "Environment": ".environment",
+    "BenchmarkRunConfig": ".runners",
     "BenchmarkResult": ".runners",
     "TaskResult": ".runners",
+    "build_benchmark_manifest": ".runners",
     "run_benchmark": ".runners",
     "run_interactive": ".runners",
     "run_single_task": ".runners",
+    "write_benchmark_artifacts": ".runners",
 }
 
 
@@ -115,6 +118,9 @@ __all__ = [
     "run_benchmark",
     "run_single_task",
     "run_interactive",
+    "build_benchmark_manifest",
+    "write_benchmark_artifacts",
+    "BenchmarkRunConfig",
     "BenchmarkResult",
     "TaskResult",
 ]

@@ -3181,6 +3181,19 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_held_past_the_retry_window_is_refused_as_writer_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        prepare_history_root(temp.path()).unwrap();
+        let holder = secure_open_lock_file(&temp.path().join("writer.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&holder).unwrap();
+        let started = Instant::now();
+        let error = WriterLease::acquire(temp.path()).err().unwrap();
+        assert_eq!(error.category, HistoryHealthCategory::WriterStopped);
+        assert!(started.elapsed() >= LEASE_RETRY_WINDOW);
+        drop(holder);
+    }
+
+    #[test]
     fn retention_is_enforced_for_disabled_and_long_lived_query_checkpoints() {
         let disabled_temp = tempfile::tempdir().unwrap();
         let keys = Arc::new(MemoryKeyProvider::default());

@@ -583,18 +583,22 @@ mod tests {
         sender.send_modify(|f| f.fail(earlier, "preview unavailable".into()));
         camera.lease.send_replace(Instant::now());
         assert_eq!(camera.fault(), None);
-        let check = camera.verify_pixels(FrameCheck::Surface);
-        tokio::pin!(check);
-        tokio::select! {
-            biased;
-            _=&mut check=>panic!("accepted a fault from before the check"),
-            _=tokio::task::yield_now()=>{}
+        {
+            let check = camera.verify_pixels(FrameCheck::Surface);
+            tokio::pin!(check);
+            tokio::select! {
+                biased;
+                _=&mut check=>panic!("accepted a fault from before the check"),
+                _=tokio::task::yield_now()=>{}
+            }
+            sender.send_modify(|f| {
+                f.fail(Instant::now(), "a modal dialog blocks this window".into())
+            });
+            assert_eq!(
+                check.await.unwrap_err().to_string(),
+                "a modal dialog blocks this window"
+            );
         }
-        sender.send_modify(|f| f.fail(Instant::now(), "a modal dialog blocks this window".into()));
-        assert_eq!(
-            check.await.unwrap_err().to_string(),
-            "a modal dialog blocks this window"
-        );
         assert_eq!(
             camera.fault().as_deref(),
             Some("a modal dialog blocks this window")

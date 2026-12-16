@@ -103,7 +103,7 @@ fn text(s: impl AsRef<str>) -> Value {
 /// consumes the view, whatever it asks for.
 enum State {
     Idle,
-    Ready(View, Camera),
+    Ready(Box<(View, Camera)>),
     Executing,
     Stopped,
 }
@@ -223,7 +223,7 @@ impl Live {
 
     fn ready(&self) -> Option<(&View, &Camera)> {
         match &self.state {
-            State::Ready(view, camera) => Some((view, camera)),
+            State::Ready(ready) => Some((&ready.0, &ready.1)),
             _ => None,
         }
     }
@@ -286,8 +286,8 @@ impl Live {
     }
 
     async fn stop(&mut self) {
-        if let State::Ready(_, camera) = std::mem::replace(&mut self.state, State::Stopped) {
-            camera.close().await;
+        if let State::Ready(ready) = std::mem::replace(&mut self.state, State::Stopped) {
+            ready.1.close().await;
         }
         self.windows.clear();
         // A Stop that interrupted a turn dropped its watch without waiting.
@@ -303,13 +303,13 @@ impl Live {
             return log.push("Stopped. No actions sent. Previews discarded.");
         }
         let (view, mut camera) = match std::mem::replace(&mut self.state, State::Executing) {
-            State::Ready(view, camera) => (Some(view), Some(camera)),
+            State::Ready(ready) => (Some(ready.0), Some(ready.1)),
             _ => (None, None),
         };
         let result = self.run_turn(turn, view, &mut camera, log).await;
         close(&mut camera).await;
         self.state = match result {
-            Ok(Some((view, camera))) => State::Ready(view, camera),
+            Ok(Some((view, camera))) => State::Ready(Box::new((view, camera))),
             Ok(None) => State::Idle,
             Err(error)
                 if matches!(self.state, State::Stopped) || self.driver.target.verify().is_err() =>

@@ -799,11 +799,20 @@ def private_input_check(smoke, log):
         ]}, refusal="focus_outcome=restored")
         if view["attempted"] != 3 or int(xdo("getwindowfocus")) != smoke.window_id:
             raise RuntimeError("plan continued or foreground was not restored")
+        # A numbered button uses the guarded element route. A focus warning
+        # must survive run_steps and stop the plan even with a successful click.
+        current, index = current_row(BUTTON, "Show window")
+        view = computer(live, {"view": current, "actions": [
+            {"click": index}, {"click": index},
+        ]}, refusal="focus_outcome=restored")
+        if view["attempted"] != 1 or int(xdo("getwindowfocus")) != smoke.window_id:
+            raise RuntimeError("activation click repeated or foreground was not restored")
         computer(live, {"stop": True})
         actual = events.read_text(encoding="utf-8").splitlines()
         if actual != ["start", "Top to Bottom", "start", "Bottom to Top",
                       "expanded", "collapsed", "expanded", "opened Demo",
-                      "review press", "dismissed", "field press", "submitted Ada_4", "present requested"]:
+                      "review press", "dismissed", "field press", "submitted Ada_4",
+                      "present requested", "activation click"]:
             raise RuntimeError(f"unexpected app events: {actual}")
         smoke.record(check, "pass", "two drops and edit kept focus and pointer, self-activation restored and plan stopped")
     except Exception as error:  # noqa: BLE001 - report a failed row

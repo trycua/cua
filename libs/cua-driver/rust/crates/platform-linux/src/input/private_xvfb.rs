@@ -488,7 +488,9 @@ pub(crate) fn drag(
         enabled(pid) && (1..=200).contains(&steps) && ms <= 10_000,
         "invalid private drag request"
     );
-    with_pointer(pid, xid, |p| gesture(p, from, to, steps, ms))
+    super::focus_guard::edit(pid, || {
+        with_pointer(pid, xid, |p| gesture(p, from, to, steps, ms))
+    })
 }
 
 fn gesture(

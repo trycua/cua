@@ -867,14 +867,7 @@ impl FocusSnapshot {
             // an unrelated window. Recheck even before a second request.
             #[cfg(feature = "experimental-live")]
             if let Some(pid) = target_pid.filter(|&p| super::private_xvfb::enabled(p)) {
-                let (focus, _) = x.core_focus();
-                let belongs = |before, now: Option<Window>| {
-                    before == now || now.and_then(|w| x.owner_pid(w)) == Some(pid)
-                };
-                if !belongs(self.active, x.active_window())
-                    || !belongs(self.stacking_top, x.stacking_top())
-                    || (focus > 1 && !belongs(Some(self.core_focus), Some(focus)))
-                {
+                if !self.private_restore_allowed(&x, pid, deadline) {
                     return false;
                 }
             }
@@ -994,6 +987,12 @@ pub fn guarded<T>(
     target_pid: Option<u32>,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<FocusGuardReport>)> {
+    // Live plans must stop even if the focus transfer was successfully
+    // repaired. run_steps can otherwise reduce the warning to a success.
+    #[cfg(feature = "experimental-live")]
+    if let Some(pid) = target_pid.filter(|&p| super::private_xvfb::enabled(p)) {
+        return live::private_edit(pid, body).map(|value| (value, None));
+    }
     let snapshot = FocusSnapshot::capture();
     #[cfg(feature = "experimental-live")]
     if let (Some(pid), Some(before)) = (target_pid, &snapshot) {

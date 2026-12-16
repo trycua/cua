@@ -60,6 +60,37 @@ impl Drop for Pending {
     }
 }
 
+impl FocusSnapshot {
+    /// A WM can temporarily clear _NET_ACTIVE_WINDOW while transferring
+    /// keyboard focus to a new top-level. Wait only if the target has the
+    /// keyboard. Never activate the saved window on an indeterminate read.
+    pub(super) fn private_restore_allowed(&self, x: &X, pid: u32, deadline: Instant) -> bool {
+        let until = deadline.min(Instant::now() + super::RESTORE_POLL);
+        let belongs = |before, now: Option<Window>| {
+            before == now || now.and_then(|w| x.owner_pid(w)) == Some(pid)
+        };
+        loop {
+            let (focus, _) = x.core_focus();
+            let active = x.active_window();
+            if !belongs(self.stacking_top, x.stacking_top())
+                || (focus > 1 && !belongs(Some(self.core_focus), Some(focus)))
+                || self
+                    .active
+                    .is_some_and(|w| !x.window_viewable(w) || x.owner_pid(w) != self.previous_owner)
+            {
+                return false;
+            }
+            if active.is_some() || self.active.is_none() {
+                return belongs(self.active, active);
+            }
+            if focus <= 1 || x.owner_pid(focus) != Some(pid) || Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+}
+
 pub(super) fn private_edit<T>(pid: u32, body: impl FnOnce() -> Result<T>) -> Result<T> {
     let (keys, more) = LIVE
         .get()
@@ -90,7 +121,16 @@ pub(super) fn private_edit<T>(pid: u32, body: impl FnOnce() -> Result<T>) -> Res
     } else if sent {
         pending.0 = Some((pid, before));
     }
-    ensure!(!report.changed, "Desktop changed during private input (focus_outcome={}). Input may have landed. Inspect the new view before continuing.", report.outcome().unwrap_or("unknown"));
+    // The target can open its own dialog while it already owns focus.
+    // The live host observes that window change at the action boundary.
+    if report.changed && report.outcome() != Some("same_app_dialog") {
+        // Element activation must not fall back to another click after a
+        // dispatch. This also covers a failure after a partial gesture.
+        return Err(crate::atspi::InputMayHaveLanded(format!(
+            "Desktop changed during private input (focus_outcome={}). Input may have landed. Inspect the new view before continuing.",
+            report.outcome().unwrap_or("unknown"),
+        )).into());
+    }
     result
 }
 

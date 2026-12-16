@@ -180,6 +180,16 @@ def drag_fixture(log):
     button.connect("button-press-event", lambda *_: record("review press"))
     button.connect("clicked", review)
     overlay.add_overlay(button)
+
+    def request_focus(_button):
+        print("activation click", file=log, flush=True)
+        GLib.timeout_add(45, target.present)
+
+    activate = Gtk.Button(label="Show window")
+    activate.set_halign(Gtk.Align.END)
+    activate.set_valign(Gtk.Align.END)
+    activate.connect("clicked", request_focus)
+    overlay.add_overlay(activate)
     target.show_all()
     busy = Gtk.Entry()
     busy.connect("key-press-event", lambda *_: record("key leaked"))

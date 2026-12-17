@@ -201,6 +201,18 @@ fn dispatched(direct: bool, data: &Value) -> bool {
     }
 }
 
+// SDK recovery advice can refer to arguments the live actor cannot send.
+// Translate only typed failures, never provider text or app content.
+fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
+    if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
+        Some("background_unavailable. Only the host can grant foreground input.")
+    } else if step["phase"] == "find" && step["code"] == "ambiguous" {
+        Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
+    } else {
+        None
+    }
+}
+
 // A plan's original pixels can only be verified before its first input.
 // A leading expectation is read-only. Later points still need a fresh
 // authorized frame (including cross-process modal checks). A long edit
@@ -683,15 +695,9 @@ impl Live {
             };
             let direct = matches!(action, program::Action::Menu(_));
             let ok = !reply.is_error && dispatched(direct, &data);
-            if !ok
-                && (reply.error_code.as_deref() == Some("background_unavailable")
-                    || data["steps"][0]["code"] == "background_unavailable")
-            {
-                // The SDK can recommend explicit foreground escalation. A
-                // live actor has no authority to change the host's grant.
-                log.push(format!(
-                    "Action {n}: background_unavailable. Only the host can grant foreground input."
-                ));
+            let hint = failure_hint(reply.error_code.as_deref(), &data["steps"][0]);
+            if let Some(message) = hint.filter(|_| !ok) {
+                log.push(format!("Action {n}: {message}"));
             } else {
                 let receipt = reply
                     .text
@@ -910,6 +916,22 @@ mod tests {
         assert!(!stable(&now, &before, 1));
         now.insert(3, before[&2].clone());
         assert!(!stable(&before, &now, 1));
+    }
+
+    #[test]
+    fn only_a_refused_lookup_can_suggest_a_new_row() {
+        let mut step = json!({"phase":"find","code":"ambiguous"});
+        assert_eq!(
+            failure_hint(None, &step),
+            Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
+        );
+        assert_eq!(
+            failure_hint(Some("background_unavailable"), &step),
+            Some("background_unavailable. Only the host can grant foreground input.")
+        );
+        step["phase"] = json!("action");
+        assert_eq!(failure_hint(None, &step), None);
+        assert_eq!(failure_hint(None, &json!({"message":"ambiguous"})), None);
     }
 
     #[test]

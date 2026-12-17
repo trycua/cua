@@ -75,15 +75,20 @@ pub fn subscribe(
     // SAFETY: initialization and cleanup are paired on this dedicated thread.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     let apartment = Apartment;
+    let check_target = || -> Result<()> {
+        ensure!(!ready.is_closed(), "capture startup cancelled");
+        ensure!(matches(hwnd, pid), "window changed");
+        Ok(())
+    };
     // CreateForWindow is independent of the graphics adapter. Bind the
     // item once so a device fallback cannot pick up a recycled HWND.
-    ensure!(!ready.is_closed() && matches(hwnd, pid), "window changed");
+    check_target()?;
     let item = unsafe { capture_item(hwnd)? };
     let open = |kind| -> Result<WindowCapture> {
-        ensure!(!ready.is_closed() && matches(hwnd, pid), "window changed");
+        check_target()?;
         // SAFETY: COM is initialized and the HWND was just checked.
         let capture = unsafe { create_capture(&item, kind, true)? };
-        ensure!(!ready.is_closed() && matches(hwnd, pid), "window changed");
+        check_target()?;
         capture.session.StartCapture()?;
         Ok(capture)
     };

@@ -102,6 +102,17 @@ Everything else keeps working on GNOME 50: `GetRects` geometry, `Activate`,
 `Move`, and the full agent-cursor overlay (semantic states, path, float, halo,
 and chips). GNOME 45–49 are unchanged, including capture.
 
+One driver-side consequence: with this helper enabled on GNOME 50, `cua-driver`
+tries the GNOME helper capture route before the portal route, and because the
+helper refuses capture on GNOME 50 the driver reports the display capture as
+refused instead of falling back to the portal. That is intentional — GNOME 50's
+portal/stage-content capture path shares the same unsafe offscreen rendering
+(Mutter #5278), so falling through could crash the shell. The driver currently
+surfaces a generic `GNOME compositor helper capture failed` rather than the
+helper's specific `CaptureFailed` reason; propagating that message is a separate
+driver change and is out of scope for this port. Geometry, activation, move, and
+cursor are unaffected.
+
 Helpers v13 and earlier refuse to enable on GNOME 50, so only v14 loads there.
 If the helper is missing or out of date on GNOME 50, re-run the installer and
 log out/in so v14 loads.

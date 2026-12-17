@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.76.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.6...cua-driver-rs-v0.76.7) (2026-12-17)
+
+
+### Bug Fixes
+
+* **cua-driver:** apply batch pacing and a ceiling to the Windows cursor glide wait ([#9699](https://github.com/trycua/cua/issues/9699)) ([6ea2567](https://github.com/trycua/cua/commit/6ea2567dd346cce16d780e16a356cfdd543bf511))
+* **cua-driver:** wake the Linux launch_app window wait on a client-list change ([#9692](https://github.com/trycua/cua/issues/9692)) ([ee2f897](https://github.com/trycua/cua/commit/ee2f897c5e1327d85219334321e18bff088e8fdc))
+
 ## [0.76.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.5...cua-driver-rs-v0.76.6) (2026-12-16)
 
 

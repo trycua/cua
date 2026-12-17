@@ -454,7 +454,7 @@ impl Live {
         // sampled camera through all input and verification on its view.
         let retry = camera
             .as_ref()
-            .filter(|c| c.media == source::Media::RetryOnce)
+            .filter(|c| c.media.retry_ready())
             .map(|c| c.window);
         if let Some(old) =
             camera.take_if(|c| Some(c.window) != next || c.ended() || retry.is_some())

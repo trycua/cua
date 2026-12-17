@@ -19,6 +19,12 @@ pub(super) const NAME: &str = platform::Surface::NAME;
 // A stalled native completion must not accumulate workers or subscriptions.
 static OWNER: Semaphore = Semaphore::const_new(1);
 
+// Only a hint for deciding whether to retire a working sampled camera.
+// Every actual subscription must still acquire and hold the permit.
+pub(super) fn worker_available() -> bool {
+    OWNER.available_permits() != 0
+}
+
 async fn acquire_owner(owner: &Semaphore) -> Result<tokio::sync::SemaphorePermit<'_>> {
     // Camera::close stops the async publisher. Its native worker still has
     // to close the frame pool and release COM objects on its own thread.
@@ -107,19 +113,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_window_switch_allows_native_teardown_but_bounds_a_stuck_worker() {
-        let owner = Semaphore::new(1);
+        use super::super::Media;
+        let owner = &OWNER;
         let old = owner.try_acquire().unwrap();
+        let pending = Media::RetryOnce;
+        assert!(!pending.retry_ready());
         let release = async {
             tokio::task::yield_now().await;
             drop(old);
         };
-        let (next, ()) = tokio::join!(acquire_owner(&owner), release);
+        let (next, ()) = tokio::join!(acquire_owner(owner), release);
         let next = next.unwrap();
         assert_eq!(
-            acquire_owner(&owner).await.unwrap_err().to_string(),
+            acquire_owner(owner).await.unwrap_err().to_string(),
             "previous capture worker is still busy"
         );
+        assert!(!pending.retry_ready());
         drop(next);
-        assert!(owner.try_acquire().is_ok());
+        assert!(pending.retry_ready());
+        assert!(!Media::Off.retry_ready());
+        assert!(!Media::Running.retry_ready());
     }
 }

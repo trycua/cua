@@ -20,6 +20,18 @@ pub enum Media {
     RetryOnce,
 }
 
+impl Media {
+    /// A timed-out native call can still own the worker. Keep sampling until
+    /// it relinquishes the permit, without spending the retry on a busy slot.
+    pub fn retry_ready(self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if !stream::worker_available() {
+            return false;
+        }
+        self == Self::RetryOnce
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn fallback(error: &anyhow::Error, retry: bool) -> Media {
     if !retry && error.is::<tokio::time::error::Elapsed>() {

@@ -470,6 +470,9 @@ if [[ "${SUITE}" == capture || "${SUITE}" == all ]]; then
       --test desktop_scope_linux_test -- \
       --ignored --nocapture --test-threads=1
   if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+    run_test x11-dialog-closure \
+      cargo test --locked -p platform-linux --test dialog_closure_xorg -- \
+        --ignored --nocapture --test-threads=1
     run_test x11-unpublished-pid \
       cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
         --test x11_unpublished_pid_linux_test -- \

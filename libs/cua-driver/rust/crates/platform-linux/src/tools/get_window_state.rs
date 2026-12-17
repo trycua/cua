@@ -50,6 +50,21 @@ fn megapixel_long_edge_cap(w: u32, h: u32, max_pixels: u64) -> Option<u32> {
     Some(edge)
 }
 
+fn x11_target_matches(pid: u32, xid: u64) -> bool {
+    crate::x11::window_belongs_to_pid(xid, pid)
+        || crate::input::popup_window_info(xid)
+            .is_some_and(|popup| popup.pid.is_none_or(|owner| owner == pid))
+        // A cross-process dialog/plugin window transient-for one of
+        // pid's own windows (GIMP export dialogs, LibreOffice's
+        // Document Recovery) legitimately belongs to a different pid
+        // than the caller's target; accept it here too so the
+        // get_window_state(window_id=...) follow-up named in the
+        // dialogs[] overlay actually works.
+        || crate::x11::list_cross_pid_transient_windows(pid)
+            .iter()
+            .any(|w| w.xid == xid)
+}
+
 /// The pid's topmost window when the KWin adapter listed it. Other compositors,
 /// and a KWin that doesn't let this executable enumerate, keep the existing choice.
 fn kwin_topmost_window(pid: u32) -> Option<u64> {
@@ -960,7 +975,8 @@ impl Tool for GetWindowStateTool {
         // below, instead of paying for the compositor/X11 enumeration twice.
         // `window_meta` also names the surface + its on-screen rectangle on the
         // capture-only path, where no AT-SPI tree identifies it.
-        let popup_meta = (!crate::wayland::is_wayland())
+        let wayland = crate::wayland::is_wayland();
+        let popup_meta = (!wayland)
             .then(|| crate::input::popup_window_info(xid))
             .flatten();
         let window_meta = crate::wayland::list_windows_dispatch(Some(pid))
@@ -980,22 +996,12 @@ impl Tool for GetWindowStateTool {
                     height: popup.height,
                 })
             });
-        let window_matches = if crate::wayland::is_wayland() {
+        let listed_off_screen = window_meta.as_ref().is_some_and(|w| !w.is_on_screen);
+        let window_matches = if wayland {
             window_meta.as_ref().is_some_and(|w| w.pid == Some(pid))
                 || crate::wayland::window_was_listed_for_pid(pid, xid)
         } else {
-            crate::x11::window_belongs_to_pid(xid, pid)
-                || crate::input::popup_window_info(xid)
-                    .is_some_and(|popup| popup.pid.is_none_or(|owner| owner == pid))
-                // A cross-process dialog/plugin window transient-for one of
-                // pid's own windows (GIMP export dialogs, LibreOffice's
-                // Document Recovery) legitimately belongs to a different pid
-                // than the caller's target; accept it here too so the
-                // get_window_state(window_id=...) follow-up named in the
-                // dialogs[] overlay actually works.
-                || crate::x11::list_cross_pid_transient_windows(pid)
-                    .iter()
-                    .any(|w| w.xid == xid)
+            x11_target_matches(pid, xid)
         };
         if !process_is_live || !window_matches {
             return ToolResult::error(format!(
@@ -1063,6 +1069,14 @@ impl Tool for GetWindowStateTool {
             } else {
                 window_overlays(pid, xid)
             };
+            if !wayland
+                && want_tree
+                && (!crate::proc_fs::is_process_live(pid)
+                    || !x11_target_matches(pid, xid)
+                    || (!listed_off_screen && !crate::x11::window_is_viewable(xid)))
+            {
+                return Ok(None);
+            }
             let screenshot = if should_capture {
                 // A screenshot-only read with a size cap (a live preview) asks
                 // a GNOME helper with API 10 to downscale in the compositor,
@@ -1153,19 +1167,22 @@ impl Tool for GetWindowStateTool {
             } else {
                 None
             };
-            Ok((
+            Ok(Some((
                 tree_result,
                 screenshot,
                 bounds,
                 screenshot_error,
                 overlays,
                 binds_window,
-            ))
+            )))
         })
         .await;
 
         match result {
-            Ok(Ok((tree_opt, shot_opt, bounds, screenshot_error, overlays, binds_window))) => {
+            Ok(Ok(None)) => ToolResult::error(format!(
+                "Window target pid {pid}, window_id {xid} is stale after accessibility walk; refresh list_windows."
+            )),
+            Ok(Ok(Some((tree_opt, shot_opt, bounds, screenshot_error, overlays, binds_window)))) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": xid, "pid": pid });
                 let screenshot_scale = shot_opt.as_ref().map(|(_, _, w, _, original_w, _)| {

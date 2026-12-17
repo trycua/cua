@@ -74,6 +74,15 @@ language-native MCP facade and have no `/sdk`, `/mcp`, or `/native` public
 suffix. MCP remains implemented by the `cua-driver` executable as the
 runtime-neutral agent boundary.
 
+### Embedded Wayland sessions
+
+The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK` and
+`HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. With native Wayland
+enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
+`XDG_RUNTIME_DIR` using the display name and the process ID serving
+`WAYLAND_DISPLAY`. An explicit socket takes precedence. The driver verifies
+that both sockets belong to the same compositor before using niri IPC.
+
 ## Computer History macOS preview
 
 > **Deprecated.** Computer History is deprecated. It is off by default, agents are no longer told to call `history_status` or `history_query`, and both tools will be removed in the release after 26 Nov 2026. To remove stored data, run `cua-driver history delete --yes`.

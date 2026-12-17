@@ -209,13 +209,13 @@ pub fn output_transforms() -> Result<HashMap<String, u32>> {
         .collect()
 }
 
-/// Doctor note: `None` without `NIRI_SOCKET`, otherwise whether this process
-/// drives niri, its version and the single-output limit.
+/// Doctor note for a configured or discovered niri session, including
+/// the compositor version and the single-output limit.
 pub fn health_note() -> Option<String> {
-    if std::env::var_os("NIRI_SOCKET").is_none_or(|socket| socket.is_empty()) {
-        return None;
-    }
     if !is_session() {
+        if std::env::var_os("NIRI_SOCKET").is_none_or(|socket| socket.is_empty()) {
+            return None;
+        }
         return Some(inactive_health(
             probe(
                 RECOGNIZED.get().copied(),

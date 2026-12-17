@@ -31,9 +31,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_RangeValuePatternId,
+    UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{IsChild, IsWindow};
@@ -761,6 +761,7 @@ unsafe fn node_cache_request(
         UIA_IsOffscreenPropertyId,
         UIA_IsPasswordPropertyId,
         UIA_BoundingRectanglePropertyId,
+        UIA_NativeWindowHandlePropertyId,
         UIA_ToggleToggleStatePropertyId,
         UIA_SelectionItemIsSelectedPropertyId,
     ] {

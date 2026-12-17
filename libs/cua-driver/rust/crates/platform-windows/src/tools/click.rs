@@ -986,6 +986,11 @@ impl Tool for ClickTool {
                 if (cx, cy) != recorded_center {
                     crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, cx, cy);
                 }
+                if let Some(refusal) =
+                    super::impl_::refuse_covered_control(hwnd, idx, admitted.as_ref(), cx, cy)
+                {
+                    return refusal;
+                }
                 let btn_fg = btn.clone();
                 let mods_owned = modifiers.clone();
                 let focus = GestureFocus::capture(hwnd, pid);

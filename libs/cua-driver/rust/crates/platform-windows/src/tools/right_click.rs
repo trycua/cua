@@ -218,6 +218,11 @@ impl Tool for RightClickTool {
                 };
             }
             if delivery == DeliveryMode::Foreground {
+                if let Some(refusal) =
+                    super::impl_::refuse_covered_control(hwnd, idx, admitted.as_ref(), cx, cy)
+                {
+                    return refusal;
+                }
                 let focus = GestureFocus::capture(hwnd, pid);
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();

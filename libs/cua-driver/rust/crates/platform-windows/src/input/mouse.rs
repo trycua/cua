@@ -134,6 +134,17 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
     (current, client)
 }
 
+/// Check the target's own child stack even before foreground activation.
+/// A native control may contain the hit (e.g. an edit inside a combo), but
+/// a sibling covering its old center must never receive an element click.
+pub(crate) fn hits_control(root: u64, control: u64, x: i32, y: i32) -> bool {
+    let root = HWND(root as *mut _);
+    let expected = HWND(control as *mut _);
+    let (hit, _) = deepest_child(root, POINT { x, y });
+    hit == expected
+        || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(expected, hit) }.as_bool()
+}
+
 /// Post a click at **client-area** coordinates of `root_hwnd`.
 ///
 /// Resolves to the deepest child HWND at the click point before posting,
@@ -1628,6 +1639,73 @@ mod wheel_tests {
                     let _ = pump.join();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn hit_test_tracks_native_siblings_covering_a_cached_control() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_VISIBLE};
+
+        // An isolated, hidden parent keeps both children off the desktop.
+        // Only their relative Z order changes. No cursor or input involved.
+        unsafe {
+            let root = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                ORIGIN,
+                ORIGIN,
+                SIZE,
+                SIZE,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let child = |parent| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("BUTTON"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE,
+                    0,
+                    0,
+                    SIZE,
+                    SIZE,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let target = child(root);
+            let hits = || {
+                super::hits_control(
+                    root.0 as u64,
+                    target.0 as u64,
+                    ORIGIN + ON_BUTTON,
+                    ORIGIN + ON_BUTTON,
+                )
+            };
+            assert!(hits());
+            child(target);
+            assert!(hits(), "a nested native control is part of the target");
+            let sibling = child(root);
+            windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                sibling,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
+                0,
+                0,
+                SIZE,
+                SIZE,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            )
+            .unwrap();
+            assert!(!hits(), "a covering sibling is not the admitted target");
+            DestroyWindow(root).unwrap();
         }
     }
 

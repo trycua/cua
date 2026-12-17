@@ -145,15 +145,7 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
              input dispatch. Restore or move the window onto a display, then \
              re-snapshot with get_window_state before retrying."
         );
-        return Err(ToolResult::error(message.clone()).with_structured(json!({
-            "status": "refused",
-            "code": "element_not_visible",
-            "effect": "refused",
-            "refusal": {
-                "code": "element_not_visible",
-                "message": message,
-            }
-        })));
+        return Err(element_not_visible(message));
     }
     // A center can still be clipped by a ScrollViewer or a docked sibling while
     // remaining inside the outer HWND rectangle. UIA's IsOffscreen property is
@@ -189,7 +181,11 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
          would land on whatever covers that point. Make the window taller or \
          scroll the region into view, then retry."
     );
-    Err(ToolResult::error(message.clone()).with_structured(json!({
+    Err(element_not_visible(message))
+}
+
+fn element_not_visible(message: String) -> ToolResult {
+    ToolResult::error(message.clone()).with_structured(json!({
         "status": "refused",
         "code": "element_not_visible",
         "effect": "refused",
@@ -197,7 +193,26 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
             "code": "element_not_visible",
             "message": message,
         }
-    })))
+    }))
+}
+
+/// UIA IsOffscreen does not detect a sibling covering a native control.
+/// Check after the cursor glide, immediately before a foreground gesture.
+/// Semantic Invoke and windowless provider elements have no such hit test.
+pub(super) fn refuse_covered_control(
+    hwnd: u64,
+    idx: usize,
+    admitted: Option<&crate::uia::snapshot::RetainedElement>,
+    x: i32,
+    y: i32,
+) -> Option<ToolResult> {
+    let control = admitted?.cached_native_window_handle()?;
+    (!crate::input::mouse::hits_control(hwnd, control, x, y)).then(|| {
+        element_not_visible(format!(
+            "Element [{idx}] moved or is covered at ({x},{y}). No click was sent. \
+             Check the new view for an obstruction before retrying."
+        ))
+    })
 }
 
 pub(crate) fn app_unresponsive_refusal(message: String) -> ToolResult {

@@ -60,12 +60,17 @@ fn structured(reply: &ToolResult) -> Result<Value> {
 fn check_surface(window: u64, data: &Value, foreground: bool) -> Result<()> {
     // A parent explicitly selected behind a modal must not yield an
     // actionable view, even when the dialog does not overlap its pixels.
-    ensure!(
-        !data["dialogs"]
+    let blocked_owner = data["window_enabled"] == false
+        && data["owned_windows"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .any(|dialog| dialog["modal"] == true && dialog["transient_for"] == window),
+            .is_some_and(|w| !w.is_empty());
+    ensure!(
+        !blocked_owner
+            && !data["dialogs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|dialog| dialog["modal"] == true && dialog["transient_for"] == window),
         "a modal dialog blocks this window"
     );
     // A screen crop can show the app's popups, but also unrelated pixels
@@ -936,6 +941,15 @@ mod tests {
         );
         assert_eq!(window_image(1, &shot, &data, true).unwrap()["data"], "eA==");
         for foreground in [true, false] {
+            let mut owner = json!({"window_enabled":false, "owned_windows":[{"window_id":2}]});
+            assert_eq!(
+                window_image(1, &shot, &owner, foreground)
+                    .unwrap_err()
+                    .to_string(),
+                "a modal dialog blocks this window"
+            );
+            owner["window_enabled"] = json!(true);
+            assert!(window_image(1, &shot, &owner, foreground).is_ok());
             let data = json!({"dialogs":[{"modal":true, "transient_for":1}],
                 "screenshot_composited":foreground});
             assert_eq!(

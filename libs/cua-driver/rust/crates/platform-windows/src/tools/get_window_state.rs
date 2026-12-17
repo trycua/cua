@@ -964,6 +964,13 @@ impl Tool for GetWindowStateTool {
                     .map(|(window_id, title)| json!({ "window_id": window_id, "title": title }))
                     .collect();
                 if !owned.is_empty() {
+                    // A modeless popup can own the same Z-order relationship
+                    // as a modal. Only the latter disables the owner. Include
+                    // this even on display-only reads used to verify pixels.
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+                    structured["window_enabled"] =
+                        json!(unsafe { IsWindowEnabled(HWND(hwnd as *mut _)) }.as_bool());
                     structured["owned_windows"] = json!(owned);
                 }
                 cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);

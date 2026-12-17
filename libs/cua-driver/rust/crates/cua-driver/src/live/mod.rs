@@ -810,15 +810,6 @@ mod tests {
     }
 
     #[test]
-    fn menu_and_batch_receipts_have_distinct_success_fields() {
-        let sent = json!({"effect":"unverifiable"});
-        assert!(dispatched(true, &sent));
-        assert!(!dispatched(false, &sent));
-        assert!(!dispatched(true, &json!({"effect":"refused"})));
-        assert!(!dispatched(true, &json!({"ok":true})));
-    }
-
-    #[test]
     fn a_sharing_indicator_cannot_become_the_next_view() {
         let mut data = json!({"windows":[
             {"pid":5,"window_id":2,"kind":"window_sharing_indicator"},

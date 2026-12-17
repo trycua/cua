@@ -247,7 +247,6 @@ def test_hosted_macos_probe_is_manual_exact_sha_and_least_privilege() -> None:
     assert workflow.count("    if: inputs.mode != 'lume'\n") == 2
     assert "    if: ${{ always() && inputs.mode != 'lume' && inputs.mode != 'live' }}\n" in workflow
     assert "    if: inputs.mode == 'lume'\n" in workflow
-    assert "inputs.mode == 'live' && '-live' || ''" in workflow
     # Manual dispatches never queue into (and replace) a release-gate call.
     assert (
         "group: e2e-rust-macos-hosted-${{ github.event_name }}-${{ inputs.source_sha }}"

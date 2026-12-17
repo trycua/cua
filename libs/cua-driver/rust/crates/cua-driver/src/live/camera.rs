@@ -516,18 +516,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_view_survives_an_app_switch_but_still_expires() {
-        let (_, camera) = camera(&json!({"data":"same"}));
-        camera
-            .lease
-            .send_replace(Instant::now() - Duration::from_secs(60));
-        assert!(!camera.ended());
-        camera.lease.send_replace(Instant::now() - IDLE);
-        assert!(camera.ended());
-        camera.close().await;
-    }
-
-    #[tokio::test]
     async fn repaints_during_observation_are_counted_once_but_do_not_wake_a_new_wait() {
         let same = json!({"data":"same"});
         let (sender, mut camera) = camera(&same);

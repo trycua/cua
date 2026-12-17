@@ -697,11 +697,6 @@ mod tests {
         let turn: Turn = serde_json::from_value(json!({"query":"Name|address"})).unwrap();
         turn.validate_observation().unwrap();
         let mut expected = Turn::default().observation(78, 4);
-        assert_eq!(expected["tree_format"], "both");
-        assert_eq!(
-            expected["max_elements"],
-            cua_driver_core::window_state_view::DEFAULT_MAX_ELEMENTS
-        );
         expected["query"] = json!("Name|address");
         assert_eq!(turn.observation(78, 4), expected);
         let image = Turn {

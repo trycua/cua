@@ -282,13 +282,20 @@ fn prepare_dialog_button(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    anyhow::bail!(
-        "background_unavailable: dialog did not select the requested button. No click was sent."
-    )
+    anyhow::bail!("the dialog did not select the requested button")
 }
 
 fn needs_dialog_focus(owner: u64, state: Option<(u64, u64)>) -> bool {
     matches!(state, Some((0, 0))) || state.is_some_and(|(active, _)| active == owner)
+}
+
+fn dialog_button_unavailable(reason: &str) -> ToolResult {
+    cua_driver_core::delivery::background_unavailable_result(
+        format!("Could not prepare the background dialog button: {reason}. No click was sent."),
+        "background_unavailable",
+        reason,
+        json!({"event_kind": "mouse_click", "path": "ax"}),
+    )
 }
 
 /// Click an element through the first UIA pattern that succeeds, in
@@ -377,7 +384,11 @@ fn click_element_patterns(
         );
     };
     if let Some((pid, target)) = dialog_pid.zip(button) {
-        prepare_dialog_button(element, hwnd, pid, target)?;
+        if let Err(error) = prepare_dialog_button(element, hwnd, pid, target) {
+            return Ok(Some(BackgroundElementClick::DialogUnavailable(
+                error.to_string(),
+            )));
+        }
     }
     for pattern in element_click_pattern_order(control_type) {
         let (name, transport, attempt) = attempts[pattern as usize];
@@ -411,6 +422,7 @@ fn click_element_patterns(
 }
 
 enum BackgroundElementClick {
+    DialogUnavailable(String),
     Semantic {
         message: String,
         transport: ActionTransport,
@@ -1294,6 +1306,9 @@ impl Tool for ClickTool {
                 Err(e) => return ToolResult::error(format!("Task error: {e}")),
             };
             let (x, y, failed_calls, inject) = match plan {
+                BackgroundElementClick::DialogUnavailable(reason) => {
+                    return dialog_button_unavailable(&reason);
+                }
                 BackgroundElementClick::Semantic {
                     message,
                     transport,
@@ -1615,6 +1630,16 @@ impl Tool for ClickTool {
 
 #[cfg(test)]
 mod dialog_button_tests {
+    #[test]
+    fn failed_dialog_selection_is_a_typed_background_refusal() {
+        let result = super::dialog_button_unavailable("selection failed");
+        assert_eq!(result.is_error, Some(true));
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["code"], "background_unavailable");
+        assert_eq!(data["effect"], "refused");
+        assert_eq!(data["escalation"]["reason"], "selection failed");
+    }
+
     #[test]
     fn only_an_idle_or_disabled_owner_queue_needs_dialog_focus() {
         use super::needs_dialog_focus;

@@ -508,8 +508,8 @@ impl Operation {
                 "key": {"type": "string", "description": (match platform {
                     Linux => "Key name: enter/return, tab, escape, space, backspace, delete, insert, home, end, \
                         pageup, pagedown, up, down, left, right, f1-f12, or any single ASCII character.",
-                    Windows => "Key name (return, tab, escape, up, down, left, right, space, delete, home, end, \
-                        pageup, pagedown, f1-f12, letter, digit).",
+                    Windows => "Key name (return/enter, tab, escape, backspace, up, down, left, right, space, \
+                        delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, letter, digit).",
                     Macos => "Key name.",
                 })},
                 "modifiers": (match platform {

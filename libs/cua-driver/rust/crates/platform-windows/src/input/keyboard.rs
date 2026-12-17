@@ -899,7 +899,7 @@ fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
 
 /// The active and focus HWNDs of `hwnd`'s GUI thread, as that thread's own
 /// input queue records them. Read without attaching.
-fn gui_thread_active_and_focus(hwnd: HWND) -> Option<(HWND, HWND)> {
+pub(crate) fn gui_thread_active_and_focus(hwnd: HWND) -> Option<(HWND, HWND)> {
     let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
     if thread == 0 {
         return None;

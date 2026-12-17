@@ -11,6 +11,7 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
+use windows::Win32::UI::Accessibility::{UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID};
 
 use crate::uia::snapshot::RetainedElement;
 
@@ -158,11 +159,12 @@ fn element_pattern_action<P: windows::core::Interface + 'static>(
     }
 }
 
-/// Read `element`'s control type under the pattern-action deadline. `None`
-/// when the provider did not answer in time.
-fn element_control_type(
+/// Read the control type and, for a dialog button, its current native
+/// handle. Both reads share the pattern-action deadline.
+fn click_control_info(
     element: RetainedElement,
-) -> Option<windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID> {
+    dialog: bool,
+) -> Option<(UIA_CONTROLTYPE_ID, Option<u64>)> {
     use crate::uia::windows_enum::{
         run_pattern_action_with_deadline, PatternActionWait, PATTERN_ACTION_TIMEOUT,
     };
@@ -176,13 +178,117 @@ fn element_control_type(
             let view = std::mem::ManuallyDrop::new(unsafe {
                 IUIAutomationElement::from_raw(element.as_ptr() as *mut _)
             });
-            unsafe { view.CurrentControlType() }.unwrap_or_default()
+            let kind = unsafe { view.CurrentControlType() }.unwrap_or_default();
+            // The cached native handle alone cannot authorize a focus change.
+            // Re-read it under the same provider deadline for dialog buttons.
+            let button = if dialog && kind == UIA_ButtonControlTypeId {
+                element.native_window_handle()
+            } else {
+                None
+            };
+            (kind, button)
         },
     );
     match wait {
         PatternActionWait::Finished(control_type) => Some(control_type),
         PatternActionWait::Started | PatternActionWait::NotStarted => None,
     }
+}
+
+/// A modal shown without activation may leave the input queue empty or
+/// pointing at its disabled owner. The first Invoke can then only set focus.
+/// Ask the dialog to select the exact pushbutton on its own queue first.
+/// Do not request foreground activation, attach input queues, or retry Invoke.
+fn prepare_dialog_button(
+    element: &RetainedElement,
+    hwnd: u64,
+    pid: u32,
+    target: u64,
+) -> anyhow::Result<()> {
+    use crate::input::{delivery::read_class_name, keyboard::gui_thread_active_and_focus};
+    use crate::win32::{window_owner, window_owner_pid};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
+        PostMessageW, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, GWL_STYLE, WM_NEXTDLGCTL,
+    };
+
+    let Some(owner) = window_owner(hwnd) else {
+        return Ok(());
+    };
+    if element.read_while_minimized
+        || element.in_web_content
+        || element.cached_native_window_handle() != Some(target)
+    {
+        return Ok(());
+    }
+    let dialog = HWND(hwnd as *mut _);
+    let button = HWND(target as *mut _);
+    let parent = HWND(owner as *mut _);
+    let thread = |h| unsafe { GetWindowThreadProcessId(h, None) };
+    let tid = thread(dialog);
+    let foreground = unsafe { GetForegroundWindow() };
+    let eligible = || {
+        tid != 0
+            && !foreground.0.is_null()
+            && thread(foreground) != tid
+            && unsafe { GetForegroundWindow() } == foreground
+            && thread(dialog) == tid
+            && thread(button) == tid
+            && thread(parent) == tid
+            && window_owner_pid(hwnd) == Some(pid)
+            && window_owner(hwnd) == Some(owner)
+            && !unsafe { IsWindowEnabled(parent) }.as_bool()
+            && unsafe { IsWindowEnabled(dialog) }.as_bool()
+            && unsafe { IsWindowEnabled(button) }.as_bool()
+            && unsafe { IsWindowVisible(button) }.as_bool()
+            && super::press_key::native_parent(target) == hwnd
+            && read_class_name(hwnd) == "#32770"
+            && read_class_name(target).eq_ignore_ascii_case("Button")
+            && matches!(
+                unsafe { GetWindowLongW(button, GWL_STYLE) } & BS_TYPEMASK,
+                BS_PUSHBUTTON | BS_DEFPUSHBUTTON
+            )
+            && crate::input::mouse::hits_control(hwnd, target, element.center.0, element.center.1)
+    };
+    if !eligible()
+        || !needs_dialog_focus(
+            owner,
+            gui_thread_active_and_focus(dialog)
+                .map(|(active, focus)| (active.0 as u64, focus.0 as u64)),
+        )
+    {
+        return Ok(());
+    }
+    // With lParam = TRUE the message names an exact control, never a
+    // relative tab stop. Wait for queue state before issuing any click.
+    unsafe {
+        PostMessageW(
+            Some(dialog),
+            WM_NEXTDLGCTL,
+            WPARAM(target as usize),
+            LPARAM(1),
+        )?
+    };
+    let end = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < end {
+        if !eligible() {
+            break;
+        }
+        if gui_thread_active_and_focus(dialog) == Some((dialog, button)) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    anyhow::bail!(
+        "background_unavailable: dialog did not select the requested button. No click was sent."
+    )
+}
+
+fn needs_dialog_focus(owner: u64, state: Option<(u64, u64)>) -> bool {
+    matches!(state, Some((0, 0))) || state.is_some_and(|(active, _)| active == owner)
 }
 
 /// Click an element through the first UIA pattern that succeeds, in
@@ -203,6 +309,7 @@ fn click_element_patterns(
     hwnd: u64,
     idx: usize,
     (cx, cy): (i32, i32),
+    dialog_pid: Option<u32>,
     failed_calls: &mut Vec<ActionTransport>,
 ) -> anyhow::Result<Option<BackgroundElementClick>> {
     use windows::Win32::UI::Accessibility::{
@@ -262,12 +369,16 @@ fn click_element_patterns(
         ),
     ];
     let timeout_secs = crate::uia::windows_enum::PATTERN_ACTION_TIMEOUT.as_secs();
-    let Some(control_type) = element_control_type(element.clone()) else {
+    let Some((control_type, button)) = click_control_info(element.clone(), dialog_pid.is_some())
+    else {
         anyhow::bail!(
             "UIA provider for [{idx}] did not report its control type within \
              {timeout_secs}s; nothing was sent."
         );
     };
+    if let Some((pid, target)) = dialog_pid.zip(button) {
+        prepare_dialog_button(element, hwnd, pid, target)?;
+    }
     for pattern in element_click_pattern_order(control_type) {
         let (name, transport, attempt) = attempts[pattern as usize];
         let message = match attempt(element.clone(), hwnd) {
@@ -1117,11 +1228,16 @@ impl Tool for ClickTool {
                     }
                     if use_uia_invoke {
                         if let Some(element) = admitted.as_ref() {
+                            let dialog_pid = (delivery.is_background()
+                                && btn == "left"
+                                && crate::input::delivery::read_class_name(hwnd) == "#32770")
+                                .then_some(pid);
                             if let Some(done) = click_element_patterns(
                                 element,
                                 hwnd,
                                 idx,
                                 (cx, cy),
+                                dialog_pid,
                                 &mut failed_calls,
                             )? {
                                 return Ok(done);
@@ -1477,6 +1593,19 @@ impl Tool for ClickTool {
             // Match Swift's error wording for the missing-target case.
             ToolResult::error("Provide element_token or (x, y) to address the click target.")
         }
+    }
+}
+
+#[cfg(test)]
+mod dialog_button_tests {
+    #[test]
+    fn only_an_idle_or_disabled_owner_queue_needs_dialog_focus() {
+        use super::needs_dialog_focus;
+        assert!(needs_dialog_focus(9, Some((9, 11))));
+        assert!(needs_dialog_focus(9, Some((0, 0))));
+        assert!(!needs_dialog_focus(9, Some((0, 11))));
+        assert!(!needs_dialog_focus(9, Some((10, 11))));
+        assert!(!needs_dialog_focus(9, None));
     }
 }
 

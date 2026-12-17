@@ -174,7 +174,8 @@ async fn check_ax_capability() -> CheckEntry {
 async fn check_screen_capture_capability() -> CheckEntry {
     // Native Wayland: capture flows through a cascade — wlroots screencopy
     // (sway / labwc / kwin 5.27+ / hyprland / niri) →
-    // ext-image-copy-capture-v1 (sway 1.10+ / labwc 0.8+ / KDE 6.2+ / GNOME 47+) →
+    // ext-image-copy-capture-v1 (sway 1.10+ / labwc 0.8+ / KDE 6.2+; GNOME
+    // Mutter does not advertise it, including on GNOME 50) →
     // xdg-desktop-portal Screenshot (GNOME / KDE / COSMIC + portal backend).
     // Report which tier is reachable so users on mutter / kwin don't see a
     // misleading "screen capture will fail" just because wlroots isn't

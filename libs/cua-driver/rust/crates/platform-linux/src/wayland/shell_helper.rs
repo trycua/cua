@@ -639,9 +639,13 @@ pub fn capture_refused_session() -> bool {
 /// The attested `GetRects` record for `window_id` plus whether that
 /// record is the topmost window of the same snapshot.
 ///
-/// `pid` filters the snapshot when the caller supplied one; `None`
-/// matches on the stable id alone. A duplicated id is never
-/// authoritative and answers `None`, like [`trusted_window_for_id`].
+/// The snapshot is always the helper's FULL unfiltered stacking list:
+/// every listed window — including windows whose pid Mutter reports as
+/// unknown — participates in the topmost proof. `pid`, when the caller
+/// supplied one, only binds the matched target to that process; a
+/// pid-unknown window can never be a pid-bound target. `None` matches
+/// on the stable id alone. A duplicated id is never authoritative and
+/// answers `None`, like [`trusted_window_for_id`].
 ///
 /// The topmost proof comes from the same snapshot as the geometry, so
 /// the two cannot disagree: under the shared stacking contract (a
@@ -828,8 +832,16 @@ fn parse_shell_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<ShellWi
         windows
             .into_iter()
             .filter_map(|window| {
-                let pid = u32::try_from(window.get("pid")?.as_u64()?).ok()?;
-                if filter_pid.is_some_and(|wanted| wanted != pid) {
+                // Mutter reports pid -1 for toplevels whose owner cannot be
+                // resolved (notably Xwayland clients without _NET_WM_PID).
+                // Keep such windows in the snapshot with pid None: they can
+                // never be a pid-bound target, but they must still take part
+                // in the stacking comparison, or a topmost proof could be
+                // defeated by an ownerless window stacked above the target.
+                let pid = window
+                    .get("pid")
+                    .and_then(|value| u32::try_from(value.as_u64()?).ok());
+                if filter_pid.is_some_and(|wanted| Some(wanted) != pid) {
                     return None;
                 }
                 let id = window.get("id")?.as_u64()?.max(1);
@@ -858,7 +870,7 @@ fn parse_shell_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<ShellWi
                 Some(ShellWindow {
                     info: WindowInfo {
                         xid: id,
-                        pid: Some(pid),
+                        pid,
                         app_name: title.clone(),
                         title,
                         is_on_screen: visible && !minimized && width > 0 && height > 0,
@@ -1072,6 +1084,46 @@ mod tests {
         let mut raised = covered;
         raised.info.z_index = Some(5);
         let windows = vec![raised, coverer];
+        let (_, frontmost) = attested_topmost_proof(&windows, 40, Some(4242)).unwrap();
+        assert!(frontmost);
+    }
+
+    #[test]
+    fn a_window_with_an_unknown_pid_still_defeats_the_frontmost_proof() {
+        // Mutter reports pid -1 for toplevels whose owner cannot be
+        // resolved (notably Xwayland clients without _NET_WM_PID). The
+        // parser keeps them with pid None so the stacking comparison sees
+        // them; an ownerless window stacked above the target must defeat
+        // the topmost proof instead of vanishing from the snapshot.
+        let raw = r#"[
+            {"id":40,"pid":4242,"title":"Target","x":10,"y":10,"w":640,"h":480,"visible":true,"minimized":false,"stacking":3},
+            {"id":41,"pid":-1,"title":"Ownerless","x":0,"y":0,"w":800,"h":600,"visible":true,"minimized":false,"stacking":5},
+            {"id":42,"title":"No pid field","x":0,"y":0,"w":100,"h":100,"visible":true,"minimized":false,"stacking":1}
+        ]"#;
+        let windows = parse_shell_windows(raw, None).expect("valid helper response");
+        assert_eq!(windows.len(), 3, "ownerless windows stay in the snapshot");
+        assert_eq!(windows[1].info.pid, None);
+        assert_eq!(windows[2].info.pid, None);
+
+        // The ownerless window stacked above the target defeats the proof.
+        let (_, frontmost) = attested_topmost_proof(&windows, 40, Some(4242)).unwrap();
+        assert!(
+            !frontmost,
+            "an ownerless window above the target is not invisible to the proof"
+        );
+
+        // A pid-bound request still refuses an ownerless window as its target.
+        assert!(attested_topmost_proof(&windows, 41, Some(4242)).is_none());
+        assert!(attested_topmost_proof(&windows, 42, Some(4242)).is_none());
+        // And a pid filter never lists them.
+        assert_eq!(parse_shell_windows(raw, Some(4242)).unwrap().len(), 1);
+
+        // With the ownerless window below the target, the proof passes.
+        let raw = r#"[
+            {"id":40,"pid":4242,"title":"Target","x":10,"y":10,"w":640,"h":480,"visible":true,"minimized":false,"stacking":6},
+            {"id":41,"pid":-1,"title":"Ownerless","x":0,"y":0,"w":800,"h":600,"visible":true,"minimized":false,"stacking":5}
+        ]"#;
+        let windows = parse_shell_windows(raw, None).unwrap();
         let (_, frontmost) = attested_topmost_proof(&windows, 40, Some(4242)).unwrap();
         assert!(frontmost);
     }

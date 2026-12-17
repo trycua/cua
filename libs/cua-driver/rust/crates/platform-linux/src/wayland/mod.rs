@@ -1388,8 +1388,12 @@ fn gnome_window_capture(
 /// mapped, visible, not minimized, and the topmost window of the same
 /// snapshot — so no listed window can cover it — and
 /// [`gnome50_portal_crop`] proves one uniform scale between the portal
-/// PNG and the logical desktop the geometry lives in. Every unproven
-/// case, including a covered or minimized target, fails closed with
+/// PNG and the logical desktop the geometry lives in. Because the portal
+/// request can block up to its consent deadline, the attested proof is
+/// re-read once the screenshot arrives and the crop is allowed only when
+/// it still proves the same window, same process, same frame, still
+/// topmost. Every unproven case, including a covered or minimized target,
+/// fails closed with
 /// `surface_identity_unproven` and never returns another window's pixels;
 /// recovery is the caller activating the window (`bring_to_front`) and
 /// retrying, never an automatic raise here.
@@ -1398,6 +1402,7 @@ fn gnome50_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>>
         xid,
         shell_helper::attested_topmost_window(xid, pid),
         logical_desktop_layout(),
+        || shell_helper::attested_topmost_window(xid, pid),
         portal_screenshot::screenshot_via_portal,
     )
 }
@@ -1405,12 +1410,16 @@ fn gnome50_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>>
 /// [`gnome50_window_capture`] with every session fact injected, so the
 /// proof gates and the crop are testable without a live Shell, helper, or
 /// portal. `layout` is passed as an already-evaluated result so the
-/// geometry proofs run before the portal is consumed; `portal` is a
-/// closure so a test can prove it never runs for an unproven target.
+/// geometry proofs run before the portal is consumed; `revalidate`
+/// re-reads the attested proof after the portal screenshot returns (the
+/// portal can block up to its consent deadline, so the pre-capture proof
+/// may be stale by then); `portal` is a closure so a test can prove it
+/// never runs for an unproven target.
 fn gnome50_window_capture_with(
     xid: u64,
     window: Option<(WindowInfo, bool)>,
     layout: anyhow::Result<Option<logical_layout::DesktopLayout>>,
+    revalidate: impl FnOnce() -> Option<(WindowInfo, bool)>,
     portal: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>,
 ) -> anyhow::Result<Vec<u8>> {
     let (window, frontmost) = window.ok_or_else(|| {
@@ -1453,6 +1462,35 @@ fn gnome50_window_capture_with(
              window capture crops a portal display screenshot"
         )
     })?;
+    // TOCTOU guard: the portal request can block up to its consent
+    // deadline, so the pre-capture proof may be stale by the time the PNG
+    // arrives. Re-read the attested snapshot and require it to still prove
+    // the same window — same id, process, and frame, still topmost —
+    // before any pixel is cropped. GetRects is a cheap, non-prompting D-Bus
+    // call; the GNOME 45-49 helper path re-reads its frame after capture
+    // for the same reason.
+    let (revalidated, revalidated_frontmost) = revalidate().ok_or_else(|| {
+        surface_identity_unproven(
+            xid,
+            "the attested helper no longer reports exactly one window for \
+             this id after the portal screenshot was taken",
+        )
+    })?;
+    if !revalidated_frontmost
+        || revalidated.xid != window.xid
+        || revalidated.pid != window.pid
+        || revalidated.x != window.x
+        || revalidated.y != window.y
+        || revalidated.width != window.width
+        || revalidated.height != window.height
+    {
+        return Err(surface_identity_unproven(
+            xid,
+            "the window moved, resized, changed process, or was covered \
+             while the portal screenshot was being taken; activate it with \
+             bring_to_front and retry",
+        ));
+    }
     let (png_width, png_height) = cua_driver_core::image_utils::png_dimensions(&png)?;
     let crop = gnome50_portal_crop(xid, &window, &layout, png_width, png_height)?;
     // The crop is clamped to the PNG by the bounds proof in
@@ -6421,6 +6459,7 @@ mod tests {
             7,
             None,
             Ok(Some(portal_test_layout(1.0, 1920, 1080))),
+            || panic!("the proof must not be re-read after an unproven target"),
             || {
                 portal_calls.set(portal_calls.get() + 1);
                 Ok(Some(solid_png(1920, 1080)))
@@ -6443,6 +6482,7 @@ mod tests {
             // Not topmost: another window can cover the target.
             Some((portal_test_window(7, 100, 50, 640, 480), false)),
             Ok(Some(portal_test_layout(1.0, 1920, 1080))),
+            || panic!("the proof must not be re-read after an unproven target"),
             || {
                 portal_calls.set(portal_calls.get() + 1);
                 Ok(Some(solid_png(64, 64)))
@@ -6462,14 +6502,95 @@ mod tests {
     fn gnome50_window_capture_crops_the_portal_screenshot_to_the_attested_window() {
         let layout = portal_test_layout(1.0, 8, 6);
         let window = portal_test_window(7, 2, 1, 3, 4);
-        let png = gnome50_window_capture_with(7, Some((window, true)), Ok(Some(layout)), || {
-            Ok(Some(solid_png(8, 6)))
-        })
+        let revalidate_calls = std::cell::Cell::new(0);
+        let png = gnome50_window_capture_with(
+            7,
+            Some((window.clone(), true)),
+            Ok(Some(layout)),
+            || {
+                revalidate_calls.set(revalidate_calls.get() + 1);
+                Some((window.clone(), true))
+            },
+            || Ok(Some(solid_png(8, 6))),
+        )
         .unwrap();
+        assert_eq!(
+            revalidate_calls.get(),
+            1,
+            "the proof is re-read once after the portal screenshot"
+        );
         assert_eq!(
             cua_driver_core::image_utils::png_dimensions(&png).unwrap(),
             (3, 4)
         );
+    }
+
+    #[test]
+    fn gnome50_window_capture_refuses_when_the_proof_changes_during_the_portal_screenshot() {
+        // The portal request can block up to its consent deadline: while it
+        // is pending the target may move, be covered, or close. The crop
+        // must be refused unless the post-capture proof still matches the
+        // pre-capture one.
+        let window = portal_test_window(7, 2, 1, 3, 4);
+
+        // Moved while the screenshot was pending: the crop would land on
+        // the wrong rectangle.
+        let mut moved = window.clone();
+        moved.x += 1;
+        let portal_calls = std::cell::Cell::new(0);
+        let error = gnome50_window_capture_with(
+            7,
+            Some((window.clone(), true)),
+            Ok(Some(portal_test_layout(1.0, 8, 6))),
+            || Some((moved.clone(), true)),
+            || {
+                portal_calls.set(portal_calls.get() + 1);
+                Ok(Some(solid_png(8, 6)))
+            },
+        )
+        .unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
+        assert!(error.to_string().contains("bring_to_front"), "{error:#}");
+        assert_eq!(
+            portal_calls.get(),
+            1,
+            "the refusal happens after the portal screenshot was taken"
+        );
+
+        // Covered while the screenshot was pending.
+        let error = gnome50_window_capture_with(
+            7,
+            Some((window.clone(), true)),
+            Ok(Some(portal_test_layout(1.0, 8, 6))),
+            || Some((window.clone(), false)),
+            || Ok(Some(solid_png(8, 6))),
+        )
+        .unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
+
+        // Resized while the screenshot was pending.
+        let mut resized = window.clone();
+        resized.width -= 1;
+        let error = gnome50_window_capture_with(
+            7,
+            Some((window.clone(), true)),
+            Ok(Some(portal_test_layout(1.0, 8, 6))),
+            || Some((resized.clone(), true)),
+            || Ok(Some(solid_png(8, 6))),
+        )
+        .unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
+
+        // Gone entirely while the screenshot was pending.
+        let error = gnome50_window_capture_with(
+            7,
+            Some((window, true)),
+            Ok(Some(portal_test_layout(1.0, 8, 6))),
+            || None,
+            || Ok(Some(solid_png(8, 6))),
+        )
+        .unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
     }
 
     #[test]
@@ -6478,6 +6599,7 @@ mod tests {
             7,
             Some((portal_test_window(7, 2, 1, 3, 4), true)),
             Ok(Some(portal_test_layout(1.0, 8, 6))),
+            || panic!("the proof must not be re-read after a failed portal"),
             || Ok(None),
         )
         .unwrap_err();
@@ -6496,6 +6618,7 @@ mod tests {
             7,
             Some((portal_test_window(7, 2, 1, 3, 4), true)),
             Ok(Some(portal_test_layout(1.0, 8, 6))),
+            || panic!("the proof must not be re-read after a refused portal"),
             || Err(anyhow::anyhow!("xdg-desktop-portal Screenshot denied")),
         )
         .unwrap_err();

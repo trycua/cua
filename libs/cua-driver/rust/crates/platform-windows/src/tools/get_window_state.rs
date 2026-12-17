@@ -299,6 +299,21 @@ const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_m
 /// Deadline for the window capture, separate from the walk budget.
 const UIA_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// Both reads are scoped to the same validated window. Start their independent
+/// deadlines together so a blocked accessibility provider doesn't also delay
+/// the first capture attempt. Keep file output ordered after a successful walk.
+async fn read_window<T, I>(
+    walk: impl std::future::Future<Output = Result<T, ToolResult>>,
+    capture: impl std::future::Future<Output = I>,
+    writes_file: bool,
+) -> Result<(T, I), ToolResult> {
+    if writes_file {
+        return Ok((walk.await?, capture.await));
+    }
+    let (tree, image) = tokio::join!(biased; walk, capture);
+    Ok((tree?, image))
+}
+
 #[async_trait]
 impl Tool for GetWindowStateTool {
     fn def(&self) -> &ToolDef {
@@ -563,7 +578,10 @@ impl Tool for GetWindowStateTool {
         // property reads), so when the walk task itself outlives the budget
         // the response carries an empty tree flagged `truncated` instead of an
         // error, and the screenshot below still comes back.
-        let tree_result = if do_tree {
+        let walk = async move {
+            if !do_tree {
+                return Ok(None);
+            }
             let tree_task = tokio::task::spawn_blocking(move || {
                 let mut budget =
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
@@ -584,8 +602,8 @@ impl Tool for GetWindowStateTool {
             let started = std::time::Instant::now();
             let deadline = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
             match tokio::time::timeout(deadline, tree_task).await {
-                Ok(Ok(tree)) => Some(tree),
-                Ok(Err(e)) => return ToolResult::error(format!("UIA walk task panicked: {e}")),
+                Ok(Ok(tree)) => Ok(Some(tree)),
+                Ok(Err(e)) => Err(ToolResult::error(format!("UIA walk task panicked: {e}"))),
                 Err(_elapsed) => {
                     let class = crate::input::delivery::read_class_name(hwnd);
                     let walk = cua_driver_core::walk_budget::WalkOutcome::timed_out(
@@ -605,13 +623,11 @@ impl Tool for GetWindowStateTool {
                         &mut [],
                         crate::uia::snapshot::SnapshotKind::Uia,
                     );
-                    Some((tree, payload, walk))
+                    Ok(Some((tree, payload, walk)))
                 }
             }
-        } else {
-            None
         };
-        let blocking = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let read_pixels = move || -> anyhow::Result<_> {
             // Capture screenshot AND any error message so the response can
             // surface *why* there's no image (the iconic-window guard from
             // #1973 / PR #1974 is the load-bearing case: minimized windows
@@ -657,8 +673,9 @@ impl Tool for GetWindowStateTool {
                 (None, None, false)
             };
             Ok((screenshot, screenshot_err, composited, frame))
-        });
-        let result: anyhow::Result<_> =
+        };
+        let capture = async move {
+            let blocking = tokio::task::spawn_blocking(read_pixels);
             match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
                 Ok(join_result) => join_result
                     .map_err(|e| anyhow::anyhow!("task panic: {e}"))
@@ -672,6 +689,12 @@ impl Tool for GetWindowStateTool {
                     false,
                     None,
                 )),
+            }
+        };
+        let (tree_result, result) =
+            match read_window(walk, capture, screenshot_out_file.is_some()).await {
+                Ok(pair) => pair,
+                Err(error) => return error,
             };
 
         match result {
@@ -1038,6 +1061,35 @@ impl Tool for GetWindowStateTool {
 mod display_only_tests {
     use super::{GetWindowStateTool, ToolState};
     use cua_driver_core::tool::Tool;
+
+    #[tokio::test]
+    async fn capture_can_finish_while_uia_is_blocked_but_file_output_waits() {
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let walk = async {
+            received.await.unwrap();
+            Ok("tree")
+        };
+        let capture = async {
+            sent.send(()).unwrap();
+            "pixels"
+        };
+        let pair = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::read_window(walk, capture, false),
+        )
+        .await
+        .expect("the screenshot cannot wait for the provider")
+        .unwrap();
+        assert_eq!(pair, ("tree", "pixels"));
+
+        let failed = async { Err::<(), _>(super::ToolResult::error("walk failed")) };
+        let write = async { panic!("must not write on a failed walk") };
+        let error = super::read_window(failed, write, true).await.unwrap_err();
+        assert!(matches!(
+            error.content.as_slice(),
+            [cua_driver_core::protocol::Content::Text { text, .. }] if text == "walk failed"
+        ));
+    }
 
     // T3 Code feature-detects the preview mode from this schema property.
     #[test]

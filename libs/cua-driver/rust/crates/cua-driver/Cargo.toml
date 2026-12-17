@@ -90,8 +90,7 @@ platform-linux = { path = "../platform-linux" }
 
 [features]
 default = []
-# Experimental full-duplex realtime streaming adapter (push frames,
-# structural/surface drift interrupts, and incremental step continuations).
+# Opt-in display-only frame push, structural interrupts and direct cursor motion.
 experimental-realtime = []
 # Compatibility alias retained for existing build scripts; the live core and
 # standard turn-based adapter ship in the default build.

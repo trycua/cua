@@ -150,6 +150,8 @@ struct Live {
     windows: Windows,
     views: u64,
     state: State,
+    #[cfg(feature = "experimental-realtime")]
+    push: bool,
 }
 
 // macOS can attribute the system sharing indicator to the captured app.
@@ -283,17 +285,15 @@ fn needs_edit_review(data: &Value) -> bool {
 // A leading expectation is read-only. Later points still need a fresh
 // authorized frame (including cross-process modal checks). A long edit
 // also needs a baseline so a previous click cannot confirm the edit.
-fn frame_check(actions: &[program::Action], i: usize, streaming: bool) -> Option<FrameCheck> {
+fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
     use program::Action;
     let action = &actions[i];
-    // A streamed suffix may still introduce a coordinate. Check the anchor
-    // before any mutation, and a fresh authorized surface on each step.
-    if (streaming || !matches!(action, Action::Expect(_)))
+    if !matches!(action, Action::Expect(_))
         && actions[..i].iter().all(|a| matches!(a, Action::Expect(_)))
-        && (streaming || actions.iter().any(Action::uses_pixels))
+        && actions.iter().any(Action::uses_pixels)
     {
         Some(FrameCheck::Anchor)
-    } else if streaming || action.uses_pixels() || action.is_text_block() {
+    } else if action.uses_pixels() || action.is_text_block() {
         Some(FrameCheck::Surface)
     } else {
         None
@@ -302,14 +302,12 @@ fn frame_check(actions: &[program::Action], i: usize, streaming: bool) -> Option
 
 // SetCursorPos queues mouse movement. Give the application its normal
 // hover interval before the next step or read. An explicit final wait
-// already controls when to observe. A stream may still append more steps.
+// already controls when to observe.
 #[cfg(target_os = "windows")]
-fn needs_hover_dwell(turn: &Turn, i: usize, foreground: bool, streaming: bool) -> bool {
+fn needs_hover_dwell(turn: &Turn, i: usize, foreground: bool) -> bool {
     foreground
         && matches!(turn.actions[i], program::Action::Hover(_))
-        && (streaming
-            || i + 1 < turn.actions.len()
-            || (turn.wait_for.is_none() && turn.wait_ms == 0))
+        && (i + 1 < turn.actions.len() || (turn.wait_for.is_none() && turn.wait_ms == 0))
 }
 
 impl Live {
@@ -501,7 +499,7 @@ impl Live {
     /// for the window of the returned view.
     async fn run_turn(
         &mut self,
-        mut turn: Turn,
+        turn: Turn,
         view: Option<View>,
         camera: &mut Option<Camera>,
         log: &mut Journal,
@@ -552,13 +550,9 @@ impl Live {
                 Ok(steps) => match camera.as_mut().filter(|c| !c.ended()) {
                     None => log.fail("View expired before input."),
                     Some(camera) => {
-                        self.run_plan(&view, camera, &mut turn, steps, log).await?;
+                        self.run_plan(&view, camera, &turn, steps, log)
+                            .await?;
                         now = self.windows(log).await?;
-                        #[cfg(feature = "experimental-realtime")]
-                        if turn.continuation.is_some() && !stable(&self.windows, &now, view.window)
-                        {
-                            log.fail("Window changed during stream.");
-                        }
                     }
                 },
             }
@@ -729,97 +723,19 @@ impl Live {
         }
     }
 
-    #[cfg(feature = "experimental-realtime")]
-    // A gap between deltas is part of the same 10-second plan. Do not
-    // renew its camera, rebind rows, or make the rest of the plan actionable
-    // after a dialog appears while waiting.
-    async fn next_step(
-        &self,
-        view: &View,
-        camera: &Camera,
-        turn: &mut Turn,
-        deadline: Instant,
-        log: &mut Journal,
-    ) -> Result<Option<Value>> {
-        let Some(queue) = turn.continuation.as_mut() else {
-            return Ok(None);
-        };
-        let action = loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => bail!("10-second plan deadline reached"),
-                step = queue.recv() => break step.context("stream closed")?,
-                _ = tokio::time::sleep(Duration::from_millis(80)) => {
-                    ensure!(stable(&self.windows, &self.windows(log).await?,view.window), "window changed");
-                    ensure!(!camera.ended() && camera.fault().is_none(),"surface lost");
-                }
-            }
-        };
-        let Some(action) = action else {
-            return Ok(None);
-        };
-        ensure!(turn.actions.len() < 12, "at most 12 actions");
-        log.extend();
-        let mut next = Turn {
-            view: turn.view,
-            actions: vec![action],
-            ..Turn::default()
-        };
-        let step = self.compile(view, &next).await?.remove(0);
-        turn.actions.append(&mut next.actions);
-        Ok(Some(step))
-    }
-
-    #[cfg(not(feature = "experimental-realtime"))]
-    async fn next_step(
-        &self,
-        _view: &View,
-        _camera: &Camera,
-        _turn: &mut Turn,
-        _deadline: Instant,
-        _log: &mut Journal,
-    ) -> Result<Option<Value>> {
-        Ok(None)
-    }
-
     async fn run_plan(
         &self,
         view: &View,
         camera: &mut Camera,
-        turn: &mut Turn,
+        turn: &Turn,
         steps: Vec<Value>,
         log: &mut Journal,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        #[cfg(feature = "experimental-realtime")]
-        let streaming = turn.continuation.is_some();
-        #[cfg(not(feature = "experimental-realtime"))]
-        let streaming = false;
-        if streaming {
-            for session in ["live-actor", "live-lookup"] {
-                let result = call(
-                    &self.driver,
-                    "set_agent_cursor_enabled",
-                    json!({"session":session,"enabled":false}),
-                )
-                .await?;
-                ensure!(!result.is_error, "cannot disable cursor overlay");
-            }
-        }
-        let mut compiled = steps.into_iter();
         #[cfg(target_os = "windows")]
         let mut click_anchors = Vec::new();
-        for i in 0..=12 {
-            let step = match compiled.next() {
-                Some(step) => step,
-                None => {
-                    let Some(step) = self.next_step(view, camera, turn, deadline, log).await?
-                    else {
-                        break;
-                    };
-                    step
-                }
-            };
-            let actions = &turn.actions;
+        let actions = &turn.actions;
+        for (i, step) in steps.into_iter().enumerate() {
             let action = &actions[i];
             let n = i + 1;
             if let Some(index) = action.row().filter(|_| i > 0) {
@@ -828,14 +744,23 @@ impl Live {
                     break;
                 }
             }
-            let check = frame_check(actions, i, streaming);
+            let check = frame_check(actions, i);
+            #[cfg(feature = "experimental-realtime")]
+            let check = if self.push {
+                Some(match check {
+                    Some(FrameCheck::Anchor) => FrameCheck::WaitForAnchor,
+                    _ => FrameCheck::Surface,
+                })
+            } else {
+                check
+            };
             if let Some(check) = check {
                 if let Err(reason) = camera.verify_pixels(check).await {
                     log.fail(format!("Stopped before action {n}: {reason}."));
                     break;
                 }
                 #[cfg(target_os = "windows")]
-                if check == FrameCheck::Anchor {
+                if check.is_anchor() {
                     match view.click_anchors(actions) {
                         Ok(anchors) => click_anchors = anchors,
                         Err(reason) => {
@@ -929,11 +854,11 @@ impl Live {
                 break;
             }
             #[cfg(target_os = "windows")]
-            if needs_hover_dwell(turn, i, self.driver.foreground, streaming) {
+            if needs_hover_dwell(turn, i, self.driver.foreground) {
                 let dwell = platform_windows::input::mouse::hover_dwell();
                 tokio::time::sleep_until((Instant::now() + dwell).min(deadline)).await;
             }
-            if (streaming || n < actions.len()) && needs_edit_review(&data) {
+            if n < actions.len() && needs_edit_review(&data) {
                 log.fail(format!(
                     "Stopped after action {n}: edit sent but not confirmed. Check the rendered value before continuing."
                 ));
@@ -945,7 +870,7 @@ impl Live {
                 let until = (Instant::now() + Duration::from_millis(1500)).min(deadline);
                 if !camera.response_since(started, until).await {
                     let pending = format!("Action {n}: text was sent but no new visual response was seen. The result is uncertain.");
-                    if streaming || n < actions.len() {
+                    if n < actions.len() {
                         log.fail(pending);
                         break;
                     }
@@ -1092,6 +1017,8 @@ async fn session(driver: Driver) -> Result<()> {
         windows: Windows::new(),
         views: 0,
         state: State::Idle,
+        #[cfg(feature = "experimental-realtime")]
+        push: false,
     };
     let result = transport::serve(&mut live, viewer).await;
     live.driver.sdk.shutdown().await?;
@@ -1109,16 +1036,15 @@ mod tests {
             "actions":[{"hover":[5,8]}, {"key":"tab"}, {"hover":[7,9]}]
         }))
         .unwrap();
-        assert!(!needs_hover_dwell(&turn, 0, false, false));
-        assert!(!needs_hover_dwell(&turn, 1, true, false));
-        assert!(needs_hover_dwell(&turn, 2, true, false));
+        assert!(!needs_hover_dwell(&turn, 0, false));
+        assert!(!needs_hover_dwell(&turn, 1, true));
+        assert!(needs_hover_dwell(&turn, 2, true));
         turn.wait_ms = 900;
-        assert!(needs_hover_dwell(&turn, 0, true, false));
-        assert!(!needs_hover_dwell(&turn, 2, true, false));
+        assert!(needs_hover_dwell(&turn, 0, true));
+        assert!(!needs_hover_dwell(&turn, 2, true));
         turn.wait_ms = 0;
         turn.wait_for = Some(program::WaitFor::Window);
-        assert!(!needs_hover_dwell(&turn, 2, true, false));
-        assert!(needs_hover_dwell(&turn, 2, true, true));
+        assert!(!needs_hover_dwell(&turn, 2, true));
     }
 
     #[test]
@@ -1181,13 +1107,8 @@ mod tests {
             {"type":{"point":[10,20],"value":"hello"}}, {"insert":"a\nb"}
         ]}))
         .unwrap();
-        assert_eq!(frame_check(&turn.actions[1..2], 0, true), Some(Anchor));
-        assert_eq!(frame_check(&turn.actions[1..], 1, true), Some(Surface));
-        let checks = |a: &[program::Action]| {
-            (0..a.len())
-                .map(|i| frame_check(a, i, false))
-                .collect::<Vec<_>>()
-        };
+        let checks =
+            |a: &[program::Action]| (0..a.len()).map(|i| frame_check(a, i)).collect::<Vec<_>>();
         assert_eq!(
             checks(&turn.actions),
             [

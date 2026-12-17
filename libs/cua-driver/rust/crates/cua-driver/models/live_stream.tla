@@ -1,43 +1,48 @@
 \* SPDX-License-Identifier: MIT
 \* Copyright (c) 2026 Cua AI, Inc.
 ---- MODULE live_stream ----
-\* One consumed view, up to two outstanding actions, two frame revisions.
-\* The live_session model owns identity, pixels and the native dispatch boundary.
+\* One push subscription, one view, a complete two-action pixel plan.
+\* live_session owns PID, membership, bounds and the SDK dispatch boundary.
+\* Two pixel revisions. Waiting for the exact anchor permits a repaint back
+\* to 0 or a refusal, never an input during the wait. The final fresh check
+\* and dispatch are atomic here, as in live_session. No timing assumptions.
 EXTENDS Naturals
 CONSTANT Mutation
-VARIABLES phase, queue, worker, frame, warm, sentAfter, stale
-vars == <<phase, queue, worker, frame, warm, sentAfter, stale>>
-Init == /\ phase = "open" /\ queue = 0 /\ worker = TRUE
-        /\ frame = 1 /\ warm = 0 /\ sentAfter = "" /\ stale = FALSE
-Append == /\ phase = "open" /\ queue < 2
-          /\ queue' = queue + 1
-          /\ UNCHANGED <<phase,worker,frame,warm,sentAfter,stale>>
-Finish == /\ phase = "open" /\ phase' = "draining"
-          /\ UNCHANGED <<queue,worker,frame,warm,sentAfter,stale>>
-Active == phase \in {"open","draining"}
-Dispatch == /\ queue > 0 /\ (Active \/ Mutation = phase)
-            /\ queue' = queue - 1
-            /\ sentAfter' = IF Active THEN "" ELSE phase
-            /\ UNCHANGED <<phase,worker,frame,warm,stale>>
-Repaint == /\ Active /\ frame = 1 /\ frame' = 2
-           /\ UNCHANGED <<phase,queue,worker,warm,sentAfter,stale>>
-Prewarm == /\ phase = "draining" /\ queue = 0 /\ warm = 0
-           /\ warm' = frame
-           /\ UNCHANGED <<phase,queue,worker,frame,sentAfter,stale>>
-Resume == /\ Active /\ warm # 0 /\ (warm = frame \/ Mutation = "stale")
-          /\ stale' = (warm # frame) /\ warm' = 0
-          /\ UNCHANGED <<phase,queue,worker,frame,sentAfter>>
-Stop(reason) == /\ Active /\ phase' = reason
-                /\ worker' = (Mutation = "leak")
-                /\ warm' = 0
-                \* Queue bytes can outlive the receiver, but must be inert.
-                /\ UNCHANGED <<queue,frame,sentAfter,stale>>
-Cancel == Stop("cancel")
-Modal == Stop("modal")
-EOF == Stop("eof")
-Done == /\ ~Active /\ UNCHANGED vars
-Next == Append \/ Finish \/ Dispatch \/ Repaint \/ Prewarm \/ Resume \/ Cancel \/ Modal \/ EOF \/ Done
-NoLateInput == sentAfter = ""
-FreshWarm == ~stale
-NoLeak == Active \/ ~worker
+VARIABLES phase, pixels, worker, notice, sent
+vars == <<phase, pixels, worker, notice, sent>>
+Init == /\ phase = "ready" /\ pixels = 0 /\ worker = TRUE
+        /\ notice = "" /\ sent = ""
+Active == phase \in {"ready","first","second"}
+\* Film::push coalesces identical samples. Viewer::notification supplies
+\* display-only data. A preview cannot initiate or extend a plan.
+Sample(p) == /\ Active /\ pixels' = p
+             /\ notice' = IF p = pixels /\ Mutation # "spam" THEN ""
+                          ELSE IF Mutation = "interrupt" THEN "interrupt"
+                          ELSE IF p = pixels THEN "duplicate" ELSE "frame"
+             /\ sent' = IF p # pixels /\ Mutation = "authority" THEN "preview" ELSE ""
+             /\ UNCHANGED <<phase,worker>>
+Begin == /\ phase = "ready" /\ phase' = "first"
+         /\ notice' = "" /\ UNCHANGED <<pixels,worker,sent>>
+\* Only the first mutation needs the original anchor. The second may
+\* observe the first one's effects. Both still require a safe surface.
+Dispatch == /\ phase = "second" \/ (phase = "first" /\ (pixels = 0 \/ Mutation = "stale"))
+               \/ (phase \in {"modal","cancel","eof"} /\ Mutation = phase)
+            /\ phase' = IF phase = "first" THEN "second" ELSE "done"
+            /\ sent' = phase /\ notice' = "" /\ UNCHANGED <<pixels,worker>>
+\* A changed window set, moved target or ended stream interrupts a ready
+\* view. A modal during execution refuses the suffix without ending the host.
+Interrupt == /\ phase = "ready" /\ phase' = "invalid"
+             /\ notice' = IF Mutation = "miss" THEN "" ELSE "interrupt"
+             /\ UNCHANGED <<pixels,worker,sent>>
+Stop(reason) == /\ Active /\ phase' = reason /\ notice' = "" /\ sent' = ""
+                /\ worker' = (reason = "modal" \/ Mutation = "leak")
+                /\ UNCHANGED pixels
+Next == (\E p \in 0..1 : Sample(p)) \/ Begin \/ Dispatch \/ Interrupt
+        \/ Stop("modal") \/ Stop("cancel") \/ Stop("eof") \/ (~Active /\ UNCHANGED vars)
+NoLateInput == sent \notin {"cancel","eof","modal"}
+FreshAnchor == sent = "first" => pixels = 0
+NoLeak == phase \in {"cancel","eof"} => ~worker
+DisplayOnly == sent # "preview"
+ChangedOnly == notice # "duplicate"
+StructuralOnly == (notice = "interrupt") <=> (phase = "invalid")
 ====

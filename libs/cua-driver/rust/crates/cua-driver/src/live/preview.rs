@@ -110,7 +110,7 @@ impl Viewer {
             }
             #[cfg(feature = "experimental-realtime")]
             {
-                self.push = wants_push;
+                self.push = method == "resources/subscribe" && wants_push;
             }
             self.demand.send_if_modified(|d| {
                 let before = d.subscribed;
@@ -176,6 +176,10 @@ mod tests {
             json!({"jsonrpc":"2.0","method":"notifications/cua/frame",
             "params":{"window":7,"sequence":4,"image":{"data":"abc"},"display_only":true}})
         );
+        let mut unsubscribe = req;
+        unsubscribe.method = "resources/unsubscribe".into();
+        viewer.request(&unsubscribe, json!(2));
+        assert!(!viewer.push);
     }
 
     #[cfg(not(feature = "experimental-realtime"))]

@@ -103,7 +103,17 @@ fn digest(frame: &Value) -> [u8; 32] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameCheck {
     Anchor,
+    #[cfg(feature = "experimental-realtime")]
+    WaitForAnchor,
     Surface,
+}
+
+impl FrameCheck {
+    /// The check compares the view's original pixels before the first input.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn is_anchor(self) -> bool {
+        self != Self::Surface
+    }
 }
 
 pub struct Camera {
@@ -265,13 +275,6 @@ impl Camera {
         })
     }
 
-    #[cfg(feature = "experimental-realtime")]
-    pub fn drifted(&self) -> bool {
-        let film = self.film.borrow();
-        film.sampled_at.is_some_and(|at| at >= *self.lease.borrow())
-            && (film.fault.is_some() || film.latest != self.anchor)
-    }
-
     pub fn ended(&self) -> bool {
         self.worker.is_finished()
             || self.film.borrow().ended
@@ -337,6 +340,27 @@ impl Camera {
             .await
             .context("verification frame timed out")?
             .context("verification stream closed")?;
+        // A blinking caret may be in its opposite phase. For push clients
+        // only, allow one transition back to the *exact* actor frame.
+        // Never rebase onto a preview, accept a third image, or retry input.
+        #[cfg(feature = "experimental-realtime")]
+        let fresh = if check == FrameCheck::WaitForAnchor
+            && !fresh.ended
+            && fresh.fault.is_none()
+            && fresh.latest != self.anchor
+        {
+            let other = fresh.latest;
+            drop(fresh);
+            let change = self
+                .film
+                .wait_for(|f| f.ended || f.fault.is_some() || f.latest != other);
+            tokio::time::timeout(Duration::from_secs(1), change)
+                .await
+                .context("pixels changed")?
+                .context("verification stream closed")?
+        } else {
+            fresh
+        };
         ensure!(!fresh.ended, "verification stream ended");
         if let Some(reason) = &fresh.fault {
             anyhow::bail!("{reason}");
@@ -626,6 +650,34 @@ mod tests {
         check.await.unwrap();
     }
 
+    #[cfg(feature = "experimental-realtime")]
+    #[tokio::test]
+    async fn push_waits_for_the_original_frame_and_fails_closed_on_drift_or_modal() {
+        for (next, expected) in [
+            (Some("original"), None),
+            (Some("banner"), Some("pixels changed")),
+            (None, Some("modal")),
+        ] {
+            let (sender, mut camera) = camera(&json!({"data":"original"}));
+            let samples = async {
+                tokio::task::yield_now().await;
+                sender.send_modify(|f| {
+                    f.push(Instant::now(), json!({"data":"blink"}));
+                });
+                tokio::task::yield_now().await;
+                sender.send_modify(|f| match next {
+                    Some(data) => {
+                        f.push(Instant::now(), json!({"data":data}));
+                    }
+                    None => f.fail(Instant::now(), "modal".into()),
+                });
+            };
+            let (result, ()) =
+                tokio::join!(biased; camera.verify_pixels(FrameCheck::WaitForAnchor), samples);
+            assert_eq!(result.err().map(|e| e.to_string()).as_deref(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn pixel_guard_requires_a_new_sample_even_when_cached_pixels_match() {
         let (sender, mut camera) = camera(&json!({"data":"same"}));
@@ -640,11 +692,10 @@ mod tests {
             sender.send_modify(|f| {
                 f.push(Instant::now(), json!({"data":"changed"}));
             });
-            match check {
-                FrameCheck::Anchor => {
-                    assert_eq!(sample.await.unwrap_err().to_string(), "pixels changed")
-                }
-                FrameCheck::Surface => sample.await.unwrap(),
+            if check == FrameCheck::Anchor {
+                assert_eq!(sample.await.unwrap_err().to_string(), "pixels changed");
+            } else {
+                sample.await.unwrap();
             }
         }
         sender.send_modify(|f| f.ended = true);

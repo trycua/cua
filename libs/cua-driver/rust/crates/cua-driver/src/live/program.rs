@@ -44,10 +44,6 @@ const PRIMARY: &str = if cfg!(target_os = "macos") {
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Turn {
-    // Only the experimental-realtime adapter can attach a bounded continuation.
-    #[cfg(feature = "experimental-realtime")]
-    #[serde(skip)]
-    pub continuation: Option<tokio::sync::mpsc::Receiver<Option<Action>>>,
     pub view: Option<u64>,
     pub window: Option<u64>,
     pub actions: Vec<Action>,

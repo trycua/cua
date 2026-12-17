@@ -160,4 +160,3 @@ def test_lume_exact_pin_rejects_cross_component_and_malformed_tags(
     result = run_lume_resolver(tmp_path, value)
     assert result.returncode != 0
     assert "exact x.y.z stable version or canonical nightly tag" in result.stderr
-

@@ -19,4 +19,3 @@ pub const LISTED_OFFLINE: &str = "the relay lists this computer as offline";
 pub fn says_listed_offline(error: &str) -> bool {
     error.contains(LISTED_OFFLINE)
 }
-

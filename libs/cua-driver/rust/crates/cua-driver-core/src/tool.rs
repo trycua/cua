@@ -6812,6 +6812,50 @@ resources:
         );
     }
 
+    #[tokio::test]
+    async fn legacy_page_mutations_require_trusted_unrestricted_launch_acceptance() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let registry = argument_registry("page", None, hits.clone());
+        let denied = registry
+            .invoke_with_context(
+                "page",
+                serde_json::json!({
+                    "action": "execute_javascript",
+                    "pid": 42,
+                    "window_id": 7,
+                    "javascript": "1 + 1",
+                    "session": "legacy"
+                }),
+                standard_context(),
+            )
+            .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            denied
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("unbounded_operation_requires_unrestricted")
+        );
+
+        let allowed = registry
+            .invoke_with_context(
+                "page",
+                serde_json::json!({
+                    "action": "execute_javascript",
+                    "pid": 42,
+                    "window_id": 7,
+                    "javascript": "1 + 1",
+                    "session": "legacy"
+                }),
+                unrestricted_context(),
+            )
+            .await;
+        assert_ne!(allowed.is_error, Some(true));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
     /// The platform lets input reach an OS security or consent prompt only
     /// when the dispatch boundary stamped the call. Only unrestricted mode
     /// stamps it, and a caller cannot forge the stamp.

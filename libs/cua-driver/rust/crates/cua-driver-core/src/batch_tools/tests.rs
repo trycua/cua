@@ -497,6 +497,29 @@ async fn the_batch_itself_needs_the_manifest_to_allow_it() {
     assert_eq!(harness.hits("click"), 0);
 }
 
+#[cfg(feature = "yaml")]
+#[tokio::test]
+async fn a_manifest_that_allows_run_actions_allows_run_steps() {
+    let harness = Harness::new();
+    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_actions, click]\n";
+    let result = harness
+        .registry
+        .invoke_with_context(
+            super::RUN_STEPS_TOOL,
+            json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}),
+            context(Some(manifest)),
+        )
+        .await;
+    // The batch itself is allowed: the refusal comes from its first step,
+    // whose pid the manifest does not declare.
+    let message = text(&result);
+    assert_eq!(
+        result.structured_content.unwrap()["failed_step"],
+        0,
+        "{message}"
+    );
+}
+
 #[tokio::test]
 async fn observe_true_reads_a_diff_and_since_null_reads_in_full() {
     let harness = Harness::new();

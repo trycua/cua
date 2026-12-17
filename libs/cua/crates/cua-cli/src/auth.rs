@@ -437,5 +437,4 @@ mod tests {
         );
         assert!(jwt_claims("not-a-jwt").is_none());
     }
-
 }

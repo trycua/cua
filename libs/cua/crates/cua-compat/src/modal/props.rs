@@ -4,9 +4,9 @@
 use crate::modal::dockerfile::{self, Exec, Instr};
 use crate::modal::exec::{self, Config, Exit, OutBuf, STDOUT};
 use crate::modal::fstools;
+use crate::modal::jwt;
 use crate::modal::sandbox::take_utf8;
 use crate::modal::volumes::rel_path;
-use crate::modal::jwt;
 use proptest::prelude::*;
 
 fn shellish() -> impl Strategy<Value = String> {

@@ -346,8 +346,8 @@ pub fn send_request(socket_path: &str, _request: &DaemonRequest) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::{
-        current_daemon_metadata, DaemonClientKind, DaemonRequest,
-        ToolObservationOrigin, DAEMON_OVERHEAD_ALLOWANCE, REPLY_DEADLINE,
+        current_daemon_metadata, DaemonClientKind, DaemonRequest, ToolObservationOrigin,
+        DAEMON_OVERHEAD_ALLOWANCE, REPLY_DEADLINE,
     };
     use std::time::Duration;
 

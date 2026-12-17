@@ -39,4 +39,3 @@ def test_addenda_are_passed_only_when_the_file_exists(tmp_path: Path):
     assert "--changelog-addenda" not in rqp.collect_args("libs/lume/VERSION", addenda=addenda, **kwargs)
     addenda.write_text("{}")
     assert "--changelog-addenda" in rqp.collect_args("libs/lume/VERSION", addenda=addenda, **kwargs)
-

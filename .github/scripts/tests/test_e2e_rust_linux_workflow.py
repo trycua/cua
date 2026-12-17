@@ -437,4 +437,3 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
         )
         == 4
     )
-

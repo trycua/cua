@@ -147,4 +147,3 @@ def test_reader_rejects_a_missing_sql_page_even_with_updated_hashes(tmp_path):
     index.activate(tmp_path, manifest)
     with pytest.raises(RuntimeError, match="No verified docs generation"):
         index.GenerationReader(tmp_path).get()
-

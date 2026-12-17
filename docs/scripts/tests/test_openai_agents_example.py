@@ -37,5 +37,3 @@ def test_controller_is_valid_python() -> None:
 def test_controller_keeps_application_key_outside_the_sandbox() -> None:
     source = SCRIPT.read_text()
     assert 'f"OPENAI_API_KEY={shlex.quote(' not in source
-
-

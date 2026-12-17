@@ -80,5 +80,3 @@ def test_registration_outcome_is_only_recorded_after_a_successful_call(
         f"{installer.name} sets $AutoStartRegistered after {previous!r}; it must be set "
         "only after Register-CuaDriverAutostart returns without throwing"
     )
-
-

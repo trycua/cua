@@ -81,4 +81,3 @@ def test_release_please_pull_requests_still_skip_the_macos_jobs():
     # and the rest are skipped with it.
     assert "release-please--branches--" in JOBS["ffi"]["if"]
     assert "release-please--branches--" in JOBS["core"]["if"]
-

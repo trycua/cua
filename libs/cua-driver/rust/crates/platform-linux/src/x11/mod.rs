@@ -1089,6 +1089,13 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_reused_pid_window_owner_fails_closed() {
+        assert!(window_owner_matches(Some(42), 42));
+        assert!(!window_owner_matches(Some(43), 42));
+        assert!(!window_owner_matches(None, 42));
+    }
+
+    #[test]
     fn untitled_windows_are_listed_only_when_the_window_manager_manages_them() {
         assert!(window_is_listable(WindowSource::ClientList, ""));
         assert!(window_is_listable(WindowSource::ClientList, "Save Changes"));

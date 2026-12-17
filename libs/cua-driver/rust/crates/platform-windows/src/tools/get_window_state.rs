@@ -611,10 +611,11 @@ impl Tool for GetWindowStateTool {
                         started.elapsed(),
                     );
                     let tree = crate::uia::UiaTreeResult {
+                        // A read can have neither an actionable screenshot nor a
+                        // foreground grant. Leave delivery advice to the caller.
                         tree_markdown: format!(
                             "(The UIA provider for hwnd 0x{hwnd:x}, class '{class}', did not \
-                             answer. Act by pixel off the screenshot, or send press_key with \
-                             delivery_mode:\"foreground\" for a dialog's default accelerator.)"
+                             answer. Refresh the window state for controls.)"
                         ),
                         nodes: Vec::new(),
                         elements_complete: false,

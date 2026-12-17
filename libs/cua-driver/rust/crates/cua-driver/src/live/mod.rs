@@ -343,6 +343,21 @@ impl Live {
         Ok((windows, front))
     }
 
+    async fn check_row(&self, view: &View, index: u32) -> Result<()> {
+        let result = call(
+            &self.driver,
+            "get_window_state",
+            json!({
+                "pid":view.pid, "window_id":view.window, "session":"live-lookup",
+                "include_screenshot":false, "tree_format":"elements",
+                "max_elements":cua_driver_core::window_state_view::DEFAULT_MAX_ELEMENTS
+            }),
+        )
+        .await?;
+        ensure!(!result.is_error, "could not verify control [{index}]");
+        view.check_row(index, &structured(&result)?)
+    }
+
     async fn dispatch(&self, window: u64, session: &str, step: &Value) -> Result<ToolResult> {
         let mut args = json!({
             "pid":self.driver.target.pid,
@@ -713,6 +728,12 @@ impl Live {
             let actions = &turn.actions;
             let action = &actions[i];
             let n = i + 1;
+            if let Some(index) = action.row().filter(|_| i > 0) {
+                if let Err(reason) = self.check_row(view, index).await {
+                    log.fail(format!("Stopped before action {n}: {reason}."));
+                    break;
+                }
+            }
             let check = frame_check(actions, i, streaming);
             if let Some(check) = check {
                 if let Err(reason) = camera.verify_pixels(check).await {
@@ -837,6 +858,7 @@ impl Live {
         };
         let view = View {
             pid: self.driver.target.pid,
+            rows: program::rows(&data),
             id: self.views,
             window: id,
             // Some SDKs preserve an earlier snapshot on a capture-only

@@ -182,22 +182,33 @@ impl Action {
         }
     }
 
+    fn control(&self) -> Option<&Control> {
+        match self {
+            Self::Click(control)
+            | Self::DoubleClick(control)
+            | Self::RightClick(control)
+            | Self::Set((control, _))
+            | Self::Type((control, _)) => Some(control),
+            _ => None,
+        }
+    }
+
+    pub fn row(&self) -> Option<u32> {
+        match self.control()? {
+            Control::Row(row) | Control::Indexed { row } => Some(*row),
+            _ => None,
+        }
+    }
+
     // Locator and expectation reads create fresh element snapshots. Keep
     // them out of the session that owns the view's numbered rows. Never
     // rebind a row to the same index in a newer, potentially reordered tree.
     pub fn session(&self) -> &'static str {
-        let control = match self {
-            Self::Expect(_) => return "live-lookup",
-            Self::Click(c)
-            | Self::DoubleClick(c)
-            | Self::RightClick(c)
-            | Self::Set((c, _))
-            | Self::Type((c, _)) => c,
-            _ => return "live-actor",
-        };
-        match control {
-            Control::Name(_) | Control::Named { .. } => "live-lookup",
-            Control::Row(_) | Control::Indexed { .. } | Control::Pixel(_) => "live-actor",
+        match (self, self.control()) {
+            (Self::Expect(_), _) | (_, Some(Control::Name(_) | Control::Named { .. })) => {
+                "live-lookup"
+            }
+            _ => "live-actor",
         }
     }
 
@@ -233,11 +244,24 @@ impl Action {
     }
 }
 
+#[derive(Deserialize, PartialEq)]
+pub struct Row {
+    element_index: u32,
+    role: String,
+    automation_id: Option<String>,
+    label: Option<String>,
+}
+
+pub fn rows(data: &Value) -> Vec<Row> {
+    Vec::deserialize(&data["elements"]).unwrap_or_default()
+}
+
 pub struct View {
     pub pid: u32,
     pub id: u64,
     pub window: u64,
     pub snapshot: Option<String>,
+    pub rows: Vec<Row>,
     pub pixels: Option<(u64, u64)>,
     pub bounds: Option<WindowBounds>,
 }
@@ -266,6 +290,18 @@ impl View {
                 ClickAnchor::bind(self.pid, self.window, bounds, width, point).map(Some)
             })
             .collect()
+    }
+
+    pub fn check_row(&self, index: u32, fresh: &Value) -> Result<()> {
+        let original = self.rows.iter().find(|row| row.element_index == index);
+        ensure!(
+            fresh["pid"] == self.pid
+                && fresh["window_id"] == self.window
+                && fresh["degraded"] != true
+                && original.is_some_and(|row| rows(fresh).contains(row)),
+            "control [{index}] changed or is no longer visible"
+        );
+        Ok(())
     }
 
     // The actor only supplies window image pixels. Use the capture's own
@@ -520,8 +556,38 @@ mod tests {
             id: 7,
             window: 9,
             snapshot: Some("s00000003".into()),
+            rows: Vec::new(),
             pixels: Some((100, 60)),
             bounds: None,
+        }
+    }
+
+    #[test]
+    fn a_cached_row_cannot_act_through_an_in_window_interruption() {
+        let mut current = view();
+        let mut fresh = json!({"pid":42,"window_id":9,"elements":[
+            {"element_index":17,"role":"button","label":"Submit","element_token":"old:17"}
+        ]});
+        current.rows = rows(&fresh);
+        fresh["elements"][0]["element_token"] = json!("new:17");
+        current.check_row(17, &fresh).unwrap();
+        for change in [
+            json!({"elements":[]}),
+            json!({"elements":[{"element_index":17,"role":"button","label":"Dismiss"}]}),
+            json!({"elements":[{"element_index":2,"role":"button","label":"Submit"}]}),
+            json!({"window_id":10}),
+            json!({"pid":43}),
+            json!({"degraded":true}),
+        ] {
+            let mut state = fresh.clone();
+            state
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert_eq!(
+                current.check_row(17, &state).unwrap_err().to_string(),
+                "control [17] changed or is no longer visible"
+            );
         }
     }
 

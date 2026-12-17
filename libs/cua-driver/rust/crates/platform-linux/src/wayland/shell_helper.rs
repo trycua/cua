@@ -621,6 +621,82 @@ pub fn trusted_window_for_id(pid: u32, window_id: u64) -> Option<WindowInfo> {
     .map(|window| window.info.clone())
 }
 
+/// Whether every helper capture entry point fails closed on the running
+/// session: an attested helper on GNOME Shell 50 or newer, where the
+/// extension refuses `Capture`, `CaptureWindow`, and `CaptureWindowPreview`
+/// before any offscreen render (Mutter #5278; cua #3985, #5416).
+///
+/// `false` when no helper is attested — the version read then answers
+/// `None` and the caller keeps its existing cascade — and on GNOME
+/// 45-49, where helper capture works and stays first. An attested helper
+/// whose Shell version cannot be read also answers `false`: the caller
+/// tries helper capture exactly as before, and the helper itself still
+/// refuses at capture time on 50+.
+pub fn capture_refused_session() -> bool {
+    running_shell_major_version().is_some_and(|version| version >= 50)
+}
+
+/// The attested `GetRects` record for `window_id` plus whether that
+/// record is the topmost window of the same snapshot.
+///
+/// `pid` filters the snapshot when the caller supplied one; `None`
+/// matches on the stable id alone. A duplicated id is never
+/// authoritative and answers `None`, like [`trusted_window_for_id`].
+///
+/// The topmost proof comes from the same snapshot as the geometry, so
+/// the two cannot disagree: under the shared stacking contract (a
+/// higher `z_index` is closer to the front) the target must carry the
+/// strictly highest stacking index of every listed window, and every
+/// listed window must report one. A minimized or off-screen target is
+/// never frontmost.
+pub fn attested_topmost_window(window_id: u64, pid: Option<u32>) -> Option<(WindowInfo, bool)> {
+    shell_sequence_id(window_id)?;
+    // The topmost proof must run against the FULL stacking snapshot. A
+    // pid-filtered list contains only the target application's own windows,
+    // so a covering window from another application would be invisible and
+    // the target would be vacuously "topmost" (the wiring bug H-090's live
+    // verification caught). Filter nothing here; the pid check in
+    // [`attested_topmost_proof`] still binds the target to its process.
+    let windows = trusted_shell_windows(None, operation_deadline(CALL_CAP))?;
+    attested_topmost_proof(&windows, window_id, pid)
+}
+
+/// The pure identity + topmost proof of [`attested_topmost_window`] over an
+/// already-read stacking snapshot, so the wiring is hermetically testable.
+/// `windows` must be the helper's unfiltered `GetRects` snapshot: the
+/// frontmost verdict is only meaningful against every listed window.
+fn attested_topmost_proof(
+    windows: &[ShellWindow],
+    window_id: u64,
+    pid: Option<u32>,
+) -> Option<(WindowInfo, bool)> {
+    let mut matched = windows.iter().filter(|window| window.info.xid == window_id);
+    let target = matched.next()?;
+    if matched.next().is_some() {
+        return None; // A duplicated id is not authoritative.
+    }
+    if pid.is_some_and(|pid| target.info.pid != Some(pid)) {
+        return None;
+    }
+    let frontmost = target.info.is_on_screen && is_topmost(&target.info, windows);
+    Some((target.info.clone(), frontmost))
+}
+
+/// Whether `target` is the topmost window of `windows` under the shared
+/// stacking contract: a higher `z_index` is closer to the front, so the
+/// target must carry a reported stacking index strictly higher than
+/// every other listed window, and every other window must report one.
+/// Array position is never stacking evidence.
+fn is_topmost(target: &WindowInfo, windows: &[ShellWindow]) -> bool {
+    let Some(z_index) = target.z_index else {
+        return false;
+    };
+    windows
+        .iter()
+        .filter(|window| window.info.xid != target.xid)
+        .all(|window| window.info.z_index.is_some_and(|other| z_index > other))
+}
+
 /// The one Shell window with this PID and stable sequence ID. A same-PID
 /// sibling never substitutes, and a duplicated ID is not authoritative.
 fn exact_shell_window(windows: &[ShellWindow], pid: u32, window_id: u64) -> Option<&ShellWindow> {
@@ -920,6 +996,97 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         image.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    fn stacking_window(xid: u64, z_index: Option<usize>) -> ShellWindow {
+        ShellWindow {
+            info: WindowInfo {
+                xid,
+                pid: Some(4242),
+                app_name: "test".to_owned(),
+                title: "Test window".to_owned(),
+                is_on_screen: true,
+                z_index,
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            focused: false,
+        }
+    }
+
+    #[test]
+    fn the_topmost_window_of_a_snapshot_is_the_highest_stacking_index() {
+        // The helper's stacking contract: a higher z_index is closer to
+        // the front, so the target must carry the strictly highest index.
+        let windows = vec![
+            stacking_window(1, Some(0)),
+            stacking_window(2, Some(2)),
+            stacking_window(3, Some(1)),
+        ];
+        assert!(is_topmost(&windows[1].info, &windows));
+        assert!(!is_topmost(&windows[0].info, &windows));
+        assert!(!is_topmost(&windows[2].info, &windows));
+    }
+
+    #[test]
+    fn a_missing_stacking_index_never_proves_a_window_frontmost() {
+        // The target itself reports no stacking index.
+        let windows = vec![stacking_window(1, Some(0)), stacking_window(2, None)];
+        assert!(!is_topmost(&windows[1].info, &windows));
+        // Another listed window reports no stacking index, so "strictly
+        // higher than every listed window" cannot be proven.
+        let windows = vec![stacking_window(1, None), stacking_window(2, Some(0))];
+        assert!(!is_topmost(&windows[1].info, &windows));
+    }
+
+    #[test]
+    fn a_tied_stacking_index_never_proves_a_window_frontmost() {
+        // Two windows share the top reported index: the snapshot cannot
+        // break the tie, so neither can be proven frontmost.
+        let windows = vec![stacking_window(1, Some(3)), stacking_window(2, Some(3))];
+        assert!(!is_topmost(&windows[0].info, &windows));
+        assert!(!is_topmost(&windows[1].info, &windows));
+    }
+
+    #[test]
+    fn a_covering_window_from_another_process_defeats_the_frontmost_proof() {
+        // The wiring bug H-090's live verification caught: a pid-filtered
+        // snapshot contains only the target application's own windows, so a
+        // covering window from another process was invisible and the target
+        // came back vacuously frontmost. The proof must see the FULL
+        // unfiltered stacking snapshot.
+        let mut coverer = stacking_window(10, Some(4));
+        coverer.info.pid = Some(9999); // another application, stacked above
+        let covered = stacking_window(40, Some(3));
+        let windows = vec![covered.clone(), coverer.clone()];
+        let (_, frontmost) = attested_topmost_proof(&windows, 40, Some(4242)).unwrap();
+        assert!(
+            !frontmost,
+            "a window with a higher-stacking sibling from another process is not frontmost"
+        );
+
+        // Same snapshot shape with the target raised above the coverer:
+        // the identical proof now passes, so the verdict tracks stacking.
+        let mut raised = covered;
+        raised.info.z_index = Some(5);
+        let windows = vec![raised, coverer];
+        let (_, frontmost) = attested_topmost_proof(&windows, 40, Some(4242)).unwrap();
+        assert!(frontmost);
+    }
+
+    #[test]
+    fn the_frontmost_proof_binds_the_target_to_its_requested_process() {
+        // A window id that exists but belongs to another process is not an
+        // authoritative match, even when it is the topmost window.
+        let windows = vec![stacking_window(40, Some(5))]; // pid 4242
+        assert!(attested_topmost_proof(&windows, 40, Some(9999)).is_none());
+        let (info, frontmost) = attested_topmost_proof(&windows, 40, Some(4242)).unwrap();
+        assert_eq!(info.xid, 40);
+        assert!(frontmost);
+        // An unknown id is not authoritative either.
+        assert!(attested_topmost_proof(&windows, 41, None).is_none());
     }
 
     #[test]

@@ -102,21 +102,24 @@ Everything else keeps working on GNOME 50: `GetRects` geometry, `Activate`,
 `Move`, and the full agent-cursor overlay (semantic states, path, float, halo,
 and chips). GNOME 45–49 are unchanged, including capture.
 
-One driver-side consequence: with this helper enabled on GNOME 50, `cua-driver`
-tries the GNOME helper capture route before the portal route, and because the
-helper refuses capture on GNOME 50 the driver reports the display capture as
-refused instead of falling back to the portal. That is intentional: GNOME 50's
-offscreen and portal/stage-content capture paths have documented
-compositor-crash risks — Mutter
+One driver-side consequence: with this helper enabled on GNOME 50,
+`cua-driver` never calls the helper's capture methods there. Display capture
+goes through xdg-desktop-portal Screenshot (one consent prompt per session),
+and window capture crops that display screenshot to the helper's attested
+`GetRects` geometry. Only a visible, non-minimized, topmost window whose
+frame lies fully inside the captured desktop can be captured; a covered,
+minimized, or off-screen target fails closed with
+`surface_identity_unproven`. Recovery is to activate the window with
+`bring_to_front`, verify the fresh `GetRects` geometry, and retry — the
+driver never raises a window on its own. This keeps the helper's capture
+refusal intact: Mutter's offscreen and stage-content capture paths have
+documented compositor-crash risks — Mutter
 [#5278](https://gitlab.gnome.org/GNOME/mutter/-/issues/5278): NULL shaped
 texture in offscreen capture, and cua
 [#3985](https://github.com/trycua/cua/issues/3985)/[#5416](https://github.com/trycua/cua/issues/5416):
-stage-capture crashes around Xwayland windows and the cursor sprite — so
-falling through could crash the shell. The driver currently surfaces a generic
-`GNOME compositor helper capture failed` rather than the helper's specific
-`CaptureFailed` reason; propagating that message is a separate driver change
-and is out of scope for this port. Geometry, activation, move, and cursor are
-unaffected.
+stage-capture crashes around Xwayland windows and the cursor sprite. Geometry,
+activation, move, and cursor are unaffected. GNOME 45-49 keeps helper-first
+capture unchanged.
 
 Helpers v13 and earlier refuse to enable on GNOME 50, so only v14 loads there.
 If the helper is missing or out of date on GNOME 50, re-run the installer and

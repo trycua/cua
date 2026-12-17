@@ -1326,9 +1326,17 @@ impl WindowRoute {
                 })
                 .into(),
             WindowRoute::GnomeHelper => {
-                match gnome_window_capture(xid, shell_helper::screenshot_window(xid, pid)) {
-                    Some(result) => result.into(),
-                    None => Outcome::NotApplicable,
+                if shell_helper::capture_refused_session() {
+                    // GNOME Shell 50+: the helper's `CaptureWindow` fails
+                    // closed (Mutter #5278; cua #3985, #5416), so crop a
+                    // portal display screenshot to the helper's attested
+                    // geometry instead of calling it.
+                    gnome50_window_capture(xid, pid).into()
+                } else {
+                    match gnome_window_capture(xid, shell_helper::screenshot_window(xid, pid)) {
+                        Some(result) => result.into(),
+                        None => Outcome::NotApplicable,
+                    }
                 }
             }
             WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid)),
@@ -1341,11 +1349,13 @@ impl WindowRoute {
     }
 }
 
-/// A verified GNOME helper is the only GNOME window route: its `CaptureWindow`
-/// (API 9) snapshots the window's own actor, so a covering window never shows.
-/// An older helper and a refused capture both refuse; a stage crop would show
-/// whatever covers the window. `None` means no verified helper, so the caller
-/// takes another route.
+/// A verified GNOME helper is the only GNOME window route on GNOME 45-49:
+/// its `CaptureWindow` (API 9) snapshots the window's own actor, so a
+/// covering window never shows. An older helper and a refused capture both
+/// refuse; a stage crop would show whatever covers the window. `None` means
+/// no verified helper, so the caller takes another route. On GNOME Shell 50+
+/// the helper refuses `CaptureWindow` outright and [`WindowRoute::run`]
+/// diverts to [`gnome50_window_capture`] before this is reached.
 fn gnome_window_capture(
     xid: u64,
     capture: shell_helper::WindowCapture,
@@ -1363,6 +1373,206 @@ fn gnome_window_capture(
         ))),
         shell_helper::WindowCapture::NoHelper => None,
     }
+}
+
+/// GNOME Shell 50 window capture: a portal display screenshot cropped to
+/// the helper's attested window geometry.
+///
+/// `xdg-desktop-portal` Screenshot exposes only the whole desktop, and
+/// the helper's own `CaptureWindow` fails closed on GNOME Shell 50
+/// (Mutter #5278; cua #3985, #5416), so neither can produce the window's
+/// pixels alone. The ext-toplevel and ScreenCast window paths stay out of
+/// this route: Mutter #5278 is a RecordWindow crash class.
+///
+/// The crop is allowed only when the helper snapshot proves the target is
+/// mapped, visible, not minimized, and the topmost window of the same
+/// snapshot — so no listed window can cover it — and
+/// [`gnome50_portal_crop`] proves one uniform scale between the portal
+/// PNG and the logical desktop the geometry lives in. Every unproven
+/// case, including a covered or minimized target, fails closed with
+/// `surface_identity_unproven` and never returns another window's pixels;
+/// recovery is the caller activating the window (`bring_to_front`) and
+/// retrying, never an automatic raise here.
+fn gnome50_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
+    gnome50_window_capture_with(
+        xid,
+        shell_helper::attested_topmost_window(xid, pid),
+        logical_desktop_layout(),
+        portal_screenshot::screenshot_via_portal,
+    )
+}
+
+/// [`gnome50_window_capture`] with every session fact injected, so the
+/// proof gates and the crop are testable without a live Shell, helper, or
+/// portal. `layout` is passed as an already-evaluated result so the
+/// geometry proofs run before the portal is consumed; `portal` is a
+/// closure so a test can prove it never runs for an unproven target.
+fn gnome50_window_capture_with(
+    xid: u64,
+    window: Option<(WindowInfo, bool)>,
+    layout: anyhow::Result<Option<logical_layout::DesktopLayout>>,
+    portal: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>,
+) -> anyhow::Result<Vec<u8>> {
+    let (window, frontmost) = window.ok_or_else(|| {
+        surface_identity_unproven(
+            xid,
+            "the attested helper does not report exactly one window for this id",
+        )
+    })?;
+    if !frontmost {
+        return Err(surface_identity_unproven(
+            xid,
+            "the window is not the topmost window of the attested helper's stacking \
+             order, so another window can cover it; activate it with bring_to_front \
+             and retry",
+        ));
+    }
+    let layout = layout
+        .map_err(|error| {
+            surface_identity_unproven(
+                xid,
+                format!("the GNOME desktop layout could not be read: {error:#}"),
+            )
+        })?
+        .ok_or_else(|| {
+            surface_identity_unproven(
+                xid,
+                "the GNOME desktop layout is unavailable, so the portal screenshot's \
+                 pixel scale cannot be proven",
+            )
+        })?;
+    if layout.compositor != logical_layout::Compositor::Mutter {
+        return Err(surface_identity_unproven(
+            xid,
+            "the desktop layout is not reported by GNOME Mutter",
+        ));
+    }
+    let png = portal()?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "xdg-desktop-portal Screenshot is unavailable, and GNOME Shell 50 \
+             window capture crops a portal display screenshot"
+        )
+    })?;
+    let (png_width, png_height) = cua_driver_core::image_utils::png_dimensions(&png)?;
+    let crop = gnome50_portal_crop(xid, &window, &layout, png_width, png_height)?;
+    // The crop is clamped to the PNG by the bounds proof in
+    // [`gnome50_portal_crop`], so the conversions cannot overflow; an
+    // impossible value saturates into a refused crop instead.
+    let rect_x = i32::try_from(crop.x).unwrap_or(i32::MAX);
+    let rect_y = i32::try_from(crop.y).unwrap_or(i32::MAX);
+    crop_png_to_rect(
+        &png,
+        rect_x,
+        rect_y,
+        crop.width,
+        crop.height,
+        &format!("Wayland window {xid}"),
+    )
+}
+
+/// Tolerance for proving one uniform scale between the portal PNG and
+/// the logical desktop layout. The layout rounds logical sizes and
+/// output scales (two decimals), so a derived factor carries a small
+/// rounding error; real Mutter scale settings differ by at least 0.25.
+const PORTAL_CROP_SCALE_TOLERANCE: f64 = 0.01;
+
+/// The crop rectangle a GNOME 50 portal screenshot yields for one
+/// window, in portal PNG pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PortalCrop {
+    x: i64,
+    y: i64,
+    width: u32,
+    height: u32,
+}
+
+/// Prove that a portal display PNG's pixels line up with the logical
+/// desktop layout, and return the window's crop rectangle in PNG pixels.
+///
+/// The portal Screenshot interface exposes only the whole desktop, so a
+/// GNOME 50 window capture crops the display image to the helper's
+/// attested `GetRects` geometry. The geometry lives in logical layout
+/// coordinates while the PNG is in captured pixels; the crop is allowed
+/// only when the two frames are proven to differ by one uniform scale:
+///
+/// 1. the window is on-screen and its frame lies fully inside the
+///    desktop's logical bounding box — a window reaching past the
+///    captured desktop cannot be cropped from its pixels;
+/// 2. the PNG's dimensions equal the bounding box scaled by the same
+///    factor on both axes — a per-output scale difference cannot
+///    produce one factor;
+/// 3. that factor equals the layout's proven output scale, so an
+///    accidental uniformity across a mixed-scale layout still fails
+///    closed.
+///
+/// Every unproven case is a `surface_identity_unproven` refusal: the
+/// caller must not receive pixels that could belong to another window.
+fn gnome50_portal_crop(
+    xid: u64,
+    window: &WindowInfo,
+    layout: &logical_layout::DesktopLayout,
+    png_width: u32,
+    png_height: u32,
+) -> anyhow::Result<PortalCrop> {
+    let unproven = |reason: String| surface_identity_unproven(xid, reason);
+    if !window.is_on_screen {
+        return Err(unproven(
+            "the attested helper reports the window as minimized, off-screen, \
+             or without geometry"
+                .to_owned(),
+        ));
+    }
+    let frame = &layout.frame;
+    if frame.width <= 0 || frame.height <= 0 {
+        return Err(unproven(
+            "the desktop layout reports empty output geometry".to_owned(),
+        ));
+    }
+    let left = i64::from(frame.x);
+    let top = i64::from(frame.y);
+    let window_left = i64::from(window.x);
+    let window_top = i64::from(window.y);
+    let window_right = window_left + i64::from(window.width);
+    let window_bottom = window_top + i64::from(window.height);
+    if window_left < left
+        || window_top < top
+        || window_right > left + i64::from(frame.width)
+        || window_bottom > top + i64::from(frame.height)
+    {
+        return Err(unproven(
+            "the window frame is not fully inside the captured desktop".to_owned(),
+        ));
+    }
+    let scale = frame.scale;
+    if !scale.is_finite() || scale < 1.0 {
+        return Err(unproven(format!(
+            "the desktop layout reports no usable output scale ({scale})"
+        )));
+    }
+    let scale_x = f64::from(png_width) / f64::from(frame.width);
+    let scale_y = f64::from(png_height) / f64::from(frame.height);
+    let near = |a: f64, b: f64| (a - b).abs() <= PORTAL_CROP_SCALE_TOLERANCE;
+    if !near(scale_x, scale_y) || !near(scale_x, scale) || !near(scale_y, scale) {
+        return Err(unproven(format!(
+            "the portal screenshot's pixel scale ({scale_x:.4}x{scale_y:.4}) does not \
+             match the proven desktop scale ({scale:.4})"
+        )));
+    }
+    let crop_x = ((window_left - left) as f64 * scale_x).round() as i64;
+    let crop_y = ((window_top - top) as f64 * scale_y).round() as i64;
+    let crop_width = (f64::from(window.width) * scale_x).round() as u32;
+    let crop_height = (f64::from(window.height) * scale_y).round() as u32;
+    if crop_width == 0 || crop_height == 0 {
+        return Err(unproven(
+            "the window frame scales to empty capture geometry".to_owned(),
+        ));
+    }
+    Ok(PortalCrop {
+        x: crop_x,
+        y: crop_y,
+        width: crop_width,
+        height: crop_height,
+    })
 }
 
 fn gnome_helper_too_old_reason(api: Option<u32>) -> String {
@@ -1527,17 +1737,21 @@ impl DisplayRoute {
                 None => Outcome::NotApplicable,
             },
             // The opt-in GNOME compositor helper avoids probing wlroots-only
-            // protocols and captures the Shell stage without consent. If the
-            // helper is present but capture fails, do not fall through to
-            // GNOME's portal implementation: on GNOME 50 a malformed 0x0 cursor
-            // sprite can crash Shell in GNOME's unsafe stage-content capture path.
-            DisplayRoute::GnomeHelper => match checked_shell_helper_capture(
+            // protocols and captures the Shell stage without consent, so it
+            // stays first on GNOME 45-49. On GNOME Shell 50+ the attested
+            // helper refuses every capture entry point (Mutter #5278; cua
+            // #3985, #5416), so the route steps aside without calling helper
+            // `Capture` and the cascade continues to the portal tier, which
+            // owns display capture on those sessions. A helper capture that
+            // fails anywhere else stays terminal: on GNOME 50 a malformed 0x0
+            // cursor sprite can crash Shell in GNOME's unsafe stage-content
+            // capture path, and a silent fall-through could hide a helper
+            // whose capture path was never validated.
+            DisplayRoute::GnomeHelper => gnome_helper_display_route(
                 shell_helper::available(),
+                shell_helper::capture_refused_session(),
                 shell_helper::screenshot_display,
-            ) {
-                Some(result) => result.into(),
-                None => Outcome::NotApplicable,
-            },
+            ),
             // Every output from KWin, with no portal request to wait on.
             DisplayRoute::KWinWorkspace => match kwin_workspace_capture(
                 kwin_capture::may_be_session(),
@@ -1628,6 +1842,31 @@ fn orient_png_for_niri_transform(png: Vec<u8>, transform: u32) -> anyhow::Result
     let mut out = Vec::new();
     flip(&img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
     Ok(out)
+}
+
+/// The `GnomeHelper` display route's decision, with every session fact
+/// injected so the fall-through policy is testable without a live Shell:
+///
+/// - no attested helper: `NotApplicable`, the cascade continues;
+/// - attested helper on a capture-refused session (GNOME Shell 50+):
+///   `NotApplicable` without calling the helper's `Capture` — the
+///   extension refuses every capture entry point there, and the portal
+///   tier below owns display capture on those sessions;
+/// - otherwise (GNOME 45-49, an unreadable Shell version, or a helper
+///   whose version could not be read): try the helper's stage capture; a
+///   failure stays terminal exactly as before.
+fn gnome_helper_display_route(
+    available: bool,
+    capture_refused: bool,
+    capture: impl FnOnce() -> Option<Vec<u8>>,
+) -> Outcome<Vec<u8>> {
+    if available && capture_refused {
+        return Outcome::NotApplicable;
+    }
+    match checked_shell_helper_capture(available, capture) {
+        Some(result) => result.into(),
+        None => Outcome::NotApplicable,
+    }
 }
 
 fn checked_shell_helper_capture(
@@ -5975,6 +6214,292 @@ mod tests {
         });
         assert!(result.is_none());
         assert!(!called.get());
+    }
+
+    #[test]
+    fn gnome50_display_route_never_calls_helper_capture() {
+        // GNOME Shell 50+ with the attested helper: the extension refuses
+        // every capture entry point, so the route must step aside before
+        // touching helper `Capture` and let the cascade reach the portal.
+        let outcome = gnome_helper_display_route(true, true, || {
+            panic!("helper Capture must not run on a capture-refused session")
+        });
+        assert!(matches!(outcome, Outcome::NotApplicable));
+    }
+
+    #[test]
+    fn gnome49_display_route_still_captures_through_the_helper() {
+        let outcome = gnome_helper_display_route(true, false, || Some(vec![1, 2, 3]));
+        match outcome {
+            Outcome::Done(bytes) => assert_eq!(bytes, vec![1, 2, 3]),
+            _ => panic!("GNOME 49 must keep helper capture first"),
+        }
+    }
+
+    #[test]
+    fn helper_capture_failure_stays_terminal_when_helper_capture_is_not_refused() {
+        // An attested helper on a session whose capture the helper does not
+        // refuse keeps today's behavior: a failed stage capture is terminal.
+        let outcome = gnome_helper_display_route(true, false, || None);
+        match outcome {
+            Outcome::Refused(error) => assert!(
+                error
+                    .to_string()
+                    .contains("GNOME compositor helper capture failed"),
+                "{error:#}"
+            ),
+            _ => panic!("a failed helper capture must stay terminal"),
+        }
+    }
+
+    #[test]
+    fn missing_helper_display_route_does_not_attempt_helper_capture() {
+        let outcome = gnome_helper_display_route(false, false, || {
+            panic!("helper Capture must not run without an attested helper")
+        });
+        assert!(matches!(outcome, Outcome::NotApplicable));
+    }
+
+    fn portal_test_layout(scale: f64, width: u32, height: u32) -> logical_layout::DesktopLayout {
+        logical_layout::DesktopLayout {
+            compositor: logical_layout::Compositor::Mutter,
+            frame: hyprland::DesktopFrame {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                scale,
+                outputs: vec![hyprland::FrameOutput {
+                    name: "test-output".to_owned(),
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }],
+            },
+            distorted: None,
+        }
+    }
+
+    fn portal_test_window(xid: u64, x: i32, y: i32, width: u32, height: u32) -> WindowInfo {
+        WindowInfo {
+            xid,
+            pid: Some(4242),
+            app_name: "test".to_owned(),
+            title: "Test window".to_owned(),
+            is_on_screen: true,
+            z_index: Some(0),
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn solid_png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::DynamicImage::new_rgba8(width, height);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("test PNG encodes");
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn gnome50_portal_crop_scales_the_window_rect_at_scale_one() {
+        let layout = portal_test_layout(1.0, 1920, 1080);
+        let window = portal_test_window(7, 100, 50, 640, 480);
+        let crop = gnome50_portal_crop(7, &window, &layout, 1920, 1080).unwrap();
+        assert_eq!(
+            crop,
+            PortalCrop {
+                x: 100,
+                y: 50,
+                width: 640,
+                height: 480
+            }
+        );
+    }
+
+    #[test]
+    fn gnome50_portal_crop_scales_the_window_rect_at_a_non_unit_scale() {
+        // A 2x output: the logical desktop is 960x540 and the portal PNG is
+        // 1920x1080, so every logical pixel is two PNG pixels.
+        let layout = portal_test_layout(2.0, 960, 540);
+        let window = portal_test_window(7, 100, 50, 300, 200);
+        let crop = gnome50_portal_crop(7, &window, &layout, 1920, 1080).unwrap();
+        assert_eq!(
+            crop,
+            PortalCrop {
+                x: 200,
+                y: 100,
+                width: 600,
+                height: 400
+            }
+        );
+    }
+
+    #[test]
+    fn gnome50_portal_crop_rebases_onto_a_nonzero_layout_origin() {
+        // Two side-by-side outputs: the bounding box starts at x -1920, and
+        // the crop must rebase the window's logical origin onto the PNG's.
+        let layout = logical_layout::DesktopLayout {
+            compositor: logical_layout::Compositor::Mutter,
+            frame: hyprland::DesktopFrame {
+                x: -1920,
+                y: 0,
+                width: 3840,
+                height: 1080,
+                scale: 1.0,
+                outputs: vec![
+                    hyprland::FrameOutput {
+                        name: "left".to_owned(),
+                        x: -1920,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    hyprland::FrameOutput {
+                        name: "right".to_owned(),
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                ],
+            },
+            distorted: None,
+        };
+        let window = portal_test_window(7, -1820, 100, 640, 480);
+        let crop = gnome50_portal_crop(7, &window, &layout, 3840, 1080).unwrap();
+        assert_eq!(
+            crop,
+            PortalCrop {
+                x: 100,
+                y: 100,
+                width: 640,
+                height: 480
+            }
+        );
+    }
+
+    #[test]
+    fn gnome50_portal_crop_refuses_a_window_outside_the_captured_desktop() {
+        let layout = portal_test_layout(1.0, 1920, 1080);
+        // The frame reaches past the desktop's right edge and bottom.
+        let window = portal_test_window(7, 1500, 900, 640, 480);
+        let error = gnome50_portal_crop(7, &window, &layout, 1920, 1080).unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
+    }
+
+    #[test]
+    fn gnome50_portal_crop_refuses_a_minimized_or_offscreen_window() {
+        let layout = portal_test_layout(1.0, 1920, 1080);
+        let mut window = portal_test_window(7, 100, 50, 640, 480);
+        window.is_on_screen = false;
+        let error = gnome50_portal_crop(7, &window, &layout, 1920, 1080).unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
+    }
+
+    #[test]
+    fn gnome50_portal_crop_refuses_a_scale_it_cannot_prove() {
+        let layout = portal_test_layout(1.0, 1920, 1080);
+        let window = portal_test_window(7, 100, 50, 640, 480);
+        // The axes disagree: no single factor maps the layout onto the PNG.
+        let error = gnome50_portal_crop(7, &window, &layout, 2000, 1080).unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
+        // A uniform 2x factor that is not the proven 1.0 scale also refuses:
+        // cropping would land the window in the wrong place.
+        let error = gnome50_portal_crop(7, &window, &layout, 3840, 2160).unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
+    }
+
+    #[test]
+    fn gnome50_window_capture_fails_closed_before_the_portal_when_geometry_is_unproven() {
+        let portal_calls = std::cell::Cell::new(0);
+        let error = gnome50_window_capture_with(
+            7,
+            None,
+            Ok(Some(portal_test_layout(1.0, 1920, 1080))),
+            || {
+                portal_calls.set(portal_calls.get() + 1);
+                Ok(Some(solid_png(1920, 1080)))
+            },
+        )
+        .unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
+        assert_eq!(
+            portal_calls.get(),
+            0,
+            "the portal must not run for unproven geometry"
+        );
+    }
+
+    #[test]
+    fn gnome50_window_capture_fails_closed_when_another_window_covers_the_target() {
+        let portal_calls = std::cell::Cell::new(0);
+        let error = gnome50_window_capture_with(
+            7,
+            // Not topmost: another window can cover the target.
+            Some((portal_test_window(7, 100, 50, 640, 480), false)),
+            Ok(Some(portal_test_layout(1.0, 1920, 1080))),
+            || {
+                portal_calls.set(portal_calls.get() + 1);
+                Ok(Some(solid_png(64, 64)))
+            },
+        )
+        .unwrap_err();
+        assert!(is_surface_identity_unproven(&error), "{error:#}");
+        assert!(error.to_string().contains("bring_to_front"), "{error:#}");
+        assert_eq!(
+            portal_calls.get(),
+            0,
+            "a covered target must not consume the portal"
+        );
+    }
+
+    #[test]
+    fn gnome50_window_capture_crops_the_portal_screenshot_to_the_attested_window() {
+        let layout = portal_test_layout(1.0, 8, 6);
+        let window = portal_test_window(7, 2, 1, 3, 4);
+        let png = gnome50_window_capture_with(7, Some((window, true)), Ok(Some(layout)), || {
+            Ok(Some(solid_png(8, 6)))
+        })
+        .unwrap();
+        assert_eq!(
+            cua_driver_core::image_utils::png_dimensions(&png).unwrap(),
+            (3, 4)
+        );
+    }
+
+    #[test]
+    fn gnome50_window_capture_reports_an_unavailable_portal_honestly() {
+        let error = gnome50_window_capture_with(
+            7,
+            Some((portal_test_window(7, 2, 1, 3, 4), true)),
+            Ok(Some(portal_test_layout(1.0, 8, 6))),
+            || Ok(None),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("xdg-desktop-portal Screenshot is unavailable"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn gnome50_window_capture_propagates_a_portal_refusal() {
+        // A portal denial stays terminal with the portal's own message.
+        let error = gnome50_window_capture_with(
+            7,
+            Some((portal_test_window(7, 2, 1, 3, 4), true)),
+            Ok(Some(portal_test_layout(1.0, 8, 6))),
+            || Err(anyhow::anyhow!("xdg-desktop-portal Screenshot denied")),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("denied"), "{error:#}");
     }
 
     /// Run the display routes' portal-then-X11 tail with a portal request

@@ -313,24 +313,26 @@ impl WaylandCaptureProbe for LiveWaylandCaptureProbe {
 }
 
 /// The Wayland capture verdict, in `routes::display_routes` order: the
-/// attested GNOME helper's terminal verdict first — a GNOME 50+ refusal
-/// must never be masked by a KWin pass — then the KWin switch, then the
-/// native tiers, and finally the X11 root fallback.
+/// attested GNOME helper's session verdict first — a GNOME 50+ portal or
+/// refusal verdict must never be masked by a KWin pass — then the KWin
+/// switch, then the native tiers, and finally the X11 root fallback.
 fn wayland_capture_verdict(probe: &dyn WaylandCaptureProbe) -> CheckEntry {
     // The GNOME helper route sits ahead of every native tier in
-    // `routes::display_routes` and is terminal when the attested WinRects
-    // helper is loaded. On GNOME Shell 50 the helper's capture entry
-    // points fail closed and the driver does not fall through to the
-    // portal, so no later tier's verdict describes what capture does
-    // there; report the refusal instead (see
-    // `gnome50_fail_closed_capture_entry`).
+    // `routes::display_routes`. On GNOME Shell 50 the attested helper's
+    // capture entry points fail closed, the driver steps aside without
+    // calling helper `Capture`, and the portal tier owns display capture;
+    // no later tier's verdict describes what capture does there, so the
+    // session verdict is reported first (see `gnome50_capture_entry`).
     let helper_attested = probe.gnome_helper_attested();
     let shell_version = if helper_attested {
         probe.running_shell_major_version()
     } else {
         None
     };
-    if let Some(entry) = gnome50_fail_closed_capture_entry(helper_attested, shell_version) {
+    // Read the portal fact once: the GNOME 50 verdict above and the
+    // portal tier near the end of the cascade must agree on it.
+    let portal_reachable = probe.portal_screenshot();
+    if let Some(entry) = gnome50_capture_entry(helper_attested, shell_version, portal_reachable) {
         return entry;
     }
     // Tier order follows `routes::display_routes`: the KWin adapter,
@@ -362,7 +364,7 @@ fn wayland_capture_verdict(probe: &dyn WaylandCaptureProbe) -> CheckEntry {
     // No wlr screencopy AND no ext-image-copy-capture. Probe the
     // portal as the last native tier. The probe is read-only — it
     // checks for a name owner on the bus, does NOT take a screenshot.
-    if probe.portal_screenshot() {
+    if portal_reachable {
         return CheckEntry::pass(
             NAME_SCREEN_CAPTURE_CAPABILITY,
             "Wayland session: no native screencopy globals, but \
@@ -388,22 +390,22 @@ fn wayland_capture_verdict(probe: &dyn WaylandCaptureProbe) -> CheckEntry {
 /// The capture verdict for GNOME Shell 50 with the attested WinRects
 /// helper, or `None` when the caller's tier cascade should decide.
 ///
-/// The `GnomeHelper` display route is terminal when the attested helper is
-/// loaded (`DisplayRoute::GnomeHelper` in `routes::display_routes`): on
-/// GNOME Shell 50 the helper refuses `Capture`, `CaptureWindow`, and
-/// `CaptureWindowPreview` before any offscreen render, and the driver does
-/// not fall through to the portal (Mutter #5278; cua #3985, #5416).
-/// Reporting the portal — or any later tier — as the capture path there
-/// would contradict the documented refusal in `Skills/cua-driver/LINUX.md`.
+/// The `GnomeHelper` display route steps aside on GNOME Shell 50+ when the
+/// attested helper refuses every capture entry point (Mutter #5278; cua
+/// #3985, #5416): the driver does not call helper `Capture` there, and the
+/// portal tier owns display capture on those sessions. The verdict must
+/// match the routing — reporting helper capture as the path, or refusing
+/// capture outright, would contradict what the driver actually does.
 ///
 /// `None` keeps the caller's cascade: no attested helper (the route falls
 /// through to the native tiers), GNOME 45-49 (helper capture works and the
 /// cascade describes what the portal can reach), or an unreadable Shell
 /// version. GNOME Shell 51+ refuses to load the helper at all, so an
 /// attested helper at 51 or above cannot exist.
-fn gnome50_fail_closed_capture_entry(
+fn gnome50_capture_entry(
     helper_attested: bool,
     shell_major_version: Option<u32>,
+    portal_reachable: bool,
 ) -> Option<CheckEntry> {
     let version = shell_major_version?;
     if !helper_attested || version < 50 {
@@ -412,20 +414,35 @@ fn gnome50_fail_closed_capture_entry(
     // The gate stays at `>= 50` — the helper refuses every 50-and-newer
     // Shell — but the message interpolates the observed major so it names
     // the Shell actually running if attestation rules ever admit a 51+.
+    if portal_reachable {
+        return Some(CheckEntry::pass(
+            NAME_SCREEN_CAPTURE_CAPABILITY,
+            format!(
+                "Wayland session: GNOME Shell {version} with the attested WinRects \
+                 Shell helper is active. The helper's capture entry points fail \
+                 closed before any offscreen render (Mutter #5278; cua #3985, \
+                 #5416), so display and visible topmost window capture go \
+                 through xdg-desktop-portal Screenshot (one consent prompt per \
+                 session); window geometry, activation, Move, and the cursor \
+                 overlay keep working."
+            ),
+        ));
+    }
     Some(CheckEntry::fail(
         NAME_SCREEN_CAPTURE_CAPABILITY,
         format!(
             "Wayland session: GNOME Shell {version} with the attested WinRects \
-             Shell helper is active. The driver does not fall through to the \
-             portal route on GNOME Shell {version}: the helper's capture entry \
-             points fail closed before any offscreen render (Mutter #5278; cua \
-             #3985, #5416), so display and window capture are refused."
+             Shell helper is active. The helper's capture entry points fail \
+             closed before any offscreen render (Mutter #5278; cua #3985, \
+             #5416), and xdg-desktop-portal Screenshot is not reachable on \
+             the session bus, so display and window capture will fail."
         ),
         format!(
-            "Do not try to force a GNOME {version} capture; wait for a helper \
-             version that documents a validated safe capture path. There is no \
-             bypass and no environment switch. Window geometry, activation, \
-             Move, and the cursor overlay keep working on GNOME {version}."
+            "Install or enable xdg-desktop-portal-gnome (or another portal \
+             implementation exposing Screenshot) on the session bus. There is \
+             no helper capture bypass and no environment switch. Window \
+             geometry, activation, Move, and the cursor overlay keep working \
+             on GNOME {version}."
         ),
     ))
 }
@@ -1075,30 +1092,42 @@ mod tests {
     }
 
     #[test]
-    fn gnome50_with_the_attested_helper_reports_the_documented_capture_refusal() {
-        let entry = gnome50_fail_closed_capture_entry(true, Some(50))
-            .expect("GNOME 50 with the attested helper must report the refusal");
-        assert_eq!(entry.status, CheckStatus::Fail);
+    fn gnome50_with_the_attested_helper_and_a_reachable_portal_reports_the_portal_path() {
+        let entry = gnome50_capture_entry(true, Some(50), true)
+            .expect("GNOME 50 with the attested helper must report the portal path");
+        assert_eq!(entry.status, CheckStatus::Pass);
         assert_eq!(entry.name, NAME_SCREEN_CAPTURE_CAPABILITY);
-        // The message must state the documented refusal and never promise
-        // portal capture the terminal GnomeHelper route blocks.
+        // The message must name the portal capture path the driver now
+        // routes to, and never claim capture is refused there.
         assert!(
-            entry
-                .message
-                .contains("does not fall through to the portal route on GNOME Shell 50")
-                && entry.message.contains("capture are refused"),
+            entry.message.contains("xdg-desktop-portal Screenshot")
+                && entry.message.contains("one consent prompt per session"),
             "{}",
             entry.message
         );
         assert!(
-            !entry.message.contains("capture will go through the portal"),
+            !entry.message.contains("capture are refused"),
+            "{}",
+            entry.message
+        );
+    }
+
+    #[test]
+    fn gnome50_with_the_attested_helper_and_no_portal_reports_an_honest_failure() {
+        let entry = gnome50_capture_entry(true, Some(50), false)
+            .expect("GNOME 50 without a reachable portal must report the failure");
+        assert_eq!(entry.status, CheckStatus::Fail);
+        assert_eq!(entry.name, NAME_SCREEN_CAPTURE_CAPABILITY);
+        assert!(
+            entry
+                .message
+                .contains("xdg-desktop-portal Screenshot is not reachable"),
             "{}",
             entry.message
         );
         let hint = entry.hint.as_deref().unwrap_or_default();
         assert!(
-            hint.contains("Do not try to force a GNOME 50 capture")
-                && hint.contains("no bypass and no environment switch"),
+            hint.contains("no helper capture bypass") && hint.contains("xdg-desktop-portal"),
             "{hint}"
         );
     }
@@ -1107,20 +1136,26 @@ mod tests {
     fn gnome_45_to_49_with_the_helper_keeps_the_tier_cascade() {
         for version in [45, 46, 47, 48, 49] {
             assert!(
-                gnome50_fail_closed_capture_entry(true, Some(version)).is_none(),
+                gnome50_capture_entry(true, Some(version), true).is_none(),
+                "GNOME {version} with the attested helper must keep the tier cascade"
+            );
+            assert!(
+                gnome50_capture_entry(true, Some(version), false).is_none(),
                 "GNOME {version} with the attested helper must keep the tier cascade"
             );
         }
     }
 
     #[test]
-    fn the_gnome50_refusal_requires_an_attested_helper_and_a_readable_version() {
+    fn the_gnome50_verdict_requires_an_attested_helper_and_a_readable_version() {
         // No attested helper: the GnomeHelper route falls through, so the
         // native tiers and portal still describe what capture does.
-        assert!(gnome50_fail_closed_capture_entry(false, Some(50)).is_none());
-        assert!(gnome50_fail_closed_capture_entry(false, None).is_none());
+        assert!(gnome50_capture_entry(false, Some(50), true).is_none());
+        assert!(gnome50_capture_entry(false, Some(50), false).is_none());
+        assert!(gnome50_capture_entry(false, None, true).is_none());
         // Attested but the Shell version is unreadable: keep the cascade.
-        assert!(gnome50_fail_closed_capture_entry(true, None).is_none());
+        assert!(gnome50_capture_entry(true, None, true).is_none());
+        assert!(gnome50_capture_entry(true, None, false).is_none());
     }
 
     /// The live session facts, faked per test: the verdict seam in
@@ -1172,11 +1207,11 @@ mod tests {
     }
 
     #[test]
-    fn the_health_path_selects_the_gnome_50_refusal_over_every_other_tier() {
-        // Every later tier would report capture as functional: if the
-        // verdict stopped consulting the attested helper — or ran after
-        // the KWin switch like the pre-fix ordering — this test would
-        // pass instead of refusing.
+    fn the_health_path_selects_the_gnome_50_portal_verdict_over_every_other_tier() {
+        // Every later tier would describe a different path: if the verdict
+        // stopped consulting the attested helper — or ran after the KWin
+        // switch like the pre-fix ordering — this test would pass for the
+        // wrong reason.
         let probe = FakeWaylandCaptureProbe {
             kwin: KwinSwitch::On(KwinEntry::Current),
             globals: Some(WaylandCaptureGlobals {
@@ -1189,18 +1224,18 @@ mod tests {
             ..FakeWaylandCaptureProbe::new(true, Some(50))
         };
         let entry = wayland_capture_verdict(&probe);
-        assert_eq!(entry.status, CheckStatus::Fail);
+        assert_eq!(entry.status, CheckStatus::Pass);
         assert_eq!(entry.name, NAME_SCREEN_CAPTURE_CAPABILITY);
+        // The verdict must name the portal capture path the driver now
+        // routes to, and must not resurrect the old refusal wording.
         assert!(
-            entry
-                .message
-                .contains("does not fall through to the portal route on GNOME Shell 50")
-                && entry.message.contains("capture are refused"),
+            entry.message.contains("xdg-desktop-portal Screenshot")
+                && entry.message.contains("one consent prompt per session"),
             "{}",
             entry.message
         );
         assert!(
-            !entry.message.contains("capture will go through the portal"),
+            !entry.message.contains("capture are refused"),
             "{}",
             entry.message
         );

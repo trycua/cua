@@ -328,8 +328,9 @@ backend from compositor capabilities:
   installer and log in again; `get_desktop_state` still works meanwhile. On
   GNOME Shell 50 the helper loads and stays active for geometry, activation,
   move, and cursor overlay, but its capture methods fail closed with
-  `org.cua.WinRects.CaptureFailed` (see GNOME/Mutter below); window and
-  display capture are refused there.
+  `org.cua.WinRects.CaptureFailed` (see GNOME/Mutter below); display and
+  visible topmost window capture go through xdg-desktop-portal Screenshot
+  cropped to the helper's attested geometry instead.
 - KDE/KWin uses AT-SPI and portal facilities where available. Where the
   operator has enabled it, it also gets exact window geometry, stacking,
   capture of a covered window, and `bring_to_front`; otherwise window capture
@@ -419,12 +420,17 @@ raw background PX possible on a standard compositor.
   image that no other user can write.
 - **Helper API and window capture.** Standard window screenshots use the
   helper's `CaptureWindow` on API 9 or later, which captures the window's own
-  content even when another window covers it. With an older helper, the
+  content even when another window covers it. On GNOME Shell 50 the helper's
+  `CaptureWindow` fails closed and the driver instead crops a portal display
+  screenshot to the helper's attested `GetRects` geometry, so only a visible
+  topmost window fully inside the captured desktop can be captured there
+  (see below). With an older helper, the
   window image is a crop of the Shell stage and shows whatever covers the
   window. Shell loads a new helper version only at the next login, so query
   the running helper's version, not the files on disk:
   `gdbus call --session --dest org.cua.WinRects --object-path /org/cua/WinRects --method org.cua.WinRects.GetVersion`.
-- **GNOME 50 capture fails closed.** On GNOME Shell 50, `Capture`,
+- **GNOME 50 helper capture fails closed; the driver captures through the
+  portal.** On GNOME Shell 50, `Capture`,
   `CaptureWindow`, and `CaptureWindowPreview` each return
   `org.cua.WinRects.CaptureFailed` before any offscreen render. This is
   deliberate: Mutter 50's offscreen capture path can dereference a NULL
@@ -433,12 +439,18 @@ raw background PX possible on a standard compositor.
   GNOME Shell 50.1 has been reported to fail and take the whole session down
   ([cua #3985](https://github.com/trycua/cua/issues/3985);
   [#5416](https://github.com/trycua/cua/issues/5416) ties helper activity to
-  crashes around Xwayland startup). The driver does not fall through to the
-  portal route on GNOME 50; window and display capture are reported as
-  refused there. `GetRects`, `Activate`, `Move`, and the cursor overlay keep
-  working, and GNOME Shell 45-49 capture is unchanged. There is no bypass
-  and no environment switch. Do not try to force a GNOME 50 capture; wait
-  for a helper version that documents a validated safe capture path.
+  crashes around Xwayland startup). The driver therefore never calls helper
+  capture on GNOME Shell 50+: display capture goes through
+  xdg-desktop-portal Screenshot (one consent prompt per session), and window
+  capture crops that display screenshot to the helper's attested `GetRects`
+  geometry. Only a visible, non-minimized, topmost window whose frame lies
+  fully inside the captured desktop can be captured; a covered, minimized,
+  or off-screen target fails closed with `surface_identity_unproven` —
+  activate it with `bring_to_front`, verify the fresh `GetRects` geometry,
+  and retry. `GetRects`, `Activate`, `Move`, and the cursor overlay keep
+  working, and GNOME Shell 45-49 capture is unchanged (the helper captures
+  there). There is no helper capture bypass and no environment switch; do
+  not call the helper's capture methods on GNOME Shell 50.
 - **Window scope.** AT-SPI publishes one tree per process and can omit a
   window the Shell has mapped. Element tokens, pixel hit-tests and element
   bounds are bound to one exact Shell window only when the driver proves

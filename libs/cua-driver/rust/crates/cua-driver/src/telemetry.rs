@@ -3025,6 +3025,17 @@ mod tests {
         });
     }
 
+    #[test]
+    fn permissions_resolution_covers_grant_dismissal_recovery_and_timeout() {
+        assert_eq!(permissions_gate_resolution(false, false), "granted");
+        assert_eq!(
+            permissions_gate_resolution(false, true),
+            "dismissed_then_granted"
+        );
+        assert_eq!(permissions_gate_resolution(true, false), "timeout");
+        assert_eq!(permissions_gate_resolution(true, true), "timeout");
+    }
+
     /// A process forked by a parallel test holds a copy of the lifecycle lock
     /// descriptor until it execs, which makes the non-blocking lock report
     /// busy. Retry until the poster runs so that window cannot fail the test.

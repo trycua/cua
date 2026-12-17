@@ -76,14 +76,18 @@ std::string abi_version_without_patch(std::string_view version) {
     return std::string{version.substr(0, version.find_last_of('.'))};
 }
 
+// Hyprland after 0.57.2 dropped hyprlang from the hash (hyprwm/Hyprland#16889).
 std::string compiled_abi_fingerprint() {
-    return std::format(
-        "{}_aq_{}_hu_{}_hg_{}_hc_{}_hlg_{}", GIT_COMMIT_HASH,
+    auto fingerprint = std::format(
+        "{}_aq_{}_hu_{}_hg_{}_hc_{}", GIT_COMMIT_HASH,
         abi_version_without_patch(AQUAMARINE_VERSION),
         abi_version_without_patch(HYPRUTILS_VERSION),
         abi_version_without_patch(HYPRGRAPHICS_VERSION),
-        abi_version_without_patch(HYPRCURSOR_VERSION),
-        abi_version_without_patch(HYPRLANG_VERSION));
+        abi_version_without_patch(HYPRCURSOR_VERSION));
+#ifdef HYPRLANG_VERSION
+    fingerprint += "_hlg_" + abi_version_without_patch(HYPRLANG_VERSION);
+#endif
+    return fingerprint;
 }
 
 bool safe_runtime_path(const std::string& runtime) {

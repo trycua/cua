@@ -6,7 +6,7 @@ exports carry over, async commands, logs, follow), files (upload, download,
 list, info, folder, move, permissions, find, search, replace, bulk), preview
 links, lifecycle (stop/start, labels, intervals), snapshot and fork.
 
-There is no Daytona account to record fixtures from (see compat/daytona-map.md),
+There is no Daytona account to record fixtures from,
 so this suite asserts instead of diffing. Prints PASS/FAIL per check and a
 JSON summary line; exits 1 on any failure.
 """

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 # Copyright (c) 2026 Cua AI, Inc.
 
-# The native video harness (docs/native-video.md): the debug app on fixture
+# The native video harness: the debug app on fixture
 # Spaces with synthetic H.264 streams, a grid of tiles in the New UI window
 # and one Space viewer in a second window.
 #

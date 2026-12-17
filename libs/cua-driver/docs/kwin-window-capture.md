@@ -1,18 +1,5 @@
 # KWin window capture
 
-The native KWin capture adapter uses Plasma window-management UUIDs and
-`org.kde.KWin.getWindowInfo` for exact window ownership and geometry. It calls
-`org.kde.KWin.ScreenShot2.CaptureWindow` with that UUID and checks the returned
-`windowId`. It does not crop the active desktop or activate the target.
-
-`bring_to_front` and `invoke_menu` are the calls that change focus. They activate
-the exact UUID through Plasma window management and confirm the window's state
-from KWin, and they send no global input afterwards.
-
-The optional Cua KWin helper is not required for this capture path. The adapter
-alone does not enable KWin raw keyboard or pointer input; the helper's input
-gate does, in the foreground.
-
 ## Input limitations
 
 Native window IDs are driver-local UUID handles, not X11 XIDs. An AT-SPI
@@ -145,38 +132,3 @@ clicks line up with it on any layout. Where KWin answers (see
 **Deny**: a saved Deny keeps this off, as it does window capture, unless
 `--override-portal-deny` was given. While the adapter is off, or where KWin
 refuses, the portal runs as before.
-
-## Focused native regression
-
-In a disposable KWin Wayland session, with `XDG_CURRENT_DESKTOP` set to `KDE` or
-unset, install the exact candidate binary, run its `kwin-capture on`, and provide Python with GTK3/PyGObject and a working AT-SPI
-bus. Isolate the session bus, runtime directory and accessibility bus together.
-Start `at-spi-bus-launcher` inside that session rather than forwarding D-Bus
-activation to the host's systemd user manager; verify that `org.a11y.Bus.GetAddress`
-points inside the disposable runtime directory before starting the fixtures.
-From `rust/` run:
-
-```sh
-CUA_TEST_DRIVER_BIN=/path/to/installed/cua-driver \
-CUA_TEST_REQUIRE_DRIVER_BIN=1 \
-CUA_E2E_UNRESTRICTED_GUI=1 \
-cargo test -p cua-driver-e2e --test kwin_native_capture_test --locked -- \
-  --ignored --nocapture --test-threads=1
-```
-
-This manual test creates two fullscreen windows with identical PID and title
-but different solid colors. Both screenshots must retain their own color,
-including the covered window. It checks repeated capture, logical dimensions,
-owner mismatch, closure, resize, stable IDs and minimized visibility. Run it
-at scale 1 and scale 2. It also checks exact refusal codes for raw foreground
-input and semantic-click pointer fallback without dispatching to X11, that none
-of them raises the covered window, and that `bring_to_front` refuses a wrong owner
-and raises the window for the right one.
-It verifies stacking changes between the same-PID windows and that PID-only
-capture selects the topmost window. Hermetic protocol fixtures cover v12 refusal,
-v13–v16 legacy stacking and v17+ explicit stacking; Activity membership and
-disabled-service metadata are covered by pure tests. These fixtures do not
-establish native capture compatibility with older KWin releases or certify a
-live multi-Activity desktop.
-It supplements the canonical desktop matrix; it does
-not replace that matrix or establish coverage on other compositors.

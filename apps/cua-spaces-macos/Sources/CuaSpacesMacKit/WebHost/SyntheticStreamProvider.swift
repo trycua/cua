@@ -8,7 +8,7 @@ import CuaSpacesStreaming
 import Foundation
 
 /// Synthetic Space streams for the native video harness
-/// (`CUA_SPACES_SYNTHETIC_VIDEO=<dir>`, debug builds; docs/native-video.md).
+/// (`CUA_SPACES_SYNTHETIC_VIDEO=<dir>`, debug builds).
 ///
 /// Plays a raw H.264 Annex B file (the output of
 /// `apps/cua-spaces-desktop/scripts/video/encode.sh`: no B-frames, SPS/PPS

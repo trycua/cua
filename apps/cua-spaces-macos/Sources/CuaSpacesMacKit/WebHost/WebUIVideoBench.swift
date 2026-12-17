@@ -6,7 +6,7 @@ import CoreImage
 import CuaSpacesStreaming
 import WebKit
 
-/// The native video harness's hooks (debug builds; docs/native-video.md):
+/// The native video harness's hooks (debug builds):
 ///
 /// - `CUA_SPACES_VIDEO_BENCH=<spaceId>`: beside the New UI window (the
 ///   Spaces grid), a second web UI window on that Space's viewer, so a grid
@@ -199,7 +199,7 @@ extension WebUIWindowController {
 extension WebUIVideoSurfaces {
     /// Per stream: how many slots show it, frames decoded and presented,
     /// and each presented frame's time from its arrival (`decodeMs`, the
-    /// Electron bench's arrival-to-drawn; apps/cua-spaces-desktop/docs/video.md).
+    /// Electron bench's arrival-to-drawn).
     func stats() -> [[String: Any]] {
         streamsSnapshot().map { key, stream in
             let s = stream.session

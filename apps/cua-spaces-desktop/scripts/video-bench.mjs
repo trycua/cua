@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-// The video bench for both apps on one Space, measured the same way
-// (docs/video.md): launches the app with its bench hooks
+// The video bench for both apps on one Space, measured the same way.
+// It launches the app with its bench hooks
 // (CUA_SPACES_VIDEO_BENCH: the Spaces grid plus that Space's viewer;
 // CUA_SPACES_VIDEO_STATS: the streams' counts once a second), waits for the
 // streams to warm up, samples CPU and memory of the app's processes over the

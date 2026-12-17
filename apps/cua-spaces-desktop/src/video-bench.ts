@@ -2,8 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 // The video bench's hooks in this shell, the same as the SwiftUI app's
-// WebUIVideoBench.swift so both apps run side by side on one Space
-// (docs/video.md):
+// WebUIVideoBench.swift so both apps run side by side on one Space:
 //
 // - `CUA_SPACES_VIDEO_BENCH=<spaceId>`: beside the main window (the Spaces
 //   grid, its tiles), that Space's viewer window ("Open in window"), which

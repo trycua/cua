@@ -6,8 +6,8 @@
  * page never hide, blank or resize its desktop stream.
  *
  * On macOS the SwiftUI host draws the desktop itself over the web view; the
- * page only reports where it goes and what floats over it (apps/cua-spaces-
- * macos/docs/native-video.md). This spec stands in for that host with a
+ * page only reports where it goes and what floats over it.
+ * This spec stands in for that host with a
  * `cuaVideo` handler that records every report, runs the real page in a real
  * browser (real hit-testing and layout), opens each popup type with the
  * stream "running", and checks the last report for the viewer: still

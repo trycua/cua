@@ -43,6 +43,7 @@ mod region_route;
 pub mod shell_helper;
 pub mod sway_ipc;
 mod text_keys;
+pub mod umbriel_ipc;
 mod xkb;
 pub(crate) use text_keys::NOTHING_TYPED;
 mod virtual_keyboard;
@@ -348,6 +349,12 @@ fn identity_for(id: u64) -> Option<ToplevelIdentity> {
         .and_then(|registry| registry.get(&id).cloned())
         .or_else(|| {
             sway_ipc::window_for_id(id).map(|window| ToplevelIdentity {
+                title: window.title,
+                app_id: window.app_id,
+            })
+        })
+        .or_else(|| {
+            umbriel_ipc::window_for_id(id).map(|window| ToplevelIdentity {
                 title: window.title,
                 app_id: window.app_id,
             })
@@ -1244,6 +1251,16 @@ fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
             window.visible,
         );
     }
+    if let Some(window) = umbriel_ipc::window_for_id(xid) {
+        return attested_wayland_crop(
+            xid,
+            window.x,
+            window.y,
+            window.width,
+            window.height,
+            window.visible,
+        );
+    }
     Err(surface_identity_unproven(
         xid,
         "no compositor-attested window geometry is available",
@@ -1253,7 +1270,7 @@ fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
 /// Copy the toplevel an ext-foreign-toplevel-list window_id names, or `None`
 /// when the window was not listed through that protocol.
 fn ext_toplevel_capture(xid: u64) -> Option<anyhow::Result<Vec<u8>>> {
-    let identifier = ext_toplevel::identifier_for(xid)?;
+    let identifier = ext_toplevel::identifier_for(xid).or_else(|| umbriel_ipc::raw_id_for(xid))?;
     Some(ext_screencopy::screenshot_toplevel(&identifier))
 }
 
@@ -2271,6 +2288,9 @@ pub fn activate_window_for_input_target(
         // exact window and read the focus back.
         return niri::activate(window_id, target_pid);
     }
+    if umbriel_ipc::is_session() {
+        return umbriel_ipc::activate(window_id, target_pid);
+    }
     if is_inject_mode() {
         let pid = target_pid.ok_or_else(|| {
             anyhow::anyhow!(
@@ -2636,6 +2656,9 @@ pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
         ));
     }
     if let Some(window) = sway_ipc::window_for_id(window_id) {
+        return Some((window.x, window.y, window.width, window.height));
+    }
+    if let Some(window) = umbriel_ipc::window_for_id(window_id) {
         return Some((window.x, window.y, window.width, window.height));
     }
 
@@ -4662,6 +4685,18 @@ fn wayland_atspi_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
             window.width = sway.width;
             window.height = sway.height;
             window.is_on_screen = sway.visible && sway.width > 0 && sway.height > 0;
+        } else if let Some(umbriel) = window
+            .pid
+            .and_then(umbriel_ipc::window_for_pid)
+            .or_else(|| umbriel_ipc::window_for_title(&window.title))
+            .or_else(|| umbriel_ipc::window_for_app_id(&window.app_name))
+        {
+            window.xid = umbriel.id;
+            window.x = umbriel.x;
+            window.y = umbriel.y;
+            window.width = umbriel.width;
+            window.height = umbriel.height;
+            window.is_on_screen = umbriel.visible && umbriel.width > 0 && umbriel.height > 0;
         }
     }
     if is_inject_mode() {
@@ -4784,6 +4819,33 @@ pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
                     Vec::new()
                 }
             };
+        }
+        if let Some(windows) = umbriel_ipc::list_windows() {
+            let mut out = Vec::with_capacity(windows.len());
+            for w in windows {
+                remember_identity(
+                    w.id,
+                    &Toplevel {
+                        title: w.title.clone(),
+                        app_id: w.app_id.clone(),
+                        closed: false,
+                        activated: w.focused,
+                    },
+                );
+                out.push(WindowInfo {
+                    xid: w.id,
+                    pid: Some(w.pid),
+                    app_name: w.app_id,
+                    title: w.title,
+                    is_on_screen: w.visible,
+                    z_index: None,
+                    x: w.x,
+                    y: w.y,
+                    width: w.width,
+                    height: w.height,
+                });
+            }
+            return listed_windows(apply_pid_filter(out, filter_pid));
         }
         // A verified GNOME helper already supplies exact IDs and ownership.
         // Do not probe unrelated compositor protocols for every preview frame.

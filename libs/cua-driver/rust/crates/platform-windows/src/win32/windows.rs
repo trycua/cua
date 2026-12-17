@@ -49,18 +49,36 @@ pub struct WindowInfo {
     pub minimized: bool,
 }
 
+#[derive(Clone, Copy)]
+enum WindowFilter {
+    Process(Option<u32>),
+    OwnedBy(u64),
+}
+
+impl WindowFilter {
+    fn accepts(self, pid: u32, owner: impl FnOnce() -> Option<u64>) -> bool {
+        match self {
+            Self::Process(filter) => filter.is_none_or(|wanted| wanted == pid),
+            // A blocking dialog can live in a different process.
+            Self::OwnedBy(hwnd) => owner() == Some(hwnd),
+        }
+    }
+}
+
 struct EnumState {
-    windows: Vec<WindowInfo>,
+    filter: WindowFilter,
+    windows: Mutex<Vec<WindowInfo>>,
 }
 
 /// List top-level visible windows in z-order, front first. If `filter_pid`
 /// is Some, only that process's windows.
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     let mut windows = merge_top_level_windows(
-        enumerate_via_enum_windows(),
+        enumerate_via_enum_windows(WindowFilter::Process(filter_pid)),
         top_level_handles(),
-        immersive_window_info,
+        |hwnd| immersive_window_info(hwnd, filter_pid),
     );
+    // Recheck the record. An HWND can be recycled after the early filter.
     if let Some(pid) = filter_pid {
         windows.retain(|w| w.pid == pid);
     }
@@ -103,9 +121,15 @@ fn top_level_handles() -> Vec<u64> {
 
 /// A window `EnumWindows` skipped, kept only while it is actually shown:
 /// visible, titled, not minimized and not cloaked.
-fn immersive_window_info(hwnd: u64) -> Option<WindowInfo> {
+fn immersive_window_info(hwnd: u64, filter_pid: Option<u32>) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
-    if unsafe { IsIconic(native) }.as_bool() || window_is_cloaked(native) != Some(false) {
+    // FindWindowEx also returns invisible helper windows. Don't make a
+    // compositor round trip for each one on every live window-set check.
+    if !unsafe { IsWindowVisible(native) }.as_bool()
+        || filter_pid.is_some_and(|pid| window_owner_pid(hwnd) != Some(pid))
+        || unsafe { IsIconic(native) }.as_bool()
+        || window_is_cloaked(native) != Some(false)
+    {
         return None;
     }
     window_info_with_state(hwnd, false, Some(false))
@@ -308,7 +332,7 @@ pub(crate) fn window_owner(hwnd: u64) -> Option<u64> {
 /// `(window_id, title)`. These are separate `window_id`s in `list_windows`
 /// whose UIA elements appear in the owner's tree.
 pub(crate) fn owned_windows(owner: u64) -> Vec<(u64, String)> {
-    enumerate_via_enum_windows()
+    enumerate_via_enum_windows(WindowFilter::OwnedBy(owner))
         .into_iter()
         .filter(|window| window_owner(window.hwnd) == Some(owner))
         .map(|window| (window.hwnd, window.title))
@@ -391,40 +415,37 @@ fn window_info_with_state(hwnd: u64, minimized: bool, cloaked: Option<bool>) -> 
 }
 
 pub(crate) fn list_windows_via_win32(filter_pid: Option<u32>) -> Vec<WindowInfo> {
-    let mut windows = enumerate_via_enum_windows();
-    if let Some(pid) = filter_pid {
-        windows.retain(|window| window.pid == pid);
-    }
-    windows
+    enumerate_via_enum_windows(WindowFilter::Process(filter_pid))
 }
 
-/// Walk `EnumWindows` and collect every visible, non-empty-titled
-/// top-level window. No pid filter is applied here — the caller does that on
-/// the merged list.
-fn enumerate_via_enum_windows() -> Vec<WindowInfo> {
-    let state = Mutex::new(EnumState {
-        windows: Vec::new(),
-    });
-    let state_ptr = &state as *const Mutex<EnumState> as isize;
+/// Filter before reading titles and DWM bounds. A focused lookup still
+/// follows the complete desktop Z order, including minimized windows.
+fn enumerate_via_enum_windows(filter: WindowFilter) -> Vec<WindowInfo> {
+    let state = EnumState {
+        filter,
+        windows: Mutex::new(Vec::new()),
+    };
+    let state_ptr = &state as *const EnumState as isize;
     unsafe {
         let _ = EnumWindows(Some(enum_windows_cb), LPARAM(state_ptr));
     }
-    state.into_inner().unwrap().windows
+    state.windows.into_inner().unwrap()
 }
 
 unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let state = &*(lparam.0 as *const Mutex<EnumState>);
+    let state = &*(lparam.0 as *const EnumState);
 
     // Invisible helper windows are not user-addressable. Iconic windows are:
     // retain them with explicit state so callers can restore them.
     if IsWindowVisible(hwnd).0 == 0 {
         return TRUE;
     }
-    let minimized = IsIconic(hwnd).0 != 0;
-
-    // Get pid.
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if !state.filter.accepts(pid, || window_owner(hwnd.0 as u64)) {
+        return TRUE;
+    }
+    let minimized = IsIconic(hwnd).0 != 0;
 
     // Get title (skip empty).
     let title_len = GetWindowTextLengthW(hwnd);
@@ -445,7 +466,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let (x, y, w, h) = get_window_bounds(hwnd);
     let cloaked = window_is_cloaked(hwnd);
 
-    state.lock().unwrap().windows.push(WindowInfo {
+    state.windows.lock().unwrap().push(WindowInfo {
         hwnd: hwnd.0 as u64,
         pid,
         title,
@@ -765,6 +786,18 @@ mod exact_window_tests {
 
         let missing = lookup_window_for_pid_with(42, 0x1234, |_, _| None, Vec::new);
         assert!(matches!(missing, PidWindowLookup::Missing));
+    }
+
+    #[test]
+    fn process_filter_skips_unrelated_windows_but_owner_filter_keeps_foreign_dialogs() {
+        use super::WindowFilter::{OwnedBy, Process};
+        let unused = || panic!("PID filtering needs no owner lookup");
+        assert!(Process(None).accepts(42, unused));
+        assert!(Process(Some(42)).accepts(42, unused));
+        assert!(!Process(Some(42)).accepts(7, unused));
+        assert!(OwnedBy(0x1234).accepts(7, || Some(0x1234)));
+        assert!(!OwnedBy(0x1234).accepts(42, || Some(0x4321)));
+        assert!(!OwnedBy(0x1234).accepts(42, || None));
     }
 
     #[test]

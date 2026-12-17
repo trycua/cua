@@ -77,6 +77,23 @@ fn check_surface(window: u64, data: &Value, foreground: bool) -> Result<()> {
     Ok(())
 }
 
+// A cold provider can time out before returning even its first control.
+// Spend the existing reconciliation attempt on that gap or a failed frame,
+// never on a partial list, a valid empty tree or an ambiguous image.
+fn transient_gap(images: &[ImageContent], data: &Value) -> bool {
+    match images {
+        [] => data["screenshot_error"].is_string(),
+        [image] if image.data_base64.len() <= MAX_FRAME_BYTES => {
+            data["truncated"] == true
+                && data["truncation_reason"] == "timeout"
+                && data["element_count"] == 0
+        }
+        _ => false,
+    }
+}
+
+const MAX_FRAME_BYTES: usize = 3 * 1024 * 1024;
+
 fn window_image(
     window: u64,
     images: &[ImageContent],
@@ -88,7 +105,7 @@ fn window_image(
         bail!("no unique frame")
     };
     ensure!(
-        frame.data_base64.len() <= 3 * 1024 * 1024,
+        frame.data_base64.len() <= MAX_FRAME_BYTES,
         "oversized frame"
     );
     Ok(json!({"type":"image","mimeType":frame.mime_type,"data":frame.data_base64}))
@@ -425,7 +442,7 @@ impl Live {
         // A native stream this turn started. Restarting it would move the
         // windows again, so it survives one unstable observation.
         let mut started = false;
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let Some(id) = next else { break };
             if camera.is_none() {
                 let opened = Camera::open(&self.driver, id, self.preview.clone()).await?;
@@ -458,7 +475,14 @@ impl Live {
                     !camera.as_ref().is_some_and(Camera::ended),
                     "window stream ended during capture"
                 );
-                observation = Some((id, result));
+                let data = structured(&result)?;
+                if attempt == 0 && transient_gap(&result.images, &data) {
+                    // Only repeat the read. The next attempt still verifies the
+                    // process, window set, target bounds and stream lifetime.
+                    check_surface(id, &data, self.driver.foreground)?;
+                    continue;
+                }
+                observation = Some((id, result, data));
                 break;
             }
             next = select(&self.windows, &after, Some(id));
@@ -473,7 +497,7 @@ impl Live {
             w["title"] = json!(title.chars().take(160).collect::<String>());
         }
         log.push(format!("Windows in authorized app: {}", json!(listed)));
-        let Some((id, result)) = observation else {
+        let Some((id, result, data)) = observation else {
             if next.is_some() {
                 log.fail("Windows are still changing. Observe again before continuing.");
             } else {
@@ -482,7 +506,7 @@ impl Live {
             return Ok(None);
         };
         let mut camera = camera.take().context("window watch closed")?;
-        match self.observe(id, result, &mut camera, turn.image_only, log) {
+        match self.observe(id, result, data, &mut camera, turn.image_only, log) {
             Ok(view) => Ok(Some((view, camera))),
             Err(error) => {
                 camera.close().await;
@@ -689,11 +713,11 @@ impl Live {
         &mut self,
         id: u64,
         r: ToolResult,
+        data: Value,
         camera: &mut Camera,
         image_only: bool,
         log: &mut Journal,
     ) -> Result<View> {
-        let data = structured(&r)?;
         let frame = window_image(id, &r.images, &data, self.driver.foreground)?;
         self.views += 1;
         let pixels = if data["screenshot_frame_valid"] == true {
@@ -743,7 +767,9 @@ impl Live {
             },
             tree
         ));
-        if partial {
+        if partial && transient_gap(&r.images, &data) {
+            log.push("Accessibility timed out before returning controls. Observe again with {} to refresh them.");
+        } else if partial {
             log.push("Partial accessibility context. Use query to find omitted controls by text.");
         }
         if pixels.is_none() {
@@ -870,6 +896,29 @@ mod tests {
         assert!(!stable(&now, &before, 1));
         now.insert(3, before[&2].clone());
         assert!(!stable(&before, &now, 1));
+    }
+
+    #[test]
+    fn only_a_missing_frame_or_empty_timed_out_tree_gets_a_second_read() {
+        let image = ImageContent {
+            mime_type: "image/png".into(),
+            data_base64: "eA==".into(),
+        };
+        let one = std::slice::from_ref(&image);
+        let mut data = json!({"truncated":true,"truncation_reason":"timeout","element_count":0});
+        assert!(transient_gap(one, &data));
+        assert!(!transient_gap(&[], &data));
+        assert!(!transient_gap(&[image.clone(), image.clone()], &data));
+        data["element_count"] = json!(1);
+        assert!(!transient_gap(one, &data));
+        data["element_count"] = json!(0);
+        data["truncation_reason"] = json!("node_budget");
+        assert!(!transient_gap(one, &data));
+        assert!(!transient_gap(one, &json!({"element_count":0})));
+        assert!(transient_gap(
+            &[],
+            &json!({"screenshot_error":"capture timed out"})
+        ));
     }
 
     #[test]

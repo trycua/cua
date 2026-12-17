@@ -985,6 +985,12 @@ impl Tool for GetWindowStateTool {
                     ),
                 );
 
+                // Preserve this marker even on an empty preview. The live reader
+                // checks it before retrying a missing display-only capture.
+                if display_only {
+                    cua_driver_core::window_state_view::mark_display_only(&mut structured);
+                }
+
                 // The capture-only path (include_accessibility_tree:false) leaves
                 // `content` empty if the screenshot was also unavailable. Return a
                 // structured error rather than a "successful" response with no
@@ -998,9 +1004,6 @@ impl Tool for GetWindowStateTool {
                     .with_structured(structured);
                 }
 
-                if display_only {
-                    cua_driver_core::window_state_view::mark_display_only(&mut structured);
-                }
                 if !observation_only {
                     cua_driver_core::window_state_view::apply(
                         &view,

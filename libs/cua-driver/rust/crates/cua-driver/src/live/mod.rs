@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Feature-gated live layer of `cua-driver mcp --live` for one explicitly
-//! authorized process. All desktop operations go through the native Rust
-//! SDK and its tool checks. `models/live_session.tla` checks the session
-//! states and the checks before each input.
+//! Live layer of `cua-driver mcp --live` for one explicitly authorized
+//! process. All desktop operations go through the native Rust SDK and its tool
+//! checks. `models/live_session.tla` checks the session states and the checks
+//! before each input.
 
 mod camera;
 mod context;
@@ -780,7 +780,10 @@ pub(crate) fn main(grant: Grant) -> i32 {
     // dispatch queue. Keep it available to ScreenCaptureKit and the window
     // observer while the worker owns the session.
     #[cfg(target_os = "macos")]
-    return crate::Platform::run_long_lived(run, || dispatch2::dispatch_main());
+    {
+        use crate::platform_main::PlatformMainHooks;
+        return crate::Platform::run_long_lived(run, || dispatch2::dispatch_main());
+    }
     #[cfg(not(target_os = "macos"))]
     run()
 }

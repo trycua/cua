@@ -169,6 +169,11 @@ impl Tool for RightClickTool {
                 ),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "right_click")
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -295,6 +300,11 @@ impl Tool for RightClickTool {
             let (sx, sy) = (sx_i as f64, sy_i as f64);
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, sx, sy).await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, None, "right_click")
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },

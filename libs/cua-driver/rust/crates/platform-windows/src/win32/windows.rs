@@ -276,6 +276,26 @@ fn owner_chain_reaches_target(
     false
 }
 
+/// An owner snapshot can include an enabled dialog's own controls. A
+/// disabled owner must never make another window a valid input target.
+pub(crate) fn in_enabled_owned_dialog(pid: u32, owner: u64, control: u64) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+
+    let target = HWND(control as *mut _);
+    let root = unsafe { GetAncestor(target, GA_ROOT) };
+    let dialog = root.0 as u64;
+    dialog != 0
+        && dialog != owner
+        && window_owner_pid(owner) == Some(pid)
+        && window_owner_pid(control) == Some(pid)
+        && window_owner_pid(dialog) == Some(pid)
+        && unsafe { IsWindowVisible(root) }.as_bool()
+        && unsafe { IsWindowEnabled(root) }.as_bool()
+        && unsafe { IsWindowEnabled(target) }.as_bool()
+        && owner_chain_reaches_target(owner, dialog, window_owner)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ForegroundTarget {
     hwnd: u64,

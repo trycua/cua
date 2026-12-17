@@ -255,10 +255,31 @@ pub(crate) async fn refuse_if_disabled(
     (enabled == Some(false)).then(|| element_disabled_refusal(pid, tool))
 }
 
+/// The app can disable the owner during a cursor glide. UIA may still
+/// report its child enabled, and a window message can still mutate it.
+/// An admitted native control on an enabled owned dialog remains valid.
+pub(super) fn refuse_blocked_window(
+    pid: u32,
+    hwnd: u64,
+    admitted: Option<&crate::uia::snapshot::RetainedElement>,
+    tool: &str,
+) -> Option<ToolResult> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    if unsafe { IsWindowEnabled(HWND(hwnd as *mut _)) }.as_bool() {
+        return None;
+    }
+    let control = admitted.and_then(|e| e.cached_native_window_handle());
+    if control.is_some_and(|h| crate::win32::windows::in_enabled_owned_dialog(pid, hwnd, h)) {
+        return None;
+    }
+    Some(element_disabled_refusal(pid, tool))
+}
+
 pub(crate) fn element_disabled_refusal(pid: u32, tool: &str) -> ToolResult {
     ToolResult::error(format!(
-        "refusing {tool}: the target reports IsEnabled=false, so the app would ignore it. \
-         Nothing was sent. Snapshot again and act once the element reports enabled"
+        "refusing {tool}: the target or its window is disabled. Nothing was sent. \
+         Check the new snapshot for a modal dialog before continuing."
     ))
     .with_structured(json!({
         "code": "element_disabled",
@@ -1706,6 +1727,53 @@ mod foreground_element_focus_tests {
              element [3] in HWND 0x10; UIA SetFocus failed: provider refused; no keyboard \
              input was sent"
         );
+    }
+}
+
+#[cfg(test)]
+mod modal_glide_tests {
+    use super::refuse_blocked_window;
+    use windows::core::w;
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+    };
+
+    #[test]
+    fn disabling_the_owner_during_motion_refuses_only_the_owner() {
+        // Both handles stay hidden. No focus change or input is required.
+        unsafe {
+            let popup = |owner| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    10,
+                    10,
+                    owner,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let owner = popup(None);
+            let dialog = popup(Some(owner));
+            let pid = std::process::id();
+            let check = |window| refuse_blocked_window(pid, window, None, "click");
+            assert!(check(owner.0 as u64).is_none());
+            let _ = EnableWindow(owner, false);
+            let refusal = check(owner.0 as u64).unwrap().structured_content.unwrap();
+            assert_eq!(refusal["code"], "element_disabled");
+            assert_eq!(refusal["effect"], "refused");
+            assert!(check(dialog.0 as u64).is_none());
+            let _ = EnableWindow(owner, true);
+            assert!(check(owner.0 as u64).is_none());
+            DestroyWindow(owner).unwrap();
+        }
     }
 }
 

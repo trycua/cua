@@ -922,6 +922,11 @@ impl Tool for ClickTool {
                     element_target_rect(admitted.as_ref(), (0, 0)),
                 )
                 .await;
+                if let Some(refusal) =
+                    super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
+                {
+                    return refusal;
+                }
                 crate::overlay::send_command(
                     cursor_key.clone(),
                     cursor_overlay::OverlayCommand::ClickPulse {
@@ -988,6 +993,11 @@ impl Tool for ClickTool {
                 element_target_rect(admitted.as_ref(), (0, 0)),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
+            {
+                return refusal;
+            }
             // Step 3: click pulse + actual click.
             crate::overlay::send_command(
                 cursor_key.clone(),
@@ -1305,6 +1315,10 @@ impl Tool for ClickTool {
             } else {
                 "PostMessage click"
             };
+            // A failed pattern or a scroll can also outlive the original owner state.
+            if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "click") {
+                return refusal;
+            }
             let sent = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
@@ -1374,6 +1388,9 @@ impl Tool for ClickTool {
             let (sx, sy) = (sx_i as f64, sy_i as f64);
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, sx, sy).await;
+            if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "click") {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },

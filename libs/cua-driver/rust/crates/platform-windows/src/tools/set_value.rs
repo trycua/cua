@@ -120,6 +120,11 @@ impl Tool for SetValueTool {
                 element_target_rect(Some(&admitted), (0, 0)),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, Some(&admitted), "set_value")
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {

@@ -522,14 +522,19 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
         },
     );
 
-    let limit = cua_driver_core::step_pacing::glide_wait_limit(std::time::Duration::from_secs(8));
-    if limit.is_zero() {
-        return;
-    }
-    if OVERLAY_HWND.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return;
-    }
-    let _ = tokio::time::timeout(limit, rx).await;
+    await_arrival(rx).await;
+}
+
+/// The longest a direct call waits for its glide to report arrival. An overlay
+/// thread that exited never fires the arrival, so the wait has to end anyway.
+const ARRIVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Wait for the cursor's arrival signal for as long as the current step's
+/// pacing allows. A step of a batch waits only briefly and the glide plays on.
+/// Returns whether the arrival came in time.
+async fn await_arrival(rx: tokio::sync::oneshot::Receiver<()>) -> bool {
+    let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    tokio::time::timeout(limit, rx).await.is_ok()
 }
 
 /// Spin up the overlay on a dedicated thread (STA for Win32 message loop).
@@ -1837,6 +1842,28 @@ fn set_capture_excluded(_hwnd_isize: isize, _excluded: bool) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_glide_wait_ends_when_the_overlay_never_reports_arrival() {
+        // The sender stays alive and never fires, as when the overlay thread
+        // exited with the waiter still registered.
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let started = tokio::time::Instant::now();
+        assert!(!await_arrival(rx).await);
+        assert_eq!(started.elapsed(), ARRIVAL_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batched_step_waits_for_the_glide_only_up_to_the_batch_cap() {
+        use cua_driver_core::step_pacing::{scope, StepPacing, BATCH_GLIDE_WAIT};
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let started = tokio::time::Instant::now();
+        assert!(!scope(StepPacing::Batched, await_arrival(rx)).await);
+        assert_eq!(started.elapsed(), BATCH_GLIDE_WAIT);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        assert!(scope(StepPacing::Batched, await_arrival(rx)).await);
+    }
 
     /// A human-origin session (a Cua Spaces viewer's relayed input) never
     /// reaches the renderer; an agent's session does. The rule itself lives

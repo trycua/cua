@@ -299,6 +299,23 @@ const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_m
 /// Deadline for the window capture, separate from the walk budget.
 const UIA_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// A cold DLL load can block the creation of another Windows thread. Count
+/// that wait against the read, and never start a provider on an expired job.
+/// Dropping the set on timeout or cancellation aborts queued work. A native
+/// call already in progress cannot be interrupted.
+async fn bounded_read<T: Send + 'static>(
+    limit: std::time::Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<Option<T>, tokio::task::JoinError> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut job = tokio::task::JoinSet::new();
+    job.spawn_blocking(move || (tokio::time::Instant::now() < deadline).then(read));
+    match tokio::time::timeout_at(deadline, job.join_next()).await {
+        Ok(Some(result)) => result,
+        _ => Ok(None),
+    }
+}
+
 /// Both reads are scoped to the same validated window. Start their independent
 /// deadlines together so a blocked accessibility provider doesn't also delay
 /// the first capture attempt. Keep file output ordered after a successful walk.
@@ -582,7 +599,9 @@ impl Tool for GetWindowStateTool {
             if !do_tree {
                 return Ok(None);
             }
-            let tree_task = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let limit = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
+            let tree_task = bounded_read(limit, move || {
                 let mut budget =
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
                 let iconic_before = crate::input::window_is_iconic(hwnd);
@@ -599,12 +618,10 @@ impl Tool for GetWindowStateTool {
                     );
                 (tree, payload, budget.outcome())
             });
-            let started = std::time::Instant::now();
-            let deadline = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
-            match tokio::time::timeout(deadline, tree_task).await {
-                Ok(Ok(tree)) => Ok(Some(tree)),
-                Ok(Err(e)) => Err(ToolResult::error(format!("UIA walk task panicked: {e}"))),
-                Err(_elapsed) => {
+            match tree_task.await {
+                Ok(Some(tree)) => Ok(Some(tree)),
+                Err(e) => Err(ToolResult::error(format!("UIA walk task panicked: {e}"))),
+                Ok(None) => {
                     let class = crate::input::delivery::read_class_name(hwnd);
                     let walk = cua_driver_core::walk_budget::WalkOutcome::timed_out(
                         timeout_ms,
@@ -676,12 +693,10 @@ impl Tool for GetWindowStateTool {
             Ok((screenshot, screenshot_err, composited, frame))
         };
         let capture = async move {
-            let blocking = tokio::task::spawn_blocking(read_pixels);
-            match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
-                Ok(join_result) => join_result
-                    .map_err(|e| anyhow::anyhow!("task panic: {e}"))
-                    .and_then(|r| r),
-                Err(_elapsed) => Ok((
+            match bounded_read(UIA_SCREENSHOT_TIMEOUT, read_pixels).await {
+                Ok(Some(result)) => result,
+                Err(e) => Err(anyhow::anyhow!("task panic: {e}")),
+                Ok(None) => Ok((
                     None,
                     Some(format!(
                         "window capture did not finish within {}s",
@@ -1062,6 +1077,45 @@ impl Tool for GetWindowStateTool {
 mod display_only_tests {
     use super::{GetWindowStateTool, ToolState};
     use cua_driver_core::tool::Tool;
+
+    #[test]
+    fn expired_or_cancelled_reads_do_not_start_queued_native_work() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (ran, calls) = mpsc::channel();
+        runtime.block_on(async move {
+            let (release, wait) = mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let late = ran.clone();
+            let expired = super::bounded_read(Duration::ZERO, move || late.send(1).unwrap());
+            assert_eq!(expired.await.unwrap(), None);
+            let cancelled = ran.clone();
+            let limit = Duration::from_secs(5);
+            tokio::select! {
+                biased;
+                _ = super::bounded_read(limit, move || cancelled.send(2).unwrap()) => {
+                    panic!("only worker is still occupied")
+                }
+                _ = std::future::ready(()) => {}
+            }
+            release.send(()).unwrap();
+            occupied.await.unwrap();
+            let fresh = super::bounded_read(limit, move || ran.send(3).unwrap());
+            assert_eq!(fresh.await.unwrap(), Some(()));
+        });
+        drop(runtime);
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [3]);
+    }
 
     #[tokio::test]
     async fn capture_can_finish_while_uia_is_blocked_but_file_output_waits() {

@@ -17,6 +17,7 @@ use cua_driver_core::health_report::{
     NAME_BUNDLE_IDENTITY, NAME_PLATFORM_SUPPORTED, NAME_SCREEN_CAPTURE_CAPABILITY,
     NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY, NAME_TCC_SCREEN_RECORDING,
 };
+use std::time::{Duration, Instant};
 
 /// Doctor entry that surfaces which wlroots manager globals the running
 /// Wayland compositor advertises (foreign-toplevel / screencopy /
@@ -188,6 +189,27 @@ async fn check_screen_capture_capability() -> CheckEntry {
         if let Some(entry) = kwin_capture_first(&kwin) {
             return entry;
         }
+        // The GNOME helper route sits ahead of every native tier in
+        // `routes::display_routes` and is terminal when the attested
+        // WinRects helper is loaded. On GNOME Shell 50 the helper's
+        // capture entry points fail closed and the driver does not fall
+        // through to the portal, so no later tier's verdict below
+        // describes what capture does there; report the refusal instead
+        // (see `gnome50_fail_closed_capture_entry`).
+        let helper_attested = tokio::task::spawn_blocking(gnome_helper_attested)
+            .await
+            .unwrap_or(false);
+        let shell_version = if helper_attested {
+            tokio::task::spawn_blocking(probe_gnome_shell_version)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(entry) = gnome50_fail_closed_capture_entry(helper_attested, shell_version) {
+            return entry;
+        }
         let snap = tokio::task::spawn_blocking(probe_wayland_managers)
             .await
             .ok()
@@ -267,6 +289,46 @@ async fn check_screen_capture_capability() -> CheckEntry {
     )
 }
 
+/// The capture verdict for GNOME Shell 50 with the attested WinRects
+/// helper, or `None` when the caller's tier cascade should decide.
+///
+/// The `GnomeHelper` display route is terminal when the attested helper is
+/// loaded (`DisplayRoute::GnomeHelper` in `routes::display_routes`): on
+/// GNOME Shell 50 the helper refuses `Capture`, `CaptureWindow`, and
+/// `CaptureWindowPreview` before any offscreen render, and the driver does
+/// not fall through to the portal (Mutter #5278; cua #3985, #5416).
+/// Reporting the portal — or any later tier — as the capture path there
+/// would contradict the documented refusal in `Skills/cua-driver/LINUX.md`.
+///
+/// `None` keeps the caller's cascade: no attested helper (the route falls
+/// through to the native tiers), GNOME 45-49 (helper capture works and the
+/// cascade describes what the portal can reach), or an unreadable Shell
+/// version. GNOME Shell 51+ refuses to load the helper at all, so an
+/// attested helper at 51 or above cannot exist.
+fn gnome50_fail_closed_capture_entry(
+    helper_attested: bool,
+    shell_major_version: Option<u32>,
+) -> Option<CheckEntry> {
+    if !helper_attested {
+        return None;
+    }
+    if shell_major_version.is_none_or(|version| version < 50) {
+        return None;
+    }
+    Some(CheckEntry::fail(
+        NAME_SCREEN_CAPTURE_CAPABILITY,
+        "Wayland session: GNOME Shell 50 with the attested WinRects Shell \
+         helper is active. The driver does not fall through to the portal \
+         route on GNOME Shell 50: the helper's capture entry points fail \
+         closed before any offscreen render (Mutter #5278; cua #3985, \
+         #5416), so display and window capture are refused.",
+        "Do not try to force a GNOME 50 capture; wait for a helper version \
+         that documents a validated safe capture path. There is no bypass \
+         and no environment switch. Window geometry, activation, Move, and \
+         the cursor overlay keep working on GNOME 50.",
+    ))
+}
+
 /// What a one-pixel read of the X11 root window found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum X11RootRead {
@@ -329,6 +391,80 @@ fn probe_x11_root_read() -> X11RootRead {
 #[cfg(not(target_os = "linux"))]
 fn probe_x11_root_read() -> X11RootRead {
     X11RootRead::Unreachable
+}
+
+/// Whether the attested WinRects GNOME Shell helper is loaded — the same
+/// predicate the `GnomeHelper` capture route uses at capture time, so the
+/// health verdict and the route cannot disagree about attestation.
+#[cfg(target_os = "linux")]
+fn gnome_helper_attested() -> bool {
+    crate::wayland::shell_helper::available()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gnome_helper_attested() -> bool {
+    false
+}
+
+/// How long to wait for `gnome-shell --version` before giving up. The flag
+/// prints the version and exits immediately; the bound only catches a
+/// wedged Shell binary so a health check can never park on it.
+#[cfg(target_os = "linux")]
+const GNOME_SHELL_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The running GNOME Shell's major version from `gnome-shell --version`
+/// ("GNOME Shell 50.2"). The query reads the running Shell rather than the
+/// extension files on disk: the loaded helper and Shell versions only
+/// change at the next login (see `Skills/cua-driver/LINUX.md`). `None`
+/// when the binary is not on PATH, fails, times out, or the output is
+/// unparseable; callers then keep their tier cascade.
+#[cfg(target_os = "linux")]
+fn probe_gnome_shell_version() -> Option<u32> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("gnome-shell")
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + GNOME_SHELL_VERSION_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_gnome_shell_major_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_gnome_shell_version() -> Option<u32> {
+    None
+}
+
+/// Parse the major version out of `gnome-shell --version` output
+/// ("GNOME Shell 50.2"). Only the first line is considered; anything that
+/// is not `GNOME Shell <major>` fails closed to `None`.
+fn parse_gnome_shell_major_version(output: &str) -> Option<u32> {
+    let rest = output
+        .lines()
+        .next()?
+        .trim()
+        .strip_prefix("GNOME Shell")?
+        .trim();
+    let major = rest.split('.').next()?.trim();
+    major.parse().ok()
 }
 
 /// The KWin adapter's switch, as the capture dispatch reads it.
@@ -876,6 +1012,74 @@ mod tests {
         );
 
         assert!(wayland_x11_fallback_entry(X11RootRead::Unreachable).is_none());
+    }
+
+    #[test]
+    fn gnome50_with_the_attested_helper_reports_the_documented_capture_refusal() {
+        let entry = gnome50_fail_closed_capture_entry(true, Some(50))
+            .expect("GNOME 50 with the attested helper must report the refusal");
+        assert_eq!(entry.status, CheckStatus::Fail);
+        assert_eq!(entry.name, NAME_SCREEN_CAPTURE_CAPABILITY);
+        // The message must state the documented refusal and never promise
+        // portal capture the terminal GnomeHelper route blocks.
+        assert!(
+            entry
+                .message
+                .contains("does not fall through to the portal route on GNOME Shell 50")
+                && entry.message.contains("capture are refused"),
+            "{}",
+            entry.message
+        );
+        assert!(
+            !entry.message.contains("capture will go through the portal"),
+            "{}",
+            entry.message
+        );
+        let hint = entry.hint.as_deref().unwrap_or_default();
+        assert!(
+            hint.contains("Do not try to force a GNOME 50 capture")
+                && hint.contains("no bypass and no environment switch"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn gnome_45_to_49_with_the_helper_keeps_the_tier_cascade() {
+        for version in [45, 46, 47, 48, 49] {
+            assert!(
+                gnome50_fail_closed_capture_entry(true, Some(version)).is_none(),
+                "GNOME {version} with the attested helper must keep the tier cascade"
+            );
+        }
+    }
+
+    #[test]
+    fn the_gnome50_refusal_requires_an_attested_helper_and_a_readable_version() {
+        // No attested helper: the GnomeHelper route falls through, so the
+        // native tiers and portal still describe what capture does.
+        assert!(gnome50_fail_closed_capture_entry(false, Some(50)).is_none());
+        assert!(gnome50_fail_closed_capture_entry(false, None).is_none());
+        // Attested but the Shell version is unreadable: keep the cascade.
+        assert!(gnome50_fail_closed_capture_entry(true, None).is_none());
+    }
+
+    #[test]
+    fn parses_the_gnome_shell_major_version_from_the_version_flag() {
+        assert_eq!(
+            parse_gnome_shell_major_version("GNOME Shell 50.2\n"),
+            Some(50)
+        );
+        assert_eq!(
+            parse_gnome_shell_major_version("GNOME Shell 45.0\n"),
+            Some(45)
+        );
+        assert_eq!(
+            parse_gnome_shell_major_version("GNOME Shell 50\n"),
+            Some(50)
+        );
+        assert_eq!(parse_gnome_shell_major_version(""), None);
+        assert_eq!(parse_gnome_shell_major_version("gnome-shell: error"), None);
+        assert_eq!(parse_gnome_shell_major_version("GNOME Shell x.y"), None);
     }
 
     #[test]

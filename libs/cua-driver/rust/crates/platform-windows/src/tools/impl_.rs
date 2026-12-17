@@ -365,8 +365,8 @@ pub(crate) async fn overlay_glide_to_target(key: &str, sx: f64, sy: f64, target:
                 target,
             },
         );
-        tokio::time::sleep(std::time::Duration::from_millis(
-            motion.glide_duration_ms as u64,
+        tokio::time::sleep(cua_driver_core::step_pacing::glide_wait_limit(
+            std::time::Duration::from_millis(motion.glide_duration_ms as u64),
         ))
         .await;
         return;

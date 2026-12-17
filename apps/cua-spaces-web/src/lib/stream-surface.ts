@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 /**
- * The page side of native video slots.
+ * The page side of native video slots
+ * (apps/cua-spaces-macos/docs/native-video.md).
  *
  * On macOS the SwiftUI host draws live Space video itself, as native views
  * over the web view. The page only says where, and whether the slot can be

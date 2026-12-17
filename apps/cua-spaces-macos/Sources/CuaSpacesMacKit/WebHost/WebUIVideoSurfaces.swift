@@ -9,7 +9,7 @@ import os
 import WebKit
 
 /// Native live video for the web UI's video slots: the Space tiles on the
-/// Spaces grid and the Space viewer.
+/// Spaces grid and the Space viewer (docs: apps/cua-spaces-macos/docs/native-video.md).
 ///
 /// The page reports each slot's rect, visible part and whether page UI
 /// covers it on the `cuaVideo` message handler (one `surfaces` message per

@@ -96,8 +96,9 @@ coverage still requires the complete canonical Linux suite in native Hyprland.
 
 Foreground delivery through this extension may activate the target and move
 the primary cursor, and it does not give the focus back: this is the one
-exception to the usual `foreground` restore. Held keys/buttons, grabs,
-constraints, and drag-and-drop must refuse before takeover; foreground drag interruption still requires review
+exception to the [catalog's](action-icon-catalog.md#delivery) `foreground`
+restore. Held keys/buttons, grabs, constraints, and drag-and-drop
+must refuse before takeover; foreground drag interruption still requires review
 and native verification. Background `TARGET` admits any native Wayland window
 whose app bound the agent seats (see `hyprland_compatibility.rs` for the toolkit
 quirks) and never escalates to foreground. Observation followed by global `wtype` input is not an exact-target

@@ -3,7 +3,7 @@
 The Cua Spaces screens (Computers, Agents, Keyvault, Settings,
 onboarding) as one web app. The browser, the Electron shell and the SwiftUI
 host all run it. Screens get their data from `src/bridge`, which picks the
-host and loads the app core as wasm.
+host and loads the app core as wasm. See [src/bridge/README.md](src/bridge/README.md).
 
 This is a standalone pnpm project: `pnpm install --ignore-workspace`.
 
@@ -18,7 +18,7 @@ pnpm screenshots  # every route, light and dark, demo mode, into docs/screenshot
 ```
 
 The core needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli`
-0.2.126.
+0.2.126 (see [src/bridge/DEPENDENCIES.md](src/bridge/DEPENDENCIES.md)).
 `build` requires it. `dev` and `test` skip it when the toolchain is missing,
 and the bridge then uses its TypeScript fallbacks.
 
@@ -63,6 +63,7 @@ CUA_SPACES_START_VIEW=webui ".build/app/Cua Spaces.app/Contents/MacOS/CuaSpacesM
 
 The app opens this UI as its only window. A debug build with
 `CUA_WEBUI_DEV=1` loads this app's dev server instead. The page runs in
-`webkit` mode against the app's own view models. `CUA_SPACES_WEBUI_CAPTURE=<dir>` saves every route,
+`webkit` mode against the app's own view models (see
+`src/bridge/README.md`). `CUA_SPACES_WEBUI_CAPTURE=<dir>` saves every route,
 in light and dark, from the web view itself. The screenshots are in
 `apps/cua-spaces-macos/docs/webui/`.

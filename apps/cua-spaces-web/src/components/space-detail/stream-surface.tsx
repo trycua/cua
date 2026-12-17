@@ -39,7 +39,7 @@ import { cn, isMacPlatform } from "@/lib/utils";
  * - `children` replaces the stream entirely (a create's progress, a
  *   stopped Space).
  *
- * Native video: when the host
+ * Native video (apps/cua-spaces-macos/docs/native-video.md): when the host
  * registers the `cuaVideo` handler (the SwiftUI shell, unless its
  * `WebUINativeVideo` default is NO) and the Space can stream, the host draws
  * the Space's desktop over the block and sends it pointer, scroll and keys.
@@ -93,7 +93,7 @@ export const SLOW_CONNECT_HINT = "Still connecting. This is taking longer than u
 export const CONNECT_TIMEOUT_REASON = "No picture arrived from the desktop within 20 seconds.";
 
 /** The page can be seen. The host stops every stream while its window is
- * fully covered or minimized, so no picture can arrive
+ * fully covered or minimized (native-video.md), so no picture can arrive
  * then: the connect wait counts only visible time. */
 function usePageVisible(): boolean {
   const read = () => typeof document === "undefined" || document.visibilityState !== "hidden";

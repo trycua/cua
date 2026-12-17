@@ -27,7 +27,7 @@ pnpm dist:linux     # AppImage + deb, x64 + arm64 (cross-builds on macOS)
 pnpm smoke:linux    # deb + AppImage under Xvfb in Docker (after dist:linux)
 pnpm smoke:win      # unpack and check the NSIS installers in Docker (after dist:win)
 pnpm measure        # cold start of the packaged mac app (after dist:mac:dir)
-pnpm video:bench    # the video bench, this app or the SwiftUI app on one Space
+pnpm video:bench    # the video bench, this app or the SwiftUI app on one Space (docs/video.md)
 pnpm notch          # macOS: the notch helper into native/notch/ (before dist:mac)
 pnpm test           # unit tests; the bridge on the real app core once `pnpm native` ran
 ```
@@ -90,7 +90,7 @@ numbers will grow once the real web UI replaces the placeholder.
 | `src/gpu.ts`                                                           | Chromium's hardware video decode switches (VA-API on Linux)                                                                                                                                                                                                                                                                                         |
 | `src/pip.ts`, `src/pip-layout.ts`                                      | Picture in picture: a floating window per panel, where it opens and its shape                                                                                                                                                                                                                                                                       |
 | `src/viewer.ts`, `src/viewer-layout.ts`                                | "Open in window": a Space's viewer window (the web UI's `/viewer`: its desktop under the source picker, size and Pop out), one per Space, shaped to the stream, where the last one was left                                                                                                                                                         |
-| `src/video-bench.ts`, `src/video-report.ts`, `scripts/video-bench.mjs` | The video bench, the same hooks as the SwiftUI app's                                                                                                                                                                                                                                                                                                |
+| `src/video-bench.ts`, `src/video-report.ts`, `scripts/video-bench.mjs` | The video bench, the same hooks as the SwiftUI app's ([docs/video.md](docs/video.md))                                                                                                                                                                                                                                                               |
 | `src/icon.ts`                                                          | The window icon on Linux                                                                                                                                                                                                                                                                                                                            |
 | `src/menu.ts`                                                          | The application menu, as the SwiftUI app's: Settings… (⌘,), New Space (⌘N), full screen, Cua Spaces Help; on Windows and Linux the same items in File and Help                                                                                                                                                                                      |
 | `src/tray.ts`                                                          | The menu bar item on macOS and the tray icon on Windows and Linux: the core's menu (on Windows and Linux with each Space)                                                                                                                                                                                                                           |
@@ -389,11 +389,13 @@ chose, whether the keychain prompt is still on screen). Per system:
 
 On every platform, macOS included, the page draws each Space's live desktop
 itself, with WebCodecs. No host draws native video over the page here, as
-the SwiftUI app does; Chromium
+the SwiftUI app does (`apps/cua-spaces-macos/docs/native-video.md`); Chromium
 decodes on the GPU instead (VideoToolbox on macOS, Media Foundation on
 Windows, VA-API on Linux). The tiles on the Spaces grid, the viewer on a
 Space's page and the picture-in-picture panels use the same tiers, phases,
-input and fallbacks as the Mac's native slots.
+input and fallbacks as the Mac's native slots. [docs/video.md](docs/video.md)
+has the design, how it compares with the SwiftUI app, and the bench that
+measures both on one Space.
 
 1. **Ticket.** The page asks for `spaces.openStream {spaceId, tier, windowId?, epoch?, activate?}`
    (`apps/cua-spaces-web/src/bridge/ops/stream.ts`). The bridge answers it
@@ -480,7 +482,7 @@ one core.
 Tiles hold their 10 fps with nothing dropped. Without a GPU, the viewer
 falls well short of 60 fps while using less than two cores, so presenting
 frames is the limit, not decoding. Numbers on real hardware with a GPU are
-still to come; `pnpm video:bench` measures
+still to come; `pnpm video:bench` ([docs/video.md](docs/video.md)) measures
 them.
 
 ## The macOS notch

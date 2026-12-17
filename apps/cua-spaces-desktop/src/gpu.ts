@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-// Hardware video decode for the page's WebCodecs. Chromium
+// Hardware video decode for the page's WebCodecs (docs/video.md). Chromium
 // decodes H.264 on the GPU by itself on macOS (VideoToolbox) and Windows
 // (Media Foundation / D3D11); on Linux it ships VA-API decode off, so it is
 // turned on here (the GL path, with zero copy where the driver allows it).

@@ -5,9 +5,9 @@
 //! threads or let a stuck native completion block a model turn indefinitely.
 
 use anyhow::{Context, Result};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::time::Duration;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
 
 #[cfg(target_os = "macos")]
 use platform_macos::capture::live as platform;
@@ -17,7 +17,18 @@ use platform_windows::wgc::live as platform;
 pub(super) const NAME: &str = platform::Surface::NAME;
 
 // A stalled native completion must not accumulate workers or subscriptions.
-static OWNER: Mutex<()> = Mutex::new(());
+static OWNER: Semaphore = Semaphore::const_new(1);
+
+async fn acquire_owner(owner: &Semaphore) -> Result<tokio::sync::SemaphorePermit<'_>> {
+    // Camera::close stops the async publisher. Its native worker still has
+    // to close the frame pool and release COM objects on its own thread.
+    // Allow a short handoff without queuing threads behind a hung provider.
+    Ok(
+        tokio::time::timeout(Duration::from_millis(250), owner.acquire())
+            .await
+            .context("previous capture worker is still busy")??,
+    )
+}
 
 pub struct WindowWatch {
     stop: mpsc::SyncSender<()>,
@@ -32,6 +43,7 @@ impl Drop for WindowWatch {
 
 impl WindowWatch {
     pub async fn open(pid: u32, window: u64) -> Result<Self> {
+        let owner = acquire_owner(&OWNER).await?;
         let (stop, exit) = mpsc::sync_channel(1);
         let (paint, frames) = watch::channel(0);
         let (ready, start) = oneshot::channel();
@@ -42,14 +54,11 @@ impl WindowWatch {
         std::thread::Builder::new()
             .name("cua-live-window".into())
             .spawn(move || {
-                let Ok(_owner) = OWNER.try_lock() else {
-                    eprintln!("cua-driver live: {NAME} worker is still busy");
-                    return;
-                };
+                let _owner = owner;
                 let mut surface = match platform::subscribe(pid, window, paint, stop, &ready) {
                     Ok(surface) => surface,
                     Err(error) => {
-                        eprintln!("cua-driver live: {NAME} subscription failed: {error}");
+                        eprintln!("cua-driver live: {NAME} subscription failed: {error:#}");
                         return;
                     }
                 };
@@ -89,5 +98,28 @@ impl WindowWatch {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_window_switch_allows_native_teardown_but_bounds_a_stuck_worker() {
+        let owner = Semaphore::new(1);
+        let old = owner.try_acquire().unwrap();
+        let release = async {
+            tokio::task::yield_now().await;
+            drop(old);
+        };
+        let (next, ()) = tokio::join!(acquire_owner(&owner), release);
+        let next = next.unwrap();
+        assert_eq!(
+            acquire_owner(&owner).await.unwrap_err().to_string(),
+            "previous capture worker is still busy"
+        );
+        drop(next);
+        assert!(owner.try_acquire().is_ok());
     }
 }

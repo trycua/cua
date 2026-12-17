@@ -5,7 +5,10 @@
 //! signals only. No CPU readback, desktop capture or capture indicator
 //! override. All delivered pixels still come from the authorized SDK path.
 
-use super::{create_capture, WindowCapture, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, HWND};
+use super::{
+    capture_item, create_capture, WindowCapture, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+    HWND,
+};
 use anyhow::{ensure, Result};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -72,10 +75,14 @@ pub fn subscribe(
     // SAFETY: initialization and cleanup are paired on this dedicated thread.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     let apartment = Apartment;
+    // CreateForWindow is independent of the graphics adapter. Bind the
+    // item once so a device fallback cannot pick up a recycled HWND.
+    ensure!(!ready.is_closed() && matches(hwnd, pid), "window changed");
+    let item = unsafe { capture_item(hwnd)? };
     let open = |kind| -> Result<WindowCapture> {
         ensure!(!ready.is_closed() && matches(hwnd, pid), "window changed");
         // SAFETY: COM is initialized and the HWND was just checked.
-        let capture = unsafe { create_capture(hwnd, kind, true)? };
+        let capture = unsafe { create_capture(&item, kind, true)? };
         ensure!(!ready.is_closed() && matches(hwnd, pid), "window changed");
         capture.session.StartCapture()?;
         Ok(capture)

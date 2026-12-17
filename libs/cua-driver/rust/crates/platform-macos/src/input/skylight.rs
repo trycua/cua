@@ -285,7 +285,7 @@ pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) ->
     if !get_process_psn_for_window(target, pid, &mut psn) {
         return false;
     }
-    let send = |record: &[u8; 0xF8]| {
+    let send = |record: &EventRecord| {
         note_post_status(unsafe { post(psn.as_ptr() as *const c_void, record.as_ptr()) })
     };
     let mut ok = true;
@@ -496,7 +496,34 @@ pub(crate) fn reset_windowserver_connection_invalid_for_test() {
 /// event queue. Build the buffer with bytes[0x04]=0xf8, bytes[0x08]=0x0d,
 /// target window id at bytes 0x3c–0x3f (little-endian), focus/defocus marker
 /// at bytes[0x8a] (0x01 = focus, 0x02 = defocus), all other bytes zero.
+/// Always pass an [`EventRecord`]: see [`EVENT_RECORD_BUFFER_LEN`].
 type PostEventRecordToFn = unsafe extern "C" fn(*const c_void, *const u8) -> i32;
+
+/// The record length these synthetic records declare at bytes[0x04].
+const EVENT_RECORD_LEN: u8 = 0xF8;
+
+/// Bytes in every buffer handed to `SLPSPostEventRecordTo`.
+///
+/// SkyLight's encoder (`_SLEventRecordCreateData`) also reads the 8 bytes at
+/// offset 0xF8, just past the declared record, as an object pointer and passes
+/// it to `NSKeyedArchiver` when it is non-null (macOS 14.6, 23G80:
+/// `ldr x2, [x20, #0xf8]` then `archivedDataWithRootObject:`). A 0xF8-byte
+/// stack buffer exposes whatever the caller's frame holds there; on arm64
+/// that was a pointer to the `"AXPress"` action string, and the daemon died
+/// in `objc_msgSend` on the first background element-token click
+/// (trycua/cua#9642). The buffer therefore extends past that slot, zeroed.
+const EVENT_RECORD_BUFFER_LEN: usize = 0x100;
+
+/// One zero-filled synthetic event record, sized for SkyLight's reads.
+type EventRecord = [u8; EVENT_RECORD_BUFFER_LEN];
+
+/// A zero-filled record of `event_type` declaring [`EVENT_RECORD_LEN`].
+fn blank_event_record(event_type: u8) -> EventRecord {
+    let mut record = [0u8; EVENT_RECORD_BUFFER_LEN];
+    record[0x04] = EVENT_RECORD_LEN;
+    record[0x08] = event_type;
+    record
+}
 
 /// `OSStatus _SLPSGetFrontProcess(void *psn)`
 /// Writes the current frontmost process's 8-byte PSN into `psn`.
@@ -1184,10 +1211,8 @@ pub fn activate_without_raise_with(
         return false;
     }
 
-    // Build the 248-byte event buffer.
-    let mut buf = [0u8; 0xF8];
-    buf[0x04] = 0xF8;
-    buf[0x08] = 0x0D;
+    // Build the 248-byte event record (in a zero-tailed EventRecord buffer).
+    let mut buf = blank_event_record(0x0D);
     // Stamp target window id in little-endian at bytes 0x3c–0x3f.
     buf[0x3C] = (target_wid & 0xFF) as u8;
     buf[0x3D] = ((target_wid >> 8) & 0xFF) as u8;
@@ -1266,10 +1291,8 @@ pub fn restore_focus_after_without_raise(
 
 /// The 248-byte focus/defocus event record with `wid` stamped little-endian at
 /// bytes 0x3c–0x3f. The caller sets the direction byte at 0x8a.
-fn focus_record(wid: u32) -> [u8; 0xF8] {
-    let mut buf = [0u8; 0xF8];
-    buf[0x04] = 0xF8;
-    buf[0x08] = 0x0D;
+fn focus_record(wid: u32) -> EventRecord {
+    let mut buf = blank_event_record(0x0D);
     buf[0x3C..0x40].copy_from_slice(&wid.to_le_bytes());
     buf
 }
@@ -1283,7 +1306,7 @@ const APPKIT_APPLICATION_ACTIVATED: u8 = 0x01;
 const APPKIT_APPLICATION_DEACTIVATED: u8 = 0x02;
 
 /// The application-activated (`activated`) or -deactivated record for `wid`.
-fn app_activation_record(wid: u32, activated: bool) -> [u8; 0xF8] {
+fn app_activation_record(wid: u32, activated: bool) -> EventRecord {
     let mut record = focus_record(wid);
     record[0x8A] = if activated {
         APPKIT_APPLICATION_ACTIVATED
@@ -1423,10 +1446,8 @@ pub fn set_front_process_persistently(target_pid: libc::pid_t, target_wid: u32) 
     unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) == 0 }
 }
 
-fn make_key_window_record(window_id: u32, event_kind: u8) -> [u8; 0xF8] {
-    let mut record = [0u8; 0xF8];
-    record[0x04] = 0xF8;
-    record[0x08] = event_kind;
+fn make_key_window_record(window_id: u32, event_kind: u8) -> EventRecord {
+    let mut record = blank_event_record(event_kind);
     record[0x3A] = 0x10;
     record[0x3C..0x40].copy_from_slice(&window_id.to_le_bytes());
     record[0x20..0x30].fill(0xFF);
@@ -1913,10 +1934,31 @@ mod tests {
     }
 
     #[test]
+    fn every_posted_record_zeroes_the_object_slot_skylight_reads_past_0xf8() {
+        // SkyLight archives a non-null pointer at offset 0xF8 (trycua/cua#9642).
+        let wid = 0x7856_3412;
+        let mut focus = focus_record(wid);
+        focus[0x8A] = 0x01;
+        let records = [
+            blank_event_record(0x0D),
+            focus,
+            app_activation_record(wid, true),
+            app_activation_record(wid, false),
+            make_key_window_record(wid, 0x01),
+            make_key_window_record(wid, 0x02),
+        ];
+        for record in &records {
+            assert!(record.len() >= 0xF8 + std::mem::size_of::<usize>());
+            assert_eq!(record[0x04], EVENT_RECORD_LEN);
+            assert!(record[0xF8..].iter().all(|byte| *byte == 0));
+        }
+    }
+
+    #[test]
     fn make_key_records_address_only_the_exact_window() {
         let press = make_key_window_record(0x7856_3412, 0x01);
         let release = make_key_window_record(0x7856_3412, 0x02);
-        assert_eq!(press.len(), 0xF8);
+        assert_eq!(press.len(), EVENT_RECORD_BUFFER_LEN);
         assert_eq!(press[0x04], 0xF8);
         assert_eq!(press[0x08], 0x01);
         assert_eq!(release[0x08], 0x02);
@@ -1930,7 +1972,7 @@ mod tests {
         let activated = app_activation_record(0x7856_3412, true);
         let deactivated = app_activation_record(0x7856_3412, false);
         for record in [&activated, &deactivated] {
-            assert_eq!(record.len(), 0xF8);
+            assert_eq!(record.len(), EVENT_RECORD_BUFFER_LEN);
             assert_eq!(record[0x04], 0xF8);
             // NSEventTypeAppKitDefined.
             assert_eq!(record[0x08], 0x0D);

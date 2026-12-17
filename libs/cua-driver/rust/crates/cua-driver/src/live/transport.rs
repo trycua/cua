@@ -210,13 +210,21 @@ async fn requests(live: &mut Live, mut viewer: Viewer, out: &Output) -> Result<(
         #[cfg(feature = "experimental-realtime")]
         if live.push != viewer.push && !turn.stop {
             for session in ["live-actor", "live-lookup"] {
-                let result = super::call(
-                    &live.driver,
-                    "set_agent_cursor_enabled",
-                    json!({"session":session,"enabled":!viewer.push}),
-                )
-                .await?;
-                anyhow::ensure!(!result.is_error, "cannot set cursor overlay");
+                // Native input can reveal a hidden cursor again. Keep that
+                // move within one render tick too. Zero restores automatic timing.
+                for (tool, args) in [
+                    (
+                        "set_agent_cursor_enabled",
+                        json!({"session":session,"enabled":!viewer.push}),
+                    ),
+                    (
+                        "set_agent_cursor_motion",
+                        json!({"session":session,"glide_duration_ms":if viewer.push {1} else {0}}),
+                    ),
+                ] {
+                    let result = super::call(&live.driver, tool, args).await?;
+                    anyhow::ensure!(!result.is_error, "cannot configure cursor overlay");
+                }
             }
             live.push = viewer.push;
         }

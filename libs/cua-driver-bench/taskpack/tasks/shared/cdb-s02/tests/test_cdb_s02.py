@@ -610,6 +610,9 @@ class BundleCase(unittest.TestCase):
                 [app["id"] for app in descriptor["apps"]],
                 ["mail", "chat", "calendar", "calc"],
             )
+        windows = descriptors[1]
+        self.assertEqual(windows["apps"][0]["command"][0], "npx.cmd")
+        self.assertIn("${workspace_uri}", windows["apps"][3]["command"][5])
 
     def test_generated_ods_has_expected_logical_tables(self):
         sys.path.insert(0, str(BUNDLE / "evaluator"))
@@ -621,6 +624,16 @@ class BundleCase(unittest.TestCase):
         self.assertEqual(sorted(tables), ["Controls", "Schedule"])
         self.assertEqual(tables["Schedule"][1][0], "LHP-ASTER")
         self.assertIn(["Timezone", "America/Chicago"], tables["Controls"])
+
+    def test_electron_surfaces_are_distinct_and_accessible(self):
+        main = (BUNDLE / "apps" / "lighthouse-desk" / "main.js").read_text()
+        html = (BUNDLE / "apps" / "lighthouse-desk" / "renderer" / "index.html").read_text()
+        renderer = (BUNDLE / "apps" / "lighthouse-desk" / "renderer" / "app.js").read_text()
+        for name in ("Copperfield Mail", "Signal Quay Chat", "Daymark Calendar"):
+            self.assertIn(name, main)
+        self.assertIn('appendSwitch("force-renderer-accessibility")', main)
+        self.assertIn('aria-live="polite"', html)
+        self.assertIn('element("button"', renderer)
 
     def test_javascript_sources_parse(self):
         for path in (BUNDLE / "apps" / "lighthouse-desk").rglob("*.js"):

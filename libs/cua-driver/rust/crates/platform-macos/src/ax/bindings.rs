@@ -1020,7 +1020,7 @@ pub enum AccessibilityOptIn {
     /// `AXManualAccessibility` is unsupported and the app is neither Chromium
     /// nor Electron: nothing was written, and nothing needs enabling.
     NotNeeded,
-    /// The app rejected the `AXEnhancedUserInterface` write, yet reads it back as set.
+    /// Opt-in is pending. Writing again can restart the app's accessibility timer.
     Deferred,
     /// The app rejected both attributes.
     Refused,
@@ -1045,11 +1045,20 @@ pub unsafe fn enable_chromium_accessibility(
     app_element: AXUIElementRef,
     is_chromium_family: impl FnOnce() -> bool,
 ) -> AccessibilityOptIn {
-    choose_accessibility_opt_in(
+    let opt_in = choose_accessibility_opt_in(
         |attr| set_bool_attr_true(app_element, attr),
         is_chromium_family,
         |attr| copy_bool_attr(app_element, attr) == Some(true),
-    )
+    );
+    // Electron accepts the write immediately but can wait for two quiet seconds
+    // before enabling the web tree. An unreadable attribute tells us nothing.
+    if opt_in == AccessibilityOptIn::ManualAccessibility
+        && copy_bool_attr(app_element, "AXManualAccessibility") == Some(false)
+    {
+        AccessibilityOptIn::Deferred
+    } else {
+        opt_in
+    }
 }
 
 fn choose_accessibility_opt_in(

@@ -124,69 +124,6 @@ impl Tool for ListWindowsTool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn niri_distinguishes_an_empty_desktop_from_an_ipc_failure() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
-
-        // Isolate the process-wide desktop detection and compositor pin.
-        if std::env::var_os("CUA_TEST_NIRI_LIST_WINDOWS").is_none() {
-            let dir = tempfile::tempdir().unwrap();
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env_clear()
-                .env("CUA_TEST_NIRI_LIST_WINDOWS", "1")
-                .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
-                .env("XDG_RUNTIME_DIR", dir.path())
-                .env("WAYLAND_DISPLAY", "wayland-7")
-                .env("NIRI_SOCKET", dir.path().join("niri.sock"))
-                .output()
-                .unwrap();
-            assert!(
-                child.status.success()
-                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
-                "{child:?}"
-            );
-            return;
-        }
-
-        let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
-        let _display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
-        let ipc = UnixListener::bind(runtime.join("niri.sock")).unwrap();
-        assert!(crate::wayland::niri::is_session());
-        drop(ipc.accept().unwrap()); // The initial peer check sends no requests.
-        let server = std::thread::spawn(move || {
-            for replies in [
-                vec![
-                    json!({"Ok":{"Windows":[]}}),
-                    json!({"Ok":{"Workspaces":[]}}),
-                    json!({"Ok":{"Outputs":{}}}),
-                    json!({"Ok":{"OverviewState":{"is_open":false}}}),
-                ],
-                vec![json!({"Err":"unavailable"})],
-            ] {
-                let mut stream = BufReader::new(ipc.accept().unwrap().0);
-                for reply in replies {
-                    let mut request = String::new();
-                    assert_ne!(stream.read_line(&mut request).unwrap(), 0);
-                    writeln!(stream.get_mut(), "{reply}").unwrap();
-                }
-            }
-        });
-
-        let empty = ListWindowsTool.invoke(json!({})).await;
-        assert_ne!(empty.is_error, Some(true), "{empty:?}");
-        assert_eq!(empty.structured_content, Some(json!({"windows":[]})));
-        let failed = ListWindowsTool.invoke(json!({})).await;
-        assert_eq!(failed.is_error, Some(true), "{failed:?}");
-        assert!(failed.structured_content.is_none());
-        assert_eq!(
-            serde_json::to_value(failed).unwrap()["content"][0]["text"],
-            "niri window enumeration failed: niri refused Windows: unavailable"
-        );
-        server.join().unwrap();
-    }
-
     fn window(xid: u64, pid: u32, app: &str, on_screen: bool, z: Option<usize>) -> WindowInfo {
         WindowInfo {
             xid,

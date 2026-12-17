@@ -606,6 +606,9 @@ fn resolve_launched_windows(
     before: &std::collections::HashSet<u64>,
 ) -> LaunchedWindows {
     let started = std::time::Instant::now();
+    let watch = (!crate::wayland::is_wayland())
+        .then(crate::x11::ClientListWatch::open)
+        .flatten();
     loop {
         let all = crate::wayland::list_windows_dispatch(None);
         if let Some(launched) = settle_launch(
@@ -631,7 +634,12 @@ fn resolve_launched_windows(
                 handed_off: launcher_exited,
             };
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // the timeout catches a change that sends no X event, such as a launcher exit
+        let tick = std::time::Duration::from_millis(100);
+        match &watch {
+            Some(watch) => watch.wait(tick),
+            None => std::thread::sleep(tick),
+        }
     }
 }
 

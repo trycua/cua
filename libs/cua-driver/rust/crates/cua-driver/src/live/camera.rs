@@ -257,6 +257,13 @@ impl Camera {
         })
     }
 
+    #[cfg(feature = "experimental-realtime")]
+    pub fn drifted(&self) -> bool {
+        let film = self.film.borrow();
+        film.sampled_at.is_some_and(|at| at >= *self.lease.borrow())
+            && (film.fault.is_some() || film.latest != self.anchor)
+    }
+
     pub fn ended(&self) -> bool {
         self.worker.is_finished()
             || self.film.borrow().ended

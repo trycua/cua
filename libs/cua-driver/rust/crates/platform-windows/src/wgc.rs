@@ -21,7 +21,6 @@
 //!   device — could be optimized later, but a single-shot screenshot
 //!   tool isn't the place to fight that.
 
-#[cfg(feature = "experimental-live")]
 pub mod live;
 
 use anyhow::{bail, Context, Result};

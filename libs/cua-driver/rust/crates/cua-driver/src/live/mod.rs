@@ -183,15 +183,17 @@ fn dispatched(direct: bool, data: &Value) -> bool {
 // A leading expectation is read-only. Later points still need a fresh
 // authorized frame (including cross-process modal checks). A long edit
 // also needs a baseline so a previous click cannot confirm the edit.
-fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
+fn frame_check(actions: &[program::Action], i: usize, streaming: bool) -> Option<FrameCheck> {
     use program::Action;
     let action = &actions[i];
-    if !matches!(action, Action::Expect(_))
+    // A streamed suffix may still introduce a coordinate. Check the anchor
+    // before any mutation, and a fresh authorized surface on each step.
+    if (streaming || !matches!(action, Action::Expect(_)))
         && actions[..i].iter().all(|a| matches!(a, Action::Expect(_)))
-        && actions.iter().any(Action::uses_pixels)
+        && (streaming || actions.iter().any(Action::uses_pixels))
     {
         Some(FrameCheck::Anchor)
-    } else if action.uses_pixels() || action.is_text_block() {
+    } else if streaming || action.uses_pixels() || action.is_text_block() {
         Some(FrameCheck::Surface)
     } else {
         None
@@ -331,7 +333,7 @@ impl Live {
     /// for the window of the returned view.
     async fn run_turn(
         &mut self,
-        turn: Turn,
+        mut turn: Turn,
         view: Option<View>,
         camera: &mut Option<Camera>,
         log: &mut Journal,
@@ -382,9 +384,13 @@ impl Live {
                 Ok(steps) => match camera.as_mut().filter(|c| !c.ended()) {
                     None => log.fail("View expired before input."),
                     Some(camera) => {
-                        self.run_plan(&view, camera, &turn.actions, steps, log)
-                            .await?;
+                        self.run_plan(&view, camera, &mut turn, steps, log).await?;
                         now = self.windows(log).await?;
+                        #[cfg(feature = "experimental-realtime")]
+                        if turn.continuation.is_some() && !stable(&self.windows, &now, view.window)
+                        {
+                            log.fail("Window changed during stream.");
+                        }
                     }
                 },
             }
@@ -515,19 +521,98 @@ impl Live {
         }
     }
 
+    #[cfg(feature = "experimental-realtime")]
+    // A gap between deltas is part of the same 10-second plan. Do not
+    // renew its camera, rebind rows, or make the rest of the plan actionable
+    // after a dialog appears while waiting.
+    async fn next_step(
+        &self,
+        view: &View,
+        camera: &Camera,
+        turn: &mut Turn,
+        deadline: Instant,
+        log: &mut Journal,
+    ) -> Result<Option<Value>> {
+        let Some(queue) = turn.continuation.as_mut() else {
+            return Ok(None);
+        };
+        let action = loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => bail!("10-second plan deadline reached"),
+                step = queue.recv() => break step.context("stream closed")?,
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                    ensure!(stable(&self.windows, &self.windows(log).await?,view.window), "window changed");
+                    ensure!(!camera.ended() && camera.fault().is_none(),"surface lost");
+                }
+            }
+        };
+        let Some(action) = action else {
+            return Ok(None);
+        };
+        ensure!(turn.actions.len() < 12, "at most 12 actions");
+        log.extend();
+        let mut next = Turn {
+            view: turn.view,
+            actions: vec![action],
+            ..Turn::default()
+        };
+        let step = self.compile(view, &next).await?.remove(0);
+        turn.actions.append(&mut next.actions);
+        Ok(Some(step))
+    }
+
+    #[cfg(not(feature = "experimental-realtime"))]
+    async fn next_step(
+        &self,
+        _view: &View,
+        _camera: &Camera,
+        _turn: &mut Turn,
+        _deadline: Instant,
+        _log: &mut Journal,
+    ) -> Result<Option<Value>> {
+        Ok(None)
+    }
+
     async fn run_plan(
         &self,
         view: &View,
         camera: &mut Camera,
-        actions: &[program::Action],
+        turn: &mut Turn,
         steps: Vec<Value>,
         log: &mut Journal,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        for (i, (action, step)) in actions.iter().zip(steps).enumerate() {
-            // A dialog must never inherit the rest of its parent's plan.
+        #[cfg(feature = "experimental-realtime")]
+        let streaming = turn.continuation.is_some();
+        #[cfg(not(feature = "experimental-realtime"))]
+        let streaming = false;
+        if streaming {
+            for session in ["live-actor", "live-lookup"] {
+                let result = call(
+                    &self.driver,
+                    "set_agent_cursor_enabled",
+                    json!({"session":session,"enabled":false}),
+                )
+                .await?;
+                ensure!(!result.is_error, "cannot disable cursor overlay");
+            }
+        }
+        let mut compiled = steps.into_iter();
+        for i in 0..=12 {
+            let step = match compiled.next() {
+                Some(step) => step,
+                None => {
+                    let Some(step) = self.next_step(view, camera, turn, deadline, log).await?
+                    else {
+                        break;
+                    };
+                    step
+                }
+            };
+            let actions = &turn.actions;
+            let action = &actions[i];
             let n = i + 1;
-            let check = frame_check(actions, i);
+            let check = frame_check(actions, i, streaming);
             if let Some(check) = check {
                 if let Err(reason) = camera.verify_pixels(check).await {
                     log.fail(format!("Stopped before action {n}: {reason}."));
@@ -589,7 +674,7 @@ impl Live {
                 let until = (Instant::now() + Duration::from_millis(1500)).min(deadline);
                 if !camera.response_since(started, until).await {
                     let pending = format!("Action {n}: text was sent but no new visual response was seen. The result is uncertain.");
-                    if n < actions.len() {
+                    if streaming || n < actions.len() {
                         log.fail(pending);
                         break;
                     }
@@ -694,9 +779,9 @@ pub(crate) fn main(grant: Grant) -> i32 {
     // A headless stdio host has no AppKit overlay to service the main
     // dispatch queue. Keep it available to ScreenCaptureKit and the window
     // observer while the worker owns the session.
-    #[cfg(all(target_os = "macos", feature = "experimental-live"))]
+    #[cfg(target_os = "macos")]
     return crate::Platform::run_long_lived(run, || dispatch2::dispatch_main());
-    #[cfg(not(all(target_os = "macos", feature = "experimental-live")))]
+    #[cfg(not(target_os = "macos"))]
     run()
 }
 
@@ -745,8 +830,13 @@ mod tests {
             {"type":{"point":[10,20],"value":"hello"}}, {"insert":"a\nb"}
         ]}))
         .unwrap();
-        let checks =
-            |a: &[program::Action]| (0..a.len()).map(|i| frame_check(a, i)).collect::<Vec<_>>();
+        assert_eq!(frame_check(&turn.actions[1..2], 0, true), Some(Anchor));
+        assert_eq!(frame_check(&turn.actions[1..], 1, true), Some(Surface));
+        let checks = |a: &[program::Action]| {
+            (0..a.len())
+                .map(|i| frame_check(a, i, false))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             checks(&turn.actions),
             [

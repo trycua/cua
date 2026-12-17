@@ -55,7 +55,6 @@
 
 mod frame_status;
 pub(crate) use frame_status::frame_status;
-#[cfg(feature = "experimental-live")]
 pub mod live;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};

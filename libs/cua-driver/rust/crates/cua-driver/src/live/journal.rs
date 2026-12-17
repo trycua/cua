@@ -72,6 +72,11 @@ impl Journal {
         }
     }
 
+    #[cfg(feature = "experimental-realtime")]
+    pub fn extend(&mut self) {
+        self.requested += 1;
+    }
+
     pub fn begin(&mut self, action: &Action) {
         self.steps.push(Step {
             action: action.name(),

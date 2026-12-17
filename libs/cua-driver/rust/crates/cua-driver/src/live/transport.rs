@@ -8,6 +8,8 @@
 //! of accepted action programs.
 
 use super::{preview::Viewer, program, text, Journal, Live};
+#[cfg(feature = "experimental-realtime")]
+use anyhow::Context;
 use anyhow::Result;
 use cua_driver_core::{
     mcp_wire::{self, ProtocolEra, ProtocolSession},
@@ -130,15 +132,56 @@ async fn requests(live: &mut Live, mut viewer: Viewer, out: &Output) -> Result<(
     let mut rx = read_stdin();
     let tools = program::inventory(live.delivery_notice(), live.menus());
     let mut protocol = ProtocolSession::default();
+    #[cfg(feature = "experimental-realtime")]
+    let mut guard = {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(80));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval
+    };
+    #[cfg(feature = "experimental-realtime")]
+    let mut warned = None;
     loop {
-        let message = tokio::select! {
-            message = rx.recv() => match message {
-                Some(m) => m,
-                None => return Ok(()),
-            },
-            notice = viewer.notification() => {
-                out.send(notice)?;
-                continue;
+        let message = {
+            #[cfg(feature = "experimental-realtime")]
+            {
+                tokio::select! {
+                    message = rx.recv() => match message {
+                        Some(m) => m,
+                        None => return Ok(()),
+                    },
+                    _ = guard.tick(), if viewer.push && live.ready().is_some_and(|(v, _)| Some(v.id) != warned) => {
+                        let Some((view, camera)) = live.ready() else { continue };
+                        let windows = live.windows(&mut Journal::new(0)).await;
+                        let reason = if !windows.is_ok_and(|w| super::stable(&live.windows, &w, view.window)) {
+                            "structure"
+                        } else if camera.ended() || camera.drifted() {
+                            "surface"
+                        } else {
+                            continue;
+                        };
+                        warned = Some(view.id);
+                        out.send(json!({"jsonrpc":"2.0","method":"notifications/cua/interrupt",
+                            "params":{"view":view.id,"reason":reason}}))?;
+                        continue;
+                    }
+                    notice = viewer.notification() => {
+                        out.send(notice)?;
+                        continue;
+                    }
+                }
+            }
+            #[cfg(not(feature = "experimental-realtime"))]
+            {
+                tokio::select! {
+                    message = rx.recv() => match message {
+                        Some(m) => m,
+                        None => return Ok(()),
+                    },
+                    notice = viewer.notification() => {
+                        out.send(notice)?;
+                        continue;
+                    }
+                }
             }
         };
         let Some((req, id, era)) = admit(out, &mut protocol, message)? else {
@@ -149,7 +192,8 @@ async fn requests(live: &mut Live, mut viewer: Viewer, out: &Output) -> Result<(
             out.send(mcp_wire::finish_response(era, &req.method, reply))?;
             continue;
         }
-        let turn = match parse_turn(&req) {
+        #[cfg_attr(not(feature = "experimental-realtime"), allow(unused_mut))]
+        let mut turn = match parse_turn(&req) {
             Ok(turn) => turn,
             Err(message) => {
                 let reply = Response::error(id, -32602, message);
@@ -158,14 +202,49 @@ async fn requests(live: &mut Live, mut viewer: Viewer, out: &Output) -> Result<(
             }
         };
         let total = turn.actions.len();
+        let streaming = req
+            .params
+            .as_ref()
+            .is_some_and(|p| p["_meta"]["ai.cua/stream"] == true);
+        #[cfg(not(feature = "experimental-realtime"))]
+        if streaming {
+            let reply = Response::error(
+                id,
+                -32602,
+                "ai.cua/stream requires the experimental-realtime feature",
+            );
+            out.send(mcp_wire::finish_response(era, &req.method, reply))?;
+            continue;
+        }
+        #[cfg(feature = "experimental-realtime")]
+        let more = {
+            let (more, queue) = mpsc::channel(12);
+            if streaming {
+                if total != 1 || turn.stop {
+                    let reply = Response::error(id, -32602, "stream needs one initial action");
+                    out.send(mcp_wire::finish_response(era, &req.method, reply))?;
+                    continue;
+                }
+                turn.continuation = Some(queue);
+            }
+            more
+        };
         let mut log = Journal::new(total);
         let token = &req.params.as_ref().unwrap_or(&Value::Null)["_meta"]["progressToken"];
         // At most one receipt per admitted action. A viewer cannot
         // back up native dispatch by requesting per-step progress.
         let (tx, mut steps) = mpsc::channel(12);
-        if token.is_string() || token.is_i64() || token.is_u64() {
+        if streaming || token.is_string() || token.is_i64() || token.is_u64() {
             log.progress = Some(tx);
         }
+        let report = |n, ok| {
+            #[cfg(feature = "experimental-realtime")]
+            if streaming {
+                return out.send(json!({"jsonrpc":"2.0","method":"notifications/cua/step",
+                    "params":{"requestId":id,"step":n,"ok":ok}}));
+            }
+            progress(out, token, n, total, ok)
+        };
         // Keep the journal outside the future. On stop, drop the
         // in-flight call first, then revoke the target before writing
         // any response (even to a client that stopped reading).
@@ -179,13 +258,21 @@ async fn requests(live: &mut Live, mut viewer: Viewer, out: &Output) -> Result<(
                         None => return Ok(()),
                         Some(Ok(other)) if other.method == "notifications/cancelled" &&
                             other.params.as_ref().and_then(|p| p.get("requestId")) == Some(&id) => return Ok(()),
+                        #[cfg(feature = "experimental-realtime")]
+                        Some(Ok(other)) if other.method == "notifications/cua/append" => {
+                            let args = other.params.context("missing continuation")?;
+                            if streaming && args["requestId"] == id && !more.is_closed() {
+                                let step = serde_json::from_value(args.get("action").context("missing action")?.clone())?;
+                                more.try_send(step).context("stream queue full or closed")?;
+                            }
+                        },
                         Some(Ok(other)) if stop_request(&other) => break Some(other),
                         Some(message) => if let Some((other, other_id, other_era)) = admit(out, &mut protocol, message)? {
                             let reply = answer(&other, other_id, &mut viewer, &tools, true);
                             out.send(mcp_wire::finish_response(other_era, &other.method, reply))?;
                         },
                     },
-                    Some((n, ok)) = steps.recv() => progress(out, token, n, total, ok)?,
+                    Some((n, ok)) = steps.recv() => report(n, ok)?,
                     () = &mut running => break None,
                     notice = viewer.notification() => out.send(notice)?,
                 }
@@ -215,7 +302,7 @@ async fn requests(live: &mut Live, mut viewer: Viewer, out: &Output) -> Result<(
             return Ok(());
         }
         while let Ok((n, ok)) = steps.try_recv() {
-            progress(out, token, n, total, ok)?;
+            report(n, ok)?;
         }
         let reply = Response::ok(id, log.finish(live.ready()));
         out.send(mcp_wire::finish_response(era, &req.method, reply))?;

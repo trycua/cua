@@ -8,10 +8,7 @@ use anyhow::Result;
 use std::{future::Future, pin::Pin};
 use tokio::sync::watch;
 
-#[cfg(all(
-    any(target_os = "macos", target_os = "windows"),
-    feature = "experimental-live"
-))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod stream;
 
 /// A window's event watch. `run` raises `changes` until the window or its
@@ -34,7 +31,7 @@ impl Source {
         driver.target.verify()?;
         let pid = driver.target.pid;
         let (pulse, changes) = watch::channel(0);
-        #[cfg(all(target_os = "linux", feature = "experimental-live"))]
+        #[cfg(target_os = "linux")]
         if platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11 {
             use anyhow::Context;
             use platform_linux::input::focus_guard::live::WindowWatch;
@@ -50,10 +47,7 @@ impl Source {
                 }),
             });
         }
-        #[cfg(all(
-            any(target_os = "macos", target_os = "windows"),
-            feature = "experimental-live"
-        ))]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             super::camera::preview(driver, window).await?;
             match stream::WindowWatch::open(pid, window).await {

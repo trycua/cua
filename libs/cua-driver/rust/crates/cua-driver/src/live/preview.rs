@@ -35,6 +35,8 @@ pub struct Publisher {
 }
 
 pub struct Viewer {
+    #[cfg(feature = "experimental-realtime")]
+    pub(super) push: bool,
     latest: watch::Receiver<Option<Frame>>,
     demand: watch::Sender<Demand>,
 }
@@ -47,7 +49,12 @@ pub fn channel() -> (Publisher, Viewer) {
             latest: frames,
             demand: demand.clone(),
         },
-        Viewer { latest, demand },
+        Viewer {
+            latest,
+            demand,
+            #[cfg(feature = "experimental-realtime")]
+            push: false,
+        },
     )
 }
 
@@ -57,6 +64,14 @@ impl Viewer {
         let subscribed = self.demand.borrow().subscribed;
         if !subscribed || self.latest.changed().await.is_err() {
             std::future::pending::<()>().await;
+        }
+        #[cfg(feature = "experimental-realtime")]
+        if self.push {
+            if let Some(frame) = self.latest.borrow().as_ref() {
+                return json!({"jsonrpc":"2.0","method":"notifications/cua/frame",
+                    "params":{"window":frame.window,"sequence":frame.sequence,
+                    "display_only":true,"image":frame.image.as_ref()}});
+            }
         }
         json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":URI}})
     }
@@ -81,6 +96,22 @@ impl Viewer {
             return Response::error(id, -32002, "Unknown live resource");
         }
         if method != "resources/read" {
+            let wants_push = req
+                .params
+                .as_ref()
+                .is_some_and(|p| p["_meta"]["ai.cua/push"] == true);
+            #[cfg(not(feature = "experimental-realtime"))]
+            if wants_push {
+                return Response::error(
+                    id,
+                    -32602,
+                    "ai.cua/push requires the experimental-realtime feature",
+                );
+            }
+            #[cfg(feature = "experimental-realtime")]
+            {
+                self.push = wants_push;
+            }
             self.demand.send_if_modified(|d| {
                 let before = d.subscribed;
                 d.subscribed = method == "resources/subscribe";
@@ -123,6 +154,39 @@ mod tests {
         }))
         .unwrap();
         json!(viewer.request(&req, json!(1)))
+    }
+
+    #[cfg(feature = "experimental-realtime")]
+    #[tokio::test]
+    async fn push_delivers_display_only_pixels_without_a_view() {
+        let (publisher, mut viewer) = channel();
+        let req = serde_json::from_value(json!({"jsonrpc":"2.0","id":1,
+            "method":"resources/subscribe","params":{"uri":URI,"_meta":{"ai.cua/push":true}}}))
+        .unwrap();
+        viewer.request(&req, json!(1));
+        publisher.latest.send_replace(Some(Frame {
+            window: 7,
+            sequence: 4,
+            repaints: 6,
+            at: Instant::now(),
+            image: Arc::new(json!({"data":"abc"})),
+        }));
+        assert_eq!(
+            viewer.notification().await,
+            json!({"jsonrpc":"2.0","method":"notifications/cua/frame",
+            "params":{"window":7,"sequence":4,"image":{"data":"abc"},"display_only":true}})
+        );
+    }
+
+    #[cfg(not(feature = "experimental-realtime"))]
+    #[test]
+    fn push_is_rejected_without_experimental_realtime() {
+        let (_publisher, mut viewer) = channel();
+        let req = serde_json::from_value(json!({"jsonrpc":"2.0","id":1,
+            "method":"resources/subscribe","params":{"uri":URI,"_meta":{"ai.cua/push":true}}}))
+        .unwrap();
+        let reply = json!(viewer.request(&req, json!(1)));
+        assert_eq!(reply["error"]["code"], -32602);
     }
 
     #[tokio::test]

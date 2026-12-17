@@ -34,7 +34,6 @@ mod duplicate_copies;
 mod env_vars;
 mod extension_manager;
 mod history_runtime;
-#[cfg(any(feature = "experimental-live", test))]
 mod live;
 mod mcp_envelope;
 mod mcp_http;
@@ -796,10 +795,8 @@ fn dispatch() -> i32 {
             direct,
             grants,
             text_only,
-            #[cfg(any(feature = "experimental-live", test))]
             live,
         } => {
-            #[cfg(any(feature = "experimental-live", test))]
             if let Some(grant) = live {
                 return live::main(grant);
             }

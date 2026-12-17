@@ -35,7 +35,6 @@ pub enum Command {
         text_only: bool,
         /// `--live --pid PID [--foreground]`: serve the live layer for one
         /// authorized process instead of the ordinary tool surface.
-        #[cfg(any(feature = "experimental-live", test))]
         live: Option<crate::live::Grant>,
     },
     ListTools,
@@ -378,7 +377,6 @@ pub fn is_long_lived_transport_command(args: &[String]) -> bool {
     {
         return false;
     }
-    #[cfg(any(feature = "experimental-live", test))]
     if args.first().is_some_and(|arg| arg == "live") {
         return true;
     }
@@ -425,7 +423,6 @@ fn finite_command_name_from_args(args: &[String]) -> Option<&'static str> {
         Some("perception") => Some("perception"),
         Some("cursor-theme") => Some("cursor_theme"),
         Some("cursor") => Some("call"),
-        #[cfg(any(feature = "experimental-live", test))]
         Some("live") => None,
         Some("config") => Some("config"),
         Some(_) => Some("call"),
@@ -604,14 +601,12 @@ fn finite_tool_name_from_args(args: &[String]) -> Option<String> {
     }
 }
 
-#[cfg(any(feature = "experimental-live", test))]
-const LIVE_USAGE: &str = "Usage: cua-driver mcp --live --pid PID [--foreground]\n       cua-driver live --pid PID [--foreground]\nExperimental live MCP. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
+const LIVE_USAGE: &str = "Usage: cua-driver mcp --live --pid PID [--foreground]\n       cua-driver live --pid PID [--foreground]\nLive MCP for one authorized process. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
 
 /// `cua-driver mcp --live --pid PID [--foreground] [--direct]`, or its
 /// earlier spelling `cua-driver live --pid PID [--foreground]`. None for
 /// every other command line, so `mcp` without `--live` parses as before.
 /// `Err(None)` asks for help.
-#[cfg(any(feature = "experimental-live", test))]
 fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<String>>> {
     let (mcp, rest) = match args.split_first() {
         Some((first, rest)) if first == "live" => (false, rest),
@@ -656,7 +651,6 @@ fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<Strin
 pub fn parse_command() -> Command {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    #[cfg(any(feature = "experimental-live", test))]
     if let Some(live) = parse_live(&args) {
         match live {
             Ok(grant) => {
@@ -984,7 +978,6 @@ pub fn parse_command() -> Command {
                 direct: args.iter().any(|a| a == "--direct"),
                 grants: grants.clone(),
                 text_only: args.iter().any(|a| a == "--text-only"),
-                #[cfg(any(feature = "experimental-live", test))]
                 live: None,
             }
         }
@@ -993,7 +986,6 @@ pub fn parse_command() -> Command {
             direct: args.iter().any(|a| a == "--direct"),
             grants: grants.clone(),
             text_only: args.iter().any(|a| a == "--text-only"),
-            #[cfg(any(feature = "experimental-live", test))]
             live: None,
         },
         Some("list-tools") => Command::ListTools,

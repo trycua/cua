@@ -83,6 +83,10 @@ enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
 `WAYLAND_DISPLAY`. An explicit socket takes precedence. The driver verifies
 that both sockets belong to the same compositor before using niri IPC.
 
+Once the driver recognizes niri, `list_windows` reports an error if it cannot
+read the window list over IPC. A successful response with `windows: []` means
+the desktop is empty or no windows matched the filters.
+
 ## Computer History macOS preview
 
 > **Deprecated.** Computer History is deprecated. It is off by default, agents are no longer told to call `history_status` or `history_query`, and both tools will be removed in the release after 26 Nov 2026. To remove stored data, run `cua-driver history delete --yes`.

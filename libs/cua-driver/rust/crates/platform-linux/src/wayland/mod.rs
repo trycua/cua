@@ -4733,13 +4733,25 @@ fn apply_pid_filter(mut windows: Vec<WindowInfo>, filter_pid: Option<u32>) -> Ve
     windows
 }
 
-/// Window-enumeration dispatcher: native Wayland when available, else X11.
+/// Best-effort lookup for callers that can proceed without window metadata.
 pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
+    try_list_windows_dispatch(filter_pid).unwrap_or_else(|error| {
+        tracing::warn!("{error:#}");
+        Vec::new()
+    })
+}
+
+/// Keep enumeration errors distinct from a successful empty window list.
+pub(crate) fn try_list_windows_dispatch(
+    filter_pid: Option<u32>,
+) -> anyhow::Result<Vec<WindowInfo>> {
+    use anyhow::Context as _;
+
     if is_wayland() {
         if hyprland::is_session() {
             // Hyprland IPC already attests PID and full native identity. A
             // foreign-toplevel title join only makes that identity weaker.
-            return match hyprland::list_windows() {
+            return Ok(match hyprland::list_windows() {
                 Ok(windows) => listed_windows(apply_pid_filter(
                     windows
                         .into_iter()
@@ -4762,23 +4774,24 @@ pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
                     tracing::warn!("Hyprland window enumeration unavailable: {error:#}");
                     Vec::new()
                 }
-            };
+            });
         }
         if niri::is_session() {
             // niri IPC attests PIDs and its own window ids. Once niri is
             // recognised, an IPC failure must not fall back to the
             // foreign-toplevel title join, which loses that id namespace.
-            return match niri::list_windows() {
-                Ok(windows) => listed_windows(apply_pid_filter(
-                    windows.into_iter().map(niri_window_info).collect(),
-                    filter_pid,
-                )),
-                Err(error) => {
-                    tracing::warn!("niri window enumeration unavailable: {error:#}");
-                    Vec::new()
-                }
-            };
+            let windows = niri::list_windows().context("niri window enumeration failed")?;
+            return Ok(listed_windows(apply_pid_filter(
+                windows.into_iter().map(niri_window_info).collect(),
+                filter_pid,
+            )));
         }
+    }
+    Ok(list_windows_fallback(filter_pid))
+}
+
+fn list_windows_fallback(filter_pid: Option<u32>) -> Vec<WindowInfo> {
+    if is_wayland() {
         // A verified GNOME helper already supplies exact IDs and ownership.
         // Do not probe unrelated compositor protocols for every preview frame.
         if let Some(ws) = shell_helper::list_windows(filter_pid) {

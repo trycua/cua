@@ -4742,7 +4742,7 @@ fn niri_window_info(window: niri::Window) -> WindowInfo {
 /// also copy each one by its handle. Sway keeps its IPC-attested container
 /// ids and the cua compositor its own targets, so neither switches.
 fn ext_capture_listing() -> Option<Vec<WindowInfo>> {
-    if is_inject_mode() || sway_ipc::list_windows().is_some() {
+    if is_inject_mode() || sway_ipc::list_windows().is_some() || umbriel_ipc::is_session() {
         return None;
     }
     let windows = match ext_toplevel::list_capturable_windows() {
@@ -4820,32 +4820,40 @@ pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
                 }
             };
         }
-        if let Some(windows) = umbriel_ipc::list_windows() {
-            let mut out = Vec::with_capacity(windows.len());
-            for w in windows {
-                remember_identity(
-                    w.id,
-                    &Toplevel {
-                        title: w.title.clone(),
-                        app_id: w.app_id.clone(),
-                        closed: false,
-                        activated: w.focused,
-                    },
-                );
-                out.push(WindowInfo {
-                    xid: w.id,
-                    pid: Some(w.pid),
-                    app_name: w.app_id,
-                    title: w.title,
-                    is_on_screen: w.visible,
-                    z_index: None,
-                    x: w.x,
-                    y: w.y,
-                    width: w.width,
-                    height: w.height,
-                });
-            }
-            return listed_windows(apply_pid_filter(out, filter_pid));
+        if umbriel_ipc::is_session() {
+            return match umbriel_ipc::list_windows_result() {
+                Ok(windows) => {
+                    let mut out = Vec::with_capacity(windows.len());
+                    for w in windows {
+                        remember_identity(
+                            w.id,
+                            &Toplevel {
+                                title: w.title.clone(),
+                                app_id: w.app_id.clone(),
+                                closed: false,
+                                activated: w.focused,
+                            },
+                        );
+                        out.push(WindowInfo {
+                            xid: w.id,
+                            pid: Some(w.pid),
+                            app_name: w.app_id,
+                            title: w.title,
+                            is_on_screen: w.visible,
+                            z_index: None,
+                            x: w.x,
+                            y: w.y,
+                            width: w.width,
+                            height: w.height,
+                        });
+                    }
+                    listed_windows(apply_pid_filter(out, filter_pid))
+                }
+                Err(error) => {
+                    tracing::warn!("Umbriel window enumeration unavailable: {error:#}");
+                    Vec::new()
+                }
+            };
         }
         // A verified GNOME helper already supplies exact IDs and ownership.
         // Do not probe unrelated compositor protocols for every preview frame.
